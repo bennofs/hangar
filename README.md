@@ -106,7 +106,7 @@ During the first upgrade, keep the old `memory_mib` value until the daemon
 has recorded it for existing objects, then change the default as needed.
 
 VMs get the requested vCPU count and guest RAM. Both VMMs enable free-page
-reporting with a zero-size balloon. Guests can still use their full RAM
+reporting and start with an empty balloon. Guests can still use their full RAM
 at once. Budget for peak usage and VMM overhead. gVisor uses a CPU quota
 and a memory cgroup limit including runtime overhead. Its virtual
 `/proc` may report host capacity.
@@ -114,6 +114,33 @@ and a memory cgroup limit including runtime overhead. Its virtual
 Root filesystems use ext4 online discard. Both VM backends pass discard
 to sparse raw files. Deleting a file releases unshared blocks asynchronously.
 Snapshots and reflink copies can keep shared blocks allocated.
+
+### Memory pressure
+
+The daemon checks host `MemAvailable` and memory PSI every second between
+passes. It inflates VM balloons and lowers gVisor's cgroup `memory.high`
+under pressure. The VM balloon can deflate on guest OOM. The configured
+RAM and hard limits stay unchanged. `pasiv inspect` shows the requested
+`memory_target_mib` separately. It can be null during recovery or while a
+backend is unreachable. The target does not measure physical usage.
+
+- The critical threshold is the larger of `memory_reserve_mib` (2048 by
+  default) and 5% of host RAM. Reduce the reserve on small hosts. Starts
+  and restores must leave this much available after allowing for the
+  smaller of `min_memory_mib` (512 by default) and each pending guest's RAM.
+  This is also the floor for each guest's target.
+- Reclaim starts within 5 percentage points of the critical threshold or
+  when 10-second PSI `some` reaches 5% or `full` reaches 1%. At the critical
+  threshold or 5% PSI `full`, reclaim accelerates and new starts and
+  restores are rejected with HTTP 503.
+  Without PSI the daemon uses available memory alone.
+- Targets move by 1/16 of configured RAM per pass (at least 16 MiB), four
+  times faster during critical pressure. They recover gradually once PSI
+  subsides and available RAM exceeds the critical threshold by 15 percentage
+  points. Busy instances are skipped until a later pass.
+
+Ballooning is cooperative. A burst of allocations or an unresponsive guest
+can exhaust memory before reclaim completes. Keep headroom for the host.
 
 ### Images
 

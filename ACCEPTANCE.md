@@ -109,6 +109,11 @@ Invalid TOML or missing reflink support prevents startup.
     Verify checksums of existing images, snapshots and unrelated disks.
     Restarting an existing sandbox must preserve previously synced data.
     Retry rolled-back operations with the same names and no manual cleanup.
+16. **Memory pressure.** Fill guest file caches. Under host pressure,
+    reclaim memory while workloads stay responsive and data survives.
+    Snapshot and restore under pressure. An unresponsive VM must not
+    block other guests from reclaiming or bypass critical launch admission.
+    Relieve pressure and verify targets return to their configured limits.
 
 ## Additional checks
 

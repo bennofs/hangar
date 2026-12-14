@@ -67,6 +67,7 @@ fn runsc(st: &Store, o: &Object, argv: &[&str]) -> Result<String> {
             "--quiet",
             "--service-type=oneshot",
             "--remain-after-exit",
+            "--slice=system.slice",
             &format!("--unit=pasiv-{}", o.id),
             "-p",
             &format!("MemoryMax={}M", o.memory_mib),
@@ -172,6 +173,16 @@ fn gvisor(st: &Store, o: &Object, a: &Address, restore: bool) -> Result<()> {
     Ok(())
 }
 fn api(st: &Store, o: &Object, method: &str, endpoint: &str, body: Value) -> Result<()> {
+    request(st, o, method, endpoint, body, "30").map(drop)
+}
+fn request(
+    st: &Store,
+    o: &Object,
+    method: &str,
+    endpoint: &str,
+    body: Value,
+    timeout: &str,
+) -> Result<String> {
     let url = format!("http://localhost{endpoint}");
     let sock = st.run(&o.id).join("io/api");
     let mut args = vec![
@@ -179,7 +190,7 @@ fn api(st: &Store, o: &Object, method: &str, endpoint: &str, body: Value) -> Res
         "*",
         "-fsS",
         "--max-time",
-        "30",
+        timeout,
         "--unix-socket",
         path(&sock),
         "-X",
@@ -192,7 +203,85 @@ fn api(st: &Store, o: &Object, method: &str, endpoint: &str, body: Value) -> Res
         args.extend(["-d", &data]);
     }
     args.push(&url);
-    cmd("curl", &args)?;
+    cmd("curl", &args)
+}
+
+fn memory_high(o: &Object) -> PathBuf {
+    Path::new("/sys/fs/cgroup/system.slice").join(format!("pasiv-{}.service/memory.high", o.id))
+}
+
+pub fn memory_target(st: &Store, o: &Object) -> Result<u32> {
+    let balloon = match o.backend {
+        Gvisor => {
+            let high = fs::read_to_string(memory_high(o))?;
+            return if high.trim() == "max" {
+                Ok(o.memory_mib)
+            } else {
+                Ok(u32::try_from(high.trim().parse::<u64>()? >> 20)?)
+            };
+        }
+        Firecracker => {
+            let info: Value =
+                serde_json::from_str(&request(st, o, "GET", "/balloon", json!({}), "1")?)?;
+            info["amount_mib"]
+                .as_u64()
+                .context("missing balloon size")?
+        }
+        CloudHypervisor => {
+            let info: Value =
+                serde_json::from_str(&request(st, o, "GET", "/api/v1/vm.info", json!({}), "1")?)?;
+            info["config"]["balloon"]["size"]
+                .as_u64()
+                .context("missing balloon size")?
+                >> 20
+        }
+    };
+    o.memory_mib
+        .checked_sub(u32::try_from(balloon)?)
+        .context("invalid balloon size")
+}
+
+pub fn set_memory_target(st: &Store, o: &Object, target: u32) -> Result<()> {
+    let amount = o
+        .memory_mib
+        .checked_sub(target)
+        .context("target exceeds guest RAM")?;
+    match o.backend {
+        Gvisor => {
+            use std::os::unix::fs::OpenOptionsExt;
+            let high = if amount == 0 {
+                "max".into()
+            } else {
+                (u64::from(target) << 20).to_string()
+            };
+            // Avoid making the controller perform synchronous reclaim on behalf of the sandbox.
+            File::options()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(memory_high(o))?
+                .write_all(high.as_bytes())?;
+        }
+        Firecracker => {
+            request(
+                st,
+                o,
+                "PATCH",
+                "/balloon",
+                json!({"amount_mib":amount}),
+                "1",
+            )?;
+        }
+        CloudHypervisor => {
+            request(
+                st,
+                o,
+                "PUT",
+                "/api/v1/vm.resize",
+                json!({"desired_balloon":u64::from(amount)<<20}),
+                "1",
+            )?;
+        }
+    }
     Ok(())
 }
 fn vm(st: &Store, o: &Object, a: &Address, restore: bool) -> Result<()> {
@@ -283,7 +372,7 @@ fn vm(st: &Store, o: &Object, a: &Address, restore: bool) -> Result<()> {
             &json!({
                 "boot-source":{"kernel_image_path":"/kernel","initrd_path":"/initrd","boot_args":boot},
                 "drives":drives,
-                "balloon":{"amount_mib":0,"deflate_on_oom":false,"free_page_reporting":true},
+                "balloon":{"amount_mib":0,"deflate_on_oom":true,"free_page_reporting":true},
                 "machine-config":{"vcpu_count":o.cpus,"mem_size_mib":o.memory_mib},
                 "network-interfaces":[{"iface_id":"eth0","host_dev_name":a.host,"guest_mac":"06:00:00:00:00:02"}],
                 "vsock":{"guest_cid":3,"uds_path":"/io/vsock"}
@@ -331,7 +420,7 @@ fn vm(st: &Store, o: &Object, a: &Address, restore: bool) -> Result<()> {
             "--cpus".into(),
             format!("boot={}", o.cpus),
             "--balloon".into(),
-            "size=0,free_page_reporting=on".into(),
+            "size=0,deflate_on_oom=on,free_page_reporting=on".into(),
             "--net".into(),
             format!("tap={},mac=06:00:00:00:00:02", a.host),
             "--vsock".into(),

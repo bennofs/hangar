@@ -23,11 +23,21 @@ pub struct Config {
     pub memory_mib: u32,
     #[serde(default = "default_cpus")]
     pub cpus: u32,
+    #[serde(default = "default_floor")]
+    pub min_memory_mib: u32,
+    #[serde(default = "default_reserve")]
+    pub memory_reserve_mib: u32,
     pub max_memory_mib: Option<u32>,
     pub max_cpus: Option<u32>,
     pub registries: Vec<String>,
     pub registry_hosts: Vec<String>,
     pub import_mib: u32,
+}
+fn default_floor() -> u32 {
+    512
+}
+fn default_reserve() -> u32 {
+    2048
 }
 fn default_memory() -> u32 {
     8192
@@ -112,7 +122,7 @@ impl Store {
             "invalid storage directory"
         );
         ensure!(
-            config.disk_gib > 0 && config.import_mib > 0,
+            config.disk_gib > 0 && config.import_mib > 0 && config.min_memory_mib >= 128,
             "invalid resource settings"
         );
         config.check_resources(config.memory_mib, config.cpus)?;
@@ -318,6 +328,7 @@ mod tests {
                     digest: "fixture".into(),
                     backend: Backend::Gvisor,
                     memory_mib: 512,
+                    memory_target_mib: None,
                     cpus: 1,
                     mode: Mode::Container,
                     command: vec![],

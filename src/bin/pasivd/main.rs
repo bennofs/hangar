@@ -2,6 +2,7 @@ mod import;
 mod locks;
 mod net;
 mod ops;
+mod pressure;
 mod runtime;
 mod store;
 use anyhow::{Context, Result, bail, ensure};
@@ -214,7 +215,8 @@ impl Api {
             ),
             Err(e) => {
                 eprintln!("request failed: {e:#}");
-                Response::from_string(e.to_string()).with_status_code(400)
+                let status = if e.is::<pressure::Busy>() { 503 } else { 400 };
+                Response::from_string(e.to_string()).with_status_code(status)
             }
         };
         let _ = req.respond(response);
@@ -244,6 +246,8 @@ fn main() -> Result<()> {
         store,
         sessions: Mutex::default(),
     });
+    let controller = api.clone();
+    std::thread::spawn(move || pressure::run(&controller.store));
     for _ in 0..16 {
         let server = server.clone();
         let api = api.clone();

@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, RwLock, Weak};
 #[derive(Default)]
 pub struct Locks {
     names: Mutex<HashMap<String, Weak<RwLock<()>>>>,
-    slots: Mutex<BTreeSet<u32>>,
+    slots: Mutex<HashMap<u32, u32>>,
 }
 
 impl Locks {
@@ -21,12 +21,7 @@ impl Locks {
             names.retain(|_, lock| lock.strong_count() > 0);
             keys.into_iter()
                 .map(|key| {
-                    let entry = names.entry(key.to_owned()).or_default();
-                    let lock = entry.upgrade().unwrap_or_else(|| {
-                        let lock = Arc::new(RwLock::new(()));
-                        *entry = Arc::downgrade(&lock);
-                        lock
-                    });
+                    let lock = Self::get(&mut names, key);
                     let shared = read == Some(key) && !writes.iter().any(|w| w == key);
                     (lock, shared)
                 })
@@ -46,23 +41,41 @@ impl Locks {
         result
     }
 
+    fn get(names: &mut HashMap<String, Weak<RwLock<()>>>, key: &str) -> Arc<RwLock<()>> {
+        let entry = names.entry(key.to_owned()).or_default();
+        entry.upgrade().unwrap_or_else(|| {
+            let lock = Arc::new(RwLock::new(()));
+            *entry = Arc::downgrade(&lock);
+            lock
+        })
+    }
+
+    pub fn try_write(&self, key: &str, f: impl FnOnce()) {
+        let lock = Self::get(&mut self.names.lock().unwrap(), key);
+        if let Ok(_guard) = lock.try_write() {
+            f()
+        }
+    }
+
     // Called with the catalog locked. Once committed, the object itself
     // reserves the slot. Failed launches hold it through network teardown.
-    pub fn reserve_slot(&self, db: &Catalog) -> Slot<'_> {
+    pub fn reserve_slot(&self, db: &Catalog, charge: u32) -> Slot<'_> {
         let active: BTreeSet<_> = db.objects.values().filter_map(|o| o.slot).collect();
         let mut pending = self.slots.lock().unwrap();
         let number = (0..)
-            .find(|n| !active.contains(n) && !pending.contains(n))
+            .find(|n| !active.contains(n) && !pending.contains_key(n))
             .unwrap();
-        pending.insert(number);
+        pending.insert(number, charge);
         Slot {
             number,
+            pending_mib: pending.values().copied().map(u64::from).sum(),
             locks: self,
         }
     }
 }
 pub struct Slot<'a> {
     pub number: u32,
+    pub pending_mib: u64,
     locks: &'a Locks,
 }
 impl Drop for Slot<'_> {
@@ -107,13 +120,26 @@ mod tests {
     }
 
     #[test]
+    fn pressure_skips_busy_instances() {
+        let locks = Locks::default();
+        let mut updated = false;
+        locks.with(&["team/paused".into()], None, || {
+            locks.try_write("team/paused", || panic!("snapshot still active"));
+            locks.try_write("team/free", || updated = true);
+        });
+        assert!(updated);
+    }
+
+    #[test]
     fn pending_slots_are_unique_and_rollback_releases_them() {
         let locks = Locks::default();
         let db = Catalog::default();
-        let first = locks.reserve_slot(&db);
-        let second = locks.reserve_slot(&db);
+        let first = locks.reserve_slot(&db, 512);
+        let second = locks.reserve_slot(&db, 512);
         assert_eq!((first.number, second.number), (0, 1));
+        assert_eq!(second.pending_mib, 1024);
         drop(first);
-        assert_eq!(locks.reserve_slot(&db).number, 0);
+        let reused = locks.reserve_slot(&db, 256);
+        assert_eq!((reused.number, reused.pending_mib), (0, 768));
     }
 }
