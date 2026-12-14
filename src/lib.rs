@@ -1,0 +1,182 @@
+use clap::{Subcommand, ValueEnum};
+use serde::{Deserialize, Serialize};
+pub mod catalog;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+pub enum Backend {
+    #[default]
+    Gvisor,
+    Firecracker,
+    CloudHypervisor,
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+pub enum Mode {
+    #[default]
+    Container,
+    System,
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+pub enum SnapshotMode {
+    #[default]
+    Disk,
+    MemoryDisk,
+}
+#[derive(Clone, Debug, Default, clap::Args, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Start {
+    pub name: Option<String>,
+    #[arg(long)]
+    pub image: Option<String>,
+    #[arg(long)]
+    pub backend: Option<Backend>,
+    #[arg(long)]
+    pub mode: Option<Mode>,
+    #[arg(long)]
+    pub disk: Option<String>,
+    #[arg(last = true)]
+    pub command: Vec<String>,
+}
+#[derive(Subcommand, Debug, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Action {
+    Whoami,
+    List,
+    /// Report host filesystem usage. Sync first for accurate measurements.
+    Usage {
+        #[arg(long)]
+        #[serde(default)]
+        sync: bool,
+    },
+    #[command(skip)]
+    CreateScope {
+        name: String,
+    },
+    #[command(skip)]
+    Join {
+        key: String,
+    },
+    #[command(skip)]
+    Key {
+        name: Option<String>,
+    },
+    #[command(skip)]
+    Default {
+        image: String,
+    },
+    #[command(skip)]
+    Images,
+    #[command(skip)]
+    Share {
+        image: String,
+        scope: String,
+    },
+    #[command(skip)]
+    Import {
+        source: String,
+        name: Option<String>,
+        public: Option<bool>,
+    },
+    Start(Start),
+    Inspect {
+        name: String,
+    },
+    Stop {
+        name: String,
+        #[arg(skip)]
+        expected_id: Option<String>,
+    },
+    Delete {
+        #[arg(required = true)]
+        names: Vec<String>,
+    },
+    Snapshot {
+        name: String,
+        snapshot: String,
+        #[arg(long, default_value = "disk")]
+        mode: SnapshotMode,
+    },
+    Restore {
+        snapshot: String,
+        #[arg(long)]
+        name: String,
+    },
+    #[command(skip)]
+    Open {
+        name: String,
+        launch_id: Option<String>,
+        command: Vec<String>,
+    },
+    #[command(skip)]
+    Exchange {
+        session: String,
+        input: Vec<u8>,
+        rows: u16,
+        cols: u16,
+    },
+    #[command(skip)]
+    Close {
+        session: String,
+    },
+}
+#[derive(Serialize, Deserialize, Default)]
+pub struct Frame {
+    pub input: Vec<u8>,
+    pub rows: u16,
+    pub cols: u16,
+}
+#[derive(Serialize, Deserialize, Default)]
+pub struct Output {
+    pub output: Vec<u8>,
+    pub exit: Option<i32>,
+}
+#[derive(Serialize, Deserialize, Default, Clone, Debug)]
+#[serde(default)]
+pub struct Workload {
+    pub args: Vec<String>,
+    pub env: Vec<String>,
+    pub cwd: String,
+    pub user: String,
+}
+#[derive(Serialize, Deserialize)]
+pub enum Guest {
+    Quiesce,
+    Boot(Workload, bool),
+    Ping,
+    Shell(Vec<String>),
+    Network(Vec<String>),
+    Sync,
+}
+
+pub fn send<T: Serialize>(s: &mut impl std::io::Write, v: &T) -> std::io::Result<()> {
+    let bytes = serde_json::to_vec(v)?;
+    s.write_all(&(bytes.len() as u32).to_be_bytes())?;
+    s.write_all(&bytes)
+}
+pub fn receive<T: serde::de::DeserializeOwned>(s: &mut impl std::io::Read) -> std::io::Result<T> {
+    let mut n = [0; 4];
+    s.read_exact(&mut n)?;
+    let n = u32::from_be_bytes(n) as usize;
+    if n > 1024 * 1024 {
+        return Err(std::io::Error::other("frame too large"));
+    }
+    let mut bytes = vec![0; n];
+    s.read_exact(&mut bytes)?;
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+#[cfg(feature = "http")]
+pub fn check_endpoint(endpoint: &str) -> anyhow::Result<()> {
+    let url = url::Url::parse(endpoint)?;
+    anyhow::ensure!(
+        url.username().is_empty()
+            && url.password().is_none()
+            && url.host().is_some()
+            && (url.scheme() == "https"
+                || (url.scheme() == "http" && url.host_str() == Some("127.0.0.1"))),
+        "use HTTPS or loopback"
+    );
+    Ok(())
+}

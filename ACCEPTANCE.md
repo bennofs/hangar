@@ -110,7 +110,7 @@ Invalid TOML or missing reflink support prevents startup.
   and restore to ready by backend and mode, plus physical bytes per copy.
   Compare launch p95 at idle, during launch bursts and under import load.
 
-## Proposed CLI example
+## CLI example
 
 After `pasiv login`, import Debian 13 as the public default image. The daemon
 downloads the image even when the client has no registry access.
@@ -141,18 +141,19 @@ pasiv image import copy.tar --name copy
 Choose a VM backend for a full system or a custom container command.
 
 ```sh
-pasiv start job --backend firecracker --mode container --image alpine -- sleep infinity
-pasiv start web --backend firecracker --mode system
+pasiv start job --backend firecracker --mode container --image alpine -- sleep 3600
+pasiv image import system.tar --name system  # includes systemd as /sbin/init
+pasiv start web --backend firecracker --mode system --image system
 pasiv snapshot web live --mode memory-disk
 pasiv restore live --name twin             # web keeps running
 pasiv snapshot web base --mode disk
 pasiv restore base --name fresh            # new boot
 pasiv stop web
-pasiv start helper --backend cloud-hypervisor --mode system --disk web:root
+pasiv start helper --backend cloud-hypervisor --mode system --image system --disk web:root
 pasiv exec helper                          # inspect the borrowed disk, then exit
 pasiv delete helper                        # releases web's disk
 pasiv start web                            # restart the existing VM
-pasiv delete job app twin fresh web
+pasiv delete job app twin fresh web live base
 ```
 
 Create a scope, then join and issue another key as a second user.

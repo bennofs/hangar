@@ -1,0 +1,404 @@
+use super::*;
+use net::Address;
+use std::collections::BTreeSet;
+
+fn idle(db: &Catalog, o: &Object) -> Result<()> {
+    ensure!(
+        o.slot.is_none()
+            && !db
+                .objects
+                .values()
+                .any(|b| b.borrowed.as_ref() == Some(&o.id)),
+        "disk in use"
+    );
+    Ok(())
+}
+fn describe(st: &Store, name: &str, o: &Object) -> Result<Value> {
+    let addr = o.slot.map(|n| Address::new(&st.config, n)).transpose()?;
+    Ok(json!({
+        "name":name, "id":o.id, "digest":o.digest, "backend":o.backend,
+        "mode":o.mode, "snapshot":o.snapshot, "running":o.slot.is_some(),
+        "ipv4":addr.as_ref().map(|a|&a.guest), "ipv6":addr.as_ref().map(|a|&a.ipv6),
+        "raw":o.backend!=Backend::Gvisor, "exposed":o.backend!=Backend::Gvisor
+    }))
+}
+fn new_id() -> String {
+    random()[..20].into()
+}
+fn slot(db: &Catalog) -> u32 {
+    let busy: BTreeSet<_> = db.objects.values().filter_map(|o| o.slot).collect();
+    (0..).find(|n| !busy.contains(n)).unwrap()
+}
+// Only fresh private copies receive a tier. No transition back from raw exists.
+fn mark_tier(d: &Path, backend: Backend) -> Result<()> {
+    File::create_new(d.join(if backend == Backend::Gvisor {
+        "trusted"
+    } else {
+        "raw"
+    }))?
+    .sync_all()?;
+    sync_dir(d)
+}
+fn copy_disk(st: &Store, from: &Path, o: &Object, memory: bool) -> Result<()> {
+    let d = st.obj(&o.id);
+    fs::create_dir(&d)?;
+    mark_tier(&d, o.backend)?;
+    if o.backend == Backend::Gvisor {
+        require_trusted(from)?;
+    }
+    clone_file(&from.join("disk"), &d.join("disk"))?;
+    if memory {
+        cmd(
+            "cp",
+            &[
+                "--reflink=always",
+                "-r",
+                path(&from.join("memory")),
+                path(&d.join("memory")),
+            ],
+        )?;
+    }
+    sync_dir(&d)?;
+    sync_dir(d.parent().unwrap())
+}
+fn launch(
+    st: &Store,
+    db: &mut Catalog,
+    a: &Access,
+    start: Start,
+    restore: Option<&str>,
+) -> Result<Value> {
+    let name = start.name.unwrap_or_else(|| new_id()[..10].into());
+    let key = a.path(&name)?;
+    let mut live = false;
+    let mut from = None;
+    let mut o = if let Some(source) = restore {
+        ensure!(!db.objects.contains_key(&key), "name taken");
+        let mut o = db
+            .objects
+            .get(&a.path(source)?)
+            .context("unknown snapshot")?
+            .clone();
+        live = o.snapshot.take().context("not a snapshot")? == SnapshotMode::MemoryDisk;
+        from = Some(st.obj(&o.id));
+        o.id = new_id();
+        o
+    } else if let Some(old) = db.objects.get(&key) {
+        ensure!(
+            old.snapshot.is_none()
+                && start.backend.is_none()
+                && start.mode.is_none()
+                && start.image.is_none()
+                && start.command.is_empty(),
+            "name taken"
+        );
+        idle(db, old)?;
+        old.clone()
+    } else {
+        let digest = db.resolve(a, start.image.as_deref())?;
+        from = Some(st.image(&digest));
+        Object {
+            id: new_id(),
+            digest,
+            backend: start.backend.unwrap_or_default(),
+            mode: start.mode.unwrap_or_default(),
+            command: start.command,
+            snapshot: None,
+            slot: None,
+            borrowed: None,
+        }
+    };
+    ensure!(
+        o.backend != Backend::Gvisor || o.mode == Mode::Container,
+        "system mode requires a VM"
+    );
+    if let Some(disk) = start.disk {
+        let other = db
+            .objects
+            .get(&a.path(disk.strip_suffix(":root").context("expected name:root")?)?)
+            .context("unknown disk")?;
+        ensure!(
+            o.backend != Backend::Gvisor
+                && other.backend != Backend::Gvisor
+                && other.snapshot.is_none()
+                && other.id != o.id,
+            "requires a different VM"
+        );
+        idle(db, other)?;
+        o.borrowed = Some(other.id.clone());
+    }
+    o.slot = Some(slot(db));
+    Address::new(&st.config, o.slot.unwrap())?.available()?;
+    let desc = describe(st, &name, &o)?;
+    let mut new = db.clone();
+    new.objects.insert(key, o.clone());
+    // Keep an undo copy until the new running state is durable.
+    let mut undo = Vec::new();
+    if from.is_none() {
+        undo.push(st.obj(&o.id));
+    }
+    if let Some(disk) = &o.borrowed {
+        undo.push(st.obj(disk));
+    }
+    let result = (|| -> Result<()> {
+        for dir in &undo {
+            clone_file(&dir.join("disk"), &dir.join("copying"))?;
+            fs::rename(dir.join("copying"), dir.join("undo"))?;
+            sync_dir(dir)?;
+        }
+        if let Some(d) = &from {
+            copy_disk(st, d, &o, live)?;
+        }
+        runtime::start(st, &o, live)?;
+        st.commit(db, new)
+    })();
+    if let Err(e) = result {
+        runtime::stop(st, &o)?;
+        for dir in &undo {
+            finish_copy(dir, false)?;
+        }
+        if from.is_some() && st.obj(&o.id).exists() {
+            fs::remove_dir_all(st.obj(&o.id))?;
+        }
+        return Err(e);
+    }
+    for dir in &undo {
+        finish_copy(dir, true)?;
+    }
+    Ok(desc)
+}
+fn finish_copy(dir: &Path, committed: bool) -> Result<()> {
+    let undo = dir.join("undo");
+    if undo.try_exists()? {
+        if committed {
+            fs::remove_file(undo)?;
+        } else {
+            fs::rename(undo, dir.join("disk"))?;
+        }
+        sync_dir(dir)?;
+    }
+    if dir.join("copying").try_exists()? {
+        fs::remove_file(dir.join("copying"))?;
+    }
+    Ok(())
+}
+fn take_snapshot(
+    st: &Store,
+    db: &mut Catalog,
+    a: &Access,
+    name: &str,
+    snap: &str,
+    mode: SnapshotMode,
+) -> Result<Value> {
+    let key = a.path(snap)?;
+    ensure!(!db.objects.contains_key(&key), "name taken");
+    let src = db
+        .objects
+        .get(&a.path(name)?)
+        .context("unknown instance")?
+        .clone();
+    ensure!(
+        src.snapshot.is_none() && src.borrowed.is_none(),
+        "cannot snapshot this object"
+    );
+    if src.slot.is_none() {
+        idle(db, &src)?;
+    }
+    let mut o = src.clone();
+    o.id = new_id();
+    o.snapshot = Some(mode);
+    o.slot = None;
+    let d = st.obj(&o.id);
+    fs::create_dir(&d)?;
+    let mut new = db.clone();
+    new.objects.insert(key, o.clone());
+    let result = (|| -> Result<()> {
+        mark_tier(&d, o.backend)?;
+        if o.backend != Backend::Gvisor {
+            File::create_new(d.join("exposed"))?.sync_all()?;
+        }
+        runtime::snapshot(st, &src, &d, mode == SnapshotMode::MemoryDisk)?;
+        sync_dir(&d)?;
+        sync_dir(d.parent().unwrap())?;
+        st.commit(db, new)
+    })();
+    if let Err(e) = result {
+        fs::remove_dir_all(d)?;
+        return Err(e);
+    }
+    describe(st, snap, &o)
+}
+pub fn recover(st: &Store) -> Result<()> {
+    import::clean(st)?;
+    let mut db = st.state.lock().unwrap();
+    let mut new = db.clone();
+    for o in db.objects.values() {
+        let d = st.obj(&o.id);
+        ensure!(d.join("disk").is_file(), "missing disk for {}", o.id);
+        if o.backend == Backend::Gvisor {
+            require_trusted(&d)?;
+        } else {
+            ensure!(
+                d.join("raw").try_exists()?
+                    && d.join("exposed").try_exists()?
+                    && !d.join("trusted").try_exists()?,
+                "missing raw history for {}",
+                o.id
+            );
+        }
+    }
+    for e in fs::read_dir(st.config.root.join("run"))? {
+        let d = e?.path();
+        if !d.join("record").try_exists()? {
+            fs::remove_dir_all(d)?;
+            continue;
+        }
+        let o: Object = load(&d.join("record"))?;
+        if new
+            .objects
+            .values()
+            .any(|v| v.id == o.id && v.slot == o.slot)
+            && runtime::healthy(st, &o)
+        {
+            continue;
+        }
+        runtime::stop(st, &o)?;
+    }
+    for o in db.objects.values() {
+        let committed = o.slot.is_some()
+            || db
+                .objects
+                .values()
+                .any(|b| b.borrowed.as_ref() == Some(&o.id));
+        finish_copy(&st.obj(&o.id), committed)?;
+        runtime::discard_snapshot_work(st, o)?;
+    }
+    for o in new.objects.values_mut() {
+        if !st.run(&o.id).exists() {
+            o.slot = None;
+            o.borrowed = None;
+        }
+    }
+    for e in fs::read_dir(st.config.root.join("objects"))? {
+        let d = e?.path();
+        if !new.objects.values().any(|o| st.obj(&o.id) == d) {
+            fs::remove_dir_all(d)?;
+        }
+    }
+    st.commit(&mut db, new)
+}
+pub fn execute(st: &Store, a: &Access, action: Action) -> Result<Value> {
+    let mut db = st.state.lock().unwrap();
+    let mut new = db.clone();
+    let out = match action {
+        Action::Whoami => return Ok(json!({"scope":a.scope,"user":a.user})),
+        Action::CreateScope { name } => {
+            new.create(a, &name)?;
+            json!({"scope":name})
+        }
+        Action::Key { name } => json!({"key":new.issue(a,name.as_deref())?}),
+        Action::Join { key } => json!({"scope":new.join(a.user.as_deref(),&key)?}),
+        Action::Default { image } => {
+            let d = db.resolve(a, Some(&image))?;
+            new.defaults.insert(a.scope.clone(), d.clone());
+            json!({"digest":d})
+        }
+        Action::Share { image, scope } => {
+            let target = db.auth(Some(a.user()?), None, Some(&scope))?;
+            let digest = db
+                .images
+                .get(&a.path(&image)?)
+                .context("unknown local image")?
+                .clone();
+            new.publish(&target, &image, digest.clone(), false)?;
+            json!({"digest":digest,"scope":scope})
+        }
+        Action::Images => {
+            return Ok(json!({"images":db.visible(a),"default":db.resolve(a,None).ok()}));
+        }
+        Action::Usage { sync } => {
+            drop(db);
+            if sync {
+                cmd("sync", &["-f", path(&st.config.root)])?;
+            }
+            return st.usage();
+        }
+        Action::Start(s) => return launch(st, &mut db, a, s, None),
+        Action::Restore { snapshot, name } => {
+            return launch(
+                st,
+                &mut db,
+                a,
+                Start {
+                    name: Some(name),
+                    ..Default::default()
+                },
+                Some(&snapshot),
+            );
+        }
+        Action::Snapshot {
+            name,
+            snapshot,
+            mode,
+        } => return take_snapshot(st, &mut db, a, &name, &snapshot, mode),
+        Action::Inspect { name } => {
+            return describe(
+                st,
+                &name,
+                db.objects
+                    .get(&a.path(&name)?)
+                    .context("unknown instance")?,
+            );
+        }
+        Action::List => {
+            return Ok(Value::Array(
+                db.objects
+                    .iter()
+                    .filter_map(|(k, o)| {
+                        k.strip_prefix(&format!("{}/", a.scope))
+                            .map(|n| describe(st, n, o))
+                    })
+                    .collect::<Result<_>>()?,
+            ));
+        }
+        Action::Stop { name, expected_id } => {
+            let o = new
+                .objects
+                .get_mut(&a.path(&name)?)
+                .context("unknown instance")?;
+            ensure!(o.snapshot.is_none(), "is a snapshot");
+            ensure!(expected_id.is_none_or(|id| id == o.id), "instance replaced");
+            runtime::stop(st, o)?;
+            o.slot = None;
+            o.borrowed = None;
+            describe(st, &name, o)?
+        }
+        Action::Delete { names } => {
+            let mut removed = vec![];
+            for name in names {
+                let o = new
+                    .objects
+                    .remove(&a.path(&name)?)
+                    .context("unknown instance")?;
+                ensure!(
+                    !db.objects
+                        .values()
+                        .any(|other| other.borrowed.as_ref() == Some(&o.id)),
+                    "disk borrowed"
+                );
+                removed.push(o);
+            }
+            for o in &removed {
+                runtime::stop(st, o)?;
+            }
+            st.commit(&mut db, new)?;
+            for o in removed {
+                fs::remove_dir_all(st.obj(&o.id))?;
+            }
+            return Ok(json!({"deleted":true}));
+        }
+        _ => bail!("unsupported request"),
+    };
+    st.commit(&mut db, new)?;
+    Ok(out)
+}

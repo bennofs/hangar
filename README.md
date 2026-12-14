@@ -1,0 +1,172 @@
+# pasiv
+
+A single-host Rust sandbox service for Linux. The CLI calls the same HTTP
+API that other clients can use. See [the acceptance contract](ACCEPTANCE.md).
+
+This is a development implementation. Use a disposable, dedicated host.
+The daemon has root privileges. It creates mounts, transient systemd units,
+network namespaces, routes and nftables rules. It has not had a production
+isolation review.
+
+## Build and run
+
+The tested host was Debian 13 on x86-64, with systemd, cgroup v2, KVM, a
+Btrfs store and an uncompressed ELF Linux cloud kernel. Install Rust,
+gcc, libc6-dev, busybox-static, cpio, xz-utils, kmod, curl, iproute2,
+nftables, e2fsprogs, util-linux, skopeo and umoci. Provide runsc with
+its matching sidecars, static Firecracker and static Cloud Hypervisor.
+The tested versions were runsc release-20261207.4, Firecracker 1.18.0
+and Cloud Hypervisor 55.0.
+
+```sh
+rustup target add x86_64-unknown-linux-musl
+cargo build --locked --release --bin pasiv --bin pasivd
+cargo build --locked --release --no-default-features --target x86_64-unknown-linux-musl --bin pasiv-guest
+sudo install -d /opt/pasiv
+sudo install target/release/pasiv target/release/pasivd /usr/local/bin/
+sudo install target/x86_64-unknown-linux-musl/release/pasiv-guest /opt/pasiv/
+scripts/initramfs.sh > /tmp/pasiv-initrd
+sudo install -m 644 /tmp/pasiv-initrd /opt/pasiv/initrd
+```
+
+The initramfs script packages the running kernel's VirtIO modules. Pass a
+kernel release as its first argument if the guest kernel differs. Install
+the matching uncompressed kernel at `/opt/pasiv/kernel`. The two VM
+backends use VirtIO block, network and vsock devices. The guest agent and
+static BusyBox are injected at image import under `/.pasiv`.
+
+Copy [pasiv.example.toml](pasiv.example.toml) to `/etc/pasiv.toml` and adjust
+the paths, OAuth endpoint, audience, disk budget and networks. Protect the
+configuration and binaries from writes by unprivileged users. Use a dedicated
+root-owned mode 0700 store on a filesystem with reflinks. Ordinary ext4 works
+inside the disk files. It cannot serve as the host store. The daemon checks
+reflinks at startup. Reserve enough **physical** space for writes, snapshots
+and imports. Monitor `pasiv usage` or use `pasiv usage --sync` to flush
+delayed allocation before sampling.
+
+Reserve the `pvs` interface prefix, the configured subnets and numeric VM
+UIDs and GIDs starting at 200000. Each guest uses a /30 and a /126 for
+its point-to-point links. Enable forwarding for both IP families on the
+router and allow forwarding to the uplink in the host firewall. The daemon
+leaves global forwarding settings alone. Its own nftables rules deny peer
+forwarding, filter guest source addresses and masquerade outbound traffic.
+
+```sh
+sudo /usr/local/bin/pasivd /etc/pasiv.toml
+```
+
+Run one daemon per host. The server binds to loopback. For remote clients
+put it behind a TLS reverse proxy with request timeouts and upload limits.
+Set `PASIV_URL` to the HTTPS origin. The daemon sends bearer tokens to the
+configured OAuth introspection endpoint. Provide the endpoint's authorization
+header through the daemon environment variable `PASIV_INTROSPECTION_AUTH`
+when required. The response must have an active token, a subject and the
+configured audience. The client accepts an existing OAuth access token
+through a hidden prompt or `PASIV_TOKEN`. Login stores a mode 0600 session in
+`~/.config/pasiv/session`. Set `PASIV_SESSION` for another profile.
+
+## Use
+
+```sh
+pasiv login
+pasiv image import debian:13 --name default
+pasiv launch
+pasiv start app
+pasiv exec app
+pasiv snapshot app live --mode memory-disk
+pasiv restore live --name copy
+pasiv snapshot app cold --mode disk
+pasiv restore cold --name fresh
+pasiv delete app copy fresh live cold
+```
+
+The launch shell stops its sandbox on exit or Ctrl-]. The name and disk
+survive. An exec shell leaves it running. Use `pasiv exec app -- /bin/id`
+for an explicit executable. Use a system image containing systemd as
+`/sbin/init` for `--mode system`. The stock Debian container image lacks
+systemd. Use `--backend firecracker` or `--backend cloud-hypervisor` for
+a VM. To borrow a stopped VM's root disk, pass `--disk owner:root` to a
+second VM. The owner cannot run until the borrower stops. Mount the disk
+inside the guest. Snapshots of borrowers with a secondary disk are rejected.
+
+Registry imports default to public. The daemon resolves approved registry,
+authentication and content hosts and pins the download worker to those
+addresses. Configure all required CDN hosts in `registry_hosts`. Extraction
+runs offline. One import runs at a time. Use `--private` to import in the
+active scope. Archive imports use the active scope. Export returns the
+immutable OCI archive, excluding the injected agent. An instance disk
+cannot be exported.
+
+```sh
+pasiv image export public/default > base.tar
+pasiv image import - --name mybase < base.tar
+pasiv image default mybase
+pasiv scope create team
+pasiv image share mybase team
+pasiv scope key team
+pasiv scope use team
+pasiv image default mybase
+pasiv scope use
+```
+
+Another client runs `pasiv scope join` and enters the key at the prompt.
+OAuth members can issue further keys. Key-only clients cannot. A new team
+pins the creator's current public default by digest. Private images require
+explicit sharing. A public name can be changed by any OAuth user, so pin a
+default before relying on its contents.
+
+## API
+
+Send JSON to `POST /v1` with `Authorization: Bearer …`. An OAuth user can
+select a joined scope with `X-Pasiv-Scope`. A key selects its own scope.
+The [request enum](src/lib.rs) defines operations. For example, a start
+request can be as short as `{"op":"start","name":"app"}`. Use
+`{"op":"snapshot","name":"app","snapshot":"base","mode":"disk"}` and
+`{"op":"restore","snapshot":"base","name":"copy"}` to branch.
+Send or receive archive bytes with `POST` or `GET` at `/v1/archive` using
+`X-Pasiv-Name`. Exec uses an authenticated session with length-prefixed
+frames over a guest Unix socket or vsock port 5050.
+
+## Verification
+
+`cargo test` exercises the unprivileged checks. Run `scripts/test-nat.sh`
+with sudo available for the isolated dual-stack router test. This uses
+temporary mount and network namespaces and a local echo server.
+
+Run the remaining tests against an **empty disposable scope**. They create
+and delete fixed names. Provide a Debian 13 default image, a Debian systemd
+image named `system` and a Python image named `nettest`. The examples below
+assume an existing OCI archive with systemd installed. To build this
+optional test fixture with Podman, run the following commands.
+
+```sh
+podman build -t pasiv-system -f scripts/system.Containerfile scripts
+podman save --format oci-archive -o system.tar pasiv-system
+```
+
+With the fixture ready, run the tests.
+
+```sh
+pasiv image import debian:13 --name default
+pasiv image import system.tar --name system
+pasiv image import python:3.13-slim --name nettest
+cargo test --test acceptance -- --ignored --skip benchmark --test-threads=1
+PASIV_RUNS=10 cargo test --test acceptance benchmark -- --ignored --test-threads=1 --nocapture
+```
+
+Use `PASIV_SEED` to replay the randomized choices. Scheduling still varies.
+See [local measurements](BENCHMARKS.md) for a sample. Benchmarks include
+CLI startup, OAuth and API latency. The guest readiness
+check is the agent's response after spawning the command or reaching
+systemd's `basic.target`. Applications may need their own readiness checks.
+
+## Operational limits
+
+Lifecycle mutations are serialized through a single catalog lock. This
+simplifies rollback and ownership checks but queues unrelated starts during
+long operations. Restore uses the original backend and compatible runtime
+versions. Close interactive sessions before live snapshots. Restoring open
+network connections is unsupported. Recovery reconciles runtime records and
+staged disks on daemon startup. There is no continuous runtime supervisor,
+distributed state or automatic image garbage collection. Keep the store,
+kernel and runtime configuration stable across restarts.
