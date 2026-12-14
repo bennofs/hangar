@@ -11,8 +11,15 @@
    when systemd is still running. Its name and disk survive until deletion.
    `pasiv start` uses the same defaults without attaching. Deletion frees
    owned resources and leaves borrowed disks intact.
+   New instances default to 8 GiB and one CPU. Launch, start and disk
+   restore accept RAM and CPU overrides within host policy. Restarts retain
+   them. Reject live resizing and changes on memory restore. Both VMs
+   negotiate free-page reporting.
 2. **Storage.** Large sparse ext4 disks use reflinks to share unchanged
-   blocks and isolate writes. Operators see actual host usage.
+   blocks and isolate writes. Operators see actual host usage. On each
+   backend, write and sync 64 MiB of random data to the root filesystem.
+   Delete it without taking a snapshot. Host usage must rise and then fall
+   by at least 48 MiB each while the sandbox stays running.
 3. **Disk attachment.** Attach a stopped VM's disk to another VM as a
    secondary disk. Writes survive detachment and return to the owner.
    Only one VM may use it at a time. gVisor mounts trusted images only.

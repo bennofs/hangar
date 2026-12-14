@@ -542,3 +542,105 @@ fn benchmark_contention() {
         );
     }
 }
+
+#[test]
+#[ignore]
+fn rootfs_discard_returns_host_space() {
+    let used = || {
+        json(&["usage", "--sync"])["host_used_bytes"]
+            .as_i64()
+            .unwrap()
+    };
+    for backend in BACKENDS {
+        ok(&[
+            "start",
+            "trim",
+            "--backend",
+            backend,
+            "--",
+            "/bin/sleep",
+            "600",
+        ]);
+        let before = used();
+        shell(
+            "trim",
+            "dd if=/dev/urandom of=/root/blob bs=1M count=64 2>/dev/null; sync",
+        );
+        let written = used();
+        shell("trim", "rm /root/blob; sync");
+        // ext4 can finish issuing discards after sync returns.
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        let mut after = used();
+        while written - after < 48 << 20 && Instant::now() < deadline {
+            thread::sleep(std::time::Duration::from_millis(100));
+            after = used();
+        }
+        eprintln!("{backend} host bytes {before} -> {written} -> {after}");
+        ok(&["delete", "trim"]);
+        // Allow for journal and CoW metadata on the dedicated test store.
+        assert!(
+            written - before >= 48 << 20 && written - after >= 48 << 20,
+            "{backend} failed to allocate or reclaim the file"
+        );
+    }
+}
+
+#[test]
+#[ignore]
+fn resource_limits() {
+    for backend in BACKENDS {
+        let start = json(&[
+            "start",
+            "sized",
+            "--backend",
+            backend,
+            "--memory",
+            "512M",
+            "--cpus",
+            "2",
+            "--",
+            "/bin/sleep",
+            "600",
+        ]);
+        assert_eq!(start["memory_mib"], 512);
+        assert_eq!(start["cpus"], 2);
+        if backend != "gvisor" {
+            // Virtio feature bit 5 is VIRTIO_BALLOON_F_REPORTING.
+            shell(
+                "sized",
+                r#"test "$(grep -c ^processor /proc/cpuinfo)" = 2
+                grep -q '^.....1' /sys/bus/virtio/drivers/virtio_balloon/virtio*/features
+                grep -q ' / ext4 .*discard' /proc/mounts"#,
+            );
+        }
+        assert!(!run(&["start", "sized", "--cpus", "1"]).status.success());
+        ok(&["snapshot", "sized", "ram", "--mode", "memory-disk"]);
+        ok(&["snapshot", "sized", "disk"]);
+        ok(&["stop", "sized"]);
+        for (flag, value) in [("--cpus", "1"), ("--memory", "1G")] {
+            assert!(
+                !run(&["restore", "ram", "--name", "copy", flag, value])
+                    .status
+                    .success()
+            );
+        }
+        let restored = json(&["restore", "ram", "--name", "copy"]);
+        assert_eq!(restored["cpus"], 2);
+        assert_eq!(restored["memory_mib"], 512);
+        ok(&["delete", "copy"]);
+        for mut args in [
+            vec!["start", "sized"],
+            vec!["restore", "disk", "--name", "copy"],
+        ] {
+            args.extend(["--cpus", "1", "--memory", "1G"]);
+            let resized = json(&args);
+            assert_eq!(resized["cpus"], 1);
+            assert_eq!(resized["memory_mib"], 1024);
+        }
+        ok(&["stop", "sized"]);
+        let restarted = json(&["start", "sized"]);
+        assert_eq!(restarted["memory_mib"], 1024);
+        assert_eq!(restarted["cpus"], 1);
+        ok(&["delete", "sized", "copy", "ram", "disk"]);
+    }
+}

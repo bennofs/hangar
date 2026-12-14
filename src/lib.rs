@@ -24,6 +24,19 @@ pub enum SnapshotMode {
     Disk,
     MemoryDisk,
 }
+fn parse_memory(value: &str) -> Result<u32, String> {
+    let value = value.to_ascii_uppercase();
+    let (number, scale) = match value.strip_suffix('G') {
+        Some(n) => (n, 1024),
+        None => (value.strip_suffix('M').unwrap_or(&value), 1),
+    };
+    number
+        .parse::<u32>()
+        .ok()
+        .and_then(|n| n.checked_mul(scale))
+        .ok_or_else(|| "expected whole MiB or GiB, e.g. 512M or 2G".into())
+}
+
 #[derive(Clone, Debug, Default, clap::Args, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Start {
@@ -36,6 +49,12 @@ pub struct Start {
     pub mode: Option<Mode>,
     #[arg(long)]
     pub disk: Option<String>,
+    /// RAM in MiB, or use M/G suffixes (e.g. 512M, 2G).
+    #[arg(long = "memory", value_parser = parse_memory)]
+    pub memory_mib: Option<u32>,
+    /// Whole CPUs.
+    #[arg(long)]
+    pub cpus: Option<u32>,
     #[arg(last = true)]
     pub command: Vec<String>,
 }
@@ -102,6 +121,12 @@ pub enum Action {
         snapshot: String,
         #[arg(long)]
         name: String,
+        /// RAM in MiB, or use M/G suffixes (e.g. 512M, 2G).
+        #[arg(long = "memory", value_parser = parse_memory)]
+        memory_mib: Option<u32>,
+        /// Whole CPUs.
+        #[arg(long)]
+        cpus: Option<u32>,
     },
     #[command(skip)]
     Open {

@@ -32,7 +32,9 @@ sudo install -m 644 /tmp/pasiv-initrd /opt/pasiv/initrd
 The initramfs script packages the running kernel's VirtIO modules. Pass a
 kernel release as its first argument if the guest kernel differs. Install
 the matching uncompressed kernel at `/opt/pasiv/kernel`. The two VM
-backends use VirtIO block, network and vsock devices. The guest agent and
+backends use VirtIO block, network, balloon and vsock devices. Rebuild
+the initramfs when upgrading. Enable `CONFIG_PAGE_REPORTING=y` and
+`CONFIG_VIRTIO_BALLOON=y` or `m` in the guest kernel. The guest agent and
 static BusyBox are injected at image import under `/.pasiv`.
 
 Copy [pasiv.example.toml](pasiv.example.toml) to `/etc/pasiv.toml` and adjust
@@ -71,12 +73,12 @@ through a hidden prompt or `PASIV_TOKEN`. Login stores a mode 0600 session in
 pasiv login
 pasiv image import debian:13 --name default
 pasiv launch
-pasiv start app
+pasiv start app --memory 2G --cpus 2
 pasiv exec app
 pasiv snapshot app live --mode memory-disk
 pasiv restore live --name copy
 pasiv snapshot app cold --mode disk
-pasiv restore cold --name fresh
+pasiv restore cold --name fresh --memory 4G --cpus 4
 pasiv delete app copy fresh live cold
 ```
 
@@ -88,6 +90,32 @@ systemd. Use `--backend firecracker` or `--backend cloud-hypervisor` for
 a VM. To borrow a stopped VM's root disk, pass `--disk owner:root` to a
 second VM. The owner cannot run until the borrower stops. Mount the disk
 inside the guest. Snapshots of borrowers with a secondary disk are rejected.
+
+### Resource limits
+
+`launch`, `start` and `restore` accept `--memory` (whole MiB, or M/G suffix)
+and `--cpus` (whole CPUs). The API uses numeric `memory_mib` and `cpus`.
+New instances default to 8192 MiB and one CPU. The example allows up to
+32 GiB and eight CPUs. Omitting `max_memory_mib` or `max_cpus` caps that
+resource at its configured default. Minimums are 128 MiB and one CPU.
+
+Stop an instance before resizing it. For example, run `pasiv stop app`
+then `pasiv start app --memory 4G`. Unspecified values carry over from
+the instance or snapshot. Memory snapshots require the original sizes.
+During the first upgrade, keep the old `memory_mib` value until the daemon
+has recorded it for existing objects, then change the default as needed.
+
+VMs get the requested vCPU count and guest RAM. Both VMMs enable free-page
+reporting with a zero-size balloon. Guests can still use their full RAM
+at once. Budget for peak usage and VMM overhead. gVisor uses a CPU quota
+and a memory cgroup limit including runtime overhead. Its virtual
+`/proc` may report host capacity.
+
+Root filesystems use ext4 online discard. Both VM backends pass discard
+to sparse raw files. Deleting a file releases unshared blocks asynchronously.
+Snapshots and reflink copies can keep shared blocks allocated.
+
+### Images
 
 Registry imports default to public. The daemon resolves approved registry,
 authentication and content hosts and pins the download worker to those

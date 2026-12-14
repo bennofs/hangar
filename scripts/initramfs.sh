@@ -15,7 +15,7 @@ set -e
 /bin/busybox mount -t proc proc /proc
 /bin/busybox mount -t sysfs sysfs /sys
 INIT
-for m in virtio_mmio virtio_pci virtio_blk virtio_net vmw_vsock_virtio_transport; do
+for m in virtio_mmio virtio_pci virtio_blk virtio_balloon virtio_net vmw_vsock_virtio_transport; do
  modprobe -S "${1:-$(uname -r)}" --show-depends "$m"
 done | awk '$1=="insmod" && !seen[$2]++ {print $2}' | while read -r src; do
  name=$(basename "$src" .xz)
@@ -28,7 +28,7 @@ done | awk '$1=="insmod" && !seen[$2]++ {print $2}' | while read -r src; do
 done
 cat >>init <<'INIT'
 while [ ! -b /dev/vda ]; do /bin/busybox sleep 0.02; done
-/bin/busybox mount -t ext4 /dev/vda /new
+/bin/busybox mount -t ext4 -o discard /dev/vda /new
 /bin/busybox umount /sys
 /bin/busybox umount /proc
 /bin/busybox umount /dev

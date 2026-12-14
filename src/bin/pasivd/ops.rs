@@ -15,7 +15,7 @@ fn idle(db: &Catalog, o: &Object) -> Result<()> {
 fn describe(st: &Store, name: &str, o: &Object) -> Result<Value> {
     let addr = o.slot.map(|n| Address::new(&st.config, n)).transpose()?;
     Ok(json!({
-        "name":name, "id":o.id, "digest":o.digest, "backend":o.backend,
+        "name":name, "id":o.id, "cpus":o.cpus, "memory_mib":o.memory_mib, "digest":o.digest, "backend":o.backend,
         "mode":o.mode, "snapshot":o.snapshot, "running":o.slot.is_some(),
         "ipv4":addr.as_ref().map(|a|&a.guest), "ipv6":addr.as_ref().map(|a|&a.ipv6),
         "raw":o.backend!=Backend::Gvisor, "exposed":o.backend!=Backend::Gvisor
@@ -96,6 +96,8 @@ fn launch(st: &Store, a: &Access, start: Start, restore: Option<&str>) -> Result
                 id: new_id(),
                 digest,
                 backend: start.backend.unwrap_or_default(),
+                memory_mib: st.config.memory_mib,
+                cpus: st.config.cpus,
                 mode: start.mode.unwrap_or_default(),
                 command: start.command,
                 snapshot: None,
@@ -103,6 +105,15 @@ fn launch(st: &Store, a: &Access, start: Start, restore: Option<&str>) -> Result
                 borrowed: None,
             }
         };
+        let memory = start.memory_mib.unwrap_or(o.memory_mib);
+        let cpus = start.cpus.unwrap_or(o.cpus);
+        ensure!(
+            !live || (memory == o.memory_mib && cpus == o.cpus),
+            "memory snapshots require the original RAM and CPU count"
+        );
+        st.config.check_resources(memory, cpus)?;
+        o.memory_mib = memory;
+        o.cpus = cpus;
         ensure!(
             o.backend != Backend::Gvisor || o.mode == Mode::Container,
             "system mode requires a VM"
@@ -346,12 +357,19 @@ pub fn recover(st: &Store) -> Result<()> {
 pub fn execute(st: &Store, a: &Access, action: Action) -> Result<Value> {
     let action = match action {
         Action::Start(s) => return launch(st, a, s, None),
-        Action::Restore { snapshot, name } => {
+        Action::Restore {
+            snapshot,
+            name,
+            memory_mib,
+            cpus,
+        } => {
             return launch(
                 st,
                 a,
                 Start {
                     name: Some(name),
+                    memory_mib,
+                    cpus,
                     ..Default::default()
                 },
                 Some(&snapshot),

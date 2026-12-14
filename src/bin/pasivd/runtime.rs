@@ -69,7 +69,9 @@ fn runsc(st: &Store, o: &Object, argv: &[&str]) -> Result<String> {
             "--remain-after-exit",
             &format!("--unit=pasiv-{}", o.id),
             "-p",
-            &format!("MemoryMax={}M", st.config.memory_mib + 128),
+            &format!("MemoryMax={}M", o.memory_mib),
+            "-p",
+            &format!("CPUQuota={}00%", o.cpus),
             "-p",
             "TasksMax=512",
             "-p",
@@ -107,7 +109,7 @@ fn gvisor(st: &Store, o: &Object, a: &Address, restore: bool) -> Result<()> {
                 {"type":"network","path":format!("/run/netns/{}",a.host)},
                 {"type":"mount"},{"type":"pid"},{"type":"ipc"},{"type":"uts"}
             ],
-            "resources":{"memory":{"limit":u64::from(st.config.memory_mib)<<20}}
+            "resources":{"cpu":{"quota":u64::from(o.cpus)*100000,"period":100000},"memory":{"limit":u64::from(o.memory_mib)<<20}}
         },
         "mounts":[
             {"destination":"/proc","type":"proc","source":"proc"},
@@ -203,14 +205,11 @@ fn vm(st: &Store, o: &Object, a: &Address, restore: bool) -> Result<()> {
         "PrivateTmp=yes",
         "MountAPIVFS=yes",
         "SupplementaryGroups=kvm",
-        "TasksMax=64",
     ] {
         prop(s.into())
     }
-    prop(format!(
-        "MemoryMax={}M",
-        u64::from(cfg.memory_mib) * 3 + 256
-    ));
+    prop(format!("MemoryMax={}M", u64::from(o.memory_mib) * 3 + 256));
+    prop(format!("TasksMax={}", u64::from(o.cpus) + 64));
     prop(format!("User={uid}"));
     prop(format!("Group={uid}"));
     prop(format!("RootDirectory={}", path(&run.join("jail"))));
@@ -239,15 +238,22 @@ fn vm(st: &Store, o: &Object, a: &Address, restore: bool) -> Result<()> {
     let boot = "console=ttyS0 reboot=k panic=1 quiet root=/dev/vda rw init=/.pasiv/agent net.ifnames=0 pci=off";
     if fc && !restore {
         let mut drives = vec![
-            json!({"drive_id":"root","path_on_host":"/disk","is_root_device":true,"is_read_only":false}),
+            json!({"drive_id":"root","path_on_host":"/disk","is_root_device":true,"is_read_only":false,"io_engine":"Sync","discard":true}),
         ];
         if o.borrowed.is_some() {
-            drives.push(json!({"drive_id":"extra","path_on_host":"/extra","is_root_device":false,"is_read_only":false}));
+            drives.push(json!({"drive_id":"extra","path_on_host":"/extra","is_root_device":false,"is_read_only":false,"io_engine":"Sync","discard":true}));
         }
         save(
             &run,
             "fc.json",
-            &json!({"boot-source":{"kernel_image_path":"/kernel","initrd_path":"/initrd","boot_args":boot},"drives":drives,"machine-config":{"vcpu_count":1,"mem_size_mib":cfg.memory_mib},"network-interfaces":[{"iface_id":"eth0","host_dev_name":a.host,"guest_mac":"06:00:00:00:00:02"}],"vsock":{"guest_cid":3,"uds_path":"/io/vsock"}}),
+            &json!({
+                "boot-source":{"kernel_image_path":"/kernel","initrd_path":"/initrd","boot_args":boot},
+                "drives":drives,
+                "balloon":{"amount_mib":0,"deflate_on_oom":false,"free_page_reporting":true},
+                "machine-config":{"vcpu_count":o.cpus,"mem_size_mib":o.memory_mib},
+                "network-interfaces":[{"iface_id":"eth0","host_dev_name":a.host,"guest_mac":"06:00:00:00:00:02"}],
+                "vsock":{"guest_cid":3,"uds_path":"/io/vsock"}
+            }),
         )?;
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(run.join("fc.json"), fs::Permissions::from_mode(0o644))?;
@@ -287,18 +293,20 @@ fn vm(st: &Store, o: &Object, a: &Address, restore: bool) -> Result<()> {
             "--cmdline".into(),
             boot.replace("pci=off", ""),
             "--memory".into(),
-            format!("size={}M", cfg.memory_mib),
+            format!("size={}M", o.memory_mib),
             "--cpus".into(),
-            "boot=1".into(),
+            format!("boot={}", o.cpus),
+            "--balloon".into(),
+            "size=0,free_page_reporting=on".into(),
             "--net".into(),
             format!("tap={},mac=06:00:00:00:00:02", a.host),
             "--vsock".into(),
             "cid=3,socket=/io/vsock".into(),
             "--disk".into(),
-            "path=/disk,image_type=raw".into(),
+            "path=/disk,image_type=raw,sparse=on".into(),
         ]);
         if o.borrowed.is_some() {
-            args.push("path=/extra,image_type=raw".into())
+            args.push("path=/extra,image_type=raw,sparse=on".into())
         }
     }
     cmd(

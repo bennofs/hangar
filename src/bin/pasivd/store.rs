@@ -19,10 +19,37 @@ pub struct Config {
     pub firecracker: PathBuf,
     pub cloud_hypervisor: PathBuf,
     pub disk_gib: u32,
+    #[serde(default = "default_memory")]
     pub memory_mib: u32,
+    #[serde(default = "default_cpus")]
+    pub cpus: u32,
+    pub max_memory_mib: Option<u32>,
+    pub max_cpus: Option<u32>,
     pub registries: Vec<String>,
     pub registry_hosts: Vec<String>,
     pub import_mib: u32,
+}
+fn default_memory() -> u32 {
+    8192
+}
+fn default_cpus() -> u32 {
+    1
+}
+
+impl Config {
+    pub fn check_resources(&self, memory_mib: u32, cpus: u32) -> Result<()> {
+        let max_memory = self.max_memory_mib.unwrap_or(self.memory_mib);
+        let max_cpus = self.max_cpus.unwrap_or(self.cpus);
+        ensure!(
+            (128..=max_memory).contains(&memory_mib),
+            "memory must be 128..={max_memory} MiB"
+        );
+        ensure!(
+            (1..=max_cpus).contains(&cpus),
+            "CPU count must be 1..={max_cpus}"
+        );
+        Ok(())
+    }
 }
 pub fn cmd(p: &str, args: &[&str]) -> Result<String> {
     let output = Command::new(p)
@@ -85,9 +112,10 @@ impl Store {
             "invalid storage directory"
         );
         ensure!(
-            config.disk_gib > 0 && config.import_mib > 0 && config.memory_mib >= 128,
+            config.disk_gib > 0 && config.import_mib > 0,
             "invalid resource settings"
         );
+        config.check_resources(config.memory_mib, config.cpus)?;
         fs::create_dir_all(root)?;
         ensure!(
             root.canonicalize()? == *root
@@ -112,7 +140,7 @@ impl Store {
             fs::create_dir_all(root.join(d))?
         }
         let catalog = root.join("catalog");
-        let db = if catalog.try_exists()? {
+        let mut db = if catalog.try_exists()? {
             load(&catalog)?
         } else {
             for dir in ["objects", "images", "run"] {
@@ -123,6 +151,18 @@ impl Store {
             }
             Catalog::default()
         };
+        // Old catalogs used a single daemon-wide RAM size and one vCPU.
+        let mut migrated = false;
+        for o in db.objects.values_mut() {
+            if o.memory_mib == 0 && o.cpus == 0 {
+                o.memory_mib = config.memory_mib;
+                o.cpus = 1;
+                migrated = true;
+            }
+        }
+        if migrated {
+            save(root, "catalog", &db)?;
+        }
         Ok(Self {
             config,
             state: Mutex::new(db),
@@ -186,7 +226,7 @@ pub fn mount(dir: &Path, target: &Path) -> Result<()> {
             "-t",
             "ext4",
             "-o",
-            "loop,nosuid,nodev,noatime",
+            "loop,nosuid,nodev,noatime,discard",
             path(&dir.join("disk")),
             path(target),
         ],
@@ -219,6 +259,27 @@ pub fn umount(target: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn resource_defaults_and_bounds() -> Result<()> {
+        let example = include_str!("../../../pasiv.example.toml");
+        let cfg: Config = toml::from_str(example)?;
+        assert_eq!((cfg.memory_mib, cfg.cpus), (8192, 1));
+        cfg.check_resources(32768, 8)?;
+        for (memory, cpus) in [(127, 1), (8192, 0), (32769, 1), (512, 9)] {
+            assert!(cfg.check_resources(memory, cpus).is_err());
+        }
+        let minimal = example
+            .lines()
+            .filter(|l| !l.contains("memory_mib") && !l.contains("cpus"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let cfg: Config = toml::from_str(&minimal)?;
+        assert_eq!((cfg.memory_mib, cfg.cpus), (8192, 1));
+        assert!(cfg.check_resources(8193, 1).is_err());
+        assert!(cfg.check_resources(8192, 2).is_err());
+        Ok(())
+    }
+
     #[test]
     fn mount_requires_positive_trust_and_no_exposure() -> Result<()> {
         let tmp = tempfile::tempdir()?;
@@ -256,6 +317,8 @@ mod tests {
                     id: id.into(),
                     digest: "fixture".into(),
                     backend: Backend::Gvisor,
+                    memory_mib: 512,
+                    cpus: 1,
                     mode: Mode::Container,
                     command: vec![],
                     snapshot: None,

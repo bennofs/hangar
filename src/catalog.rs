@@ -36,6 +36,10 @@ pub struct Object {
     pub id: String,
     pub digest: String,
     pub backend: Backend,
+    #[serde(default)]
+    pub memory_mib: u32,
+    #[serde(default)]
+    pub cpus: u32,
     pub mode: Mode,
     pub command: Vec<String>,
     pub snapshot: Option<SnapshotMode>,
