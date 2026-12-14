@@ -70,6 +70,7 @@ pub fn clone_file(from: &Path, to: &Path) -> Result<()> {
 pub struct Store {
     pub config: Config,
     pub state: Mutex<Catalog>,
+    pub locks: locks::Locks,
     _lock: File,
 }
 impl Store {
@@ -125,6 +126,7 @@ impl Store {
         Ok(Self {
             config,
             state: Mutex::new(db),
+            locks: locks::Locks::default(),
             _lock: lock,
         })
     }
@@ -139,6 +141,14 @@ impl Store {
     }
     pub fn run(&self, id: &str) -> PathBuf {
         self.config.root.join("run").join(id)
+    }
+    // Merge only the reserved objects into the latest catalog. Other operations
+    // may have committed between validation and completion of backend work.
+    pub fn update(&self, edit: impl FnOnce(&mut Catalog)) -> Result<()> {
+        let mut db = self.state.lock().unwrap();
+        let mut next = db.clone();
+        edit(&mut next);
+        self.commit(&mut db, next)
     }
     pub fn commit(&self, db: &mut Catalog, new: Catalog) -> Result<()> {
         save(&self.config.root, "catalog", &new)?;
@@ -221,6 +231,88 @@ mod tests {
         File::create_new(d.join("exposed"))?;
         fs::remove_file(d.join("raw"))?;
         assert!(require_trusted(d).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_stalled_snapshot_does_not_block_an_unrelated_delete() -> Result<()> {
+        use std::{os::unix::net::UnixListener, sync::mpsc, thread, time::Duration};
+        let tmp = tempfile::tempdir()?;
+        let mut config: Config = toml::from_str(include_str!("../../../pasiv.example.toml"))?;
+        config.root = tmp.path().into();
+        let st = Store {
+            config,
+            state: Mutex::default(),
+            locks: locks::Locks::default(),
+            _lock: tempfile::tempfile()?,
+        };
+        let a = Access::personal("alice");
+        let b = Access::personal("bob");
+        for (access, id, slot) in [(&a, "source", Some(0)), (&b, "unrelated", None)] {
+            fs::create_dir_all(st.obj(id))?;
+            st.state.lock().unwrap().objects.insert(
+                access.path("same-name")?,
+                Object {
+                    id: id.into(),
+                    digest: "fixture".into(),
+                    backend: Backend::Gvisor,
+                    mode: Mode::Container,
+                    command: vec![],
+                    snapshot: None,
+                    slot,
+                    borrowed: None,
+                },
+            );
+        }
+        let io = st.run("source").join("io");
+        fs::create_dir_all(&io)?;
+        let listener = UnixListener::bind(io.join("guest"))?;
+        let (tx, rx) = mpsc::channel();
+        thread::scope(|s| -> Result<()> {
+            let snapshot = s.spawn(|| {
+                ops::execute(
+                    &st,
+                    &a,
+                    Action::Snapshot {
+                        name: "same-name".into(),
+                        snapshot: "pending".into(),
+                        mode: SnapshotMode::Disk,
+                    },
+                )
+            });
+            // Wait for the real snapshot path to request guest sync. Withhold
+            // the reply until Bob has durably deleted his own instance.
+            let mut poll = libc::pollfd {
+                fd: listener.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            ensure!(
+                unsafe { libc::poll(&mut poll, 1, 2000) } > 0,
+                "snapshot never reached guest"
+            );
+            let (mut guest, _) = listener.accept()?;
+            guest.set_read_timeout(Some(Duration::from_secs(2)))?;
+            assert!(matches!(receive::<Guest>(&mut guest)?, Guest::Sync));
+            s.spawn(|| {
+                tx.send(ops::execute(
+                    &st,
+                    &b,
+                    Action::Delete {
+                        names: vec!["same-name".into()],
+                    },
+                ))
+                .unwrap()
+            });
+            rx.recv_timeout(Duration::from_secs(2))??;
+            send(&mut guest, &false)?;
+            assert!(snapshot.join().unwrap().is_err());
+            Ok(())
+        })?;
+        let db: Catalog = load(&tmp.path().join("catalog"))?;
+        assert_eq!(db.objects.len(), 1);
+        assert_eq!(db.objects[&a.path("same-name")?].id, "source");
+        assert_eq!(fs::read_dir(tmp.path().join("objects"))?.count(), 1);
         Ok(())
     }
 }

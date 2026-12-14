@@ -1,4 +1,5 @@
 mod import;
+mod locks;
 mod net;
 mod ops;
 mod runtime;
@@ -112,23 +113,28 @@ impl Api {
                 command,
                 launch_id,
             } => {
-                let mut s = {
-                    let db = st.state.lock().unwrap();
-                    let o = db
+                let key = a.path(&name)?;
+                let s = st.locks.with(&[], Some(&key), || -> Result<_> {
+                    let o = st
+                        .state
+                        .lock()
+                        .unwrap()
                         .objects
-                        .get(&a.path(&name)?)
+                        .get(&key)
+                        .cloned()
                         .context("unknown instance")?;
                     ensure!(
                         launch_id.as_ref().is_none_or(|id| id == &o.id),
                         "instance replaced"
                     );
-                    runtime::channel(st, o)?
-                };
-                send(&mut s, &Guest::Shell(command))?;
-                ensure!(
-                    receive::<bool>(&mut s).context("guest shell unavailable")?,
-                    "exec failed"
-                );
+                    let mut s = runtime::channel(st, &o)?;
+                    send(&mut s, &Guest::Shell(command))?;
+                    ensure!(
+                        receive::<bool>(&mut s).context("guest shell unavailable")?,
+                        "exec failed"
+                    );
+                    Ok(s)
+                })?;
                 let id = random();
                 let mut sessions = self.sessions.lock().unwrap();
                 ensure!(sessions.len() < 256, "session limit");

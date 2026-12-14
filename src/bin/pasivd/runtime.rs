@@ -37,11 +37,11 @@ fn call(store: &Store, o: &Object, req: &Guest) -> Result<()> {
     ensure!(receive::<bool>(&mut s)?, "guest rejected request");
     Ok(())
 }
-fn wait(mut f: impl FnMut() -> Result<()>) -> Result<()> {
+fn wait<T>(mut f: impl FnMut() -> Result<T>) -> Result<T> {
     let start = Instant::now();
     loop {
         match f() {
-            Ok(()) => return Ok(()),
+            Ok(value) => return Ok(value),
             Err(e) if start.elapsed() > Duration::from_secs(12) => return Err(e),
             Err(_) => sleep(Duration::from_millis(40)),
         }
@@ -354,13 +354,11 @@ pub fn start(st: &Store, o: &Object, restore: bool) -> Result<()> {
         if !o.command.is_empty() {
             w.args = o.command.clone();
         }
-        if o.backend == Gvisor {
-            wait(|| {
-                ensure!(run.join("io/guest").exists(), "guest socket unavailable");
-                Ok(())
-            })?;
-        }
-        call(st, o, &Guest::Boot(w, o.mode == Mode::System))?;
+        // A bound Unix socket can be visible before listen(). Retry only
+        // connection establishment, never the non-idempotent boot command.
+        let mut stream = wait(|| channel(st, o))?;
+        send(&mut stream, &Guest::Boot(w, o.mode == Mode::System))?;
+        ensure!(receive::<bool>(&mut stream)?, "guest rejected boot");
     }
     wait(|| call(st, o, &Guest::Ping))
 }

@@ -17,8 +17,15 @@ host filesystem usage after a start, measured after sync.
 | Cloud Hypervisor | Memory + disk | 632 / 694 | 1264 / 1395 | 1045 / 1161 | 40 KiB |
 
 gVisor launch p95 was 281 ms idle, 531 ms with a competing launch and
-318 ms during an archive import. Lifecycle operations currently queue
-behind a single lock. Imports run outside it until publication.
+318 ms during an archive import. These measurements predate concurrent
+lifecycle operations.
+
+In a separate five-run comparison, gVisor start p95 with a competing
+launch went from 462 ms with the global lock to 379 ms with scoped locks.
+Idle p95 went from 252 ms to 253 ms. The original run hit a guest socket
+connection refusal during import. After adding connection retries during
+startup, p95 during import was 571 ms. There is no paired baseline for
+that phase.
 
 At five samples the nearest-rank p95 is the slowest observation. These
 are smoke measurements. Use a dedicated store and a longer run before

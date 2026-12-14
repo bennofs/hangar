@@ -85,6 +85,8 @@ Invalid TOML or missing reflink support prevents startup.
     - With spare capacity, run multiple launches from one image and multiple
       restores from one snapshot in parallel. All succeed with distinct IDs,
       addresses and independent writes.
+    - Hold a snapshot open. An unrelated launch must finish before the
+      snapshot is released. Its result survives a failed snapshot.
     - Take overlapping snapshots in both modes while the guest atomically
       replaces a numbered, checksummed file. Both snapshots must restore to
       one complete version valid during that snapshot's request.

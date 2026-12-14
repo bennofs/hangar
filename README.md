@@ -162,9 +162,16 @@ systemd's `basic.target`. Applications may need their own readiness checks.
 
 ## Operational limits
 
-Lifecycle mutations are serialized through a single catalog lock. This
-simplifies rollback and ownership checks but queues unrelated starts during
-long operations. Restore uses the original backend and compatible runtime
+Independent launches, snapshots, restores and deletes can run concurrently.
+Conflicting operations on the same scoped name or borrowed disk wait for
+each other. Restores can share a snapshot. Catalog publication still
+serializes writes and syncs the entire catalog to disk.
+
+`import_mib` caps the temporary filesystem for each image import. Allow
+space for downloaded layers and unpacked files to coexist. The example
+sets 2048 MiB (2 GiB) per import.
+
+Restore uses the original backend and compatible runtime
 versions. Close interactive sessions before live snapshots. Restoring open
 network connections is unsupported. Recovery reconciles runtime records and
 staged disks on daemon startup. There is no continuous runtime supervisor,
