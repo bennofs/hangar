@@ -6,6 +6,10 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 pub fn channel(store: &Store, o: &Object) -> Result<UnixStream> {
+    open_channel(store, o, Duration::from_secs(5))
+}
+
+fn open_channel(store: &Store, o: &Object, timeout: Duration) -> Result<UnixStream> {
     ensure!(o.slot.is_some(), "instance stopped");
     let vm = o.backend != Gvisor;
     let mut s =
@@ -14,12 +18,14 @@ pub fn channel(store: &Store, o: &Object) -> Result<UnixStream> {
                 .run(&o.id)
                 .join(if vm { "io/vsock" } else { "io/guest" }),
         )?;
-    s.set_read_timeout(Some(Duration::from_secs(5)))?;
-    s.set_write_timeout(Some(Duration::from_secs(5)))?;
+    s.set_read_timeout(Some(timeout))?;
+    s.set_write_timeout(Some(timeout))?;
     if vm {
         s.write_all(b"CONNECT 5050\n")?;
+        let started = Instant::now();
         let mut header = vec![];
         for _ in 0..64 {
+            ensure!(started.elapsed() < timeout, "vsock handshake timed out");
             let mut b = [0];
             s.read_exact(&mut b)?;
             if b[0] == 10 {
@@ -204,6 +210,38 @@ fn request(
     }
     args.push(&url);
     cmd("curl", &args)
+}
+
+pub fn memory_psi(st: &Store, o: &Object) -> Option<MemoryPsi> {
+    if o.backend == Gvisor {
+        let text = fs::read_to_string(memory_high(o).with_file_name("memory.pressure")).ok()?;
+        return MemoryPsi::parse(&text);
+    }
+    let mut s = open_channel(st, o, Duration::from_millis(100)).ok()?;
+    send(&mut s, &Guest::MemoryPressure).ok()?;
+    // The guest is untrusted. Bound both the response length and elapsed time.
+    let mut frame = [0u8; 128];
+    let start = Instant::now();
+    let mut n = 0;
+    while start.elapsed() < Duration::from_millis(100) {
+        let count = s.read(&mut frame[n..]).ok()?;
+        if count == 0 {
+            return None;
+        }
+        n += count;
+        if n >= 4 {
+            let len = u32::from_be_bytes(frame[..4].try_into().ok()?) as usize;
+            if len > frame.len() - 4 {
+                return None;
+            }
+            if n >= len + 4 {
+                return serde_json::from_slice::<MemoryPsi>(&frame[4..4 + len])
+                    .ok()?
+                    .validated();
+            }
+        }
+    }
+    None
 }
 
 fn memory_high(o: &Object) -> PathBuf {

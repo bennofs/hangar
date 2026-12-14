@@ -329,6 +329,7 @@ mod tests {
                     backend: Backend::Gvisor,
                     memory_mib: 512,
                     memory_target_mib: None,
+                    memory_psi: None,
                     cpus: 1,
                     mode: Mode::Container,
                     command: vec![],

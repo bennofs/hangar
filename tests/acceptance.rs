@@ -639,6 +639,16 @@ fn resource_limits() {
         ]);
         assert_eq!(start["memory_mib"], 512);
         assert_eq!(start["cpus"], 2);
+        let deadline = Instant::now() + std::time::Duration::from_secs(6);
+        loop {
+            let psi = &json(&["inspect", "sized"])["memory_psi"];
+            if let (Some(some), Some(full)) = (psi["some"].as_f64(), psi["full"].as_f64()) {
+                assert!(0.0 <= full && full <= some && some <= 100.0);
+                break;
+            }
+            assert!(Instant::now() < deadline, "missing {backend} PSI");
+            thread::sleep(std::time::Duration::from_millis(200));
+        }
         if backend != "gvisor" {
             // Virtio feature bit 5 is VIRTIO_BALLOON_F_REPORTING.
             shell(

@@ -134,10 +134,29 @@ backend is unreachable. The target does not measure physical usage.
   threshold or 5% PSI `full`, reclaim accelerates and new starts and
   restores are rejected with HTTP 503.
   Without PSI the daemon uses available memory alone.
-- Targets move by 1/16 of configured RAM per pass (at least 16 MiB), four
-  times faster during critical pressure. They recover gradually once PSI
-  subsides and available RAM exceeds the critical threshold by 15 percentage
-  points. Busy instances are skipped until a later pass.
+- Recovery starts once PSI subsides and available RAM exceeds the critical
+  threshold by 15 percentage points. Busy instances wait for a later pass.
+
+The controller samples each VM agent's `/proc/pressure/memory` and each
+gVisor unit's `memory.pressure` every two seconds between passes. Inspect
+`memory_psi.some` and `memory_psi.full` for ten-second stall percentages.
+The field is null for missing or invalid readings and after six seconds
+without a fresh sample. Those guests follow the normal host policy.
+
+A normal step is 1/16 of configured RAM, at least 16 MiB. Guests with
+`some` at least 5% or `full` at least 1% give up a quarter step during
+reclaim and recover first, up to two steps at a time. Critical host
+pressure takes four steps from everyone, regardless of guest reports.
+
+Between reclaim and recovery, the controller can shift up to 128 MiB of
+target RAM every five seconds from a guest below 1% `some` and 0.2% `full`
+to a high-pressure guest. It checks available host space for the entire
+grant and respects both instances' limits. A target change does not
+guarantee that a workload benefits.
+
+VM readings require PSI in the guest kernel and the updated
+`pasiv-guest` embedded at image import. Existing disks and cached images
+keep their original agent. Importing the same OCI digest reuses its disk.
 
 Ballooning is cooperative. A burst of allocations or an unresponsive guest
 can exhaust memory before reclaim completes. Keep headroom for the host.
@@ -190,7 +209,8 @@ temporary mount and network namespaces and a local echo server.
 
 Run the remaining tests against an **empty disposable scope**. They create
 and delete fixed names. Provide a Debian 13 default image, a Debian systemd
-image named `system` and a Python image named `nettest`. The examples below
+image named `system` and a Python image named `nettest`. The resource test
+requires PSI on host and guest and the current agent. The examples below
 assume an existing OCI archive with systemd installed. To build this
 optional test fixture with Podman, run the following commands.
 

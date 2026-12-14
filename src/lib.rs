@@ -165,8 +165,39 @@ pub struct Workload {
     pub cwd: String,
     pub user: String,
 }
+/// Linux memory PSI averages over the last ten seconds, in percent.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemoryPsi {
+    pub some: f64,
+    pub full: f64,
+}
+
+impl MemoryPsi {
+    pub fn parse(text: &str) -> Option<Self> {
+        let avg = |prefix| {
+            text.lines()
+                .find_map(|line| line.strip_prefix(prefix))?
+                .split_whitespace()
+                .next()?
+                .parse()
+                .ok()
+        };
+        Self {
+            some: avg("some avg10=")?,
+            full: avg("full avg10=")?,
+        }
+        .validated()
+    }
+
+    pub fn validated(self) -> Option<Self> {
+        (self.full >= 0.0 && self.full <= self.some && self.some <= 100.0).then_some(self)
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 pub enum Guest {
+    MemoryPressure,
     Quiesce,
     Boot(Workload, bool),
     Ping,

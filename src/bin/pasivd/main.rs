@@ -246,6 +246,8 @@ fn main() -> Result<()> {
         store,
         sessions: Mutex::default(),
     });
+    let sampler = api.clone();
+    std::thread::spawn(move || pressure::sample_guests(&sampler.store));
     let controller = api.clone();
     std::thread::spawn(move || pressure::run(&controller.store));
     for _ in 0..16 {

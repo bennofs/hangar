@@ -16,6 +16,7 @@ fn describe(st: &Store, name: &str, o: &Object) -> Result<Value> {
     let addr = o.slot.map(|n| Address::new(&st.config, n)).transpose()?;
     Ok(json!({
         "name":name, "id":o.id, "digest":o.digest, "backend":o.backend,
+        "memory_psi":pressure::recent(o.memory_psi),
         "cpus":o.cpus, "memory_mib":o.memory_mib, "memory_target_mib":o.memory_target_mib,
         "mode":o.mode, "snapshot":o.snapshot, "running":o.slot.is_some(),
         "ipv4":addr.as_ref().map(|a|&a.guest), "ipv6":addr.as_ref().map(|a|&a.ipv6),
@@ -99,6 +100,7 @@ fn launch(st: &Store, a: &Access, start: Start, restore: Option<&str>) -> Result
                 backend: start.backend.unwrap_or_default(),
                 memory_mib: st.config.memory_mib,
                 memory_target_mib: None,
+                memory_psi: None,
                 cpus: st.config.cpus,
                 mode: start.mode.unwrap_or_default(),
                 command: start.command,
@@ -221,6 +223,7 @@ fn take_snapshot(
         o.snapshot = Some(mode);
         o.slot = None;
         o.memory_target_mib = None;
+        o.memory_psi = None;
         let d = st.obj(&o.id);
         fs::create_dir(&d)?;
 
@@ -260,6 +263,7 @@ fn stop(st: &Store, a: &Access, name: &str, expected_id: Option<String>) -> Resu
         runtime::stop(st, &o)?;
         o.slot = None;
         o.memory_target_mib = None;
+        o.memory_psi = None;
         o.borrowed = None;
         st.update(|next| {
             next.objects.insert(key.clone(), o.clone());
@@ -352,6 +356,7 @@ pub fn recover(st: &Store) -> Result<()> {
         if !st.run(&o.id).exists() {
             o.slot = None;
             o.memory_target_mib = None;
+            o.memory_psi = None;
             o.borrowed = None;
         }
     }

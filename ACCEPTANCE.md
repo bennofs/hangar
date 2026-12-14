@@ -113,7 +113,10 @@ Invalid TOML or missing reflink support prevents startup.
     reclaim memory while workloads stay responsive and data survives.
     Snapshot and restore under pressure. An unresponsive VM must not
     block other guests from reclaiming or bypass critical launch admission.
-    Relieve pressure and verify targets return to their configured limits.
+    Under moderate pressure, reclaim less from a stalled guest than an
+    equally sized idle one. With steady host headroom, shift target RAM
+    toward the stalled guest. Ignore stale readings and enforce guest floors
+    and caps. Relieve pressure and verify targets return to configured limits.
 
 ## Additional checks
 

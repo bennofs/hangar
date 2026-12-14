@@ -170,6 +170,12 @@ fn serve(mut l: UnixListener) -> Result<()> {
                 }
                 l = UnixListener::bind(p)?;
             }
+            Guest::MemoryPressure => {
+                let psi = fs::read_to_string("/proc/pressure/memory")
+                    .ok()
+                    .and_then(|text| MemoryPsi::parse(&text));
+                let _ = send(&mut s, &psi);
+            }
             Guest::Ping => {
                 let _ = send(&mut s, &true);
             }

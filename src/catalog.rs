@@ -41,6 +41,8 @@ pub struct Object {
     // Runtime feedback only. Recover the actual device setting after restart.
     #[serde(skip)]
     pub memory_target_mib: Option<u32>,
+    #[serde(skip)]
+    pub memory_psi: Option<(std::time::Instant, MemoryPsi)>,
     #[serde(default)]
     pub cpus: u32,
     pub mode: Mode,
