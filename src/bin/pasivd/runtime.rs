@@ -76,8 +76,42 @@ fn runsc(st: &Store, o: &Object, argv: &[&str]) -> Result<String> {
             "TasksMax=512",
             "-p",
             "TimeoutStartSec=30",
-        ])
-        .arg(&st.config.runsc);
+        ]);
+        // runsc sets up namespaces and packet sockets before dropping privileges.
+        // RestrictSUIDSGID causes ENOSYS opening checkpoints on systemd 257.
+        for property in [
+            "NoNewPrivileges=yes",
+            "ProtectSystem=strict",
+            "ProtectHome=read-only",
+            "PrivateTmp=yes",
+            "PrivateIPC=yes",
+            "PrivateDevices=yes",
+            "ProtectProc=invisible",
+            "ProtectKernelTunables=yes",
+            "ProtectKernelModules=yes",
+            "ProtectKernelLogs=yes",
+            "ProtectControlGroups=yes",
+            "ProtectClock=yes",
+            "LockPersonality=yes",
+            "RestrictRealtime=yes",
+            "CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_FOWNER \
+             CAP_FSETID CAP_KILL CAP_SETGID CAP_SETUID CAP_SETPCAP CAP_NET_BIND_SERVICE \
+             CAP_NET_ADMIN CAP_NET_RAW CAP_SYS_CHROOT CAP_SYS_PTRACE CAP_SYS_ADMIN \
+             CAP_SYS_RESOURCE CAP_MKNOD CAP_SETFCAP",
+            // Hide the catalog and other instances. The bundle includes the
+            // writable root mount, guest socket directory and runsc state.
+            &format!("TemporaryFileSystem={}:ro", path(&st.config.root)),
+            &format!("BindPaths={}", path(&st.run(&o.id))),
+        ] {
+            c.args(["-p", property]);
+        }
+        if argv[0] == "restore" {
+            c.arg("-p").arg(format!(
+                "BindReadOnlyPaths={}",
+                path(&st.obj(&o.id).join("memory"))
+            ));
+        }
+        c.arg(&st.config.runsc);
         c
     } else {
         std::process::Command::new(&st.config.runsc)

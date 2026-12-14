@@ -48,6 +48,35 @@ fn race(a: &[&str], b: &[&str]) -> (Output, Output) {
     })
 }
 
+fn check_runsc_unit(instance: &Value) {
+    let unit = format!("pasiv-{}.service", instance["id"].as_str().unwrap());
+    let output = Command::new("systemctl")
+        .args([
+            "show",
+            &unit,
+            "-p",
+            "NoNewPrivileges,ProtectSystem,PrivateDevices,TemporaryFileSystem",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{unit}: {output:?}");
+    let properties = String::from_utf8(output.stdout).unwrap();
+    for expected in [
+        "NoNewPrivileges=yes",
+        "ProtectSystem=strict",
+        "PrivateDevices=yes",
+    ] {
+        assert!(
+            properties.lines().any(|line| line == expected),
+            "{unit}: {properties}"
+        );
+    }
+    assert!(
+        properties.contains("TemporaryFileSystem=/"),
+        "{unit}: {properties}"
+    );
+}
+
 #[test]
 #[ignore]
 fn lifecycle_and_branches() {
@@ -72,6 +101,9 @@ fn lifecycle_and_branches() {
               done"#,
         ]);
         assert_eq!(source["raw"], backend != "gvisor");
+        if backend == "gvisor" {
+            check_runsc_unit(&source);
+        }
         shell("source", "echo before >/root/value; sync");
         let challenge = |name| {
             shell(
@@ -97,6 +129,9 @@ fn lifecycle_and_branches() {
         assert!(x.status.success() && y.status.success(), "{x:?} {y:?}");
         let a = json(&["inspect", "x"]);
         let b = json(&["inspect", "y"]);
+        if backend == "gvisor" {
+            check_runsc_unit(&a);
+        }
         for k in ["id", "ipv4", "ipv6"] {
             assert_ne!(a[k], b[k]);
             assert_ne!(a[k], source[k]);
