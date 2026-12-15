@@ -91,7 +91,34 @@ fn init() -> Result<i32> {
         Ok(fd)
     }
 }
-fn identity(host: String, net: [String; 4]) -> Result<()> {
+fn ip_command(args: &str) -> Result<String> {
+    let output = Command::new("/run/busybox")
+        .arg("ip")
+        .args(args.split_whitespace())
+        .output()?;
+    ensure!(
+        output.status.success(),
+        "ip {args}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(String::from_utf8(output.stdout)?)
+}
+
+fn routes(gateways: Option<[String; 2]>) -> Result<()> {
+    for (i, family) in ["-4", "-6"].iter().enumerate() {
+        if let Some(gw) = &gateways {
+            ip_command(&format!("{family} route replace default via {}", gw[i]))?;
+        } else if ip_command(&format!("{family} route show"))?
+            .lines()
+            .any(|r| r.starts_with("default "))
+        {
+            ip_command(&format!("{family} route del default"))?;
+        }
+    }
+    Ok(())
+}
+
+fn identity(host: String, net: [String; 4], online: bool) -> Result<()> {
     unsafe {
         cvt(libc::sethostname(host.as_ptr().cast(), host.len()))?;
     }
@@ -111,18 +138,10 @@ fn identity(host: String, net: [String; 4]) -> Result<()> {
         "addr flush dev eth0".into(),
         format!("addr add {ip}/30 dev eth0"),
         format!("-6 addr add {ip6}/64 dev eth0"),
-        format!("route replace default via {gw}"),
-        format!("-6 route replace default via {gw6}"),
     ] {
-        ensure!(
-            Command::new("/run/busybox")
-                .arg("ip")
-                .args(args.split_whitespace())
-                .status()?
-                .success(),
-            "ip {args}"
-        );
+        ip_command(&args)?;
     }
+    routes(online.then_some([gw, gw6]))?;
     let _ = fs::create_dir_all("/etc");
     if !std::path::Path::new("/etc/resolv.conf").exists() {
         let _ = fs::write("/etc/resolv.conf", "nameserver 1.1.1.1\n");
@@ -274,8 +293,12 @@ fn run(job: Job, mut r: BufReader<UnixStream>, w: Output) -> Result<i32> {
 fn serve(s: UnixStream) -> Result<()> {
     let mut r = BufReader::new(s.try_clone()?);
     let code = match recv(&mut r)? {
-        Guest::Identity(h, n) => {
-            identity(h, n)?;
+        Guest::Identity(h, n, online) => {
+            identity(h, n, online)?;
+            0
+        }
+        Guest::Routes(gateways) => {
+            routes(gateways)?;
             0
         }
         Guest::Sync => {

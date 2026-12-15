@@ -179,11 +179,11 @@ start_firmware() {
   jq -e '.uefi and .running and .detached and (.effective_online | not) and .backend == "CloudHypervisor"' <<<"$info" >/dev/null
   addr=$(jq -r '.addresses[0]' <<<"$info")
   prefix=$(jq -r .ipv6_prefix <<<"$info")
-  # Probe from the VM router while the external link is offline.
+  # The guest can reach its local router without a default route.
   eventually ip netns exec "$ns" curl --noproxy '*' -fs --max-time 1 "http://$addr/" -o "$tmp/routes"
   grep -F "$addr/30" "$tmp/routes"
   grep -F "${prefix%::/64}:" "$tmp/routes" | grep '/64 scope global'
-  grep -F 'default via fe80:' "$tmp/routes"
+  deny grep '^default' "$tmp/routes"
   addr6=$(awk '/inet6 .*scope global/ {split($2,a,"/"); print a[1]; exit}' "$tmp/routes")
   ip netns exec "$ns" ping -6 -c 1 -W 3 "$addr6"
   printf '%s\n' "$id" >"$PASIV_RUN/firmware-id"
@@ -241,10 +241,19 @@ start_backend() {
 }
 
 check_offline() {
-  local backend=$1 original=original-$1 status
+  local backend=$1 original=original-$1 status routes family
   section "$backend – network policy, exec and broker recovery"
   p network "$original" online
   p inspect "$original" | jq -e '.effective_online==false' >/dev/null
+  for family in -4 -6; do
+    routes=$(p exec "$original" busybox ip "$family" route show)
+    deny grep '^default' <<<"$routes"
+  done
+  # Neighbor discovery works even though echo and forwarding remain blocked.
+  local gw6
+  gw6=$(p inspect "$original" | jq -r '.addresses[3]')
+  deny p exec "$original" busybox ping -6 -c 1 -W 1 "$gw6"
+  p exec "$original" busybox ip -6 neigh show | grep -F "$gw6 " | grep 'lladdr'
   printf 'stream' | p exec "$original" cat | grep -qx stream
   status=0
   p exec "$original" sh -c 'exit 37' || status=$?
@@ -360,7 +369,15 @@ start_job systemd_checks
 start_job oci_checks
 join_jobs
 
+section "TCP and UDP tunnels"
+deny p --scope team tunnel original-firecracker 5353 --udp --stdio </dev/null
+printf 'GET / HTTP/1.0\r\n\r\n' | p tunnel firmware 80 --stdio | grep '/30 scope global'
+p inspect firmware | jq -e '.effective_online == false' >/dev/null
+setpriv --reuid "$PASIV_LOCAL_UID" --regid "$PASIV_LOCAL_UID" --clear-groups \
+  timeout 30 python3 - "$bin" original-firecracker <"$(dirname "$0")/tunnel.py"
+
 p scope network offline
+printf 'GET / HTTP/1.0\r\n\r\n' | p tunnel original-firecracker 8080 --stdio | grep tunnel-ok
 start_job check_offline firecracker
 start_job check_offline cloud-hypervisor
 join_jobs

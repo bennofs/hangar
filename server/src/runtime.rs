@@ -191,7 +191,7 @@ pub fn stop(v: &Vm) -> Result<()> {
     ensure!(pid(v)? == 0, "VMM still running");
     network::remove(v)
 }
-pub fn boot(v: &mut Vm, state: Option<&Path>) -> Result<()> {
+pub fn boot(v: &mut Vm, state: Option<&Path>, online: bool) -> Result<()> {
     ensure!(pid(v)? == 0, "already running");
     let jail = v.dir().join("jail");
     if jail.exists() {
@@ -297,7 +297,7 @@ pub fn boot(v: &mut Vm, state: Option<&Path>) -> Result<()> {
     for d in disks.iter().chain([&jail.join("save")]) {
         std::os::unix::fs::chown(d, Some(v.uid), Some(v.uid))?;
     }
-    network::tap(v)?;
+    network::tap(v, online)?;
     if state.is_some() {
         let mounts = fs::read_to_string(format!("/proc/{}/mountinfo", pid(v)?))?;
         ensure!(
@@ -333,7 +333,7 @@ pub fn boot(v: &mut Vm, state: Option<&Path>) -> Result<()> {
         loop {
             match guest(
                 v,
-                Guest::Identity(format!("p-{}", &v.id[..12]), network::addresses(v)),
+                Guest::Identity(format!("p-{}", &v.id[..12]), network::addresses(v), online),
             ) {
                 Ok(_) => break,
                 Err(e) if start.elapsed() > Duration::from_secs(10) => return Err(e),

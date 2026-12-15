@@ -27,7 +27,6 @@ in pkgs.runCommand "pasiv-uefi.raw" {
   for mod in /mods/*; do insmod "$mod"; done
   ip link set eth0 up
   udhcpc -i eth0 -s /lease
-  while ! ip -6 route show | grep -q '^default'; do sleep .05; done
   while ! ip -6 addr show dev eth0 | grep 'scope global' | grep -qv tentative; do sleep .05; done
   { ip addr show dev eth0; ip route; ip -6 route; } >/www/index.html
   exec httpd -f -h /www
@@ -37,7 +36,8 @@ in pkgs.runCommand "pasiv-uefi.raw" {
   case "$1" in
     bound|renew)
       ip addr add "$ip/$mask" dev eth0
-      ip route replace default via "$router"
+      ip route del default 2>/dev/null || :
+      if [ -n "$router" ]; then ip route replace default via "$router"; fi
       ;;
   esac
   SCRIPT

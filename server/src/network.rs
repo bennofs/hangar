@@ -6,6 +6,39 @@ fn ip(args: &[&str]) -> Result<()> {
     run(Command::new("ip").args(args))?;
     Ok(())
 }
+// Only replies to broker-marked connections may reach host sockets.
+const TUNNEL_MARK: u32 = 0x70617369;
+
+pub fn tunnel(v: &Vm, port: u16, udp: bool) -> Result<socket2::Socket> {
+    use socket2::{Domain, Socket, Type};
+    let kind = if udp { Type::DGRAM } else { Type::STREAM };
+    // UEFI guests have a router namespace. Connect from their on-link
+    // gateway so replies never require a default route.
+    let socket = if v.uefi {
+        use std::os::fd::AsRawFd;
+        let ns = File::open(Path::new("/run/netns").join(v.iface()))?;
+        thread::Builder::new()
+            .spawn(move || -> Result<Socket> {
+                unsafe {
+                    cvt(libc::setns(ns.as_raw_fd(), libc::CLONE_NEWNET))?;
+                }
+                let socket = Socket::new(Domain::IPV4, kind, None)?;
+                socket.bind_device(Some(b"tap0"))?;
+                Ok(socket)
+            })?
+            .join()
+            .unwrap()?
+    } else {
+        let socket = Socket::new(Domain::IPV4, kind, None)?;
+        socket.bind_device(Some(v.iface().as_bytes()))?;
+        socket.set_mark(TUNNEL_MARK)?;
+        socket
+    };
+    let address = std::net::SocketAddrV4::new(addresses(v)[0].parse()?, port);
+    socket.connect_timeout(&address.into(), Duration::from_secs(5))?;
+    Ok(socket)
+}
+
 pub fn addresses(v: &Vm) -> [String; 4] {
     slot_addresses(v.slot)
 }
@@ -23,24 +56,49 @@ fn slot_addresses(slot: u32) -> [String; 4] {
     [a(2), a(1), b(2), b(1)]
 }
 // A single nft batch applies an entire scope transition to both directions.
-// Empty chains drop all Ethernet frames, including ARP and neighbor discovery.
 pub fn gates<'a>(links: impl IntoIterator<Item = (&'a Vm, bool)>) -> Result<()> {
-    set_gates(links.into_iter().map(|(v, up)| (v.iface(), up)))
-}
-fn set_gates(links: impl IntoIterator<Item = (String, bool)>) -> Result<()> {
     let mut rules = String::new();
-    for (h, up) in links {
+    for (v, online) in links {
+        let h = v.iface();
+        rules.push_str(&format!(
+            "flush chain netdev {h} rx\nflush chain netdev {h} tx\n"
+        ));
+        if online {
+            rules.push_str(&open_gates(&h));
+            continue;
+        }
+        let [guest, gateway, ..] = addresses(v);
+        let [host, peer] = if v.uefi {
+            transit(v.slot)
+        } else {
+            [gateway, guest.clone()]
+        };
+        rules.push_str(&format!(
+            r#"add rule netdev {h} tx arp saddr ip {host} arp daddr ip {peer} accept
+add rule netdev {h} rx arp saddr ip {peer} arp daddr ip {host} accept
+"#
+        ));
+        let subnet = prefix(v.slot);
         for chain in ["rx", "tx"] {
-            rules.push_str(&format!("flush chain netdev {h} {chain}\n"));
-            if up {
-                rules.push_str(&format!("add rule netdev {h} {chain} accept\n"));
-            }
+            rules.push_str(&format!(
+                "add rule netdev {h} {chain} ip6 daddr {{ fe80::/10, ff02::/16, {subnet} }} ip6 hoplimit 255 icmpv6 type {{ nd-neighbor-solicit, nd-neighbor-advert }} accept\n"
+            ));
+        }
+        // Ingress precedes conntrack. The input chain requires a marked reply.
+        if !v.uefi {
+            rules.push_str(&format!(
+                r#"add rule netdev {h} tx ip saddr {host} ip daddr {guest} meta mark {TUNNEL_MARK} accept
+add rule netdev {h} rx ip saddr {guest} ip daddr {host} ip protocol {{ tcp, udp }} accept
+"#));
         }
     }
     if !rules.is_empty() {
         apply(&rules)?;
     }
     Ok(())
+}
+fn open_gates(h: &str) -> String {
+    format!("add rule netdev {h} rx accept\nadd rule netdev {h} tx accept\n")
 }
 pub fn remove(v: &Vm) -> Result<()> {
     remove_link(v.iface())
@@ -90,9 +148,14 @@ fn prepare_link(h: String, slot: u32, routed: bool) -> Result<()> {
  chain tx {{ type filter hook egress device "{h}" priority -500; policy drop; }}
  }}
  table inet {h} {{
+ chain output {{
+ type filter hook output priority -100; policy accept;
+ oifname "{h}" ip daddr {a} meta mark {TUNNEL_MARK} ct mark set {TUNNEL_MARK}
+ }}
  chain input {{
  type filter hook input priority -100; policy accept;
  iifname "{h}" icmpv6 type {{ nd-neighbor-solicit, nd-neighbor-advert }} accept
+ iifname "{h}" ip saddr {a} ct direction reply ct mark {TUNNEL_MARK} accept
  iifname "{h}" drop
  }}
  chain forward {{
@@ -130,7 +193,7 @@ fn apply(rules: &str) -> Result<()> {
     ensure!(child.wait()?.success(), "network policy failed");
     Ok(())
 }
-pub fn tap(v: &Vm) -> Result<()> {
+pub fn tap(v: &Vm, online: bool) -> Result<()> {
     let h = v.iface();
     let ns = |a: &[&str]| ip(&[&["-n", h.as_str()][..], a].concat());
     ns(&[
@@ -144,7 +207,7 @@ pub fn tap(v: &Vm) -> Result<()> {
         &v.uid.to_string(),
     ])?;
     if v.uefi {
-        return router(v);
+        return router(v, online);
     }
     ns(&["link", "add", "br0", "type", "bridge"])?;
     for d in ["tap0", "uplink"] {
@@ -180,14 +243,14 @@ pub fn prepare_fetch(id: &str, slot: u32) -> Result<String> {
     ns(&["link", "set", "uplink", "up"])?;
     ns(&["route", "add", "default", "via", &g])?;
     ns(&["-6", "route", "add", "default", "via", &l])?;
-    set_gates([(h.clone(), true)])?;
+    apply(&open_gates(&h))?;
     Ok(h)
 }
 
-fn router(v: &Vm) -> Result<()> {
+fn router(v: &Vm, online: bool) -> Result<()> {
     let h = v.iface();
     let ns = |args: &[&str]| ip(&[&["-n", &h][..], args].concat());
-    let [a, g, _, l] = addresses(v);
+    let [_, g, _, l] = addresses(v);
     let [host, peer] = transit(v.slot);
     ip(&[
         "netns",
@@ -217,6 +280,27 @@ fn router(v: &Vm) -> Result<()> {
     ])?;
     ns(&["link", "set", "tap0", "up"])?;
 
+    advertise(v, online)
+}
+
+pub fn routes(v: &Vm, online: bool) -> Result<()> {
+    if v.uefi {
+        run(Command::new("systemctl").args(["stop", &format!("pasiv-dhcp-{}.service", v.id)]))?;
+        return advertise(v, online);
+    }
+    let [_, gw, _, gw6] = addresses(v);
+    runtime::guest(v, Guest::Routes(online.then_some([gw, gw6])))?;
+    Ok(())
+}
+
+fn advertise(v: &Vm, online: bool) -> Result<()> {
+    let [a, g, ..] = addresses(v);
+    let h = v.iface();
+    let router = if online {
+        format!("--dhcp-option=option:router,{g}")
+    } else {
+        "--dhcp-option=option:router".into()
+    };
     run(Command::new("systemd-run").args([
         "--quiet",
         "--collect",
@@ -242,8 +326,13 @@ fn router(v: &Vm) -> Result<()> {
         "--dhcp-authoritative",
         "--no-ping",
         "--dhcp-broadcast",
-        &format!("--dhcp-range={a},{a},255.255.255.252,1h"),
-        &format!("--dhcp-option=option:router,{g}"),
+        &format!("--dhcp-range={a},{a},255.255.255.252,2m"),
+        &router,
+        if online {
+            "--ra-param=tap0,10"
+        } else {
+            "--ra-param=tap0,10,0"
+        },
         "--dhcp-option=option:dns-server,1.1.1.1",
         "--enable-ra",
         "--dhcp-range=::,constructor:tap0,ra-only,64,1h",

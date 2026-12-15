@@ -317,7 +317,30 @@ impl Server {
             apply(&current)?;
             return Err(e);
         }
+        let affected: Vec<_> = next
+            .vms
+            .values()
+            .filter(|v| v.scope == scope && v.running && id.is_none_or(|id| id == v.id))
+            .map(|v| v.id.clone())
+            .collect();
         *current = next;
+        drop(current);
+        // Enforce the policy even if a guest is unresponsive. Never wait for
+        // guest I/O with the catalog locked. Re-read after concurrent toggles.
+        let mut result = Ok(());
+        for vm in affected {
+            // Single-VM operations already hold this lease in vm_op.
+            let _guard = id.is_none().then(|| self.lock(vec![vm.clone()]));
+            if let Some((v, up)) = self.read(|c| {
+                Ok(c.vms
+                    .get(&vm)
+                    .filter(|v| v.running)
+                    .map(|v| (v.clone(), v.online && !c.scopes[scope].offline)))
+            })? {
+                result = result.and(network::routes(&v, up));
+            }
+        }
+        result.context("network policy applied but route update failed")?;
         Ok(json!({"offline":!online}))
     }
     fn launch(&self, s: &UnixStream, r: BufReader<&UnixStream>, op: &Op, a: &Access) -> Result<()> {
@@ -419,6 +442,7 @@ impl Server {
             | Op::Network { vm, .. }
             | Op::Attach { vm, .. }
             | Op::Detach { vm }
+            | Op::Tunnel { vm, .. }
             | Op::Exec { vm, .. }
             | Op::Fork { vm, .. }
             | Op::Snapshot(SnapOp::Create { vm, .. })
@@ -473,6 +497,24 @@ impl Server {
                 })?;
                 fs::remove_dir_all(v.dir())?;
                 Value::Null
+            }
+            Op::Tunnel {
+                port, udp, stdio, ..
+            } => {
+                ensure!(v.running, "VM stopped");
+                let socket = network::tunnel(&v, port.get(), *udp)?;
+                drop(guard);
+                send(s, &json!({"tunnel":true}))?;
+                // After the handshake, a failure must never inject JSON into the payload.
+                let result = if *udp {
+                    tunnel::udp(r, socket.into(), *stdio)
+                } else {
+                    tunnel::tcp(r, socket.into())
+                };
+                if let Err(e) = result {
+                    eprintln!("pasivd: tunnel: {e}");
+                }
+                return Ok(());
             }
             Op::Exec { command, tty, .. } => {
                 ensure!(v.running, "VM stopped");
@@ -622,7 +664,8 @@ impl Server {
     fn start(&self, v: &mut Vm, state: Option<&Path>, detach: bool) -> Result<Option<UnixStream>> {
         let result = (|| {
             v.detached = detach;
-            runtime::boot(v, state)?;
+            let online = self.read(|c| Ok(v.online && !c.scopes[&v.scope].offline))?;
+            runtime::boot(v, state, online)?;
             checkpoint!("vm.booted");
             let mut io = None;
             if state.is_none() && !v.uefi {
@@ -645,7 +688,11 @@ impl Server {
                     !c.vms.values().any(|x| x.running && x.uid == v.uid),
                     "duplicate VMM identity"
                 );
-                network::gates([(&*v, v.online && !c.scopes[&v.scope].offline)])?;
+                let up = v.online && !c.scopes[&v.scope].offline;
+                if up != online {
+                    network::routes(v, up)?;
+                }
+                network::gates([(&*v, up)])?;
                 c.vms.insert(v.id.clone(), v.clone());
                 Ok(())
             })?;
@@ -725,6 +772,11 @@ pub fn serve() -> Result<()> {
             .filter(|v| v.running)
             .map(|v| (v, v.online && !db.scopes[&v.scope].offline)),
     )?;
+    for v in db.vms.values().filter(|v| v.running) {
+        if let Err(e) = network::routes(v, v.online && !db.scopes[&v.scope].offline) {
+            eprintln!("pasivd: restoring routes for {}: {e}", v.id);
+        }
+    }
     for e in fs::read_dir(root())? {
         let e = e?;
         let id = e.file_name().to_string_lossy().to_string();

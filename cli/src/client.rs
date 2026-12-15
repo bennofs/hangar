@@ -83,15 +83,17 @@ fn interactive(mut r: BufReader<UnixStream>, tty: bool) -> Result<i32> {
     }
 }
 type ArcWriter = std::sync::Arc<Mutex<UnixStream>>;
-pub fn request(mut q: Request) -> Result<()> {
+pub fn connect(q: &mut Request) -> Result<UnixStream> {
     q.token = match env::var("PASIV_TOKEN") {
         Ok(token) => Some(token),
         Err(env::VarError::NotPresent) => login::saved()?,
         Err(e) => return Err(e.into()),
     };
     let endpoint = if q.token.is_some() { "api" } else { "local" };
-    let mut s =
-        UnixStream::connect(sockets().join(endpoint)).context("cannot connect to pasiv service")?;
+    UnixStream::connect(sockets().join(endpoint)).context("cannot connect to pasiv service")
+}
+pub fn request(mut q: Request) -> Result<()> {
+    let mut s = connect(&mut q)?;
     let mut archive = None;
     if let Op::Image(ImageOp::Import {
         source,

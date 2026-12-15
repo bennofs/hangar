@@ -16,6 +16,7 @@ use std::{
 };
 
 mod client;
+mod forward;
 mod login;
 
 fn main() -> Result<()> {
@@ -23,6 +24,7 @@ fn main() -> Result<()> {
     match q.op {
         Op::Login => login::login(),
         Op::Logout => login::logout(),
+        Op::Tunnel { listen, udp, .. } => forward::run(q, listen, udp),
         _ => client::request(q),
     }
 }

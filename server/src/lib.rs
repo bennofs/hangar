@@ -2,6 +2,7 @@
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand, ValueEnum};
 pub use pasiv_guest::*;
+pub mod tunnel;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -27,7 +28,7 @@ impl Backend {
     }
 }
 
-#[derive(Parser, Serialize, Deserialize)]
+#[derive(Clone, Parser, Serialize, Deserialize)]
 #[command(version, about = "Run isolated virtual machines")]
 pub struct Request {
     #[arg(long, env = "PASIV_SCOPE")]
@@ -37,7 +38,7 @@ pub struct Request {
     #[command(subcommand)]
     pub op: Op,
 }
-#[derive(Subcommand, Serialize, Deserialize)]
+#[derive(Clone, Subcommand, Serialize, Deserialize)]
 pub enum Op {
     /// Sign in using a browser on any device
     Login,
@@ -105,6 +106,24 @@ pub enum Op {
     Delete {
         vm: String,
     },
+    /// Forward a local socket or standard I/O to a VM port
+    #[command(group(clap::ArgGroup::new("mode").required(true).args(["stdio", "listen"])))]
+    Tunnel {
+        vm: String,
+        port: std::num::NonZeroU16,
+        /// Use UDP instead of TCP
+        #[arg(long)]
+        #[serde(default)]
+        udp: bool,
+        /// Use stdin and stdout (UDP uses a two-byte big-endian length per packet)
+        #[arg(long)]
+        #[serde(default)]
+        stdio: bool,
+        /// Bind a local PORT (loopback) or IP:PORT
+        #[arg(short, long, value_parser = tunnel::listen_addr)]
+        #[serde(skip)]
+        listen: Option<std::net::SocketAddr>,
+    },
     /// Execute a command over vsock
     Exec {
         vm: String,
@@ -153,7 +172,7 @@ pub enum Op {
         balloon: bool,
     },
 }
-#[derive(Subcommand, Serialize, Deserialize)]
+#[derive(Clone, Subcommand, Serialize, Deserialize)]
 pub enum ImageOp {
     /// Import a local file or have the server fetch docker:// or https:// (--raw)
     Import {
@@ -192,7 +211,7 @@ pub enum ImageOp {
         image: String,
     },
 }
-#[derive(Subcommand, Serialize, Deserialize)]
+#[derive(Clone, Subcommand, Serialize, Deserialize)]
 pub enum ScopeOp {
     List,
     Create {
@@ -209,13 +228,13 @@ pub enum ScopeOp {
         mode: Mode,
     },
 }
-#[derive(Subcommand, Serialize, Deserialize)]
+#[derive(Clone, Subcommand, Serialize, Deserialize)]
 pub enum KeyOp {
     Create,
     List,
     Revoke { id: String },
 }
-#[derive(Subcommand, Serialize, Deserialize)]
+#[derive(Clone, Subcommand, Serialize, Deserialize)]
 pub enum SnapOp {
     Create {
         vm: String,

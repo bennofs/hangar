@@ -64,7 +64,21 @@ Use a whole raw disk for the host architecture with an EFI system partition, a f
 
 `--uefi` selects Cloud Hypervisor and detached operation. The VM keeps this mode across restarts. Success means the hypervisor started, with no check that the guest OS booted. Use fixed RAM. Workload commands, `--systemd`, `-t`, exec, trim, resize, ballooning, snapshots and forks are unavailable. Host metrics remain available. **Stop powers off the VM immediately.** Shut down the OS first to flush writes.
 
-Each VM has a private IPv6 /64 shown as `ipv6_prefix` in inspect. Managed Linux guests use the fixed address at `addresses[2]`. UEFI guests use DHCPv4 for `addresses[0]` and IPv6 router advertisements for SLAAC and the default route. Their `addresses[2]` is null because the OS chooses the interface identifier and may use privacy addresses. Pasiv permits outgoing IPv6 sources within that VM's prefix. DNS servers are 1.1.1.1 and 2606:4700:4700::1111. Address configuration stays local to the VM while offline. The host still blocks external traffic in offline mode. There is no inbound port forwarding for SSH or RDP.
+Each VM has a private IPv6 /64 shown as `ipv6_prefix` in inspect. Managed Linux guests use the fixed address at `addresses[2]`. UEFI guests use DHCPv4 for `addresses[0]` and IPv6 router advertisements for SLAAC and the default route. Their `addresses[2]` is null because the OS chooses the interface identifier and may use privacy addresses. Pasiv permits outgoing IPv6 sources within that VM's prefix. DNS servers are 1.1.1.1 and 2606:4700:4700::1111. Address configuration stays local to the VM while offline. The host still blocks external traffic in offline mode.
+
+## Tunnels
+
+Use a running VM’s name or ID and a destination port. The broker connects to the VM’s assigned IPv4 address, so the service must listen on that address or all interfaces. Tunnels work when the VM or scope is offline, including for agentless UEFI guests. Opening a tunnel leaves the network policy unchanged.
+
+```sh
+ssh -o 'ProxyCommand=pasiv tunnel %h %p --stdio' user@builder
+pasiv --scope team tunnel builder 80 --listen 8080
+pasiv tunnel resolver 53 --udp --listen 127.0.0.1:5353
+```
+
+TCP is the default. Choose either `--stdio` or `--listen`. A bare listen port binds to 127.0.0.1. Use port 0 to choose a free port and read the address on stderr. Anyone who can reach the listener can use the tunnel with your access. The CLI opens a new broker connection for each TCP client or UDP sender. A UDP listener tracks up to 256 senders and releases each after 60 seconds of inactivity.
+
+TCP stdio transfers raw bytes. UDP stdio prefixes each datagram in both directions with its two-byte big-endian payload length. Keep stdin open while reading replies. Closing stdin ends the UDP tunnel immediately, since UDP has no end-of-stream signal.
 
 ## OCI images and access
 
@@ -86,7 +100,8 @@ The `fs` field in `image list` shows the selected filesystem, or null for a raw 
 ## Running VMs
 
 - `run` defaults to Firecracker, one CPU, 512 MiB RAM and the image command. Arguments after `--` replace the command. Use `-d` for detached operation, `-t` for a terminal, or `--systemd` for an image with systemd. The broker stops a foreground VM on disconnect. Use `start` to boot the same disk again.
-- `network VM offline` and `scope network offline` have matching online modes. The scope override preserves individual preferences. Exec uses vsock independently of IP connectivity.
+- `network VM offline` and `scope network offline` have matching online modes. The scope override preserves individual preferences. Offline mode keeps IPv4 ARP, IPv6 neighbor discovery and broker tunnels available. The host blocks external traffic even if a guest adds its own routes. Managed guests remove both default routes while offline and restore them when online. Exec uses vsock independently of IP connectivity.
+- For UEFI guests, Pasiv omits the DHCPv4 router option and advertises a zero IPv6 router lifetime while offline. After a live change, the OS may keep an old route until DHCP renewal or the next router advertisement. Pasiv cannot remove static routes inside an agentless guest.
 - OCI imports get a sparse 1 TiB ext4 or XFS disk. Clones and restores inherit the source capacity. In `inspect`, `disk_capacity_bytes` is logical capacity and `disk_bytes` is the allocated block count in bytes, including shared blocks. Provision enough real space for concurrent writes.
 - `pasiv trim VM` asks the running guest to send discard requests for free space using Linux FITRIM. Both ext4 and XFS roots are mounted without continuous discard, so deleting files alone does not immediately release host storage. Both backends support native discard. Firecracker enables it on every writable drive using the Sync I/O engine.
 - Stop both VMs, then `attach RECEIVER DONOR`. Start the receiver to access /dev/vdb in the guest. Stop it and `detach RECEIVER` before starting or deleting the donor. Snapshotting with a secondary disk is disabled.
