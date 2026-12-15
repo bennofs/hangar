@@ -4,7 +4,7 @@ use super::*;
 use crate::catalog::*;
 use std::collections::BTreeSet;
 use std::os::{
-    fd::AsRawFd,
+    fd::{AsRawFd, FromRawFd},
     unix::{fs::PermissionsExt, net::UnixListener},
 };
 use std::sync::{Arc, Condvar};
@@ -66,15 +66,16 @@ impl Drop for Stage {
 fn reply(s: &UnixStream, value: Value) -> Result<()> {
     send(s, &json!({"ok":value}))
 }
-fn relay(s: &UnixStream, mut r: BufReader<UnixStream>, mut guest: UnixStream) -> Result<()> {
+fn relay(s: &UnixStream, r: BufReader<&UnixStream>, mut guest: UnixStream) -> Result<()> {
     guest.set_read_timeout(None)?;
     guest.set_write_timeout(None)?;
     let mut input = guest.try_clone()?;
-    send(s, &json!({"stream":true}))?;
-    thread::spawn(move || {
+    let mut r = std::io::Cursor::new(r.buffer().to_vec()).chain(s.try_clone()?);
+    thread::Builder::new().spawn(move || {
         let _ = std::io::copy(&mut r, &mut input);
         let _ = input.shutdown(std::net::Shutdown::Both);
-    });
+    })?;
+    send(s, &json!({"stream":true}))?;
     let _ = std::io::copy(&mut guest, &mut &*s);
     let _ = s.shutdown(std::net::Shutdown::Both);
     Ok(())
@@ -96,7 +97,7 @@ fn inspect(v: &Vm, c: &Catalog) -> Result<Value> {
 }
 impl Server {
     fn handle(&self, s: &UnixStream, local: bool) -> Result<()> {
-        let mut r = BufReader::new(s.try_clone()?);
+        let mut r = BufReader::new(s);
         let q: Request = recv(&mut r)?;
         if matches!(q.op, Op::Login) {
             if let Some(token) = &q.token {
@@ -113,15 +114,7 @@ impl Server {
             );
         }
         let user = auth::user(&q, local)?;
-        let a = {
-            let mut catalog = self.db.lock().unwrap();
-            let count = catalog.scopes.len();
-            let access = catalog.access(&q, user)?;
-            if catalog.scopes.len() != count {
-                catalog.commit()?;
-            }
-            access
-        };
+        let a = self.db.lock().unwrap().access(&q, user)?;
         let sid = &a.scope;
         let value = match &q.op {
             Op::Serve | Op::Unpack { .. } | Op::Login | Op::Logout => bail!(DENIED),
@@ -163,6 +156,7 @@ impl Server {
                 a.human()?;
                 self.connectivity(sid, None, *mode)?
             }
+            Op::Key(KeyOp::List) | Op::Scope(ScopeOp::List) => self.read(|c| a.list(c, &q.op))?,
             Op::Key(_) | Op::Scope(_) | Op::Image(_) => self.transaction(|c| a.manage(c, &q.op))?,
             Op::List | Op::Snapshot(SnapOp::List) => self.read(|c| {
                 let m = if matches!(q.op, Op::List) {
@@ -207,7 +201,7 @@ impl Server {
         };
         reply(s, value)
     }
-    fn import(&self, mut r: BufReader<UnixStream>, op: &Op, a: &Access) -> Result<Value> {
+    fn import(&self, mut r: BufReader<&UnixStream>, op: &Op, a: &Access) -> Result<Value> {
         let Op::Image(ImageOp::Import {
             name: n,
             public,
@@ -320,7 +314,7 @@ impl Server {
         *current = next;
         Ok(json!({"offline":!online}))
     }
-    fn launch(&self, s: &UnixStream, r: BufReader<UnixStream>, op: &Op, a: &Access) -> Result<()> {
+    fn launch(&self, s: &UnixStream, r: BufReader<&UnixStream>, op: &Op, a: &Access) -> Result<()> {
         let Op::Run {
             name: n,
             image,
@@ -402,7 +396,13 @@ impl Server {
         };
         self.create(v, i.id, *detach || *systemd || *uefi, s, r)
     }
-    fn vm_op(&self, s: &UnixStream, r: BufReader<UnixStream>, q: Request, a: Access) -> Result<()> {
+    fn vm_op(
+        &self,
+        s: &UnixStream,
+        r: BufReader<&UnixStream>,
+        q: Request,
+        a: Access,
+    ) -> Result<()> {
         let sid = &a.scope;
         let reference = match &q.op {
             Op::Trim { vm }
@@ -498,8 +498,13 @@ impl Server {
             Op::Resize { mib, balloon, .. } => {
                 ensure!(v.running, "VM stopped");
                 runtime::verify(&v)?;
+                // A cold boot still needs to reapply a saved non-boot target.
+                // Only deduplicate requests against a verified live VM here.
+                if !balloon && v.max > v.memory && v.target == *mib {
+                    return reply(s, Value::Null);
+                }
                 runtime::resize(&v, *mib, *balloon)?;
-                self.transaction(|c| {
+                let result = self.transaction(|c| {
                     let v = c.vms.get_mut(&id).unwrap();
                     if *balloon {
                         v.balloon = Some(*mib)
@@ -507,7 +512,19 @@ impl Server {
                         v.target = *mib
                     }
                     Ok(Value::Null)
-                })?
+                });
+                if let Err(e) = result {
+                    // The VMM accepted the change but storage rejected it.
+                    let old = if *balloon {
+                        v.balloon.context("balloon disabled")?
+                    } else {
+                        v.target
+                    };
+                    runtime::resize(&v, old, *balloon)
+                        .with_context(|| format!("resize rollback failed after {e:#}"))?;
+                    return Err(e);
+                }
+                Value::Null
             }
             Op::Fork { name: n, disk, .. } | Op::Snapshot(SnapOp::Create { name: n, disk, .. }) => {
                 name(n)?;
@@ -544,7 +561,7 @@ impl Server {
         source_id: String,
         detach: bool,
         s: &UnixStream,
-        r: BufReader<UnixStream>,
+        r: BufReader<&UnixStream>,
     ) -> Result<()> {
         name(&v.name)?;
         let mut d = Stage::new()?;
@@ -670,7 +687,8 @@ pub fn serve() -> Result<()> {
         cvt(libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB))?;
     }
     let path = root().join("catalog");
-    let mut db: Catalog = if path.exists() {
+    let mut changed = !path.try_exists()?;
+    let mut db: Catalog = if !changed {
         serde_json::from_slice(&fs::read(path)?)?
     } else {
         Catalog::default()
@@ -685,6 +703,7 @@ pub fn serve() -> Result<()> {
             }
         }
         runtime::stop(v)?;
+        changed |= v.running || v.uid != 0 || v.pending;
         v.running = false;
         v.uid = 0;
     }
@@ -711,7 +730,9 @@ pub fn serve() -> Result<()> {
             fs::remove_dir_all(e.path())?;
         }
     }
-    db.commit()?;
+    if changed {
+        db.commit()?;
+    }
     let server = Arc::new(Server {
         db: Mutex::new(db),
         busy: Mutex::default(),
@@ -723,21 +744,66 @@ pub fn serve() -> Result<()> {
     if let Ok(uid) = env::var("PASIV_LOCAL_UID") {
         listeners.push((listener("local", Some(uid.parse()?))?, true))
     }
+    // The daemon never reads stdin. Reserve its low descriptor so even a
+    // reduced soft limit can leave room to accept and reject one client.
+    let reserve = Arc::new(Mutex::new(Some(unsafe {
+        File::from_raw_fd(libc::STDIN_FILENO)
+    })));
     for (l, local) in listeners {
         let server = server.clone();
-        thread::spawn(move || {
-            for s in l.incoming().flatten() {
-                let server = server.clone();
-                thread::spawn(move || {
-                    if let Err(e) = server.handle(&s, local) {
-                        eprintln!("pasiv: {e:#}");
-                        let _ = send(&s, &json!({"error":e.to_string()}));
+        let reserve = reserve.clone();
+        l.set_nonblocking(true)?;
+        thread::Builder::new().spawn(move || {
+            let mut poll = libc::pollfd {
+                fd: l.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            loop {
+                if unsafe { libc::poll(&mut poll, 1, -1) } < 0 {
+                    continue;
+                }
+                let s = match l.accept() {
+                    Ok((s, _)) => Arc::new(s),
+                    Err(e) if e.raw_os_error() == Some(libc::EMFILE) => {
+                        let mut spare = reserve.lock().unwrap();
+                        drop(spare.take());
+                        if let Ok((s, _)) = l.accept() {
+                            reject(&s, &e);
+                        }
+                        *spare = File::open("/dev/null").ok();
+                        drop(spare);
+                        thread::sleep(Duration::from_millis(10));
+                        continue;
                     }
-                });
+                    Err(e) => {
+                        eprintln!("pasiv: accept: {e}");
+                        thread::sleep(Duration::from_millis(50));
+                        continue;
+                    }
+                };
+                let server = server.clone();
+                let conn = s.clone();
+                if let Err(e) = thread::Builder::new().spawn(move || {
+                    if let Err(e) = server.handle(&conn, local) {
+                        eprintln!("pasiv: {e:#}");
+                        reject(&conn, &e);
+                    }
+                }) {
+                    reject(&s, &e);
+                }
             }
-        });
+        })?;
     }
     loop {
         thread::park()
     }
+}
+
+fn reject(s: &UnixStream, error: &dyn std::fmt::Display) {
+    // Closing a Unix stream with unread upload bytes resets the peer. Stop
+    // new writes, drain queued bytes, and leave the error readable.
+    let _ = s.shutdown(std::net::Shutdown::Read);
+    let _ = std::io::copy(&mut &*s, &mut std::io::sink());
+    let _ = send(s, &json!({"error":error.to_string()}));
 }

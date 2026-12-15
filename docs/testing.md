@@ -2,7 +2,7 @@
 
 Run on a dedicated systemd host with KVM and a writable reflink filesystem. The harness runs as root to set up systemd units and networking. It uses an unprivileged CLI for workload operations. Install Bash, util-linux, jq, coreutils, grep, diffutils, iproute2, curl, awk and ping.
 
-Build all three fixtures before timing the suite. All five arguments are required.
+Build all three fixtures before timing the suite. All five arguments are required. Rebuild the raw fixtures after updating the tests. The systemd disk includes PID 1, its executor, runtime libraries and the oneshot service. The UEFI disk uses a minimal GRUB installation.
 
 ```sh
 package=$(nix-build --no-out-link)
@@ -13,6 +13,8 @@ time sudo bash tests/functional.sh "$package/bin/pasiv" "$fixture" /mnt/reflinks
 ```
 
 The suite checks OCI imports with ext4 and XFS, archive integrity, permissions, raw systemd boot, agentless UEFI networking, VMM isolation, broker recovery, snapshots and disk attachment. The UEFI guest obtains an IPv4 lease and an IPv6 address and default route. The test probes it from its router namespace without requiring Internet access.
+
+The harness runs OCI, systemd and UEFI checks concurrently against one broker. Each backend uses distinct VM and snapshot names. Workers finish before the parent changes scope policy or restarts the broker. The attachment test reboots the restored disks and verifies persistent writes and loss of tmpfs state on both backends. Run the timing check without other builds or VM suites competing for the host.
 
 ## Separate integration checks
 
@@ -58,8 +60,10 @@ The default `all` runs the three broker cases below. Use `--case` to run one ind
 - `limits` places only the test broker in disposable systemd scopes. It sends simultaneous requests at the task limit and checks recovery after lifting it, then forces a cgroup memory kill and verifies catalog and image contents after an explicit restart.
 - `random` starts with a same-name import race and a deletion race, then generates up to 100 more steps. Two imports must retain both immutable IDs and publish exactly one name while another scope sees neither. Two deletes compete with an export of the same image. Exactly one delete must succeed. The export must return the original bytes or a clean lookup failure. The harness checks default removal after restart and compares IDs, names, backing bytes and staged directories against a model. Other steps exercise sparse content, sizes around 512-byte and 64 KiB boundaries, bad digests, storage pressure and broker kills.
 
-The separate `vm` case needs a writable, reflink-capable directory visible to systemd and room for three guests at once. It deletes the source image while the guest writes, then shuffles groups of seven operations per backend. Use a multiple of seven for full groups. It checks persistence and offline state after each step, including discard and resizing. It never fills the supplied filesystem. If VM cleanup fails, the harness prints the retained store path.
+The separate `vm` case needs a writable, reflink-capable directory visible to systemd and room for three guests at once. It deletes the source image while the guest writes, then shuffles groups of seven operations per backend. Use a multiple of seven for full groups. It checks persistence and offline state after each step, including discard and resizing. A resize check deliberately blocks catalog publication and verifies rollback before retrying and repeating a successful request. It never fills the supplied filesystem. If VM cleanup fails, the harness prints the retained store path.
 
 Each group kills the broker with two exec sessions active, races two starts against a scope network change, and races stop against delete. It also creates a memory snapshot alongside a disk fork, races two restores to one name and checks exclusive ownership when two stopped VMs request the same disk.
 
-The suite treats readable catalog queries under storage pressure, restart availability, actionable resource errors, clean export retries and repeated resize requests as proposed reliability goals. These checks can fail on the current implementation. The memory test expects the broker to die and checks recovery. It does not test service-manager restart policy. The tmpfs probes do not simulate guest disk exhaustion, reflink metadata exhaustion, power loss or a crash during a specific commit phase.
+The storage tests require an existing, consistent catalog to stay readable across broker restarts with no free blocks or inodes. Creating a home scope or persisting recovery changes still requires writable storage. The client must preserve existing export destinations and clean up failed transfers. Exports use a temporary file in the destination directory and publish it with a no-replace rename after syncing the data.
+
+The memory test expects the broker to die and checks recovery after an explicit restart. It does not test service-manager restart policy. The tmpfs probes do not simulate guest disk exhaustion, reflink metadata exhaustion, power loss or a crash during a specific commit phase.

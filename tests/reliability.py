@@ -229,6 +229,9 @@ class Suite:
                 for cmd, r in zip(commands, reads):
                     self.check(r.returncode == 0, f"{kind} {' '.join(cmd)}: {r.stderr.strip()}")
                 self.boot(under_pressure=True)
+                if self.proc is not None:
+                    self.success(*self.batch(*commands))
+                    self.export("base", original)
             self.boot()
             scopes = {i["scope"] for i in json.loads(self.run("scope", "list"))}
             require("keep" in scopes and kind not in scopes, "incorrect rollback")
@@ -247,12 +250,19 @@ class Suite:
         self.boot()
         self.export("base", original)
         dest = self.client / "output"
+        before = set(self.client.iterdir())
         with full(self.client, "blocks", 65536):
             r = self.cli("image", "export", "base", dest)
             require(r.returncode != 0 and "os error 28" in r.stderr, r.stderr)
         self.check(not dest.exists(), "failed export left a partial destination")
+        self.check(set(self.client.iterdir()) == before, "failed export leaked temporary files")
         dest.unlink(missing_ok=True)
         self.export("base", original)
+        dest.write_bytes(b"existing")
+        r = self.cli("image", "export", "base", dest)
+        require(r.returncode != 0 and dest.read_bytes() == b"existing", "export clobbered output")
+        dest.unlink()
+        require(set(self.client.iterdir()) == before, "export collision leaked temporary files")
         self.upload("base", src.read_bytes())
         self.verify()
 
@@ -294,9 +304,11 @@ class Suite:
             time.sleep(.01)
         limit.write_text((group / "pids.current").read_text())
         try:
-            self.batch(("list",), ("image", "list"), timeout=2)
+            for r in self.batch(("list",), ("image", "list"), timeout=2):
+                self.check(r.returncode == 0 or "os error 11" in r.stderr,
+                           f"task pressure: {r.stderr.strip()}")
         except sp.TimeoutExpired:
-            pass
+            self.check(False, "request hung at broker task limit")
         finally:
             limit.write_text("max")
         events = dict(line.split() for line in (group / "pids.events").read_text().splitlines())
@@ -390,6 +402,14 @@ class Suite:
         self.run("delete", "donor")
         self.run("start", "parent")
 
+    def wait_memory(self, target):
+        for _ in range(50):
+            state = json.loads(self.run("metrics", "parent"))
+            if state["target_mib"] == target and state.get("actual_bytes") == target << 20:
+                return
+            time.sleep(.1)
+        raise AssertionError(f"memory did not converge to {target} MiB")
+
     def vm_walk(self, fixture, steps):
         for backend in ("firecracker", "cloud-hypervisor"):
             self.run("image", "import", "base", fixture, "--public")
@@ -426,19 +446,21 @@ class Suite:
                 elif op == "resize":
                     target = self.rng.choice([256, 320, 384])
                     old = json.loads(self.run("metrics", "parent"))["target_mib"]
-                    if old == target:
-                        r = self.cli("resize", "parent", str(target))
-                        self.check(r.returncode == 0,
-                                   f"{backend} repeat resize to {target}: {r.stderr.strip()}")
-                    else:
-                        self.run("resize", "parent", str(target))
-                    for _ in range(50):
-                        state = json.loads(self.run("metrics", "parent"))
-                        if state["target_mib"] == target and state.get("actual_bytes") == target << 20:
-                            break
-                        time.sleep(.1)
-                    else:
-                        raise AssertionError(f"memory did not converge to {target} MiB")
+                    # Obstruct just the test broker's catalog replacement after
+                    # the VMM accepts a change. Never fill the VM filesystem.
+                    staging = Path(self.env["PASIV_ROOT"]) / "next"
+                    staging.mkdir()
+                    try:
+                        r = self.cli("resize", "parent", "320" if old != 320 else "256")
+                        require(r.returncode != 0 and "os error 21" in r.stderr,
+                                f"expected catalog write failure: {r}")
+                    finally:
+                        staging.rmdir()
+                    self.wait_memory(old)
+                    self.run("resize", "parent", str(target))
+                    self.wait_memory(target)
+                    self.run("resize", "parent", str(target))
+                    self.wait_memory(target)
                 else:
                     if op == "fork":
                         self.run("fork", "parent", "child", "--disk")

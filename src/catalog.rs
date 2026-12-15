@@ -89,7 +89,7 @@ impl Access {
             .cloned()
             .context(DENIED)
     }
-    pub fn manage(&self, c: &mut Catalog, op: &Op) -> Result<Value> {
+    pub fn list(&self, c: &Catalog, op: &Op) -> Result<Value> {
         let user = self.human()?;
         match op {
             Op::Scope(ScopeOp::List) => {
@@ -99,8 +99,23 @@ impl Access {
                         items.push(json!({"scope":n,"shared":s.shared,"offline":s.offline,"default":s.default}));
                     }
                 }
-                return Ok(Value::Array(items));
+                Ok(Value::Array(items))
             }
+            Op::Key(KeyOp::List) => {
+                let ids: Vec<_> = c
+                    .keys
+                    .iter()
+                    .filter(|(_, s)| **s == self.scope)
+                    .map(|(k, _)| k)
+                    .collect();
+                Ok(json!(ids))
+            }
+            _ => bail!("unsupported listing"),
+        }
+    }
+    pub fn manage(&self, c: &mut Catalog, op: &Op) -> Result<Value> {
+        let user = self.human()?;
+        match op {
             Op::Scope(ScopeOp::Create { name: n }) => {
                 name(n)?;
                 ensure!(
@@ -136,15 +151,6 @@ impl Access {
                 let key = random(32)?;
                 c.keys.insert(auth::hash(&key), self.scope.clone());
                 return Ok(json!(key));
-            }
-            Op::Key(KeyOp::List) => {
-                let ids: Vec<_> = c
-                    .keys
-                    .iter()
-                    .filter(|(_, s)| **s == self.scope)
-                    .map(|(k, _)| k)
-                    .collect();
-                return Ok(json!(ids));
             }
             Op::Key(KeyOp::Revoke { id }) => {
                 ensure!(c.keys.get(id) == Some(&self.scope), DENIED);
@@ -188,10 +194,19 @@ impl Catalog {
     pub fn access(&mut self, q: &Request, user: Option<String>) -> Result<Access> {
         let scope = if let Some(u) = &user {
             let home = format!("home-{}", &auth::hash(u)[..20]);
-            self.scopes.entry(home.clone()).or_insert_with(|| Scope {
-                members: vec![u.clone()],
-                ..Scope::default()
-            });
+            if !self.scopes.contains_key(&home) {
+                self.scopes.insert(
+                    home.clone(),
+                    Scope {
+                        members: vec![u.clone()],
+                        ..Scope::default()
+                    },
+                );
+                if let Err(e) = self.commit() {
+                    self.scopes.remove(&home);
+                    return Err(e);
+                }
+            }
             let id = q.scope.clone().unwrap_or(home);
             ensure!(
                 self.scopes.get(&id).is_some_and(|s| s.members.contains(u)),
@@ -209,12 +224,21 @@ impl Catalog {
         Ok(Access { scope, user })
     }
     pub fn commit(&self) -> Result<()> {
+        let dir = File::open(root())?;
         let path = root().join("next");
         let mut f = File::create(&path)?;
-        serde_json::to_writer(&mut f, self)?;
-        f.sync_all()?;
-        fs::rename(path, root().join("catalog"))?;
-        File::open(root())?.sync_all()?;
+        let publish = (|| -> Result<()> {
+            serde_json::to_writer(&mut f, self)?;
+            f.sync_all()?;
+            fs::rename(&path, root().join("catalog"))?;
+            Ok(())
+        })();
+        if let Err(e) = publish {
+            // A partial catalog can otherwise hold the last available blocks.
+            let _ = fs::remove_file(path);
+            return Err(e);
+        }
+        dir.sync_all()?;
         Ok(())
     }
     pub fn free(&self, id: &str) -> Result<()> {

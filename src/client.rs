@@ -130,32 +130,64 @@ pub fn request(mut q: Request) -> Result<()> {
             File::open(source)?
         });
     }
-    send(&s, &q)?;
-    if let Some(f) = archive {
-        let size = f.metadata()?.len();
-        send(&s, &size)?;
-        ensure!(io::copy(&mut f.take(size), &mut s)? == size, "short upload");
-    } else if matches!(q.op, Op::Image(ImageOp::Import { .. })) {
-        s.shutdown(std::net::Shutdown::Write)?;
+    let sent = (|| -> Result<()> {
+        send(&s, &q)?;
+        if let Some(f) = archive {
+            let size = f.metadata()?.len();
+            send(&s, &size)?;
+            ensure!(io::copy(&mut f.take(size), &mut s)? == size, "short upload");
+        } else if matches!(q.op, Op::Image(ImageOp::Import { .. })) {
+            s.shutdown(std::net::Shutdown::Write)?;
+        }
+        Ok(())
+    })();
+    // An early rejection can interrupt the body. Prefer the broker's
+    // explanation, but preserve local errors if no response is available.
+    if sent.is_err() {
+        let _ = s.shutdown(std::net::Shutdown::Write);
     }
     let mut r = BufReader::new(s);
-    let response: Value = recv(&mut r)?;
-    if let Some(e) = response["error"].as_str() {
+    let response: Result<Value> = recv(&mut r);
+    if let Ok(v) = &response
+        && let Some(e) = v["error"].as_str()
+    {
         bail!("{e}")
     }
+    sent?;
+    let response = response?;
     if response["stream"] == true {
         let tty = matches!(q.op, Op::Run { tty: true, .. } | Op::Exec { tty: true, .. });
         std::process::exit(interactive(r, tty)?);
     }
     if let Op::Image(ImageOp::Export { path, .. }) = q.op {
         let n = response["bytes"].as_u64().context("missing archive")?;
-        let mut out = File::create_new(path)?;
-        if response["raw"] == true {
-            images::copy_raw(r, &mut out, n, None)?;
-        } else {
-            ensure!(io::copy(&mut r.take(n), &mut out)? == n, "short export");
+        let tmp = path.with_file_name(format!(".pasiv-{}", random(12)?));
+        let mut out = File::create_new(&tmp)?;
+        let result = (|| -> Result<()> {
+            if response["raw"] == true {
+                images::copy_raw(r, &mut out, n, None)?;
+            } else {
+                ensure!(io::copy(&mut r.take(n), &mut out)? == n, "short export");
+            }
+            out.sync_all()?;
+            // Publish a complete file without replacing an existing path.
+            let from = std::ffi::CString::new(tmp.as_os_str().as_encoded_bytes())?;
+            let to = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())?;
+            unsafe {
+                cvt(libc::renameat2(
+                    libc::AT_FDCWD,
+                    from.as_ptr(),
+                    libc::AT_FDCWD,
+                    to.as_ptr(),
+                    libc::RENAME_NOREPLACE,
+                ))?;
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(tmp);
         }
-        return Ok(());
+        return result;
     }
     match &response["ok"] {
         Value::Null => {}
