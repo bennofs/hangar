@@ -25,6 +25,8 @@ impl Address {
  iifname "{h}" oifname "pvs*" drop
  iifname "{h}" ip saddr != {guest} drop
  iifname "{h}" ip6 saddr != {v6} drop
+ iifname "{h}" ip daddr {{ 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.0.0.0/24, 192.168.0.0/16, 198.18.0.0/15, 224.0.0.0/4, 240.0.0.0/4 }} drop
+ iifname "{h}" ip6 daddr {{ ::/128, ::1/128, fc00::/7, fe80::/10, ff00::/8 }} drop
  oifname "{h}" ct state != {{ established, related }} drop
  }}
  chain nat {{ type nat hook postrouting priority srcnat; policy accept;
@@ -211,6 +213,22 @@ mod tests {
         assert!(rules.contains("iifname \"pvs0\" drop"));
         assert!(rules.contains("oifname \"pvs0\" drop"));
         assert!(!rules.contains("masquerade"));
+    }
+    #[test]
+    fn online_policy_blocks_internal_and_link_local_destinations() {
+        let a = Address::new(&config(), 0).unwrap();
+        let rules = a.policy(true);
+        for destination in [
+            "10.0.0.0/8",
+            "100.64.0.0/10",
+            "169.254.0.0/16",
+            "172.16.0.0/12",
+            "192.168.0.0/16",
+            "fc00::/7",
+            "fe80::/10",
+        ] {
+            assert!(rules.contains(destination), "missing {destination}");
+        }
     }
     #[test]
     #[ignore = "requires isolated mount and network namespaces"]

@@ -115,12 +115,27 @@ in
 
     environment.systemPackages = [ cfg.package ];
     virtualisation.containers.enable = true;
+    users.groups.pasiv-frontend.gid = 199999;
+    users.users.pasiv-frontend = {
+      isSystemUser = true;
+      uid = 199999;
+      group = "pasiv-frontend";
+    };
+    users.groups.pasiv-gvisor.gid = 199998;
+    users.users.pasiv-gvisor = {
+      isSystemUser = true;
+      uid = 199998;
+      group = "pasiv-gvisor";
+      subUidRanges = [ { startUid = 1000000; count = 65535; } ];
+      subGidRanges = [ { startGid = 1000000; count = 65535; } ];
+    };
 
     systemd.services.pasiv = {
       description = "pasiv sandbox daemon";
       wantedBy = [ "multi-user.target" ];
       after = [ "network.target" ];
       environment = {
+        PASIV_PARENT_UNIT = "pasiv.service";
         PASIV_INITIAL_IMAGE = lib.mkIf (cfg.initialImage != null) (toString cfg.initialImage);
         PASIV_FIRECRACKER_LIBS = lib.mkIf (!(cfg.settings ? firecracker)) (
           toString (libraries "firecracker" settings.firecracker)

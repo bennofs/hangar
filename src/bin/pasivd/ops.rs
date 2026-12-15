@@ -24,7 +24,7 @@ fn describe(st: &Store, name: &str, o: &Object) -> Result<Value> {
         "cpus":o.cpus, "memory_mib":o.memory_mib, "memory_target_mib":o.memory_target_mib,
         "mode":o.mode, "snapshot":o.snapshot, "running":o.slot.is_some(), "offline":o.offline,
         "ipv4":addr.as_ref().map(|a|&a.guest), "ipv6":addr.as_ref().map(|a|&a.ipv6),
-        "raw":o.backend!=Backend::Gvisor, "exposed":o.backend!=Backend::Gvisor
+        "raw":o.backend!=Backend::Gvisor
     }))
 }
 fn new_id() -> String {
@@ -57,6 +57,11 @@ fn copy_disk(st: &Store, from: &Path, o: &Object, memory: bool) -> Result<()> {
                 path(&from.join("memory")),
                 path(&d.join("memory")),
             ],
+        )?;
+        // Checkpoint files are opened by the non-root runsc user on restore.
+        cmd(
+            "chown",
+            &["-R", "-h", "199998:199998", path(&d.join("memory"))],
         )?;
     }
     sync_dir(&d)?;
@@ -293,9 +298,6 @@ fn take_snapshot(
 
             let result = (|| -> Result<()> {
                 mark_tier(&d, o.backend)?;
-                if o.backend != Backend::Gvisor {
-                    File::create_new(d.join("exposed"))?.sync_all()?;
-                }
                 runtime::snapshot(st, &src, &d, mode == SnapshotMode::MemoryDisk)?;
                 sync_dir(&d)?;
                 sync_dir(d.parent().unwrap())?;
@@ -382,13 +384,7 @@ pub fn recover(st: &Store) -> Result<()> {
         if o.backend == Backend::Gvisor {
             require_trusted(&d)?;
         } else {
-            ensure!(
-                d.join("raw").try_exists()?
-                    && d.join("exposed").try_exists()?
-                    && !d.join("trusted").try_exists()?,
-                "missing raw history for {}",
-                o.id
-            );
+            require_raw(&d).with_context(|| format!("invalid disk tier for {}", o.id))?;
         }
     }
     for e in fs::read_dir(st.config.root.join("run"))? {

@@ -12,14 +12,39 @@ use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     fs::{self, File},
-    io::{Read, Write},
-    os::unix::net::UnixStream,
+    io::{BufRead, Read, Seek, Write},
+    os::fd::AsRawFd,
+    os::unix::{
+        fs::{PermissionsExt, chown},
+        net::{UnixListener, UnixStream},
+        process::CommandExt,
+    },
     path::{Path, PathBuf},
+    process::{Command, Stdio},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use store::*;
 use tiny_http::{Request, Response};
+const FRONT_UID: u32 = 199999;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WireRequest {
+    method: String,
+    path: String,
+    authorization: Option<String>,
+    scope: Option<String>,
+    name: Option<String>,
+    body_len: u64,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WireResponse {
+    status: u16,
+    content_type: Option<String>,
+    body_len: u64,
+}
 struct Session {
     scope: String,
     stream: UnixStream,
@@ -45,6 +70,31 @@ fn local_login(dir: &Path, listen: std::net::SocketAddr) -> Result<String> {
     };
     save(dir, "session", &login)?;
     Ok(hash(login.token.as_bytes()))
+}
+fn verify_front_account() -> Result<()> {
+    let uid = FRONT_UID.to_string();
+    let accounts = fs::read_to_string("/etc/passwd")?
+        .lines()
+        .filter_map(|line| {
+            let fields: Vec<_> = line.split(':').collect();
+            (fields.len() >= 4 && fields[2] == uid)
+                .then(|| (fields[0].to_owned(), fields[3].to_owned()))
+        })
+        .collect::<Vec<_>>();
+    let groups = fs::read_to_string("/etc/group")?
+        .lines()
+        .filter_map(|line| {
+            let fields: Vec<_> = line.split(':').collect();
+            (fields.len() >= 3 && fields[2] == uid).then(|| fields[0].to_owned())
+        })
+        .collect::<Vec<_>>();
+    let account = accounts == [("pasiv-frontend".into(), uid)];
+    let group = groups == ["pasiv-frontend"];
+    ensure!(
+        account && group,
+        "reserve UID/GID 199999 for the pasiv-frontend system account"
+    );
+    Ok(())
 }
 
 fn authenticate(c: &Config, local_hash: Option<&str>, token: &str) -> Result<String> {
@@ -85,8 +135,10 @@ fn validate_token(v: &Value, audience: &str) -> Result<String> {
         .into())
 }
 impl Api {
-    fn access(&self, r: &Request) -> Result<Access> {
-        let token = header(r, "Authorization")
+    fn access(&self, r: &WireRequest) -> Result<Access> {
+        let token = r
+            .authorization
+            .as_deref()
             .and_then(|s| s.strip_prefix("Bearer "))
             .context("missing bearer token")?;
         let (user, key) = if token.starts_with("psv_") {
@@ -105,19 +157,20 @@ impl Api {
             .state
             .lock()
             .unwrap()
-            .auth(user.as_deref(), key, header(r, "X-Pasiv-Scope"))
+            .auth(user.as_deref(), key, r.scope.as_deref())
     }
-    fn rpc(&self, r: &mut Request, a: &Access) -> Result<Value> {
+    fn rpc(&self, r: &WireRequest, body: &mut dyn Read, a: &Access) -> Result<Value> {
         let st = &self.store;
-        if r.url() == "/v1/archive" {
-            let name = header(r, "X-Pasiv-Name").map(str::to_owned);
-            return import::import(st, a, "-", name.as_deref(), false, Some(r.as_reader()));
+        if r.path == "/v1/archive" {
+            return import::import(st, a, "-", r.name.as_deref(), false, Some(body));
         }
-        ensure!(r.url() == "/v1", "unknown path");
-        let mut body = Vec::new();
-        r.as_reader().take(262145).read_to_end(&mut body)?;
-        ensure!(body.len() <= 262144, "request too large");
-        let action: Action = serde_json::from_slice(&body).context("invalid request")?;
+        ensure!(
+            r.path == "/v1" && r.body_len <= 262144,
+            "invalid request path or size"
+        );
+        let mut data = Vec::new();
+        body.read_to_end(&mut data)?;
+        let action: Action = serde_json::from_slice(&data).context("invalid request")?;
         match action {
             Action::Import {
                 source,
@@ -204,15 +257,26 @@ impl Api {
             other => ops::execute(st, a, other),
         }
     }
-    fn handle(&self, mut req: Request) {
-        let Ok(a) = self.access(&req) else {
-            let _ =
-                req.respond(Response::from_string("authentication required").with_status_code(401));
-            return;
+    fn handle_broker(&self, mut stream: UnixStream) -> Result<()> {
+        let r: WireRequest = receive(&mut stream)?;
+        let limit = if r.path == "/v1/archive" {
+            u64::from(self.store.config.import_mib) << 20
+        } else {
+            262144
         };
-        if req.method() == &tiny_http::Method::Get && req.url() == "/v1/archive" {
+        ensure!(r.body_len <= limit, "request too large");
+        let mut body = tempfile::tempfile()?;
+        let copied = std::io::copy(&mut (&mut stream).take(r.body_len), &mut body)?;
+        ensure!(copied == r.body_len, "truncated request");
+        body.rewind()?;
+        let Ok(a) = self.access(&r) else {
+            return broker_reply(&mut stream, 401, None, b"authentication required");
+        };
+        if r.method == "GET" && r.path == "/v1/archive" {
             let db = self.store.state.lock().unwrap();
-            let file = header(&req, "X-Pasiv-Name")
+            let file = r
+                .name
+                .as_deref()
                 .and_then(|n| db.resolve(&a, Some(n)).ok())
                 .and_then(|d| {
                     let dir = self.store.image(&d);
@@ -221,37 +285,260 @@ impl Api {
                 });
             drop(db);
             if let Some(f) = file {
-                let _ = req.respond(Response::from_file(f));
+                let len = f.metadata()?.len();
+                send(
+                    &mut stream,
+                    &WireResponse {
+                        status: 200,
+                        content_type: Some("application/octet-stream".into()),
+                        body_len: len,
+                    },
+                )?;
+                std::io::copy(&mut f.take(len), &mut stream)?;
             } else {
-                let _ = req.respond(Response::empty(404));
+                broker_reply(&mut stream, 404, None, b"")?;
             }
-            return;
+            return Ok(());
         }
-        if req.method() != &tiny_http::Method::Post {
-            let _ = req.respond(Response::empty(405));
-            return;
+        if r.method != "POST" {
+            return broker_reply(&mut stream, 405, None, b"");
         }
-        let response = match self.rpc(&mut req, &a) {
-            Ok(v) => Response::from_string(v.to_string()).with_header(
-                tiny_http::Header::from_bytes("Content-Type", "application/json").unwrap(),
+        match self.rpc(&r, &mut body, &a) {
+            Ok(v) => broker_reply(
+                &mut stream,
+                200,
+                Some("application/json"),
+                v.to_string().as_bytes(),
             ),
             Err(e) => {
                 eprintln!("request failed: {e:#}");
                 let status = if e.is::<pressure::Busy>() { 503 } else { 400 };
-                Response::from_string(e.to_string()).with_status_code(status)
+                broker_reply(&mut stream, status, None, e.to_string().as_bytes())
             }
-        };
-        let _ = req.respond(response);
+        }
     }
+}
+fn broker_reply(
+    stream: &mut UnixStream,
+    status: u16,
+    content_type: Option<&str>,
+    body: &[u8],
+) -> Result<()> {
+    send(
+        &mut *stream,
+        &WireResponse {
+            status,
+            content_type: content_type.map(str::to_owned),
+            body_len: body.len() as u64,
+        },
+    )?;
+    stream.write_all(body)?;
+    Ok(())
+}
+fn frontend_handle(mut req: Request, socket: &Path, import_mib: u32) {
+    let response = (|| -> Result<Response<Box<dyn Read>>> {
+        let limit = if req.url() == "/v1/archive" {
+            u64::from(import_mib) << 20
+        } else {
+            262144
+        };
+        let mut body = tempfile::tempfile()?;
+        let n = std::io::copy(&mut req.as_reader().take(limit + 1), &mut body)?;
+        ensure!(n <= limit, "request too large");
+        body.rewind()?;
+        let r = WireRequest {
+            method: req.method().as_str().into(),
+            path: req.url().into(),
+            authorization: header(&req, "Authorization").map(str::to_owned),
+            scope: header(&req, "X-Pasiv-Scope").map(str::to_owned),
+            name: header(&req, "X-Pasiv-Name").map(str::to_owned),
+            body_len: n,
+        };
+        let mut stream = UnixStream::connect(socket)?;
+        send(&mut stream, &r)?;
+        std::io::copy(&mut body, &mut stream)?;
+        let answer: WireResponse = receive(&mut stream)?;
+        let headers = answer
+            .content_type
+            .map(|value| tiny_http::Header::from_bytes("Content-Type", value).unwrap())
+            .into_iter()
+            .collect();
+        Ok(Response::new(
+            tiny_http::StatusCode(answer.status),
+            headers,
+            Box::new(stream.take(answer.body_len)),
+            Some(usize::try_from(answer.body_len)?),
+            None,
+        ))
+    })();
+    let response = response.unwrap_or_else(|e| {
+        eprintln!("frontend request failed: {e:#}");
+        Response::new(
+            tiny_http::StatusCode(502),
+            vec![],
+            Box::new(std::io::Cursor::new(b"request failed".to_vec())),
+            Some(14),
+            None,
+        )
+    });
+    let _ = req.respond(response);
+}
+fn frontend(listen: std::net::SocketAddr, socket: &Path, import_mib: u32) -> Result<()> {
+    ensure!(
+        unsafe { libc::geteuid() } == FRONT_UID,
+        "frontend must run without root"
+    );
+    ensure!(listen.ip().is_loopback(), "frontend must bind loopback");
+    let server = Arc::new(tiny_http::Server::http(listen).map_err(|e| anyhow::anyhow!("{e}"))?);
+    writeln!(std::io::stdout(), "READY")?;
+    std::io::stdout().flush()?;
+    for _ in 0..15 {
+        let server = server.clone();
+        let socket = socket.to_path_buf();
+        std::thread::spawn(move || {
+            for req in server.incoming_requests() {
+                frontend_handle(req, &socket, import_mib);
+            }
+        });
+    }
+    for req in server.incoming_requests() {
+        frontend_handle(req, socket, import_mib);
+    }
+    Ok(())
+}
+fn peer_is_frontend(stream: &UnixStream) -> Result<()> {
+    let mut credentials: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut size = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    let ok = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            &mut credentials as *mut _ as *mut _,
+            &mut size,
+        )
+    };
+    ensure!(
+        ok == 0
+            && size as usize == std::mem::size_of::<libc::ucred>()
+            && credentials.uid == FRONT_UID,
+        "unauthorized broker peer"
+    );
+    Ok(())
+}
+fn broker(api: Arc<Api>, listener: UnixListener) {
+    for stream in listener.incoming() {
+        let stream = stream.unwrap_or_else(|e| panic!("broker listener failed: {e}"));
+        let api = api.clone();
+        std::thread::spawn(move || {
+            if let Err(e) = peer_is_frontend(&stream).and_then(|_| api.handle_broker(stream)) {
+                eprintln!("broker request failed: {e:#}");
+            }
+        });
+    }
+}
+fn spawn_frontend(
+    listen: std::net::SocketAddr,
+    socket: &Path,
+    import_mib: u32,
+) -> Result<std::process::Child> {
+    let binary = std::env::current_exe()?;
+    let mut command = if let Ok(unit) = std::env::var("PASIV_PARENT_UNIT") {
+        let mut c = Command::new("systemd-run");
+        c.args([
+            "--collect",
+            "--quiet",
+            "--pipe",
+            "--wait",
+            "--service-type=exec",
+            &format!("--unit=pasiv-frontend-{}", std::process::id()),
+        ])
+        .args([
+            "-p",
+            &format!("User={FRONT_UID}"),
+            "-p",
+            &format!("Group={FRONT_UID}"),
+        ])
+        .args([
+            "-p",
+            "NoNewPrivileges=yes",
+            "-p",
+            "CapabilityBoundingSet=",
+            "-p",
+            "ProtectSystem=strict",
+            "-p",
+            "ProtectHome=yes",
+            "-p",
+            "PrivateDevices=yes",
+            "-p",
+            "PrivateTmp=yes",
+            "-p",
+            "ProtectProc=invisible",
+            "-p",
+            "ProtectKernelTunables=yes",
+            "-p",
+            "ProtectControlGroups=yes",
+            "-p",
+            "RestrictNamespaces=yes",
+            "-p",
+            "LockPersonality=yes",
+            "-p",
+            "RestrictSUIDSGID=yes",
+        ])
+        .args(["-p", &format!("StopPropagatedFrom={unit}")]);
+        c
+    } else {
+        let mut c = Command::new(&binary);
+        c.uid(FRONT_UID).gid(FRONT_UID);
+        unsafe {
+            c.pre_exec(|| {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) < 0
+                    || libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::getppid() == 1 {
+                    return Err(std::io::Error::other("parent exited during startup"));
+                }
+                Ok(())
+            });
+        }
+        c
+    };
+    if std::env::var_os("PASIV_PARENT_UNIT").is_some() {
+        command.arg(&binary);
+    }
+    let mut child = command
+        .env_clear()
+        .env(
+            "PATH",
+            std::env::var_os("PATH").unwrap_or_else(|| "/usr/sbin:/usr/bin:/sbin:/bin".into()),
+        )
+        .args([
+            "--frontend",
+            &listen.to_string(),
+            path(socket),
+            &import_mib.to_string(),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut ready = String::new();
+    std::io::BufReader::new(child.stdout.take().unwrap()).read_line(&mut ready)?;
+    ensure!(ready.trim() == "READY", "frontend failed to bind");
+    Ok(child)
 }
 fn main() -> Result<()> {
     unsafe {
         libc::umask(0o077);
     }
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|s| s == "--frontend") {
+        ensure!(args.len() == 4, "invalid frontend arguments");
+        return frontend(args[1].parse()?, Path::new(&args[2]), args[3].parse()?);
+    }
     let config: Config = toml::from_str(&fs::read_to_string(
-        std::env::args()
-            .nth(1)
-            .context("usage: pasivd CONFIG.toml")?,
+        args.first().context("usage: pasivd CONFIG.toml")?,
     )?)?;
     ensure!(
         config.listen.ip().is_loopback(),
@@ -268,6 +555,7 @@ fn main() -> Result<()> {
         ensure!(!config.audience.is_empty(), "empty OAuth audience");
     }
     net::Address::new(&config, 0)?;
+    verify_front_account()?;
     let store = Store::open(config)?;
     ops::recover(&store)?;
     if let Some(archive) = std::env::var_os("PASIV_INITIAL_IMAGE")
@@ -283,9 +571,18 @@ fn main() -> Result<()> {
         )
         .context("importing initial image")?;
     }
-    let server =
-        Arc::new(tiny_http::Server::http(store.config.listen).map_err(|e| anyhow::anyhow!("{e}"))?);
-    // Publish a fresh login only after the daemon owns the listening socket.
+    let bridge = tempfile::tempdir_in("/run")?;
+    fs::set_permissions(bridge.path(), fs::Permissions::from_mode(0o711))?;
+    let socket = bridge.path().join("broker");
+    let listener = UnixListener::bind(&socket)?;
+    chown(&socket, Some(FRONT_UID), Some(FRONT_UID))?;
+    fs::set_permissions(&socket, fs::Permissions::from_mode(0o600))?;
+    if std::env::var_os("PASIV_PARENT_UNIT").is_some() {
+        // A previous daemon may have crashed before its transient unit stopped.
+        let _ = cmd("systemctl", &["stop", "pasiv-frontend-*.service"]);
+    }
+    let mut front = spawn_frontend(store.config.listen, &socket, store.config.import_mib)?;
+    // Publish a fresh login only after the unprivileged listener has bound.
     let local_token_hash = local
         .then(|| {
             local_login(
@@ -303,17 +600,13 @@ fn main() -> Result<()> {
     std::thread::spawn(move || pressure::sample_guests(&sampler.store));
     let controller = api.clone();
     std::thread::spawn(move || pressure::run(&controller.store));
-    for _ in 0..16 {
-        let server = server.clone();
-        let api = api.clone();
-        std::thread::spawn(move || {
-            for r in server.incoming_requests() {
-                api.handle(r)
-            }
-        });
-    }
+    let handler = api.clone();
+    std::thread::spawn(move || broker(handler, listener));
     loop {
         std::thread::sleep(Duration::from_secs(10));
+        if let Some(status) = front.try_wait()? {
+            bail!("frontend exited: {status}");
+        }
         let mut expired = Vec::new();
         api.sessions.lock().unwrap().retain(|_, s| {
             if s.last.elapsed() < Duration::from_secs(30) {
@@ -340,6 +633,12 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn broker_rejects_other_local_users() -> Result<()> {
+        let (client, _server) = UnixStream::pair()?;
+        assert!(peer_is_frontend(&client).is_err());
+        Ok(())
+    }
     #[test]
     fn local_session_is_private_and_rotates() -> Result<()> {
         use std::os::unix::fs::PermissionsExt;

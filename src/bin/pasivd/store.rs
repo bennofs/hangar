@@ -218,11 +218,16 @@ impl Store {
         Ok(json!({"host_used_bytes":n[0],"host_free_bytes":n[1]}))
     }
 }
+pub fn require_raw(dir: &Path) -> Result<()> {
+    ensure!(
+        dir.join("raw").try_exists()? && !dir.join("trusted").try_exists()?,
+        "VM requires raw disk"
+    );
+    Ok(())
+}
 pub fn require_trusted(dir: &Path) -> Result<()> {
     ensure!(
-        dir.join("trusted").try_exists()?
-            && !dir.join("raw").try_exists()?
-            && !dir.join("exposed").try_exists()?,
+        dir.join("trusted").try_exists()? && !dir.join("raw").try_exists()?,
         "untrusted disk"
     );
     Ok(())
@@ -241,6 +246,34 @@ pub fn mount(dir: &Path, target: &Path) -> Result<()> {
             path(target),
         ],
     )?;
+    Ok(())
+}
+// Give an unprivileged runsc a view of the ext4 image with the same IDs as
+// its OCI user namespace. The on-disk IDs stay unchanged for VM launches.
+pub fn mount_gvisor(dir: &Path, run: &Path) -> Result<()> {
+    let physical = run.join("physical");
+    let mapped = run.join("root");
+    mount(dir, &physical)?;
+    fs::create_dir_all(&mapped)?;
+    if let Err(e) = cmd(
+        "mount",
+        &[
+            "--bind",
+            "--map-users",
+            "0:199998:1",
+            "--map-users",
+            "1:1000000:65535",
+            "--map-groups",
+            "0:199998:1",
+            "--map-groups",
+            "1:1000000:65535",
+            path(&physical),
+            path(&mapped),
+        ],
+    ) {
+        let _ = umount(&physical);
+        return Err(e);
+    }
     Ok(())
 }
 pub fn umount(target: &Path) -> Result<()> {
@@ -291,17 +324,20 @@ mod tests {
     }
 
     #[test]
-    fn mount_requires_positive_trust_and_no_exposure() -> Result<()> {
+    fn disk_tiers_are_mutually_exclusive() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let d = tmp.path();
         assert!(require_trusted(d).is_err());
-        File::create_new(d.join("trusted"))?;
-        require_trusted(d)?;
+        assert!(require_raw(d).is_err());
         File::create_new(d.join("raw"))?;
+        require_raw(d)?;
         assert!(require_trusted(d).is_err());
-        File::create_new(d.join("exposed"))?;
+        File::create_new(d.join("trusted"))?;
+        assert!(require_raw(d).is_err());
+        assert!(require_trusted(d).is_err());
         fs::remove_file(d.join("raw"))?;
-        assert!(require_trusted(d).is_err());
+        require_trusted(d)?;
+        assert!(require_raw(d).is_err());
         Ok(())
     }
 

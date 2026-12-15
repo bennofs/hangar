@@ -1,0 +1,35 @@
+--- a/pkg/sentry/fsimpl/devpts/line_discipline.go
++++ b/pkg/sentry/fsimpl/devpts/line_discipline.go
+@@ -112,7 +112,9 @@
+ 	// +checklocks:outQueue.mu
+ 	column int
+ 
+-	// numReplicas is the number of replica file descriptors.
++	// numReplicas counts open replica file descriptors. Before the first
++	// open, use -1 so master reads block and poll omits HUP. Only a
++	// transition from an open replica to zero should signal hangup.
+ 	//
+ 	// +checklocks:termiosMu
+ 	numReplicas int
+@@ -143,8 +145,9 @@
+ 
+ func newLineDiscipline(termios linux.KernelTermios, terminal *Terminal) *lineDiscipline {
+ 	ld := lineDiscipline{
+-		termios:  termios,
+-		terminal: terminal,
++		termios:     termios,
++		terminal:    terminal,
++		numReplicas: -1,
+ 	}
+ 	ld.inQueue.transformer = &inputQueueTransformer{}
+ 	ld.outQueue.transformer = &outputQueueTransformer{}
+@@ -430,6 +433,9 @@
+ func (l *lineDiscipline) replicaOpen() {
+ 	l.termiosMu.Lock()
+ 	defer l.termiosMu.Unlock()
++	if l.numReplicas < 0 {
++		l.numReplicas = 0
++	}
+ 	l.numReplicas++
+ }
+ 

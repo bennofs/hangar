@@ -2,6 +2,38 @@ use super::*;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+fn permitted_endpoint(ip: std::net::IpAddr) -> bool {
+    // DNS answers are untrusted even when the registry name is configured.
+    // Never let an import worker reach host-local, private, or metadata IPs.
+    match ip {
+        std::net::IpAddr::V4(ip) => ![
+            "0.0.0.0/8",
+            "10.0.0.0/8",
+            "100.64.0.0/10",
+            "127.0.0.0/8",
+            "169.254.0.0/16",
+            "172.16.0.0/12",
+            "192.0.0.0/24",
+            "192.168.0.0/16",
+            "198.18.0.0/15",
+            "224.0.0.0/4",
+            "240.0.0.0/4",
+        ]
+        .iter()
+        .any(|range| range.parse::<ipnet::Ipv4Net>().unwrap().contains(&ip)),
+        std::net::IpAddr::V6(ip) => ![
+            "::/128",
+            "::1/128",
+            "::ffff:0:0/96",
+            "fc00::/7",
+            "fe80::/10",
+            "ff00::/8",
+        ]
+        .iter()
+        .any(|range| range.parse::<ipnet::Ipv6Net>().unwrap().contains(&ip)),
+    }
+}
+
 static BUSY: AtomicBool = AtomicBool::new(false);
 struct Permit;
 impl Drop for Permit {
@@ -111,7 +143,7 @@ fn worker(dir: &Path, endpoints: Option<&[String]>, args: &[&str]) -> Result<()>
             if let Ok(addrs) = (host.as_str(), 443).to_socket_addrs() {
                 for a in addrs {
                     let ip = a.ip();
-                    if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() {
+                    if !permitted_endpoint(ip) {
                         continue;
                     }
                     hosts.push_str(&format!("{ip} {host}\n"));
@@ -372,5 +404,21 @@ mod tests {
         );
         assert!(source("other.example/repo", &hosts).is_err());
         assert!(source("file:///data", &hosts).is_err());
+    }
+    #[test]
+    fn registry_dns_cannot_pin_private_or_metadata_addresses() {
+        for ip in [
+            "127.0.0.1",
+            "10.1.2.3",
+            "169.254.169.254",
+            "fc00::1",
+            "fe80::1",
+            "::ffff:127.0.0.1",
+        ] {
+            assert!(!permitted_endpoint(ip.parse().unwrap()), "allowed {ip}");
+        }
+        for ip in ["1.1.1.1", "2606:4700:4700::1111"] {
+            assert!(permitted_endpoint(ip.parse().unwrap()), "blocked {ip}");
+        }
     }
 }

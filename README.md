@@ -5,8 +5,108 @@ API that other clients can use. See [the acceptance contract](ACCEPTANCE.md).
 
 This is a development implementation. Use a disposable, dedicated host.
 The daemon has root privileges. It creates mounts, transient systemd units,
-network namespaces, routes and nftables rules. It has not had a production
-isolation review.
+network namespaces, routes and nftables rules. The source has been reviewed
+for untrusted-code boundaries, but the complete host, kernel, runtimes and
+image tools have not been independently assessed as a production sandbox.
+
+## Security model for untrusted code
+
+Treat the guest workload, OCI image contents, imported archives, guest disk,
+guest network traffic and guest agent replies as hostile. Trust the host
+administrator, daemon configuration, binaries, host kernel, systemd, gVisor,
+the VMMs and image tools. Anyone with a scope key can run code and read or
+modify objects in that scope. Every OAuth member of a shared scope has the
+same access. Public image names can be replaced by any OAuth user; pin a
+reviewed image by digest or in a private scope when its contents matter.
+
+For arbitrary code from unknown repositories, prefer `--backend firecracker`
+or `--backend cloud-hypervisor` on a disposable, dedicated host. The VMM runs
+as a dedicated numeric user in a restricted systemd unit and receives its
+disk, kernel, initrd, I/O directory and required executable files. VM disks
+are marked raw before guest access; snapshots and copies retain that status.
+The daemon refuses to mount raw disks on the host. VM memory snapshots are
+copied into read-only backing files; restores pin those files in their own
+runtime directory and cannot write the source snapshot. A VM still exposes the
+host's KVM, TAP and VMM implementation to untrusted guest input. Keep the
+host kernel and runtimes patched. gVisor is the default and uses a different
+boundary: the root daemon mounts its writable ext4 disk, then gives non-root
+runsc an ID-mapped view. The mapping preserves the disk's on-disk UIDs and
+GIDs for VM launches and for snapshots. DirectFS gives the gVisor sentry
+higher privileges so it can access container filesystems directly. Do not
+treat either backend as protection from a compromised host administrator or
+a vulnerability in its runtime.
+
+This is not yet a hardened multi-tenant execution service. The gVisor runtime
+runs as UID/GID 199998 with OCI user namespace mappings and uses the same
+mapping for starts, checkpoints and restores. Its transient unit exposes only
+its own runtime directory and uses a network namespace set up by the root
+daemon. All gVisor instances currently share this host UID and subordinate
+range; separate host identities per tenant remain necessary before treating
+them as independent boundaries after a runtime escape. The `newuidmap` and
+`newgidmap` helpers need `CAP_SETUID` and
+`CAP_SETGID` and, on NixOS, `CAP_SETPCAP` in the unit's capability bound and
+require privilege gain at startup. The daemon still performs privileged disk
+and network setup. VM processes run without root; the daemon checks their
+effective UID, capabilities,
+`NoNewPrivs`, seccomp mode, mount namespace and jail root after boot. Cloud
+Hypervisor also enables Landlock. These checks fail a launch if the process
+does not have the expected boundary. They do not prove the VMM or kernel has
+no exploitable bugs. VM processes remain in the host network
+namespace, and Firecracker is not launched through its jailer. Test escape
+containment across starts, snapshots, restores and recovery on every
+supported host before relying on pasiv for hostile multi-tenant workloads.
+
+The HTTP listener runs as numeric UID/GID 199999. The root daemon holds the
+private store and accepts requests only from that UID over a private Unix
+socket; it still checks tokens and scopes before executing operations. The
+NixOS module runs the listener in a restricted transient systemd unit bound
+to `pasiv.service`. A manually started daemon uses an unprivileged child
+process with `NoNewPrivs` and a parent-death signal. The daemon requires a
+local `pasiv-frontend` system account with UID and GID 199999; the NixOS
+module creates it. On a manual install, create this account before starting
+the daemon. gVisor also needs a dedicated UID/GID 199998, subordinate ID
+range 1000000–1065534, working `newuidmap` and `newgidmap` helpers, and
+kernel and filesystem support for ID-mapped mounts. Reserve the VM IDs
+starting at 200000. This mapping covers guest UIDs/GIDs 0–65535; images that
+need higher IDs require a larger mapping. Do not allocate any of these IDs to
+other services.
+
+```sh
+sudo groupadd --gid 199999 pasiv-frontend
+sudo useradd --system --uid 199999 --gid 199999 --no-create-home \
+  --shell /usr/sbin/nologin pasiv-frontend
+sudo groupadd --gid 199998 pasiv-gvisor
+sudo useradd --system --uid 199998 --gid 199998 --no-create-home \
+  --shell /usr/sbin/nologin pasiv-gvisor
+sudo usermod --add-subuids 1000000-1065534 \
+  --add-subgids 1000000-1065534 pasiv-gvisor
+```
+
+Image imports run in transient systemd workers. Registry downloads are
+restricted to configured hostnames and resolved addresses outside common
+private and link-local ranges. Archive unpacking runs without network access.
+The unpacker has write access to the new image filesystem, so image tools
+and the host filesystem parser remain
+part of the trusted computing base. Import only into a dedicated store and
+keep skopeo, umoci and the host kernel patched. Do not place other host data
+in the store or make its paths writable by unprivileged host users.
+
+Online guests can reach public network destinations. Host firewall rules
+block guest traffic to the host, other `pvs*` endpoints, common private and
+link-local ranges, including IPv4 metadata addresses, and IPv6 unique-local
+and link-local ranges. These rules do not replace an upstream egress policy:
+public proxies, NAT64 gateways or services exposed through public addresses
+can still provide access to internal resources. Use `--offline` or restrict
+the entire scope with `pasiv scope offline` when code needs no network. If
+online access is required, apply an upstream policy for the destinations you
+intend to allow.
+
+Keep the API on loopback. For remote use, terminate TLS at a trusted proxy
+with authentication, request timeouts and upload limits. Protect the local
+session, OAuth introspection credentials and proxy configuration as host
+secrets. A scope key is a full access credential for its scope. The service
+does not provide an availability guarantee: guest resource exhaustion,
+disk pressure and runtime failures can disrupt the host or other guests.
 
 ## Nix and NixOS
 

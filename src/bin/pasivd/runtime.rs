@@ -2,7 +2,7 @@ use super::*;
 use Backend::*;
 use net::Address;
 use std::os::unix::{
-    fs::{PermissionsExt, chown},
+    fs::{MetadataExt, PermissionsExt, chown},
     net::UnixStream,
 };
 use std::thread::sleep;
@@ -56,89 +56,181 @@ fn wait<T>(mut f: impl FnMut() -> Result<T>) -> Result<T> {
         }
     }
 }
+const GVISOR_UID: u32 = 199998;
+
+fn verify_gvisor_account() -> Result<()> {
+    let uid = GVISOR_UID.to_string();
+    let accounts = fs::read_to_string("/etc/passwd")?
+        .lines()
+        .filter_map(|line| {
+            let f: Vec<_> = line.split(':').collect();
+            (f.len() >= 4 && f[2] == uid).then(|| (f[0].to_owned(), f[3].to_owned()))
+        })
+        .collect::<Vec<_>>();
+    let groups = fs::read_to_string("/etc/group")?
+        .lines()
+        .filter_map(|line| {
+            let f: Vec<_> = line.split(':').collect();
+            (f.len() >= 3 && f[2] == uid).then(|| f[0].to_owned())
+        })
+        .collect::<Vec<_>>();
+    ensure!(
+        accounts == [("pasiv-gvisor".into(), uid)] && groups == ["pasiv-gvisor"],
+        "reserve UID/GID 199998 for pasiv-gvisor"
+    );
+    for file in ["/etc/subuid", "/etc/subgid"] {
+        ensure!(
+            fs::read_to_string(file)?
+                .lines()
+                .any(|line| line == "pasiv-gvisor:1000000:65535"),
+            "reserve subordinate IDs 1000000..1065535 for pasiv-gvisor in {file}"
+        );
+    }
+    Ok(())
+}
+
 fn runsc(st: &Store, o: &Object, argv: &[&str]) -> Result<String> {
+    runsc_with_image(st, o, argv, None)
+}
+fn runsc_with_image(
+    st: &Store,
+    o: &Object,
+    argv: &[&str],
+    image: Option<(&Path, bool)>,
+) -> Result<String> {
     let mut args = vec![
-        "--gofer-network-namespace=new",
-        "--network=sandbox",
+        "--network=host",
         "--overlay2=none",
         "--host-uds=create",
-        "--directfs=false",
+        "--directfs=true",
         "--ignore-cgroups",
     ];
     let root = format!("--root={}", path(&st.run(&o.id).join("sc")));
     args.push(&root);
     args.extend(argv);
     args.push(&o.id);
-    let mut c = if matches!(argv[0], "run" | "restore") {
-        let mut c = std::process::Command::new("systemd-run");
+    let start = matches!(argv[0], "run" | "restore");
+    let run = st.run(&o.id);
+    let mut c = std::process::Command::new("systemd-run");
+    c.args(["--collect", "--quiet"]);
+    c.arg(format!(
+        "--setenv=PATH=/run/wrappers/bin:{}",
+        std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into())
+    ));
+    if start {
         c.args([
-            "--collect",
-            "--quiet",
             "--service-type=oneshot",
             "--remain-after-exit",
             "--slice=system.slice",
             &format!("--unit=pasiv-{}", o.id),
-            "-p",
-            &format!("MemoryMax={}M", o.memory_mib),
-            "-p",
-            &format!("CPUQuota={}00%", o.cpus),
-            "-p",
-            "TasksMax=512",
-            "-p",
-            "TimeoutStartSec=30",
         ]);
-        // runsc sets up namespaces and packet sockets before dropping privileges.
-        // RestrictSUIDSGID causes ENOSYS opening checkpoints on systemd 257.
-        for property in [
-            "NoNewPrivileges=yes",
-            "ProtectSystem=strict",
-            "ProtectHome=read-only",
-            "PrivateTmp=yes",
-            "PrivateIPC=yes",
-            "PrivateDevices=yes",
-            "ProtectProc=invisible",
-            "ProtectKernelTunables=yes",
-            "ProtectKernelModules=yes",
-            "ProtectKernelLogs=yes",
-            "ProtectControlGroups=yes",
-            "ProtectClock=yes",
-            "LockPersonality=yes",
-            "RestrictRealtime=yes",
-            "CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_FOWNER \
-             CAP_FSETID CAP_KILL CAP_SETGID CAP_SETUID CAP_SETPCAP CAP_NET_BIND_SERVICE \
-             CAP_NET_ADMIN CAP_NET_RAW CAP_SYS_CHROOT CAP_SYS_PTRACE CAP_SYS_ADMIN \
-             CAP_SYS_RESOURCE CAP_MKNOD CAP_SETFCAP",
-            // Hide the catalog and other instances. The bundle includes the
-            // writable root mount, guest socket directory and runsc state.
-            &format!("TemporaryFileSystem={}:ro", path(&st.config.root)),
-            &format!("BindPaths={}", path(&st.run(&o.id))),
-        ] {
-            c.args(["-p", property]);
-        }
-        if argv[0] == "restore" {
-            c.arg("-p").arg(format!(
-                "BindReadOnlyPaths={}",
-                path(&st.obj(&o.id).join("memory"))
-            ));
-        }
-        c.arg(&st.config.runsc);
-        c
     } else {
-        std::process::Command::new(&st.config.runsc)
-    };
+        c.args(["--pipe", "--wait"]);
+    }
+    for property in [
+        format!("User={GVISOR_UID}"),
+        format!("Group={GVISOR_UID}"),
+        format!("MemoryMax={}M", o.memory_mib),
+        format!("CPUQuota={}00%", o.cpus),
+        "TasksMax=512".into(),
+        "TimeoutStartSec=30".into(),
+        // NixOS's newuidmap/newgidmap wrappers carry CAP_SETPCAP in
+        // addition to the mapping capability. runsc starts with none.
+        "CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_SETPCAP".into(),
+        "NoNewPrivileges=no".into(),
+        "ProtectSystem=strict".into(),
+        "ProtectHome=yes".into(),
+        "PrivateTmp=yes".into(),
+        "PrivateIPC=yes".into(),
+        "PrivateDevices=yes".into(),
+        "ProtectProc=invisible".into(),
+        "ProtectKernelTunables=yes".into(),
+        "ProtectKernelModules=yes".into(),
+        "ProtectKernelLogs=yes".into(),
+        "ProtectControlGroups=yes".into(),
+        "ProtectClock=yes".into(),
+        "LockPersonality=yes".into(),
+        "RestrictRealtime=yes".into(),
+        // Hide the catalog and other instances. The bundle includes the
+        // writable root mount, guest socket directory and runsc state.
+        format!("TemporaryFileSystem={}:ro", path(&st.config.root)),
+        format!("BindPaths={}", path(&run)),
+        format!(
+            "NetworkNamespacePath=/run/netns/pvs{}",
+            o.slot.context("missing slot")?
+        ),
+    ] {
+        c.args(["-p", &property]);
+    }
+    if let Some((source, readonly)) = image {
+        let destination = run.join("image");
+        fs::create_dir_all(&destination)?;
+        c.args([
+            "-p",
+            &format!(
+                "{}={}:{}",
+                if readonly {
+                    "BindReadOnlyPaths"
+                } else {
+                    "BindPaths"
+                },
+                path(source),
+                path(&destination)
+            ),
+        ]);
+    }
+    c.arg(&st.config.runsc);
     let status = c
         .env_remove("PASIV_INTROSPECTION_AUTH")
         .args(args)
         .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .status()?;
-    ensure!(status.success(), "runsc failed");
+        .output()?;
+    if !status.status.success() {
+        let detail = if start {
+            cmd(
+                "journalctl",
+                &[
+                    "-u",
+                    &format!("pasiv-{}.service", o.id),
+                    "-n",
+                    "8",
+                    "--no-pager",
+                ],
+            )
+            .unwrap_or_default()
+        } else {
+            String::from_utf8_lossy(&status.stderr).into_owned()
+        };
+        bail!(
+            "runsc failed: {}",
+            detail.chars().take(1024).collect::<String>()
+        );
+    }
+    if start {
+        let unit = format!("pasiv-{}.service", o.id);
+        wait(|| {
+            if cmd("systemctl", &["is-failed", &unit]).is_ok() {
+                bail!(
+                    "runsc unit failed: {}",
+                    cmd("journalctl", &["-u", &unit, "-n", "8", "--no-pager"]).unwrap_or_default()
+                );
+            }
+            ensure!(
+                cmd("systemctl", &["is-active", &unit])?.trim() == "active",
+                "runsc unit pending"
+            );
+            Ok(())
+        })?;
+    }
     Ok(String::new())
 }
-fn gvisor(st: &Store, o: &Object, a: &Address, restore: bool) -> Result<()> {
+fn gvisor(st: &Store, o: &Object, _a: &Address, restore: bool) -> Result<()> {
+    verify_gvisor_account()?;
     let run = st.run(&o.id);
     let root = run.join("root");
-    mount(&st.obj(&o.id), &root)?;
+    chown(&run, Some(GVISOR_UID), Some(GVISOR_UID))?;
+    chown(run.join("io"), Some(GVISOR_UID), Some(GVISOR_UID))?;
+    mount_gvisor(&st.obj(&o.id), &run)?;
     let caps = ["CAP_SETUID", "CAP_SETGID", "CAP_CHOWN", "CAP_DAC_OVERRIDE"];
     let spec = json!({
         "ociVersion":"1.0.2","root":{"path":root},
@@ -150,9 +242,10 @@ fn gvisor(st: &Store, o: &Object, a: &Address, restore: bool) -> Result<()> {
         },
         "linux":{
             "namespaces":[
-                {"type":"network","path":format!("/run/netns/{}",a.host)},
-                {"type":"mount"},{"type":"pid"},{"type":"ipc"},{"type":"uts"}
+                {"type":"user"},{"type":"mount"},{"type":"pid"},{"type":"ipc"},{"type":"uts"}
             ],
+            "uidMappings":[{"containerID":0,"hostID":GVISOR_UID,"size":1},{"containerID":1,"hostID":1000000,"size":65535}],
+            "gidMappings":[{"containerID":0,"hostID":GVISOR_UID,"size":1},{"containerID":1,"hostID":1000000,"size":65535}],
             "resources":{"cpu":{"quota":u64::from(o.cpus)*100000,"period":100000},"memory":{"limit":u64::from(o.memory_mib)<<20}}
         },
         "mounts":[
@@ -163,8 +256,10 @@ fn gvisor(st: &Store, o: &Object, a: &Address, restore: bool) -> Result<()> {
         ]
     });
     save(&run, "config.json", &spec)?;
+    chown(run.join("config.json"), Some(GVISOR_UID), Some(GVISOR_UID))?;
     if restore {
-        runsc(
+        let image = st.obj(&o.id).join("memory");
+        runsc_with_image(
             st,
             o,
             &[
@@ -173,8 +268,9 @@ fn gvisor(st: &Store, o: &Object, a: &Address, restore: bool) -> Result<()> {
                 "--bundle",
                 path(&run),
                 "--image-path",
-                path(&st.obj(&o.id).join("memory")),
+                path(&run.join("image")),
             ],
+            Some((&image, true)),
         )?;
     } else {
         runsc(st, o, &["run", "--detach", "--bundle", path(&run)])?;
@@ -197,7 +293,8 @@ fn request(
     let mut args = vec![
         "--noproxy",
         "*",
-        "-fsS",
+        "-sS",
+        "--fail-with-body",
         "--max-time",
         timeout,
         "--unix-socket",
@@ -212,7 +309,20 @@ fn request(
         args.extend(["-d", &data]);
     }
     args.push(&url);
-    cmd("curl", &args)
+    let output = std::process::Command::new("curl").args(&args).output()?;
+    ensure!(
+        output.status.success(),
+        "VMM API {endpoint} failed: {} {}",
+        String::from_utf8_lossy(&output.stderr)
+            .chars()
+            .take(256)
+            .collect::<String>(),
+        String::from_utf8_lossy(&output.stdout)
+            .chars()
+            .take(1024)
+            .collect::<String>()
+    );
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 pub fn memory_psi(st: &Store, o: &Object) -> Option<MemoryPsi> {
@@ -415,6 +525,10 @@ fn link_snapshot(source: &Path, target: &Path, tap: Option<&str>) -> Result<()> 
         {
             let mut config: Value = load(&entry.path())?;
             config["net"][0]["tap"] = json!(tap);
+            config["landlock_rules"] = json!([
+                {"path":"/memory","access":"rw"},
+                {"path":"/snapshot","access":"r"}
+            ]);
             save(target, "config.json", &config)?;
             fs::set_permissions(file, fs::Permissions::from_mode(0o444))?;
         } else {
@@ -457,6 +571,20 @@ fn vm(st: &Store, o: &Object, a: &Address, snapshot: Option<&Path>) -> Result<()
         "NoNewPrivileges=yes",
         "CapabilityBoundingSet=",
         "ProtectSystem=strict",
+        "ProtectHome=yes",
+        "ProtectProc=invisible",
+        "ProtectKernelTunables=yes",
+        "ProtectKernelModules=yes",
+        "ProtectKernelLogs=yes",
+        "ProtectControlGroups=yes",
+        "ProtectClock=yes",
+        "PrivateIPC=yes",
+        "LockPersonality=yes",
+        "RestrictRealtime=yes",
+        "RestrictSUIDSGID=yes",
+        "RestrictNamespaces=yes",
+        "SystemCallFilter=~@mount @swap @reboot @raw-io",
+        "UMask=0077",
         "DevicePolicy=closed",
         "DeviceAllow=/dev/kvm rw",
         "DeviceAllow=/dev/net/tun rw",
@@ -550,9 +678,13 @@ fn vm(st: &Store, o: &Object, a: &Address, snapshot: Option<&Path>) -> Result<()
         args.extend([
             "--restore".into(),
             "source_url=file:///snapshot,memory_restore_mode=copyonwrite,resume=true".into(),
+            "--landlock".into(),
         ]);
     } else {
         args.extend([
+            "--landlock".into(),
+            "--landlock-rules".into(),
+            "path=/memory,access=rw".into(),
             "--kernel".into(),
             "/kernel".into(),
             "--initramfs".into(),
@@ -602,6 +734,56 @@ fn vm(st: &Store, o: &Object, a: &Address, snapshot: Option<&Path>) -> Result<()
     Ok(())
 }
 
+fn verify_vmm_status(status: &str, uid: u32) -> Result<()> {
+    let field = |key: &str| -> Result<&str> {
+        status
+            .lines()
+            .find_map(|line| line.strip_prefix(key))
+            .map(str::trim)
+            .context("missing VMM process status")
+    };
+    let ids = field("Uid:")?
+        .split_whitespace()
+        .map(str::parse::<u32>)
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    ensure!(
+        ids.len() == 4 && ids.iter().all(|id| *id == uid),
+        "VMM has unexpected UID"
+    );
+    for capability in ["CapInh:", "CapPrm:", "CapEff:", "CapBnd:", "CapAmb:"] {
+        ensure!(
+            u128::from_str_radix(field(capability)?, 16)? == 0,
+            "VMM has capabilities"
+        );
+    }
+    ensure!(field("NoNewPrivs:")? == "1", "VMM can gain privileges");
+    ensure!(field("Seccomp:")? == "2", "VMM lacks seccomp filtering");
+    Ok(())
+}
+fn verify_vmm(st: &Store, o: &Object) -> Result<()> {
+    let unit = format!("pasiv-{}.service", o.id);
+    let pid: u32 = cmd("systemctl", &["show", "-p", "MainPID", "--value", &unit])?
+        .trim()
+        .parse()?;
+    ensure!(pid > 0, "VMM has no main process");
+    let proc = Path::new("/proc").join(pid.to_string());
+    verify_vmm_status(
+        &fs::read_to_string(proc.join("status"))?,
+        200000 + o.slot.context("missing slot")?,
+    )?;
+    ensure!(
+        fs::read_link(proc.join("ns/mnt"))? != fs::read_link("/proc/self/ns/mnt")?,
+        "VMM shares host mount namespace"
+    );
+    let jail = st.run(&o.id).join("jail");
+    ensure!(
+        fs::metadata(proc.join("root"))?.dev() == fs::metadata(&jail)?.dev()
+            && fs::metadata(proc.join("root"))?.ino() == fs::metadata(&jail)?.ino(),
+        "VMM root escaped jail"
+    );
+    Ok(())
+}
+
 pub fn start(st: &Store, o: &Object, snapshot: Option<&Path>) -> Result<()> {
     let restore = snapshot.is_some();
     let slot = o.slot.context("missing slot")?;
@@ -615,18 +797,7 @@ pub fn start(st: &Store, o: &Object, snapshot: Option<&Path>) -> Result<()> {
         gvisor(st, o, &addr, restore)?;
     } else {
         for id in std::iter::once(&o.id).chain(o.borrowed.iter()) {
-            let dir = st.obj(id);
-            ensure!(
-                dir.join("raw").try_exists()? && !dir.join("trusted").try_exists()?,
-                "VM requires raw disk"
-            );
-            File::options()
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(dir.join("exposed"))?
-                .sync_all()?;
-            sync_dir(&dir)?;
+            require_raw(&st.obj(id))?;
         }
         vm(st, o, &addr, snapshot)?;
         if !o.offline {
@@ -644,7 +815,11 @@ pub fn start(st: &Store, o: &Object, snapshot: Option<&Path>) -> Result<()> {
         send(&mut stream, &Guest::Boot(w, o.mode == Mode::System))?;
         ensure!(receive::<bool>(&mut stream)?, "guest rejected boot");
     }
-    wait(|| call(st, o, &Guest::Ping))
+    wait(|| call(st, o, &Guest::Ping))?;
+    if o.backend != Gvisor {
+        verify_vmm(st, o)?;
+    }
+    Ok(())
 }
 pub fn stop(st: &Store, o: &Object) -> Result<()> {
     let run = st.run(&o.id);
@@ -664,6 +839,7 @@ pub fn stop(st: &Store, o: &Object) -> Result<()> {
     if o.backend == Gvisor {
         umount(&run.join("sc/null-netns"))?;
         umount(&run.join("root"))?;
+        umount(&run.join("physical"))?;
     }
     if let Some(n) = o.slot {
         Address::new(&st.config, n)?.down()?;
@@ -741,10 +917,18 @@ pub fn snapshot(st: &Store, o: &Object, dest: &Path, live: bool) -> Result<()> {
                 Gvisor => {
                     let mem = dest.join("memory");
                     fs::create_dir(&mem)?;
-                    runsc(
+                    chown(&mem, Some(GVISOR_UID), Some(GVISOR_UID))?;
+                    let image = st.run(&o.id).join("image");
+                    runsc_with_image(
                         st,
                         o,
-                        &["checkpoint", "--leave-running", "--image-path", path(&mem)],
+                        &[
+                            "checkpoint",
+                            "--leave-running",
+                            "--image-path",
+                            path(&image),
+                        ],
+                        Some((&mem, false)),
                     )?;
                 }
                 Firecracker | CloudHypervisor => {
@@ -789,6 +973,9 @@ pub fn snapshot(st: &Store, o: &Object, dest: &Path, live: bool) -> Result<()> {
     result
 }
 pub fn healthy(st: &Store, o: &Object) -> bool {
+    if o.backend != Gvisor && verify_vmm(st, o).is_err() {
+        return false;
+    }
     let _ = fs::remove_file(st.run(&o.id).join("io/hold"));
     if call(st, o, &Guest::Ping).is_ok() {
         return true;
@@ -827,6 +1014,21 @@ fn snapshot_links_pin_ram_but_keep_tap_config_private() -> Result<()> {
             tap
         );
         fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+#[test]
+fn vmm_status_must_be_unprivileged_and_filtered() -> Result<()> {
+    let good = "Uid:\t200000\t200000\t200000\t200000\nCapInh:\t0000000000000000\nCapPrm:\t0000000000000000\nCapEff:\t0000000000000000\nCapBnd:\t0000000000000000\nCapAmb:\t0000000000000000\nNoNewPrivs:\t1\nSeccomp:\t2\n";
+    verify_vmm_status(good, 200000)?;
+    for bad in [
+        good.replace("200000\t200000", "0\t0"),
+        good.replace("0000000000000000", "0000000000200000"),
+        good.replace("NoNewPrivs:\t1", "NoNewPrivs:\t0"),
+        good.replace("Seccomp:\t2", "Seccomp:\t0"),
+    ] {
+        assert!(verify_vmm_status(&bad, 200000).is_err());
     }
     Ok(())
 }

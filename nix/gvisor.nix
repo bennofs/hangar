@@ -3,6 +3,8 @@
 # The pinned Nixpkgs package only installs runsc and the containerd shim.
 # Build runsc and its standard sidecars from the same Go source tree.
 gvisor.overrideAttrs (old: {
+  # Nix reads the PTY master while its builder is still opening the replica.
+  patches = (old.patches or [ ]) ++ [ ./gvisor-pty.patch ];
   subPackages = [
     "runsc"
     "runsc/cmd/sentry"
