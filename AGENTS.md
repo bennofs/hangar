@@ -1,0 +1,4 @@
+- Always commit your changes when you're done.
+- When a follow-up request revises changes already committed in the same session, amend the original commit.
+- Choose tests based on what changed. Default to functional tests. Run slower tests only if you expect failures or are unsure about your changes.
+- Never update README.md unless explicitly asked.
