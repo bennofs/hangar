@@ -18,7 +18,7 @@ let
   host = build pkgs "pasiv" [];
   firmware = if pkgs.stdenv.hostPlatform.isAarch64 then "CLOUDHV_EFI.fd" else "CLOUDHV.fd";
   vmms = [ pkgs.firecracker pkgs.cloud-hypervisor ];
-  importTools = [ host pkgs.skopeo pkgs.umoci pkgs.e2fsprogs.bin ];
+  importTools = [ host pkgs.skopeo pkgs.umoci pkgs.e2fsprogs.bin pkgs.xfsprogs.bin ];
   closure = rootPaths: "${pkgs.closureInfo { inherit rootPaths; }}/store-paths";
 in pkgs.runCommand "pasiv" { nativeBuildInputs = [ pkgs.makeWrapper ]; passthru = { inherit guest host; }; } ''
   mkdir -p $out/bin

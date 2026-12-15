@@ -58,6 +58,16 @@ Each VM has a private IPv6 /64 shown as `ipv6_prefix` in inspect. Managed Linux 
 
 ## OCI images and access
 
+Use `--fs xfs` to build an XFS root disk. The default is `--fs ext4`. This works for registry pulls, client pulls and local OCI archives. Raw imports preserve the supplied filesystem and reject `--fs`.
+
+```sh
+pasiv image import builder docker://docker.io/library/busybox:latest --fs xfs
+pasiv image list
+pasiv run build --image builder -t -- /bin/sh
+```
+
+The `fs` field in `image list` shows the selected filesystem, or null for a raw disk. The OCI digest and exported archive are independent of this choice. If you import the same source with both filesystems, select the desired image by name or ID.
+
 - `pasiv image import base docker://docker.io/library/busybox:latest` sends only the reference to the broker. The broker pulls anonymously over HTTPS in an isolated network namespace using DNS at 1.1.1.1. The host, private networks and other VMs are blocked. For registries requiring local credentials or private connectivity, add `--client-pull` to fetch with the client's Skopeo and upload the archive.
 - Local single-platform OCI archives are always uploaded. Both paths verify and extract offline. Add `--digest sha256:…` to require an expected manifest. Export writes the original archive to a new file. Private sharing uses `image share IMAGE SCOPE`. Each image remains addressable by ID or digest when its name is reassigned.
 - `scope join` reads PASIV_INVITE for an OIDC member joining a shared scope. `key list` shows key fingerprints for `key revoke`. Issued keys can operate workloads, including deleting stopped VMs in their own scope.
@@ -66,8 +76,8 @@ Each VM has a private IPv6 /64 shown as `ipv6_prefix` in inspect. Managed Linux 
 
 - `run` defaults to Firecracker, one CPU, 512 MiB RAM and the image command. Arguments after `--` replace the command. Use `-d` for detached operation, `-t` for a terminal, or `--systemd` for an image with systemd. The broker stops a foreground VM on disconnect. Use `start` to boot the same disk again.
 - `network VM offline` and `scope network offline` have matching online modes. The scope override preserves individual preferences. Exec uses vsock independently of IP connectivity.
-- OCI imports get a sparse 1 TiB ext4 disk. Clones and restores inherit the source capacity. In `inspect`, `disk_capacity_bytes` is logical capacity and `disk_bytes` is the allocated block count in bytes, including shared blocks. Provision enough real space for concurrent writes.
-- `pasiv trim VM` asks the running guest to send discard requests for free space using Linux FITRIM. The ext4 root is mounted without continuous discard, so deleting files alone does not immediately release host storage. Both backends support native discard. Firecracker enables it on every writable drive using the Sync I/O engine.
+- OCI imports get a sparse 1 TiB ext4 or XFS disk. Clones and restores inherit the source capacity. In `inspect`, `disk_capacity_bytes` is logical capacity and `disk_bytes` is the allocated block count in bytes, including shared blocks. Provision enough real space for concurrent writes.
+- `pasiv trim VM` asks the running guest to send discard requests for free space using Linux FITRIM. Both ext4 and XFS roots are mounted without continuous discard, so deleting files alone does not immediately release host storage. Both backends support native discard. Firecracker enables it on every writable drive using the Sync I/O engine.
 - Stop both VMs, then `attach RECEIVER DONOR`. Start the receiver to access /dev/vdb in the guest. Stop it and `detach RECEIVER` before starting or deleting the donor. Snapshotting with a secondary disk is disabled.
 - A snapshot captures memory and disk unless given `--disk`. Memory restores require the original backend and compatible CPU and VMM versions. A disk restore runs the boot workload again.
 

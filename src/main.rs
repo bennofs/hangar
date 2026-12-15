@@ -56,7 +56,9 @@ enum Op {
     #[command(hide = true)]
     Serve,
     #[command(hide = true)]
-    Unpack,
+    Unpack {
+        fs: RootFs,
+    },
     /// Sign in using a browser on any device
     Login,
     /// Forget saved OAuth credentials for this broker
@@ -177,7 +179,10 @@ enum ImageOp {
     Import {
         name: String,
         source: String,
-        /// Upload an unpartitioned raw disk file, preserving its original size
+        /// Root filesystem for OCI imports (default: ext4)
+        #[arg(long, visible_alias = "filesystem", value_enum, conflicts_with = "raw")]
+        fs: Option<RootFs>,
+        /// Upload a raw disk file, preserving its original size
         #[arg(long, conflicts_with = "client_pull")]
         #[serde(default)]
         raw: bool,
@@ -245,6 +250,14 @@ enum Mode {
     Offline,
 }
 
+#[derive(Clone, Copy, Default, Serialize, Deserialize, ValueEnum)]
+#[serde(rename_all = "lowercase")]
+enum RootFs {
+    #[default]
+    Ext4,
+    Xfs,
+}
+
 #[derive(Clone, Serialize, Deserialize, Default)]
 struct Image {
     id: String,
@@ -254,6 +267,8 @@ struct Image {
     public: bool,
     #[serde(default)]
     raw: bool,
+    #[serde(default)]
+    fs: RootFs,
     shares: Vec<String>,
     job: Job,
 }
@@ -325,7 +340,7 @@ fn main() -> Result<()> {
         Op::Login => login::login(),
         Op::Logout => login::logout(),
         Op::Serve => service::serve(),
-        Op::Unpack => images::unpack(),
+        Op::Unpack { fs } => images::unpack(fs),
         _ => client::request(q),
     }
 }

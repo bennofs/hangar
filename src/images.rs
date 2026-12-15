@@ -159,7 +159,7 @@ pub fn import_raw(d: &Path, input: impl Read, size: u64) -> Result<(String, Job)
     Ok((format!("sha256:{:x}", hash.finalize()), job))
 }
 
-pub fn import(d: &Path) -> Result<(String, Job)> {
+pub fn import(d: &Path, root_fs: RootFs) -> Result<(String, Job)> {
     let jail = d.join("extract");
     fs::create_dir(&jail)?;
     // Only new, zero-filled sparse files may use assume_storage_prezeroed.
@@ -179,7 +179,7 @@ pub fn import(d: &Path) -> Result<(String, Job)> {
             "--property=BindReadOnlyPaths={}:/worker",
             env::current_exe()?.display()
         ))
-        .args(["/worker", "unpack"]);
+        .args(["/worker", "unpack", root_fs.to_possible_value().unwrap().get_name()]);
     let result = run(&mut c)?;
     fs::remove_dir_all(jail)?;
     let (digest, job): (String, Job) = serde_json::from_str(&result)?;
@@ -208,7 +208,7 @@ fn blob(desc: &Value) -> Result<PathBuf> {
     );
     Ok(path)
 }
-pub fn unpack() -> Result<()> {
+pub fn unpack(root_fs: RootFs) -> Result<()> {
     ensure!(
         env::current_dir()? == Path::new("/work"),
         "requires import jail"
@@ -249,21 +249,34 @@ pub fn unpack() -> Result<()> {
         ..Job::default()
     };
     run(Command::new("umoci").args(["unpack", "--image", "oci:root", "bundle"]))?;
-    run(Command::new("mkfs.ext4").args([
-        "-q",
-        "-F",
-        "-m",
-        "0",
-        "-i",
-        "262144",
-        "-J",
-        "size=64",
-        "-E",
-        "assume_storage_prezeroed=1,lazy_journal_init=1",
-        "-d",
-        "bundle/rootfs",
-        "/output",
-    ]))?;
+    match root_fs {
+        RootFs::Ext4 => run(Command::new("mkfs.ext4").args([
+            "-q",
+            "-F",
+            "-m",
+            "0",
+            "-i",
+            "262144",
+            "-J",
+            "size=64",
+            "-E",
+            "assume_storage_prezeroed=1,lazy_journal_init=1",
+            "-d",
+            "bundle/rootfs",
+            "/output",
+        ]))?,
+        // Populate directly from the unpacked tree, without a host mount.
+        RootFs::Xfs => run(Command::new("mkfs.xfs").args([
+            "-q",
+            "-f",
+            "-K",
+            "-l",
+            "size=64m",
+            "-p",
+            "bundle/rootfs",
+            "/output",
+        ]))?,
+    };
     println!("{}", json!([desc["digest"], job]));
     Ok(())
 }

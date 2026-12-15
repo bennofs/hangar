@@ -124,7 +124,7 @@ impl Server {
         };
         let sid = &a.scope;
         let value = match &q.op {
-            Op::Serve | Op::Unpack | Op::Login | Op::Logout => bail!(DENIED),
+            Op::Serve | Op::Unpack { .. } | Op::Login | Op::Logout => bail!(DENIED),
             Op::Image(ImageOp::Import { .. }) => self.import(r, &q.op, &a)?,
             Op::Image(ImageOp::Export { image, .. }) => {
                 let (id, raw) = self.read(|c| {
@@ -145,7 +145,8 @@ impl Server {
                     .map(|i| {
                         json!({
                           "id":i.id,"name":i.name,
-                          "digest":i.digest,"public":i.public,"raw":i.raw
+                          "digest":i.digest,"public":i.public,"raw":i.raw,
+                          "fs":(!i.raw).then_some(i.fs)
                         })
                     })
                     .collect();
@@ -207,6 +208,7 @@ impl Server {
             digest,
             source,
             raw,
+            fs,
             client_pull,
         }) = op
         else {
@@ -218,6 +220,11 @@ impl Server {
         if *public {
             a.human()?;
         }
+        ensure!(
+            !*raw || fs.is_none(),
+            "--fs is only available for OCI imports"
+        );
+        let root_fs = fs.unwrap_or_default();
         let mut d = Stage::new()?;
         let (hash, job) = if *raw {
             ensure!(
@@ -247,7 +254,7 @@ impl Server {
                 );
                 archive.sync_all()?;
             }
-            images::import(&d.0)?
+            images::import(&d.0, root_fs)?
         };
         File::open(d.0.join("disk"))?.sync_all()?;
         File::open(&d.0)?.sync_all()?;
@@ -261,6 +268,7 @@ impl Server {
             scope: sid.clone(),
             public: *public,
             raw: *raw,
+            fs: root_fs,
             shares: vec![],
             digest: hash,
             job,

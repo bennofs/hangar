@@ -1,27 +1,26 @@
 # Functional checks
 
-Run on a dedicated host with a writable reflink filesystem. The harness requires root to set up systemd units and networking. It uses an unprivileged CLI for workload operations. Install Bash, Python 3, OpenSSL, util-linux, jq, coreutils, grep, diffutils and systemd. A missing KVM device fails the suite.
+Run on a dedicated systemd host with KVM and a writable reflink filesystem. The harness runs as root to set up systemd units and networking. It uses an unprivileged CLI for workload operations. Install Bash, util-linux, jq, coreutils, grep, diffutils, iproute2, curl, awk and ping.
+
+Build all three fixtures before timing the suite. All five arguments are required.
 
 ```sh
 package=$(nix-build --no-out-link)
 fixture=$(nix-build tests --no-out-link)
-sudo bash tests/oidc.sh "$package/bin/pasiv"
 raw=$(nix-build tests/systemd.nix --arg raw true --no-out-link)
-time sudo bash tests/functional.sh "$package/bin/pasiv" "$fixture" /mnt/reflinks "$raw"
-```
-
-The optional fourth argument exercises raw disk import, SHA-256 verification, systemd boot on both backends and byte-for-byte export.
-
-On x86-64, add an optional fifth argument to test agentless UEFI boot, DHCPv4, SLAAC, IPv6 reachability inside the VM network, broker recovery and restart. Install iproute2, curl, awk and ping on the test host.
-
-```sh
 efi=$(nix-build tests/uefi.nix --no-out-link)
-sudo bash tests/functional.sh "$package/bin/pasiv" "$fixture" /mnt/reflinks "$raw" "$efi"
+time sudo bash tests/functional.sh "$package/bin/pasiv" "$fixture" /mnt/reflinks "$raw" "$efi"
 ```
+
+The suite checks OCI imports with ext4 and XFS, archive integrity, permissions, raw systemd boot, agentless UEFI networking, VMM isolation, broker recovery, snapshots and disk attachment. The UEFI guest obtains an IPv4 lease and an IPv6 address and default route. The test probes it from its router namespace without requiring Internet access.
+
+## Separate integration checks
+
+Run `sudo bash tests/oidc.sh "$package/bin/pasiv"` with Python 3 and OpenSSL installed for the local OIDC tests.
 
 To test server-side downloads separately, run `sudo bash tests/registry.sh "$package/bin/pasiv" /mnt/reflinks`. This contacts Docker Hub from both the server and the explicit client fallback. An optional third argument selects another public `docker://` reference.
 
-The timing budget includes service startup, imports and cleanup with prebuilt binaries and a local fixture. The development host has two x86-64 vCPUs on a Xeon Gold 5218, 8 GiB RAM, Linux 6.12, systemd 257 and a loop-backed Btrfs test volume. See [REVIEW.md](../REVIEW.md) for ownership, checks and release gaps.
+The timing budget includes service startup, imports and cleanup with prebuilt binaries and local fixtures. The development host has two x86-64 vCPUs on a Xeon Gold 5218, 8 GiB RAM, Linux 6.12, systemd 257 and a loop-backed Btrfs test volume. See [REVIEW.md](../REVIEW.md) for ownership, checks and release gaps.
 
 The separate lifecycle checks exercise Firecracker memory growth and shrink, sparse capacity, recursive memory forks, a disk fork, concurrent exec, a PTY and foreground shutdown. A systemd fixture has a oneshot unit that creates /run/started. Run the latter in a disposable local scope.
 

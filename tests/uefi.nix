@@ -1,6 +1,10 @@
 # A GPT disk with a removable-media EFI loader and no Pasiv agent.
 { pkgs ? import (import ../pin.nix) {} }:
 let
+  arm = pkgs.stdenv.hostPlatform.isAarch64;
+  loader = if arm then "BOOTAA64.EFI" else "BOOTX64.EFI";
+  target = if arm then "arm64-efi" else "x86_64-efi";
+  kernel = if arm then "Image" else "bzImage";
   guest = (import ../default.nix { inherit pkgs; }).guest;
 in pkgs.runCommand "pasiv-uefi.raw" {
   nativeBuildInputs = with pkgs; [ grub2_efi gptfdisk mtools dosfstools cpio gzip ];
@@ -39,15 +43,15 @@ in pkgs.runCommand "pasiv-uefi.raw" {
   find . | cpio -o -H newc | gzip > ../initrd
   cd ..
   cat > grub.cfg <<'GRUB'
-  linux /kernel console=ttyS0
+  linux /kernel console=${if arm then "ttyAMA0" else "ttyS0"}
   initrd /initrd
   boot
   GRUB
-  grub-mkstandalone -O x86_64-efi -o BOOTX64.EFI boot/grub/grub.cfg=grub.cfg kernel=${pkgs.linux_6_18}/bzImage initrd=initrd
+  grub-mkstandalone -O ${target} -o ${loader} boot/grub/grub.cfg=grub.cfg kernel=${pkgs.linux_6_18}/${kernel} initrd=initrd
   truncate -s 96M esp
   mkfs.fat -F32 esp
   mmd -i esp ::EFI ::EFI/BOOT
-  mcopy -i esp BOOTX64.EFI ::EFI/BOOT/
+  mcopy -i esp ${loader} ::EFI/BOOT/
   truncate -s 100M "$out"
   sgdisk -n 1:2048:+96M -t 1:ef00 "$out"
   dd if=esp of="$out" bs=1M seek=1 conv=notrunc
