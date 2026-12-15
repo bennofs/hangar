@@ -34,12 +34,17 @@ impl Server {
         Lease(self, ids)
     }
     fn transaction<T>(&self, f: impl FnOnce(&mut Catalog) -> Result<T>) -> Result<T> {
+        let (value, published) = self.publish(f)?;
+        published.finish()?;
+        Ok(value)
+    }
+    fn publish<T>(&self, f: impl FnOnce(&mut Catalog) -> Result<T>) -> Result<(T, Publication)> {
         let mut db = self.db.lock().unwrap();
         let mut next = db.clone();
         let value = f(&mut next)?;
-        next.commit()?;
+        let published = next.commit()?;
         *db = next;
-        Ok(value)
+        Ok((value, published))
     }
     fn read<T>(&self, f: impl FnOnce(&Catalog) -> Result<T>) -> Result<T> {
         f(&self.db.lock().unwrap())
@@ -120,9 +125,9 @@ impl Server {
             Op::Login | Op::Logout => bail!(DENIED),
             Op::Image(ImageOp::Import { .. }) => self.import(r, &q.op, &a)?,
             Op::Image(ImageOp::Delete { image }) => {
-                let id = self.transaction(|c| a.delete_image(c, image))?;
+                let (id, published) = self.publish(|c| a.delete_image(c, image))?;
                 let _guard = self.lock(vec![id.clone()]);
-                fs::remove_dir_all(root().join(id))?;
+                published.remove(root().join(id))?;
                 Value::Null
             }
             Op::Image(ImageOp::Export { image, .. }) => {
@@ -183,11 +188,11 @@ impl Server {
             Op::Snapshot(SnapOp::Delete { snapshot }) => {
                 let snap = self.read(|c| a.vm(&c.snaps, snapshot))?;
                 let _guard = self.lock(vec![snap.id.clone()]);
-                self.transaction(|c| {
+                let ((), published) = self.publish(|c| {
                     c.snaps.remove(&snap.id).context(DENIED)?;
                     Ok(())
                 })?;
-                fs::remove_dir_all(snap.dir())?;
+                published.remove(snap.dir())?;
                 Value::Null
             }
             Op::Run { .. } => return self.launch(s, r, &q.op, &a),
@@ -279,7 +284,7 @@ impl Server {
             digest: hash,
             job,
         };
-        self.transaction(|c| {
+        let ((), published) = self.publish(|c| {
             for old in c
                 .images
                 .values_mut()
@@ -294,6 +299,7 @@ impl Server {
             Ok(())
         })?;
         d.1 = true;
+        published.finish()?;
         Ok(json!({"digest":i.digest,"id":i.id}))
     }
     fn connectivity(&self, scope: &str, id: Option<&str>, mode: Mode) -> Result<Value> {
@@ -313,10 +319,13 @@ impl Server {
             network::gates(links.map(|v| (v, v.online && !c.scopes[scope].offline)))
         };
         apply(&next)?;
-        if let Err(e) = next.commit() {
-            apply(&current)?;
-            return Err(e);
-        }
+        let published = match next.commit() {
+            Ok(published) => published,
+            Err(e) => {
+                apply(&current)?;
+                return Err(e);
+            }
+        };
         let affected: Vec<_> = next
             .vms
             .values()
@@ -341,6 +350,7 @@ impl Server {
             }
         }
         result.context("network policy applied but route update failed")?;
+        published.finish()?;
         Ok(json!({"offline":!online}))
     }
     fn launch(&self, s: &UnixStream, r: BufReader<&UnixStream>, op: &Op, a: &Access) -> Result<()> {
@@ -508,12 +518,12 @@ impl Server {
             }
             Op::Delete { .. } => {
                 ensure!(!v.running, "stop VM first");
-                self.transaction(|c| {
+                let ((), published) = self.publish(|c| {
                     c.free(&id)?;
                     c.vms.remove(&id);
                     Ok(())
                 })?;
-                fs::remove_dir_all(v.dir())?;
+                published.remove(v.dir())?;
                 Value::Null
             }
             Op::Tunnel {
@@ -570,26 +580,30 @@ impl Server {
                     return reply(s, Value::Null);
                 }
                 runtime::resize(&v, *mib, *balloon)?;
-                let result = self.transaction(|c| {
+                let result = self.publish(|c| {
                     let v = c.vms.get_mut(&id).unwrap();
                     if *balloon {
                         v.balloon = Some(*mib)
                     } else {
                         v.target = *mib
                     }
-                    Ok(Value::Null)
+                    Ok(())
                 });
-                if let Err(e) = result {
-                    // The VMM accepted the change but storage rejected it.
-                    let old = if *balloon {
-                        v.balloon.context("balloon disabled")?
-                    } else {
-                        v.target
-                    };
-                    runtime::resize(&v, old, *balloon)
-                        .with_context(|| format!("resize rollback failed after {e:#}"))?;
-                    return Err(e);
-                }
+                let published = match result {
+                    Ok(((), published)) => published,
+                    Err(e) => {
+                        // The VMM accepted the change but storage rejected it.
+                        let old = if *balloon {
+                            v.balloon.context("balloon disabled")?
+                        } else {
+                            v.target
+                        };
+                        runtime::resize(&v, old, *balloon)
+                            .with_context(|| format!("resize rollback failed after {e:#}"))?;
+                        return Err(e);
+                    }
+                };
+                published.finish()?;
                 Value::Null
             }
             Op::Fork { name: n, disk, .. } | Op::Snapshot(SnapOp::Create { name: n, disk, .. }) => {
@@ -605,7 +619,7 @@ impl Server {
                     drop(guard);
                     return self.create(v, d.id(), true, s, r);
                 }
-                self.transaction(|c| {
+                let ((), published) = self.publish(|c| {
                     ensure!(
                         !c.snaps.values().any(|x| x.scope == *sid && x.name == *n),
                         "snapshot exists"
@@ -614,6 +628,7 @@ impl Server {
                     Ok(())
                 })?;
                 d.1 = true;
+                published.finish()?;
                 json!(v.id)
             }
             _ => bail!(DENIED),
@@ -638,7 +653,7 @@ impl Server {
         let source = self.lock(vec![source_id]);
         runtime::clone_file(&src.join("disk"), &d.0.join("disk"), 0o600)?;
         let _state_guard = v.resume.then_some(source);
-        self.transaction(|c| {
+        let ((), published) = self.publish(|c| {
             ensure!(
                 !c.vms
                     .values()
@@ -649,20 +664,25 @@ impl Server {
             c.vms.insert(v.id.clone(), v.clone());
             Ok(())
         })?;
-        checkpoint!("vm.pending");
-        let state = src.join("state");
-        let resume = v.resume;
-        let stream = match self.start(&mut v, resume.then_some(state.as_path()), detach) {
+        d.1 = true;
+        let start = || {
+            published.finish()?;
+            checkpoint!("vm.pending");
+            let state = src.join("state");
+            let resume = v.resume;
+            self.start(&mut v, resume.then_some(state.as_path()), detach)
+        };
+        let stream = match start() {
             Ok(x) => x,
             Err(e) => {
-                self.transaction(|c| {
+                let ((), removed) = self.publish(|c| {
                     c.vms.remove(&v.id);
                     Ok(())
                 })?;
+                removed.remove(v.dir())?;
                 return Err(e);
             }
         };
-        d.1 = true;
         drop(guard);
         if let Some(io) = stream {
             let res = relay(s, r, io);
@@ -847,6 +867,12 @@ pub fn serve() -> Result<()> {
             eprintln!("pasivd: restoring routes for {}: {e}", v.id);
         }
     }
+    // Make recovered removals durable before collecting abandoned disks.
+    if changed {
+        db.commit()?.finish()?;
+    } else {
+        File::open(root())?.sync_all()?;
+    }
     for e in fs::read_dir(root())? {
         let e = e?;
         let id = e.file_name().to_string_lossy().to_string();
@@ -861,9 +887,6 @@ pub fn serve() -> Result<()> {
             }
             fs::remove_dir_all(e.path())?;
         }
-    }
-    if changed {
-        db.commit()?;
     }
     let server = Arc::new(Server {
         db: Mutex::new(db),

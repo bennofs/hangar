@@ -369,6 +369,10 @@ def vm_faults(s, root, fixture, backend):
     print("VM fault matrix", backend, flush=True)
     start(s, root / backend)
     s.run("image", "import", "base", fixture, "--public")
+    inject(s, "catalog.dir-sync", "enospc", "run", "donor", "-d", "--offline",
+           "--memory", "256", "--backend", backend)
+    require(not audit(s, backend + " failed pending commit")["vms"],
+            "failed creation left a pending VM")
     for phase, name in (("vm.pending", "donor"), ("vm.booted", "source")):
         launch = ("run", name, "-d", "--offline", "--memory", "256", "--backend", backend)
         label = inject(s, phase, "kill", *launch)
@@ -396,9 +400,21 @@ def vm_faults(s, root, fixture, backend):
     s.boot()
     audit(s, "after detach publication")
     require(json.loads(s.run("inspect", "source"))["attached"] is None, "lost detach")
-    s.run("delete", "donor")
+    inject(s, "catalog.dir-sync", "eio", "delete", "donor")
+    require(len(audit(s, backend + " published VM delete")["vms"]) == 1,
+            "deleted donor still visible")
     s.run("start", "source")
     s.run("exec", "source", "sh", "-ec", "echo disk >/proof; echo ram >/run/proof; sync")
+    # A late commit error must preserve the published snapshot and its disk.
+    inject(s, "catalog.dir-sync", "eio", "snapshot", "create", "source", "saved")
+    require(len(audit(s, backend + " published snapshot")["snaps"]) == 1,
+            "published snapshot missing")
+    live(s, backend + " after snapshot publication")
+    s.boot()
+    audit(s, backend + " published snapshot recovered")
+    inject(s, "catalog.durable", "enospc", "snapshot", "delete", "saved")
+    require(not audit(s, backend + " published snapshot delete")["snaps"],
+            "deleted snapshot still visible")
     cases = [("snapshot.paused", "kill"), ("snapshot.disk", "enospc"),
              ("snapshot.memory", "kill"), ("snapshot.resume", "eio")]
     s.rng.shuffle(cases)

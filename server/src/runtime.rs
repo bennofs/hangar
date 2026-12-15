@@ -208,6 +208,9 @@ fn watch(v: &mut Vm, pid: u32) -> Result<()> {
 pub fn recover(v: &mut Vm) -> Result<()> {
     watch(v, pid(v)?)?;
     verify(v)?;
+    ensure_running(v)
+}
+fn ensure_running(v: &Vm) -> Result<()> {
     // A broker crash during snapshot creation can leave the VMM paused.
     let path = match v.backend {
         Backend::Firecracker => "/",
@@ -590,7 +593,15 @@ pub fn snapshot(v: &Vm, dest: &Path, memory: bool) -> Result<()> {
         }
         Ok(())
     })();
-    checkpoint!("snapshot.resume");
-    pause(v, false)?;
+    let resume = || {
+        checkpoint!("snapshot.resume");
+        pause(v, false)
+    };
+    if let Err(e) = resume() {
+        // A lost response can mean the VMM already resumed.
+        ensure_running(v)
+            .with_context(|| format!("snapshot resume recovery failed after {e:#}"))?;
+        return Err(e);
+    }
     result
 }

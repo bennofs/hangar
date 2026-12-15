@@ -1,6 +1,28 @@
 //! Durable scope policy. Only generated IDs are filesystem components.
 use super::*;
 pub const DENIED: &str = "not found or access denied";
+// Rename publishes the catalog even if the following durability barrier fails.
+// Callers must adopt the new state before reporting a late error.
+#[must_use]
+pub struct Publication(Result<()>);
+
+impl Publication {
+    pub fn finish(self) -> Result<()> {
+        self.0
+            .map_err(|e| anyhow::anyhow!("catalog published but sync failed: {e:#}"))
+    }
+
+    pub fn remove(self, path: PathBuf) -> Result<()> {
+        // Never unlink backing data while a crash could restore its reference.
+        // On persistent failure leave it for startup garbage collection.
+        if self.0.is_err() {
+            File::open(root())?.sync_all()?;
+        }
+        fs::remove_dir_all(path)?;
+        self.finish()
+    }
+}
+
 type Map<T> = BTreeMap<String, T>;
 #[derive(Default, Serialize, Deserialize, Clone)]
 pub struct Scope {
@@ -202,9 +224,12 @@ impl Catalog {
                         ..Scope::default()
                     },
                 );
-                if let Err(e) = self.commit() {
-                    self.scopes.remove(&home);
-                    return Err(e);
+                match self.commit() {
+                    Ok(published) => published.finish()?,
+                    Err(e) => {
+                        self.scopes.remove(&home);
+                        return Err(e);
+                    }
                 }
             }
             let id = q.scope.clone().unwrap_or(home);
@@ -223,7 +248,7 @@ impl Catalog {
         };
         Ok(Access { scope, user })
     }
-    pub fn commit(&self) -> Result<()> {
+    pub fn commit(&self) -> Result<Publication> {
         let dir = File::open(root())?;
         let path = root().join("next");
         checkpoint!("catalog.create");
@@ -242,10 +267,13 @@ impl Catalog {
             let _ = fs::remove_file(path);
             return Err(e);
         }
-        checkpoint!("catalog.dir-sync");
-        dir.sync_all()?;
-        checkpoint!("catalog.durable");
-        Ok(())
+        let sync = (|| {
+            checkpoint!("catalog.dir-sync");
+            dir.sync_all()?;
+            checkpoint!("catalog.durable");
+            Ok(())
+        })();
+        Ok(Publication(sync))
     }
     pub fn free(&self, id: &str) -> Result<()> {
         ensure!(
