@@ -6,19 +6,25 @@
   outputs =
     { self, nixpkgs }:
     let
-      system = "x86_64-linux";
-      pkgs = nixpkgs.legacyPackages.${system};
+      forAllSystems = nixpkgs.lib.genAttrs (import ./nix/platforms.nix);
     in
     {
-      packages.${system} = rec {
-        pasiv = pkgs.callPackage ./nix/package.nix { };
-        pasiv-guest = pkgs.pkgsStatic.callPackage ./nix/package.nix { guest = true; };
-        default = pasiv;
-      };
+      packages = forAllSystems (
+        system:
+        let
+          pkgs = nixpkgs.legacyPackages.${system};
+        in
+        rec {
+          pasiv = pkgs.callPackage ./nix/package.nix { };
+          pasiv-guest = pkgs.pkgsStatic.callPackage ./nix/package.nix { guest = true; };
+          default = pasiv;
+        }
+      );
 
       nixosModules.default = import ./nix/module.nix self;
 
-      checks.${system} =
+      checks = forAllSystems (
+        system:
         let
           host = nixpkgs.lib.nixosSystem {
             inherit system;
@@ -38,6 +44,7 @@
         {
           inherit (self.packages.${system}) pasiv pasiv-guest;
           service = host.config.systemd.units."pasiv.service".unit;
-        };
+        }
+      );
     };
 }

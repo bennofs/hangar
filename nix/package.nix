@@ -70,6 +70,6 @@ rustPlatform.buildRustPackage {
 
   meta = {
     mainProgram = if guest then "pasiv-guest" else "pasiv";
-    platforms = [ "x86_64-linux" ];
+    platforms = import ./platforms.nix;
   };
 }

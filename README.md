@@ -10,7 +10,8 @@ isolation review.
 
 ## Nix and NixOS
 
-On x86-64 Linux, `nix build` produces `result/bin/pasiv` and
+On x86-64 and ARM64 Linux (`x86_64-linux` and `aarch64-linux`),
+`nix build` produces `result/bin/pasiv` and
 `result/bin/pasivd`. Use `nix run . -- --help` to try the CLI, or
 `nix build .#pasiv-guest` for the static musl guest agent.
 `nix flake check` builds both packages and a sample NixOS service unit.
@@ -42,7 +43,8 @@ Keep secrets out of `settings`, which is written to the Nix store.
 Provide a reflink-capable store and configure forwarding and the firewall
 as described below. For VM backends, supply the matching kernel, initrd
 and static VMM binaries at the configured paths. The module leaves those
-artifacts and host networking to the administrator.
+artifacts and host networking to the administrator. Use a kernel, initrd,
+VMM binaries and container images for the host architecture.
 
 ## Build and run
 
@@ -55,12 +57,13 @@ The tested versions were runsc release-20261207.4, Firecracker 1.18.0
 and Cloud Hypervisor 55.0.
 
 ```sh
-rustup target add x86_64-unknown-linux-musl
+guest_target="$(uname -m)-unknown-linux-musl"
+rustup target add "$guest_target"
 cargo build --locked --release --bin pasiv --bin pasivd
-cargo build --locked --release --no-default-features --target x86_64-unknown-linux-musl --bin pasiv-guest
+cargo build --locked --release --no-default-features --target "$guest_target" --bin pasiv-guest
 sudo install -d /opt/pasiv
 sudo install target/release/pasiv target/release/pasivd /usr/local/bin/
-sudo install target/x86_64-unknown-linux-musl/release/pasiv-guest /opt/pasiv/
+sudo install target/"$guest_target"/release/pasiv-guest /opt/pasiv/
 scripts/initramfs.sh > /tmp/pasiv-initrd
 sudo install -m 644 /tmp/pasiv-initrd /opt/pasiv/initrd
 ```

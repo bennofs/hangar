@@ -27,7 +27,7 @@ in
     package = lib.mkOption {
       type = lib.types.package;
       default = packages.pasiv;
-      defaultText = lib.literalExpression "pasiv.packages.x86_64-linux.pasiv";
+      defaultText = lib.literalExpression "pasiv.packages.${pkgs.stdenv.hostPlatform.system}.pasiv";
       description = "Package providing pasiv and pasivd.";
     };
 
