@@ -15,13 +15,11 @@ in pkgs.runCommand "pasiv-uefi.raw" {
   cd tree
   gzip -dc ${guest}/initrd | cpio -id
   rm init
-  ln -s busybox sh
   cat > init <<'SCRIPT'
-  #!/sh
-  export PATH=/:/bin
-  /busybox mkdir -p /bin /proc /sys /dev /www
-  /busybox mount -t proc proc /proc
-  /busybox --install -s /bin
+  #!/bin/sh
+  export PATH=/bin
+  mkdir -p /proc /sys /dev /www
+  mount -t proc proc /proc
   mount -t sysfs sys /sys
   mount -t devtmpfs dev /dev
   for mod in /mods/*; do insmod "$mod"; done
@@ -32,7 +30,7 @@ in pkgs.runCommand "pasiv-uefi.raw" {
   exec httpd -f -h /www
   SCRIPT
   cat > lease <<'SCRIPT'
-  #!/sh
+  #!/bin/sh
   case "$1" in
     bound|renew)
       ip addr add "$ip/$mask" dev eth0
