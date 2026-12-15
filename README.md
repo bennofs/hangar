@@ -8,6 +8,42 @@ The daemon has root privileges. It creates mounts, transient systemd units,
 network namespaces, routes and nftables rules. It has not had a production
 isolation review.
 
+## Nix and NixOS
+
+On x86-64 Linux, `nix build` produces `result/bin/pasiv` and
+`result/bin/pasivd`. Use `nix run . -- --help` to try the CLI, or
+`nix build .#pasiv-guest` for the static musl guest agent.
+`nix flake check` builds both packages and a sample NixOS service unit.
+
+Add this repository as a flake input named `pasiv` and include the following
+in your NixOS system's modules list, with `pasiv` in scope:
+
+```nix
+pasiv.nixosModules.default
+{
+  services.pasiv = {
+    enable = true;
+    settings = {
+      oauth_url = "https://identity.example.org/introspect";
+      root = "/var/lib/pasiv";
+    };
+    # Optional file containing PASIV_INTROSPECTION_AUTH=...
+    environmentFile = "/run/secrets/pasiv.env";
+  };
+}
+```
+
+Replace the example endpoint and omit `environmentFile` if unused. The
+module installs the CLI, starts `pasiv.service` as root and enables the
+NixOS containers configuration for Skopeo. It supplies gVisor and the static
+guest agent. Other settings default to [pasiv.example.toml](pasiv.example.toml).
+Keep secrets out of `settings`, which is written to the Nix store.
+
+Provide a reflink-capable store and configure forwarding and the firewall
+as described below. For VM backends, supply the matching kernel, initrd
+and static VMM binaries at the configured paths. The module leaves those
+artifacts and host networking to the administrator.
+
 ## Build and run
 
 The tested host was Debian 13 on x86-64, with systemd, cgroup v2, KVM, a
