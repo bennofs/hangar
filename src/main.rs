@@ -63,7 +63,7 @@ enum Op {
     Login,
     /// Forget saved OAuth credentials for this broker
     Logout,
-    /// Import, export, share and select OCI and raw disk images
+    /// Manage OCI and raw disk images
     #[command(subcommand)]
     Image(ImageOp),
     /// Manage memberships, defaults and scope connectivity
@@ -194,6 +194,10 @@ enum ImageOp {
         public: bool,
         #[arg(long)]
         digest: Option<String>,
+    },
+    /// Delete an image owned by this scope by name, ID or digest
+    Delete {
+        image: String,
     },
     Export {
         image: String,

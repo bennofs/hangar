@@ -36,12 +36,41 @@ pub fn name(s: &str) -> Result<()> {
     );
     Ok(())
 }
+impl Image {
+    fn matches(&self, reference: &str) -> bool {
+        self.id == reference
+            || self.digest == reference
+            || !self.name.is_empty() && self.name == reference
+    }
+}
 impl Access {
     pub fn human(&self) -> Result<&str> {
         self.user.as_deref().context("human membership required")
     }
     pub fn visible(&self, i: &Image) -> bool {
         i.public || i.scope == self.scope || i.shares.contains(&self.scope)
+    }
+    pub fn delete_image(&self, c: &mut Catalog, reference: &str) -> Result<String> {
+        self.human()?;
+        let mut matches = c
+            .images
+            .values()
+            .filter(|i| i.scope == self.scope && i.matches(reference));
+        let id = matches.next().context(DENIED)?.id.clone();
+        ensure!(
+            matches.next().is_none(),
+            "ambiguous image, specify an image ID"
+        );
+        c.images.remove(&id);
+        if c.public.as_ref() == Some(&id) {
+            c.public = None;
+        }
+        for scope in c.scopes.values_mut() {
+            if scope.default.as_ref() == Some(&id) {
+                scope.default = None;
+            }
+        }
+        Ok(id)
     }
     pub fn image<'a>(&self, c: &'a Catalog, id: Option<&str>) -> Result<&'a Image> {
         let s = id
@@ -50,9 +79,7 @@ impl Access {
             .context("no default image")?;
         c.images
             .values()
-            .filter(|i| {
-                self.visible(i) && (i.id == s || i.digest == s || !i.name.is_empty() && i.name == s)
-            })
+            .filter(|i| self.visible(i) && i.matches(s))
             .min_by_key(|i| i.scope != self.scope)
             .context(DENIED)
     }

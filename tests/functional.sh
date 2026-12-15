@@ -93,6 +93,11 @@ deny env PASIV_TOKEN="$key" "$bin" image import bad "$fixture" --public
 deny env PASIV_TOKEN="$key" "$bin" image export "$private" "$tmp/denied"
 deny env PASIV_TOKEN="$key" "$bin" image export secret "$tmp/denied"
 p image share secret team
+deny p --scope team image delete secret
+deny p --scope team image delete base
+p --scope team image import temporary "$fixture"
+deny env PASIV_TOKEN="$key" "$bin" image delete temporary
+p --scope team image delete temporary
 PASIV_TOKEN="$key" p image export "$private" "$tmp/shared"
 cmp "$fixture" "$tmp/shared"
 p --scope team key revoke "$(p --scope team key list | jq -r '.[0]')"
@@ -106,6 +111,22 @@ deny p image import invalid docker://example.org/base --raw
 deny p image import invalid "$raw" --raw --client-pull
 truncate -s 512 "$tmp/sector.raw"
 deny p image import invalid "$tmp/sector.raw" --raw --digest sha256:0000
+
+section "Image deletion and defaults"
+old=$(p image import disposable "$tmp/sector.raw" --raw --public | jq -er .id)
+p image default "$old"
+p --scope team scope default "$old"
+sector_digest=$(p image import disposable "$tmp/sector.raw" --raw --public | jq -er .digest)
+deny p image delete "$sector_digest"
+p image delete "$old"
+test ! -e "$PASIV_ROOT/$old"
+deny p image delete "$old"
+p scope list | jq -e 'any(.[]; .scope == "team" and .default == null)' >/dev/null
+jq -e '.public == null' "$PASIV_ROOT/catalog" >/dev/null
+p image delete "$sector_digest"
+deny p image export disposable "$tmp/deleted"
+p image default base
+p --scope team scope default base
 p image import system "$raw" --raw --digest "$digest" | jq -e --arg d "$digest" '.digest == $d' >/dev/null
 p image list | jq -e 'any(.[]; .name == "system" and .raw and .fs == null)' >/dev/null
 for backend in firecracker cloud-hypervisor; do

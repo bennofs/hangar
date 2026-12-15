@@ -70,6 +70,7 @@ The `fs` field in `image list` shows the selected filesystem, or null for a raw 
 
 - `pasiv image import base docker://docker.io/library/busybox:latest` sends only the reference to the broker. The broker pulls anonymously over HTTPS in an isolated network namespace using DNS at 1.1.1.1. The host, private networks and other VMs are blocked. For registries requiring local credentials or private connectivity, add `--client-pull` to fetch with the client's Skopeo and upload the archive.
 - Local single-platform OCI archives are always uploaded. Both paths verify and extract offline. Add `--digest sha256:…` to require an expected manifest. Export writes the original archive to a new file. Private sharing uses `image share IMAGE SCOPE`. Each image remains addressable by ID or digest when its name is reassigned.
+- Human members of the owning scope can run `pasiv image delete IMAGE` with a name, ID, or digest. Use the ID from `pasiv image list` if multiple owned images match. Deletion removes the stored image and clears any scope or public defaults pointing to it. Scopes without a default fall back to the public default if one exists. Existing VMs and snapshots keep their own disks.
 - `scope join` reads PASIV_INVITE for an OIDC member joining a shared scope. `key list` shows key fingerprints for `key revoke`. Issued keys can operate workloads, including deleting stopped VMs in their own scope.
 
 ## Running VMs

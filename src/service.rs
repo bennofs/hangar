@@ -126,13 +126,20 @@ impl Server {
         let value = match &q.op {
             Op::Serve | Op::Unpack { .. } | Op::Login | Op::Logout => bail!(DENIED),
             Op::Image(ImageOp::Import { .. }) => self.import(r, &q.op, &a)?,
+            Op::Image(ImageOp::Delete { image }) => {
+                let id = self.transaction(|c| a.delete_image(c, image))?;
+                let _guard = self.lock(vec![id.clone()]);
+                fs::remove_dir_all(root().join(id))?;
+                Value::Null
+            }
             Op::Image(ImageOp::Export { image, .. }) => {
-                let (id, raw) = self.read(|c| {
+                let (mut file, raw) = self.read(|c| {
                     let i = a.image(c, Some(image))?;
-                    Ok((i.id.clone(), i.raw))
+                    let path = root()
+                        .join(&i.id)
+                        .join(if i.raw { "disk" } else { "archive" });
+                    Ok((File::open(path)?, i.raw))
                 })?;
-                let mut file =
-                    File::open(root().join(id).join(if raw { "disk" } else { "archive" }))?;
                 send(s, &json!({"bytes":file.metadata()?.len(), "raw":raw}))?;
                 std::io::copy(&mut file, &mut &*s)?;
                 return Ok(());
@@ -192,10 +199,9 @@ impl Server {
             Op::Run { .. } => return self.launch(s, r, &q.op, &a),
             Op::Restore { snapshot, name: n } => {
                 let mut v = self.read(|c| a.vm(&c.snaps, snapshot))?;
-                let _guard = self.lock(vec![v.id.clone()]);
-                let src = v.dir();
+                let src = v.id.clone();
                 v.name = n.clone();
-                return self.create(v, &src, true, s, r);
+                return self.create(v, src, true, s, r);
             }
             _ => return self.vm_op(s, r, q, a),
         };
@@ -394,7 +400,7 @@ impl Server {
             job,
             ..Vm::default()
         };
-        self.create(v, &root().join(i.id), *detach || *systemd || *uefi, s, r)
+        self.create(v, i.id, *detach || *systemd || *uefi, s, r)
     }
     fn vm_op(&self, s: &UnixStream, r: BufReader<UnixStream>, q: Request, a: Access) -> Result<()> {
         let sid = &a.scope;
@@ -515,7 +521,7 @@ impl Server {
                 v.uid = 0;
                 if matches!(q.op, Op::Fork { .. }) {
                     drop(guard);
-                    return self.create(v, &d.0, true, s, r);
+                    return self.create(v, d.id(), true, s, r);
                 }
                 self.transaction(|c| {
                     ensure!(
@@ -535,7 +541,7 @@ impl Server {
     fn create(
         &self,
         mut v: Vm,
-        src: &Path,
+        source_id: String,
         detach: bool,
         s: &UnixStream,
         r: BufReader<UnixStream>,
@@ -545,7 +551,11 @@ impl Server {
         v.id = d.id();
         v.pending = true;
         let guard = self.lock(vec![v.id.clone()]);
+        // Keep the source alive through disk cloning and any state restore.
+        let src = root().join(&source_id);
+        let source = self.lock(vec![source_id]);
         runtime::clone_file(&src.join("disk"), &d.0.join("disk"), 0o600)?;
+        let _state_guard = v.resume.then_some(source);
         self.transaction(|c| {
             ensure!(
                 !c.vms
