@@ -76,15 +76,16 @@ pub enum Op {
         backend: Backend,
         #[arg(long, default_value_t = 1)]
         cpus: u16,
-        /// Boot RAM in MiB (512 normally, 2048 with --initrd)
+        /// Boot RAM (bare numbers in MiB, or KiB, MiB, GiB, TiB). Defaults to 2GiB with --initrd
         #[arg(
             long,
+            value_parser = memory_mib,
             default_value_t = 512,
             default_value_if("initrd", "true", "2048")
         )]
         memory: u64,
-        /// Maximum RAM in MiB (default: host RAM, rounded down to a supported increment).
-        #[arg(long)]
+        /// Maximum RAM in the same units as --memory (defaults to host RAM rounded down)
+        #[arg(long, value_parser = memory_mib)]
         max_memory: Option<u64>,
         #[arg(long)]
         balloon: bool,
@@ -100,10 +101,6 @@ pub enum Op {
         command: Vec<String>,
     },
     List,
-    /// Reclaim unused disk blocks while the VM runs
-    Trim {
-        vm: String,
-    },
     Inspect {
         vm: String,
     },
@@ -159,14 +156,9 @@ pub enum Op {
         vm: String,
         mode: Mode,
     },
-    /// Attach a stopped VM’s disk to another stopped VM
-    Attach {
-        vm: String,
-        disk: String,
-    },
-    Detach {
-        vm: String,
-    },
+    /// Attach, detach or trim VM disks
+    #[command(subcommand)]
+    Disk(DiskOp),
     /// Resume a saved VM or boot a disk with its saved settings in the owning scope
     Restore {
         image: String,
@@ -176,8 +168,9 @@ pub enum Op {
     Fork {
         vm: String,
         name: String,
+        /// Boot a copy of the disk without cloning memory
         #[arg(long)]
-        disk: bool,
+        disk_only: bool,
     },
     /// Read host or VM memory and pressure counters
     Metrics {
@@ -190,6 +183,19 @@ pub enum Op {
         #[arg(long)]
         balloon: bool,
     },
+}
+#[derive(Clone, Subcommand, Serialize, Deserialize)]
+pub enum DiskOp {
+    /// Attach the donor VM's disk to the receiver while both VMs are stopped
+    Attach {
+        #[arg(value_name = "RECEIVER")]
+        vm: String,
+        donor: String,
+    },
+    /// Remove the secondary disk from a stopped VM
+    Detach { vm: String },
+    /// Reclaim unused disk blocks while the VM runs
+    Trim { vm: String },
 }
 #[derive(Clone, Subcommand, Serialize, Deserialize)]
 pub enum ImageOp {
@@ -312,15 +318,24 @@ pub fn random(n: usize) -> Result<String> {
 pub fn hash(s: &str) -> String {
     hex::encode(Sha256::digest(s.as_bytes()))
 }
-fn disk_size(value: &str) -> Result<u64, String> {
+fn size_bytes(value: &str, default_shift: u32) -> Option<u64> {
     let (number, shift) = [("KiB", 10), ("MiB", 20), ("GiB", 30), ("TiB", 40)]
         .into_iter()
         .find_map(|(suffix, shift)| value.strip_suffix(suffix).map(|s| (s, shift)))
-        .unwrap_or((value, 0));
+        .unwrap_or((value, default_shift));
     number
         .parse::<u64>()
         .ok()
         .and_then(|n| n.checked_mul(1 << shift))
+}
+fn memory_mib(value: &str) -> Result<u64, String> {
+    size_bytes(value, 20)
+        .filter(|&bytes| bytes > 0 && bytes.is_multiple_of(1 << 20))
+        .map(|bytes| bytes >> 20)
+        .ok_or_else(|| "expected a positive whole number of MiB, e.g. 512 or 2GiB".into())
+}
+fn disk_size(value: &str) -> Result<u64, String> {
+    size_bytes(value, 0)
         .filter(|&n| valid_size(n))
         .ok_or_else(|| "expected a positive multiple of 512 bytes".into())
 }

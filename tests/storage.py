@@ -360,7 +360,7 @@ def pressure_vm(s, root, backend):
              "bs=1M", "count=16", "conv=fsync")
     s.run(*write)
     s.run("exec", "source", "sh", "-ec", "busybox rm /load; sync")
-    s.run("trim", "source")
+    s.run("disk", "trim", "source")
     with exhausted(root):
         try:
             result = s.cli(*write, timeout=15)
@@ -404,14 +404,14 @@ def vm_faults(s, root, fixture, backend):
         s.run(*launch)
         s.run("stop", name)
 
-    inject(s, "catalog.rename", "kill", "attach", "source", "donor")
+    inject(s, "catalog.rename", "kill", "disk", "attach", "source", "donor")
     s.boot()
     audit(s, "before attach publication")
-    s.run("attach", "source", "donor")
+    s.run("disk", "attach", "source", "donor")
     s.boot()
     audit(s, "attachment retry")
     require(s.cli("start", "donor").returncode != 0, "attached donor started")
-    inject(s, "catalog.dir-sync", "kill", "detach", "source")
+    inject(s, "catalog.dir-sync", "kill", "disk", "detach", "source")
     s.boot()
     audit(s, "after detach publication")
     require(json.loads(s.run("inspect", "source"))["attached"] is None, "lost detach")

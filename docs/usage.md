@@ -22,10 +22,10 @@ pasiv --scope team run builder -d --offline -- /bin/sleep 3600
 pasiv --scope team exec builder -t /bin/sh
 pasiv --scope team image create builder checkpoint --memory
 pasiv --scope team restore checkpoint copy
-pasiv --scope team fork copy branch --disk
+pasiv --scope team fork copy branch --disk-only
 pasiv --scope team inspect branch
 pasiv --scope team metrics branch
-pasiv --scope team trim branch
+pasiv --scope team disk trim branch
 pasiv --scope team stop branch
 pasiv --scope team delete branch
 ```
@@ -94,7 +94,7 @@ Add `--tpm` to each `run` or `start` that needs a software TPM 2.0. For example,
 
 Each TPM runs in a separate sandbox. Its state lives outside the guest disk, survives stops and is removed when you delete the VM. Disk snapshots exclude TPM state. The host can read this state. Protect it along with the disk when backing up the host.
 
-`--uefi` selects Cloud Hypervisor and detached operation. The VM keeps this mode across restarts. Success means the hypervisor started, with no check that the guest OS booted. Use fixed RAM. Workload commands, `--systemd`, `-t`, exec, trim, resize, ballooning, live snapshots and forks are unavailable. Host metrics remain available. Configure the guest OS to shut down when it receives an ACPI power button event for `pasiv stop` to work.
+`--uefi` selects Cloud Hypervisor and detached operation. The VM keeps this mode across restarts. Success means the hypervisor started, with no check that the guest OS booted. Use fixed RAM. Workload commands, `--systemd`, `-t`, exec, disk trim, resize, ballooning, live snapshots and forks are unavailable. Host metrics remain available. Configure the guest OS to shut down when it receives an ACPI power button event for `pasiv stop` to work.
 
 Each VM has a private IPv6 /64 shown as `ipv6_prefix` in inspect. Managed Linux guests use the fixed address at `addresses[2]`. For each UEFI guest, a `pasivd` worker in its router namespace leases `addresses[0]` over DHCPv4 for two minutes and advertises the IPv6 prefix for SLAAC. Their `addresses[2]` is null because the OS chooses the interface identifier and may use privacy addresses. Pasiv permits outgoing IPv6 sources within that VM's prefix. DNS servers are 1.1.1.1 and 2606:4700:4700::1111. Address configuration stays local to the VM while offline. The host still blocks external traffic in offline mode.
 
@@ -179,11 +179,13 @@ Only the owning scope can restore. Other scopes see a disk image with no saved s
 - `network VM offline` and `scope network offline` have matching online modes. The scope override preserves individual preferences. Offline mode keeps IPv4 ARP, IPv6 neighbor discovery and broker tunnels available. The host blocks external traffic even if a guest adds its own routes. Managed guests remove both default routes while offline and restore them when online. Exec uses vsock independently of IP connectivity.
 - For UEFI guests, Pasiv omits the DHCPv4 router option and advertises a zero IPv6 router lifetime while offline. After a live change, the OS may keep an old route until DHCP renewal or the next router advertisement. Pasiv cannot remove static routes inside an agentless guest.
 - OCI imports get a sparse 1 TiB ext4 or XFS disk. Clones and restores inherit the source capacity. In `inspect`, `disk_capacity_bytes` is logical capacity and `disk_bytes` is the allocated block count in bytes, including shared blocks. Provision enough real space for concurrent writes.
-- `pasiv trim VM` asks the running guest to send discard requests for free space using Linux FITRIM. Both ext4 and XFS roots are mounted without continuous discard, so deleting files alone does not immediately release host storage. Both backends support native discard. Firecracker enables it on every writable drive using the Sync I/O engine.
-- Stop both VMs, then `attach RECEIVER DONOR`. Start the receiver to access /dev/vdb in the guest. Stop it and `detach RECEIVER` before starting or deleting the donor. Snapshotting with a secondary disk is disabled.
-- `fork VM NAME` clones a running VM with its execution state. Use `fork VM NAME --disk` for a fresh boot with the same settings.
+- `pasiv disk trim VM` asks the running guest to send discard requests for free space using Linux FITRIM. Both ext4 and XFS roots are mounted without continuous discard, so deleting files alone does not immediately release host storage. Both backends support native discard. Firecracker enables it on every writable drive using the Sync I/O engine.
+- Stop both VMs, then `disk attach RECEIVER DONOR`. Start the receiver to access /dev/vdb in the guest. Stop it and `disk detach RECEIVER` before starting or deleting the donor. Snapshotting with a secondary disk is disabled.
+- `fork VM NAME` clones a running VM with its execution state. Use `fork VM NAME --disk-only` for a fresh boot with the same settings.
 
 ## Memory
+
+`run --memory` and `--max-memory` accept whole numbers with a KiB, MiB, GiB or TiB suffix. Bare numbers are MiB. The result must be a whole number of MiB. For example, `pasiv run dev --memory 2GiB --max-memory 4GiB` starts with 2048 MiB and allows growth to 4096 MiB.
 
 - Maximum RAM defaults to the broker host's `MemTotal`, capped at 1 TiB and never below boot RAM. The growth range rounds down to 128 MiB increments on both backends. The VM starts at its boot target. Use `--max-memory` to set a different ceiling or set it equal to boot RAM to disable hotplug.
 - Both backends support virtio-mem. For example, use `pasiv run NAME -d --memory 512 --max-memory 1024` then `pasiv resize NAME 768`. Both backends require the difference between maximum and boot RAM to be a multiple of 128 MiB. Resize in 2 MiB increments from boot RAM. Targets are total MiB. Check `pasiv metrics NAME` for `actual_bytes` as the guest plugs or releases memory asynchronously. Use `--balloon` at boot and `resize NAME 64 --balloon` for a 64 MiB inflation target. Metrics without a VM require human access. Guest measurements are untrusted.

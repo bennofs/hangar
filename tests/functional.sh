@@ -254,9 +254,9 @@ recover_firmware() {
   p network firmware online
   p metrics firmware >/dev/null
   deny p exec firmware echo
-  deny p trim firmware
+  deny p disk trim firmware
   deny p image create firmware unsupported
-  deny p fork firmware unsupported --disk
+  deny p fork firmware unsupported --disk-only
   p stop firmware --timeout 10
   vm_stopped firmware
   deny systemctl is-active --quiet "pasiv-tpm-$id.service"
@@ -386,7 +386,7 @@ start_backend() {
   deny p --scope team inspect "$id"
   deny p --scope team stop "$id"
   deny p --scope team kill "$id"
-  deny p attach "$original" "$original"
+  deny p disk attach "$original" "$original"
   addr6=$(p inspect "$original" | jq -r '.addresses[2]')
   p exec "$original" busybox ip -6 addr show dev eth0 | grep -F "$addr6/64"
   deny p start "$original"
@@ -471,7 +471,7 @@ recover_backend() {
   section "$backend – trim, metrics and snapshot isolation"
   p exec "$original" sh -c 'busybox dd if=/dev/urandom of=/junk bs=1M count=8 2>/dev/null; sync; busybox rm /junk; sync'
   before=$(p inspect "$original" | jq .disk_bytes)
-  after=$(p trim "$original" | jq .disk_bytes)
+  after=$(p disk trim "$original" | jq .disk_bytes)
   test "$after" -lt "$before"
   p metrics "$original" | jq -e '.smaps_kib and .timestamp' >/dev/null
   p image create "$original" "$save" --memory
@@ -535,15 +535,15 @@ check_reboot() {
 check_attachment() {
   local unit
   section "Disk attachment and recovery after VMM exit"
-  deny p attach donor donor
-  p attach receiver donor
+  deny p disk attach donor donor
+  p disk attach receiver donor
   deny p start donor
   deny p delete donor
   p start receiver
   check_reboot receiver
   p exec receiver sh -ec 'mount /dev/vdb /tmp; echo across >/tmp/check; umount /tmp'
   p stop receiver
-  p detach receiver
+  p disk detach receiver
   p delete receiver
   p start donor
   check_reboot donor

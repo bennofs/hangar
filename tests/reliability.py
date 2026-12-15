@@ -420,12 +420,12 @@ class Suite:
         self.success(*self.batch(*[("stop", name) for name in ("parent", "child", "donor")]))
         donor = json.loads(self.run("inspect", "donor"))["id"]
         owners = ["parent", "child"]
-        results = self.batch(*[("attach", name, "donor") for name in owners])
+        results = self.batch(*[("disk", "attach", name, "donor") for name in owners])
         winner = self.winner(results, ["disk already attached"] * 2)
         for i, name in enumerate(owners):
             attached = json.loads(self.run("inspect", name))["attached"]
             require(attached == (donor if i == winner else None), "incorrect disk ownership")
-        self.run("detach", owners[winner])
+        self.run("disk", "detach", owners[winner])
         self.run("delete", "donor")
         self.run("start", "parent")
 
@@ -469,7 +469,7 @@ class Suite:
                     self.run("network", "parent", "offline")
                     self.run("scope", "network", "online")
                 elif op == "trim":
-                    self.run("trim", "parent")
+                    self.run("disk", "trim", "parent")
                 elif op == "resize":
                     target = self.rng.choice([256, 320, 384])
                     old = json.loads(self.run("metrics", "parent"))["target_mib"]
@@ -490,11 +490,11 @@ class Suite:
                     self.wait_memory(target)
                 else:
                     if op == "fork":
-                        self.run("fork", "parent", "child", "--disk")
+                        self.run("fork", "parent", "child", "--disk-only")
                     else:
                         self.run("exec", "parent", "sh", "-ec", "echo captured >/run/marker")
                         self.success(*self.batch(("image", "create", "parent", "save", "--memory"),
-                                                 ("fork", "parent", "donor", "--disk")))
+                                                 ("fork", "parent", "donor", "--disk-only")))
                         restores = self.batch(("restore", "save", "child"),
                                               ("restore", "save", "child"))
                         self.winner(restores, ["VM exists"] * 2)
@@ -537,7 +537,7 @@ def vm_case(args, suite):
             for vm in vms:
                 suite.run("stop", vm["id"])
                 if json.loads(suite.run("inspect", vm["id"])).get("attached"):
-                    suite.run("detach", vm["id"])
+                    suite.run("disk", "detach", vm["id"])
             for vm in vms:
                 suite.run("delete", vm["id"])
         except Exception:

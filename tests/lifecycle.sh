@@ -35,7 +35,10 @@ wait_ram() {
   return 1
 }
 if p run invalid -d --memory 256 --max-memory 320; then exit 1; fi
-p run a -d --memory 256 --max-memory 384 --offline --balloon -- sh -ec 'echo ready >/run/ready; sleep 3600'
+for invalid in 1KiB 1.5GiB 256MB 18446744073709551615GiB; do
+  if p run invalid -d --memory "$invalid"; then exit 1; fi
+done
+p run a -d --memory 262144KiB --max-memory 384MiB --offline --balloon -- sh -ec 'echo ready >/run/ready; sleep 3600'
 p inspect a | jq -e '.disk_capacity_bytes == 1099511627776 and .disk_bytes < 1073741824' >/dev/null
 test "$(p exec a cat /sys/block/vda/size)" = 2147483648
 test "$(p exec a cat /sys/block/vda/queue/discard_max_bytes)" -gt 0
@@ -56,7 +59,7 @@ p exec a sh -ec 'echo original >/persistent; echo original >/run/volatile'
 p fork a b
 wait_ram b 320
 test "$(p exec b cat /sys/block/vda/queue/discard_max_bytes)" -gt 0
-p trim b >/dev/null
+p disk trim b >/dev/null
 p resize b 384
 wait_ram b 384
 wait_ram a 320
@@ -68,7 +71,7 @@ p stop b
 p delete b
 p exec c cat /run/volatile | grep -qx child
 p inspect c | jq -e '.online==false' >/dev/null
-p fork c d --disk
+p fork c d --disk-only
 wait_ram d 384
 p stop d
 p start d
@@ -82,19 +85,20 @@ p exec a sh -ec 'touch /one; while ! test -f /two; do sleep .05; done' & session
 p exec a sh -ec 'touch /two; while ! test -f /one; do sleep .05; done'
 wait "$session"
 p exec a -t sh -ec 'test -t 0'
-p run foreground --memory 256 -- sh -ec 'echo foreground' | grep -qx foreground
+p run foreground --memory 256MiB --max-memory 1GiB -- sh -ec 'echo foreground' | grep -qx foreground
 for _ in {1..100}; do
   if p inspect foreground | jq -e '.running==false' >/dev/null; then break; fi
   sleep .02
 done
+p inspect foreground | jq -e '.memory == 256 and .max == 1024' >/dev/null
 # Firecracker must also advertise discard on secondary writable drives.
 p stop d
-p attach d foreground
+p disk attach d foreground
 p start d
 test "$(p exec d cat /sys/block/vdb/queue/discard_max_bytes)" -gt 0
 p exec d sh -ec 'mount /dev/vdb /tmp; busybox fstrim /tmp; umount /tmp'
 p stop d
-p detach d
+p disk detach d
 p delete foreground
 host_mib=$(awk '/^MemTotal:/ {print int($2 / 1024)}' /proc/meminfo)
 if (( host_mib > 1048576 )); then host_mib=1048576; fi

@@ -413,15 +413,15 @@ impl Server {
     ) -> Result<()> {
         let sid = &a.scope;
         let reference = match &q.op {
-            Op::Trim { vm }
+            Op::Disk(DiskOp::Trim { vm })
             | Op::Inspect { vm }
             | Op::Start { vm, .. }
             | Op::Stop { vm, .. }
             | Op::Kill { vm }
             | Op::Delete { vm }
             | Op::Network { vm, .. }
-            | Op::Attach { vm, .. }
-            | Op::Detach { vm }
+            | Op::Disk(DiskOp::Attach { vm, .. })
+            | Op::Disk(DiskOp::Detach { vm })
             | Op::Tunnel { vm, .. }
             | Op::Exec { vm, .. }
             | Op::Fork { vm, .. }
@@ -432,8 +432,8 @@ impl Server {
         };
         let id = self.read(|c| Ok(a.vm(&c.vms, reference)?.id))?;
         let mut locks = vec![id.clone()];
-        if let Op::Attach { disk, .. } = &q.op {
-            locks.push(self.read(|c| Ok(a.vm(&c.vms, disk)?.id))?)
+        if let Op::Disk(DiskOp::Attach { donor, .. }) = &q.op {
+            locks.push(self.read(|c| Ok(a.vm(&c.vms, donor)?.id))?)
         }
         let guard = self.lock(locks);
         let mut v = self.read(|c| a.vm(&c.vms, &id))?;
@@ -442,7 +442,7 @@ impl Server {
                 || matches!(
                     q.op,
                     Op::Exec { .. }
-                        | Op::Trim { .. }
+                        | Op::Disk(DiskOp::Trim { .. })
                         | Op::Resize { .. }
                         | Op::Fork { .. }
                         | Op::Image(ImageOp::Create { memory: true, .. })
@@ -451,7 +451,7 @@ impl Server {
             bail!("operation unsupported for UEFI guests");
         }
         let value = match &q.op {
-            Op::Trim { .. } => {
+            Op::Disk(DiskOp::Trim { .. }) => {
                 ensure!(v.running, "VM stopped");
                 runtime::verify(&v)?;
                 runtime::guest(&v, Guest::Trim)?;
@@ -536,8 +536,8 @@ impl Server {
                 drop(guard);
                 return relay(s, r, stream);
             }
-            Op::Attach { disk, .. } => self.transaction(|c| {
-                let donor = a.vm(&c.vms, disk)?;
+            Op::Disk(DiskOp::Attach { donor, .. }) => self.transaction(|c| {
+                let donor = a.vm(&c.vms, donor)?;
                 ensure!(
                     !donor.running && !v.running && v.id != donor.id && v.attached.is_none(),
                     "attachment requires distinct stopped VMs"
@@ -546,7 +546,7 @@ impl Server {
                 c.vms.get_mut(&id).unwrap().attached = Some(donor.id);
                 Ok(Value::Null)
             })?,
-            Op::Detach { .. } => self.transaction(|c| {
+            Op::Disk(DiskOp::Detach { .. }) => self.transaction(|c| {
                 ensure!(!v.running, "stop VM first");
                 c.vms.get_mut(&id).unwrap().attached = None;
                 Ok(Value::Null)
@@ -590,7 +590,10 @@ impl Server {
             Op::Fork { name: n, .. } | Op::Image(ImageOp::Create { name: n, .. }) => {
                 let memory = matches!(
                     q.op,
-                    Op::Fork { disk: false, .. } | Op::Image(ImageOp::Create { memory: true, .. })
+                    Op::Fork {
+                        disk_only: false,
+                        ..
+                    } | Op::Image(ImageOp::Create { memory: true, .. })
                 );
                 name(n)?;
                 let running = v.running;

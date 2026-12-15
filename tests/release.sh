@@ -41,7 +41,7 @@ for backend in firecracker cloud-hypervisor; do
   export parent
   time seq 1 100 | xargs -P 8 -n 1 sh -ec 'pasiv exec "$parent" sh -ec "echo $1 >/item-$1"' _
   pasiv exec "$parent" sh -ec 'for f in /item-*; do test "$(cat "$f")" = "${f#/item-}"; done'
-  pasiv fork "$parent" disk --disk
+  pasiv fork "$parent" disk --disk-only
   if pasiv exec disk cat /run/sequence; then exit 1; fi
   pasiv exec disk cat /item-100 | grep -qx 100
   cleanup
