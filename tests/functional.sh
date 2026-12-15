@@ -277,6 +277,14 @@ recover_firmware() {
   printf 'GET / HTTP/1.0\r\n\r\n' | p tunnel firmware 80 --stdio | grep '/30 scope global'
   p stop firmware --timeout 10
   vm_stopped firmware
+  local tpm="$PASIV_ROOT/$id/tpm-state"
+  if [[ -e $tpm ]]; then cp "$tpm" "$PASIV_RUN/tpm-before"; fi
+  p disk trim firmware | jq -e '.uefi and (.running | not)' >/dev/null
+  if [[ -e $PASIV_RUN/tpm-before ]]; then
+    cmp "$PASIV_RUN/tpm-before" "$tpm"
+  else
+    test ! -e "$tpm"
+  fi
   deny systemctl is-active --quiet "pasiv-tpm-$id.service"
   deny systemctl is-active --quiet "pasiv-dhcp-$id.service"
 }
@@ -327,6 +335,10 @@ check_initrd() {
     test -x /bin/pasiv-import
     test -s /etc/ssl/certs/ca-certificates.crt
   ' sh 'derivation { name="check"; system=builtins.currentSystem; builder="/bin/sh"; args=["-c" "echo ready > $out"]; }'
+  # A failed trim must leave the blank disk and the VM available.
+  deny p disk trim debug
+  vm_stopped debug
+  deny systemctl is-active --quiet "pasiv-$(p inspect debug | jq -r .id).service"
   deny p start debug --tpm
   deny p image create debug stopped --memory
   p image create debug blank
@@ -368,6 +380,7 @@ check_initrd() {
   p start debug
   p exec debug test -x /init
   p stop debug
+  p disk trim debug | jq -e '.initrd and (.running | not)' >/dev/null
   p image create debug from-debug
   p delete debug
   p restore from-debug restored-debug
@@ -534,12 +547,20 @@ prepare_attachment() {
   local restored=$2 save=save-$1
   p inspect "$restored" | jq -e '.effective_online==true' >/dev/null
   p image delete "$save"
+  p exec "$restored" sh -ec 'busybox dd if=/dev/urandom of=/junk bs=1M count=16 2>/dev/null; sync; busybox rm /junk; sync'
   # A forced power cut would skip the application's final write.
   p exec "$restored" sh -c 'trap "echo saved >/shutdown; exit 0" TERM; touch /run/ready; sleep 60' >/dev/null 2>&1 &
   local writer=$!
   eventually p exec "$restored" busybox test -e /run/ready
   p stop "$restored"
   wait "$writer" || :
+  vm_stopped "$restored"
+  section "$1 – trim while stopped"
+  local before after
+  before=$(p inspect "$restored")
+  after=$(p disk trim "$restored")
+  test "$(jq .disk_bytes <<<"$after")" -lt "$(jq .disk_bytes <<<"$before")"
+  test "$(jq -Sc 'del(.disk_bytes)' <<<"$after")" = "$(jq -Sc 'del(.disk_bytes)' <<<"$before")"
   vm_stopped "$restored"
 }
 
@@ -555,6 +576,7 @@ check_attachment() {
   section "Disk attachment and recovery after VMM exit"
   deny p disk attach donor donor
   p disk attach receiver donor
+  deny p disk trim donor
   deny p start donor
   deny p delete donor
   p start receiver

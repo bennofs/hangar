@@ -437,19 +437,22 @@ impl Server {
         }
         let guard = self.lock(locks);
         let mut v = self.read(|c| a.vm(&c.vms, &id))?;
-        if v.uefi
-            && matches!(
-                q.op,
-                Op::Exec { .. } | Op::Disk(DiskOp::Trim { .. }) | Op::Resize { .. }
-            )
-        {
+        if v.uefi && matches!(q.op, Op::Exec { .. } | Op::Resize { .. }) {
             bail!("operation unsupported for UEFI guests");
         }
         let value = match &q.op {
             Op::Disk(DiskOp::Trim { .. }) => {
-                ensure!(v.running, "VM stopped");
-                runtime::verify(&v)?;
-                runtime::guest(&v, Guest::Trim)?;
+                if v.running {
+                    ensure!(
+                        !v.initrd && !v.uefi,
+                        "stop the VM before trimming a UEFI or initrd disk"
+                    );
+                    runtime::verify(&v)?;
+                    runtime::guest(&v, Guest::Trim)?;
+                } else {
+                    self.read(|c| c.free(&id))?;
+                    runtime::trim_stopped(&v)?;
+                }
                 self.read(|c| inspect(&v, c))?
             }
             Op::Inspect { .. } => self.read(|c| inspect(&v, c))?,

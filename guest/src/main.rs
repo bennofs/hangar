@@ -96,14 +96,60 @@ fn init() -> Result<(i32, bool)> {
         Ok((fd, initrd))
     }
 }
+// Keep filesystem probing inside the VM, including for raw uploads.
+fn mount_disk(device: &str, target: &str, flags: libc::c_ulong) -> Result<()> {
+    mount(device, target, "ext4", flags)
+        .or_else(|_| mount(device, target, "xfs", flags))
+        .or_else(|_| mount(device, target, "btrfs", flags))
+        .with_context(|| format!("cannot mount {device} as ext4, XFS or Btrfs"))
+}
 fn mount_root() -> Result<()> {
-    // Filesystem probing stays inside the VM, including for raw uploads.
-    mount("/dev/vda", "/root", "ext4", 0)
-        .or_else(|_| mount("/dev/vda", "/root", "xfs", 0))
-        .or_else(|_| mount("/dev/vda", "/root", "btrfs", 0))
-        .context("cannot mount root disk as ext4, XFS or Btrfs")?;
+    mount_disk("/dev/vda", "/root", 0)?;
     mount("tmpfs", "/root/run", "tmpfs", 0)?;
     fs::copy("/bin/busybox", "/root/run/busybox")?;
+    Ok(())
+}
+fn trim(path: &str) -> Result<()> {
+    let root = File::open(path)?;
+    // Linux fstrim_range: start, length and minimum extent length in bytes.
+    let mut range = [0u64, u64::MAX, 0];
+    let fitrim = libc::_IOWR::<[u64; 3]>(b'X' as u32, 121);
+    unsafe {
+        cvt(libc::ioctl(root.as_raw_fd(), fitrim, &mut range))?;
+    }
+    Ok(())
+}
+
+// The maintenance initrd has no mounted workload or secondary disks.
+fn trim_disk() -> Result<()> {
+    let mut devices = Vec::new();
+    for entry in fs::read_dir("/sys/block/vda")? {
+        let entry = entry?;
+        if entry.path().join("partition").is_file() {
+            devices.push(format!("/dev/{}", entry.file_name().to_string_lossy()));
+        }
+    }
+    if devices.is_empty() {
+        devices.push("/dev/vda".into());
+    }
+    let mut trimmed = false;
+    for device in devices {
+        let flags = libc::MS_NODEV | libc::MS_NOSUID | libc::MS_NOEXEC;
+        // A partitioned disk may also contain swap or an EFI system partition.
+        if mount_disk(&device, "/mnt", flags).is_err() {
+            continue;
+        }
+        let result = trim("/mnt");
+        unsafe {
+            cvt(libc::umount(c"/mnt".as_ptr())).context("unmount after trim")?;
+        }
+        result.with_context(|| format!("FITRIM failed on {device}"))?;
+        trimmed = true;
+    }
+    ensure!(
+        trimmed,
+        "no mountable ext4, XFS or Btrfs filesystem on /dev/vda"
+    );
     Ok(())
 }
 fn ip_command(args: &str) -> Result<String> {
@@ -354,13 +400,11 @@ fn serve(s: UnixStream, defaults: &Defaults) -> Result<()> {
         }
         Guest::Run(job) => run(job, defaults, r, Arc::new(Mutex::new(s.try_clone()?)))?,
         Guest::Trim => {
-            let root = File::open("/")?;
-            // Linux fstrim_range: start, length and minimum extent length in bytes.
-            let mut range = [0u64, u64::MAX, 0];
-            let fitrim = libc::_IOWR::<[u64; 3]>(b'X' as u32, 121);
-            unsafe {
-                cvt(libc::ioctl(root.as_raw_fd(), fitrim, &mut range))?;
-            }
+            trim("/")?;
+            0
+        }
+        Guest::TrimDisk => {
+            trim_disk()?;
             0
         }
         Guest::Launch(job) => {

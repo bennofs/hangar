@@ -188,7 +188,7 @@ pub enum DiskOp {
     },
     /// Remove the secondary disk from a stopped VM
     Detach { vm: String },
-    /// Reclaim unused disk blocks while the VM runs
+    /// Reclaim unused primary disk blocks live or via an offline initrd boot
     Trim { vm: String },
 }
 #[derive(Clone, Subcommand, Serialize, Deserialize)]

@@ -165,7 +165,12 @@ pub fn stream(v: &Vm, msg: &Guest) -> Result<UnixStream> {
     Ok(s)
 }
 pub fn guest(v: &Vm, msg: Guest) -> Result<String> {
-    let mut r = BufReader::new(stream(v, &msg)?);
+    let stream = stream(v, &msg)?;
+    if matches!(msg, Guest::TrimDisk) {
+        // Large disks may take longer than a normal agent request to discard.
+        stream.set_read_timeout(Some(Duration::from_secs(300)))?;
+    }
+    let mut r = BufReader::new(stream);
     let mut out = vec![];
     loop {
         match recv(&mut r)? {
@@ -289,6 +294,27 @@ pub fn stop(v: &Vm) -> Result<()> {
         tpm::stop(v)?;
     }
     network::remove(v)
+}
+// The caller holds the VM lease. Keep the catalog stopped throughout, so
+// recovery also tears down an interrupted maintenance boot. Never launch the
+// saved workload, firmware, TPM or any attached disk.
+pub fn trim_stopped(v: &Vm) -> Result<()> {
+    let mut maintenance = Vm {
+        id: v.id.clone(),
+        slot: v.slot,
+        backend: v.backend,
+        initrd: true,
+        cpus: 1,
+        memory: 512,
+        target: 512,
+        max: 512,
+        ..Vm::default()
+    };
+    let result =
+        boot(&mut maintenance, None, false).and_then(|_| guest(&maintenance, Guest::TrimDisk));
+    // The guest unmounts before acknowledging. Always clean up on failure too.
+    stop(&maintenance)?;
+    result.map(|_| ())
 }
 pub fn boot(v: &mut Vm, state: Option<&Path>, online: bool) -> Result<()> {
     ensure!(pid(v)? == 0, "already running");

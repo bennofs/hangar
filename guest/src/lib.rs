@@ -25,6 +25,7 @@ pub enum Guest {
     Run(Job),
     Launch(Job),
     Trim,
+    TrimDisk,
     Identity(String, [String; 4], bool),
     Routes(Option<[String; 2]>),
     Sync,
