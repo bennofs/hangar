@@ -59,20 +59,14 @@ fn init() -> Result<i32> {
         }
         thread::sleep(Duration::from_millis(10))
     }
-    // Filesystem probing stays inside the VM, including for raw uploads.
-    mount("/dev/vda", "/root", "ext4", 0)
-        .or_else(|_| mount("/dev/vda", "/root", "xfs", 0))
-        .or_else(|_| mount("/dev/vda", "/root", "btrfs", 0))
-        .context("cannot mount root disk as ext4, XFS or Btrfs")?;
     mount("devpts", "/dev/pts", "devpts", 0)?;
-    mount("tmpfs", "/root/run", "tmpfs", 0)?;
-    fs::copy("/busybox", "/root/run/busybox")?;
-    for p in ["/dev", "/proc", "/sys"] {
-        mount(p, &format!("/root{p}"), "", libc::MS_MOVE)?
+    if !fs::read_to_string("/proc/cmdline")?
+        .split_whitespace()
+        .any(|arg| arg == "pasiv.initrd=1")
+    {
+        mount_root()?;
     }
-    std::env::set_current_dir("/root")?;
     unsafe {
-        cvt(libc::chroot(c".".as_ptr()))?;
         if fs::create_dir("/tmp").is_ok() {
             libc::chmod(c"/tmp".as_ptr(), 0o1777);
         }
@@ -90,6 +84,23 @@ fn init() -> Result<i32> {
         cvt(libc::listen(fd, 128))?;
         Ok(fd)
     }
+}
+fn mount_root() -> Result<()> {
+    // Filesystem probing stays inside the VM, including for raw uploads.
+    mount("/dev/vda", "/root", "ext4", 0)
+        .or_else(|_| mount("/dev/vda", "/root", "xfs", 0))
+        .or_else(|_| mount("/dev/vda", "/root", "btrfs", 0))
+        .context("cannot mount root disk as ext4, XFS or Btrfs")?;
+    mount("tmpfs", "/root/run", "tmpfs", 0)?;
+    fs::copy("/bin/busybox", "/root/run/busybox")?;
+    for p in ["/dev", "/proc", "/sys"] {
+        mount(p, &format!("/root{p}"), "", libc::MS_MOVE)?
+    }
+    std::env::set_current_dir("/root")?;
+    unsafe {
+        cvt(libc::chroot(c".".as_ptr()))?;
+    }
+    Ok(())
 }
 fn ip_command(args: &str) -> Result<String> {
     let output = Command::new("/run/busybox")

@@ -52,6 +52,21 @@ By default, Pasiv supplies the Linux kernel and initramfs. The guest mounts a wr
 
 Raw disks have no default command. For a root without systemd, supply a command such as `pasiv run shell -t --image system -- /bin/sh`, or use `-d` and start processes with `pasiv exec`. With `--systemd`, PID 1 starts before all services are ready.
 
+## Debugging in the initrd
+
+Run `pasiv run debug --image system --initrd` to open a root BusyBox shell before mounting the image. The agent runs from the initrd even if the disk has no usable filesystem. Pasiv ignores the image’s command, user, working directory and environment. It allocates a terminal automatically for the default shell when stdin is a terminal.
+
+For example, inspect an ext4 root disk from the shell with these commands.
+
+```sh
+mount -t ext4 -o ro /dev/vda /mnt
+ls /mnt
+umount /mnt
+exit
+```
+
+Exiting the foreground shell stops the VM. Files in the initrd are temporary. Writes to the VM’s disk persist. Use `--initrd -- dmesg` to run a single command or `--initrd -d` followed by `pasiv exec debug -t sh` for repeated sessions. The VM keeps initrd mode across restarts. This mode conflicts with `--systemd` and `--uefi`.
+
 ## UEFI boot
 
 ```sh

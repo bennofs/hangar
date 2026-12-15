@@ -349,6 +349,7 @@ impl Server {
             image,
             backend,
             uefi,
+            initrd,
             cpus,
             memory,
             max_memory,
@@ -402,7 +403,23 @@ impl Server {
             );
             ensure!(!*balloon && max == *memory, "UEFI requires fixed memory");
         }
-        let mut job = i.job;
+        let mut job = if *initrd {
+            ensure!(
+                !*uefi && !*systemd,
+                "--initrd conflicts with --uefi and --systemd"
+            );
+            Job {
+                args: if *detach {
+                    vec![]
+                } else {
+                    vec!["/bin/sh".into()]
+                },
+                env: vec!["PATH=/bin".into(), "HOME=/".into()],
+                ..Job::default()
+            }
+        } else {
+            i.job
+        };
         if !command.is_empty() {
             job.args = command.clone()
         }
@@ -414,6 +431,7 @@ impl Server {
             digest: i.digest,
             backend: *backend,
             uefi: *uefi,
+            initrd: *initrd,
             cpus: *cpus,
             memory: *memory,
             target: *memory,

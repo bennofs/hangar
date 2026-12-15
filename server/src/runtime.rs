@@ -396,7 +396,13 @@ pub fn boot(v: &mut Vm, state: Option<&Path>, online: bool) -> Result<()> {
 fn configure(v: &Vm, count: usize) -> Result<()> {
     let cmdline = format!(
         "console=ttyS0 reboot=k panic=1 quiet random.trust_cpu=on memhp_default_state=online_movable{}",
-        if v.job.init { " pasiv.systemd=1" } else { "" }
+        if v.initrd {
+            " pasiv.initrd=1"
+        } else if v.job.init {
+            " pasiv.systemd=1"
+        } else {
+            ""
+        }
     );
     let put = |p: &str, d| api(v, "PUT", p, d);
     if v.backend == Backend::Firecracker {

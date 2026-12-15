@@ -213,6 +213,30 @@ recover_firmware() {
   deny systemctl is-active --quiet "pasiv-dhcp-$id.service"
 }
 
+check_initrd() {
+  section "Initrd shell and unmounted disks"
+  p image import blank "$tmp/sector.raw" --raw
+  deny p run debug --image blank --initrd --uefi
+  deny p run debug --image blank --initrd --systemd
+  printf '%s\n' 'test -b /dev/vda && test -x /init && echo ready' |
+    p run debug --image blank --initrd | grep -qx ready
+  p delete debug
+  p image delete blank
+
+  p run debug --backend cloud-hypervisor --image base --initrd -d
+  p exec debug sh -ec '
+    if grep -q /dev/vda /proc/mounts; then exit 1; fi
+    mount -t ext4 /dev/vda /mnt
+    test -x /mnt/bin/sh
+    umount /mnt
+  '
+  p stop debug
+  p start debug
+  p exec debug test -x /init
+  p stop debug
+  p delete debug
+}
+
 failed_launch() {
   section "Failed launch cleanup"
   deny p run missing -d --image base --memory 256 -- /nothing-here
@@ -411,6 +435,7 @@ oci_checks() {
   start_job deny p run invalid-oci --uefi --image base
   start_job failed_launch
   join_jobs
+  check_initrd
 }
 
 trap cleanup EXIT

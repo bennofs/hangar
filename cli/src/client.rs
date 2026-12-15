@@ -1,6 +1,6 @@
 //! Unprivileged frontend. No catalog or jail access.
 use super::*;
-use std::io::{self, BufRead};
+use std::io::{self, BufRead, IsTerminal};
 use std::sync::atomic::{AtomicBool, Ordering};
 static INTERRUPT: AtomicBool = AtomicBool::new(false);
 static RESIZE: AtomicBool = AtomicBool::new(true);
@@ -97,6 +97,18 @@ pub fn connect(q: &mut Request) -> Result<UnixStream> {
     UnixStream::connect(sockets().join(endpoint)).context("cannot connect to pasiv service")
 }
 pub fn request(mut q: Request) -> Result<()> {
+    if let Op::Run {
+        initrd: true,
+        command,
+        tty,
+        detach: false,
+        ..
+    } = &mut q.op
+        && command.is_empty()
+        && io::stdin().is_terminal()
+    {
+        *tty = true;
+    }
     let mut s = connect(&mut q)?;
     let mut archive = None;
     if let Op::Image(ImageOp::Import {

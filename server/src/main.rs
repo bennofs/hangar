@@ -58,6 +58,8 @@ struct Vm {
     job: Job,
     #[serde(default)]
     uefi: bool,
+    #[serde(default)]
+    initrd: bool,
     backend: Backend,
     cpus: u16,
     memory: u64,

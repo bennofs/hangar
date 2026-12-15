@@ -25,8 +25,13 @@ in pkgs.runCommand "pasiv-guest" {
       skip=$(((setup+1)*512+offset)) count=$((length-4)) | zstd -dc > $out/kernel
     test "$(head -c4 $out/kernel)" = $'\x7fELF'
   ''}
-  cp ${pkgs.pkgsStatic.busybox}/bin/busybox tree/busybox
   cd tree
+  mkdir bin run mnt
+  cp ${pkgs.pkgsStatic.busybox}/bin/busybox bin/busybox
+  ln -s ../bin/busybox run/busybox
+  for app in $(bin/busybox --list); do
+    ln -s busybox "bin/$app"
+  done
   for mod in af_packet virtio_pci virtio_mmio virtio_blk virtio_net virtio_balloon virtio_mem vmw_vsock_virtio_transport ext4 xfs crc32c btrfs; do
     modprobe -d ${kernel.modules} -S ${kernel.modDirVersion} --show-depends "$mod"
   done | awk '$1=="insmod" && !seen[$2]++ {print $2}' > ../list
@@ -36,6 +41,6 @@ in pkgs.runCommand "pasiv-guest" {
     i=$((i+1))
   done < ../list
   test "$i" -gt 0
-  find . -exec touch -d @1 {} +
+  find . -exec touch -h -d @1 {} +
   find . | sort | cpio --quiet --reproducible --owner 0:0 -o -H newc | gzip -n -1 > $out/initrd
 ''

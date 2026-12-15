@@ -62,6 +62,10 @@ pub enum Op {
         #[arg(long)]
         #[serde(default)]
         uefi: bool,
+        /// Run a BusyBox shell or command in the initrd with the image disk unmounted
+        #[arg(long, conflicts_with_all = ["uefi", "systemd"])]
+        #[serde(default)]
+        initrd: bool,
         #[arg(
             long,
             value_enum,
