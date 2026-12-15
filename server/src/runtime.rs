@@ -129,7 +129,8 @@ pub fn api(v: &Vm, method: &str, path: &str, data: Value) -> Result<Value> {
     )?;
     let mut r = BufReader::new(s);
     let mut line = String::new();
-    r.read_line(&mut line)?;
+    r.read_line(&mut line)
+        .with_context(|| format!("VM {} waiting for {method} {path} response", v.id))?;
     let ok = line
         .split_whitespace()
         .nth(1)
@@ -159,7 +160,9 @@ pub fn stream(v: &Vm, msg: &Guest) -> Result<UnixStream> {
     let mut s = socket(v, "vsock")?;
     s.write_all(b"CONNECT 1024\n")?;
     let mut line = String::new();
-    BufReader::new((&s).take(128)).read_line(&mut line)?;
+    BufReader::new((&s).take(128))
+        .read_line(&mut line)
+        .with_context(|| format!("VM {} waiting for vsock CONNECT 1024", v.id))?;
     ensure!(line.starts_with("OK "), "vsock not ready");
     send(&s, msg)?;
     Ok(s)
@@ -173,7 +176,7 @@ pub fn guest(v: &Vm, msg: Guest) -> Result<String> {
     let mut r = BufReader::new(stream);
     let mut out = vec![];
     loop {
-        match recv(&mut r)? {
+        match recv(&mut r).with_context(|| format!("VM {} reading guest reply", v.id))? {
             Frame::Data(b) => out.extend(b),
             Frame::Exit(0) => return Ok(String::from_utf8(out)?),
             Frame::Error(b) => bail!("guest: {}", String::from_utf8_lossy(&b)),
@@ -483,7 +486,15 @@ pub fn boot(v: &mut Vm, state: Option<&Path>, online: bool) -> Result<()> {
                 Guest::Identity(format!("p-{}", &v.id[..12]), network::addresses(v), online),
             ) {
                 Ok(_) => break,
-                Err(e) if start.elapsed() > Duration::from_secs(10) => return Err(e),
+                Err(e) if start.elapsed() > Duration::from_secs(10) => {
+                    return Err(e).with_context(|| {
+                        format!(
+                            "VM {} failed to set guest identity after {:?}",
+                            v.id,
+                            start.elapsed()
+                        )
+                    });
+                }
                 _ => thread::sleep(Duration::from_millis(25)),
             }
         }
