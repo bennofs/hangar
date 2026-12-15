@@ -62,6 +62,9 @@ class Suite:
         self.env = {k: v for k, v in os.environ.items() if not k.startswith("PASIV_")}
         self.env.update(PASIV_ROOT=str(self.db), PASIV_RUN=str(base / "run"),
                         PASIV_LOCAL_UID="65534", XDG_STATE_HOME=str(self.client))
+        self.control = base / "faults"
+        self.control.mkdir(mode=0o700)
+        self.env["PASIV_FAULT_DIR"] = str(self.control)
         self.log = base / "broker.log"
         self.rng = random.Random(seed)
         self.proc = None
@@ -495,77 +498,136 @@ class Suite:
             self.run("delete", "parent")
 
 
-def vm_case(args):
+def vm_case(args, suite):
     # Reflink paths must be visible to systemd. Never fill this filesystem.
-    require(args.fixture and args.store, "vm requires --fixture and --store")
-    with tempfile.TemporaryDirectory(dir="/run", prefix="pasiv-test-") as d:
-        base = Path(d)
-        base.chmod(0o755)
-        suite = Suite(args.binary, base, args.seed)
-        store = Path(tempfile.mkdtemp(dir=args.store.resolve(strict=True), prefix="pasiv-walk-"))
-        suite.env["PASIV_ROOT"] = str(store)
-        print("disposable VM store", store, flush=True)
+    store = Path(tempfile.mkdtemp(dir=args.store.resolve(strict=True), prefix="pasiv-walk-"))
+    suite.env["PASIV_ROOT"] = str(store)
+    print("disposable VM store", store, flush=True)
+    try:
+        suite.boot()
+        suite.vm_walk(args.fixture.resolve(strict=True), args.steps)
+    finally:
         try:
             suite.boot()
-            suite.vm_walk(args.fixture.resolve(strict=True), args.steps)
+            vms = json.loads(suite.run("list"))
+            for vm in vms:
+                suite.run("stop", vm["id"])
+                if json.loads(suite.run("inspect", vm["id"])).get("attached"):
+                    suite.run("detach", vm["id"])
+            for vm in vms:
+                suite.run("delete", vm["id"])
+        except Exception:
+            print("cleanup failed, retained store", store)
+            print(suite.log.read_text()[-2000:])
+            raise
         finally:
-            try:
-                suite.boot()
-                vms = json.loads(suite.run("list"))
-                for vm in vms:
-                    suite.run("stop", vm["id"])
-                    if json.loads(suite.run("inspect", vm["id"])).get("attached"):
-                        suite.run("detach", vm["id"])
-                for vm in vms:
-                    suite.run("delete", vm["id"])
-            except Exception:
-                print("cleanup failed, retained store", store)
-                print(suite.log.read_text()[-2000:])
-                raise
-            finally:
-                suite.stop()
-            shutil.rmtree(store)
-    print(f"{len(suite.failures)} failed VM checks")
-    return int(bool(suite.failures))
+            suite.stop()
+        shutil.rmtree(store)
+
+
+def storage_case(args, suite):
+    import storage
+    # Reject a production broker before allocating any loop devices.
+    storage.start(suite, suite.db)
+    suite.stop()
+    storage.run(suite, args.fixture, args.steps)
+
+
+def broker_case(name, args, suite):
+    with volume(suite.db, "16m"), volume(suite.client, "2m"):
+        os.chown(suite.client, 65534, 65534)
+        try:
+            suite.boot()
+            if name == "random":
+                suite.random_walk(args.steps)
+            elif name == "pressure":
+                suite.pressure()
+            elif name == "limits":
+                suite.limits()
+            else:
+                raise ValueError(name)
+        finally:
+            suite.stop()
+
+
+# Both VM cases need host-visible mounts. Enter a private mount namespace
+# only after they finish, before creating the broker cases' temporary mounts.
+BROKER_CASES = ("pressure", "limits", "random")
+CASES = ("storage", "vm", *BROKER_CASES)
+
+
+def validate(parser, args, cases):
+    missing = []
+    if ("storage" in cases or "vm" in cases) and not args.fixture:
+        missing.append("--fixture")
+    if "vm" in cases and not args.store:
+        missing.append("--store")
+    if missing:
+        parser.error(f"--case {args.case} requires {' and '.join(missing)}")
+    if not 0 <= args.steps <= 100:
+        parser.error("choose 0..100 steps per seed")
+    if ("storage" in cases or "vm" in cases) and not args.fixture.is_file():
+        parser.error("--fixture must be an OCI archive file")
+    if "vm" in cases:
+        if not args.store.is_dir():
+            parser.error("--store must be an existing directory")
+        try:
+            with tempfile.TemporaryDirectory(dir=args.store) as d:
+                src = Path(d) / "probe"
+                src.write_bytes(b"x" * 4096)
+                sp.run(["cp", "--reflink=always", src, Path(d) / "clone"], check=True)
+        except (OSError, sp.CalledProcessError) as e:
+            parser.error(f"--store must be writable and support reflinks: {e}")
+    for path in (args.binary, args.binary.resolve().with_name("pasivd")):
+        if not path.is_file() or not os.access(path, os.X_OK):
+            parser.error(f"missing executable: {path}")
+    if os.geteuid() != 0 or not Path("/dev/kvm").is_char_device():
+        parser.error("need root and KVM")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("binary", type=Path)
+    parser.add_argument("binary", type=Path, help="pasiv CLI alongside pasivd (fault build for all and storage)")
     parser.add_argument("--seed", type=int, default=secrets.randbits(64))
     parser.add_argument("--steps", type=int, default=30)
-    parser.add_argument("--case", choices=["all", "pressure", "random", "limits", "vm"], default="all")
-    parser.add_argument("--fixture", type=Path)
-    parser.add_argument("--store", type=Path)
+    parser.add_argument("--case", choices=("all", *CASES), default="all",
+                        help="run all five cases by default or select one")
+    parser.add_argument("--fixture", type=Path, help="OCI archive for all, storage and vm")
+    parser.add_argument("--store", type=Path, help="reflink directory for all and vm")
     args = parser.parse_args()
-    require(0 <= args.steps <= 100, "choose 0..100 steps per seed")
-    require(os.geteuid() == 0 and Path("/dev/kvm").is_char_device(), "need root and KVM")
+    cases = CASES if args.case == "all" else (args.case,)
+    validate(parser, args, cases)
     print(f"seed={args.seed} steps={args.steps} case={args.case}", flush=True)
-    if args.case == "vm":
-        return vm_case(args)
-    os.unshare(os.CLONE_NEWNS)
-    sp.run(["mount", "--make-rprivate", "/"], check=True)
-    with tempfile.TemporaryDirectory(dir="/run", prefix="pasiv-test-") as d:
-        base = Path(d)
-        base.chmod(0o755)
-        suite = Suite(args.binary, base, args.seed)
-        with volume(suite.db, "16m"), volume(suite.client, "2m"):
-            os.chown(suite.client, 65534, 65534)
+    private = False
+    failed = []
+    for name in cases:
+        print(f"== {name} ==", flush=True)
+        if name in BROKER_CASES and not private:
+            os.unshare(os.CLONE_NEWNS)
+            sp.run(["mount", "--make-rprivate", "/"], check=True)
+            private = True
+        with tempfile.TemporaryDirectory(dir="/run", prefix="pasiv-test-") as d:
+            base = Path(d)
+            base.chmod(0o755)
+            suite = Suite(args.binary, base, args.seed)
             try:
-                suite.boot()
-                if args.case in ("all", "pressure"):
-                    suite.pressure()
-                if args.case in ("all", "limits"):
-                    suite.limits()
-                if args.case in ("all", "random"):
-                    suite.random_walk(args.steps)
+                if name == "storage":
+                    storage_case(args, suite)
+                elif name == "vm":
+                    vm_case(args, suite)
+                else:
+                    broker_case(name, args, suite)
             except Exception:
-                print(suite.log.read_text()[-2000:])
+                if suite.log.exists():
+                    print(suite.log.read_text()[-2000:])
                 raise
             finally:
                 suite.stop()
-        print(f"{len(suite.failures)} failed checks")
-        return int(bool(suite.failures))
+            print(f"{len(suite.failures)} failed {name} checks", flush=True)
+            if suite.failures:
+                failed.append(name)
+    print(f"Ran {len(cases)} cases. Failed: {', '.join(failed) or 'none'}")
+    return int(bool(failed))
 
 
 if __name__ == "__main__":

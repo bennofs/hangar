@@ -510,7 +510,9 @@ pub fn snapshot(v: &Vm, dest: &Path, memory: bool) -> Result<()> {
     }
     pause(v, true)?;
     let result = (|| -> Result<()> {
+        checkpoint!("snapshot.paused");
         clone_file(&v.dir().join("disk"), &dest.join("disk"), 0o600)?;
+        checkpoint!("snapshot.disk");
         if memory {
             if v.backend == Backend::Firecracker {
                 api(
@@ -527,6 +529,7 @@ pub fn snapshot(v: &Vm, dest: &Path, memory: bool) -> Result<()> {
                     json!({"destination_url":"file:///save"}),
                 )?;
             }
+            checkpoint!("snapshot.memory");
             let state = dest.join("state");
             fs::create_dir(&state)?;
             for p in fs::read_dir(&save)? {
@@ -538,6 +541,7 @@ pub fn snapshot(v: &Vm, dest: &Path, memory: bool) -> Result<()> {
         }
         Ok(())
     })();
+    checkpoint!("snapshot.resume");
     pause(v, false)?;
     result
 }

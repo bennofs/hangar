@@ -16,6 +16,17 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(feature = "fault-injection")]
+mod faults;
+
+// The production broker has no fault control path.
+macro_rules! checkpoint {
+    ($name:literal) => {
+        #[cfg(feature = "fault-injection")]
+        crate::faults::hit($name)?;
+    };
+}
+
 mod auth;
 mod catalog;
 mod images;

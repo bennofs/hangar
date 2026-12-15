@@ -18,3 +18,6 @@ ring = "0.17"
 [[bin]]
 name = "pasivd"
 path = "src/main.rs"
+
+[features]
+fault-injection = []

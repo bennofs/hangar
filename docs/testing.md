@@ -42,28 +42,51 @@ Exec readiness precedes completion of the systemd boot transaction. Wait for the
 
 Use [the reliability harness](../tests/reliability.py) on a dedicated Linux test host with KVM, Python 3.12+, util-linux, systemd and cgroup v2 with memory and PID accounting. Run it separately from the timed functional suite. It starts its own broker and runs the CLI as UID 65534. Run one VM suite at a time on a host without another pasiv instance.
 
+The default run includes all five cases, starting with `storage` and `vm`, followed by `pressure`, `limits` and `random`. It requires the [fault-injection build and storage prerequisites](#storage-faults-and-crash-recovery), a local OCI fixture and a writable reflink directory visible to systemd. The harness checks the arguments before starting tests.
+
 ```sh
-package=$(nix-build --no-out-link)
+faults=$(nix-build --no-out-link --arg faultInjection true)
 fixture=$(nix-build tests --no-out-link)
-sudo python3 tests/reliability.py "$package/bin/pasiv" --seed 42 --steps 100
-sudo python3 tests/reliability.py "$package/bin/pasiv" --case vm --seed 42 --steps 7 \
-  --fixture "$fixture" --store /mnt/reflinks
+sudo python3 -B tests/reliability.py "$faults/bin/pasiv" \
+  --fixture "$fixture" --store /mnt/reflinks --seed 42 --steps 7
 ```
+
+Omitting `--case` is equivalent to `--case all`. To run a single case, pass its name. Only `storage` requires the instrumented build when selected individually. Only `vm` needs `--store`. Both require `--fixture`. The three broker cases need neither path.
 
 Omit `--seed` for a new sequence. Save stdout and stderr together with the package path, Python version, kernel, seed, case and step count. Repeat the same command with the printed seed to replay the operation choices. Each failed check makes the command exit nonzero. A broken prerequisite or a model mismatch stops the run immediately.
 
-Concurrent clients run automatically. The harness logs batches, releases workers together and gives each CLI process a deadline of 30 seconds or less. The seed controls the workload. Scheduling, generated IDs and which client wins a race can vary. For exclusive operations the harness checks both the winner and the specific reason the other client failed.
+Concurrent clients run automatically. The harness logs batches, releases workers together and bounds each concurrent CLI request to 30 seconds or less. The seed controls the workload. Scheduling, generated IDs and which client wins a race can vary. For exclusive operations the harness checks both the winner and the specific reason the other client failed.
 
-The default `all` runs the three broker cases below. Use `--case` to run one independently. Each run uses fresh state. Reproduce a failure from `all` with `all` so the earlier operations match.
+Each case starts with fresh state and the same seed. A recorded check failure makes the final status nonzero while allowing later cases to run.
 
 - `pressure` fills blocks and inodes independently on a private 16 MiB tmpfs. It races reads against scope creation and image deletion, checks rollback and restart, then exercises partial imports, a full client export volume and parallel requests at the broker's file descriptor limit.
 - `limits` places only the test broker in disposable systemd scopes. It sends simultaneous requests at the task limit and checks recovery after lifting it, then forces a cgroup memory kill and verifies catalog and image contents after an explicit restart.
 - `random` starts with a same-name import race and a deletion race, then generates up to 100 more steps. Two imports must retain both immutable IDs and publish exactly one name while another scope sees neither. Two deletes compete with an export of the same image. Exactly one delete must succeed. The export must return the original bytes or a clean lookup failure. The harness checks default removal after restart and compares IDs, names, backing bytes and staged directories against a model. Other steps exercise sparse content, sizes around 512-byte and 64 KiB boundaries, bad digests, storage pressure and broker kills.
 
-The separate `vm` case needs a writable, reflink-capable directory visible to systemd and room for three guests at once. It deletes the source image while the guest writes, then shuffles groups of seven operations per backend. Use a multiple of seven for full groups. It checks persistence and offline state after each step, including discard and resizing. A resize check deliberately blocks catalog publication and verifies rollback before retrying and repeating a successful request. It never fills the supplied filesystem. If VM cleanup fails, the harness prints the retained store path.
+The `vm` case needs a writable, reflink-capable directory visible to systemd and room for three guests at once. It deletes the source image while the guest writes, then shuffles groups of seven operations per backend. Use a multiple of seven for full groups. It checks persistence and offline state after each step, including discard and resizing. A resize check deliberately blocks catalog publication and verifies rollback before retrying and repeating a successful request. It never fills the supplied filesystem. If VM cleanup fails, the harness prints the retained store path.
 
 Each group kills the broker with two exec sessions active, races two starts against a scope network change, and races stop against delete. It also creates a memory snapshot alongside a disk fork, races two restores to one name and checks exclusive ownership when two stopped VMs request the same disk.
 
 The storage tests require an existing, consistent catalog to stay readable across broker restarts with no free blocks or inodes. Creating a home scope or persisting recovery changes still requires writable storage. The client must preserve existing export destinations and clean up failed transfers. Exports use a temporary file in the destination directory and publish it with a no-replace rename after syncing the data.
 
 The memory test expects the broker to die and checks recovery after an explicit restart. It does not test service-manager restart policy. The tmpfs probes do not simulate guest disk exhaustion, reflink metadata exhaustion, power loss or a crash during a specific commit phase.
+
+### Storage faults and crash recovery
+
+Build the instrumented broker separately. The default package and NixOS service compile out the checkpoints. Use the instrumented package only on a dedicated test host with KVM, systemd, loop devices, Btrfs, btrfs-progs and at least 4 GiB free under `/var/tmp`. Do not run another VM suite concurrently.
+
+```sh
+faults=$(nix-build --no-out-link --arg faultInjection true)
+fixture=$(nix-build tests --no-out-link)
+sudo python3 -B tests/reliability.py "$faults/bin/pasiv" \
+  --case storage --fixture "$fixture" --seed 42 --steps 30
+```
+
+The storage harness creates its own preallocated 1.5 GiB loop filesystem. It takes no device path. The controller lives in a separate private directory under `/run`. A checkpoint consumes one request, records a hit and raises an error or kills the broker. Missing hits, unexpected exits and the wrong binary fail the test.
+
+- The fixed matrix replaces and deletes pinned images at six boundaries. These are before catalog creation, serialization, file sync, rename and directory sync, and immediately after successful directory sync. Every boundary gets a broker kill, simulated I/O error and simulated out-of-space error. An error after successful sync models a failure returning from a completed commit.
+- The seed shuffles the matrix and snapshot failures. `--steps` sets the number of additional randomized imports, replacements and deletes against one persistent catalog. Use zero to run just the mandatory scenarios. After each restart, the harness compares catalog references, visible objects and on-disk files, checks raw data hashes and tests retries.
+- The power-loss simulation uses an inner Btrfs loop filesystem. After syncing a baseline, the harness kills the broker before rename, after rename or after directory sync. It reflinks the backing file before unmount, then mounts the copy to exercise filesystem recovery without the original mount's final writes. The middle case permits either complete version. This simulates losing the inner filesystem's volatile state. It cannot reproduce a physical drive losing cached writes or a torn sector.
+- Both VMMs exercise interrupted creation before and after boot, disk attachment and detachment, paused snapshots, memory capture and failed resume. Retries restore disk and tmpfs markers after snapshot deletion. The test also fills the Btrfs backing store until allocation returns ENOSPC, first during a snapshot attempt and then during a guest write with fsync. It releases the filler and verifies earlier writes and successful retries. This exercises host storage exhaustion, distinct from exhausting a guest filesystem internally.
+
+Failure lines identify the operation and checkpoint. Several assertions can report the same underlying fault. Keep the seed and complete log. In particular, failures around catalog publication and source VM resume are open regression cases.

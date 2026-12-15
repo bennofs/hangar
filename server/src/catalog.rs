@@ -226,10 +226,14 @@ impl Catalog {
     pub fn commit(&self) -> Result<()> {
         let dir = File::open(root())?;
         let path = root().join("next");
+        checkpoint!("catalog.create");
         let mut f = File::create(&path)?;
         let publish = (|| -> Result<()> {
+            checkpoint!("catalog.write");
             serde_json::to_writer(&mut f, self)?;
+            checkpoint!("catalog.file-sync");
             f.sync_all()?;
+            checkpoint!("catalog.rename");
             fs::rename(&path, root().join("catalog"))?;
             Ok(())
         })();
@@ -238,7 +242,9 @@ impl Catalog {
             let _ = fs::remove_file(path);
             return Err(e);
         }
+        checkpoint!("catalog.dir-sync");
         dir.sync_all()?;
+        checkpoint!("catalog.durable");
         Ok(())
     }
     pub fn free(&self, id: &str) -> Result<()> {

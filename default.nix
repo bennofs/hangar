@@ -1,4 +1,4 @@
-{ pkgs ? import (import ./pin.nix) {} }:
+{ pkgs ? import (import ./pin.nix) {}, faultInjection ? false }:
 let
   inherit (pkgs) lib;
   build = p: name: extra: p.rustPlatform.buildRustPackage {
@@ -14,7 +14,7 @@ let
   };
   init = build pkgs.pkgsStatic "pasiv-init" [ "-p" "pasiv-guest" "--bin" "pasiv-init" ];
   guest = import ./guest { inherit pkgs init; };
-  host = build pkgs "pasiv" [ "-p" "pasiv" "-p" "pasiv-server" ];
+  host = build pkgs "pasiv" ([ "-p" "pasiv" "-p" "pasiv-server" ] ++ lib.optionals faultInjection [ "--features" "pasiv-server/fault-injection" ]);
   firmware = if pkgs.stdenv.hostPlatform.isAarch64 then "CLOUDHV_EFI.fd" else "CLOUDHV.fd";
   vmms = [ pkgs.firecracker pkgs.cloud-hypervisor ];
   importTools = [ host pkgs.skopeo pkgs.umoci pkgs.e2fsprogs.bin pkgs.xfsprogs.bin ];

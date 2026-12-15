@@ -590,6 +590,7 @@ impl Server {
             c.vms.insert(v.id.clone(), v.clone());
             Ok(())
         })?;
+        checkpoint!("vm.pending");
         let state = src.join("state");
         let resume = v.resume;
         let stream = match self.start(&mut v, resume.then_some(state.as_path()), detach) {
@@ -622,6 +623,7 @@ impl Server {
         let result = (|| {
             v.detached = detach;
             runtime::boot(v, state)?;
+            checkpoint!("vm.booted");
             let mut io = None;
             if state.is_none() && !v.uefi {
                 if v.job.init {
@@ -686,6 +688,8 @@ pub fn serve() -> Result<()> {
         unsafe { libc::ioctl(kvm.as_raw_fd(), 0xae00) } == 12,
         "KVM required"
     );
+    #[cfg(feature = "fault-injection")]
+    crate::faults::ready()?;
     fs::create_dir_all(root())?;
     fs::set_permissions(root(), fs::Permissions::from_mode(0o700))?;
     let lock = File::create(root().join("lock"))?;
