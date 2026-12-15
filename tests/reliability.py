@@ -1,5 +1,6 @@
 """Opt-in Linux reliability tests. Run with sudo and a built pasiv binary."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import hashlib
 import json
@@ -12,6 +13,7 @@ import signal
 import shutil
 import subprocess as sp
 import tempfile
+import threading
 import time
 
 
@@ -80,6 +82,32 @@ class Suite:
         require(r.returncode == 0, f"{args}: {r.stderr}")
         return r.stdout.strip()
 
+    def batch(self, *commands, timeout=30):
+        """Release independent CLI processes together, return results in input order."""
+        ready = threading.Barrier(len(commands), timeout=5)
+
+        def client(cmd):
+            ready.wait()
+            return self.cli(*cmd, timeout=timeout)
+
+        print("clients:", " | ".join(" ".join(map(str, cmd)) for cmd in commands), flush=True)
+        with ThreadPoolExecutor(max_workers=len(commands)) as pool:
+            return list(pool.map(client, commands))
+
+    @staticmethod
+    def success(*results):
+        for r in results:
+            require(r.returncode == 0, f"{r.args}: {r.stderr}")
+
+    @staticmethod
+    def winner(results, errors):
+        winners = [i for i, r in enumerate(results) if r.returncode == 0]
+        require(len(winners) == 1, f"expected one winner: {results}")
+        for i, r in enumerate(results):
+            if r.returncode:
+                require(r.returncode == 1 and errors[i] in r.stderr, f"unexpected conflict: {r}")
+        return winners[0]
+
     def stop(self):
         if self.proc is not None:
             self.proc.kill()
@@ -109,13 +137,62 @@ class Suite:
         src = self.client / "input"
         src.write_bytes(data)
         item = json.loads(self.run("image", "import", name, src, "--raw"))
+        self.record(name, data, item)
+
+    def record(self, name, data, item):
         require(item["digest"] == "sha256:" + hashlib.sha256(data).hexdigest(),
                 "unexpected digest")
         for key, (old, value) in self.images.items():
-            if old == name:
+            if name and old == name:
                 self.images[key] = ("", value)
         require(item["id"] not in self.images, "reused immutable ID")
         self.images[item["id"]] = (name, data)
+
+    def replace(self, name, data):
+        # Completion order need not match commit order. Both IDs must survive,
+        # but exactly one of the new images must own the name.
+        inputs = [data, bytes([data[0] ^ 255]) + data[1:512]]
+        paths = [self.client / f"input-{i}" for i in range(2)]
+        for path, payload in zip(paths, inputs):
+            path.write_bytes(payload)
+        results = self.batch(*[("image", "import", name, p, "--raw") for p in paths],
+                             ("--scope", "other", "image", "list"))
+        self.success(*results)
+        require(json.loads(results[-1].stdout) == [], "private image crossed scopes")
+        items = [json.loads(r.stdout) for r in results[:2]]
+        rows = json.loads(self.run("image", "list"))
+        owners = [row["id"] for row in rows if row["name"] == name]
+        require(len(owners) == 1 and owners[0] in [i["id"] for i in items],
+                "replacement did not publish exactly one new owner")
+        for payload, item in zip(inputs, items):
+            self.record(name if item["id"] == owners[0] else "", payload, item)
+        self.export(name, self.images[owners[0]][1])
+
+    def remove_image(self, key):
+        name, data = self.images[key]
+        digest = "sha256:" + hashlib.sha256(data).hexdigest()
+        # Always draw from three choices so a different race winner cannot
+        # perturb the seed's subsequent operations. Fall back to the unique ID.
+        unique = sum(payload == data for _, payload in self.images.values()) == 1
+        ref = self.rng.choice([key, name or key, digest if unique else key])
+        self.run("scope", "default", key)
+        dest = self.client / "racing-export"
+        first, second, export = self.batch(("image", "delete", ref),
+                                           ("image", "delete", key),
+                                           ("image", "export", key, dest))
+        denied = "not found or access denied"
+        self.winner([first, second], [denied, denied])
+        if export.returncode == 0:
+            require(dest.read_bytes() == data, "torn export during deletion")
+            dest.unlink()
+        else:
+            require(export.returncode == 1 and denied in export.stderr and not dest.exists(),
+                    f"unexpected export failure: {export}")
+        del self.images[key]
+        self.verify()
+        self.boot()
+        scopes = json.loads(self.run("scope", "list"))
+        require(all(s["default"] != key for s in scopes), "deleted default survived restart")
 
     def verify(self):
         actual = json.loads(self.run("image", "list"))
@@ -143,11 +220,13 @@ class Suite:
             print("broker pressure", kind, flush=True)
             before = (self.db / "catalog").read_bytes()
             with full(self.db, kind):
-                r = self.cli("scope", "create", kind)
+                commands = [("list",), ("scope", "list"), ("key", "list"), ("image", "list")]
+                r, delete, *reads = self.batch(("scope", "create", kind),
+                                               ("image", "delete", "base"), *commands)
                 require(r.returncode != 0 and "os error 28" in r.stderr, r.stderr)
+                require(delete.returncode != 0 and "os error 28" in delete.stderr, delete.stderr)
                 require((self.db / "catalog").read_bytes() == before, "lost catalog")
-                for cmd in (["list"], ["scope", "list"], ["key", "list"], ["image", "list"]):
-                    r = self.cli(*cmd)
+                for cmd, r in zip(commands, reads):
                     self.check(r.returncode == 0, f"{kind} {' '.join(cmd)}: {r.stderr.strip()}")
                 self.boot(under_pressure=True)
             self.boot()
@@ -183,9 +262,9 @@ class Suite:
         try:
             resource.prlimit(pid, resource.RLIMIT_NOFILE, (3, old[1]))
             try:
-                r = self.cli("list", timeout=1)
-                self.check(r.returncode == 0 or "os error 24" in r.stderr,
-                           f"descriptor pressure: {r.stderr.strip()}")
+                for r in self.batch(("list",), ("image", "list"), timeout=1):
+                    self.check(r.returncode == 0 or "os error 24" in r.stderr,
+                               f"descriptor pressure: {r.stderr.strip()}")
             except sp.TimeoutExpired:
                 self.check(False, "list hung for 1s at broker descriptor limit")
         finally:
@@ -215,7 +294,7 @@ class Suite:
             time.sleep(.01)
         limit.write_text((group / "pids.current").read_text())
         try:
-            self.cli("list", timeout=2)
+            self.batch(("list",), ("image", "list"), timeout=2)
         except sp.TimeoutExpired:
             pass
         finally:
@@ -244,16 +323,23 @@ class Suite:
 
     def random_walk(self, steps):
         rng = self.rng
-        self.upload("start", b"S" * 512)
+        self.run("scope", "create", "other")
+        self.replace("start", b"S" * 512)
+        self.remove_image(next(k for k, (name, _) in self.images.items() if name == "start"))
+        self.verify()
         for step in range(steps):
             action = rng.choice(["upload", "upload", "export", "restart", "bad-digest",
-                                 "short-space", "inodes"])
+                                 "short-space", "inodes", "delete"])
+            if not self.images:
+                action = "upload"
             name = rng.choice(["a", "base", "c" * 63])
             size = rng.choice([512, 4096, 65024, 65536, 66048, 131072])
             data = rng.randbytes(size) if rng.randrange(3) else bytes(size)
             print(step, action, name, size, flush=True)
             if action == "upload":
-                self.upload(name, data)
+                self.replace(name, data)
+            elif action == "delete":
+                self.remove_image(rng.choice(list(self.images)))
             elif action == "restart":
                 self.boot()
             elif action == "export":
@@ -276,13 +362,43 @@ class Suite:
             self.verify()
 
 
+    def interrupt_sessions(self, step):
+        # Both sessions must be inside the VM before killing the broker.
+        markers = [f"/run/session-{step}-{i}" for i in range(2)]
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            clients = [pool.submit(self.cli, "exec", "parent", "sh", "-ec",
+                                   f"touch {marker}; sleep 10", timeout=15)
+                       for marker in markers]
+            self.run("exec", "parent", "sh", "-ec",
+                     f"until test -f {markers[0]} && test -f {markers[1]}; do sleep .05; done")
+            require(not any(c.done() for c in clients), "exec sessions did not overlap")
+            self.boot()
+            for client in clients:
+                require(client.result().returncode != 0, "interrupted exec reported success")
+        self.run("exec", "parent", "cat", *markers)
+
+    def compete_for_disk(self):
+        self.success(*self.batch(*[("stop", name) for name in ("parent", "child", "donor")]))
+        donor = json.loads(self.run("inspect", "donor"))["id"]
+        owners = ["parent", "child"]
+        results = self.batch(*[("attach", name, "donor") for name in owners])
+        winner = self.winner(results, ["disk already attached"] * 2)
+        for i, name in enumerate(owners):
+            attached = json.loads(self.run("inspect", name))["attached"]
+            require(attached == (donor if i == winner else None), "incorrect disk ownership")
+        self.run("detach", owners[winner])
+        self.run("delete", "donor")
+        self.run("start", "parent")
+
     def vm_walk(self, fixture, steps):
-        self.run("image", "import", "base", fixture, "--public")
         for backend in ("firecracker", "cloud-hypervisor"):
+            self.run("image", "import", "base", fixture, "--public")
             self.run("run", "parent", "-d", "--offline", "--memory", "256",
                      "--max-memory", "384", "--backend", backend)
             value = "initial"
-            self.run("exec", "parent", "sh", "-ec", "echo initial >/state")
+            self.success(*self.batch(("image", "delete", "base"),
+                                     ("exec", "parent", "sh", "-ec", "echo initial >/state")))
+            require(json.loads(self.run("image", "list")) == [], "base image still visible")
             choices = ["write", "restart", "reboot", "trim", "resize", "fork", "snapshot"]
             for step in range(steps):
                 if step % len(choices) == 0:
@@ -293,13 +409,18 @@ class Suite:
                     value = str(self.rng.getrandbits(32))
                     self.run("exec", "parent", "sh", "-ec", f"echo {value} >/state")
                 elif op == "restart":
-                    self.run("exec", "parent", "sh", "-ec", "echo live >/run/marker")
-                    self.boot()
-                    require(self.run("exec", "parent", "cat", "/run/marker") == "live",
-                            "detached VM did not survive broker restart")
+                    self.interrupt_sessions(step)
                 elif op == "reboot":
                     self.run("stop", "parent")
-                    self.run("start", "parent")
+                    a, b, offline = self.batch(("start", "parent"), ("start", "parent"),
+                                               ("scope", "network", "offline"))
+                    self.winner([a, b], ["already running"] * 2)
+                    self.success(offline)
+                    self.run("network", "parent", "online")
+                    require(not json.loads(self.run("inspect", "parent"))["effective_online"],
+                            "startup bypassed scope override")
+                    self.run("network", "parent", "offline")
+                    self.run("scope", "network", "online")
                 elif op == "trim":
                     self.run("trim", "parent")
                 elif op == "resize":
@@ -323,15 +444,28 @@ class Suite:
                         self.run("fork", "parent", "child", "--disk")
                     else:
                         self.run("exec", "parent", "sh", "-ec", "echo captured >/run/marker")
-                        self.run("snapshot", "create", "parent", "save")
-                        self.run("restore", "save", "child")
+                        self.success(*self.batch(("snapshot", "create", "parent", "save"),
+                                                 ("fork", "parent", "donor", "--disk")))
+                        restores = self.batch(("restore", "save", "child"),
+                                              ("restore", "save", "child"))
+                        self.winner(restores, ["VM exists"] * 2)
                         self.run("snapshot", "delete", "save")
                         require(self.run("exec", "child", "cat", "/run/marker") == "captured",
                                 "memory restore lost tmpfs")
                     require(self.run("exec", "child", "cat", "/state") == value, "bad clone")
                     self.run("exec", "child", "sh", "-ec", "echo child >/state")
-                    self.run("stop", "child")
-                    self.run("delete", "child")
+                    if op == "snapshot":
+                        self.compete_for_disk()
+                        self.run("delete", "child")
+                    else:
+                        stop, delete = self.batch(("stop", "child"), ("delete", "child"))
+                        self.success(stop)
+                        if delete.returncode:
+                            require(delete.returncode == 1 and "stop VM first" in delete.stderr,
+                                    f"unexpected delete failure: {delete}")
+                            self.run("delete", "child")
+                    require([v["name"] for v in json.loads(self.run("list"))] == ["parent"],
+                            "unexpected VM after cleanup")
                 require(self.run("exec", "parent", "cat", "/state") == value, "lost parent data")
                 info = json.loads(self.run("inspect", "parent"))
                 require(info["running"] and not info["effective_online"], "wrong VM state")
@@ -355,8 +489,12 @@ def vm_case(args):
         finally:
             try:
                 suite.boot()
-                for vm in json.loads(suite.run("list")):
+                vms = json.loads(suite.run("list"))
+                for vm in vms:
                     suite.run("stop", vm["id"])
+                    if json.loads(suite.run("inspect", vm["id"])).get("attached"):
+                        suite.run("detach", vm["id"])
+                for vm in vms:
                     suite.run("delete", vm["id"])
             except Exception:
                 print("cleanup failed, retained store", store)
