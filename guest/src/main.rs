@@ -36,7 +36,7 @@ fn mount(src: &str, target: &str, kind: &str, flags: libc::c_ulong) -> Result<()
     }
     Ok(())
 }
-fn init() -> Result<i32> {
+fn init() -> Result<(i32, bool)> {
     for (s, p) in [("devtmpfs", "/dev"), ("proc", "/proc"), ("sysfs", "/sys")] {
         mount(s, p, s, 0)?
     }
@@ -60,11 +60,22 @@ fn init() -> Result<i32> {
         thread::sleep(Duration::from_millis(10))
     }
     mount("devpts", "/dev/pts", "devpts", 0)?;
-    if !fs::read_to_string("/proc/cmdline")?
+    let initrd = fs::read_to_string("/proc/cmdline")?
         .split_whitespace()
-        .any(|arg| arg == "pasiv.initrd=1")
-    {
+        .any(|arg| arg == "pasiv.initrd=1");
+    if initrd {
+        // Linux cannot pivot_root from the initial rootfs. Give sandboxed
+        // Nix builds a regular mount of the same files, without touching vda.
+        mount("/", "/root", "", libc::MS_BIND)?;
+    } else {
         mount_root()?;
+    }
+    for p in ["/dev", "/proc", "/sys"] {
+        mount(p, &format!("/root{p}"), "", libc::MS_MOVE)?
+    }
+    std::env::set_current_dir("/root")?;
+    unsafe {
+        cvt(libc::chroot(c".".as_ptr()))?;
     }
     unsafe {
         if fs::create_dir("/tmp").is_ok() {
@@ -82,7 +93,7 @@ fn init() -> Result<i32> {
         let addr = [libc::AF_VSOCK as u32, 1024, u32::MAX, 0];
         cvt(libc::bind(fd, addr.as_ptr().cast(), 16))?;
         cvt(libc::listen(fd, 128))?;
-        Ok(fd)
+        Ok((fd, initrd))
     }
 }
 fn mount_root() -> Result<()> {
@@ -93,13 +104,6 @@ fn mount_root() -> Result<()> {
         .context("cannot mount root disk as ext4, XFS or Btrfs")?;
     mount("tmpfs", "/root/run", "tmpfs", 0)?;
     fs::copy("/bin/busybox", "/root/run/busybox")?;
-    for p in ["/dev", "/proc", "/sys"] {
-        mount(p, &format!("/root{p}"), "", libc::MS_MOVE)?
-    }
-    std::env::set_current_dir("/root")?;
-    unsafe {
-        cvt(libc::chroot(c".".as_ptr()))?;
-    }
     Ok(())
 }
 fn ip_command(args: &str) -> Result<String> {
@@ -191,16 +195,24 @@ fn pump(mut r: impl Read + Send + 'static, w: Output, err: bool) -> thread::Join
         }
     })
 }
-fn command(job: &Job) -> Result<Command> {
-    ensure!(!job.args.is_empty(), "no command configured");
-    let mut cmd = Command::new(&job.args[0]);
-    cmd.args(&job.args[1..]).env_clear();
-    for item in &job.env {
+fn command(job: &Job, defaults: &Defaults) -> Result<Command> {
+    let args = if job.args.is_empty() {
+        &defaults.args
+    } else {
+        &job.args
+    };
+    ensure!(!args.is_empty(), "no command configured");
+    let mut cmd = Command::new(&args[0]);
+    cmd.args(&args[1..]).env_clear();
+    for item in &defaults.env {
         if let Some((k, v)) = item.split_once('=') {
             cmd.env(k, v);
         }
     }
-    let (u, g) = job.user.split_once(':').unwrap_or((&job.user, ""));
+    let (u, g) = defaults
+        .user
+        .split_once(':')
+        .unwrap_or((&defaults.user, ""));
     let (uid, gid) = ids(u, "/etc/passwd")?;
     cmd.uid(uid)
         .gid(if g.is_empty() {
@@ -208,11 +220,15 @@ fn command(job: &Job) -> Result<Command> {
         } else {
             ids(g, "/etc/group")?.0
         })
-        .current_dir(if job.dir.is_empty() { "/" } else { &job.dir });
+        .current_dir(if defaults.dir.is_empty() {
+            "/"
+        } else {
+            &defaults.dir
+        });
     Ok(cmd)
 }
-fn run(job: Job, mut r: BufReader<UnixStream>, w: Output) -> Result<i32> {
-    let mut cmd = command(&job)?;
+fn run(job: Job, defaults: &Defaults, mut r: BufReader<UnixStream>, w: Output) -> Result<i32> {
+    let mut cmd = command(&job, defaults)?;
     let mut master = None;
     if job.tty {
         let (mut a, mut b) = (0, 0);
@@ -269,6 +285,12 @@ fn run(job: Job, mut r: BufReader<UnixStream>, w: Output) -> Result<i32> {
                         libc::ioctl(f.as_raw_fd(), libc::TIOCSWINSZ, &[rows, cols, 0, 0]);
                     }
                 },
+                Ok(Frame::Input(n)) => {
+                    let Some(f) = &mut input else { break };
+                    if std::io::copy(&mut r.by_ref().take(n.into()), f).ok() != Some(n.into()) {
+                        break;
+                    }
+                }
                 Ok(Frame::Data(b)) => {
                     if let Some(f) = &mut input {
                         let _ = f.write_all(&b);
@@ -301,7 +323,7 @@ fn run(job: Job, mut r: BufReader<UnixStream>, w: Output) -> Result<i32> {
         .code()
         .unwrap_or_else(|| 128 + status.signal().unwrap_or_default()))
 }
-fn serve(s: UnixStream) -> Result<()> {
+fn serve(s: UnixStream, defaults: &Defaults) -> Result<()> {
     let mut r = BufReader::new(s.try_clone()?);
     let code = match recv(&mut r)? {
         Guest::Identity(h, n, online) => {
@@ -330,7 +352,7 @@ fn serve(s: UnixStream) -> Result<()> {
             }
             0
         }
-        Guest::Run(job) => run(job, r, Arc::new(Mutex::new(s.try_clone()?)))?,
+        Guest::Run(job) => run(job, defaults, r, Arc::new(Mutex::new(s.try_clone()?)))?,
         Guest::Trim => {
             let root = File::open("/")?;
             // Linux fstrim_range: start, length and minimum extent length in bytes.
@@ -342,7 +364,10 @@ fn serve(s: UnixStream) -> Result<()> {
             0
         }
         Guest::Launch(job) => {
-            let mut cmd = command(&job)?;
+            if job.args.is_empty() && defaults.args.is_empty() {
+                return send(&s, &Frame::Exit(0));
+            }
+            let mut cmd = command(&job, defaults)?;
             let mut child = cmd
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -418,7 +443,28 @@ extern "C" fn shutdown(signal: libc::c_int) {
 }
 
 fn main() -> Result<()> {
-    let fd = init()?;
+    let (fd, initrd) = init()?;
+    let defaults = Arc::new(if initrd {
+        Defaults {
+            env: vec![
+                "PATH=/root/.nix-profile/bin:/bin".into(),
+                "HOME=/root".into(),
+                "USER=root".into(),
+                "SHELL=/bin/sh".into(),
+                "SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt".into(),
+            ],
+            ..Defaults::default()
+        }
+    } else {
+        match File::open("/.pasiv.json") {
+            Ok(file) => serde_json::from_reader(file.take(4 << 20))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Defaults {
+                env: vec![DEFAULT_PATH.into()],
+                ..Defaults::default()
+            },
+            Err(e) => return Err(e.into()),
+        }
+    });
     if fs::read_to_string("/proc/cmdline")?
         .split_whitespace()
         .any(|a| a == "pasiv.systemd=1")
@@ -461,9 +507,10 @@ fn main() -> Result<()> {
             continue;
         }
         let s = unsafe { UnixStream::from_raw_fd(c) };
+        let defaults = defaults.clone();
         thread::spawn(move || {
             if let Ok(peer) = s.try_clone()
-                && let Err(e) = serve(peer)
+                && let Err(e) = serve(peer, &defaults)
             {
                 let _ = send(&s, &Frame::Error(e.to_string().into_bytes()));
                 let _ = send(&s, &Frame::Exit(127));

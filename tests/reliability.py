@@ -206,7 +206,7 @@ class Suite:
             require(disk.read_bytes() == data, f"changed backing for {key}")
         dirs = {p.name for p in self.db.iterdir() if p.is_dir()}
         require(dirs == self.images.keys(), f"unexpected staged directories: {dirs}")
-        require(json.loads((self.db / "catalog").read_text())["images"].keys()
+        require(json.loads((self.db / "catalog").read_text())["snaps"].keys()
                 == self.images.keys(), "catalog disagrees with CLI")
 
     def export(self, ref, data):
@@ -215,6 +215,31 @@ class Suite:
         require(dest.read_bytes() == data, "export mismatch")
         dest.unlink()
 
+    @contextlib.contextmanager
+    def full_catalog(self, kind):
+        # Successful imports need host-visible reflinks. Exercise allocation
+        # failures only on a bounded copy, never on the caller's store.
+        original = self.db
+        self.stop()
+        self.db = self.client.parent / "pressure"
+        self.env["PASIV_ROOT"] = str(self.db)
+        try:
+            with volume(self.db, "16m"):
+                shutil.copytree(original, self.db, dirs_exist_ok=True)
+                self.boot()
+                try:
+                    with full(self.db, kind):
+                        yield
+                    self.boot()
+                    self.verify()
+                finally:
+                    self.stop()
+        finally:
+            self.db.rmdir()
+            self.db = original
+            self.env["PASIV_ROOT"] = str(original)
+            self.boot()
+
     def pressure(self):
         original = b"A" * (256 << 10)
         self.upload("base", original)
@@ -222,7 +247,7 @@ class Suite:
         for kind in ("blocks", "inodes"):
             print("broker pressure", kind, flush=True)
             before = (self.db / "catalog").read_bytes()
-            with full(self.db, kind):
+            with self.full_catalog(kind):
                 commands = [("list",), ("scope", "list"), ("key", "list"), ("image", "list")]
                 r, delete, *reads = self.batch(("scope", "create", kind),
                                                ("image", "delete", "base"), *commands)
@@ -245,7 +270,7 @@ class Suite:
         print("partial upload and export", flush=True)
         src = self.client / "input"
         src.write_bytes(b"B" * len(original))
-        with full(self.db, "blocks", 65536):
+        with self.full_catalog("blocks"):
             r = self.cli("image", "import", "base", src, "--raw")
             require(r.returncode != 0, "partial upload succeeded")
             self.check("os error 28" in r.stderr, f"upload hid ENOSPC: {r.stderr.strip()}")
@@ -369,8 +394,7 @@ class Suite:
             else:
                 src = self.client / "input"
                 src.write_bytes(b"x" * size)
-                leave = rng.randrange((size + 4095) // 4096) * 4096
-                with full(self.db, action, leave):
+                with self.full_catalog(action):
                     r = self.cli("image", "import", name, src, "--raw")
                     require(r.returncode != 0, "faulted import succeeded")
                 self.boot()
@@ -534,7 +558,9 @@ def storage_case(args, suite):
 
 
 def broker_case(name, args, suite):
-    with volume(suite.db, "16m"), volume(suite.client, "2m"):
+    with tempfile.TemporaryDirectory(dir=args.store) as db, volume(suite.client, "2m"):
+        suite.db = Path(db)
+        suite.env["PASIV_ROOT"] = str(suite.db)
         os.chown(suite.client, 65534, 65534)
         try:
             suite.boot()
@@ -550,8 +576,7 @@ def broker_case(name, args, suite):
             suite.stop()
 
 
-# Both VM cases need host-visible mounts. Enter a private mount namespace
-# only after they finish, before creating the broker cases' temporary mounts.
+# Imports in every case launch VMs through the host systemd manager.
 BROKER_CASES = ("pressure", "limits", "random")
 CASES = ("storage", "vm", *BROKER_CASES)
 
@@ -560,7 +585,7 @@ def validate(parser, args, cases):
     missing = []
     if ("storage" in cases or "vm" in cases) and not args.fixture:
         missing.append("--fixture")
-    if "vm" in cases and not args.store:
+    if set(cases) != {"storage"} and not args.store:
         missing.append("--store")
     if missing:
         parser.error(f"--case {args.case} requires {' and '.join(missing)}")
@@ -568,7 +593,7 @@ def validate(parser, args, cases):
         parser.error("choose 0..100 steps per seed")
     if ("storage" in cases or "vm" in cases) and not args.fixture.is_file():
         parser.error("--fixture must be an OCI archive file")
-    if "vm" in cases:
+    if args.store:
         if not args.store.is_dir():
             parser.error("--store must be an existing directory")
         try:
@@ -593,19 +618,14 @@ def main():
     parser.add_argument("--case", choices=("all", *CASES), default="all",
                         help="run all five cases by default or select one")
     parser.add_argument("--fixture", type=Path, help="OCI archive for all, storage and vm")
-    parser.add_argument("--store", type=Path, help="reflink directory for all and vm")
+    parser.add_argument("--store", type=Path, help="reflink directory for all cases except storage")
     args = parser.parse_args()
     cases = CASES if args.case == "all" else (args.case,)
     validate(parser, args, cases)
     print(f"seed={args.seed} steps={args.steps} case={args.case}", flush=True)
-    private = False
     failed = []
     for name in cases:
         print(f"== {name} ==", flush=True)
-        if name in BROKER_CASES and not private:
-            os.unshare(os.CLONE_NEWNS)
-            sp.run(["mount", "--make-rprivate", "/"], check=True)
-            private = True
         with tempfile.TemporaryDirectory(dir="/run", prefix="pasiv-test-") as d:
             base = Path(d)
             base.chmod(0o755)

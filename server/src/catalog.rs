@@ -35,13 +35,9 @@ pub struct Scope {
 pub struct Catalog {
     pub scopes: Map<Scope>,
     pub keys: Map<String>,
-    pub images: Map<Image>,
     pub public: Option<String>,
     pub vms: Map<Vm>,
-    pub snaps: Map<Vm>,
-    // Downloads borrow a network slot only for the lifetime of the worker.
-    #[serde(skip)]
-    pub downloads: std::collections::BTreeSet<u32>,
+    pub snaps: Map<Snapshot>,
 }
 pub struct Access {
     pub scope: String,
@@ -58,10 +54,10 @@ pub fn name(s: &str) -> Result<()> {
     );
     Ok(())
 }
-impl Image {
+impl Snapshot {
     fn matches(&self, reference: &str) -> bool {
         self.id == reference
-            || self.digest == reference
+            || !self.digest.is_empty() && self.digest == reference
             || !self.name.is_empty() && self.name == reference
     }
 }
@@ -69,21 +65,21 @@ impl Access {
     pub fn human(&self) -> Result<&str> {
         self.user.as_deref().context("human membership required")
     }
-    pub fn visible(&self, i: &Image) -> bool {
-        i.public || i.scope == self.scope || i.shares.contains(&self.scope)
+    pub fn visible(&self, i: &Snapshot) -> bool {
+        !i.resume && (i.public || i.scope == self.scope || i.shares.contains(&self.scope))
     }
     pub fn delete_image(&self, c: &mut Catalog, reference: &str) -> Result<String> {
         self.human()?;
         let mut matches = c
-            .images
+            .snaps
             .values()
-            .filter(|i| i.scope == self.scope && i.matches(reference));
+            .filter(|i| !i.resume && i.scope == self.scope && i.matches(reference));
         let id = matches.next().context(DENIED)?.id.clone();
         ensure!(
             matches.next().is_none(),
             "ambiguous image, specify an image ID"
         );
-        c.images.remove(&id);
+        c.snaps.remove(&id);
         if c.public.as_ref() == Some(&id) {
             c.public = None;
         }
@@ -94,15 +90,22 @@ impl Access {
         }
         Ok(id)
     }
-    pub fn image<'a>(&self, c: &'a Catalog, id: Option<&str>) -> Result<&'a Image> {
+    pub fn image<'a>(&self, c: &'a Catalog, id: Option<&str>) -> Result<&'a Snapshot> {
         let s = id
             .or(c.scopes[&self.scope].default.as_deref())
             .or(c.public.as_deref())
             .context("no default image")?;
-        c.images
+        c.snaps
             .values()
             .filter(|i| self.visible(i) && i.matches(s))
             .min_by_key(|i| i.scope != self.scope)
+            .context(DENIED)
+    }
+    pub fn snapshot(&self, c: &Catalog, s: &str) -> Result<Vm> {
+        c.snaps
+            .values()
+            .find(|v| v.scope == self.scope && (v.id == s || !v.name.is_empty() && v.name == s))
+            .map(|v| v.vm.clone())
             .context(DENIED)
     }
     pub fn vm(&self, map: &Map<Vm>, s: &str) -> Result<Vm> {
@@ -147,7 +150,7 @@ impl Access {
                 let default = c.scopes[&self.scope]
                     .default
                     .clone()
-                    .filter(|id| c.images[id].public)
+                    .filter(|id| c.snaps[id].public)
                     .or(c.public.clone());
                 c.scopes.insert(
                     n.clone(),
@@ -194,7 +197,7 @@ impl Access {
                     DENIED
                 );
                 let id = i.id.clone();
-                let shares = &mut c.images.get_mut(&id).unwrap().shares;
+                let shares = &mut c.snaps.get_mut(&id).unwrap().shares;
                 if !shares.contains(scope) {
                     shares.push(scope.clone())
                 }
@@ -206,8 +209,7 @@ impl Access {
 }
 impl Catalog {
     pub fn free_slot(&self) -> Result<u32> {
-        let mut used = self.downloads.clone();
-        used.extend(self.vms.values().map(|x| x.slot));
+        let used: std::collections::BTreeSet<_> = self.vms.values().map(|x| x.slot).collect();
         (1..1048575)
             .find(|n| !used.contains(n))
             .context("address pool full")

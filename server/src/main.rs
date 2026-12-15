@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, bail, ensure};
-use clap::{Parser, ValueEnum};
+use clap::Parser;
 use pasiv_server::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -29,25 +29,24 @@ macro_rules! checkpoint {
 
 mod auth;
 mod catalog;
-mod images;
 mod metrics;
 mod network;
 mod runtime;
 mod service;
 
 #[derive(Clone, Serialize, Deserialize, Default)]
-struct Image {
-    id: String,
-    name: String,
-    scope: String,
-    digest: String,
+struct Snapshot {
+    #[serde(flatten)]
+    vm: Vm,
     public: bool,
-    #[serde(default)]
-    raw: bool,
-    #[serde(default)]
-    fs: RootFs,
     shares: Vec<String>,
-    job: Job,
+    fs: Option<String>,
+}
+impl std::ops::Deref for Snapshot {
+    type Target = Vm;
+    fn deref(&self) -> &Vm {
+        &self.vm
+    }
 }
 #[derive(Clone, Serialize, Deserialize, Default)]
 struct Vm {
@@ -110,8 +109,6 @@ struct Daemon {
 #[derive(clap::Subcommand)]
 enum Worker {
     #[command(hide = true)]
-    Unpack { fs: RootFs },
-    #[command(hide = true)]
     Router {
         slot: u32,
         #[arg(long)]
@@ -121,7 +118,6 @@ enum Worker {
 fn main() -> Result<()> {
     match Daemon::parse().worker {
         None => service::serve(),
-        Some(Worker::Unpack { fs }) => images::unpack(fs),
         Some(Worker::Router { slot, online }) => network::advertisements::serve(slot, online),
     }
 }

@@ -1,17 +1,11 @@
 //! Broker API and transfer helpers shared with the CLI.
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use clap::{Parser, Subcommand, ValueEnum};
 pub use pasiv_guest::*;
 pub mod tunnel;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{
-    env,
-    fs::File,
-    io::{Read, Write},
-    path::PathBuf,
-    process::Command,
-};
+use std::{env, fs::File, io::Read, path::PathBuf, process::Command};
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, ValueEnum, PartialEq, Default)]
 pub enum Backend {
@@ -58,6 +52,9 @@ pub enum Op {
         name: String,
         #[arg(short, long)]
         image: Option<String>,
+        /// Start with a sparse zero-filled disk (bytes or KiB, MiB, GiB, TiB)
+        #[arg(long, requires = "initrd", conflicts_with = "image", value_parser = disk_size)]
+        blank: Option<u64>,
         /// Boot a raw disk with Cloud Hypervisor firmware, detached without a guest agent
         #[arg(long)]
         #[serde(default)]
@@ -75,7 +72,12 @@ pub enum Op {
         backend: Backend,
         #[arg(long, default_value_t = 1)]
         cpus: u16,
-        #[arg(long, default_value_t = 512)]
+        /// Boot RAM in MiB (512 normally, 2048 with --initrd)
+        #[arg(
+            long,
+            default_value_t = 512,
+            default_value_if("initrd", "true", "2048")
+        )]
         memory: u64,
         /// Maximum RAM in MiB (default: host RAM, rounded down to a supported increment).
         #[arg(long)]
@@ -186,7 +188,8 @@ pub enum Op {
 }
 #[derive(Clone, Subcommand, Serialize, Deserialize)]
 pub enum ImageOp {
-    /// Import a local file or have the server fetch docker:// or https:// (--raw)
+    /// Build a disk in a temporary initrd VM from a file, registry or HTTPS URL
+    #[serde(skip)]
     Import {
         name: String,
         source: String,
@@ -210,6 +213,7 @@ pub enum ImageOp {
     Delete {
         image: String,
     },
+    /// Save a sparse raw copy of the immutable disk
     Export {
         image: String,
         path: PathBuf,
@@ -253,6 +257,21 @@ pub enum SnapOp {
         name: String,
         #[arg(long)]
         disk: bool,
+        /// Make this disk available to all scopes
+        #[arg(long, requires = "disk")]
+        public: bool,
+        /// Retain the previous snapshot by ID and move its name to this disk
+        #[arg(long, requires = "disk")]
+        replace: bool,
+        /// Keep only the first SIZE bytes of a stopped VM's disk
+        #[arg(long, requires = "disk", value_parser = disk_size)]
+        size: Option<u64>,
+        /// Source digest supplied by the creator
+        #[arg(long, requires = "disk")]
+        digest: Option<String>,
+        /// Filesystem label for image listings
+        #[arg(long, requires = "disk")]
+        filesystem: Option<String>,
     },
     List,
     Delete {
@@ -296,58 +315,18 @@ pub fn random(n: usize) -> Result<String> {
 pub fn hash(s: &str) -> String {
     hex::encode(Sha256::digest(s.as_bytes()))
 }
-// Both ends must agree on whether a size and upload follow the request.
-pub fn server_fetch(source: &str, raw: bool, client_pull: bool) -> Result<bool> {
-    let registry = source.starts_with("docker://");
-    ensure!(
-        !client_pull || registry,
-        "--client-pull requires a docker:// reference"
-    );
-    ensure!(
-        !raw || !registry,
-        "--raw requires a local disk file or HTTPS URL"
-    );
-    if source.starts_with("https://") {
-        ensure!(raw, "HTTPS disk imports require --raw");
-        return Ok(true);
-    }
-    ensure!(!source.starts_with("http://"), "disk URLs require HTTPS");
-    Ok(registry && !client_pull)
+fn disk_size(value: &str) -> Result<u64, String> {
+    let (number, shift) = [("KiB", 10), ("MiB", 20), ("GiB", 30), ("TiB", 40)]
+        .into_iter()
+        .find_map(|(suffix, shift)| value.strip_suffix(suffix).map(|s| (s, shift)))
+        .unwrap_or((value, 0));
+    number
+        .parse::<u64>()
+        .ok()
+        .and_then(|n| n.checked_mul(1 << shift))
+        .filter(|&n| valid_size(n))
+        .ok_or_else(|| "expected a positive multiple of 512 bytes".into())
 }
-
-pub fn check_raw_size(size: u64) -> Result<()> {
-    ensure!(
-        size > 0 && size.is_multiple_of(512),
-        "raw disk size must be a positive multiple of 512 bytes"
-    );
-    Ok(())
-}
-
-// Keep zero-filled regions sparse, including a trailing hole. Only write new files.
-pub fn copy_raw(
-    mut input: impl Read,
-    output: &mut File,
-    size: u64,
-    mut hash: Option<&mut Sha256>,
-) -> Result<()> {
-    use std::io::{Seek, SeekFrom};
-    check_raw_size(size)?;
-    let mut buf = [0u8; 65536];
-    let mut left = size;
-    while left > 0 {
-        let n = left.min(buf.len() as u64) as usize;
-        let chunk = &mut buf[..n];
-        input.read_exact(chunk).context("short raw disk")?;
-        if let Some(h) = &mut hash {
-            h.update(&*chunk);
-        }
-        if chunk.iter().all(|&b| b == 0) {
-            output.seek(SeekFrom::Current(n as i64))?;
-        } else {
-            output.write_all(chunk)?;
-        }
-        left -= n as u64;
-    }
-    output.set_len(size)?;
-    Ok(())
+pub fn valid_size(n: u64) -> bool {
+    n > 0 && n <= i64::MAX as u64 && n.is_multiple_of(512)
 }

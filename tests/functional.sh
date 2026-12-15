@@ -92,7 +92,10 @@ check_oci() {
   p image import base "$fixture" --public
   p scope create team
   p image export base "$tmp/export"
-  cmp "$fixture" "$tmp/export"
+  test "$(stat -c %s "$tmp/export")" = 1099511627776
+  test "$(stat -c %b "$tmp/export")" -lt 2097152
+  test "$(od -An -tx2 -j1080 -N2 "$tmp/export" | tr -d ' ')" = ef53
+  deny p image export base "$tmp/export"
   deny p image import broken "$fixture" --digest sha256:0000
   deny p image import invalid "$fixture" --fs unknown
   deny p image import invalid "$raw" --raw --fs xfs
@@ -118,7 +121,7 @@ check_policy() {
   deny env PASIV_TOKEN="$key" "$bin" image delete temporary
   p --scope team image delete temporary
   PASIV_TOKEN="$key" p image export "$private" "$tmp/shared"
-  cmp "$fixture" "$tmp/shared"
+  test "$(head -c4 "$tmp/shared")" = XFSB
   p --scope team key revoke "$(p --scope team key list | jq -r '.[0]')"
   deny env PASIV_TOKEN="$key" "$bin" list
 
@@ -234,7 +237,23 @@ restart_firmware() {
 
 check_initrd() {
   section "Initrd shell and unmounted disks"
-  p image import blank "$tmp/sector.raw" --raw
+  deny p run debug --blank 512
+  deny p run debug --initrd --blank 1GiB --image base
+  deny p run debug --initrd --blank 513
+  p run debug --initrd --blank 1GiB -- sh -ec '
+    skopeo --version
+    curl --version
+    umoci --version
+    features=$(nix config show experimental-features)
+    echo "$features" | grep -w flakes
+    echo "$features" | grep -w nix-command
+    path=$(nix build --offline --no-link --print-out-paths --impure --expr "$1")
+    test "$(cat "$path")" = ready
+    test -x /bin/pasiv-import
+    test -s /etc/ssl/certs/ca-certificates.crt
+  ' sh 'derivation { name="check"; system=builtins.currentSystem; builder="/bin/sh"; args=["-c" "echo ready > $out"]; }'
+  p snapshot create debug blank --disk
+  p delete debug
   deny p run debug --image blank --initrd --uefi
   deny p run debug --image blank --initrd --systemd
   printf '%s\n' 'test -b /dev/vda && test -x /init && echo ready' |
@@ -271,7 +290,20 @@ check_initrd() {
   p start debug
   p exec debug test -x /init
   p stop debug
+  p snapshot create debug from-debug --disk
   p delete debug
+  p restore from-debug restored-debug
+  p inspect restored-debug | jq -e '.initrd and .backend == "CloudHypervisor"' >/dev/null
+  p stop restored-debug
+  p delete restored-debug
+  p run from-disk --image from-debug -- sh -ec '
+    test ! -f /bin/pasiv-import
+    test -f /.pasiv.json
+    test "$PATH" = /bin
+  '
+  p delete from-disk
+  p snapshot delete from-debug
+  deny p image export from-debug "$tmp/missing"
 }
 
 failed_launch() {

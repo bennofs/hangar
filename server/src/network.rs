@@ -218,36 +218,6 @@ pub fn tap(v: &Vm, online: bool) -> Result<()> {
     ns(&["link", "set", "br0", "up"])
 }
 
-// A pull has its own routed uplink and the same host and peer restrictions
-// as a VM. The downloader never receives a tap, KVM or network capabilities.
-fn fetch_name(id: &str) -> String {
-    format!("pvf{}", &id[..12])
-}
-pub fn remove_fetch(id: &str) -> Result<()> {
-    remove_link(fetch_name(id))
-}
-pub fn prepare_fetch(id: &str, slot: u32) -> Result<String> {
-    let h = fetch_name(id);
-    prepare_link(h.clone(), slot, false)?;
-    let [a, g, b, l] = slot_addresses(slot);
-    let ns = |args: &[&str]| ip(&[&["-n", h.as_str()][..], args].concat());
-    ns(&["addr", "add", &format!("{a}/30"), "dev", "uplink"])?;
-    ns(&[
-        "-6",
-        "addr",
-        "add",
-        &format!("{b}/64"),
-        "dev",
-        "uplink",
-        "nodad",
-    ])?;
-    ns(&["link", "set", "uplink", "up"])?;
-    ns(&["route", "add", "default", "via", &g])?;
-    ns(&["-6", "route", "add", "default", "via", &l])?;
-    apply(&open_gates(&h))?;
-    Ok(h)
-}
-
 fn router(v: &Vm, online: bool) -> Result<()> {
     let h = v.iface();
     let ns = |args: &[&str]| ip(&[&["-n", &h][..], args].concat());

@@ -7,12 +7,20 @@ use std::io::{BufRead, Read, Write};
 #[serde(default)]
 pub struct Job {
     pub args: Vec<String>,
-    pub env: Vec<String>,
-    pub dir: String,
-    pub user: String,
     pub tty: bool,
     pub init: bool,
 }
+/// Workload settings live on the guest disk, outside the broker protocol.
+#[derive(Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct Defaults {
+    pub args: Vec<String>,
+    pub env: Vec<String>,
+    pub dir: String,
+    pub user: String,
+}
+pub const DEFAULT_PATH: &str = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+
 #[derive(Serialize, Deserialize)]
 pub enum Guest {
     Run(Job),
@@ -27,6 +35,8 @@ pub enum Guest {
 }
 #[derive(Serialize, Deserialize)]
 pub enum Frame {
+    /// Exactly this many binary stdin bytes follow the frame header.
+    Input(u32),
     Data(Vec<u8>),
     Error(Vec<u8>),
     Eof,

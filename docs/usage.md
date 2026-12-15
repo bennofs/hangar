@@ -8,7 +8,7 @@ The CLI saves broker-validated credentials in a mode 0600 file per broker socket
 
 Set `PASIV_TOKEN` to an automation key or an OIDC access token. The broker checks permissions for either credential. An explicit token overrides the saved login and is never refreshed by the CLI. With neither credential, the CLI uses the local human socket. Pass `--scope team` before the command or set `PASIV_SCOPE`. Human users start in a personal scope.
 
-Only local and OIDC users can ask the broker to fetch `docker://` images or `https://` raw disks. Automation keys can upload local files or use `--client-pull` for registry images.
+The CLI builds images in a temporary VM in the selected scope. The VM follows the scope's network policy. Automation keys can build private images. Only human members can publish public images, share images or delete them.
 
 ## Shared scope example
 
@@ -38,23 +38,27 @@ pasiv exec server /bin/sh -c 'cat /proc/1/comm'
 pasiv image export system ./original.raw
 ```
 
-Use a local file or give the broker an HTTPS URL for an uncompressed raw disk, including a partitioned UEFI disk.
+Use a local file or an HTTPS URL for an uncompressed raw disk, including a partitioned UEFI disk.
 
 ```sh
 pasiv image import appliance https://images.example.org/appliance.raw --raw
 ```
 
-For HTTPS imports the client sends only the request. The broker downloads the disk in the same isolated network namespace used for registry pulls. The URL must be publicly reachable from that network, and redirects must use HTTPS. The broker needs temporary space for the download while it creates the sparse disk.
+For a local file, the CLI streams the bytes over the guest’s standard input. For HTTPS, the CLI passes the URL through standard input and curl downloads directly to the disk inside the VM. Redirects must use HTTPS. The download must fit in the temporary 1 TiB disk. The CLI trims the snapshot to the downloaded length.
 
 The disk must be nonempty and its size a multiple of 512 bytes. Pasiv keeps the original capacity and skips zero-filled blocks when storing the disk. The host never mounts or unpacks the filesystem. Use `--digest sha256:…` to verify the entire file. Export returns the original bytes, including after a VM writes to its own clone.
 
 By default, Pasiv supplies the Linux kernel and initramfs. The guest mounts a writable ext4, XFS or Btrfs filesystem directly on `/dev/vda`. Direct Linux boot does not support partition tables. Convert container formats such as QCOW2 to raw before import. Import accepts opaque bytes, so filesystem compatibility is checked at boot. Use a root filesystem built for the host architecture.
 
-Raw disks have no default command. For a root without systemd, supply a command such as `pasiv run shell -t --image system -- /bin/sh`, or use `-d` and start processes with `pasiv exec`. With `--systemd`, PID 1 starts before all services are ready.
+A raw disk without `/.pasiv.json` has no default command. For a root without systemd, supply a command such as `pasiv run shell -t --image system -- /bin/sh`, or use `-d` and start processes with `pasiv exec`. With `--systemd`, PID 1 starts before all services are ready.
 
 ## Debugging in the initrd
 
 Run `pasiv run debug --image system --initrd` to open a root BusyBox shell before mounting the image. The agent runs from the initrd even if the disk has no usable filesystem. Pasiv ignores the image’s command, user, working directory and environment. It allocates a terminal automatically for the default shell when stdin is a terminal.
+
+Every `--initrd` boot includes Nix, Skopeo, umoci, curl, CA certificates, mkfs.ext4, mkfs.xfs and the Pasiv import helper. Normal boots use the smaller initrd with the core agent. To start without an image, run `pasiv run debug --initrd --blank 4GiB`. Sizes accept bytes or the suffixes KiB, MiB, GiB and TiB and must be positive multiples of 512 bytes.
+
+Nix has `flakes` and `nix-command` enabled. Run `nix run nixpkgs#hello` or `nix shell nixpkgs#jq` inside the VM. The first use downloads Nixpkgs and dependencies, so it needs an online VM. The Nix store lives in RAM and disappears at shutdown. Tools VMs default to 2048 MiB. Increase `--memory` for larger packages or builds.
 
 For example, inspect an ext4 root disk from the shell with these commands.
 
@@ -77,7 +81,7 @@ pasiv inspect vm
 
 Use a whole raw disk for the host architecture with an EFI system partition, a fallback bootloader (`EFI/BOOT/BOOTX64.EFI` on x86-64 or `EFI/BOOT/BOOTAA64.EFI` on AArch64) and VirtIO block and network drivers. Pasiv provides read-only Cloud Hypervisor firmware. There is no persistent EFI variable store, virtual TPM, installer or graphical console.
 
-`--uefi` selects Cloud Hypervisor and detached operation. The VM keeps this mode across restarts. Success means the hypervisor started, with no check that the guest OS booted. Use fixed RAM. Workload commands, `--systemd`, `-t`, exec, trim, resize, ballooning, snapshots and forks are unavailable. Host metrics remain available. Configure the guest OS to shut down when it receives an ACPI power button event for `pasiv stop` to work.
+`--uefi` selects Cloud Hypervisor and detached operation. The VM keeps this mode across restarts. Success means the hypervisor started, with no check that the guest OS booted. Use fixed RAM. Workload commands, `--systemd`, `-t`, exec, trim, resize, ballooning, live snapshots and forks are unavailable. Host metrics remain available. Configure the guest OS to shut down when it receives an ACPI power button event for `pasiv stop` to work.
 
 Each VM has a private IPv6 /64 shown as `ipv6_prefix` in inspect. Managed Linux guests use the fixed address at `addresses[2]`. For each UEFI guest, a `pasivd` worker in its router namespace leases `addresses[0]` over DHCPv4 for two minutes and advertises the IPv6 prefix for SLAAC. Their `addresses[2]` is null because the OS chooses the interface identifier and may use privacy addresses. Pasiv permits outgoing IPv6 sources within that VM's prefix. DNS servers are 1.1.1.1 and 2606:4700:4700::1111. Address configuration stays local to the VM while offline. The host still blocks external traffic in offline mode.
 
@@ -105,10 +109,12 @@ pasiv image list
 pasiv run build --image builder -t -- /bin/sh
 ```
 
-The `fs` field in `image list` shows the selected filesystem, or null for a raw disk. The OCI digest and exported archive are independent of this choice. If you import the same source with both filesystems, select the desired image by name or ID.
+The CLI launches a temporary Firecracker VM with a blank disk and the tools initrd. It runs the importer with `exec`, stops the VM, creates a disk-only snapshot and deletes the temporary VM. If the client is killed or loses contact before cleanup, look for an `import-` VM in `pasiv list`. Stop and delete it once you have confirmed it is unused.
 
-- `pasiv image import base docker://docker.io/library/busybox:latest` sends only the reference to the broker. The broker pulls anonymously over HTTPS in an isolated network namespace using DNS at 1.1.1.1. The host, private networks and other VMs are blocked. For registries requiring local credentials or private connectivity, add `--client-pull` to fetch with the client's Skopeo and upload the archive.
-- Local single-platform OCI archives are always uploaded. Both paths verify and extract offline. Add `--digest sha256:…` to require an expected manifest. Export writes the original archive to a new file. Private sharing uses `image share IMAGE SCOPE`. Each image remains addressable by ID or digest when its name is reassigned.
+- Registry pulls run anonymously in the VM. For registries requiring local credentials or private connectivity, use `--client-pull` to fetch with the client's Skopeo. Local single-platform OCI archives and client pulls stream to an offline VM.
+- The CLI takes the VM offline before extraction. The helper checks the manifest, layers and configuration and writes the entrypoint, command, environment, user and working directory to `/.pasiv.json`. The core agent reads this file at boot. An explicit command replaces the entrypoint and command.
+- Use `--digest sha256:…` to require an expected manifest or raw disk hash at import. The digest on a snapshot is a source label supplied by the creator. The broker does not authenticate it or hash the resulting filesystem. Use the immutable ID to select a specific snapshot.
+- `image export IMAGE FILE` writes a sparse raw disk to a new file, including for OCI imports. The original OCI archive is discarded. The `fs` field in `image list` shows the filesystem label supplied at creation. Use `image share IMAGE SCOPE` for private sharing.
 - Human members of the owning scope can run `pasiv image delete IMAGE` with a name, ID, or digest. Use the ID from `pasiv image list` if multiple owned images match. Deletion removes the stored image and clears any scope or public defaults pointing to it. Scopes without a default fall back to the public default if one exists. Existing VMs and snapshots keep their own disks.
 - `scope join` reads PASIV_INVITE for an OIDC member joining a shared scope. `key list` shows key fingerprints for `key revoke`. Issued keys can operate workloads, including deleting stopped VMs in their own scope.
 
@@ -127,9 +133,22 @@ pasiv stop desktop --timeout 120
 
 **`pasiv kill NAME` cuts power immediately**, even while another client waits for `stop`. It skips guest shutdown and sync, so unsaved data can be lost. Both commands keep the VM and its disk for `pasiv start NAME`.
 
+## Disk snapshots as images
+
+```sh
+pasiv run builder -d --image base
+pasiv exec builder sh -c 'echo ready >/marker'
+pasiv stop builder
+pasiv snapshot create builder prepared --disk
+pasiv run fresh --image prepared -- cat /marker
+pasiv restore prepared same-settings
+```
+
+A disk-only snapshot is an image. `run --image` uses only the disk with fresh settings. `restore` boots it with the original VM configuration, including initrd mode for snapshots made by the importer. Memory snapshots can only be restored. Create disk snapshots from running managed VMs or stopped VMs with no attached disks. Use `--public` to publish a disk and `--replace` to reassign its name while retaining the previous disk by ID. Both `snapshot delete` and `image delete` remove the same disk and clear references from defaults.
+
 ## Running VMs
 
-- `run` defaults to Firecracker, one CPU, 512 MiB RAM and the image command. Arguments after `--` replace the command. Use `-d` for detached operation, `-t` for a terminal, or `--systemd` for an image with systemd. The broker stops a foreground VM on disconnect. Use `start` to boot the same disk again.
+- `run` defaults to Firecracker, one CPU, 512 MiB RAM (2048 MiB with `--initrd`) and the image command. Arguments after `--` replace the command. Use `-d` for detached operation, `-t` for a terminal, or `--systemd` for an image with systemd. The broker stops a foreground VM on disconnect. Use `start` to boot the same disk again.
 - `network VM offline` and `scope network offline` have matching online modes. The scope override preserves individual preferences. Offline mode keeps IPv4 ARP, IPv6 neighbor discovery and broker tunnels available. The host blocks external traffic even if a guest adds its own routes. Managed guests remove both default routes while offline and restore them when online. Exec uses vsock independently of IP connectivity.
 - For UEFI guests, Pasiv omits the DHCPv4 router option and advertises a zero IPv6 router lifetime while offline. After a live change, the OS may keep an old route until DHCP renewal or the next router advertisement. Pasiv cannot remove static routes inside an agentless guest.
 - OCI imports get a sparse 1 TiB ext4 or XFS disk. Clones and restores inherit the source capacity. In `inspect`, `disk_capacity_bytes` is logical capacity and `disk_bytes` is the allocated block count in bytes, including shared blocks. Provision enough real space for concurrent writes.

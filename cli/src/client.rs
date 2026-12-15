@@ -109,75 +109,37 @@ pub fn request(mut q: Request) -> Result<()> {
     {
         *tty = true;
     }
-    let mut s = connect(&mut q)?;
-    let mut archive = None;
-    if let Op::Image(ImageOp::Import {
-        source,
-        client_pull,
-        raw,
-        ..
-    }) = &q.op
-        && !server_fetch(source, *raw, *client_pull)?
-    {
-        archive = Some(if *raw {
-            let disk = File::open(source)?;
-            check_raw_size(disk.metadata()?.len())?;
-            disk
-        } else if *client_pull {
-            let d = env::temp_dir().join(random(16)?);
-            fs::create_dir(&d)?;
-            let path = d.join("archive");
-            let result = run(Command::new("skopeo").args([
-                "copy",
-                "--preserve-digests",
-                source,
-                &format!("oci-archive:{}", path.display()),
-            ]))
-            .and_then(|_| Ok(File::open(&path)?));
-            fs::remove_dir_all(d)?;
-            result?
-        } else {
-            File::open(source)?
-        });
+    if matches!(q.op, Op::Image(ImageOp::Import { .. })) {
+        return crate::import::run_import(q);
     }
-    let sent = (|| -> Result<()> {
-        send(&s, &q)?;
-        if let Some(f) = archive {
-            let size = f.metadata()?.len();
-            send(&s, &size)?;
-            ensure!(io::copy(&mut f.take(size), &mut s)? == size, "short upload");
-        } else if matches!(q.op, Op::Image(ImageOp::Import { .. })) {
-            s.shutdown(std::net::Shutdown::Write)?;
-        }
-        Ok(())
-    })();
-    // An early rejection can interrupt the body. Prefer the broker's
-    // explanation, but preserve local errors if no response is available.
-    if sent.is_err() {
-        let _ = s.shutdown(std::net::Shutdown::Write);
-    }
-    let mut r = BufReader::new(s);
-    let response: Result<Value> = recv(&mut r);
-    if let Ok(v) = &response
-        && let Some(e) = v["error"].as_str()
-    {
-        bail!("{e}")
-    }
-    sent?;
-    let response = response?;
+    let (mut r, response) = exchange(&mut q)?;
     if response["stream"] == true {
         let tty = matches!(q.op, Op::Run { tty: true, .. } | Op::Exec { tty: true, .. });
         std::process::exit(interactive(r, tty)?);
     }
     if let Op::Image(ImageOp::Export { path, .. }) = q.op {
-        let n = response["bytes"].as_u64().context("missing archive")?;
+        let n = response["bytes"].as_u64().context("missing disk size")?;
         let tmp = path.with_file_name(format!(".pasiv-{}", random(12)?));
         let mut out = File::create_new(&tmp)?;
         let result = (|| -> Result<()> {
-            if response["raw"] == true {
-                copy_raw(r, &mut out, n, None)?;
-            } else {
-                ensure!(io::copy(&mut r.take(n), &mut out)? == n, "short export");
+            use std::io::{Seek, SeekFrom};
+            out.set_len(n)?;
+            let mut end = 0;
+            loop {
+                let (offset, len): (u64, u64) = recv(&mut r)?;
+                if (offset, len) == (n, 0) {
+                    break;
+                }
+                ensure!(
+                    offset >= end && offset < n && len > 0 && len <= n - offset,
+                    "invalid disk extent"
+                );
+                out.seek(SeekFrom::Start(offset))?;
+                ensure!(
+                    io::copy(&mut r.by_ref().take(len), &mut out)? == len,
+                    "short export"
+                );
+                end = offset + len;
             }
             out.sync_all()?;
             // Publish a complete file without replacing an existing path.
@@ -205,4 +167,14 @@ pub fn request(mut q: Request) -> Result<()> {
         v => println!("{}", serde_json::to_string_pretty(v)?),
     }
     Ok(())
+}
+pub fn exchange(q: &mut Request) -> Result<(BufReader<UnixStream>, Value)> {
+    let s = connect(q)?;
+    send(&s, q)?;
+    let mut r = BufReader::new(s);
+    let response: Value = recv(&mut r)?;
+    if let Some(e) = response["error"].as_str() {
+        bail!("{e}")
+    }
+    Ok((r, response))
 }

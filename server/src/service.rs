@@ -9,6 +9,39 @@ use std::os::{
 };
 use std::sync::{Arc, Condvar};
 
+enum Source {
+    Blank(u64),
+    Clone(String),
+}
+
+// Stream allocated extents only. A mostly empty disk can span terabytes.
+fn export_disk(mut socket: &UnixStream, mut file: File) -> Result<()> {
+    use std::io::{Seek, SeekFrom};
+    let size = file.metadata()?.len();
+    send(socket, &json!({"bytes":size}))?;
+    let mut offset = 0;
+    while offset < size {
+        let start = unsafe { libc::lseek(file.as_raw_fd(), offset as _, libc::SEEK_DATA) };
+        if start < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::ENXIO) {
+                break;
+            }
+            return Err(error.into());
+        }
+        let end = unsafe { libc::lseek(file.as_raw_fd(), start, libc::SEEK_HOLE) };
+        ensure!(end > start, "invalid disk extent");
+        offset = (end as u64).min(size);
+        let len = offset - start as u64;
+        send(socket, &(start, len))?;
+        file.seek(SeekFrom::Start(start as u64))?;
+        ensure!(
+            std::io::copy(&mut (&mut file).take(len), &mut socket)? == len,
+            "short disk"
+        );
+    }
+    send(socket, &(size, 0))
+}
 struct Server {
     db: Mutex<Catalog>,
     busy: Mutex<BTreeSet<String>>,
@@ -123,7 +156,6 @@ impl Server {
         let sid = &a.scope;
         let value = match &q.op {
             Op::Login | Op::Logout => bail!(DENIED),
-            Op::Image(ImageOp::Import { .. }) => self.import(r, &q.op, &a)?,
             Op::Image(ImageOp::Delete { image }) => {
                 let (id, published) = self.publish(|c| a.delete_image(c, image))?;
                 let _guard = self.lock(vec![id.clone()]);
@@ -131,27 +163,20 @@ impl Server {
                 Value::Null
             }
             Op::Image(ImageOp::Export { image, .. }) => {
-                let (mut file, raw) = self.read(|c| {
-                    let i = a.image(c, Some(image))?;
-                    let path = root()
-                        .join(&i.id)
-                        .join(if i.raw { "disk" } else { "archive" });
-                    Ok((File::open(path)?, i.raw))
-                })?;
-                send(s, &json!({"bytes":file.metadata()?.len(), "raw":raw}))?;
-                std::io::copy(&mut file, &mut &*s)?;
-                return Ok(());
+                let file =
+                    self.read(|c| Ok(File::open(a.image(c, Some(image))?.dir().join("disk"))?))?;
+                return export_disk(s, file);
             }
             Op::Image(ImageOp::List) => self.read(|c| {
                 let items = c
-                    .images
+                    .snaps
                     .values()
                     .filter(|i| a.visible(i))
                     .map(|i| {
                         json!({
                           "id":i.id,"name":i.name,
-                          "digest":i.digest,"public":i.public,"raw":i.raw,
-                          "fs":(!i.raw).then_some(i.fs)
+                          "digest":i.digest,"public":i.public,"raw":i.fs.is_none(),
+                          "fs":i.fs
                         })
                     })
                     .collect();
@@ -164,13 +189,12 @@ impl Server {
             Op::Key(KeyOp::List) | Op::Scope(ScopeOp::List) => self.read(|c| a.list(c, &q.op))?,
             Op::Key(_) | Op::Scope(_) | Op::Image(_) => self.transaction(|c| a.manage(c, &q.op))?,
             Op::List | Op::Snapshot(SnapOp::List) => self.read(|c| {
-                let m = if matches!(q.op, Op::List) {
-                    &c.vms
+                let entries: Box<dyn Iterator<Item = &Vm> + '_> = if matches!(q.op, Op::List) {
+                    Box::new(c.vms.values())
                 } else {
-                    &c.snaps
+                    Box::new(c.snaps.values().map(|snap| &snap.vm))
                 };
-                let items = m
-                    .values()
+                let items = entries
                     .filter(|v| v.scope == *sid && !v.pending)
                     .map(|v| {
                         json!({
@@ -186,10 +210,14 @@ impl Server {
                 metrics::sample(None)?
             }
             Op::Snapshot(SnapOp::Delete { snapshot }) => {
-                let snap = self.read(|c| a.vm(&c.snaps, snapshot))?;
+                let snap = self.read(|c| a.snapshot(c, snapshot))?;
                 let _guard = self.lock(vec![snap.id.clone()]);
                 let ((), published) = self.publish(|c| {
-                    c.snaps.remove(&snap.id).context(DENIED)?;
+                    if snap.resume {
+                        c.snaps.remove(&snap.id).context(DENIED)?;
+                    } else {
+                        a.delete_image(c, &snap.id)?;
+                    }
                     Ok(())
                 })?;
                 published.remove(snap.dir())?;
@@ -197,110 +225,14 @@ impl Server {
             }
             Op::Run { .. } => return self.launch(s, r, &q.op, &a),
             Op::Restore { snapshot, name: n } => {
-                let mut v = self.read(|c| a.vm(&c.snaps, snapshot))?;
+                let mut v = self.read(|c| a.snapshot(c, snapshot))?;
                 let src = v.id.clone();
                 v.name = n.clone();
-                return self.create(v, src, true, s, r);
+                return self.create(v, Source::Clone(src), true, s, r);
             }
             _ => return self.vm_op(s, r, q, a),
         };
         reply(s, value)
-    }
-    fn import(&self, mut r: BufReader<&UnixStream>, op: &Op, a: &Access) -> Result<Value> {
-        let Op::Image(ImageOp::Import {
-            name: n,
-            public,
-            digest,
-            source,
-            raw,
-            fs,
-            client_pull,
-        }) = op
-        else {
-            unreachable!()
-        };
-        let sid = &a.scope;
-
-        name(n)?;
-        let fetch = server_fetch(source, *raw, *client_pull)?;
-        if *public || fetch {
-            a.human()?;
-        }
-        ensure!(
-            !*raw || fs.is_none(),
-            "--fs is only available for OCI imports"
-        );
-        let root_fs = fs.unwrap_or_default();
-        let mut d = Stage::new()?;
-        if fetch {
-            let slot = {
-                let mut db = self.db.lock().unwrap();
-                let slot = db.free_slot()?;
-                db.downloads.insert(slot);
-                slot
-            };
-            let result = images::fetch(&d.0, &d.id(), slot, source);
-            self.db.lock().unwrap().downloads.remove(&slot);
-            result?;
-        }
-        let (hash, job) = if *raw {
-            if fetch {
-                let path = d.0.join("archive");
-                let input = File::open(&path)?;
-                fs::remove_file(path)?;
-                let size = input.metadata()?.len();
-                images::import_raw(&d.0, input, size)?
-            } else {
-                let size = recv(&mut r)?;
-                images::import_raw(&d.0, r, size)?
-            }
-        } else {
-            if !fetch {
-                // A local filename is meaningful only to the client.
-                let mut archive = File::create_new(d.0.join("archive"))?;
-                let size: u64 = recv(&mut r)?;
-                ensure!(
-                    std::io::copy(&mut r.take(size), &mut archive)? == size,
-                    "short archive"
-                );
-                archive.sync_all()?;
-            }
-            images::import(&d.0, root_fs)?
-        };
-        File::open(d.0.join("disk"))?.sync_all()?;
-        File::open(&d.0)?.sync_all()?;
-        ensure!(
-            digest.as_ref().is_none_or(|x| x == &hash),
-            "digest mismatch"
-        );
-        let i = Image {
-            id: d.id(),
-            name: n.clone(),
-            scope: sid.clone(),
-            public: *public,
-            raw: *raw,
-            fs: root_fs,
-            shares: vec![],
-            digest: hash,
-            job,
-        };
-        let ((), published) = self.publish(|c| {
-            for old in c
-                .images
-                .values_mut()
-                .filter(|x| x.name == *n && x.public == *public && (*public || x.scope == *sid))
-            {
-                old.name.clear()
-            }
-            if *public && c.public.is_none() {
-                c.public = Some(i.id.clone())
-            }
-            c.images.insert(i.id.clone(), i.clone());
-            Ok(())
-        })?;
-        d.1 = true;
-        published.finish()?;
-        Ok(json!({"digest":i.digest,"id":i.id}))
     }
     fn connectivity(&self, scope: &str, id: Option<&str>, mode: Mode) -> Result<Value> {
         let mut current = self.db.lock().unwrap();
@@ -357,6 +289,7 @@ impl Server {
         let Op::Run {
             name: n,
             image,
+            blank,
             backend,
             uefi,
             initrd,
@@ -401,10 +334,25 @@ impl Server {
             (max - *memory).is_multiple_of(SLOT_MIB),
             "max-memory minus memory must be a multiple of {SLOT_MIB} MiB"
         );
-        let i = self.read(|c| Ok(a.image(c, image.as_deref())?.clone()))?;
+        let (source, digest, raw) = if let Some(size) = blank {
+            ensure!(
+                *initrd && image.is_none() && valid_size(*size),
+                "blank disks require --initrd and a valid size without --image"
+            );
+            (Source::Blank(*size), String::new(), true)
+        } else {
+            self.read(|c| {
+                let i = a.image(c, image.as_deref())?;
+                Ok((
+                    Source::Clone(i.id.clone()),
+                    i.digest.clone(),
+                    i.fs.is_none(),
+                ))
+            })?
+        };
         if *uefi {
             ensure!(
-                i.raw && *backend == Backend::CloudHypervisor,
+                raw && *backend == Backend::CloudHypervisor,
                 "UEFI requires a raw image and Cloud Hypervisor"
             );
             ensure!(
@@ -413,32 +361,23 @@ impl Server {
             );
             ensure!(!*balloon && max == *memory, "UEFI requires fixed memory");
         }
-        let mut job = if *initrd {
-            ensure!(
-                !*uefi && !*systemd,
-                "--initrd conflicts with --uefi and --systemd"
-            );
-            Job {
-                args: if *detach {
-                    vec![]
-                } else {
-                    vec!["/bin/sh".into()]
-                },
-                env: vec!["PATH=/bin".into(), "HOME=/".into()],
-                ..Job::default()
-            }
-        } else {
-            i.job
+        ensure!(
+            !*initrd || !*uefi && !*systemd,
+            "--initrd conflicts with --uefi and --systemd"
+        );
+        let job = Job {
+            args: if *initrd && !*detach && command.is_empty() {
+                vec!["/bin/sh".into()]
+            } else {
+                command.clone()
+            },
+            tty: *tty,
+            init: *systemd,
         };
-        if !command.is_empty() {
-            job.args = command.clone()
-        }
-        job.tty = *tty;
-        job.init = *systemd;
         let v = Vm {
             scope: a.scope.clone(),
             name: n.clone(),
-            digest: i.digest,
+            digest,
             backend: *backend,
             uefi: *uefi,
             initrd: *initrd,
@@ -451,7 +390,7 @@ impl Server {
             job,
             ..Vm::default()
         };
-        self.create(v, i.id, *detach || *systemd || *uefi, s, r)
+        self.create(v, source, *detach || *systemd || *uefi, s, r)
     }
     fn vm_op(
         &self,
@@ -487,14 +426,15 @@ impl Server {
         let guard = self.lock(locks);
         let mut v = self.read(|c| a.vm(&c.vms, &id))?;
         if v.uefi
-            && matches!(
-                q.op,
-                Op::Exec { .. }
-                    | Op::Trim { .. }
-                    | Op::Resize { .. }
-                    | Op::Fork { .. }
-                    | Op::Snapshot(_)
-            )
+            && (v.running && matches!(q.op, Op::Snapshot(_))
+                || matches!(
+                    q.op,
+                    Op::Exec { .. }
+                        | Op::Trim { .. }
+                        | Op::Resize { .. }
+                        | Op::Fork { .. }
+                        | Op::Snapshot(SnapOp::Create { disk: false, .. })
+                ))
         {
             bail!("operation unsupported for UEFI guests");
         }
@@ -573,10 +513,11 @@ impl Server {
             Op::Exec { command, tty, .. } => {
                 ensure!(v.running, "VM stopped");
                 runtime::verify(&v)?;
-                let mut job = v.job.clone();
-                job.args = command.clone();
-                job.tty = *tty;
-                job.init = false;
+                let job = Job {
+                    args: command.clone(),
+                    tty: *tty,
+                    init: false,
+                };
                 let stream = runtime::stream(&v, &Guest::Run(job))?;
                 drop(guard);
                 return relay(s, r, stream);
@@ -634,23 +575,94 @@ impl Server {
             }
             Op::Fork { name: n, disk, .. } | Op::Snapshot(SnapOp::Create { name: n, disk, .. }) => {
                 name(n)?;
-                ensure!(v.running, "VM stopped");
+                let running = v.running;
                 let mut d = Stage::new()?;
-                runtime::snapshot(&v, &d.0, !disk)?;
+                if running {
+                    runtime::snapshot(&v, &d.0, !disk)?;
+                } else {
+                    ensure!(
+                        *disk && matches!(q.op, Op::Snapshot(_)) && v.attached.is_none(),
+                        "requires an unattached stopped disk"
+                    );
+                    self.read(|c| c.free(&id))?;
+                    runtime::clone_file(&v.dir().join("disk"), &d.0.join("disk"), 0o600)?;
+                }
                 v.id = d.id();
                 v.name = n.clone();
                 v.resume = !*disk;
                 v.mark_stopped();
                 if matches!(q.op, Op::Fork { .. }) {
                     drop(guard);
-                    return self.create(v, d.id(), true, s, r);
+                    return self.create(v, Source::Clone(d.id()), true, s, r);
                 }
-                let ((), published) = self.publish(|c| {
+                let Op::Snapshot(SnapOp::Create {
+                    public,
+                    replace,
+                    digest,
+                    filesystem,
+                    size,
+                    ..
+                }) = &q.op
+                else {
+                    unreachable!()
+                };
+                ensure!(
+                    *disk
+                        || (!public
+                            && !replace
+                            && digest.is_none()
+                            && filesystem.is_none()
+                            && size.is_none()),
+                    "disk options require --disk"
+                );
+                if *public {
+                    a.human()?;
+                }
+                if let Some(size) = size {
+                    let file = File::options().write(true).open(d.0.join("disk"))?;
                     ensure!(
-                        !c.snaps.values().any(|x| x.scope == *sid && x.name == *n),
-                        "snapshot exists"
+                        !running && valid_size(*size) && *size <= file.metadata()?.len(),
+                        "invalid stopped disk size"
                     );
-                    c.snaps.insert(v.id.clone(), v.clone());
+                    file.set_len(*size)?;
+                    file.sync_all()?;
+                }
+                if *disk {
+                    if let Some(label) = digest {
+                        ensure!(
+                            label
+                                .strip_prefix("sha256:")
+                                .is_some_and(|s| s.len() == 64 && hex::decode(s).is_ok()),
+                            "invalid source digest"
+                        );
+                    }
+                    v.digest = digest.clone().unwrap_or_default();
+                }
+                File::open(&d.0)?.sync_all()?;
+                let ((), published) = self.publish(|c| {
+                    for old in c
+                        .snaps
+                        .values_mut()
+                        .filter(|x| x.name == *n && (x.scope == *sid || *public && x.public))
+                    {
+                        ensure!(
+                            *replace && !old.resume && old.public == *public && old.scope == *sid,
+                            "snapshot exists"
+                        );
+                        old.vm.name.clear();
+                    }
+                    if *public && c.public.is_none() {
+                        c.public = Some(v.id.clone());
+                    }
+                    c.snaps.insert(
+                        v.id.clone(),
+                        Snapshot {
+                            vm: v.clone(),
+                            public: *public,
+                            shares: vec![],
+                            fs: filesystem.clone(),
+                        },
+                    );
                     Ok(())
                 })?;
                 d.1 = true;
@@ -664,7 +676,7 @@ impl Server {
     fn create(
         &self,
         mut v: Vm,
-        source_id: String,
+        source: Source,
         detach: bool,
         s: &UnixStream,
         r: BufReader<&UnixStream>,
@@ -674,11 +686,22 @@ impl Server {
         v.id = d.id();
         v.pending = true;
         let guard = self.lock(vec![v.id.clone()]);
-        // Keep the source alive through disk cloning and any state restore.
-        let src = root().join(&source_id);
-        let source = self.lock(vec![source_id]);
-        runtime::clone_file(&src.join("disk"), &d.0.join("disk"), 0o600)?;
-        let _state_guard = v.resume.then_some(source);
+        let disk = d.0.join("disk");
+        // Keep the source locked until its disk is cloned and any RAM restored.
+        let state_guard = match source {
+            Source::Blank(size) => {
+                let file = File::create_new(&disk)?;
+                file.set_len(size)?;
+                file.sync_all()?;
+                None
+            }
+            Source::Clone(id) => {
+                let src = root().join(&id);
+                let lease = self.lock(vec![id]);
+                runtime::clone_file(&src.join("disk"), &disk, 0o600)?;
+                v.resume.then(|| (lease, src.join("state")))
+            }
+        };
         let ((), published) = self.publish(|c| {
             ensure!(
                 !c.vms
@@ -694,9 +717,11 @@ impl Server {
         let start = || {
             published.finish()?;
             checkpoint!("vm.pending");
-            let state = src.join("state");
-            let resume = v.resume;
-            self.start(&mut v, resume.then_some(state.as_path()), detach)
+            self.start(
+                &mut v,
+                state_guard.as_ref().map(|(_, path)| path.as_path()),
+                detach,
+            )
         };
         let stream = match start() {
             Ok(x) => x,
@@ -736,14 +761,10 @@ impl Server {
             if state.is_none() && !v.uefi {
                 if v.job.init {
                     runtime::guest(v, Guest::Systemd)?;
-                } else if !v.job.args.is_empty() {
-                    if detach {
-                        runtime::guest(v, Guest::Launch(v.job.clone()))?;
-                    } else {
-                        io = Some(runtime::stream(v, &Guest::Run(v.job.clone()))?)
-                    }
+                } else if detach {
+                    runtime::guest(v, Guest::Launch(v.job.clone()))?;
                 } else {
-                    ensure!(detach, "no workload specified")
+                    io = Some(runtime::stream(v, &Guest::Run(v.job.clone()))?)
                 }
             }
             v.resume = false;
@@ -899,13 +920,9 @@ pub fn serve() -> Result<()> {
         let id = e.file_name().to_string_lossy().to_string();
         if id.len() == 24
             && id.bytes().all(|b| b.is_ascii_hexdigit())
-            && !db.images.contains_key(&id)
             && !db.vms.contains_key(&id)
             && !db.snaps.contains_key(&id)
         {
-            if e.path().join("fetch").exists() {
-                network::remove_fetch(&id)?;
-            }
             fs::remove_dir_all(e.path())?;
         }
     }

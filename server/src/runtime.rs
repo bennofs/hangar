@@ -347,8 +347,13 @@ pub fn boot(v: &mut Vm, state: Option<&Path>, online: bool) -> Result<()> {
         ));
     } else {
         for f in ["kernel", "initrd"] {
+            let src = if v.initrd && f == "initrd" {
+                "tools-initrd"
+            } else {
+                f
+            };
             property(&format!(
-                "BindReadOnlyPaths={}/{f}:/{f}",
+                "BindReadOnlyPaths={}/{src}:/{f}",
                 env::var("PASIV_GUEST")?
             ))
         }

@@ -88,7 +88,11 @@ def exhausted(root):
 
 
 def catalog(s):
-    return json.loads((s.db / "catalog").read_text())
+    db = json.loads((s.db / "catalog").read_text())
+    # Both views refer to the same snapshot records on disk.
+    db["images"] = {k: v for k, v in db["snaps"].items() if not v["resume"]}
+    db["snaps"] = {k: v for k, v in db["snaps"].items() if v["resume"]}
+    return db
 
 
 def audit(s, label):
@@ -106,12 +110,10 @@ def audit(s, label):
             disk = s.db / key / "disk"
             check(disk.is_file() and disk.stat().st_size > 0, f"missing disk {key}")
             if table == "images":
-                if entry["raw"]:
+                if entry["fs"] is None and entry["digest"]:
                     if disk.is_file():
                         digest = "sha256:" + hashlib.sha256(disk.read_bytes()).hexdigest()
                         check(entry["digest"] == digest, f"changed raw image {key}")
-                else:
-                    check((disk.parent / "archive").is_file(), f"missing archive {key}")
                 check(all(scope in db["scopes"] for scope in entry["shares"]), "missing share")
             if table == "snaps" and entry["resume"]:
                 state = disk.parent / "state"
@@ -138,6 +140,8 @@ def audit(s, label):
     for table, cmd in (("images", ("image", "list")), ("vms", ("list",)),
                        ("snaps", ("snapshot", "list"))):
         rows = json.loads(s.run(*cmd))
+        if table == "snaps":
+            rows = [i for i in rows if i["memory_snapshot"]]
         check({i["id"]: i["name"] for i in rows} ==
               {k: v["name"] for k, v in db[table].items()}, f"live and durable {table} differ")
     return db
@@ -173,13 +177,23 @@ def start(s, db):
             "storage tests require nix-build --arg faultInjection true")
 
 
+def stage_disk(s, name, data):
+    # Arm the catalog fault only after the CLI's build VM has finished.
+    result = sp.run([s.binary, "run", "builder", "--initrd", "--blank", str(len(data)),
+                     "--", "pasiv-import", "raw"], input=data, capture_output=True,
+                    env=s.env, user=65534, group=65534, extra_groups=[], timeout=30)
+    require(result.returncode == 0, result.stderr)
+    digest = "sha256:" + hashlib.sha256(data).hexdigest()
+    require(json.loads(result.stdout)["digest"] == digest, "staged disk mismatch")
+    return ("snapshot", "create", "builder", name, "--disk", "--replace", "--digest", digest)
+
+
 def baseline(s):
     src = s.client / "input"
     src.write_bytes(b"A" * 65536)
     old = json.loads(s.run("image", "import", "base", src, "--raw", "--public"))["id"]
     s.run("scope", "default", old)
-    src.write_bytes(b"B" * 65536)
-    return old, ("image", "import", "base", src, "--raw", "--public")
+    return old, (*stage_disk(s, "base", b"B" * 65536), "--public")
 
 
 def catalog_cases(s, root):
@@ -236,9 +250,7 @@ def random_crashes(s, root, steps):
                     cmd = ("image", "delete", name)
                 else:
                     data = s.rng.randbytes(s.rng.choice((512, 65536, 66048)))
-                    src = s.client / "input"
-                    src.write_bytes(data)
-                    cmd = ("image", "import", name, src, "--raw")
+                    cmd = stage_disk(s, name, data)
                 print("storage step", i, flush=True)
                 before = catalog(s)
                 label = inject(s, phase, "kill", *cmd)
@@ -251,6 +263,7 @@ def random_crashes(s, root, steps):
                     del expected[name]
                 else:
                     expected[name] = data
+                    s.run("delete", "builder")
                 state = audit(s, f"{label} step {i}")
                 names = [item["name"] for item in state["images"].values() if item["name"]]
                 require(sorted(names) == sorted(expected), "wrong live image names")

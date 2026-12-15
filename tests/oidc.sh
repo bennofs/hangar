@@ -5,7 +5,8 @@ test -c /dev/kvm
 test "$(id -u)" = 0
 bin=$1
 source "$(dirname "$0")/jq.sh"
-export PASIV_ROOT=$(mktemp -d)
+PASIV_ROOT=$(mktemp -d "${2:?provide a reflink directory}/pasiv.XXXXXXXX")
+export PASIV_ROOT
 export PASIV_RUN=$(mktemp -d /run/pasiv.XXXXXXXX)
 export PASIV_LOCAL_UID=${SUDO_UID:-65534}
 export PASIV_CLIENT_ID=pasiv-cli PASIV_AUDIENCE=pasiv-test
@@ -58,14 +59,13 @@ expect_import_error() {
   if p --scope team image import test "$@" >"$PASIV_ROOT/output" 2>&1; then exit 1; fi
   grep -Fq "$expected" "$PASIV_ROOT/output"
 }
-PASIV_TOKEN="$invite" expect_import_error 'human membership required' docker://example.org/base
-PASIV_TOKEN="$invite" expect_import_error 'human membership required' https://example.org/disk.raw --raw
 truncate -s 512 "$PASIV_RUN/sector.raw"
+PASIV_TOKEN="$invite" expect_import_error 'human membership required' "$PASIV_RUN/sector.raw" --raw --public
 PASIV_TOKEN="$invite" p image import uploaded "$PASIV_RUN/sector.raw" --raw
 PASIV_TOKEN="$token" PASIV_INVITE="$invite" p scope join
 # Both human credentials reach registry validation without needing network access.
-expect_import_error 'invalid registry reference' docker://
-PASIV_TOKEN="$token" expect_import_error 'invalid registry reference' docker://
+expect_import_error 'invalid registry import' docker://
+PASIV_TOKEN="$token" expect_import_error 'invalid registry import' docker://
 p --scope team key revoke "$(p --scope team key list | jq -r '.[0]')"
 PASIV_TOKEN="$token" p --scope team list
 if PASIV_TOKEN="$invite" p list; then exit 1; fi

@@ -1,5 +1,6 @@
 { pkgs, init }:
 let
+  tools = import ./tools.nix { inherit pkgs; };
   kernel = pkgs.linux_6_18;
   arm = pkgs.stdenv.hostPlatform.isAarch64;
   lifecycle = pkgs.runCommandCC "pasiv-lifecycle.ko" {
@@ -41,6 +42,12 @@ in pkgs.runCommand "pasiv-guest" {
     i=$((i+1))
   done < ../list
   test "$i" -gt 0
-  find . -exec touch -h -d @1 {} +
-  find . | sort | cpio --quiet --reproducible --owner 0:0 -o -H newc | gzip -n -1 > $out/initrd
+  archive() {
+    find . -exec touch -h -d @1 {} +
+    find . | sort | cpio --quiet --reproducible --owner 0:0 -o -H newc | gzip -n -1
+  }
+  archive > $out/initrd
+  gzip -dc ${tools} | cpio -id --quiet
+  cp ${init}/bin/pasiv-import bin/
+  archive > $out/tools-initrd
 ''

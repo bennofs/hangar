@@ -12,7 +12,7 @@ efi=$(nix-build tests/uefi.nix --no-out-link)
 time sudo bash tests/functional.sh "$package/bin/pasiv" "$fixture" /mnt/reflinks "$raw" "$efi"
 ```
 
-The suite checks OCI imports with ext4 and XFS, archive integrity, permissions, raw systemd boot, agentless UEFI networking, TCP and UDP tunnels over stdio and local listeners, VMM isolation, broker recovery, snapshots and disk attachment. The offline UEFI guest obtains an IPv4 lease and an IPv6 address without default routes. The test probes it from its router namespace and through the broker. Managed guests exercise offline TCP and UDP tunnels, IPv6 neighbor discovery, and default route removal and restoration.
+The suite checks OCI imports with ext4 and XFS, sparse raw exports, blank disks, initrd tools, disk snapshots as images, permissions, raw systemd boot, agentless UEFI networking, TCP and UDP tunnels over stdio and local listeners, VMM isolation, broker recovery, snapshots and disk attachment. The offline UEFI guest obtains an IPv4 lease and an IPv6 address without default routes. The test probes it from its router namespace and through the broker. Managed guests exercise offline TCP and UDP tunnels, IPv6 neighbor discovery, and default route removal and restoration.
 
 The shutdown checks verify that a SIGTERM handler persists a final write, systemd starts its poweroff target and an agentless guest responds to the ACPI power button. They also cover a timed-out stop, immediate poweroff during a pending stop and cross-scope denials.
 
@@ -20,9 +20,9 @@ The harness runs OCI, systemd and UEFI checks concurrently against one broker. E
 
 ## Separate integration checks
 
-Run `sudo bash tests/oidc.sh "$package/bin/pasiv"` with Python 3 and OpenSSL installed for the local OIDC tests.
+Run `sudo bash tests/oidc.sh "$package/bin/pasiv" /mnt/reflinks` with Python 3 and OpenSSL installed for the local OIDC tests.
 
-To test server-side downloads separately, run `sudo bash tests/registry.sh "$package/bin/pasiv" /mnt/reflinks`. This contacts Docker Hub from both the server and the explicit client fallback. An optional third argument selects another public `docker://` reference. Supply a public HTTPS raw disk URL and its `sha256:…` digest as the fourth and fifth arguments to verify server-side disk import and export with a disconnected client.
+To test guest downloads separately, run `sudo bash tests/registry.sh "$package/bin/pasiv" /mnt/reflinks`. This contacts Docker Hub from both the tools VM and the explicit client fallback. An optional third argument selects another public `docker://` reference. Supply a public HTTPS raw disk URL and its `sha256:…` digest as the fourth and fifth arguments to verify guest disk import and export with a disconnected client.
 
 The timing budget includes service startup, imports and cleanup with prebuilt binaries and local fixtures. The development host has two x86-64 vCPUs on a Xeon Gold 5218, 8 GiB RAM, Linux 6.12, systemd 257 and a loop-backed Btrfs test volume. See [REVIEW.md](../REVIEW.md) for ownership, checks and release gaps.
 
@@ -53,7 +53,7 @@ sudo python3 -B tests/reliability.py "$faults/bin/pasiv" \
   --fixture "$fixture" --store /mnt/reflinks --seed 42 --steps 7
 ```
 
-Omitting `--case` is equivalent to `--case all`. To run a single case, pass its name. Only `storage` requires the instrumented build when selected individually. Only `vm` needs `--store`. Both require `--fixture`. The three broker cases need neither path.
+Omitting `--case` is equivalent to `--case all`. To run a single case, pass its name. Only `storage` requires the instrumented build when selected individually. Every case except `storage` needs a host-visible reflink directory passed with `--store` because imports launch VMs. The `storage` and `vm` cases require `--fixture`.
 
 Omit `--seed` for a new sequence. Save stdout and stderr together with the package path, Python version, kernel, seed, case and step count. Repeat the same command with the printed seed to replay the operation choices. Each failed check makes the command exit nonzero. A broken prerequisite or a model mismatch stops the run immediately.
 
@@ -61,7 +61,7 @@ Concurrent clients run automatically. The harness logs batches, releases workers
 
 Each case starts with fresh state and the same seed. A recorded check failure makes the final status nonzero while allowing later cases to run.
 
-- `pressure` fills blocks and inodes independently on a private 16 MiB tmpfs. It races reads against scope creation and image deletion, checks rollback and restart, then exercises partial imports, a full client export volume and parallel requests at the broker's file descriptor limit.
+- `pressure` fills blocks and inodes independently on a private 16 MiB tmpfs. It races reads against scope creation and image deletion, checks rollback and restart, then exercises failed VM creation during import, a full client export volume and parallel requests at the broker's file descriptor limit.
 - `limits` places only the test broker in disposable systemd scopes. It sends simultaneous requests at the task limit and checks recovery after lifting it, then forces a cgroup memory kill and verifies catalog and image contents after an explicit restart.
 - `random` starts with a same-name import race and a deletion race, then generates up to 100 more steps. Two imports must retain both immutable IDs and publish exactly one name while another scope sees neither. Two deletes compete with an export of the same image. Exactly one delete must succeed. The export must return the original bytes or a clean lookup failure. The harness checks default removal after restart and compares IDs, names, backing bytes and staged directories against a model. Other steps exercise sparse content, sizes around 512-byte and 64 KiB boundaries, bad digests, storage pressure and broker kills.
 
