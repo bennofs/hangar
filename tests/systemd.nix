@@ -1,4 +1,4 @@
-{ pkgs ? import (import ../pin.nix) {}, raw ? false }:
+{ pkgs, raw ? false }:
 let
   closure = pkgs.closureInfo { rootPaths = [ pkgs.systemd ]; };
 in pkgs.runCommand "pasiv-systemd-fixture.${if raw then "raw" else "tar"}" {

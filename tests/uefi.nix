@@ -1,5 +1,5 @@
 # A GPT disk with a removable-media EFI loader and no Pasiv agent.
-{ pkgs ? import (import ../pin.nix) {} }:
+{ pkgs, guest }:
 let
   arm = pkgs.stdenv.hostPlatform.isAarch64;
   loader = if arm then "BOOTAA64.EFI" else "BOOTX64.EFI";
@@ -7,7 +7,6 @@ let
   # ARM64 uses the uncompressed kernel Image.
   espMiB = if arm then 96 else 48;
   kernel = if arm then "Image" else "bzImage";
-  guest = (import ../default.nix { inherit pkgs; }).guest;
 in pkgs.runCommand "pasiv-uefi.raw" {
   nativeBuildInputs = with pkgs; [ grub2_efi gptfdisk mtools dosfstools e2fsprogs cpio gzip xz kmod ];
 } ''

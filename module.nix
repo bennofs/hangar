@@ -1,7 +1,8 @@
+packages:
 { config, lib, pkgs, ... }:
 let
   cfg = config.services.pasiv;
-  package = import ./default.nix { pkgs = import (import ./pin.nix) { inherit (pkgs.stdenv.hostPlatform) system; }; };
+  package = packages.${pkgs.stdenv.hostPlatform.system}.default;
   inherit (lib) mkOption types;
 in {
   options.services.pasiv = {

@@ -1,14 +1,9 @@
-{ pkgs ? import (import ./pin.nix) {}, faultInjection ? false, devBin ? null }:
+{ pkgs, crane, faultInjection ? false, devBin ? null }:
 let
   inherit (pkgs) lib;
-  crane = builtins.fetchTarball {
-    name = "source";
-    url = "https://codeload.github.com/ipetkov/crane/tar.gz/5b11710bb76ad7a97764dc630775a89d34d8c019";
-    sha256 = "sha256-YWX0RjFUUEPLpV0YAtHc9YNWkcR8Y7RDJ97E5Dmo5gE=";
-  };
   build = p: pname: sources: flags: extra:
     let
-      craneLib = import crane { pkgs = p; };
+      craneLib = crane.mkLib p;
       args = {
         inherit pname;
         version = "0.1.0";

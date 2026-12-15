@@ -176,7 +176,7 @@ def start(s, db):
     s.boot()
     ready = s.control / "ready"
     require(ready.exists() and ready.read_text() == str(s.proc.pid),
-            "storage tests require nix-build --arg faultInjection true")
+            "storage tests require ./build .#fault-injection")
 
 
 def stage_disk(s, name, data):

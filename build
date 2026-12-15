@@ -7,11 +7,15 @@ mkdir -p "$cache"
 exec 9>"$cache/build.lock"
 flock 9
 
-args=(--no-out-link --max-jobs 1)
+args=(--no-link --print-out-paths --max-jobs 1)
 if [[ ${1:-} == --dev ]]; then
   shift
   if (( $# )); then echo "Usage: ./build --dev" >&2; exit 2; fi
   cargo build --locked --target-dir target -p pasiv -p pasiv-server
-  args+=(--argstr devBin "$PWD/target/debug")
+  args+=(--impure --expr '
+    let flake = builtins.getFlake (toString ./.);
+    in flake.packages.${builtins.currentSystem}.default.override {
+      devBin = toString ./target/debug;
+    }')
 fi
-exec nix-build "${args[@]}" "$@"
+exec nix build "${args[@]}" "$@"

@@ -4,12 +4,11 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-cp -r Cargo.{lock,toml} default.nix pin.nix cli server guest "$tmp/"
+cp -r Cargo.{lock,toml} flake.{nix,lock} package.nix module.nix cli server guest "$tmp/"
 cd "$tmp"
 
 graph() {
-  nix-instantiate --eval --strict -E '
-    let p = import ./. {}; in
+  nix eval "path:$PWD#default" --apply 'p:
     [ p.host.drvPath p.guest.drvPath p.host.cargoArtifacts.drvPath p.init.cargoArtifacts.drvPath ]'
 }
 

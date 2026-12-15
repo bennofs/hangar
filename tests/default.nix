@@ -1,4 +1,4 @@
-{ pkgs ? import (import ../pin.nix) {} }:
+{ pkgs }:
 pkgs.runCommand "pasiv-fixture.tar" {
   nativeBuildInputs = [ pkgs.umoci pkgs.gnutar ];
 } ''
