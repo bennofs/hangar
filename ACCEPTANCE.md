@@ -1,56 +1,81 @@
 # pasiv
 
-Run untrusted Linux workloads on one host. Require KVM, including in tests.
-Support Firecracker (default) and Cloud Hypervisor. Interfaces are open.
+Run untrusted Linux workloads on one host with Firecracker (default) and
+Cloud Hypervisor. Require KVM even in tests.
+
+Provide a clutter-free CLI for all core operations. Use sensible defaults,
+clear subcommand names and at most two subcommand levels after `pasiv`
+(e.g. `pasiv image import`). Other interfaces are open.
+
+Provide a self-contained NixOS module for x86-64 and AArch64 (ARM64).
+Build all binaries, runtimes, guest kernel and initrd reproducibly from
+source with Nix. No prebuilt binaries.
 
 ## Isolation
 
-- Distrust images and all guest input. Protect the host and other scopes.
+- Distrust images and guest input. Protect the host and other scopes.
   Resource exhaustion is out of scope.
 - Keep the frontend unprivileged and outside private storage. The privileged
   service independently authenticates and authorizes every operation.
-- Verify each VMM's unique nonroot identity, private filesystem, minimal
-  devices, syscall filtering, zero capabilities and blocked privilege gain.
-  Fail closed on start, restore and recovery.
+- Jail every VMM using Firecracker's jailer or an equivalent mechanism
+  for the selected backend. Verify a unique
+  nonroot identity, private filesystem, minimal devices, syscall filtering,
+  zero capabilities and blocked privilege gain. Fail closed on start,
+  restore and recovery.
 - Isolate imports and extract offline. Never mount guest-writable disks or
   copies on the host. Keep snapshot backing read-only to VMs.
-- **Humans (OIDC)** are trusted to act in good faith. They may administer
-  and issue keys only for private or shared scopes they belong to.
-- An OIDC user can join a shared scope by presenting any valid key for
-  that scope. Membership persists independently of the key.
-- **Automation (scope keys)** is untrusted. A key alone grants access to
-  one scope without membership, public publishing, key issuance or policy
-  changes.
-- Provide unique dual-stack addresses and outbound access without host or
-  peer access. Support offline VMs and immediate, permanent scope-wide
-  disconnection covering existing VMs and snapshots.
+
+## Access and networking
+
+- Trust humans to act in good faith. Support OIDC and independently
+  configurable single-user local access authenticated solely by Unix
+  socket permissions. Either method can be disabled.
+- Only human members administer scopes and issue keys. An OIDC user can
+  join a shared scope with any valid key for it. Membership persists
+  independently of the key.
+- Treat automation as untrusted. A key alone grants access to one scope
+  without membership or administrative rights. Enforce identical visibility
+  for listings, names, IDs and digests.
+- Everyone can read public images. Only humans can write them. Private
+  images require explicit sharing. VMs, disks and snapshots belong to the
+  launching scope. Each scope can set a default image. New shared scopes
+  pin the creator's default by digest if public, otherwise the public default.
+- Online VMs get unique dual-stack addresses and outbound access without
+  host or peer access. VM network settings are reversible and survive
+  restarts and restores. Only human members may toggle scope-wide offline
+  mode. It immediately blocks all traffic for every VM in the scope,
+  including new and restored VMs, overriding individual settings.
 
 ## Behavior
 
 - Import digest-verified OCI images from registries or archives. Preserve
-  filesystem and workload semantics. Support sharing, per-scope defaults
-  and original image export.
-- Run OCI commands or systemd. Support detached starts, interactive launches
-  that stop on disconnect, independent offline terminal sessions, inspection,
-  persistent restarts and deletion.
-- Share disk blocks copy-on-write, report physical usage and reclaim discards.
-  Allow attaching a stopped VM’s disk to another VM in the same scope.
-  Enforce exclusive access and preserve writes after detachment.
-- Restore consistent snapshots repeatedly on the original backend, even after
-  source deletion. Disk restores reboot. Memory restores resume execution.
-  Each copy has independent writes, identity and lifetime.
+  filesystem and workload semantics. Export originals. Replacing tags or
+  names never alters existing VMs, snapshots or pinned scope defaults.
+- Run OCI commands or systemd. Signal readiness when commands can execute.
+  Support detached starts, interactive launches that stop on disconnect,
+  inspection, persistent restarts and deletion. Independent exec sessions
+  work offline with bidirectional streams, terminal resizing, interrupts
+  and exit status.
+- Report physical disk usage and reclaim discards. Allow exclusive attachment
+  of a stopped VM's disk within its scope, even across backends. Preserve writes.
+- Fork running VMs recursively from consistent snapshots. Restore repeatedly
+  on the original backend, even after source deletion. Disk restores reboot.
+  Memory restores resume execution with captured device state. Share unchanged
+  disk blocks and RAM pages on demand. Isolate writes, identities and lifetimes.
 - Run independent operations concurrently. Serialize conflicts. Failures
   and crashes leave complete operations or clean, retryable rollbacks.
 
 ## Memory
 
-- Configure CPUs and RAM. Default to heavy overcommit with host reclaim,
-  swap and zswap. Leave scheduling and automatic resizing external.
+- Preserve configured CPUs and RAM across restarts. Default to heavy
+  overcommit with host reclaim, swap and zswap. Leave scheduling and
+  automatic resizing external.
 - Support virtio-balloon (off by default) and live virtio-mem growth and
   shrink. Expose bounds, targets and actual state separately.
 - Report timestamped host and VM memory, swap, zswap, memory and I/O PSI,
-  major faults and OOMs without ballooning. Flag stale or missing readings.
-  Treat guest pressure and available RAM as untrusted hints.
+  major faults and OOMs without ballooning. Include per-VM PSS, shared clean
+  and private dirty memory. Flag stale or missing readings. Treat guest
+  pressure and available RAM as untrusted hints.
 
 ## Review and testing
 
