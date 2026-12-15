@@ -48,7 +48,7 @@ fn copy_disk(st: &Store, from: &Path, o: &Object, memory: bool) -> Result<()> {
         require_trusted(from)?;
     }
     clone_file(&from.join("disk"), &d.join("disk"))?;
-    if memory {
+    if memory && o.backend == Backend::Gvisor {
         cmd(
             "cp",
             &[
@@ -173,7 +173,7 @@ fn launch(st: &Store, a: &Access, start: Start, restore: Option<&str>) -> Result
             if let Some(d) = &from {
                 copy_disk(st, d, &o, live)?;
             }
-            runtime::start(st, &o, live)?;
+            runtime::start(st, &o, from.as_deref().filter(|_| live))?;
             st.update(|next| {
                 next.objects.insert(key, o.clone());
             })
@@ -416,6 +416,9 @@ pub fn recover(st: &Store) -> Result<()> {
                 .any(|b| b.borrowed.as_ref() == Some(&o.id));
         finish_copy(&st.obj(&o.id), committed)?;
         runtime::discard_snapshot_work(st, o)?;
+        if o.backend != Backend::Gvisor && o.snapshot == Some(SnapshotMode::MemoryDisk) {
+            runtime::upgrade_snapshot(&st.obj(&o.id))?;
+        }
     }
     for o in new.objects.values_mut() {
         if !st.run(&o.id).exists() {
@@ -509,13 +512,17 @@ pub fn execute(st: &Store, a: &Access, action: Action) -> Result<Value> {
             return st.usage();
         }
         Action::Inspect { name } => {
-            return describe(
-                st,
-                &name,
-                db.objects
-                    .get(&a.path(&name)?)
-                    .context("unknown instance")?,
-            );
+            let o = db
+                .objects
+                .get(&a.path(&name)?)
+                .context("unknown instance")?
+                .clone();
+            drop(db);
+            let mut out = describe(st, &name, &o)?;
+            if let Some(stats) = runtime::snapshot_memory(st, &o) {
+                out["snapshot_memory"] = stats;
+            }
+            return Ok(out);
         }
         Action::List => {
             return Ok(Value::Array(

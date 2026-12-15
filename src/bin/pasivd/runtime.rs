@@ -1,7 +1,10 @@
 use super::*;
 use Backend::*;
 use net::Address;
-use std::os::unix::{fs::chown, net::UnixStream};
+use std::os::unix::{
+    fs::{PermissionsExt, chown},
+    net::UnixStream,
+};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -244,6 +247,49 @@ pub fn memory_psi(st: &Store, o: &Object) -> Option<MemoryPsi> {
     None
 }
 
+// Read only on inspect. Walking page tables can be expensive and must stay
+// outside the catalog lock and the host pressure loop.
+pub fn snapshot_memory(st: &Store, o: &Object) -> Option<Value> {
+    o.slot?;
+    let file = match o.backend {
+        Firecracker => "ram",
+        CloudHypervisor => "memory-ranges",
+        Gvisor => return None,
+    };
+    let bytes = fs::metadata(st.run(&o.id).join("snapshot").join(file))
+        .ok()?
+        .len();
+    let procs = fs::read_to_string(memory_high(o).with_file_name("cgroup.procs")).ok()?;
+    let pid = procs.lines().next()?.parse::<u32>().ok()?;
+    let maps = fs::read_to_string(format!("/proc/{pid}/smaps")).ok()?;
+    let suffix = format!("/snapshot/{file}");
+    let mut matched = false;
+    let mut pss = 0u64;
+    let mut private = 0u64;
+    let mut shared = 0u64;
+    let mut mapped = 0u64;
+    for line in maps.lines() {
+        let mut fields = line.split_whitespace();
+        let key = fields.next()?;
+        if key.contains('-') {
+            matched = line.ends_with(&suffix) && fields.next() == Some("rw-p");
+        } else if matched {
+            let counter = match key {
+                "Size:" => &mut mapped,
+                "Pss:" => &mut pss,
+                "Private_Dirty:" => &mut private,
+                "Shared_Clean:" => &mut shared,
+                _ => continue,
+            };
+            *counter += fields.next()?.parse::<u64>().ok()?;
+        }
+    }
+    Some(json!({
+        "backing_bytes": bytes, "mapped_kib": mapped, "pss_kib": pss,
+        "private_dirty_kib": private, "shared_clean_kib": shared,
+    }))
+}
+
 fn memory_high(o: &Object) -> PathBuf {
     Path::new("/sys/fs/cgroup/system.slice").join(format!("pasiv-{}.service/memory.high", o.id))
 }
@@ -322,7 +368,65 @@ pub fn set_memory_target(st: &Store, o: &Object, target: u32) -> Result<()> {
     }
     Ok(())
 }
-fn vm(st: &Store, o: &Object, a: &Address, restore: bool) -> Result<()> {
+// A VMM may still hold writable descriptors to its output. Give the daemon
+// fresh inodes once per snapshot, then share those inodes across restores.
+fn publish_backing(source: &Path, object: &Path) -> Result<()> {
+    let staging = object.join("publishing");
+    if staging.try_exists()? {
+        fs::remove_dir_all(&staging)?;
+    }
+    fs::create_dir(&staging)?;
+    for entry in fs::read_dir(source)? {
+        let entry = entry?;
+        ensure!(entry.file_type()?.is_file(), "unexpected snapshot entry");
+        let file = staging.join(entry.file_name());
+        clone_file(&entry.path(), &file)?;
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o444))?;
+        File::open(file)?.sync_all()?;
+    }
+    sync_dir(&staging)?;
+    fs::rename(staging, object.join("backing"))?;
+    sync_dir(object)
+}
+
+// Older VM snapshots stored the VMM's output directly in memory/. Keep it
+// until the new directory is durable so interrupted upgrades can be retried.
+pub fn upgrade_snapshot(object: &Path) -> Result<()> {
+    let old = object.join("memory");
+    if !object.join("backing").try_exists()? {
+        publish_backing(&old, object)?;
+    }
+    if old.try_exists()? {
+        fs::remove_dir_all(old)?;
+    }
+    Ok(())
+}
+
+// The runtime directory pins the snapshot until stop, even if its catalog
+// entry is deleted. Only this directory is exposed inside the VMM jail.
+fn link_snapshot(source: &Path, target: &Path, tap: Option<&str>) -> Result<()> {
+    fs::create_dir(target)?;
+    for entry in fs::read_dir(source.join("backing"))? {
+        let entry = entry?;
+        ensure!(entry.file_type()?.is_file(), "unexpected snapshot entry");
+        let file = target.join(entry.file_name());
+        if let Some(tap) = tap
+            && entry.file_name() == "config.json"
+        {
+            let mut config: Value = load(&entry.path())?;
+            config["net"][0]["tap"] = json!(tap);
+            save(target, "config.json", &config)?;
+            fs::set_permissions(file, fs::Permissions::from_mode(0o444))?;
+        } else {
+            fs::hard_link(entry.path(), file)?;
+        }
+    }
+    fs::set_permissions(target, fs::Permissions::from_mode(0o555))?;
+    sync_dir(target)
+}
+
+fn vm(st: &Store, o: &Object, a: &Address, snapshot: Option<&Path>) -> Result<()> {
+    let restore = snapshot.is_some();
     let cfg = &st.config;
     let run = st.run(&o.id);
     let dir = st.obj(&o.id);
@@ -338,13 +442,6 @@ fn vm(st: &Store, o: &Object, a: &Address, restore: bool) -> Result<()> {
     let uid = 200000 + o.slot.unwrap();
     for p in [&io, &mem, &dir.join("disk")] {
         chown(p, Some(uid), None)?;
-    }
-    if restore {
-        for entry in fs::read_dir(&mem)? {
-            let e = entry?;
-            ensure!(e.file_type()?.is_file(), "unexpected snapshot file");
-            chown(e.path(), Some(uid), None)?;
-        }
     }
     let mut args = vec![
         "--collect".into(),
@@ -403,6 +500,11 @@ fn vm(st: &Store, o: &Object, a: &Address, restore: bool) -> Result<()> {
         path(&dir.join("disk")),
         path(&mem)
     ));
+    if let Some(source) = snapshot {
+        let target = run.join("snapshot");
+        link_snapshot(source, &target, (!fc).then_some(a.host.as_str()))?;
+        prop(format!("BindReadOnlyPaths={}:/snapshot", path(&target)));
+    }
     if let Some(id) = &o.borrowed {
         let secondary = st.obj(id).join("disk");
         chown(&secondary, Some(uid), None)?;
@@ -445,13 +547,9 @@ fn vm(st: &Store, o: &Object, a: &Address, restore: bool) -> Result<()> {
             args.extend(["--config-file".into(), "/config".into()]);
         }
     } else if restore {
-        let mut v: Value = load(&mem.join("config.json"))?;
-        v["net"][0]["tap"] = json!(a.host);
-        save(&mem, "config.json", &v)?;
-        chown(mem.join("config.json"), Some(uid), None)?;
         args.extend([
             "--restore".into(),
-            "source_url=file:///memory,resume=true".into(),
+            "source_url=file:///snapshot,memory_restore_mode=copyonwrite,resume=true".into(),
         ]);
     } else {
         args.extend([
@@ -498,13 +596,14 @@ fn vm(st: &Store, o: &Object, a: &Address, restore: bool) -> Result<()> {
             o,
             "PUT",
             "/snapshot/load",
-            json!({"snapshot_path":"/memory/state","mem_backend":{"backend_type":"File","backend_path":"/memory/ram"},"network_overrides":[{"iface_id":"eth0","host_dev_name":a.host}],"resume_vm":true}),
+            json!({"snapshot_path":"/snapshot/state","mem_backend":{"backend_type":"File","backend_path":"/snapshot/ram"},"network_overrides":[{"iface_id":"eth0","host_dev_name":a.host}],"resume_vm":true}),
         )?;
     }
     Ok(())
 }
 
-pub fn start(st: &Store, o: &Object, restore: bool) -> Result<()> {
+pub fn start(st: &Store, o: &Object, snapshot: Option<&Path>) -> Result<()> {
+    let restore = snapshot.is_some();
     let slot = o.slot.context("missing slot")?;
     let addr = Address::new(&st.config, slot)?;
     let run = st.run(&o.id);
@@ -529,7 +628,7 @@ pub fn start(st: &Store, o: &Object, restore: bool) -> Result<()> {
                 .sync_all()?;
             sync_dir(&dir)?;
         }
-        vm(st, o, &addr, restore)?;
+        vm(st, o, &addr, snapshot)?;
         if !o.offline {
             wait(|| call(st, o, &Guest::Network(addr.params())))?;
         }
@@ -638,10 +737,10 @@ pub fn snapshot(st: &Store, o: &Object, dest: &Path, live: bool) -> Result<()> {
         }
         clone_file(&src.join("disk"), &dest.join("disk"))?;
         if live {
-            let mem = dest.join("memory");
-            fs::create_dir(&mem)?;
             match o.backend {
                 Gvisor => {
+                    let mem = dest.join("memory");
+                    fs::create_dir(&mem)?;
                     runsc(
                         st,
                         o,
@@ -672,7 +771,8 @@ pub fn snapshot(st: &Store, o: &Object, dest: &Path, live: bool) -> Result<()> {
                             json!({"destination_url":"file:///memory/snapshot"}),
                         )?;
                     }
-                    fs::rename(scratch, mem)?;
+                    publish_backing(&scratch, dest)?;
+                    fs::remove_dir_all(scratch)?;
                 }
             }
         }
@@ -702,4 +802,31 @@ pub fn healthy(st: &Store, o: &Object) -> bool {
         }
     }
     false
+}
+
+#[test]
+fn snapshot_links_pin_ram_but_keep_tap_config_private() -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let tmp = tempfile::tempdir()?;
+    let source = tmp.path().join("source");
+    let backing = source.join("backing");
+    fs::create_dir_all(&backing)?;
+    fs::write(backing.join("memory-ranges"), b"guest")?;
+    save(&backing, "config.json", &json!({"net":[{"tap":"pvs0"}]}))?;
+    let a = tmp.path().join("a");
+    let b = tmp.path().join("b");
+    link_snapshot(&source, &a, Some("pvs1"))?;
+    link_snapshot(&source, &b, Some("pvs2"))?;
+    fs::remove_dir_all(source)?;
+    let ram = a.join("memory-ranges");
+    assert_eq!(fs::metadata(&ram)?.nlink(), 2);
+    assert_eq!(fs::read(&ram)?, b"guest");
+    for (dir, tap) in [(a, "pvs1"), (b, "pvs2")] {
+        assert_eq!(
+            load::<Value>(&dir.join("config.json"))?["net"][0]["tap"],
+            tap
+        );
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
 }

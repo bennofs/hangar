@@ -204,6 +204,20 @@ at once. Budget for peak usage and VMM overhead. gVisor uses a CPU quota
 and a memory cgroup limit including runtime overhead. Its virtual
 `/proc` may report host capacity.
 
+Firecracker and Cloud Hypervisor restores from the same memory snapshot
+share clean RAM pages on demand. Writes are private to each VM. The original
+VM keeps its own RAM. Deleting the snapshot leaves running clones intact.
+Their backing files remain on disk until the last clone stops. gVisor
+continues to load an independent checkpoint per sandbox.
+
+For restored VMs, `pasiv inspect` reports `snapshot_memory` when available.
+`backing_bytes` is the logical RAM file size. `mapped_kib`, `pss_kib`,
+`shared_clean_kib` and `private_dirty_kib` cover only the VM's private
+mappings of that file. PSS apportions shared pages across mappings.
+A zero mapped size can indicate Cloud Hypervisor fell back to copying RAM.
+On upgrade, the daemon converts existing VM memory snapshots to read-only
+backing files. Older daemons cannot restore the converted format.
+
 Root filesystems use ext4 online discard. Both VM backends pass discard
 to sparse raw files. Deleting a file releases unshared blocks asynchronously.
 Snapshots and reflink copies can keep shared blocks allocated.

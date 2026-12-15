@@ -689,3 +689,57 @@ fn resource_limits() {
         ok(&["delete", "sized", "copy", "ram", "disk"]);
     }
 }
+
+#[test]
+#[ignore]
+fn shared_snapshot_pages() {
+    for backend in ["firecracker", "cloud-hypervisor"] {
+        ok(&[
+            "start",
+            "origin",
+            "--backend",
+            backend,
+            "--memory",
+            "512M",
+            "--",
+            "sh",
+            "-c",
+            r#"value=original
+               while true; do
+                 if test -f /tmp/request; then
+                   if test -f /tmp/change; then value=changed; rm /tmp/change; fi
+                   rm /tmp/request
+                   echo "$value" >/tmp/temp
+                   mv /tmp/temp /tmp/response
+                 fi
+                 sleep .05
+               done"#,
+        ]);
+        let read = |name| {
+            shell(
+                name,
+                "touch /tmp/request; while ! test -s /tmp/response; do sleep .02; done; cat /tmp/response; rm /tmp/response",
+            )
+        };
+        assert_eq!(read("origin"), "original");
+        ok(&["snapshot", "origin", "base", "--mode", "memory-disk"]);
+        ok(&["delete", "origin"]);
+        ok(&["restore", "base", "--name", "a"]);
+        ok(&["restore", "base", "--name", "b"]);
+        ok(&["delete", "base"]);
+        for name in ["a", "b"] {
+            let vm = json(&["inspect", name]);
+            let stats = &vm["snapshot_memory"];
+            assert!(stats["shared_clean_kib"].as_u64().unwrap() > 0, "{vm}");
+            assert!(stats["private_dirty_kib"].as_u64().unwrap() > 0, "{vm}");
+        }
+        shell("a", "touch /tmp/change");
+        assert_eq!(read("a"), "changed");
+        assert_eq!(read("b"), "original");
+        ok(&["snapshot", "a", "branch", "--mode", "memory-disk"]);
+        ok(&["delete", "a", "b"]);
+        ok(&["restore", "branch", "--name", "child"]);
+        assert_eq!(read("child"), "changed");
+        ok(&["delete", "child", "branch"]);
+    }
+}
