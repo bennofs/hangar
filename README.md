@@ -14,7 +14,9 @@ On x86-64 and ARM64 Linux (`x86_64-linux` and `aarch64-linux`),
 `nix build` produces `result/bin/pasiv` and
 `result/bin/pasivd`. Use `nix run . -- --help` to try the CLI, or
 `nix build .#pasiv-guest` for the static musl guest agent.
-`nix flake check` builds both packages and a sample NixOS service unit.
+Build the VM boot files separately with `nix build .#pasiv-kernel .#pasiv-initrd`.
+`nix flake check` builds the packages and a sample NixOS service unit. On
+x86-64 it also boots a test disk under QEMU using both VirtIO PCI and MMIO.
 
 Add this repository as a flake input named `pasiv` and include the following
 in your NixOS system's modules list, with `pasiv` in scope:
@@ -36,15 +38,23 @@ pasiv.nixosModules.default
 
 Replace the example endpoint and omit `environmentFile` if unused. The
 module installs the CLI, starts `pasiv.service` as root and enables the
-NixOS containers configuration for Skopeo. It supplies gVisor and the static
-guest agent. Other settings default to [pasiv.example.toml](pasiv.example.toml).
-Keep secrets out of `settings`, which is written to the Nix store.
+NixOS containers configuration for Skopeo. It supplies gVisor, the static
+guest agent and the VM boot files. Other settings default to
+[pasiv.example.toml](pasiv.example.toml). Keep secrets out of `settings`,
+which is written to the Nix store.
+
+Firecracker and Cloud Hypervisor share a kernel and initrd from the flake's
+pinned Nixpkgs Linux package. The kernel is a stripped ELF on x86-64 and an
+uncompressed `Image` on ARM64. The minimal initrd includes static BusyBox,
+ext4 and the matching VirtIO drivers. It mounts `/dev/vda` and starts
+`/.pasiv/agent` from the imported disk. To use a custom pair, set both
+`services.pasiv.settings.kernel` and `services.pasiv.settings.initrd` to
+the corresponding file paths. Keep the same pair for memory snapshot restores.
 
 Provide a reflink-capable store and configure forwarding and the firewall
-as described below. For VM backends, supply the matching kernel, initrd
-and static VMM binaries at the configured paths. The module leaves those
-artifacts and host networking to the administrator. Use a kernel, initrd,
-VMM binaries and container images for the host architecture.
+as described below. For VM backends, supply the static VMM binaries at
+the configured paths. Use binaries and container images for the host
+architecture.
 
 ## Build and run
 

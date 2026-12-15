@@ -14,6 +14,8 @@ let
   settings =
     removeAttrs example [ "oauth_url" ]
     // {
+      kernel = "${packages.pasiv-kernel}/kernel";
+      initrd = "${packages.pasiv-initrd}/initrd";
       guest = "${packages.pasiv-guest}/bin/pasiv-guest";
       runsc = "${pkgs.gvisor}/bin/runsc";
     }
@@ -39,7 +41,7 @@ in
       };
       description = ''
         Overrides for pasiv.example.toml. Set oauth_url explicitly. The guest
-        agent and runsc default to store paths. Keep secrets out of the Nix store.
+        kernel, initrd, agent and runsc default to store paths. Keep secrets out of the Nix store.
       '';
     };
 
