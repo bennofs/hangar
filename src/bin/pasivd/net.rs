@@ -10,6 +10,52 @@ pub struct Address {
     pub ipv6: String,
 }
 impl Address {
+    fn policy(&self, online: bool) -> String {
+        let h = &self.host;
+        let guest = &self.guest;
+        let v6 = &self.ipv6;
+        if online {
+            format!(
+                r#"table inet {h} {{
+ chain input {{ type filter hook input priority -10; policy accept;
+ iifname "{h}" icmpv6 type {{ nd-neighbor-solicit, nd-neighbor-advert }} accept
+ iifname "{h}" drop
+ }}
+ chain forward {{ type filter hook forward priority -10; policy accept;
+ iifname "{h}" oifname "pvs*" drop
+ iifname "{h}" ip saddr != {guest} drop
+ iifname "{h}" ip6 saddr != {v6} drop
+ oifname "{h}" ct state != {{ established, related }} drop
+ }}
+ chain nat {{ type nat hook postrouting priority srcnat; policy accept;
+ ip saddr {guest} masquerade
+ ip6 saddr {v6} masquerade
+ }}
+}}
+"#
+            )
+        } else {
+            format!(
+                "table inet {h} {{\n chain input {{ type filter hook input priority -10; iifname \"{h}\" drop\n }}\n chain forward {{ type filter hook forward priority -10; iifname \"{h}\" drop\n oifname \"{h}\" drop\n }}\n}}\n"
+            )
+        }
+    }
+    fn apply_policy(&self, rules: &str) -> Result<()> {
+        let mut nft = Command::new("nft")
+            .args(["-f", "-"])
+            .stdin(Stdio::piped())
+            .spawn()?;
+        nft.stdin.take().unwrap().write_all(rules.as_bytes())?;
+        ensure!(nft.wait()?.success(), "network policy failed");
+        Ok(())
+    }
+    pub fn set_online(&self, online: bool) -> Result<()> {
+        self.apply_policy(&format!(
+            "delete table inet {}\n{}",
+            self.host,
+            self.policy(online)
+        ))
+    }
     pub fn new(c: &Config, n: u32) -> Result<Self> {
         let a = c.ipv4.parse::<Ipv4Net>()?;
         let b = c.ipv6.parse::<Ipv6Net>()?;
@@ -61,37 +107,7 @@ impl Address {
         let h = &self.host;
         let guest = &self.guest;
         let v6 = &self.ipv6;
-        let rules = if online {
-            format!(
-                r#"table inet {h} {{
- chain input {{ type filter hook input priority -10; policy accept;
- iifname "{h}" icmpv6 type {{ nd-neighbor-solicit, nd-neighbor-advert }} accept
- iifname "{h}" drop
- }}
- chain forward {{ type filter hook forward priority -10; policy accept;
- iifname "{h}" oifname "pvs*" drop
- iifname "{h}" ip saddr != {guest} drop
- iifname "{h}" ip6 saddr != {v6} drop
- oifname "{h}" ct state != {{ established, related }} drop
- }}
- chain nat {{ type nat hook postrouting priority srcnat; policy accept;
- ip saddr {guest} masquerade
- ip6 saddr {v6} masquerade
- }}
-}}
-"#
-            )
-        } else {
-            format!(
-                "table inet {h} {{\n chain input {{ type filter hook input priority -10; iifname \"{h}\" drop\n }}\n chain forward {{ type filter hook forward priority -10; iifname \"{h}\" drop\n oifname \"{h}\" drop\n }}\n}}\n"
-            )
-        };
-        let mut nft = Command::new("nft")
-            .args(["-f", "-"])
-            .stdin(Stdio::piped())
-            .spawn()?;
-        nft.stdin.take().unwrap().write_all(rules.as_bytes())?;
-        ensure!(nft.wait()?.success(), "network policy failed");
+        self.apply_policy(&self.policy(online))?;
         if vm {
             cmd(
                 "ip",
@@ -187,6 +203,14 @@ mod tests {
         assert!(Address::new(&c, 1).is_err());
         c.ipv4 = "10.0.0.3/24".into();
         assert!(Address::new(&c, 0).is_err());
+    }
+    #[test]
+    fn offline_policy_drops_both_directions_without_nat() {
+        let a = Address::new(&config(), 0).unwrap();
+        let rules = a.policy(false);
+        assert!(rules.contains("iifname \"pvs0\" drop"));
+        assert!(rules.contains("oifname \"pvs0\" drop"));
+        assert!(!rules.contains("masquerade"));
     }
     #[test]
     #[ignore = "requires isolated mount and network namespaces"]

@@ -71,7 +71,7 @@ fn launch(st: &Store, a: &Access, start: Start, restore: Option<&str>) -> Result
         .as_deref()
         .map(|d| a.path(d.strip_suffix(":root").context("expected name:root")?))
         .transpose()?;
-    let mut writes = vec![key.clone()];
+    let mut writes = vec![format!("{}/.scope", a.scope), key.clone()];
     writes.extend(disk.iter().cloned());
     st.locks.with(&writes, source.as_deref(), || {
         let db = st.state.lock().unwrap();
@@ -194,6 +194,55 @@ fn launch(st: &Store, a: &Access, start: Start, restore: Option<&str>) -> Result
         Ok(desc)
     })
 }
+
+fn restrict_scope_offline(st: &Store, a: &Access, name: Option<&str>) -> Result<Value> {
+    let scope = st.state.lock().unwrap().offline_scope(a, name)?;
+    let scope_lock = format!("{scope}/.scope");
+    st.locks.with(&[scope_lock], None, || {
+        let keys = st
+            .state
+            .lock()
+            .unwrap()
+            .objects
+            .keys()
+            .filter(|key| key.starts_with(&format!("{scope}/")))
+            .cloned()
+            .collect::<Vec<_>>();
+        st.locks.with(&keys, None, || {
+            let running = {
+                let db = st.state.lock().unwrap();
+                db.offline_scope(a, name)?;
+                db.objects
+                    .iter()
+                    .filter(|(key, o)| {
+                        key.starts_with(&format!("{scope}/")) && o.slot.is_some() && !o.offline
+                    })
+                    .map(|(_, o)| o.clone())
+                    .collect::<Vec<_>>()
+            };
+            let mut changed: Vec<Address> = Vec::new();
+            for o in &running {
+                let address = Address::new(&st.config, o.slot.unwrap())?;
+                if let Err(error) = address.set_online(false) {
+                    for previous in changed.iter().rev() {
+                        let _ = previous.set_online(true);
+                    }
+                    return Err(error);
+                }
+                changed.push(address);
+            }
+            if let Err(error) = st.update(|next| {
+                next.restrict_offline(a, name).unwrap();
+            }) {
+                for address in changed.iter().rev() {
+                    let _ = address.set_online(true);
+                }
+                return Err(error);
+            }
+            Ok(json!({"scope":scope,"offline":true}))
+        })
+    })
+}
 fn finish_copy(dir: &Path, committed: bool) -> Result<()> {
     let undo = dir.join("undo");
     if undo.try_exists()? {
@@ -218,45 +267,49 @@ fn take_snapshot(
 ) -> Result<Value> {
     let key = a.path(snap)?;
     let source = a.path(name)?;
-    st.locks.with(&[key.clone(), source.clone()], None, || {
-        let db = st.state.lock().unwrap();
-        ensure!(!db.objects.contains_key(&key), "name taken");
-        let src = db.objects.get(&source).context("unknown instance")?.clone();
-        ensure!(
-            src.snapshot.is_none() && src.borrowed.is_none(),
-            "cannot snapshot this object"
-        );
-        if src.slot.is_none() {
-            idle(&db, &src)?;
-        }
-        drop(db);
-        let mut o = src.clone();
-        o.id = new_id();
-        o.snapshot = Some(mode);
-        o.slot = None;
-        o.memory_target_mib = None;
-        o.memory_psi = None;
-        let d = st.obj(&o.id);
-        fs::create_dir(&d)?;
-
-        let result = (|| -> Result<()> {
-            mark_tier(&d, o.backend)?;
-            if o.backend != Backend::Gvisor {
-                File::create_new(d.join("exposed"))?.sync_all()?;
+    st.locks.with(
+        &[format!("{}/.scope", a.scope), key.clone(), source.clone()],
+        None,
+        || {
+            let db = st.state.lock().unwrap();
+            ensure!(!db.objects.contains_key(&key), "name taken");
+            let src = db.objects.get(&source).context("unknown instance")?.clone();
+            ensure!(
+                src.snapshot.is_none() && src.borrowed.is_none(),
+                "cannot snapshot this object"
+            );
+            if src.slot.is_none() {
+                idle(&db, &src)?;
             }
-            runtime::snapshot(st, &src, &d, mode == SnapshotMode::MemoryDisk)?;
-            sync_dir(&d)?;
-            sync_dir(d.parent().unwrap())?;
-            st.update(|next| {
-                next.objects.insert(key, o.clone());
-            })
-        })();
-        if let Err(e) = result {
-            fs::remove_dir_all(d)?;
-            return Err(e);
-        }
-        describe(st, snap, &o)
-    })
+            drop(db);
+            let mut o = src.clone();
+            o.id = new_id();
+            o.snapshot = Some(mode);
+            o.slot = None;
+            o.memory_target_mib = None;
+            o.memory_psi = None;
+            let d = st.obj(&o.id);
+            fs::create_dir(&d)?;
+
+            let result = (|| -> Result<()> {
+                mark_tier(&d, o.backend)?;
+                if o.backend != Backend::Gvisor {
+                    File::create_new(d.join("exposed"))?.sync_all()?;
+                }
+                runtime::snapshot(st, &src, &d, mode == SnapshotMode::MemoryDisk)?;
+                sync_dir(&d)?;
+                sync_dir(d.parent().unwrap())?;
+                st.update(|next| {
+                    next.objects.insert(key, o.clone());
+                })
+            })();
+            if let Err(e) = result {
+                fs::remove_dir_all(d)?;
+                return Err(e);
+            }
+            describe(st, snap, &o)
+        },
+    )
 }
 
 fn stop(st: &Store, a: &Access, name: &str, expected_id: Option<String>) -> Result<Value> {
@@ -411,6 +464,7 @@ pub fn execute(st: &Store, a: &Access, action: Action) -> Result<Value> {
 
         Action::Stop { name, expected_id } => return stop(st, a, &name, expected_id),
         Action::Delete { names } => return delete(st, a, names),
+        Action::OfflineScope { name } => return restrict_scope_offline(st, a, name.as_deref()),
         other => other,
     };
     let mut db = st.state.lock().unwrap();
@@ -426,10 +480,6 @@ pub fn execute(st: &Store, a: &Access, action: Action) -> Result<Value> {
         Action::CreateScope { name } => {
             new.create(a, &name)?;
             json!({"scope":name})
-        }
-        Action::OfflineScope { name } => {
-            let scope = new.restrict_offline(a, name.as_deref())?;
-            json!({"scope":scope,"offline":true})
         }
         Action::Key { name } => json!({"key":new.issue(a,name.as_deref())?}),
         Action::Join { key } => json!({"scope":new.join(a.user.as_deref(),&key)?}),

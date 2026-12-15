@@ -140,17 +140,15 @@ impl Catalog {
         self.keys.insert(hash(k.as_bytes()), scope.into());
         Ok(k)
     }
-    pub fn restrict_offline(&mut self, a: &Access, name: Option<&str>) -> Result<String> {
+    pub fn offline_scope(&self, a: &Access, name: Option<&str>) -> Result<String> {
         let scope = name.unwrap_or(&a.scope).to_owned();
         if scope != Access::personal(a.user()?).scope {
             self.member(a.user()?, &scope)?;
         }
-        ensure!(
-            !self.objects.iter().any(|(path, o)| {
-                path.starts_with(&format!("{scope}/")) && o.slot.is_some() && !o.offline
-            }),
-            "stop networked instances before restricting the scope"
-        );
+        Ok(scope)
+    }
+    pub fn restrict_offline(&mut self, a: &Access, name: Option<&str>) -> Result<String> {
+        let scope = self.offline_scope(a, name)?;
         for (path, o) in &mut self.objects {
             if path.starts_with(&format!("{scope}/")) {
                 o.offline = true;
@@ -252,15 +250,11 @@ mod tests {
     }
 
     #[test]
-    fn offline_scope_rejects_running_networked_instances_and_converts_stopped_objects() {
+    fn offline_scope_converts_running_and_stopped_objects() {
         let access = Access::personal("alice");
         let mut catalog = Catalog::default();
         let path = access.path("app").unwrap();
         catalog.objects.insert(path.clone(), object(Some(0)));
-        assert!(catalog.restrict_offline(&access, None).is_err());
-        assert!(!catalog.offline_scopes.contains(&access.scope));
-
-        catalog.objects.get_mut(&path).unwrap().slot = None;
         assert_eq!(
             catalog.restrict_offline(&access, None).unwrap(),
             access.scope

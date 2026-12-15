@@ -71,9 +71,9 @@
      including a member who joined with a key. `pasiv scope key` issues a
      key for the active shared scope. A scope key alone cannot issue keys.
    - An OAuth member can permanently restrict a personal or shared scope to
-     offline instances after stopping its networked instances. Existing
-     stopped instances and snapshots become offline. Scope keys cannot
-     change this policy.
+     offline instances. Running instances lose network access without a
+     restart, and all instances and snapshots become offline. Scope keys
+     cannot change this policy.
 
 ## Robustness
 

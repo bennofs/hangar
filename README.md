@@ -135,12 +135,14 @@ Pass `--offline` to `launch`, `start`, or `restore` to keep the instance's
 network interface disconnected. Offline instances have the same virtual NIC
 topology as other instances, but receive no addresses or routes and the host
 drops all traffic on their endpoint. Snapshots inherit this setting. The
-setting cannot be removed from an existing instance.
+setting cannot be removed from an existing instance. When a running instance
+is restricted by its scope, traffic is blocked immediately; its existing
+addresses disappear on its next start.
 
 `pasiv scope offline [name]` permanently restricts the active or named scope
-to offline instances. It requires an OAuth member, rejects the change while a
-networked instance is running, and marks stopped instances and snapshots
-offline. Scope API keys cannot change this policy.
+to offline instances. It requires an OAuth member, immediately blocks traffic
+for running instances, and marks every instance and snapshot offline. Scope
+API keys cannot change this policy.
 
 ### Resource limits
 
