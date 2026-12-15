@@ -336,6 +336,7 @@ mod tests {
                     snapshot: None,
                     slot,
                     borrowed: None,
+                    offline: false,
                 },
             );
         }

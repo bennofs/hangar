@@ -55,6 +55,9 @@ pub struct Start {
     /// Whole CPUs.
     #[arg(long)]
     pub cpus: Option<u32>,
+    /// Start with network access disabled.
+    #[arg(long)]
+    pub offline: bool,
     #[arg(last = true)]
     pub command: Vec<String>,
 }
@@ -72,6 +75,10 @@ pub enum Action {
     #[command(skip)]
     CreateScope {
         name: String,
+    },
+    #[command(skip)]
+    OfflineScope {
+        name: Option<String>,
     },
     #[command(skip)]
     Join {
@@ -127,6 +134,10 @@ pub enum Action {
         /// Whole CPUs.
         #[arg(long)]
         cpus: Option<u32>,
+        /// Restore with network access disabled.
+        #[arg(long)]
+        #[serde(default)]
+        offline: bool,
     },
     #[command(skip)]
     Open {

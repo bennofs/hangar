@@ -27,8 +27,11 @@
    Promotion is irreversible. Raw disks and their
    descendants retain exposure history and are never mounted on the host.
 4. **Networking.** Each sandbox gets one host endpoint (VM TAP or gVisor
-   veth) and one unique IPv4 and IPv6 address from the configured pools.
-   The host routes and NATs outbound traffic. Peers cannot communicate.
+   veth). Online sandboxes get one unique IPv4 and IPv6 address from the
+   configured pools; the host routes and NATs outbound traffic, and peers
+   cannot communicate. An offline sandbox retains its normal NIC topology
+   but gets no addresses or routes, and host policy drops all endpoint
+   traffic. Snapshots retain the offline setting.
 5. **Snapshots.** Restore repeatedly, with the source running (a fork) or
    deleted. Each restore has independent writes and a fresh network identity.
    **Memory + disk** resumes execution. **Disk only** boots or starts the
@@ -67,6 +70,10 @@
    - Any member signed in via OAuth can issue keys for that scope,
      including a member who joined with a key. `pasiv scope key` issues a
      key for the active shared scope. A scope key alone cannot issue keys.
+   - An OAuth member can permanently restrict a personal or shared scope to
+     offline instances after stopping its networked instances. Existing
+     stopped instances and snapshots become offline. Scope keys cannot
+     change this policy.
 
 ## Robustness
 

@@ -26,6 +26,8 @@ pub fn valid(name: &str) -> Result<()> {
 #[derive(Serialize, Deserialize, Clone, Default)]
 pub struct Catalog {
     pub teams: Map<String, Set<String>>,
+    #[serde(default)]
+    pub offline_scopes: Set<String>,
     pub keys: Map<String, String>,
     pub images: Map<String, String>,
     pub defaults: Map<String, String>,
@@ -50,6 +52,8 @@ pub struct Object {
     pub snapshot: Option<SnapshotMode>,
     pub slot: Option<u32>,
     pub borrowed: Option<String>,
+    #[serde(default)]
+    pub offline: bool,
 }
 #[derive(Debug, Clone)]
 pub struct Access {
@@ -136,6 +140,25 @@ impl Catalog {
         self.keys.insert(hash(k.as_bytes()), scope.into());
         Ok(k)
     }
+    pub fn restrict_offline(&mut self, a: &Access, name: Option<&str>) -> Result<String> {
+        let scope = name.unwrap_or(&a.scope).to_owned();
+        if scope != Access::personal(a.user()?).scope {
+            self.member(a.user()?, &scope)?;
+        }
+        ensure!(
+            !self.objects.iter().any(|(path, o)| {
+                path.starts_with(&format!("{scope}/")) && o.slot.is_some() && !o.offline
+            }),
+            "stop networked instances before restricting the scope"
+        );
+        for (path, o) in &mut self.objects {
+            if path.starts_with(&format!("{scope}/")) {
+                o.offline = true;
+            }
+        }
+        self.offline_scopes.insert(scope.clone());
+        Ok(scope)
+    }
     pub fn join(&mut self, user: Option<&str>, key: &str) -> Result<String> {
         let team = self
             .keys
@@ -203,5 +226,60 @@ impl Catalog {
         };
         self.images.insert(path, digest);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn object(slot: Option<u32>) -> Object {
+        Object {
+            id: "id".into(),
+            digest: "sha256:test".into(),
+            backend: Backend::Gvisor,
+            memory_mib: 512,
+            memory_target_mib: None,
+            memory_psi: None,
+            cpus: 1,
+            mode: Mode::Container,
+            command: vec![],
+            snapshot: None,
+            slot,
+            borrowed: None,
+            offline: false,
+        }
+    }
+
+    #[test]
+    fn offline_scope_rejects_running_networked_instances_and_converts_stopped_objects() {
+        let access = Access::personal("alice");
+        let mut catalog = Catalog::default();
+        let path = access.path("app").unwrap();
+        catalog.objects.insert(path.clone(), object(Some(0)));
+        assert!(catalog.restrict_offline(&access, None).is_err());
+        assert!(!catalog.offline_scopes.contains(&access.scope));
+
+        catalog.objects.get_mut(&path).unwrap().slot = None;
+        assert_eq!(
+            catalog.restrict_offline(&access, None).unwrap(),
+            access.scope
+        );
+        assert!(catalog.offline_scopes.contains(&access.scope));
+        assert!(catalog.objects[&path].offline);
+    }
+
+    #[test]
+    fn only_oauth_members_can_restrict_shared_scopes() {
+        let access = Access::personal("alice");
+        let mut catalog = Catalog::default();
+        catalog.teams.insert("team".into(), Set::default());
+        assert!(catalog.restrict_offline(&access, Some("team")).is_err());
+        catalog
+            .teams
+            .get_mut("team")
+            .unwrap()
+            .insert("alice".into());
+        assert!(catalog.restrict_offline(&access, Some("team")).is_ok());
     }
 }

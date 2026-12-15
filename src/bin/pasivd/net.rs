@@ -57,12 +57,13 @@ impl Address {
         );
         Ok(())
     }
-    pub fn setup(&self, vm: bool, slot: u32) -> Result<()> {
+    pub fn setup(&self, vm: bool, slot: u32, online: bool) -> Result<()> {
         let h = &self.host;
         let guest = &self.guest;
         let v6 = &self.ipv6;
-        let rules = format!(
-            r#"table inet {h} {{
+        let rules = if online {
+            format!(
+                r#"table inet {h} {{
  chain input {{ type filter hook input priority -10; policy accept;
  iifname "{h}" icmpv6 type {{ nd-neighbor-solicit, nd-neighbor-advert }} accept
  iifname "{h}" drop
@@ -79,7 +80,12 @@ impl Address {
  }}
 }}
 "#
-        );
+            )
+        } else {
+            format!(
+                "table inet {h} {{\n chain input {{ type filter hook input priority -10; iifname \"{h}\" drop\n }}\n chain forward {{ type filter hook forward priority -10; iifname \"{h}\" drop\n oifname \"{h}\" drop\n }}\n}}\n"
+            )
+        };
         let mut nft = Command::new("nft")
             .args(["-f", "-"])
             .stdin(Stdio::piped())
@@ -108,24 +114,26 @@ impl Address {
                 ],
             )?;
         }
-        cmd(
-            "ip",
-            &["addr", "add", &format!("{}/30", self.gateway), "dev", h],
-        )?;
-        cmd(
-            "ip",
-            &[
-                "-6",
-                "addr",
-                "add",
-                &format!("{}/126", self.router),
-                "dev",
-                h,
-                "nodad",
-            ],
-        )?;
+        if online {
+            cmd(
+                "ip",
+                &["addr", "add", &format!("{}/30", self.gateway), "dev", h],
+            )?;
+            cmd(
+                "ip",
+                &[
+                    "-6",
+                    "addr",
+                    "add",
+                    &format!("{}/126", self.router),
+                    "dev",
+                    h,
+                    "nodad",
+                ],
+            )?;
+        }
         cmd("ip", &["link", "set", h, "up"])?;
-        if !vm {
+        if !vm && online {
             for args in [
                 vec!["link", "set", "lo", "up"],
                 vec!["link", "set", "eth0", "up"],
@@ -199,7 +207,7 @@ mod tests {
                 "net.ipv6.conf.all.forwarding=1",
             ],
         )?;
-        a.setup(false, 0)?;
+        a.setup(false, 0, true)?;
         cmd("ip", &["netns", "add", "upstream"])?;
         cmd(
             "ip",

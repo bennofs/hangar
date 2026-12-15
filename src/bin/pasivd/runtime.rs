@@ -459,12 +459,14 @@ fn vm(st: &Store, o: &Object, a: &Address, restore: bool) -> Result<()> {
             format!("boot={}", o.cpus),
             "--balloon".into(),
             "size=0,deflate_on_oom=on,free_page_reporting=on".into(),
-            "--net".into(),
-            format!("tap={},mac=06:00:00:00:00:02", a.host),
             "--vsock".into(),
             "cid=3,socket=/io/vsock".into(),
             "--disk".into(),
             "path=/disk,image_type=raw,sparse=on".into(),
+        ]);
+        args.extend([
+            "--net".into(),
+            format!("tap={},mac=06:00:00:00:00:02", a.host),
         ]);
         if o.borrowed.is_some() {
             args.push("path=/extra,image_type=raw,sparse=on".into())
@@ -497,7 +499,7 @@ pub fn start(st: &Store, o: &Object, restore: bool) -> Result<()> {
     fs::create_dir(&run)?;
     save(&run, "record", o)?;
     fs::create_dir(run.join("io"))?;
-    addr.setup(o.backend != Gvisor, slot)?;
+    addr.setup(o.backend != Gvisor, slot, !o.offline)?;
     if o.backend == Gvisor {
         gvisor(st, o, &addr, restore)?;
     } else {
@@ -516,7 +518,9 @@ pub fn start(st: &Store, o: &Object, restore: bool) -> Result<()> {
             sync_dir(&dir)?;
         }
         vm(st, o, &addr, restore)?;
-        wait(|| call(st, o, &Guest::Network(addr.params())))?;
+        if !o.offline {
+            wait(|| call(st, o, &Guest::Network(addr.params())))?;
+        }
     }
     if !restore {
         let mut w: Workload = load(&st.image(&o.digest).join("workload"))?;

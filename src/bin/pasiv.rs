@@ -48,6 +48,10 @@ enum Scope {
     Key {
         name: Option<String>,
     },
+    /// Permanently restrict a scope to offline instances.
+    Offline {
+        name: Option<String>,
+    },
 }
 #[derive(Subcommand)]
 enum Image {
@@ -244,6 +248,7 @@ fn run() -> Result<i32> {
             println!("{}", v["key"].as_str().context("missing key")?);
             return Ok(0);
         }
+        Cmd::Scope(Scope::Offline { name }) => c.call(Action::OfflineScope { name })?,
         Cmd::Scope(Scope::Use { name }) => {
             c.login.scope = name;
             let v = c.call(Action::Whoami)?;

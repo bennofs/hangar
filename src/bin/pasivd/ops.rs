@@ -13,12 +13,16 @@ fn idle(db: &Catalog, o: &Object) -> Result<()> {
     Ok(())
 }
 fn describe(st: &Store, name: &str, o: &Object) -> Result<Value> {
-    let addr = o.slot.map(|n| Address::new(&st.config, n)).transpose()?;
+    let addr = (!o.offline)
+        .then_some(o.slot)
+        .flatten()
+        .map(|n| Address::new(&st.config, n))
+        .transpose()?;
     Ok(json!({
         "name":name, "id":o.id, "digest":o.digest, "backend":o.backend,
         "memory_psi":pressure::recent(o.memory_psi),
         "cpus":o.cpus, "memory_mib":o.memory_mib, "memory_target_mib":o.memory_target_mib,
-        "mode":o.mode, "snapshot":o.snapshot, "running":o.slot.is_some(),
+        "mode":o.mode, "snapshot":o.snapshot, "running":o.slot.is_some(), "offline":o.offline,
         "ipv4":addr.as_ref().map(|a|&a.guest), "ipv6":addr.as_ref().map(|a|&a.ipv6),
         "raw":o.backend!=Backend::Gvisor, "exposed":o.backend!=Backend::Gvisor
     }))
@@ -107,8 +111,16 @@ fn launch(st: &Store, a: &Access, start: Start, restore: Option<&str>) -> Result
                 snapshot: None,
                 slot: None,
                 borrowed: None,
+                offline: start.offline || db.offline_scopes.contains(&a.scope),
             }
         };
+        ensure!(
+            !db.offline_scopes.contains(&a.scope) || o.offline,
+            "scope is restricted to offline instances"
+        );
+        if start.offline {
+            o.offline = true;
+        }
         let memory = start.memory_mib.unwrap_or(o.memory_mib);
         let cpus = start.cpus.unwrap_or(o.cpus);
         ensure!(
@@ -376,6 +388,7 @@ pub fn execute(st: &Store, a: &Access, action: Action) -> Result<Value> {
             name,
             memory_mib,
             cpus,
+            offline,
         } => {
             return launch(
                 st,
@@ -384,6 +397,7 @@ pub fn execute(st: &Store, a: &Access, action: Action) -> Result<Value> {
                     name: Some(name),
                     memory_mib,
                     cpus,
+                    offline,
                     ..Default::default()
                 },
                 Some(&snapshot),
@@ -402,10 +416,20 @@ pub fn execute(st: &Store, a: &Access, action: Action) -> Result<Value> {
     let mut db = st.state.lock().unwrap();
     let mut new = db.clone();
     let out = match action {
-        Action::Whoami => return Ok(json!({"scope":a.scope,"user":a.user})),
+        Action::Whoami => {
+            return Ok(json!({
+                "scope":a.scope,
+                "user":a.user,
+                "offline":db.offline_scopes.contains(&a.scope)
+            }));
+        }
         Action::CreateScope { name } => {
             new.create(a, &name)?;
             json!({"scope":name})
+        }
+        Action::OfflineScope { name } => {
+            let scope = new.restrict_offline(a, name.as_deref())?;
+            json!({"scope":scope,"offline":true})
         }
         Action::Key { name } => json!({"key":new.issue(a,name.as_deref())?}),
         Action::Join { key } => json!({"scope":new.join(a.user.as_deref(),&key)?}),

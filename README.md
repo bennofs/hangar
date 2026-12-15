@@ -109,6 +109,7 @@ through a hidden prompt or `PASIV_TOKEN`. Login stores a mode 0600 session in
 pasiv login
 pasiv image import debian:13 --name default
 pasiv launch
+pasiv start isolated --offline
 pasiv start app --memory 2G --cpus 2
 pasiv exec app
 pasiv snapshot app live --mode memory-disk
@@ -126,6 +127,17 @@ systemd. Use `--backend firecracker` or `--backend cloud-hypervisor` for
 a VM. To borrow a stopped VM's root disk, pass `--disk owner:root` to a
 second VM. The owner cannot run until the borrower stops. Mount the disk
 inside the guest. Snapshots of borrowers with a secondary disk are rejected.
+
+Pass `--offline` to `launch`, `start`, or `restore` to keep the instance's
+network interface disconnected. Offline instances have the same virtual NIC
+topology as other instances, but receive no addresses or routes and the host
+drops all traffic on their endpoint. Snapshots inherit this setting. The
+setting cannot be removed from an existing instance.
+
+`pasiv scope offline [name]` permanently restricts the active or named scope
+to offline instances. It requires an OAuth member, rejects the change while a
+networked instance is running, and marks stopped instances and snapshots
+offline. Scope API keys cannot change this policy.
 
 ### Resource limits
 
