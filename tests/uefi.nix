@@ -9,12 +9,17 @@ let
   kernel = if arm then "Image" else "bzImage";
   guest = (import ../default.nix { inherit pkgs; }).guest;
 in pkgs.runCommand "pasiv-uefi.raw" {
-  nativeBuildInputs = with pkgs; [ grub2_efi gptfdisk mtools dosfstools cpio gzip ];
+  nativeBuildInputs = with pkgs; [ grub2_efi gptfdisk mtools dosfstools cpio gzip xz kmod ];
 } ''
   mkdir tree
   cd tree
   gzip -dc ${guest}/initrd | cpio -id
   rm init
+  for mod in button evdev; do
+    modprobe -d ${pkgs.linux_6_18.modules} -S ${pkgs.linux_6_18.modDirVersion} --show-depends "$mod"
+  done | awk '$1=="insmod" { print $2 }' | while read -r path; do
+    xz -dc "$path" > "mods/$(basename "$path" .xz)"
+  done
   cat > init <<'SCRIPT'
   #!/bin/sh
   export PATH=/bin
@@ -23,6 +28,12 @@ in pkgs.runCommand "pasiv-uefi.raw" {
   mount -t sysfs sys /sys
   mount -t devtmpfs dev /dev
   for mod in /mods/*; do insmod "$mod"; done
+  # Treat a power button input event as a request to shut down.
+  for input in /sys/class/input/event*; do
+    if grep -qi 'power button' "$input/device/name"; then
+      (dd if="/dev/input/$(basename "$input")" bs=24 count=1 && poweroff -f) >/dev/null &
+    fi
+  done
   ip link set eth0 up
   udhcpc -i eth0 -s /lease
   while ! ip -6 addr show dev eth0 | grep 'scope global' | grep -qv tentative; do sleep .05; done

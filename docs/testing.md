@@ -14,6 +14,8 @@ time sudo bash tests/functional.sh "$package/bin/pasiv" "$fixture" /mnt/reflinks
 
 The suite checks OCI imports with ext4 and XFS, archive integrity, permissions, raw systemd boot, agentless UEFI networking, TCP and UDP tunnels over stdio and local listeners, VMM isolation, broker recovery, snapshots and disk attachment. The offline UEFI guest obtains an IPv4 lease and an IPv6 address without default routes. The test probes it from its router namespace and through the broker. Managed guests exercise offline TCP and UDP tunnels, IPv6 neighbor discovery, and default route removal and restoration.
 
+The shutdown checks verify that a SIGTERM handler persists a final write, systemd starts its poweroff target and an agentless guest responds to the ACPI power button. They also cover a timed-out stop, immediate poweroff during a pending stop and cross-scope denials.
+
 The harness runs OCI, systemd and UEFI checks concurrently against one broker. Each backend uses distinct VM and snapshot names. Workers finish before the parent changes scope policy or restarts the broker. The attachment test reboots the restored disks and verifies persistent writes and loss of tmpfs state on both backends. Run the timing check without other builds or VM suites competing for the host.
 
 ## Separate integration checks

@@ -104,7 +104,15 @@ pub enum Op {
     Start {
         vm: String,
     },
+    /// Request a graceful shutdown and wait for the VM to exit
     Stop {
+        vm: String,
+        /// Seconds to wait before returning an error without forcing power off
+        #[arg(long, default_value = "60")]
+        timeout: std::num::NonZeroU16,
+    },
+    /// Immediately power off a VM without flushing guest writes
+    Kill {
         vm: String,
     },
     Delete {

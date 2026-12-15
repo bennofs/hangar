@@ -19,6 +19,20 @@ in pkgs.runCommand "pasiv-systemd-fixture.${if raw then "raw" else "tar"}" {
   ''}
   ln -s ${pkgs.systemd}/lib/systemd/systemd fs/usr/lib/systemd/systemd
   echo ID=pasiv-fixture > fs/etc/os-release
+  # The minimal fixture has no distribution shutdown units.
+  cat > fs/etc/systemd/system/poweroff.target <<'UNIT'
+  [Unit]
+  DefaultDependencies=no
+  Requires=poweroff.service
+  UNIT
+  cat > fs/etc/systemd/system/poweroff.service <<'UNIT'
+  [Unit]
+  DefaultDependencies=no
+  [Service]
+  Type=oneshot
+  ExecStart=/bin/busybox touch /poweroff-requested
+  ExecStart=/bin/busybox poweroff -f
+  UNIT
   cat > fs/etc/systemd/system/default.target <<'UNIT'
   [Unit]
   Description=Fixture

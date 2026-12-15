@@ -465,7 +465,8 @@ impl Server {
             Op::Trim { vm }
             | Op::Inspect { vm }
             | Op::Start { vm }
-            | Op::Stop { vm }
+            | Op::Stop { vm, .. }
+            | Op::Kill { vm }
             | Op::Delete { vm }
             | Op::Network { vm, .. }
             | Op::Attach { vm, .. }
@@ -512,8 +513,33 @@ impl Server {
                 self.start(&mut v, None, true)?;
                 json!(v.id)
             }
-            Op::Stop { .. } => {
-                self.stop(&mut v)?;
+            Op::Stop { timeout, .. } if v.running => {
+                let watch = v.watch.as_ref().context("missing VMM watch")?;
+                let request = runtime::request_poweroff(&v, watch);
+                // An exit racing the request is already a successful stop.
+                if let Err(e) = &request
+                    && !watch.wait_exit(Duration::ZERO)?
+                {
+                    bail!("cannot request shutdown: {e:#}. Use pasiv kill for immediate poweroff");
+                }
+                // Do not block kill, inspect, or the exit monitor during shutdown.
+                drop(guard);
+                ensure!(
+                    watch.wait_exit(Duration::from_secs(timeout.get().into()))?,
+                    "shutdown timed out. Use pasiv kill for immediate poweroff"
+                );
+                let _guard = self.lock(vec![id.clone()]);
+                // The monitor or a concurrent kill may already have cleaned up
+                // this VM. Never touch a subsequent boot with the same ID.
+                if let Some(mut live) = self.read(|c| Ok(c.vms.get(&id).cloned()))?
+                    && live.watch.as_ref().is_some_and(|w| Arc::ptr_eq(w, watch))
+                {
+                    self.finish_stop(&mut live)?;
+                }
+                Value::Null
+            }
+            Op::Kill { .. } | Op::Stop { .. } => {
+                self.finish_stop(&mut v)?;
                 Value::Null
             }
             Op::Delete { .. } => {
@@ -690,6 +716,7 @@ impl Server {
             if let Some(mut live) = self.read(|c| Ok(c.vms.get(&v.id).cloned()))?
                 && live.running
                 && !live.detached
+                && !live.watch.as_ref().is_some_and(|w| w.powering_off())
             {
                 let _ = runtime::guest(&live, Guest::Sync);
                 self.guest_exit(&mut live)?;
@@ -791,12 +818,6 @@ impl Server {
             return Err(e.context("guest reboot failed"));
         }
         Ok(())
-    }
-    fn stop(&self, v: &mut Vm) -> Result<()> {
-        if v.running && !v.uefi {
-            let _ = runtime::guest(v, Guest::Sync);
-        }
-        self.finish_stop(v)
     }
     fn finish_stop(&self, v: &mut Vm) -> Result<()> {
         runtime::stop(v)?;

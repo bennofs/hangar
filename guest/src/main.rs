@@ -312,6 +312,10 @@ fn serve(s: UnixStream) -> Result<()> {
             routes(gateways)?;
             0
         }
+        Guest::Poweroff => {
+            poweroff()?;
+            0
+        }
         Guest::Sync => {
             unsafe { libc::sync() };
             0
@@ -359,6 +363,48 @@ fn serve(s: UnixStream) -> Result<()> {
     };
     send(&s, &Frame::Exit(code))
 }
+fn poweroff() -> Result<()> {
+    if std::process::id() != 1 {
+        // The agent forks only when systemd takes over PID 1. Ask it to
+        // start poweroff.target so units can run their normal stop jobs.
+        // Use systemd's glibc SIGRTMIN (34), not the static agent's
+        // musl SIGRTMIN (35), which would request a reboot instead.
+        const SYSTEMD_POWEROFF: i32 = 34 + 4;
+        unsafe { cvt(libc::kill(1, SYSTEMD_POWEROFF))? };
+        return Ok(());
+    }
+
+    // As init we own all guest processes. Allow termination handlers to
+    // finish before syncing, ignoring unreaped zombies and kernel threads.
+    unsafe { libc::kill(-1, libc::SIGTERM) };
+    let start = std::time::Instant::now();
+    while start.elapsed() < Duration::from_secs(5) && user_tasks_running()? {
+        thread::sleep(Duration::from_millis(25));
+    }
+    unsafe {
+        libc::kill(-1, libc::SIGKILL);
+        libc::sync();
+        cvt(libc::reboot(libc::RB_POWER_OFF))?;
+    }
+    Ok(())
+}
+
+fn user_tasks_running() -> Result<bool> {
+    for entry in fs::read_dir("/proc")? {
+        let entry = entry?;
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .parse::<u32>()
+            .is_ok_and(|pid| pid > 1)
+            && fs::read_link(entry.path().join("exe")).is_ok()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 // BusyBox sends SIGTERM for reboot and SIGUSR2 for poweroff.
 extern "C" fn shutdown(signal: libc::c_int) {
     unsafe {

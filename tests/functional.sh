@@ -65,7 +65,7 @@ cleanup() {
   join_jobs
   if (( status != 0 )); then tail -30 "$PASIV_RUN/log" >&2; fi
   if [[ -f $PASIV_ROOT/catalog ]]; then
-    for vm in $(p list | jq -r '.[].id'); do p stop "$vm"; done
+    for vm in $(p list | jq -r '.[].id'); do p kill "$vm"; done
   fi
   kill "$broker"
   wait "$broker"
@@ -158,6 +158,10 @@ check_manager() {
   p inspect "$manager" | jq -e --argjson n "$size" '.disk_capacity_bytes == $n' >/dev/null
   p exec "$manager" /bin/busybox cat /proc/1/comm | grep -qx systemd
   eventually p exec "$manager" /bin/busybox test -e /run/started
+  p stop "$manager" --timeout 10
+  vm_stopped "$manager"
+  p start "$manager"
+  p exec "$manager" /bin/busybox test -e /poweroff-requested
   check_guest_reboot "$manager" -f
   eventually p exec "$manager" /bin/busybox test -e /run/started
   check_guest_exit "$manager" /bin/busybox poweroff -f
@@ -205,7 +209,8 @@ recover_firmware() {
   deny p trim firmware
   deny p snapshot create firmware unsupported
   deny p fork firmware unsupported --disk
-  p stop firmware
+  p stop firmware --timeout 10
+  vm_stopped firmware
   deny systemctl is-active --quiet "pasiv-dhcp-$id.service"
 }
 
@@ -221,7 +226,8 @@ restart_firmware() {
   grep -F "$addr/30" "$tmp/routes"
   grep '^default via 10\.' "$tmp/routes"
   grep '^default via fe80:' "$tmp/routes"
-  p stop firmware
+  p kill firmware
+  vm_stopped firmware
   p delete firmware
   deny systemctl is-active --quiet "pasiv-dhcp-$id.service"
 }
@@ -236,14 +242,32 @@ check_initrd() {
   p delete debug
   p image delete blank
 
-  p run debug --backend cloud-hypervisor --image base --initrd -d
+  p run debug --backend cloud-hypervisor --image base --initrd -- sleep 60 </dev/null 2>"$tmp/debug.log" &
+  local foreground=$!
+  eventually p exec debug test -x /init 2>/dev/null
   p exec debug sh -ec '
     if grep -q /dev/vda /proc/mounts; then exit 1; fi
     mount -t ext4 /dev/vda /mnt
     test -x /mnt/bin/sh
     umount /mnt
   '
-  p stop debug
+  section "Graceful shutdown timeout and immediate poweroff"
+  # The foreground sleep exits on SIGTERM, but this application needs longer.
+  # The foreground session ending must not force the rest of the VM off.
+  p exec debug sh -c 'trap "touch /run/requested" TERM; touch /run/ready; while :; do sleep .1; done' >/dev/null 2>&1 &
+  local blocker=$!
+  eventually p exec debug test -e /run/ready
+  deny p stop debug --timeout 1
+  wait "$foreground" || :
+  p exec debug test -e /run/requested
+  p exec debug rm /run/requested
+  p stop debug &
+  local pending=$!
+  eventually p exec debug test -e /run/requested
+  p kill debug
+  wait "$pending"
+  wait "$blocker" || :
+  vm_stopped debug
   p start debug
   p exec debug test -x /init
   p stop debug
@@ -268,6 +292,8 @@ start_backend() {
   test "$(stat -c %u "/proc/$pid")" -ne 0
   test ! -e "/proc/$pid/root/etc/shadow"
   deny p --scope team inspect "$id"
+  deny p --scope team stop "$id"
+  deny p --scope team kill "$id"
   deny p attach "$original" "$original"
   addr6=$(p inspect "$original" | jq -r '.addresses[2]')
   p exec "$original" busybox ip -6 addr show dev eth0 | grep -F "$addr6/64"
@@ -385,11 +411,18 @@ prepare_attachment() {
   local restored=$2 save=save-$1
   p inspect "$restored" | jq -e '.effective_online==true' >/dev/null
   p snapshot delete "$save"
+  # A forced power cut would skip the application's final write.
+  p exec "$restored" sh -c 'trap "echo saved >/shutdown; exit 0" TERM; touch /run/ready; sleep 60' >/dev/null 2>&1 &
+  local writer=$!
+  eventually p exec "$restored" busybox test -e /run/ready
   p stop "$restored"
+  wait "$writer" || :
+  vm_stopped "$restored"
 }
 
 # The attachment boots also exercise persistent restarts after snapshot deletion.
 check_reboot() {
+  p exec "$1" cat /shutdown | grep -qx saved
   p exec "$1" cat /state | grep -qx changed
   deny p exec "$1" cat /run/volatile
 }

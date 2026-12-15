@@ -21,6 +21,7 @@ pub enum Guest {
     Identity(String, [String; 4], bool),
     Routes(Option<[String; 2]>),
     Sync,
+    Poweroff,
     Metrics,
     Systemd,
 }

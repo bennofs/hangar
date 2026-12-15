@@ -77,7 +77,7 @@ pasiv inspect vm
 
 Use a whole raw disk for the host architecture with an EFI system partition, a fallback bootloader (`EFI/BOOT/BOOTX64.EFI` on x86-64 or `EFI/BOOT/BOOTAA64.EFI` on AArch64) and VirtIO block and network drivers. Pasiv provides read-only Cloud Hypervisor firmware. There is no persistent EFI variable store, virtual TPM, installer or graphical console.
 
-`--uefi` selects Cloud Hypervisor and detached operation. The VM keeps this mode across restarts. Success means the hypervisor started, with no check that the guest OS booted. Use fixed RAM. Workload commands, `--systemd`, `-t`, exec, trim, resize, ballooning, snapshots and forks are unavailable. Host metrics remain available. **Stop powers off the VM immediately.** Shut down the OS first to flush writes.
+`--uefi` selects Cloud Hypervisor and detached operation. The VM keeps this mode across restarts. Success means the hypervisor started, with no check that the guest OS booted. Use fixed RAM. Workload commands, `--systemd`, `-t`, exec, trim, resize, ballooning, snapshots and forks are unavailable. Host metrics remain available. Configure the guest OS to shut down when it receives an ACPI power button event for `pasiv stop` to work.
 
 Each VM has a private IPv6 /64 shown as `ipv6_prefix` in inspect. Managed Linux guests use the fixed address at `addresses[2]`. For each UEFI guest, a `pasivd` worker in its router namespace leases `addresses[0]` over DHCPv4 for two minutes and advertises the IPv6 prefix for SLAAC. Their `addresses[2]` is null because the OS chooses the interface identifier and may use privacy addresses. Pasiv permits outgoing IPv6 sources within that VM's prefix. DNS servers are 1.1.1.1 and 2606:4700:4700::1111. Address configuration stays local to the VM while offline. The host still blocks external traffic in offline mode.
 
@@ -111,6 +111,21 @@ The `fs` field in `image list` shows the selected filesystem, or null for a raw 
 - Local single-platform OCI archives are always uploaded. Both paths verify and extract offline. Add `--digest sha256:…` to require an expected manifest. Export writes the original archive to a new file. Private sharing uses `image share IMAGE SCOPE`. Each image remains addressable by ID or digest when its name is reassigned.
 - Human members of the owning scope can run `pasiv image delete IMAGE` with a name, ID, or digest. Use the ID from `pasiv image list` if multiple owned images match. Deletion removes the stored image and clears any scope or public defaults pointing to it. Scopes without a default fall back to the public default if one exists. Existing VMs and snapshots keep their own disks.
 - `scope join` reads PASIV_INVITE for an OIDC member joining a shared scope. `key list` shows key fingerprints for `key revoke`. Issued keys can operate workloads, including deleting stopped VMs in their own scope.
+
+## Shutting down a VM
+
+```sh
+pasiv stop worker
+pasiv stop desktop --timeout 120
+```
+
+`stop` requests an orderly shutdown and waits up to 60 seconds by default. It returns an error on timeout. The guest may still finish shutting down. Check `pasiv inspect NAME` for its current state.
+
+- Managed Linux guests with Pasiv as PID 1 send SIGTERM to applications, allow up to five seconds for them to exit, terminate remaining processes, sync filesystems and power off.
+- With `--systemd`, Pasiv asks systemd to start `poweroff.target`. The guest controls service shutdown and timeouts.
+- With `--uefi`, Pasiv presses the virtual power button. A guest that ignores it or requires confirmation may stay running.
+
+**`pasiv kill NAME` cuts power immediately**, even while another client waits for `stop`. It skips guest shutdown and sync, so unsaved data can be lost. Both commands keep the VM and its disk for `pasiv start NAME`.
 
 ## Running VMs
 

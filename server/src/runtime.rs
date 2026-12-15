@@ -5,6 +5,7 @@ use std::os::{
     fd::{AsRawFd, FromRawFd},
     unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt},
 };
+use std::sync::atomic::{AtomicBool, Ordering};
 pub fn clone_file(src: &Path, dst: &Path, mode: u32) -> Result<()> {
     let input = File::options()
         .read(true)
@@ -172,9 +173,33 @@ pub fn guest(v: &Vm, msg: Guest) -> Result<String> {
 }
 pub struct Watch {
     pub pidfd: File,
+    powering_off: AtomicBool,
     reboot: Option<std::os::unix::net::UnixListener>,
 }
 impl Watch {
+    pub fn powering_off(&self) -> bool {
+        self.powering_off.load(Ordering::Relaxed)
+    }
+    pub fn wait_exit(&self, timeout: Duration) -> Result<bool> {
+        let mut fd = libc::pollfd {
+            fd: self.pidfd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let start = Instant::now();
+        loop {
+            let remaining = timeout.saturating_sub(start.elapsed());
+            let n = unsafe { libc::poll(&mut fd, 1, remaining.as_millis() as i32) };
+            if n >= 0 {
+                ensure!(fd.revents & libc::POLLNVAL == 0, "invalid VMM watch");
+                return Ok(n > 0);
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() != std::io::ErrorKind::Interrupted {
+                return Err(err.into());
+            }
+        }
+    }
     pub fn reboot_requested(&self) -> bool {
         self.reboot.as_ref().is_some_and(|s| s.accept().is_ok())
     }
@@ -202,7 +227,14 @@ fn watch(v: &mut Vm, pid: u32) -> Result<()> {
         fs::rename(path, v.dir().join("jail/io/vsock_1025"))?;
         Some(listener)
     };
-    v.watch = Some(Watch { pidfd, reboot }.into());
+    v.watch = Some(
+        Watch {
+            pidfd,
+            reboot,
+            powering_off: AtomicBool::new(false),
+        }
+        .into(),
+    );
     Ok(())
 }
 pub fn recover(v: &mut Vm) -> Result<()> {
@@ -223,6 +255,22 @@ fn ensure_running(v: &Vm) -> Result<()> {
         _ => bail!("unexpected VMM state"),
     }
 }
+// Keep the agent stream open until exit. A guest may power off before
+// replying, so only the VMM pidfd establishes that shutdown completed.
+pub fn request_poweroff(v: &Vm, watch: &Watch) -> Result<Option<UnixStream>> {
+    verify(v)?;
+    if v.uefi {
+        api(v, "PUT", "/api/v1/vm.power-button", Value::Null)?;
+        Ok(None)
+    } else {
+        let stream = stream(v, &Guest::Poweroff)?;
+        // Foreground relay cleanup also holds the VM lease. Once the guest
+        // owns shutdown, the foreground process exiting must not cut it short.
+        watch.powering_off.store(true, Ordering::Relaxed);
+        Ok(Some(stream))
+    }
+}
+
 pub fn stop(v: &Vm) -> Result<()> {
     if pid(v)? != 0 {
         run(Command::new("systemctl").args(["stop", &v.unit()]))?;
@@ -274,8 +322,7 @@ pub fn boot(v: &mut Vm, state: Option<&Path>, online: bool) -> Result<()> {
         "UMask=0077",
         "LimitNOFILE=4096",
         "TimeoutStopSec=2s",
-        // The VMM is namespace PID 1. Sync the guest in the service before
-        // terminating the unit, since PID 1 can ignore the default SIGTERM.
+        // Forced poweroff must work even when namespace PID 1 ignores SIGTERM.
         "KillMode=control-group",
         "KillSignal=SIGKILL",
         "SuccessExitStatus=SIGKILL",
