@@ -15,7 +15,7 @@ in pkgs.runCommand "pasiv-uefi.raw" {
   cd tree
   gzip -dc ${guest}/initrd | cpio -id
   rm init
-  for mod in button evdev; do
+  for mod in button evdev efivarfs; do
     modprobe -d ${pkgs.linux_6_18.modules} -S ${pkgs.linux_6_18.modDirVersion} --show-depends "$mod"
   done | awk '$1=="insmod" { print $2 }' | while read -r path; do
     xz -dc "$path" > "mods/$(basename "$path" .xz)"
@@ -38,6 +38,24 @@ in pkgs.runCommand "pasiv-uefi.raw" {
   udhcpc -i eth0 -s /lease
   while ! ip -6 addr show dev eth0 | grep 'scope global' | grep -qv tentative; do sleep .05; done
   { ip addr show dev eth0; ip route; ip -6 route; } >/www/index.html
+  mount -t efivarfs efivarfs /sys/firmware/efi/efivars
+  {
+    for var in SecureBoot SetupMode; do
+      value=$(od -An -tu1 /sys/firmware/efi/efivars/"$var"-* | awk '{print $5}')
+      echo "$var $value"
+    done
+    if [ -c /dev/tpm0 ]; then
+      echo "TPM $(cat /sys/class/tpm/tpm0/tpm_version_major)"
+      echo "PCR0 $(cat /sys/class/tpm/tpm0/pcr-sha256/0)"
+      # TPM2_ReadClock returns the persistent reset counter at byte 26.
+      exec 3<>/dev/tpm0
+      printf '\200\001\000\000\000\012\000\000\001\201' >/command
+      cat /command >&3
+      dd bs=4096 count=1 <&3 >/clock 2>/dev/null
+      exec 3>&-
+      echo "resets $(od -An -tx1 -j26 -N4 /clock | tr -d ' ')"
+    fi
+  } >>/www/index.html
   exec httpd -f -h /www
   SCRIPT
   cat > lease <<'SCRIPT'

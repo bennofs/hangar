@@ -1,5 +1,6 @@
 //! Operations on a single locked VM. All host paths are derived from broker IDs.
 use super::*;
+mod tpm;
 use std::io::BufRead;
 use std::os::{
     fd::{AsRawFd, FromRawFd},
@@ -25,10 +26,10 @@ pub fn clone_file(src: &Path, dst: &Path, mode: u32) -> Result<()> {
     Ok(())
 }
 fn pid(v: &Vm) -> Result<u32> {
-    Ok(
-        run(Command::new("systemctl").args(["show", "--value", "-p", "MainPID", &v.unit()]))?
-            .parse()?,
-    )
+    unit_pid(&v.unit())
+}
+fn unit_pid(unit: &str) -> Result<u32> {
+    Ok(run(Command::new("systemctl").args(["show", "--value", "-p", "MainPID", unit]))?.parse()?)
 }
 fn same(a: &Path, b: &Path) -> Result<bool> {
     let x = a.metadata()?;
@@ -41,12 +42,11 @@ fn binary(v: &Vm) -> Result<PathBuf> {
         .find(|p| p.is_file())
         .context("missing VMM")
 }
-pub fn verify(v: &Vm) -> Result<PathBuf> {
-    let p = PathBuf::from(format!("/proc/{}", pid(v)?));
+fn verify_process(p: &Path, uid: u32, jail: &Path, exe: &Path) -> Result<()> {
     ensure!(
-        (61184..=65519).contains(&v.uid)
-            && same(&p.join("root"), &v.dir().join("jail"))?
-            && same(&p.join("exe"), &binary(v)?)?,
+        (61184..=65519).contains(&uid)
+            && same(&p.join("root"), jail)?
+            && same(&p.join("exe"), exe)?,
         "invalid identity or root"
     );
     for ns in ["mnt", "net", "ipc", "pid"] {
@@ -55,10 +55,6 @@ pub fn verify(v: &Vm) -> Result<PathBuf> {
             "shared namespace"
         )
     }
-    ensure!(
-        same(&p.join("ns/net"), &Path::new("/run/netns").join(v.iface()))?,
-        "unexpected network namespace"
-    );
     for task in fs::read_dir(p.join("task"))? {
         let status = fs::read_to_string(task?.path().join("status"))?;
         let fields: BTreeMap<_, _> = status
@@ -69,7 +65,7 @@ pub fn verify(v: &Vm) -> Result<PathBuf> {
         ensure!(
             fields["Uid"]
                 .split_whitespace()
-                .all(|u| u == v.uid.to_string())
+                .all(|u| u == uid.to_string())
                 && fields["NoNewPrivs"] == "1"
                 && fields["Seccomp"] == "2",
             "invalid jail"
@@ -81,6 +77,15 @@ pub fn verify(v: &Vm) -> Result<PathBuf> {
             );
         }
     }
+    Ok(())
+}
+pub fn verify(v: &Vm) -> Result<PathBuf> {
+    let p = PathBuf::from(format!("/proc/{}", pid(v)?));
+    verify_process(&p, v.uid, &v.dir().join("jail"), &binary(v)?)?;
+    ensure!(
+        same(&p.join("ns/net"), &Path::new("/run/netns").join(v.iface()))?,
+        "unexpected network namespace"
+    );
     let dev = p.join("root/dev");
     for f in ["kvm", "net/tun"] {
         ensure!(
@@ -240,6 +245,9 @@ fn watch(v: &mut Vm, pid: u32) -> Result<()> {
 pub fn recover(v: &mut Vm) -> Result<()> {
     watch(v, pid(v)?)?;
     verify(v)?;
+    if v.tpm {
+        tpm::verify(v)?;
+    }
     ensure_running(v)
 }
 fn ensure_running(v: &Vm) -> Result<()> {
@@ -276,6 +284,10 @@ pub fn stop(v: &Vm) -> Result<()> {
         run(Command::new("systemctl").args(["stop", &v.unit()]))?;
     }
     ensure!(pid(v)? == 0, "VMM still running");
+    // A broker crash during start can precede recording the TPM flag.
+    if v.tpm || v.dir().join("tpm-jail").try_exists()? {
+        tpm::stop(v)?;
+    }
     network::remove(v)
 }
 pub fn boot(v: &mut Vm, state: Option<&Path>, online: bool) -> Result<()> {
@@ -334,6 +346,15 @@ pub fn boot(v: &mut Vm, state: Option<&Path>, online: bool) -> Result<()> {
     if !v.detached && env::var_os("PASIV_SYSTEMD").is_some() {
         property("BindsTo=pasiv.service");
         property("After=pasiv.service");
+    }
+    if v.tpm {
+        tpm::start(v)?;
+        property(&format!("BindsTo={}", tpm::unit(v)));
+        property(&format!("After={}", tpm::unit(v)));
+        property(&format!(
+            "BindReadOnlyPaths={}/tpm-jail/io:/tpm",
+            v.dir().display()
+        ));
     }
     property(&format!("RootDirectory={}", jail.display()));
     property(&format!("NetworkNamespacePath=/run/netns/{}", v.iface()));
@@ -394,6 +415,9 @@ pub fn boot(v: &mut Vm, state: Option<&Path>, online: bool) -> Result<()> {
     verify(v)?;
     for d in disks.iter().chain([&jail.join("save")]) {
         std::os::unix::fs::chown(d, Some(v.uid), Some(v.uid))?;
+    }
+    if v.tpm {
+        tpm::verify(v)?;
     }
     network::tap(v, online)?;
     if state.is_some() {
@@ -510,6 +534,9 @@ fn configure(v: &Vm, count: usize) -> Result<()> {
         });
         if v.uefi {
             config["payload"] = json!({"firmware":"/firmware"});
+            if v.tpm {
+                config["tpm"] = json!({"socket":"/tpm/control"});
+            }
         } else {
             config["payload"] = json!({"kernel":"/kernel","initramfs":"/initrd","cmdline":cmdline});
             config["vsock"] = json!({"cid":3,"socket":"/io/vsock"});

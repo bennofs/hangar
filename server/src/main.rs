@@ -58,6 +58,8 @@ struct Vm {
     #[serde(default)]
     uefi: bool,
     #[serde(default)]
+    tpm: bool,
+    #[serde(default)]
     initrd: bool,
     backend: Backend,
     cpus: u16,
@@ -81,6 +83,7 @@ struct Vm {
 impl Vm {
     fn mark_stopped(&mut self) {
         self.running = false;
+        self.tpm = false;
         self.watch = None;
         self.uid = 0;
     }

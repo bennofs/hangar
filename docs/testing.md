@@ -12,7 +12,7 @@ efi=$(nix-build tests/uefi.nix --no-out-link)
 time sudo bash tests/functional.sh "$package/bin/pasiv" "$fixture" /mnt/reflinks "$raw" "$efi"
 ```
 
-The suite checks OCI imports with ext4 and XFS, sparse raw exports, blank disks, initrd tools, disk snapshots as images, permissions, raw systemd boot, agentless UEFI networking, TCP and UDP tunnels over stdio and local listeners, VMM isolation, broker recovery, snapshots and disk attachment. The offline UEFI guest obtains an IPv4 lease and an IPv6 address without default routes. The test probes it from its router namespace and through the broker. Managed guests exercise offline TCP and UDP tunnels, IPv6 neighbor discovery, and default route removal and restoration.
+The suite checks OCI imports with ext4 and XFS, sparse raw exports, blank disks, initrd tools, disk snapshots as images, permissions, raw systemd boot, agentless UEFI networking, TCP and UDP tunnels over stdio and local listeners, VMM isolation, broker recovery, snapshots and disk attachment. The UEFI fixture checks Secure Boot variables, TPM 2.0 measurements on x86-64 and the persistent reset counter. The harness verifies the TPM sandbox, recovery and an explicit start without the device. The offline UEFI guest obtains an IPv4 lease and an IPv6 address without default routes. The test probes it from its router namespace and through the broker. Managed guests exercise offline TCP and UDP tunnels, IPv6 neighbor discovery, and default route removal and restoration.
 
 The shutdown checks verify that a SIGTERM handler persists a final write, systemd starts its poweroff target and an agentless guest responds to the ACPI power button. They also cover a timed-out stop, immediate poweroff during a pending stop and cross-scope denials.
 

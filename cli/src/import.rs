@@ -178,6 +178,7 @@ pub fn run_import(q: Request) -> Result<()> {
         blank: Some(size.unwrap_or(1 << 40)),
         initrd: true,
         uefi: false,
+        tpm: false,
         backend: Backend::Firecracker,
         cpus: 1,
         memory: 512,

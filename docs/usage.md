@@ -79,7 +79,11 @@ pasiv run vm --image appliance --uefi --cpus 2 --memory 4096
 pasiv inspect vm
 ```
 
-Use a whole raw disk for the host architecture with an EFI system partition, a fallback bootloader (`EFI/BOOT/BOOTX64.EFI` on x86-64 or `EFI/BOOT/BOOTAA64.EFI` on AArch64) and VirtIO block and network drivers. Pasiv provides read-only Cloud Hypervisor firmware. There is no persistent EFI variable store, virtual TPM, installer or graphical console.
+Use a whole raw disk for the host architecture with an EFI system partition, a fallback bootloader (`EFI/BOOT/BOOTX64.EFI` on x86-64 or `EFI/BOOT/BOOTAA64.EFI` on AArch64) and VirtIO block and network drivers. Pasiv provides read-only Cloud Hypervisor firmware with Secure Boot support. It boots in Setup Mode without enrolled keys, so it accepts unsigned bootloaders. EFI variables do not persist across power cycles. Pasiv does not provide an installer or graphical console.
+
+Add `--tpm` to each `run` or `start` that needs a software TPM 2.0. For example, use `pasiv run vm --image appliance --uefi --tpm` and later `pasiv start vm --tpm`. A guest reboot keeps the current setting. Starting without the flag leaves the TPM disconnected. Keep the flag on if the guest needs its TPM to unlock the disk.
+
+Each TPM runs in a separate sandbox. Its state lives outside the guest disk, survives stops and is removed when you delete the VM. Disk snapshots exclude TPM state. The host can read this state. Protect it along with the disk when backing up the host.
 
 `--uefi` selects Cloud Hypervisor and detached operation. The VM keeps this mode across restarts. Success means the hypervisor started, with no check that the guest OS booted. Use fixed RAM. Workload commands, `--systemd`, `-t`, exec, trim, resize, ballooning, live snapshots and forks are unavailable. Host metrics remain available. Configure the guest OS to shut down when it receives an ACPI power button event for `pasiv stop` to work.
 

@@ -292,6 +292,7 @@ impl Server {
             blank,
             backend,
             uefi,
+            tpm,
             initrd,
             cpus,
             memory,
@@ -306,6 +307,7 @@ impl Server {
         else {
             unreachable!()
         };
+        ensure!(!*tpm || *uefi, "--tpm requires --uefi");
         const MAX_MIB: u64 = 1 << 20;
         const SLOT_MIB: u64 = 128;
         let max = match max_memory {
@@ -380,6 +382,7 @@ impl Server {
             digest,
             backend: *backend,
             uefi: *uefi,
+            tpm: *tpm,
             initrd: *initrd,
             cpus: *cpus,
             memory: *memory,
@@ -403,7 +406,7 @@ impl Server {
         let reference = match &q.op {
             Op::Trim { vm }
             | Op::Inspect { vm }
-            | Op::Start { vm }
+            | Op::Start { vm, .. }
             | Op::Stop { vm, .. }
             | Op::Kill { vm }
             | Op::Delete { vm }
@@ -447,8 +450,10 @@ impl Server {
             }
             Op::Inspect { .. } => self.read(|c| inspect(&v, c))?,
             Op::Metrics { .. } => metrics::sample(Some(&v))?,
-            Op::Start { .. } => {
+            Op::Start { tpm, .. } => {
                 ensure!(!v.running, "already running");
+                ensure!(!*tpm || v.uefi, "--tpm requires a UEFI VM");
+                v.tpm = *tpm;
                 self.read(|c| c.free(&id))?;
                 self.start(&mut v, None, true)?;
                 json!(v.id)

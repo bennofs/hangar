@@ -59,6 +59,10 @@ pub enum Op {
         #[arg(long)]
         #[serde(default)]
         uefi: bool,
+        /// Give this UEFI VM a private, persistent software TPM 2.0
+        #[arg(long, requires = "uefi")]
+        #[serde(default)]
+        tpm: bool,
         /// Run a BusyBox shell or command in the initrd with the image disk unmounted
         #[arg(long, conflicts_with_all = ["uefi", "systemd"])]
         #[serde(default)]
@@ -105,6 +109,10 @@ pub enum Op {
     },
     Start {
         vm: String,
+        /// Attach this UEFI VM's software TPM 2.0 for this boot
+        #[arg(long)]
+        #[serde(default)]
+        tpm: bool,
     },
     /// Request a graceful shutdown and wait for the VM to exit
     Stop {
