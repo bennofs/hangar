@@ -181,7 +181,18 @@ check_export() {
   cmp "$raw" "$tmp/export.raw"
 }
 
-check_tpm() {
+check_firmware_devices() {
+  local id=$1
+  grep -Fx 'SecureBoot 0' "$tmp/routes"
+  grep -Fx 'SetupMode 1' "$tmp/routes"
+  if [[ $(uname -m) != x86_64 ]]; then
+    deny grep '^TPM ' "$tmp/routes"
+    return
+  fi
+  check_windows_devices "$id"
+}
+
+check_windows_devices() {
   local id=$1 pid vmm ns
   pid=$(systemctl show -p MainPID --value "pasiv-tpm-$id.service")
   vmm=$(systemctl show -p MainPID --value "pasiv-$id.service")
@@ -201,12 +212,10 @@ check_tpm() {
   test "$PASIV_ROOT/$id/tpm-state" -ef "/proc/$pid/root/state"
   test -s "$PASIV_ROOT/$id/tpm-state"
   test "$(stat -c %a "$PASIV_ROOT/$id/tpm-state")" = 600
-  grep -Fx 'SecureBoot 0' "$tmp/routes"
-  grep -Fx 'SetupMode 1' "$tmp/routes"
+  curl -fs --unix-socket "$PASIV_ROOT/$id/jail/io/api" http://localhost/api/v1/vm.info |
+    jq -e '.config.cpus.kvm_hyperv and .config.tpm.socket == "/tpm/control"' >/dev/null
   grep -Fx 'TPM 2' "$tmp/routes"
-  if [[ $(uname -m) == x86_64 ]]; then
-    grep -E '^PCR0 [[:xdigit:]]{64}$' "$tmp/routes" | grep -vE ' 0+$'
-  fi
+  grep -E '^PCR0 [[:xdigit:]]{64}$' "$tmp/routes" | grep -vE ' 0+$'
   grep -E '^resets [[:xdigit:]]{8}$' "$tmp/routes"
 }
 
@@ -217,17 +226,24 @@ start_firmware() {
   deny p run invalid --uefi --image efi --backend firecracker
   deny p run invalid --uefi --image efi --systemd
   deny p run invalid --uefi --image efi -- /bin/sh
-  deny p run invalid --tpm --image efi
+  deny p run invalid --windows --image efi --backend firecracker
+  deny p run invalid --windows --image efi --initrd
   id=$(p run plain --uefi --image efi --offline)
-  p inspect plain | jq -e '.running and (.tpm | not)' >/dev/null
+  p inspect plain | jq -e '.running and (.windows | not)' >/dev/null
   test ! -e "$PASIV_ROOT/$id/tpm-state"
   deny systemctl is-active --quiet "pasiv-tpm-$id.service"
   p kill plain
   p delete plain
-  id=$(p run firmware --uefi --tpm --image efi --offline)
+  if [[ $(uname -m) == x86_64 ]]; then
+    id=$(p run firmware --windows --image efi --offline --cpus 1 --memory 512MiB)
+    p inspect firmware | jq -e '.windows and .cpus == 1 and .memory == 512' >/dev/null
+  else
+    deny p run invalid --windows --image efi
+    id=$(p run firmware --uefi --image efi --offline)
+  fi
   ns=pv${id:0:12}
   info=$(p inspect firmware)
-  jq -e '.uefi and .tpm and .running and .detached and (.effective_online | not) and .backend == "CloudHypervisor"' <<<"$info" >/dev/null
+  jq -e '.uefi and .running and .detached and (.effective_online | not) and .backend == "CloudHypervisor"' <<<"$info" >/dev/null
   addr=$(jq -r '.addresses[0]' <<<"$info")
   prefix=$(jq -r .ipv6_prefix <<<"$info")
   # The guest can reach its local router without a default route.
@@ -235,10 +251,12 @@ start_firmware() {
   grep -F "$addr/30" "$tmp/routes"
   grep -F "${prefix%::/64}:" "$tmp/routes" | grep '/64 scope global'
   deny grep '^default' "$tmp/routes"
-  check_tpm "$id"
   deny grep -Fx prior-boot "$tmp/routes"
-  grep '^resets ' "$tmp/routes" >"$PASIV_RUN/tpm-resets"
-  systemctl show -p MainPID --value "pasiv-tpm-$id.service" >"$PASIV_RUN/tpm-pid"
+  check_firmware_devices "$id"
+  if [[ $(uname -m) == x86_64 ]]; then
+    grep '^resets ' "$tmp/routes" >"$PASIV_RUN/tpm-resets"
+    systemctl show -p MainPID --value "pasiv-tpm-$id.service" >"$PASIV_RUN/tpm-pid"
+  fi
   addr6=$(awk '/inet6 .*scope global/ {split($2,a,"/"); print a[1]; exit}' "$tmp/routes")
   ip netns exec "$ns" ping -6 -c 1 -W 3 "$addr6"
   printf '%s\n' "$id" >"$PASIV_RUN/firmware-id"
@@ -251,7 +269,9 @@ recover_firmware() {
   section "UEFI recovery and unsupported operations"
   p inspect firmware | jq -e '.running and (.effective_online | not)' >/dev/null
   systemctl is-active --quiet "pasiv-dhcp-$id.service"
-  test "$(systemctl show -p MainPID --value "pasiv-tpm-$id.service")" = "$(<"$PASIV_RUN/tpm-pid")"
+  if [[ $(uname -m) == x86_64 ]]; then
+    test "$(systemctl show -p MainPID --value "pasiv-tpm-$id.service")" = "$(<"$PASIV_RUN/tpm-pid")"
+  fi
   p network firmware online
   p metrics firmware >/dev/null
   deny p exec firmware echo
@@ -265,10 +285,14 @@ recover_firmware() {
   p fork firmware forked-efi --disk-only
   for copy in restored-efi forked-efi; do
     info=$(p inspect "$copy")
-    jq -e '.uefi and .running and (.tpm | not)' <<<"$info" >/dev/null
+    jq -e '.uefi and .running' <<<"$info" >/dev/null
     copy_id=$(jq -er .id <<<"$info")
     addr=$(jq -er '.addresses[0]' <<<"$info")
     eventually ip netns exec "pv${copy_id:0:12}" curl --noproxy '*' -fs --max-time 1 "http://$addr/" -o "$tmp/routes"
+    check_firmware_devices "$copy_id"
+    if [[ $(uname -m) == x86_64 ]]; then
+      test ! "$PASIV_ROOT/$id/tpm-state" -ef "$PASIV_ROOT/$copy_id/tpm-state"
+    fi
     grep -Fx prior-boot "$tmp/routes"
     p kill "$copy"
     p delete "$copy"
@@ -294,25 +318,21 @@ restart_firmware() {
   id=$(<"$PASIV_RUN/firmware-id")
   prefix=$(<"$PASIV_RUN/firmware-prefix")
   section "UEFI online DHCP and router advertisements"
-  p start firmware --tpm
+  p start firmware
   p inspect firmware | jq -e --arg prefix "$prefix" '.uefi and .effective_online and .ipv6_prefix == $prefix' >/dev/null
   addr=$(p inspect firmware | jq -r '.addresses[0]')
   eventually ip netns exec "pv${id:0:12}" curl --noproxy '*' -fs --max-time 1 "http://$addr/" -o "$tmp/routes"
   grep -F "$addr/30" "$tmp/routes"
   grep '^default via 10\.' "$tmp/routes"
   grep '^default via fe80:' "$tmp/routes"
-  check_tpm "$id"
-  deny grep -Fx -f "$PASIV_RUN/tpm-resets" "$tmp/routes"
+  check_firmware_devices "$id"
+  if [[ $(uname -m) == x86_64 ]]; then
+    deny grep -Fx -f "$PASIV_RUN/tpm-resets" "$tmp/routes"
+  fi
   p kill firmware
   vm_stopped firmware
   deny systemctl is-active --quiet "pasiv-tpm-$id.service"
 
-  section "UEFI start without TPM keeps the saved state disconnected"
-  p start firmware
-  p inspect firmware | jq -e '.running and (.tpm | not)' >/dev/null
-  deny systemctl is-active --quiet "pasiv-tpm-$id.service"
-  test -s "$PASIV_ROOT/$id/tpm-state"
-  p kill firmware
   p delete firmware
   test ! -e "$PASIV_ROOT/$id"
   deny systemctl is-active --quiet "pasiv-dhcp-$id.service"
@@ -339,7 +359,6 @@ check_initrd() {
   deny p disk trim debug
   vm_stopped debug
   deny systemctl is-active --quiet "pasiv-$(p inspect debug | jq -r .id).service"
-  deny p start debug --tpm
   deny p image create debug stopped --memory
   p image create debug blank
   p image inspect blank | jq -e '.owned and .restore.initrd and (.memory_snapshot | not) and .disk_capacity_bytes == 1073741824' >/dev/null

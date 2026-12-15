@@ -58,27 +58,29 @@ pub enum Op {
         /// Boot a raw disk with Cloud Hypervisor firmware, detached without a guest agent
         #[arg(long)]
         uefi: bool,
-        /// Give this UEFI VM a private, persistent software TPM 2.0
-        #[arg(long, requires = "uefi")]
-        tpm: bool,
+        /// Boot with x86-64 UEFI, Hyper-V enlightenments and a private TPM 2.0
+        #[arg(long)]
+        windows: bool,
         /// Run a BusyBox shell or command in the initrd with the image disk unmounted
-        #[arg(long, conflicts_with_all = ["uefi", "systemd"])]
+        #[arg(long, conflicts_with_all = ["uefi", "windows", "systemd"])]
         initrd: bool,
         #[arg(
             long,
             value_enum,
             default_value = "firecracker",
-            default_value_if("uefi", "true", "cloud-hypervisor")
+            default_value_if("uefi", "true", "cloud-hypervisor"),
+            default_value_if("windows", "true", "cloud-hypervisor")
         )]
         backend: Backend,
-        #[arg(long, default_value_t = 1)]
+        #[arg(long, default_value_t = 1, default_value_if("windows", "true", "2"))]
         cpus: u16,
-        /// Boot RAM (bare numbers in MiB, or KiB, MiB, GiB, TiB). Defaults to 2GiB with --initrd
+        /// Boot RAM (bare numbers in MiB, or KiB, MiB, GiB, TiB). Defaults to 2GiB with --initrd or 4GiB with --windows
         #[arg(
             long,
             value_parser = memory_mib,
             default_value_t = 512,
-            default_value_if("initrd", "true", "2048")
+            default_value_if("initrd", "true", "2048"),
+            default_value_if("windows", "true", "4096")
         )]
         memory: u64,
         /// Maximum RAM in the same units as --memory (defaults to host RAM rounded down)
@@ -103,9 +105,6 @@ pub enum Op {
     },
     Start {
         vm: String,
-        /// Attach this UEFI VM's software TPM 2.0 for this boot
-        #[arg(long)]
-        tpm: bool,
     },
     /// Request a graceful shutdown and wait for the VM to exit
     Stop {

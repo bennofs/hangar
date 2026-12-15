@@ -78,7 +78,9 @@ in pkgs.runCommand "pasiv-uefi.raw" {
   find . | cpio -o -H newc | gzip > ../initrd
   cd ..
   cat > grub.cfg <<'GRUB'
-  linux /kernel quiet console=${if arm then "ttyAMA0" else "ttyS0"}
+  # Cloud Hypervisor hides the KVM clock in Windows mode and has no PIT.
+  # Give this Linux probe a nominal TSC frequency for early timer setup.
+  linux /kernel quiet ${if arm then "" else "tsc_early_khz=2300000"} console=${if arm then "ttyAMA0" else "ttyS0"}
   initrd /initrd
   boot
   GRUB

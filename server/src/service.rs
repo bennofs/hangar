@@ -199,7 +199,7 @@ impl Server {
                     info["restore"] = json!({
                         "backend":i.backend, "cpus":i.cpus, "memory":i.memory,
                         "max_memory":i.max, "initrd":i.initrd, "uefi":i.uefi,
-                        "online":i.online, "tpm":i.tpm, "systemd":i.job.init
+                        "online":i.online, "windows":i.windows, "systemd":i.job.init
                     });
                 }
                 Ok(info)
@@ -301,7 +301,7 @@ impl Server {
             blank,
             backend,
             uefi,
-            tpm,
+            windows,
             initrd,
             cpus,
             memory,
@@ -316,12 +316,16 @@ impl Server {
         else {
             unreachable!()
         };
-        ensure!(!*tpm || *uefi, "--tpm requires --uefi");
+        ensure!(
+            !*windows || cfg!(target_arch = "x86_64"),
+            "--windows requires an x86-64 host"
+        );
+        let uefi = *uefi || *windows;
         const MAX_MIB: u64 = 1 << 20;
         const SLOT_MIB: u64 = 128;
         let max = match max_memory {
             Some(mib) => *mib,
-            None if *uefi => *memory,
+            None if uefi => *memory,
             None => {
                 let total = fs::read_to_string("/proc/meminfo")?
                     .lines()
@@ -361,7 +365,7 @@ impl Server {
                 ))
             })?
         };
-        if *uefi {
+        if uefi {
             ensure!(
                 raw && *backend == Backend::CloudHypervisor,
                 "UEFI requires a raw image and Cloud Hypervisor"
@@ -373,7 +377,7 @@ impl Server {
             ensure!(!*balloon && max == *memory, "UEFI requires fixed memory");
         }
         ensure!(
-            !*initrd || !*uefi && !*systemd,
+            !*initrd || !uefi && !*systemd,
             "--initrd conflicts with --uefi and --systemd"
         );
         let job = Job {
@@ -390,8 +394,8 @@ impl Server {
             name: n.clone(),
             digest,
             backend: *backend,
-            uefi: *uefi,
-            tpm: *tpm,
+            uefi,
+            windows: *windows,
             initrd: *initrd,
             cpus: *cpus,
             memory: *memory,
@@ -402,7 +406,7 @@ impl Server {
             job,
             ..Vm::default()
         };
-        self.create(v, source, *detach || *systemd || *uefi, s, r)
+        self.create(v, source, *detach || *systemd || uefi, s, r)
     }
     fn vm_op(
         &self,
@@ -415,7 +419,7 @@ impl Server {
         let reference = match &q.op {
             Op::Disk(DiskOp::Trim { vm })
             | Op::Inspect { vm }
-            | Op::Start { vm, .. }
+            | Op::Start { vm }
             | Op::Stop { vm, .. }
             | Op::Kill { vm }
             | Op::Delete { vm }
@@ -457,10 +461,8 @@ impl Server {
             }
             Op::Inspect { .. } => self.read(|c| inspect(&v, c))?,
             Op::Metrics { .. } => metrics::sample(Some(&v))?,
-            Op::Start { tpm, .. } => {
+            Op::Start { .. } => {
                 ensure!(!v.running, "already running");
-                ensure!(!*tpm || v.uefi, "--tpm requires a UEFI VM");
-                v.tpm = *tpm;
                 self.read(|c| c.free(&id))?;
                 self.start(&mut v, None, true)?;
                 json!(v.id)

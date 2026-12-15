@@ -250,7 +250,7 @@ fn watch(v: &mut Vm, pid: u32) -> Result<()> {
 pub fn recover(v: &mut Vm) -> Result<()> {
     watch(v, pid(v)?)?;
     verify(v)?;
-    if v.tpm {
+    if v.windows {
         tpm::verify(v)?;
     }
     ensure_running(v)
@@ -289,8 +289,7 @@ pub fn stop(v: &Vm) -> Result<()> {
         run(Command::new("systemctl").args(["stop", &v.unit()]))?;
     }
     ensure!(pid(v)? == 0, "VMM still running");
-    // A broker crash during start can precede recording the TPM flag.
-    if v.tpm || v.dir().join("tpm-jail").try_exists()? {
+    if v.windows {
         tpm::stop(v)?;
     }
     network::remove(v)
@@ -373,7 +372,7 @@ pub fn boot(v: &mut Vm, state: Option<&Path>, online: bool) -> Result<()> {
         property("BindsTo=pasiv.service");
         property("After=pasiv.service");
     }
-    if v.tpm {
+    if v.windows {
         tpm::start(v)?;
         property(&format!("BindsTo={}", tpm::unit(v)));
         property(&format!("After={}", tpm::unit(v)));
@@ -442,7 +441,7 @@ pub fn boot(v: &mut Vm, state: Option<&Path>, online: bool) -> Result<()> {
     for d in disks.iter().chain([&jail.join("save")]) {
         std::os::unix::fs::chown(d, Some(v.uid), Some(v.uid))?;
     }
-    if v.tpm {
+    if v.windows {
         tpm::verify(v)?;
     }
     network::tap(v, online)?;
@@ -560,7 +559,8 @@ fn configure(v: &Vm, count: usize) -> Result<()> {
         });
         if v.uefi {
             config["payload"] = json!({"firmware":"/firmware"});
-            if v.tpm {
+            if v.windows {
+                config["cpus"]["kvm_hyperv"] = json!(true);
                 config["tpm"] = json!({"socket":"/tpm/control"});
             }
         } else {

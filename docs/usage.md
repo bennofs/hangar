@@ -90,7 +90,7 @@ pasiv inspect vm
 
 Use a whole raw disk for the host architecture with an EFI system partition, a fallback bootloader (`EFI/BOOT/BOOTX64.EFI` on x86-64 or `EFI/BOOT/BOOTAA64.EFI` on AArch64) and VirtIO block and network drivers. Pasiv provides read-only Cloud Hypervisor firmware with Secure Boot support. It boots in Setup Mode without enrolled keys, so it accepts unsigned bootloaders. EFI variables do not persist across power cycles. Pasiv does not provide an installer or graphical console.
 
-Add `--tpm` to each `run` or `start` that needs a software TPM 2.0. For example, use `pasiv run vm --image appliance --uefi --tpm` and later `pasiv start vm --tpm`. A guest reboot keeps the current setting. Starting without the flag leaves the TPM disconnected. Keep the flag on if the guest needs its TPM to unlock the disk.
+On x86-64, use `pasiv run win --image windows-disk --windows` for a prepared Windows disk. This selects UEFI and Cloud Hypervisor, enables Hyper-V enlightenments and attaches a persistent software TPM 2.0. It defaults to two vCPUs and 4 GiB of RAM. Override these with `--cpus` and `--memory`. A later `pasiv start win` keeps the same configuration. Plain `--uefi` leaves both Hyper-V enlightenments and TPM disabled.
 
 Each TPM runs in a separate sandbox. Its state lives outside the guest disk, survives stops and is removed when you delete the VM. Disk snapshots exclude TPM state. The host can read this state. Protect it along with the disk when backing up the host.
 
@@ -108,7 +108,7 @@ pasiv fork vm clone --disk-only
 
 Both `image create` and `fork --disk-only` briefly pause the VM while copying its disk. The source resumes automatically. The copies are **crash-consistent**. Pasiv cannot flush the guest’s caches, so recent writes may be missing and applications may need recovery on boot. For a clean copy, shut down the guest before running `image create`.
 
-The restored VM and the fork boot without the source’s RAM or TPM state. If disk encryption depends on the original TPM, you may need a recovery key.
+The restored VM and the fork boot without the source’s RAM or TPM state. Windows-mode copies each get a fresh TPM. If disk encryption depends on the original TPM, you may need a recovery key.
 
 ## Tunnels
 
