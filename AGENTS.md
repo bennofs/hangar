@@ -2,5 +2,6 @@
 - When you're done, commit your changes, rebase the task branch onto main, and automatically fast-forward main to the rebased branch. Remove the task worktree and branch afterward.
 - When a follow-up request revises changes already committed in the same session, amend the original commit. Use `git commit --fixup` and `git rebase -i --autosquash` when needed. If the original commit is already on main, update main to the rewritten history while preserving intervening commits.
 - Choose tests based on what changed. Default to functional tests. Run slower tests only if you expect failures or are unsure about your changes.
+- After merging, rebasing, or otherwise integrating changes, rerun tests only if incoming changes likely interact with yours. Otherwise, finish immediately.
 - Never update README.md unless explicitly asked.
 - Pasiv is still in development. Backward compatibility is not required.
