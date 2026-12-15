@@ -2,8 +2,6 @@
 
 Import [module.nix](../module.nix) in a NixOS configuration. The service uses a private directory on a reflink-capable filesystem such as Btrfs or XFS. The host needs KVM, cgroup v2, nftables, systemd with private PID namespaces, IPv4 and IPv6 forwarding and an upstream route for each address family. Reserve `10.192.0.0/10` and `fd84:7061:7370::/44` for guests and `10.160.0.0/11` for UEFI router links. Each VM gets its own private IPv6 /64. The host masquerades outbound traffic, so this does not require public prefix delegation.
 
-When upgrading from the old /126 addressing scheme, stop and start existing VMs to pick up the new addresses. Running VMs retain their old network configuration until restarted. Recreate older memory snapshots to use the updated guest network setup.
-
 ```nix
 {
   imports = [ ./pasiv/module.nix ];

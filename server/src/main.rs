@@ -55,11 +55,8 @@ struct Vm {
     scope: String,
     digest: String,
     job: Job,
-    #[serde(default)]
     uefi: bool,
-    #[serde(default)]
     tpm: bool,
-    #[serde(default)]
     initrd: bool,
     backend: Backend,
     cpus: u16,
@@ -70,9 +67,7 @@ struct Vm {
     online: bool,
     slot: u32,
     uid: u32,
-    #[serde(default)]
     pending: bool,
-    #[serde(default)]
     detached: bool,
     running: bool,
     #[serde(skip)]

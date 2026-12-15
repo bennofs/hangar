@@ -57,15 +57,12 @@ pub enum Op {
         blank: Option<u64>,
         /// Boot a raw disk with Cloud Hypervisor firmware, detached without a guest agent
         #[arg(long)]
-        #[serde(default)]
         uefi: bool,
         /// Give this UEFI VM a private, persistent software TPM 2.0
         #[arg(long, requires = "uefi")]
-        #[serde(default)]
         tpm: bool,
         /// Run a BusyBox shell or command in the initrd with the image disk unmounted
         #[arg(long, conflicts_with_all = ["uefi", "systemd"])]
-        #[serde(default)]
         initrd: bool,
         #[arg(
             long,
@@ -108,7 +105,6 @@ pub enum Op {
         vm: String,
         /// Attach this UEFI VM's software TPM 2.0 for this boot
         #[arg(long)]
-        #[serde(default)]
         tpm: bool,
     },
     /// Request a graceful shutdown and wait for the VM to exit
@@ -132,11 +128,9 @@ pub enum Op {
         port: std::num::NonZeroU16,
         /// Use UDP instead of TCP
         #[arg(long)]
-        #[serde(default)]
         udp: bool,
         /// Use stdin and stdout (UDP uses a two-byte big-endian length per packet)
         #[arg(long)]
-        #[serde(default)]
         stdio: bool,
         /// Bind a local PORT (loopback) or IP:PORT
         #[arg(short, long, value_parser = tunnel::listen_addr)]
@@ -230,15 +224,13 @@ pub enum ImageOp {
         name: String,
         source: String,
         /// Root filesystem for OCI imports (default: ext4)
-        #[arg(long, visible_alias = "filesystem", value_enum, conflicts_with = "raw")]
+        #[arg(long, value_enum, conflicts_with = "raw")]
         fs: Option<RootFs>,
         /// Import a local or HTTPS raw disk, including partitioned disks, at its original size
         #[arg(long, conflicts_with = "client_pull")]
-        #[serde(default)]
         raw: bool,
         /// Pull with local Skopeo credentials and upload the resulting archive
         #[arg(long)]
-        #[serde(default)]
         client_pull: bool,
         #[arg(long)]
         public: bool,

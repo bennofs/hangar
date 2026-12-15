@@ -204,4 +204,4 @@ Only the owning scope can restore. Other scopes see a disk image with no saved s
 
 ## Broker restarts
 
-- Detached VMs (including `start`, `restore`, `fork` and `--systemd`) keep running across broker stops and restarts. On startup the broker verifies each surviving VMM and reapplies network policy. Open exec sessions disconnect. Use `pasiv exec` to open a new session. Foreground VMs and VMs that fail recovery are stopped. VMs started by older brokers lack the detached flag and stop on the first upgrade. Use `pasiv start` to boot saved disks after that upgrade or a host reboot.
+- Detached VMs (including `start`, `restore`, `fork` and `--systemd`) keep running across broker stops and restarts. On startup the broker verifies each surviving VMM and reapplies network policy. Open exec sessions disconnect. Use `pasiv exec` to open a new session. Foreground VMs and VMs that fail recovery are stopped. Use `pasiv start` to boot saved disks after a host reboot.

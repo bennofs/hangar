@@ -4,7 +4,6 @@ use serde::{Deserialize, Serialize};
 use std::io::{BufRead, Read, Write};
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
-#[serde(default)]
 pub struct Job {
     pub args: Vec<String>,
     pub tty: bool,
