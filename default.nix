@@ -28,7 +28,8 @@ in pkgs.runCommand "pasiv" { nativeBuildInputs = [ pkgs.makeWrapper ]; passthru 
     --set PASIV_DNSMASQ ${pkgs.dnsmasq}/bin/dnsmasq \
     --set PASIV_GUEST ${guest} \
     --set PASIV_CLOSURE ${closure vmms} \
-    --set PASIV_FETCH_CLOSURE ${closure [ pkgs.skopeo ]} \
+    --set PASIV_FETCH_CLOSURE ${closure [ pkgs.skopeo pkgs.curl ]} \
+    --set PASIV_CURL ${pkgs.curl}/bin/curl \
     --set PASIV_SKOPEO ${pkgs.skopeo}/bin/skopeo \
     --set PASIV_CA_BUNDLE ${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt \
     --set PASIV_IMPORT_CLOSURE ${closure importTools}

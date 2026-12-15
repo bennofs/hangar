@@ -1,4 +1,4 @@
-//! Registry downloads and offline extraction use separate transient workers.
+//! Image downloads and offline extraction use separate transient workers.
 use super::*;
 use sha2::{Digest, Sha256};
 use std::os::unix::fs::PermissionsExt;
@@ -43,7 +43,26 @@ fn worker(jail: &Path, closure: &str) -> Result<Command> {
     Ok(c)
 }
 
-pub fn fetch(d: &Path, id: &str, slot: u32, source: &str) -> Result<()> {
+// Both ends must agree on whether a size and upload follow the request.
+pub fn server_fetch(source: &str, raw: bool, client_pull: bool) -> Result<bool> {
+    let registry = source.starts_with("docker://");
+    ensure!(
+        !client_pull || registry,
+        "--client-pull requires a docker:// reference"
+    );
+    ensure!(
+        !raw || !registry,
+        "--raw requires a local disk file or HTTPS URL"
+    );
+    if source.starts_with("https://") {
+        ensure!(raw, "HTTPS disk imports require --raw");
+        return Ok(true);
+    }
+    ensure!(!source.starts_with("http://"), "disk URLs require HTTPS");
+    Ok(registry && !client_pull)
+}
+
+fn check_registry(source: &str) -> Result<()> {
     let reference = source
         .strip_prefix("docker://")
         .context("expected docker://")?;
@@ -60,6 +79,14 @@ pub fn fetch(d: &Path, id: &str, slot: u32, source: &str) -> Result<()> {
                 .all(|b| b.is_ascii_alphanumeric() || b"./:@_-[]".contains(&b)),
         "invalid registry reference"
     );
+    Ok(())
+}
+
+pub fn fetch(d: &Path, id: &str, slot: u32, source: &str) -> Result<()> {
+    let https = source.starts_with("https://");
+    if !https {
+        check_registry(source)?;
+    }
     let jail = d.join("fetch");
     fs::create_dir(&jail)?;
     fs::create_dir(jail.join("etc"))?;
@@ -84,9 +111,40 @@ pub fn fetch(d: &Path, id: &str, slot: u32, source: &str) -> Result<()> {
     ));
     let result = (|| -> Result<()> {
         let ns = network::prepare_fetch(id, slot)?;
-        c.arg(format!("--property=NetworkNamespacePath=/run/netns/{ns}"))
-            .arg(env::var("PASIV_SKOPEO")?)
-            .args([
+        c.arg(format!("--property=NetworkNamespacePath=/run/netns/{ns}"));
+        if https {
+            // Keep signed URLs out of the transient unit's command line.
+            ensure!(
+                !source.contains(['"', '\\']) && !source.chars().any(char::is_control),
+                "invalid disk URL"
+            );
+            fs::write(jail.join("url"), format!("url = \"{source}\"\n"))?;
+            c.arg(env::var("PASIV_CURL")?).args([
+                "--disable",
+                "--globoff",
+                "--proto",
+                "=https",
+                "--proto-redir",
+                "=https",
+                "--location",
+                "--fail",
+                "--silent",
+                "--show-error",
+                "--max-time",
+                "3600",
+                "--cacert",
+                "/etc/ssl/certs/ca-certificates.crt",
+                "--output",
+                "/out/archive",
+                "--write-out",
+                "%{response_code}",
+                "--config",
+                "/url",
+            ]);
+            let status = run(&mut c)?;
+            ensure!(status == "200", "expected HTTP 200, got {status}");
+        } else {
+            c.arg(env::var("PASIV_SKOPEO")?).args([
                 "--insecure-policy",
                 "--command-timeout",
                 "10m",
@@ -97,11 +155,16 @@ pub fn fetch(d: &Path, id: &str, slot: u32, source: &str) -> Result<()> {
                 source,
                 "oci-archive:/out/archive",
             ]);
-        run(&mut c)?;
+            run(&mut c)?;
+        }
         Ok(())
     })();
     let cleanup = network::remove_fetch(id);
-    result.context("registry pull failed")?;
+    result.context(if https {
+        "HTTPS disk download failed"
+    } else {
+        "registry pull failed"
+    })?;
     cleanup?;
     runtime::clone_file(&out.join("archive"), &d.join("archive"), 0o600)?;
     fs::remove_dir_all(jail)?;

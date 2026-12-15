@@ -217,7 +217,8 @@ impl Server {
         let sid = &a.scope;
 
         name(n)?;
-        if *public {
+        let fetch = images::server_fetch(source, *raw, *client_pull)?;
+        if *public || fetch {
             a.human()?;
         }
         ensure!(
@@ -226,25 +227,30 @@ impl Server {
         );
         let root_fs = fs.unwrap_or_default();
         let mut d = Stage::new()?;
+        if fetch {
+            let slot = {
+                let mut db = self.db.lock().unwrap();
+                let slot = db.free_slot()?;
+                db.downloads.insert(slot);
+                slot
+            };
+            let result = images::fetch(&d.0, &d.id(), slot, source);
+            self.db.lock().unwrap().downloads.remove(&slot);
+            result?;
+        }
         let (hash, job) = if *raw {
-            ensure!(
-                !client_pull && !source.starts_with("docker://"),
-                "--raw requires a local disk file"
-            );
-            let size = recv(&mut r)?;
-            images::import_raw(&d.0, r, size)?
-        } else {
-            if source.starts_with("docker://") && !client_pull {
-                let slot = {
-                    let mut db = self.db.lock().unwrap();
-                    let slot = db.free_slot()?;
-                    db.downloads.insert(slot);
-                    slot
-                };
-                let result = images::fetch(&d.0, &d.id(), slot, source);
-                self.db.lock().unwrap().downloads.remove(&slot);
-                result?;
+            if fetch {
+                let path = d.0.join("archive");
+                let input = File::open(&path)?;
+                fs::remove_file(path)?;
+                let size = input.metadata()?.len();
+                images::import_raw(&d.0, input, size)?
             } else {
+                let size = recv(&mut r)?;
+                images::import_raw(&d.0, r, size)?
+            }
+        } else {
+            if !fetch {
                 // A local filename is meaningful only to the client.
                 let mut archive = File::create_new(d.0.join("archive"))?;
                 let size: u64 = recv(&mut r)?;

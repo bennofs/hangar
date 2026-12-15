@@ -50,7 +50,21 @@ if PASIV_TOKEN="$token" p --scope team list; then exit 1; fi
 invite=$(p --scope team key create)
 PASIV_TOKEN="$invite" p --scope team list
 if PASIV_TOKEN="$invite" p --scope team key create; then exit 1; fi
+# Check the error explicitly so a failed download cannot pass as a denial.
+expect_import_error() {
+  local expected=$1
+  shift
+  if p --scope team image import test "$@" >"$PASIV_ROOT/output" 2>&1; then exit 1; fi
+  grep -Fq "$expected" "$PASIV_ROOT/output"
+}
+PASIV_TOKEN="$invite" expect_import_error 'human membership required' docker://example.org/base
+PASIV_TOKEN="$invite" expect_import_error 'human membership required' https://example.org/disk.raw --raw
+truncate -s 512 "$PASIV_RUN/sector.raw"
+PASIV_TOKEN="$invite" p image import uploaded "$PASIV_RUN/sector.raw" --raw
 PASIV_TOKEN="$token" PASIV_INVITE="$invite" p scope join
+# Both human credentials reach registry validation without needing network access.
+expect_import_error 'invalid registry reference' docker://
+PASIV_TOKEN="$token" expect_import_error 'invalid registry reference' docker://
 p --scope team key revoke "$(p --scope team key list | jq -r '.[0]')"
 PASIV_TOKEN="$token" p --scope team list
 if PASIV_TOKEN="$invite" p list; then exit 1; fi

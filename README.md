@@ -32,10 +32,10 @@ pasiv exec server -t /bin/sh
 pasiv stop server
 ```
 
-Boot a prepared UEFI disk without a Pasiv agent.
+Have the server download a partitioned raw disk over HTTPS and boot it with UEFI without a Pasiv agent.
 
 ```sh
-pasiv image import appliance ./appliance.raw --raw
+pasiv image import appliance https://images.example.org/appliance.raw --raw
 pasiv run vm --image appliance --uefi --cpus 2 --memory 4096
 pasiv inspect vm
 ```

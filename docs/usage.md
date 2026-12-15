@@ -8,6 +8,8 @@ The CLI saves broker-validated credentials in a mode 0600 file per broker socket
 
 Set `PASIV_TOKEN` to an automation key or an OIDC access token. The broker checks permissions for either credential. An explicit token overrides the saved login and is never refreshed by the CLI. With neither credential, the CLI uses the local human socket. Pass `--scope team` before the command or set `PASIV_SCOPE`. Human users start in a personal scope.
 
+Only local and OIDC users can ask the broker to fetch `docker://` images or `https://` raw disks. Automation keys can upload local files or use `--client-pull` for registry images.
+
 ## Shared scope example
 
 ```sh
@@ -36,7 +38,15 @@ pasiv exec server /bin/sh -c 'cat /proc/1/comm'
 pasiv image export system ./original.raw
 ```
 
-Upload a nonempty local file whose size is a multiple of 512 bytes. Pasiv keeps the original capacity and skips zero-filled blocks when storing the upload. The host never mounts or unpacks the filesystem. Use `--digest sha256:…` to verify the entire file. Export returns the original bytes, including after a VM writes to its own clone.
+Use a local file or give the broker an HTTPS URL for an uncompressed raw disk, including a partitioned UEFI disk.
+
+```sh
+pasiv image import appliance https://images.example.org/appliance.raw --raw
+```
+
+For HTTPS imports the client sends only the request. The broker downloads the disk in the same isolated network namespace used for registry pulls. The URL must be publicly reachable from that network, and redirects must use HTTPS. The broker needs temporary space for the download while it creates the sparse disk.
+
+The disk must be nonempty and its size a multiple of 512 bytes. Pasiv keeps the original capacity and skips zero-filled blocks when storing the disk. The host never mounts or unpacks the filesystem. Use `--digest sha256:…` to verify the entire file. Export returns the original bytes, including after a VM writes to its own clone.
 
 By default, Pasiv supplies the Linux kernel and initramfs. The guest mounts a writable ext4, XFS or Btrfs filesystem directly on `/dev/vda`. Direct Linux boot does not support partition tables. Convert container formats such as QCOW2 to raw before import. Import accepts opaque bytes, so filesystem compatibility is checked at boot. Use a root filesystem built for the host architecture.
 

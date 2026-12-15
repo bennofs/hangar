@@ -20,7 +20,7 @@ The harness runs OCI, systemd and UEFI checks concurrently against one broker. E
 
 Run `sudo bash tests/oidc.sh "$package/bin/pasiv"` with Python 3 and OpenSSL installed for the local OIDC tests.
 
-To test server-side downloads separately, run `sudo bash tests/registry.sh "$package/bin/pasiv" /mnt/reflinks`. This contacts Docker Hub from both the server and the explicit client fallback. An optional third argument selects another public `docker://` reference.
+To test server-side downloads separately, run `sudo bash tests/registry.sh "$package/bin/pasiv" /mnt/reflinks`. This contacts Docker Hub from both the server and the explicit client fallback. An optional third argument selects another public `docker://` reference. Supply a public HTTPS raw disk URL and its `sha256:…` digest as the fourth and fifth arguments to verify server-side disk import and export with a disconnected client.
 
 The timing budget includes service startup, imports and cleanup with prebuilt binaries and local fixtures. The development host has two x86-64 vCPUs on a Xeon Gold 5218, 8 GiB RAM, Linux 6.12, systemd 257 and a loop-backed Btrfs test volume. See [REVIEW.md](../REVIEW.md) for ownership, checks and release gaps.
 

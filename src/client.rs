@@ -99,17 +99,9 @@ pub fn request(mut q: Request) -> Result<()> {
         raw,
         ..
     }) = &q.op
-        && (*raw || *client_pull || !source.starts_with("docker://"))
+        && !images::server_fetch(source, *raw, *client_pull)?
     {
-        ensure!(
-            !*client_pull || source.starts_with("docker://"),
-            "--client-pull requires a docker:// reference"
-        );
         archive = Some(if *raw {
-            ensure!(
-                !source.starts_with("docker://"),
-                "--raw requires a local disk file"
-            );
             let disk = File::open(source)?;
             images::check_raw_size(disk.metadata()?.len())?;
             disk

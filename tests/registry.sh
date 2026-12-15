@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Live registry checks on a dedicated host with a fresh reflink store.
+# Live download checks on a dedicated host with a fresh reflink store.
 set -euo pipefail
 test "$(id -u)" = 0
 bin=$1
@@ -26,6 +26,8 @@ for _ in {1..200}; do
   sleep .02
 done
 if p image import malformed docker://; then exit 1; fi
+if p image import insecure http://example.org/disk.raw --raw; then exit 1; fi
+if p image import missingflag https://example.org/disk.raw; then exit 1; fi
 if p image import bad "$ref" --client-pull; then exit 1; fi
 digest=$(p image import remote "$ref" | jq -er .digest)
 p image export remote "$tmp/archive"
@@ -35,4 +37,11 @@ cmp "$tmp/archive" "$tmp/copy"
 if p image import remote "$ref" --digest "sha256:$(printf '%064d' 0)"; then exit 1; fi
 p image list | jq -e --arg d "$digest" 'length == 2 and all(.digest == $d) and any(.name == "remote")'
 "${client[@]}" image import fallback "$ref" --client-pull --digest "$digest"
+if (( $# >= 4 )); then
+  [[ $4 == https://* ]]
+  p image import disk "$4" --raw --digest "$5"
+  p image export disk "$tmp/disk.raw"
+  hash=$(sha256sum "$tmp/disk.raw")
+  test "sha256:${hash%% *}" = "$5"
+fi
 test -z "$(find "$PASIV_ROOT" -name fetch -print -quit)"

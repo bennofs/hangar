@@ -175,14 +175,14 @@ enum Op {
 }
 #[derive(Subcommand, Serialize, Deserialize)]
 enum ImageOp {
-    /// Upload a local OCI archive or raw disk, or have the server pull docker://registry/repository:tag
+    /// Import a local file or have the server fetch docker:// or https:// (--raw)
     Import {
         name: String,
         source: String,
         /// Root filesystem for OCI imports (default: ext4)
         #[arg(long, visible_alias = "filesystem", value_enum, conflicts_with = "raw")]
         fs: Option<RootFs>,
-        /// Upload a raw disk file, preserving its original size
+        /// Import a local or HTTPS raw disk, including partitioned disks, at its original size
         #[arg(long, conflicts_with = "client_pull")]
         #[serde(default)]
         raw: bool,
