@@ -1,0 +1,166 @@
+//! Unprivileged frontend. No catalog or jail access.
+use super::*;
+use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
+static INTERRUPT: AtomicBool = AtomicBool::new(false);
+static RESIZE: AtomicBool = AtomicBool::new(true);
+extern "C" fn signal(sig: i32) {
+    if sig == libc::SIGINT {
+        INTERRUPT.store(true, Ordering::Relaxed)
+    } else {
+        RESIZE.store(true, Ordering::Relaxed)
+    }
+}
+struct Terminal(libc::termios);
+impl Drop for Terminal {
+    fn drop(&mut self) {
+        unsafe {
+            libc::tcsetattr(0, libc::TCSANOW, &self.0);
+        }
+    }
+}
+fn interactive(mut r: BufReader<UnixStream>, tty: bool) -> Result<i32> {
+    let _terminal = unsafe {
+        libc::signal(libc::SIGINT, signal as *const () as _);
+        libc::signal(libc::SIGWINCH, signal as *const () as _);
+        if tty && libc::isatty(0) == 1 {
+            let mut term = std::mem::zeroed();
+            cvt(libc::tcgetattr(0, &mut term))?;
+            let guard = Terminal(term);
+            libc::cfmakeraw(&mut term);
+            cvt(libc::tcsetattr(0, libc::TCSANOW, &term))?;
+            Some(guard)
+        } else {
+            None
+        }
+    };
+    let w = ArcWriter::new(Mutex::new(r.get_ref().try_clone()?));
+    let input = w.clone();
+    thread::spawn(move || {
+        let mut b = [0; 8192];
+        while let Ok(n) = io::stdin().read(&mut b) {
+            if send(
+                &*input.lock().unwrap(),
+                &if n == 0 {
+                    Frame::Eof
+                } else {
+                    Frame::Data(b[..n].to_vec())
+                },
+            )
+            .is_err()
+                || n == 0
+            {
+                break;
+            }
+        }
+    });
+    thread::spawn(move || {
+        loop {
+            if INTERRUPT.swap(false, Ordering::Relaxed) {
+                let _ = send(&*w.lock().unwrap(), &Frame::Interrupt);
+            }
+            if tty && RESIZE.swap(false, Ordering::Relaxed) {
+                unsafe {
+                    let mut ws: libc::winsize = std::mem::zeroed();
+                    if libc::ioctl(0, libc::TIOCGWINSZ, &mut ws) == 0 {
+                        let _ = send(&*w.lock().unwrap(), &Frame::Size(ws.ws_row, ws.ws_col));
+                    }
+                }
+            }
+            thread::sleep(Duration::from_millis(30))
+        }
+    });
+    loop {
+        match recv(&mut r)? {
+            Frame::Data(d) => {
+                io::stdout().write_all(&d)?;
+                io::stdout().flush()?
+            }
+            Frame::Error(d) => io::stderr().write_all(&d)?,
+            Frame::Exit(n) => return Ok(n),
+            _ => bail!("unexpected guest frame"),
+        }
+    }
+}
+type ArcWriter = std::sync::Arc<Mutex<UnixStream>>;
+pub fn request(mut q: Request) -> Result<()> {
+    q.token = match env::var("PASIV_TOKEN") {
+        Ok(token) => Some(token),
+        Err(env::VarError::NotPresent) => login::saved()?,
+        Err(e) => return Err(e.into()),
+    };
+    let endpoint = if q.token.is_some() { "api" } else { "local" };
+    let mut s =
+        UnixStream::connect(sockets().join(endpoint)).context("cannot connect to pasiv service")?;
+    let mut archive = None;
+    if let Op::Image(ImageOp::Import {
+        source,
+        client_pull,
+        raw,
+        ..
+    }) = &q.op
+        && (*raw || *client_pull || !source.starts_with("docker://"))
+    {
+        ensure!(
+            !*client_pull || source.starts_with("docker://"),
+            "--client-pull requires a docker:// reference"
+        );
+        archive = Some(if *raw {
+            ensure!(
+                !source.starts_with("docker://"),
+                "--raw requires a local disk file"
+            );
+            let disk = File::open(source)?;
+            images::check_raw_size(disk.metadata()?.len())?;
+            disk
+        } else if *client_pull {
+            let d = env::temp_dir().join(random(16)?);
+            fs::create_dir(&d)?;
+            let path = d.join("archive");
+            let result = run(Command::new("skopeo").args([
+                "copy",
+                "--preserve-digests",
+                source,
+                &format!("oci-archive:{}", path.display()),
+            ]))
+            .and_then(|_| Ok(File::open(&path)?));
+            fs::remove_dir_all(d)?;
+            result?
+        } else {
+            File::open(source)?
+        });
+    }
+    send(&s, &q)?;
+    if let Some(f) = archive {
+        let size = f.metadata()?.len();
+        send(&s, &size)?;
+        ensure!(io::copy(&mut f.take(size), &mut s)? == size, "short upload");
+    } else if matches!(q.op, Op::Image(ImageOp::Import { .. })) {
+        s.shutdown(std::net::Shutdown::Write)?;
+    }
+    let mut r = BufReader::new(s);
+    let response: Value = recv(&mut r)?;
+    if let Some(e) = response["error"].as_str() {
+        bail!("{e}")
+    }
+    if response["stream"] == true {
+        let tty = matches!(q.op, Op::Run { tty: true, .. } | Op::Exec { tty: true, .. });
+        std::process::exit(interactive(r, tty)?);
+    }
+    if let Op::Image(ImageOp::Export { path, .. }) = q.op {
+        let n = response["bytes"].as_u64().context("missing archive")?;
+        let mut out = File::create_new(path)?;
+        if response["raw"] == true {
+            images::copy_raw(r, &mut out, n, None)?;
+        } else {
+            ensure!(io::copy(&mut r.take(n), &mut out)? == n, "short export");
+        }
+        return Ok(());
+    }
+    match &response["ok"] {
+        Value::Null => {}
+        Value::String(s) => println!("{s}"),
+        v => println!("{}", serde_json::to_string_pretty(v)?),
+    }
+    Ok(())
+}

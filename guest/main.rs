@@ -1,0 +1,374 @@
+//! Guest-only init and independent vsock sessions.
+use anyhow::{Context, Result, ensure};
+use pasiv::*;
+use std::{
+    ffi::CString,
+    fs::{self, File},
+    io::{BufReader, Read, Write},
+    os::{
+        fd::{AsRawFd, FromRawFd},
+        unix::{
+            net::UnixStream,
+            process::{CommandExt, ExitStatusExt},
+        },
+    },
+    process::{Command, Stdio},
+    sync::{Arc, Mutex},
+    thread,
+    time::Duration,
+};
+
+fn mount(src: &str, target: &str, kind: &str, flags: libc::c_ulong) -> Result<()> {
+    fs::create_dir_all(target)?;
+    let (s, t, k) = (
+        CString::new(src)?,
+        CString::new(target)?,
+        CString::new(kind)?,
+    );
+    unsafe {
+        cvt(libc::mount(
+            s.as_ptr(),
+            t.as_ptr(),
+            k.as_ptr(),
+            flags,
+            std::ptr::null(),
+        ))?;
+    }
+    Ok(())
+}
+fn init() -> Result<i32> {
+    for (s, p) in [("devtmpfs", "/dev"), ("proc", "/proc"), ("sysfs", "/sys")] {
+        mount(s, p, s, 0)?
+    }
+    let mut modules = fs::read_dir("/mods")?.collect::<std::io::Result<Vec<_>>>()?;
+    modules.sort_by_key(|e| e.file_name());
+    for m in modules {
+        let data = fs::read(m.path())?;
+        unsafe {
+            cvt(libc::syscall(
+                libc::SYS_init_module,
+                data.as_ptr(),
+                data.len(),
+                c"".as_ptr(),
+            ) as i32)?;
+        }
+    }
+    for _ in 0..200 {
+        if fs::metadata("/dev/vda").is_ok() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10))
+    }
+    // Filesystem probing stays inside the VM, including for raw uploads.
+    mount("/dev/vda", "/root", "ext4", 0)
+        .or_else(|_| mount("/dev/vda", "/root", "xfs", 0))
+        .or_else(|_| mount("/dev/vda", "/root", "btrfs", 0))
+        .context("cannot mount root disk as ext4, XFS or Btrfs")?;
+    mount("devpts", "/dev/pts", "devpts", 0)?;
+    mount("tmpfs", "/root/run", "tmpfs", 0)?;
+    fs::copy("/busybox", "/root/run/busybox")?;
+    for p in ["/dev", "/proc", "/sys"] {
+        mount(p, &format!("/root{p}"), "", libc::MS_MOVE)?
+    }
+    std::env::set_current_dir("/root")?;
+    unsafe {
+        cvt(libc::chroot(c".".as_ptr()))?;
+        if fs::create_dir("/tmp").is_ok() {
+            libc::chmod(c"/tmp".as_ptr(), 0o1777);
+        }
+        let _ = fs::write(
+            "/sys/devices/system/memory/auto_online_blocks",
+            "online_movable",
+        );
+        let fd = cvt(libc::socket(
+            libc::AF_VSOCK,
+            libc::SOCK_STREAM | libc::SOCK_CLOEXEC,
+            0,
+        ))?;
+        let addr = [libc::AF_VSOCK as u32, 1024, u32::MAX, 0];
+        cvt(libc::bind(fd, addr.as_ptr().cast(), 16))?;
+        cvt(libc::listen(fd, 128))?;
+        Ok(fd)
+    }
+}
+fn identity(host: String, net: [String; 4]) -> Result<()> {
+    unsafe {
+        cvt(libc::sethostname(host.as_ptr().cast(), host.len()))?;
+    }
+    let [ip, gw, ip6, gw6] = net;
+    let mac = host.as_bytes()[2..12]
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|p| std::str::from_utf8(p).unwrap())
+        .collect::<Vec<_>>()
+        .join(":");
+    for args in [
+        "link set lo up".to_string(),
+        "link set eth0 down".into(),
+        format!("link set eth0 address 02:{mac}"),
+        "link set eth0 up".into(),
+        "addr flush dev eth0".into(),
+        format!("addr add {ip}/30 dev eth0"),
+        format!("-6 addr add {ip6}/64 dev eth0"),
+        format!("route replace default via {gw}"),
+        format!("-6 route replace default via {gw6}"),
+    ] {
+        ensure!(
+            Command::new("/run/busybox")
+                .arg("ip")
+                .args(args.split_whitespace())
+                .status()?
+                .success(),
+            "ip {args}"
+        );
+    }
+    let _ = fs::create_dir_all("/etc");
+    if !std::path::Path::new("/etc/resolv.conf").exists() {
+        let _ = fs::write("/etc/resolv.conf", "nameserver 1.1.1.1\n");
+    }
+    Ok(())
+}
+fn ids(name: &str, file: &str) -> Result<(u32, u32)> {
+    if name.is_empty() {
+        return Ok((0, 0));
+    }
+    for line in fs::read_to_string(file).unwrap_or_default().lines() {
+        let a: Vec<_> = line.split(':').collect();
+        if a.len() >= 4 && (a[0] == name || a[2] == name) {
+            return Ok((a[2].parse()?, a[3].parse().unwrap_or(0)));
+        }
+    }
+    Ok((name.parse()?, 0))
+}
+type Output = Arc<Mutex<UnixStream>>;
+fn pump(mut r: impl Read + Send + 'static, w: Output, err: bool) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        let mut b = [0; 8192];
+        while let Ok(n) = r.read(&mut b) {
+            if n == 0 {
+                break;
+            }
+            let d = b[..n].to_vec();
+            if send(
+                &*w.lock().unwrap(),
+                &if err { Frame::Error(d) } else { Frame::Data(d) },
+            )
+            .is_err()
+            {
+                break;
+            }
+        }
+    })
+}
+fn command(job: &Job) -> Result<Command> {
+    ensure!(!job.args.is_empty(), "no command configured");
+    let mut cmd = Command::new(&job.args[0]);
+    cmd.args(&job.args[1..]).env_clear();
+    for item in &job.env {
+        if let Some((k, v)) = item.split_once('=') {
+            cmd.env(k, v);
+        }
+    }
+    let (u, g) = job.user.split_once(':').unwrap_or((&job.user, ""));
+    let (uid, gid) = ids(u, "/etc/passwd")?;
+    cmd.uid(uid)
+        .gid(if g.is_empty() {
+            gid
+        } else {
+            ids(g, "/etc/group")?.0
+        })
+        .current_dir(if job.dir.is_empty() { "/" } else { &job.dir });
+    Ok(cmd)
+}
+fn run(job: Job, mut r: BufReader<UnixStream>, w: Output) -> Result<i32> {
+    let mut cmd = command(&job)?;
+    let mut master = None;
+    if job.tty {
+        let (mut a, mut b) = (0, 0);
+        unsafe {
+            cvt(libc::openpty(
+                &mut a,
+                &mut b,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+            ))?;
+            cvt(libc::fcntl(a, libc::F_SETFD, libc::FD_CLOEXEC))?;
+            master = Some(File::from_raw_fd(a));
+            let slave = File::from_raw_fd(b);
+            cmd.stdin(slave.try_clone()?)
+                .stdout(slave.try_clone()?)
+                .stderr(slave);
+        }
+    } else {
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+    }
+    let tty = job.tty;
+    unsafe {
+        cmd.pre_exec(move || {
+            cvt(libc::setsid())?;
+            if tty {
+                cvt(libc::ioctl(0, libc::TIOCSCTTY, 0))?;
+            }
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn()?;
+    drop(cmd);
+    let pid = child.id() as i32;
+    let mut pumps = vec![];
+    let mut input: Option<File> = Some(if let Some(m) = master {
+        pumps.push(pump(m.try_clone()?, w, false));
+        m
+    } else {
+        pumps.push(pump(child.stdout.take().unwrap(), w.clone(), false));
+        pumps.push(pump(child.stderr.take().unwrap(), w, true));
+        File::from(std::os::fd::OwnedFd::from(child.stdin.take().unwrap()))
+    });
+    thread::spawn(move || {
+        loop {
+            match recv(&mut r) {
+                Ok(Frame::Interrupt) => unsafe {
+                    libc::kill(-pid, libc::SIGINT);
+                },
+                Ok(Frame::Size(rows, cols)) if tty => unsafe {
+                    if let Some(f) = &input {
+                        libc::ioctl(f.as_raw_fd(), libc::TIOCSWINSZ, &[rows, cols, 0, 0]);
+                    }
+                },
+                Ok(Frame::Data(b)) => {
+                    if let Some(f) = &mut input {
+                        let _ = f.write_all(&b);
+                    }
+                }
+                Ok(Frame::Eof) => {
+                    if tty {
+                        if let Some(f) = &mut input {
+                            let _ = f.write_all(&[4]);
+                        }
+                    } else {
+                        input = None
+                    }
+                }
+                Err(_) => {
+                    unsafe {
+                        libc::kill(-pid, libc::SIGHUP);
+                    }
+                    break;
+                }
+                _ => {}
+            }
+        }
+    });
+    let status = child.wait()?;
+    for t in pumps {
+        let _ = t.join();
+    }
+    Ok(status
+        .code()
+        .unwrap_or_else(|| 128 + status.signal().unwrap_or_default()))
+}
+fn serve(s: UnixStream) -> Result<()> {
+    let mut r = BufReader::new(s.try_clone()?);
+    let code = match recv(&mut r)? {
+        Guest::Identity(h, n) => {
+            identity(h, n)?;
+            0
+        }
+        Guest::Sync => {
+            unsafe { libc::sync() };
+            0
+        }
+        Guest::Metrics => {
+            for p in [
+                "/proc/meminfo",
+                "/proc/pressure/memory",
+                "/proc/pressure/io",
+            ] {
+                send(&s, &Frame::Data(fs::read(p)?))?
+            }
+            0
+        }
+        Guest::Run(job) => run(job, r, Arc::new(Mutex::new(s.try_clone()?)))?,
+        Guest::Trim => {
+            let root = File::open("/")?;
+            // Linux fstrim_range: start, length and minimum extent length in bytes.
+            let mut range = [0u64, u64::MAX, 0];
+            let fitrim = libc::_IOWR::<[u64; 3]>(b'X' as u32, 121);
+            unsafe {
+                cvt(libc::ioctl(root.as_raw_fd(), fitrim, &mut range))?;
+            }
+            0
+        }
+        Guest::Launch(job) => {
+            let mut cmd = command(&job)?;
+            let mut child = cmd
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()?;
+            thread::spawn(move || {
+                let _ = child.wait();
+            });
+            0
+        }
+        Guest::Systemd => {
+            ensure!(
+                fs::read_to_string("/proc/1/comm")?.trim() == "systemd",
+                "systemd did not start"
+            );
+            0
+        }
+    };
+    send(&s, &Frame::Exit(code))
+}
+fn main() -> Result<()> {
+    let fd = init()?;
+    if fs::read_to_string("/proc/cmdline")?
+        .split_whitespace()
+        .any(|a| a == "pasiv.systemd=1")
+    {
+        let pid = unsafe { cvt(libc::fork())? };
+        if pid == 0 {
+            unsafe {
+                cvt(libc::setsid())?;
+            }
+        } else {
+            let bin = [
+                "/usr/lib/systemd/systemd",
+                "/lib/systemd/systemd",
+                "/sbin/init",
+            ]
+            .into_iter()
+            .find(|p| std::path::Path::new(p).exists())
+            .context("systemd is missing")?;
+            return Err(Command::new(bin).env("container", "pasiv").exec().into());
+        }
+    }
+    loop {
+        let c = unsafe {
+            libc::accept4(
+                fd,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                libc::SOCK_CLOEXEC,
+            )
+        };
+        if c < 0 {
+            continue;
+        }
+        let s = unsafe { UnixStream::from_raw_fd(c) };
+        thread::spawn(move || {
+            if let Ok(peer) = s.try_clone()
+                && let Err(e) = serve(peer)
+            {
+                let _ = send(&s, &Frame::Error(e.to_string().into_bytes()));
+                let _ = send(&s, &Frame::Exit(127));
+            }
+            let _ = s.shutdown(std::net::Shutdown::Both);
+        });
+    }
+}
