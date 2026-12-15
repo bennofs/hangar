@@ -116,7 +116,7 @@ pub(super) fn start(v: &Vm) -> Result<()> {
     // swtpm opens state on the first INIT from Cloud Hypervisor. Assign
     // this boot's dynamic UID before the VMM can connect.
     let uid = verify(v)?;
-    cvt(unsafe { libc::fchown(file.as_raw_fd(), uid, uid) })?;
+    std::os::unix::fs::fchown(&file, Some(uid), Some(uid))?;
     for _ in 0..150 {
         if fs::symlink_metadata(io.join("control")).is_ok_and(|m| m.file_type().is_socket()) {
             // Once bound, the helper needs no writable directory.

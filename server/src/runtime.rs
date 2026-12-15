@@ -3,7 +3,7 @@ use super::*;
 mod tpm;
 use std::io::BufRead;
 use std::os::{
-    fd::{AsRawFd, FromRawFd},
+    fd::AsRawFd,
     unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt},
 };
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,13 +14,7 @@ pub fn clone_file(src: &Path, dst: &Path, mode: u32) -> Result<()> {
         .open(src)?;
     ensure!(input.metadata()?.is_file(), "expected regular file");
     let output = File::create_new(dst)?;
-    unsafe {
-        cvt(libc::ioctl(
-            output.as_raw_fd(),
-            0x40049409u64 as _,
-            input.as_raw_fd(),
-        ))?;
-    }
+    rustix::fs::ioctl_ficlone(&output, &input)?;
     output.set_permissions(fs::Permissions::from_mode(mode))?;
     output.sync_all()?;
     Ok(())
@@ -194,35 +188,22 @@ impl Watch {
         self.powering_off.load(Ordering::Relaxed)
     }
     pub fn wait_exit(&self, timeout: Duration) -> Result<bool> {
-        let mut fd = libc::pollfd {
-            fd: self.pidfd.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        let start = Instant::now();
-        loop {
-            let remaining = timeout.saturating_sub(start.elapsed());
-            let n = unsafe { libc::poll(&mut fd, 1, remaining.as_millis() as i32) };
-            if n >= 0 {
-                ensure!(fd.revents & libc::POLLNVAL == 0, "invalid VMM watch");
-                return Ok(n > 0);
-            }
-            let err = std::io::Error::last_os_error();
-            if err.kind() != std::io::ErrorKind::Interrupted {
-                return Err(err.into());
-            }
-        }
+        let mut fd = [tunnel::readable(&self.pidfd)];
+        let n = tunnel::poll(&mut fd, Some(timeout))?;
+        ensure!(
+            !fd[0].revents().contains(rustix::event::PollFlags::NVAL),
+            "invalid VMM watch"
+        );
+        Ok(n > 0)
     }
     pub fn reboot_requested(&self) -> bool {
         self.reboot.as_ref().is_some_and(|s| s.accept().is_ok())
     }
 }
 fn watch(v: &mut Vm, pid: u32) -> Result<()> {
-    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
-    if fd < 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    let pidfd = unsafe { File::from_raw_fd(fd as i32) };
+    use rustix::process::{Pid, PidfdFlags, pidfd_open};
+    let pid = Pid::from_raw(pid.try_into()?).context("invalid VMM PID")?;
+    let pidfd = File::from(pidfd_open(pid, PidfdFlags::empty())?);
     let reboot = if v.uefi {
         None
     } else {

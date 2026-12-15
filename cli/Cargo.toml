@@ -10,3 +10,8 @@ serde.workspace = true
 serde_json.workspace = true
 clap.workspace = true
 pasiv-server = { path = "../server" }
+rustix = { workspace = true, features = ["fs", "process", "termios"] }
+signal-hook.workspace = true
+
+[lints]
+workspace = true

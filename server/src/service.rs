@@ -3,10 +3,7 @@
 use super::*;
 use crate::catalog::*;
 use std::collections::BTreeSet;
-use std::os::{
-    fd::{AsRawFd, FromRawFd},
-    unix::{fs::PermissionsExt, net::UnixListener},
-};
+use std::os::unix::{fs::PermissionsExt, net::UnixListener};
 use std::sync::{Arc, Condvar};
 
 enum Source {
@@ -21,20 +18,18 @@ fn export_disk(mut socket: &UnixStream, mut file: File) -> Result<()> {
     send(socket, &json!({"bytes":size}))?;
     let mut offset = 0;
     while offset < size {
-        let start = unsafe { libc::lseek(file.as_raw_fd(), offset as _, libc::SEEK_DATA) };
-        if start < 0 {
-            let error = std::io::Error::last_os_error();
-            if error.raw_os_error() == Some(libc::ENXIO) {
-                break;
-            }
-            return Err(error.into());
-        }
-        let end = unsafe { libc::lseek(file.as_raw_fd(), start, libc::SEEK_HOLE) };
+        use rustix::fs::{SeekFrom as Extent, seek};
+        let start = match seek(&file, Extent::Data(offset)) {
+            Ok(start) => start,
+            Err(rustix::io::Errno::NXIO) => break,
+            Err(e) => return Err(e.into()),
+        };
+        let end = seek(&file, Extent::Hole(start))?;
         ensure!(end > start, "invalid disk extent");
-        offset = (end as u64).min(size);
-        let len = offset - start as u64;
+        offset = end.min(size);
+        let len = offset - start;
         send(socket, &(start, len))?;
-        file.seek(SeekFrom::Start(start as u64))?;
+        file.seek(SeekFrom::Start(start))?;
         ensure!(
             std::io::copy(&mut (&mut file).take(len), &mut socket)? == len,
             "short disk"
@@ -817,25 +812,19 @@ impl Server {
         })?;
         let mut fds: Vec<_> = watches
             .iter()
-            .map(|(_, watch)| libc::pollfd {
-                fd: watch.pidfd.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            })
+            .map(|(_, watch)| tunnel::readable(&watch.pidfd))
             .collect();
         // Refresh the set periodically to include newly started VMs.
-        if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, 1000) } < 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
+        tunnel::poll(&mut fds, Some(Duration::from_secs(1)))?;
         let mut result = Ok(());
-        for ((id, watch), fd) in watches.into_iter().zip(fds) {
-            if fd.revents == 0 {
+        for ((id, watch), fd) in watches.iter().zip(fds) {
+            if fd.revents().is_empty() {
                 continue;
             }
             let _guard = self.lock(vec![id.clone()]);
             // A concurrent stop/start can reuse both the unit name and UID.
-            if let Some(mut v) = self.read(|c| Ok(c.vms.get(&id).cloned()))?
-                && v.watch.as_ref().is_some_and(|f| Arc::ptr_eq(f, &watch))
+            if let Some(mut v) = self.read(|c| Ok(c.vms.get(id).cloned()))?
+                && v.watch.as_ref().is_some_and(|f| Arc::ptr_eq(f, watch))
                 && let Err(e) = self.guest_exit(&mut v)
             {
                 // Retry next pass without blocking cleanup of other exits.
@@ -880,9 +869,12 @@ fn listener(name: &str, uid: Option<u32>) -> Result<UnixListener> {
     Ok(l)
 }
 pub fn serve() -> Result<()> {
-    let kvm = File::open("/dev/kvm")?;
+    // The broker never reads stdin. Reuse fd 0 before starting threads so
+    // we can still reject a client if the soft descriptor limit drops to 3.
+    nix::unistd::close(libc::STDIN_FILENO)?;
+    let reserve = Arc::new(Mutex::new(Some(File::open("/dev/null")?)));
     ensure!(
-        unsafe { libc::ioctl(kvm.as_raw_fd(), 0xae00) } == 12,
+        kvm_ioctls::Kvm::new()?.get_api_version() == 12,
         "KVM required"
     );
     #[cfg(feature = "fault-injection")]
@@ -890,9 +882,7 @@ pub fn serve() -> Result<()> {
     fs::create_dir_all(root())?;
     fs::set_permissions(root(), fs::Permissions::from_mode(0o700))?;
     let lock = File::create(root().join("lock"))?;
-    unsafe {
-        cvt(libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB))?;
-    }
+    lock.try_lock()?;
     let path = root().join("catalog");
     let mut changed = !path.try_exists()?;
     let mut db: Catalog = if !changed {
@@ -954,23 +944,14 @@ pub fn serve() -> Result<()> {
     if let Ok(uid) = env::var("PASIV_LOCAL_UID") {
         listeners.push((listener("local", Some(uid.parse()?))?, true))
     }
-    // The daemon never reads stdin. Reserve its low descriptor so even a
-    // reduced soft limit can leave room to accept and reject one client.
-    let reserve = Arc::new(Mutex::new(Some(unsafe {
-        File::from_raw_fd(libc::STDIN_FILENO)
-    })));
     for (l, local) in listeners {
         let server = server.clone();
         let reserve = reserve.clone();
         l.set_nonblocking(true)?;
         thread::Builder::new().spawn(move || {
-            let mut poll = libc::pollfd {
-                fd: l.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
+            let mut poll = [tunnel::readable(&l)];
             loop {
-                if unsafe { libc::poll(&mut poll, 1, -1) } < 0 {
+                if tunnel::poll(&mut poll, None).is_err() {
                     continue;
                 }
                 let s = match l.accept() {

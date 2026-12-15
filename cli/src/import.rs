@@ -6,9 +6,6 @@ use std::net::Shutdown;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
-extern "C" fn interrupt(_: libc::c_int) {
-    INTERRUPTED.store(true, Ordering::Relaxed);
-}
 
 fn upload(mut w: &UnixStream, mut input: impl Read) -> Result<()> {
     let mut buf = vec![0; 256 << 10];
@@ -167,10 +164,8 @@ pub fn run_import(q: Request) -> Result<()> {
         scope: q.scope,
         vm: format!("import-{}", random(12)?),
     };
-    unsafe {
-        for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
-            libc::signal(signal, interrupt as *const () as _);
-        }
+    for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+        signal_hook::flag::register(signal, &INTERRUPTED)?;
     }
     let id = builder.call(Op::Run {
         name: builder.vm.clone(),

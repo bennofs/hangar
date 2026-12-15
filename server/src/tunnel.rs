@@ -1,10 +1,11 @@
 //! After a successful JSON handshake, TCP is raw and UDP is length-prefixed.
 use anyhow::{Result, ensure};
+use rustix::event::{PollFd, PollFlags};
 use std::{
     borrow::Borrow,
     io::{self, BufReader, Read, Write},
     net::{Shutdown, SocketAddr, TcpStream, UdpSocket},
-    os::{fd::AsRawFd, unix::net::UnixStream},
+    os::{fd::AsFd, unix::net::UnixStream},
     thread,
     time::Duration,
 };
@@ -60,30 +61,27 @@ pub fn read_packet(mut stream: impl Read, buffer: &mut [u8]) -> Result<&[u8]> {
     Ok(&buffer[..n])
 }
 
-pub fn readable(s: &impl AsRawFd) -> libc::pollfd {
-    libc::pollfd {
-        fd: s.as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
-    }
+pub fn readable(s: &impl AsFd) -> PollFd<'_> {
+    PollFd::new(s, PollFlags::IN)
 }
 
-pub fn poll(fds: &mut [libc::pollfd], timeout_ms: i32) -> io::Result<usize> {
+pub fn poll(fds: &mut [PollFd<'_>], timeout: Option<Duration>) -> io::Result<usize> {
+    let start = std::time::Instant::now();
     loop {
-        let n = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, timeout_ms) };
-        if n >= 0 {
-            return Ok(n as usize);
-        }
-        let e = io::Error::last_os_error();
-        if e.kind() != io::ErrorKind::Interrupted {
-            return Err(e);
+        let remaining = timeout
+            .map(|d| d.saturating_sub(start.elapsed()).try_into())
+            .transpose()
+            .map_err(|_| io::ErrorKind::InvalidInput)?;
+        match rustix::event::poll(fds, remaining.as_ref()) {
+            Err(rustix::io::Errno::INTR) => continue,
+            result => return result.map_err(Into::into),
         }
     }
 }
 
 pub fn udp(mut broker: BufReader<&UnixStream>, socket: UdpSocket, stdio: bool) -> Result<()> {
     // Listener peers have no close signal. Stdio ends explicitly at EOF.
-    let idle_ms = if stdio { -1 } else { 60_000 };
+    let idle = (!stdio).then_some(Duration::from_secs(60));
     let stream = *broker.get_ref();
     stream.set_read_timeout(Some(Duration::from_secs(30)))?;
     stream.set_write_timeout(Some(Duration::from_secs(30)))?;
@@ -91,14 +89,14 @@ pub fn udp(mut broker: BufReader<&UnixStream>, socket: UdpSocket, stdio: bool) -
     let mut fds = [readable(stream), readable(&socket)];
     loop {
         let buffered = !broker.buffer().is_empty();
-        if poll(&mut fds, if buffered { 0 } else { idle_ms })? == 0 && !buffered {
+        if poll(&mut fds, if buffered { Some(Duration::ZERO) } else { idle })? == 0 && !buffered {
             return Ok(());
         }
-        if fds[1].revents != 0 {
+        if !fds[1].revents().is_empty() {
             let n = socket.recv(&mut packet)?;
             write_packet(stream, &packet[..n])?;
         }
-        if buffered || fds[0].revents != 0 {
+        if buffered || !fds[0].revents().is_empty() {
             if std::io::BufRead::fill_buf(&mut broker)?.is_empty() {
                 return Ok(());
             }

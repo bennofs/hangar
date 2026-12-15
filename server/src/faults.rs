@@ -28,9 +28,10 @@ pub fn hit(phase: &str) -> Result<()> {
     fs::rename(path, dir.join("hit"))?;
     match action {
         "kill" => {
-            unsafe {
-                libc::raise(libc::SIGKILL);
-            }
+            rustix::process::kill_process(
+                rustix::process::getpid(),
+                rustix::process::Signal::KILL,
+            )?;
             bail!("SIGKILL failed")
         }
         "eio" => Err(std::io::Error::from_raw_os_error(libc::EIO).into()),

@@ -1,38 +1,28 @@
 //! Unprivileged frontend. No catalog or jail access.
 use super::*;
+use rustix::termios::{self, OptionalActions, Termios};
 use std::io::{self, BufRead, IsTerminal};
 use std::sync::atomic::{AtomicBool, Ordering};
 static INTERRUPT: AtomicBool = AtomicBool::new(false);
 static RESIZE: AtomicBool = AtomicBool::new(true);
-extern "C" fn signal(sig: i32) {
-    if sig == libc::SIGINT {
-        INTERRUPT.store(true, Ordering::Relaxed)
-    } else {
-        RESIZE.store(true, Ordering::Relaxed)
-    }
-}
-struct Terminal(libc::termios);
+
+struct Terminal(Termios);
 impl Drop for Terminal {
     fn drop(&mut self) {
-        unsafe {
-            libc::tcsetattr(0, libc::TCSANOW, &self.0);
-        }
+        let _ = termios::tcsetattr(io::stdin(), OptionalActions::Now, &self.0);
     }
 }
 fn interactive(mut r: BufReader<UnixStream>, tty: bool) -> Result<i32> {
-    let _terminal = unsafe {
-        libc::signal(libc::SIGINT, signal as *const () as _);
-        libc::signal(libc::SIGWINCH, signal as *const () as _);
-        if tty && libc::isatty(0) == 1 {
-            let mut term = std::mem::zeroed();
-            cvt(libc::tcgetattr(0, &mut term))?;
-            let guard = Terminal(term);
-            libc::cfmakeraw(&mut term);
-            cvt(libc::tcsetattr(0, libc::TCSANOW, &term))?;
-            Some(guard)
-        } else {
-            None
-        }
+    signal_hook::flag::register(libc::SIGINT, &INTERRUPT)?;
+    signal_hook::flag::register(libc::SIGWINCH, &RESIZE)?;
+    let _terminal = if tty && io::stdin().is_terminal() {
+        let mut term = termios::tcgetattr(io::stdin())?;
+        let guard = Terminal(term.clone());
+        term.make_raw();
+        termios::tcsetattr(io::stdin(), OptionalActions::Now, &term)?;
+        Some(guard)
+    } else {
+        None
     };
     let w = ArcWriter::new(Mutex::new(r.get_ref().try_clone()?));
     let input = w.clone();
@@ -59,13 +49,11 @@ fn interactive(mut r: BufReader<UnixStream>, tty: bool) -> Result<i32> {
             if INTERRUPT.swap(false, Ordering::Relaxed) {
                 let _ = send(&*w.lock().unwrap(), &Frame::Interrupt);
             }
-            if tty && RESIZE.swap(false, Ordering::Relaxed) {
-                unsafe {
-                    let mut ws: libc::winsize = std::mem::zeroed();
-                    if libc::ioctl(0, libc::TIOCGWINSZ, &mut ws) == 0 {
-                        let _ = send(&*w.lock().unwrap(), &Frame::Size(ws.ws_row, ws.ws_col));
-                    }
-                }
+            if tty
+                && RESIZE.swap(false, Ordering::Relaxed)
+                && let Ok(ws) = termios::tcgetwinsize(io::stdin())
+            {
+                let _ = send(&*w.lock().unwrap(), &Frame::Size(ws.ws_row, ws.ws_col));
             }
             thread::sleep(Duration::from_millis(30))
         }
@@ -143,17 +131,8 @@ pub fn request(mut q: Request) -> Result<()> {
             }
             out.sync_all()?;
             // Publish a complete file without replacing an existing path.
-            let from = std::ffi::CString::new(tmp.as_os_str().as_encoded_bytes())?;
-            let to = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())?;
-            unsafe {
-                cvt(libc::renameat2(
-                    libc::AT_FDCWD,
-                    from.as_ptr(),
-                    libc::AT_FDCWD,
-                    to.as_ptr(),
-                    libc::RENAME_NOREPLACE,
-                ))?;
-            }
+            use rustix::fs::{CWD, RenameFlags, renameat_with};
+            renameat_with(CWD, &tmp, CWD, path, RenameFlags::NOREPLACE)?;
             Ok(())
         })();
         if result.is_err() {
@@ -170,8 +149,19 @@ pub fn request(mut q: Request) -> Result<()> {
 }
 pub fn exchange(q: &mut Request) -> Result<(BufReader<UnixStream>, Value)> {
     let s = connect(q)?;
-    send(&s, q)?;
     let mut r = BufReader::new(s);
+    if let Err(error) = send(r.get_ref(), q) {
+        // Under descriptor pressure the broker can reject us before we write.
+        if error
+            .downcast_ref::<io::Error>()
+            .is_some_and(|e| e.kind() == io::ErrorKind::BrokenPipe)
+            && let Ok(response) = recv::<Value>(&mut r)
+            && let Some(message) = response["error"].as_str()
+        {
+            bail!("{message}");
+        }
+        return Err(error);
+    }
     let response: Value = recv(&mut r)?;
     if let Some(e) = response["error"].as_str() {
         bail!("{e}")

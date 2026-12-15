@@ -96,8 +96,7 @@ pub fn serve(slot: u32, online: bool) -> Result<()> {
     v4.bind(&std::net::SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 67).into())?;
     let v4 = UdpSocket::from(v4);
 
-    let index = unsafe { libc::if_nametoindex(c"tap0".as_ptr()) };
-    ensure!(index != 0, "missing tap0");
+    let index = rustix::net::netdevice::name_to_index(&v4, "tap0")?;
     let v6 = Socket::new(Domain::IPV6, Type::RAW, Some(Protocol::ICMPV6))?;
     v6.bind_device(Some(b"tap0"))?;
     v6.set_multicast_hops_v6(255)?;
@@ -113,9 +112,9 @@ pub fn serve(slot: u32, online: bool) -> Result<()> {
         UnixDatagram::unbound()?.send_to(b"READY=1", path)?;
     }
     loop {
-        let timeout = next.saturating_duration_since(Instant::now()).as_millis() as i32;
-        tunnel::poll(&mut fds, timeout)?;
-        if fds[0].revents != 0 {
+        let timeout = next.saturating_duration_since(Instant::now());
+        tunnel::poll(&mut fds, Some(timeout))?;
+        if !fds[0].revents().is_empty() {
             let (n, src) = v4.recv_from(&mut buf)?;
             if src.port() == 68
                 && n < buf.len()
@@ -131,7 +130,7 @@ pub fn serve(slot: u32, online: bool) -> Result<()> {
                 let _ = v4.send_to(&reply, (dest, 68));
             }
         }
-        if fds[1].revents != 0 {
+        if !fds[1].revents().is_empty() {
             let (n, src) = v6.recv_from(&mut buf)?;
             if n >= 8
                 && buf[..2] == [133, 0]

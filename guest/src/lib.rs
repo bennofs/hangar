@@ -56,10 +56,3 @@ pub fn recv<T: serde::de::DeserializeOwned>(r: &mut impl BufRead) -> Result<T> {
     ensure!(buf.last() == Some(&10), "incomplete or oversized message");
     Ok(serde_json::from_slice(&buf)?)
 }
-pub fn cvt(n: i32) -> std::io::Result<i32> {
-    if n < 0 {
-        Err(std::io::Error::last_os_error())
-    } else {
-        Ok(n)
-    }
-}

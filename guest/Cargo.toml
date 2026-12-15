@@ -7,10 +7,17 @@ edition = "2024"
 sha2 = "0.10"
 hex = "0.4"
 anyhow.workspace = true
-libc.workspace = true
+rustix = { workspace = true, features = ["fs", "mount", "process", "pty", "system", "termios"] }
+rustix-libc-wrappers = { version = "0.1", features = ["process"] }
+nix = { workspace = true, features = ["signal"] }
+signal-hook.workspace = true
+socket2.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 
 [[bin]]
 name = "pasiv-init"
 path = "src/main.rs"
+
+[lints]
+workspace = true

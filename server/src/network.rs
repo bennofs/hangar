@@ -16,13 +16,12 @@ pub fn tunnel(v: &Vm, port: u16, udp: bool) -> Result<socket2::Socket> {
     // UEFI guests have a router namespace. Connect from their on-link
     // gateway so replies never require a default route.
     let socket = if v.uefi {
-        use std::os::fd::AsRawFd;
+        use rustix::thread::{LinkNameSpaceType, move_into_link_name_space};
+        use std::os::fd::AsFd;
         let ns = File::open(Path::new("/run/netns").join(v.iface()))?;
         thread::Builder::new()
             .spawn(move || -> Result<Socket> {
-                unsafe {
-                    cvt(libc::setns(ns.as_raw_fd(), libc::CLONE_NEWNET))?;
-                }
+                move_into_link_name_space(ns.as_fd(), Some(LinkNameSpaceType::Network))?;
                 let socket = Socket::new(Domain::IPV4, kind, None)?;
                 socket.bind_device(Some(b"tap0"))?;
                 Ok(socket)

@@ -12,7 +12,7 @@ fn path() -> Result<PathBuf> {
                 .filter(|p| {
                     p.is_absolute()
                         && p.metadata()
-                            .is_ok_and(|m| m.uid() == unsafe { libc::geteuid() })
+                            .is_ok_and(|m| m.uid() == rustix::process::geteuid().as_raw())
                 })
                 .map(|p| p.join(".local/state"))
         })
@@ -51,7 +51,7 @@ fn lock(file: &Path) -> Result<Option<File>> {
     };
     let m = dir.metadata()?;
     ensure!(
-        m.uid() == unsafe { libc::geteuid() } && m.mode() & 0o077 == 0,
+        m.uid() == rustix::process::geteuid().as_raw() && m.mode() & 0o077 == 0,
         "Pasiv state directory must be private"
     );
     dir.lock()?;
@@ -74,7 +74,7 @@ pub fn saved() -> Result<Option<String>> {
     };
     let m = f.metadata()?;
     ensure!(
-        m.is_file() && m.uid() == unsafe { libc::geteuid() } && m.mode() & 0o077 == 0,
+        m.is_file() && m.uid() == rustix::process::geteuid().as_raw() && m.mode() & 0o077 == 0,
         "unsafe Pasiv credential file"
     );
     let mut token = String::new();

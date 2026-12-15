@@ -66,10 +66,12 @@ fn listen_udp(q: &mut Request, socket: UdpSocket) -> Result<()> {
         let mut fds = vec![tunnel::readable(&socket)];
         fds.extend(peers.iter().map(|(_, r)| tunnel::readable(r.get_ref())));
         let buffered = peers.iter().any(|(_, r)| !r.buffer().is_empty());
-        tunnel::poll(&mut fds, if buffered { 0 } else { -1 })?;
+        tunnel::poll(&mut fds, buffered.then_some(Duration::ZERO))?;
+        // Release the descriptor borrows before removing disconnected peers.
+        let ready: Vec<_> = fds.into_iter().map(|fd| !fd.revents().is_empty()).collect();
         for i in (0..peers.len()).rev() {
             let (addr, r) = &mut peers[i];
-            if fds[i + 1].revents != 0 || !r.buffer().is_empty() {
+            if ready[i + 1] || !r.buffer().is_empty() {
                 match tunnel::read_packet(r, &mut packet) {
                     Ok(data) => {
                         let _ = socket.send_to(data, *addr);
@@ -80,7 +82,7 @@ fn listen_udp(q: &mut Request, socket: UdpSocket) -> Result<()> {
                 }
             }
         }
-        if fds[0].revents == 0 {
+        if !ready[0] {
             continue;
         }
         let (n, addr) = socket.recv_from(&mut packet)?;
