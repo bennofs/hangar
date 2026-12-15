@@ -4,6 +4,7 @@ set -euo pipefail
 test -c /dev/kvm
 test "$(id -u)" = 0
 bin=$1
+source "$(dirname "$0")/jq.sh"
 export PASIV_ROOT=$(mktemp -d "$3/pasiv.XXXXXXXX")
 export PASIV_RUN=$(mktemp -d /run/pasiv.XXXXXXXX)
 export PASIV_LOCAL_UID=${SUDO_UID:-65534}

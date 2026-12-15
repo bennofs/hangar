@@ -7,6 +7,7 @@ if (( $# != 5 )); then
   exit 2
 fi
 bin=$1
+source "$(dirname "$0")/jq.sh"
 fixture=$2
 store=$3
 raw=$4

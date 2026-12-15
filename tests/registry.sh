@@ -3,6 +3,7 @@
 set -euo pipefail
 test "$(id -u)" = 0
 bin=$1
+source "$(dirname "$0")/jq.sh"
 ref=${3:-docker://docker.io/library/busybox:latest}
 export PASIV_ROOT=$(mktemp -d "$2/pasiv.XXXXXXXX")
 export PASIV_RUN=$(mktemp -d /run/pasiv.XXXXXXXX)
