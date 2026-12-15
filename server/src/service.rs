@@ -438,15 +438,10 @@ impl Server {
         let guard = self.lock(locks);
         let mut v = self.read(|c| a.vm(&c.vms, &id))?;
         if v.uefi
-            && (v.running && matches!(q.op, Op::Image(ImageOp::Create { .. }))
-                || matches!(
-                    q.op,
-                    Op::Exec { .. }
-                        | Op::Disk(DiskOp::Trim { .. })
-                        | Op::Resize { .. }
-                        | Op::Fork { .. }
-                        | Op::Image(ImageOp::Create { memory: true, .. })
-                ))
+            && matches!(
+                q.op,
+                Op::Exec { .. } | Op::Disk(DiskOp::Trim { .. }) | Op::Resize { .. }
+            )
         {
             bail!("operation unsupported for UEFI guests");
         }
@@ -595,6 +590,7 @@ impl Server {
                         ..
                     } | Op::Image(ImageOp::Create { memory: true, .. })
                 );
+                ensure!(!v.uefi || !memory, "UEFI guests support disk-only capture");
                 name(n)?;
                 let running = v.running;
                 let mut d = Stage::new()?;

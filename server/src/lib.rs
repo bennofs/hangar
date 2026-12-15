@@ -168,7 +168,7 @@ pub enum Op {
     Fork {
         vm: String,
         name: String,
-        /// Boot a copy of the disk without cloning memory
+        /// Boot a copy of the disk without cloning memory (required for UEFI)
         #[arg(long)]
         disk_only: bool,
     },

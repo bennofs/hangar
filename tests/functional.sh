@@ -236,6 +236,7 @@ start_firmware() {
   grep -F "${prefix%::/64}:" "$tmp/routes" | grep '/64 scope global'
   deny grep '^default' "$tmp/routes"
   check_tpm "$id"
+  deny grep -Fx prior-boot "$tmp/routes"
   grep '^resets ' "$tmp/routes" >"$PASIV_RUN/tpm-resets"
   systemctl show -p MainPID --value "pasiv-tpm-$id.service" >"$PASIV_RUN/tpm-pid"
   addr6=$(awk '/inet6 .*scope global/ {split($2,a,"/"); print a[1]; exit}' "$tmp/routes")
@@ -245,7 +246,7 @@ start_firmware() {
 }
 
 recover_firmware() {
-  local id
+  local id copy copy_id addr info
   id=$(<"$PASIV_RUN/firmware-id")
   section "UEFI recovery and unsupported operations"
   p inspect firmware | jq -e '.running and (.effective_online | not)' >/dev/null
@@ -255,8 +256,25 @@ recover_firmware() {
   p metrics firmware >/dev/null
   deny p exec firmware echo
   deny p disk trim firmware
-  deny p image create firmware unsupported
-  deny p fork firmware unsupported --disk-only
+  deny p image create firmware unsupported --memory
+  deny p fork firmware unsupported
+
+  section "Live UEFI disk capture and fork"
+  p image create firmware live-efi
+  p restore live-efi restored-efi
+  p fork firmware forked-efi --disk-only
+  for copy in restored-efi forked-efi; do
+    info=$(p inspect "$copy")
+    jq -e '.uefi and .running and (.tpm | not)' <<<"$info" >/dev/null
+    copy_id=$(jq -er .id <<<"$info")
+    addr=$(jq -er '.addresses[0]' <<<"$info")
+    eventually ip netns exec "pv${copy_id:0:12}" curl --noproxy '*' -fs --max-time 1 "http://$addr/" -o "$tmp/routes"
+    grep -Fx prior-boot "$tmp/routes"
+    p kill "$copy"
+    p delete "$copy"
+  done
+  p image delete live-efi
+  printf 'GET / HTTP/1.0\r\n\r\n' | p tunnel firmware 80 --stdio | grep '/30 scope global'
   p stop firmware --timeout 10
   vm_stopped firmware
   deny systemctl is-active --quiet "pasiv-tpm-$id.service"

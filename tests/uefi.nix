@@ -38,6 +38,12 @@ in pkgs.runCommand "pasiv-uefi.raw" {
   udhcpc -i eth0 -s /lease
   while ! ip -6 addr show dev eth0 | grep 'scope global' | grep -qv tentative; do sleep .05; done
   { ip addr show dev eth0; ip route; ip -6 route; } >/www/index.html
+  # Sector 1024 is between the GPT and the EFI partition. Report whether
+  # this disk already booted, then persist a marker for live disk copies.
+  if dd if=/dev/vda bs=512 skip=1024 count=1 2>/dev/null | grep -q booted; then
+    echo prior-boot >>/www/index.html
+  fi
+  echo booted | dd of=/dev/vda bs=512 seek=1024 conv=notrunc,fsync
   mount -t efivarfs efivarfs /sys/firmware/efi/efivars
   {
     for var in SecureBoot SetupMode; do

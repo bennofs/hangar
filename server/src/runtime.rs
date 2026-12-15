@@ -634,7 +634,11 @@ pub fn snapshot(v: &Vm, dest: &Path, memory: bool) -> Result<()> {
         "detach secondary disk before snapshot"
     );
     verify(v)?;
-    guest(v, Guest::Sync)?;
+    // Agentless UEFI guests get a crash-consistent disk. Cloud Hypervisor
+    // drains active block requests on pause, but cannot flush guest caches.
+    if !v.uefi {
+        guest(v, Guest::Sync)?;
+    }
     let save = v.dir().join("jail/save");
     for p in fs::read_dir(&save)? {
         fs::remove_file(p?.path())?;
