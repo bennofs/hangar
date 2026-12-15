@@ -2,13 +2,23 @@
 
 Run on a dedicated systemd host with KVM and a writable reflink filesystem. The harness runs as root to set up systemd units and networking. It uses an unprivileged CLI for workload operations. Install Bash, Python 3, util-linux, jq, coreutils, grep, diffutils, iproute2, curl, awk and ping. If jq is missing from the test process’s PATH, the shell tests use nix-build to resolve the pinned jq before creating any resources. This also works when sudo omits the default Nix profile from PATH.
 
+## Building locally
+
+Run `./build` for the release package. It prints the package path and forwards arguments to `nix-build`. The script uses util-linux `flock` to queue builds across worktrees sharing the same user cache and runs one Nix job at a time. Direct `nix-build` calls still work and bypass this queue.
+
+For quick host edits use `package=$(./build --dev)` with a local Rust toolchain. Cargo reuses `target/debug` across edits. Nix snapshots the two debug executables and wraps them with the same guest and runtime dependencies as the release build. Use this package on the build host only. Run `./build` for release verification and timing.
+
+Crane caches compiled dependencies separately for the host and static guest. A change to the shared guest library rebuilds both applications. Run `tests/build.sh` to check which derivations change after source edits.
+
+## Running the suite
+
 Build all three fixtures before timing the suite. All five arguments are required. Rebuild the raw fixtures after updating the tests. The systemd disk includes PID 1, its executor, runtime libraries and the oneshot service. The UEFI disk uses a minimal GRUB installation.
 
 ```sh
-package=$(nix-build --no-out-link)
-fixture=$(nix-build tests --no-out-link)
-raw=$(nix-build tests/systemd.nix --arg raw true --no-out-link)
-efi=$(nix-build tests/uefi.nix --no-out-link)
+package=$(./build)
+fixture=$(./build tests)
+raw=$(./build tests/systemd.nix --arg raw true)
+efi=$(./build tests/uefi.nix)
 time sudo bash tests/functional.sh "$package/bin/pasiv" "$fixture" /mnt/reflinks "$raw" "$efi"
 ```
 
@@ -30,7 +40,7 @@ The separate lifecycle checks exercise Firecracker memory growth and shrink, spa
 
 ```sh
 sudo bash tests/lifecycle.sh "$package/bin/pasiv" "$fixture" /mnt/reflinks
-pasiv image import init-test "$(nix-build tests/systemd.nix --no-out-link)"
+pasiv image import init-test "$(./build tests/systemd.nix)"
 pasiv run manager --systemd --image init-test
 pasiv exec manager /bin/busybox cat /proc/1/comm
 pasiv exec manager /bin/busybox test -e /run/started
@@ -47,8 +57,8 @@ Use [the reliability harness](../tests/reliability.py) on a dedicated Linux test
 The default run includes all five cases, starting with `storage` and `vm`, followed by `pressure`, `limits` and `random`. It requires the [fault-injection build and storage prerequisites](#storage-faults-and-crash-recovery), a local OCI fixture and a writable reflink directory visible to systemd. The harness checks the arguments before starting tests.
 
 ```sh
-faults=$(nix-build --no-out-link --arg faultInjection true)
-fixture=$(nix-build tests --no-out-link)
+faults=$(./build --arg faultInjection true)
+fixture=$(./build tests)
 sudo python3 -B tests/reliability.py "$faults/bin/pasiv" \
   --fixture "$fixture" --store /mnt/reflinks --seed 42 --steps 7
 ```
@@ -78,8 +88,8 @@ The memory test expects the broker to die and checks recovery after an explicit 
 Build the instrumented broker separately. The default package and NixOS service compile out the checkpoints. Use the instrumented package only on a dedicated test host with KVM, systemd, loop devices, Btrfs, btrfs-progs and at least 4 GiB free under `/var/tmp`. Do not run another VM suite concurrently.
 
 ```sh
-faults=$(nix-build --no-out-link --arg faultInjection true)
-fixture=$(nix-build tests --no-out-link)
+faults=$(./build --arg faultInjection true)
+fixture=$(./build tests)
 sudo python3 -B tests/reliability.py "$faults/bin/pasiv" \
   --case storage --fixture "$fixture" --seed 42 --steps 30
 ```

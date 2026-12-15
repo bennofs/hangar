@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# Serialize builds across worktrees, including the local Cargo step.
+set -euo pipefail
+cd "$(dirname "$0")"
+cache=${XDG_CACHE_HOME:-$HOME/.cache}/pasiv
+mkdir -p "$cache"
+exec 9>"$cache/build.lock"
+flock 9
+
+args=(--no-out-link --max-jobs 1)
+if [[ ${1:-} == --dev ]]; then
+  shift
+  if (( $# )); then echo "Usage: ./build --dev" >&2; exit 2; fi
+  cargo build --locked --target-dir target -p pasiv -p pasiv-server
+  args+=(--argstr devBin "$PWD/target/debug")
+fi
+exec nix-build "${args[@]}" "$@"
