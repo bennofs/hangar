@@ -35,3 +35,27 @@ pasiv delete manager
 ```
 
 Exec readiness precedes completion of the systemd boot transaction. Wait for the unit marker when testing a service that starts asynchronously.
+
+## Release reliability tests
+
+Use [the reliability harness](../tests/reliability.py) on a dedicated Linux test host with KVM, Python 3.12+, util-linux, systemd and cgroup v2 with memory and PID accounting. Run it separately from the timed functional suite. It starts its own broker and runs the CLI as UID 65534. Run one VM suite at a time on a host without another pasiv instance.
+
+```sh
+package=$(nix-build --no-out-link)
+fixture=$(nix-build tests --no-out-link)
+sudo python3 tests/reliability.py "$package/bin/pasiv" --seed 42 --steps 100
+sudo python3 tests/reliability.py "$package/bin/pasiv" --case vm --seed 42 --steps 7 \
+  --fixture "$fixture" --store /mnt/reflinks
+```
+
+Omit `--seed` for a new sequence. Save stdout and stderr together with the package path, Python version, kernel, seed, case and step count. Repeat the same command with the printed seed to replay the operations. Scheduling and error messages may vary. Each failed check makes the command exit nonzero. A broken prerequisite or a model mismatch stops the run immediately.
+
+The default `all` runs the three broker cases below. Use `--case` to run one independently. Each run uses fresh state. Reproduce a failure from `all` with `all` so the earlier operations match.
+
+- `pressure` fills blocks and inodes independently on a private 16 MiB tmpfs. It checks read availability, failed mutations, startup, recovery after freeing space, interrupted image replacement, a full client export volume and the broker's file descriptor limit.
+- `limits` places only the test broker in disposable systemd scopes. It checks service recovery after lifting the task limit, then forces a cgroup memory kill and verifies catalog and image contents after an explicit restart.
+- `random` generates up to 100 operations per seed. It varies image names, sparse content, sizes around 512-byte and 64 KiB boundaries, reimports, bad digests, remaining storage and broker kills between requests. A separate model compares image IDs, names, original bytes and staged directories after each step.
+
+The separate `vm` case needs a writable, reflink-capable directory visible to systemd. It shuffles groups of seven operations per backend, covering writes, broker kills, guest reboots, discard, resizing, disk forks and memory snapshots. It checks persistence and offline state after each step. Use a multiple of seven for full groups. It never fills the supplied filesystem. If VM cleanup fails, the harness prints the retained store path.
+
+The suite treats readable catalog queries under storage pressure, restart availability, actionable resource errors, clean export retries and repeated resize requests as proposed reliability goals. These checks can fail on the current implementation. The memory test expects the broker to die and checks recovery. It does not test service-manager restart policy. The tmpfs probes do not simulate guest disk exhaustion, reflink metadata exhaustion, power loss or a crash during a specific commit phase.
