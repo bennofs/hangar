@@ -1,6 +1,7 @@
 //! A separate network namespace gives every VMM the same restore-safe tap name.
 //! Only the broker changes the host end, which starts disconnected.
 use super::*;
+pub mod advertisements;
 use std::process::Stdio;
 fn ip(args: &[&str]) -> Result<()> {
     run(Command::new("ip").args(args))?;
@@ -294,49 +295,29 @@ pub fn routes(v: &Vm, online: bool) -> Result<()> {
 }
 
 fn advertise(v: &Vm, online: bool) -> Result<()> {
-    let [a, g, ..] = addresses(v);
-    let h = v.iface();
-    let router = if online {
-        format!("--dhcp-option=option:router,{g}")
-    } else {
-        "--dhcp-option=option:router".into()
-    };
-    run(Command::new("systemd-run").args([
+    let mut cmd = Command::new("systemd-run");
+    cmd.args([
         "--quiet",
         "--collect",
-        "--service-type=forking",
+        "--service-type=notify",
         &format!("--unit=pasiv-dhcp-{}", v.id),
         &format!("--property=BindsTo={}", v.unit()),
         &format!("--property=After={}", v.unit()),
-        &format!("--property=NetworkNamespacePath=/run/netns/{h}"),
+        &format!("--property=NetworkNamespacePath=/run/netns/{}", v.iface()),
         "--property=DynamicUser=yes",
         "--property=PrivateDevices=yes",
         "--property=NoNewPrivileges=yes",
         "--property=ProtectHome=yes",
-        "--property=CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_NET_RAW CAP_NET_ADMIN",
-        "--property=AmbientCapabilities=CAP_NET_BIND_SERVICE CAP_NET_RAW CAP_NET_ADMIN",
+        "--property=CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_NET_RAW",
+        "--property=AmbientCapabilities=CAP_NET_BIND_SERVICE CAP_NET_RAW",
         "--property=Restart=on-failure",
-        &env::var("PASIV_DNSMASQ")?,
-        "--conf-file=",
-        "--pid-file=",
-        "--port=0",
-        "--interface=tap0",
-        "--bind-interfaces",
-        "--leasefile-ro",
-        "--dhcp-authoritative",
-        "--no-ping",
-        "--dhcp-broadcast",
-        &format!("--dhcp-range={a},{a},255.255.255.252,2m"),
-        &router,
-        if online {
-            "--ra-param=tap0,10"
-        } else {
-            "--ra-param=tap0,10,0"
-        },
-        "--dhcp-option=option:dns-server,1.1.1.1",
-        "--enable-ra",
-        "--dhcp-range=::,constructor:tap0,ra-only,64,1h",
-        "--dhcp-option=option6:dns-server,[2606:4700:4700::1111]",
-    ]))?;
+    ])
+    .arg(env::current_exe()?)
+    .arg("router")
+    .arg(v.slot.to_string());
+    if online {
+        cmd.arg("--online");
+    }
+    run(&mut cmd)?;
     Ok(())
 }

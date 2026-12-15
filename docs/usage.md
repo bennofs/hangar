@@ -79,7 +79,7 @@ Use a whole raw disk for the host architecture with an EFI system partition, a f
 
 `--uefi` selects Cloud Hypervisor and detached operation. The VM keeps this mode across restarts. Success means the hypervisor started, with no check that the guest OS booted. Use fixed RAM. Workload commands, `--systemd`, `-t`, exec, trim, resize, ballooning, snapshots and forks are unavailable. Host metrics remain available. **Stop powers off the VM immediately.** Shut down the OS first to flush writes.
 
-Each VM has a private IPv6 /64 shown as `ipv6_prefix` in inspect. Managed Linux guests use the fixed address at `addresses[2]`. UEFI guests use DHCPv4 for `addresses[0]` and IPv6 router advertisements for SLAAC and the default route. Their `addresses[2]` is null because the OS chooses the interface identifier and may use privacy addresses. Pasiv permits outgoing IPv6 sources within that VM's prefix. DNS servers are 1.1.1.1 and 2606:4700:4700::1111. Address configuration stays local to the VM while offline. The host still blocks external traffic in offline mode.
+Each VM has a private IPv6 /64 shown as `ipv6_prefix` in inspect. Managed Linux guests use the fixed address at `addresses[2]`. For each UEFI guest, a `pasivd` worker in its router namespace leases `addresses[0]` over DHCPv4 for two minutes and advertises the IPv6 prefix for SLAAC. Their `addresses[2]` is null because the OS chooses the interface identifier and may use privacy addresses. Pasiv permits outgoing IPv6 sources within that VM's prefix. DNS servers are 1.1.1.1 and 2606:4700:4700::1111. Address configuration stays local to the VM while offline. The host still blocks external traffic in offline mode.
 
 ## Tunnels
 

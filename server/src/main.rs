@@ -111,10 +111,17 @@ struct Daemon {
 enum Worker {
     #[command(hide = true)]
     Unpack { fs: RootFs },
+    #[command(hide = true)]
+    Router {
+        slot: u32,
+        #[arg(long)]
+        online: bool,
+    },
 }
 fn main() -> Result<()> {
     match Daemon::parse().worker {
         None => service::serve(),
         Some(Worker::Unpack { fs }) => images::unpack(fs),
+        Some(Worker::Router { slot, online }) => network::advertisements::serve(slot, online),
     }
 }

@@ -25,7 +25,6 @@ in pkgs.runCommand "pasiv" { nativeBuildInputs = [ pkgs.makeWrapper ]; passthru 
   makeWrapper ${host}/bin/pasivd $out/bin/pasivd \
     --prefix PATH : ${lib.makeBinPath (vmms ++ importTools ++ (with pkgs; [ skopeo curl iproute2 nftables systemd coreutils procps ]))} \
     --set PASIV_FIRMWARE ${pkgs.OVMF-cloud-hypervisor.fd}/FV/${firmware} \
-    --set PASIV_DNSMASQ ${pkgs.dnsmasq}/bin/dnsmasq \
     --set PASIV_GUEST ${guest} \
     --set PASIV_CLOSURE ${closure vmms} \
     --set PASIV_FETCH_CLOSURE ${closure [ pkgs.skopeo pkgs.curl ]} \

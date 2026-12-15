@@ -194,9 +194,8 @@ start_firmware() {
 }
 
 recover_firmware() {
-  local id prefix
+  local id
   id=$(<"$PASIV_RUN/firmware-id")
-  prefix=$(<"$PASIV_RUN/firmware-prefix")
   section "UEFI recovery and unsupported operations"
   p inspect firmware | jq -e '.running and (.effective_online | not)' >/dev/null
   systemctl is-active --quiet "pasiv-dhcp-$id.service"
@@ -207,8 +206,21 @@ recover_firmware() {
   deny p snapshot create firmware unsupported
   deny p fork firmware unsupported --disk
   p stop firmware
+  deny systemctl is-active --quiet "pasiv-dhcp-$id.service"
+}
+
+restart_firmware() {
+  local id prefix addr
+  id=$(<"$PASIV_RUN/firmware-id")
+  prefix=$(<"$PASIV_RUN/firmware-prefix")
+  section "UEFI online DHCP and router advertisements"
   p start firmware
-  p inspect firmware | jq -e --arg prefix "$prefix" '.uefi and .ipv6_prefix == $prefix' >/dev/null
+  p inspect firmware | jq -e --arg prefix "$prefix" '.uefi and .effective_online and .ipv6_prefix == $prefix' >/dev/null
+  addr=$(p inspect firmware | jq -r '.addresses[0]')
+  eventually ip netns exec "pv${id:0:12}" curl --noproxy '*' -fs --max-time 1 "http://$addr/" -o "$tmp/routes"
+  grep -F "$addr/30" "$tmp/routes"
+  grep '^default via 10\.' "$tmp/routes"
+  grep '^default via fe80:' "$tmp/routes"
   p stop firmware
   p delete firmware
   deny systemctl is-active --quiet "pasiv-dhcp-$id.service"
@@ -469,6 +481,7 @@ start_job recover_backend cloud-hypervisor receiver
 join_jobs
 
 p scope network online
+start_job restart_firmware
 start_job prepare_attachment firecracker donor
 start_job prepare_attachment cloud-hypervisor receiver
 join_jobs
