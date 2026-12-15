@@ -2,11 +2,20 @@
 let
   kernel = pkgs.linux_6_18;
   arm = pkgs.stdenv.hostPlatform.isAarch64;
+  lifecycle = pkgs.runCommandCC "pasiv-lifecycle.ko" {
+    nativeBuildInputs = kernel.moduleBuildDependencies;
+  } ''
+    cp ${./lifecycle.c} lifecycle.c
+    echo 'obj-m := lifecycle.o' > Makefile
+    make -C ${kernel.dev}/lib/modules/${kernel.modDirVersion}/build M="$PWD" modules
+    cp lifecycle.ko "$out"
+  '';
 in pkgs.runCommand "pasiv-guest" {
   nativeBuildInputs = with pkgs; [ kmod xz cpio zstd gzip ];
 } ''
   mkdir -p $out tree/mods
   cp ${init}/bin/pasiv-init tree/init
+  cp ${lifecycle} tree/mods/lifecycle
   ${if arm then "cp ${kernel}/Image $out/kernel" else ''
     # Linux boot protocol, setup_sects, payload_offset and payload_length.
     image=${kernel}/bzImage

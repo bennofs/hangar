@@ -2,7 +2,7 @@
 use super::*;
 use std::io::BufRead;
 use std::os::{
-    fd::AsRawFd,
+    fd::{AsRawFd, FromRawFd},
     unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt},
 };
 pub fn clone_file(src: &Path, dst: &Path, mode: u32) -> Result<()> {
@@ -170,7 +170,43 @@ pub fn guest(v: &Vm, msg: Guest) -> Result<String> {
         }
     }
 }
-pub fn recover(v: &Vm) -> Result<()> {
+pub struct Watch {
+    pub pidfd: File,
+    reboot: Option<std::os::unix::net::UnixListener>,
+}
+impl Watch {
+    pub fn reboot_requested(&self) -> bool {
+        self.reboot.as_ref().is_some_and(|s| s.accept().is_ok())
+    }
+}
+fn watch(v: &mut Vm, pid: u32) -> Result<()> {
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let pidfd = unsafe { File::from_raw_fd(fd as i32) };
+    let reboot = if v.uefi {
+        None
+    } else {
+        // Stage outside the VMM-writable directory, then publish the host
+        // endpoint for vsock port 1025. Rebind it on broker recovery too.
+        let path = v.dir().join("reboot");
+        let _ = fs::remove_file(&path);
+        let dir = File::open(v.dir())?;
+        let listener = std::os::unix::net::UnixListener::bind(format!(
+            "/proc/self/fd/{}/reboot",
+            dir.as_raw_fd()
+        ))?;
+        listener.set_nonblocking(true)?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o666))?;
+        fs::rename(path, v.dir().join("jail/io/vsock_1025"))?;
+        Some(listener)
+    };
+    v.watch = Some(Watch { pidfd, reboot }.into());
+    Ok(())
+}
+pub fn recover(v: &mut Vm) -> Result<()> {
+    watch(v, pid(v)?)?;
     verify(v)?;
     // A broker crash during snapshot creation can leave the VMM paused.
     let path = match v.backend {
@@ -283,6 +319,11 @@ pub fn boot(v: &mut Vm, state: Option<&Path>, online: bool) -> Result<()> {
         .arg("/io/api");
     if !fc {
         cmd.args(["--seccomp", "true"]);
+        // Managed guests need identity, network and workload setup after reset.
+        // Firmware guests can reboot directly in Cloud Hypervisor.
+        if !v.uefi {
+            cmd.args(["--guest-reset-action", "exit-vmm"]);
+        }
     }
     network::prepare(v)?;
     run(&mut cmd)?;
@@ -292,7 +333,9 @@ pub fn boot(v: &mut Vm, state: Option<&Path>, online: bool) -> Result<()> {
         }
         thread::sleep(Duration::from_millis(10))
     }
-    v.uid = fs::metadata(format!("/proc/{}", pid(v)?))?.uid();
+    let main_pid = pid(v)?;
+    v.uid = fs::metadata(format!("/proc/{main_pid}"))?.uid();
+    watch(v, main_pid)?;
     verify(v)?;
     for d in disks.iter().chain([&jail.join("save")]) {
         std::os::unix::fs::chown(d, Some(v.uid), Some(v.uid))?;

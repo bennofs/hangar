@@ -72,10 +72,18 @@ struct Vm {
     #[serde(default)]
     detached: bool,
     running: bool,
+    #[serde(skip)]
+    watch: Option<std::sync::Arc<runtime::Watch>>,
     attached: Option<String>,
     resume: bool,
 }
 impl Vm {
+    fn mark_stopped(&mut self) {
+        self.running = false;
+        self.watch = None;
+        self.uid = 0;
+    }
+
     fn dir(&self) -> PathBuf {
         root().join(&self.id)
     }

@@ -348,6 +348,18 @@ fn serve(s: UnixStream) -> Result<()> {
     };
     send(&s, &Frame::Exit(code))
 }
+// BusyBox sends SIGTERM for reboot and SIGUSR2 for poweroff.
+extern "C" fn shutdown(signal: libc::c_int) {
+    unsafe {
+        libc::sync();
+        libc::reboot(if signal == libc::SIGTERM {
+            libc::RB_AUTOBOOT
+        } else {
+            libc::RB_POWER_OFF
+        });
+    }
+}
+
 fn main() -> Result<()> {
     let fd = init()?;
     if fs::read_to_string("/proc/cmdline")?
@@ -369,6 +381,14 @@ fn main() -> Result<()> {
             .find(|p| std::path::Path::new(p).exists())
             .context("systemd is missing")?;
             return Err(Command::new(bin).env("container", "pasiv").exec().into());
+        }
+    } else {
+        unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = shutdown as *const () as libc::sighandler_t;
+            for signal in [libc::SIGUSR2, libc::SIGTERM] {
+                cvt(libc::sigaction(signal, &action, std::ptr::null_mut()))?;
+            }
         }
     }
     loop {

@@ -582,8 +582,7 @@ impl Server {
                 v.id = d.id();
                 v.name = n.clone();
                 v.resume = !*disk;
-                v.running = false;
-                v.uid = 0;
+                v.mark_stopped();
                 if matches!(q.op, Op::Fork { .. }) {
                     drop(guard);
                     return self.create(v, d.id(), true, s, r);
@@ -652,9 +651,10 @@ impl Server {
             let _guard = self.lock(vec![v.id.clone()]);
             if let Some(mut live) = self.read(|c| Ok(c.vms.get(&v.id).cloned()))?
                 && live.running
-                && live.uid == v.uid
+                && !live.detached
             {
-                self.stop(&mut live)?;
+                let _ = runtime::guest(&live, Guest::Sync);
+                self.guest_exit(&mut live)?;
             }
             res
         } else {
@@ -685,7 +685,9 @@ impl Server {
             v.pending = false;
             self.transaction(|c| {
                 ensure!(
-                    !c.vms.values().any(|x| x.running && x.uid == v.uid),
+                    !c.vms
+                        .values()
+                        .any(|x| x.id != v.id && x.running && x.uid == v.uid),
                     "duplicate VMM identity"
                 );
                 let up = v.online && !c.scopes[&v.scope].offline;
@@ -703,13 +705,64 @@ impl Server {
         }
         result
     }
+    fn monitor(&self) -> Result<()> {
+        let watches = self.read(|c| {
+            Ok(c.vms
+                .values()
+                .filter_map(|v| Some((v.id.clone(), v.watch.clone()?)))
+                .collect::<Vec<_>>())
+        })?;
+        let mut fds: Vec<_> = watches
+            .iter()
+            .map(|(_, watch)| libc::pollfd {
+                fd: watch.pidfd.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            })
+            .collect();
+        // Refresh the set periodically to include newly started VMs.
+        if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, 1000) } < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let mut result = Ok(());
+        for ((id, watch), fd) in watches.into_iter().zip(fds) {
+            if fd.revents == 0 {
+                continue;
+            }
+            let _guard = self.lock(vec![id.clone()]);
+            // A concurrent stop/start can reuse both the unit name and UID.
+            if let Some(mut v) = self.read(|c| Ok(c.vms.get(&id).cloned()))?
+                && v.watch.as_ref().is_some_and(|f| Arc::ptr_eq(f, &watch))
+                && let Err(e) = self.guest_exit(&mut v)
+            {
+                // Retry next pass without blocking cleanup of other exits.
+                result = Err(e.context(format!("cleaning up {id}")));
+            }
+        }
+        result
+    }
+    fn guest_exit(&self, v: &mut Vm) -> Result<()> {
+        if !v.watch.as_ref().is_some_and(|w| w.reboot_requested()) {
+            return self.finish_stop(v);
+        }
+        // Keep the catalog entry running and the VM locked across the cold
+        // boot. A foreground session ends with its guest, so resume detached.
+        runtime::stop(v)?;
+        if let Err(e) = self.start(v, None, true) {
+            self.finish_stop(v)?;
+            return Err(e.context("guest reboot failed"));
+        }
+        Ok(())
+    }
     fn stop(&self, v: &mut Vm) -> Result<()> {
         if v.running && !v.uefi {
             let _ = runtime::guest(v, Guest::Sync);
         }
+        self.finish_stop(v)
+    }
+    fn finish_stop(&self, v: &mut Vm) -> Result<()> {
         runtime::stop(v)?;
-        v.running = false;
-        v.uid = 0;
+        v.mark_stopped();
         self.transaction(|c| {
             c.vms.insert(v.id.clone(), v.clone());
             Ok(())
@@ -761,8 +814,7 @@ pub fn serve() -> Result<()> {
         }
         runtime::stop(v)?;
         changed |= v.running || v.uid != 0 || v.pending;
-        v.running = false;
-        v.uid = 0;
+        v.mark_stopped();
     }
     db.vms.retain(|_, v| !v.pending);
     // A crash can separate a network change from its catalog commit.
@@ -858,7 +910,10 @@ pub fn serve() -> Result<()> {
         })?;
     }
     loop {
-        thread::park()
+        if let Err(e) = server.monitor() {
+            eprintln!("pasiv: monitoring VMM exits: {e:#}");
+            thread::sleep(Duration::from_secs(1));
+        }
     }
 }
 

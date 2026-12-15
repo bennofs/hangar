@@ -157,7 +157,9 @@ check_manager() {
   p inspect "$manager" | jq -e --argjson n "$size" '.disk_capacity_bytes == $n' >/dev/null
   p exec "$manager" /bin/busybox cat /proc/1/comm | grep -qx systemd
   eventually p exec "$manager" /bin/busybox test -e /run/started
-  p stop "$manager"
+  check_guest_reboot "$manager" -f
+  eventually p exec "$manager" /bin/busybox test -e /run/started
+  check_guest_exit "$manager" /bin/busybox poweroff -f
   p delete "$manager"
 }
 
@@ -261,6 +263,47 @@ check_offline() {
   p exec "$original" sh -c 'echo disk >/state; echo ram >/run/volatile'
 }
 
+vm_stopped() {
+  p inspect "$1" | jq -e '.running == false and .uid == 0 and .effective_online == false' >/dev/null
+}
+
+guest_transition() {
+  local vm=$1 id
+  shift
+  id=$(p inspect "$vm" | jq -er .id)
+  # The guest can disappear before exec returns an exit status.
+  if ! p exec "$vm" "$@" 2>"$tmp/$id.err"; then
+    grep -q 'guest session ended before reporting an exit status' "$tmp/$id.err" || {
+      cat "$tmp/$id.err" >&2
+      return 1
+    }
+  fi
+}
+
+boot_changed() {
+  local current
+  current=$(p exec "$1" /bin/busybox cat /proc/sys/kernel/random/boot_id 2>/dev/null) &&
+    [[ -n $current && $current != "$2" ]]
+}
+
+check_guest_reboot() {
+  local vm=$1 before
+  shift
+  before=$(p exec "$vm" /bin/busybox cat /proc/sys/kernel/random/boot_id)
+  guest_transition "$vm" /bin/busybox reboot "$@"
+  eventually boot_changed "$vm" "$before"
+  p inspect "$vm" | jq -e '.running' >/dev/null
+}
+
+check_guest_exit() {
+  local vm=$1 id
+  id=$(p inspect "$vm" | jq -er .id)
+  guest_transition "$@"
+  eventually vm_stopped "$vm"
+  test ! -e "/run/netns/pv${id:0:12}"
+  deny systemctl is-active --quiet "pasiv-$id.service"
+}
+
 recover_backend() {
   local backend=$1 original=original-$1 save=save-$1 restored=$2 sibling=sibling-$1
   local id pid before after
@@ -277,7 +320,12 @@ recover_backend() {
   test "$after" -lt "$before"
   p metrics "$original" | jq -e '.smaps_kib and .timestamp' >/dev/null
   p snapshot create "$original" "$save"
-  p stop "$original"
+  section "$backend – guest reboot and poweroff after broker recovery"
+  check_guest_reboot "$original"
+  p exec "$original" cat /state | grep -qx disk
+  deny p exec "$original" cat /run/volatile
+  p inspect "$original" | jq -e --arg id "$id" '.id == $id and .effective_online == false' >/dev/null
+  check_guest_exit "$original" busybox poweroff
   p delete "$original"
   p restore "$save" "$restored"
   p inspect "$restored" | jq -e '.effective_online==false' >/dev/null
@@ -288,6 +336,10 @@ recover_backend() {
   p exec "$sibling" cat /state | grep -qx disk
   test "$(p exec "$sibling" hostname)" != "$(p exec "$restored" hostname)"
   test "$(p inspect "$sibling" | jq -r .ipv6_prefix)" != "$(p inspect "$restored" | jq -r .ipv6_prefix)"
+  section "$backend – kernel panic and cold restart"
+  check_guest_exit "$sibling" sh -c 'echo c >/proc/sysrq-trigger'
+  p start "$sibling"
+  p exec "$sibling" cat /state | grep -qx disk
   p stop "$sibling"
   p delete "$sibling"
 }
@@ -323,7 +375,8 @@ check_attachment() {
   p exec donor cat /check | grep -qx across
   p exec donor sh -c 'echo persisted >/written; sync'
   unit="pasiv-$(p inspect donor | jq -r .id).service"
-  systemctl stop "$unit"
+  systemctl kill --signal=KILL "$unit"
+  eventually vm_stopped donor
 }
 
 finish_donor() {

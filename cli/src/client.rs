@@ -1,6 +1,6 @@
 //! Unprivileged frontend. No catalog or jail access.
 use super::*;
-use std::io;
+use std::io::{self, BufRead};
 use std::sync::atomic::{AtomicBool, Ordering};
 static INTERRUPT: AtomicBool = AtomicBool::new(false);
 static RESIZE: AtomicBool = AtomicBool::new(true);
@@ -71,6 +71,10 @@ fn interactive(mut r: BufReader<UnixStream>, tty: bool) -> Result<i32> {
         }
     });
     loop {
+        ensure!(
+            !r.fill_buf()?.is_empty(),
+            "guest session ended before reporting an exit status"
+        );
         match recv(&mut r)? {
             Frame::Data(d) => {
                 io::stdout().write_all(&d)?;
