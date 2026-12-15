@@ -43,7 +43,14 @@ let
     tpmSupport = pkgs.stdenv.hostPlatform.isx86_64;
   };
   firmware = if pkgs.stdenv.hostPlatform.isAarch64 then "CLOUDHV_EFI.fd" else "CLOUDHV.fd";
-  vmms = [ pkgs.firecracker pkgs.cloud-hypervisor ];
+  # Only x86-64 VMs use the TPM. Keep the stock VMM on AArch64.
+  cloudHypervisor = pkgs.cloud-hypervisor.overrideAttrs (old: lib.optionalAttrs pkgs.stdenv.hostPlatform.isx86_64 {
+    patches = (old.patches or []) ++ [ ./cloud-hypervisor-tpm.patch ];
+    # Build just the VMM and test the patched crate. Upstream PCI tests require KVM.
+    cargoBuildFlags = [ "--bin" "cloud-hypervisor" ];
+    cargoTestFlags = [ "-p" "tpm" ];
+  });
+  vmms = [ pkgs.firecracker cloudHypervisor ];
   closure = rootPaths: "${pkgs.closureInfo { inherit rootPaths; }}/store-paths";
 in pkgs.runCommand "pasiv" { nativeBuildInputs = [ pkgs.makeWrapper ]; passthru = { inherit guest host init; }; } ''
   mkdir -p $out/bin

@@ -4,7 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-cp -r Cargo.{lock,toml} flake.{nix,lock} package.nix module.nix cli server guest "$tmp/"
+cp -r Cargo.{lock,toml} flake.{nix,lock} package.nix cloud-hypervisor-tpm.patch module.nix cli server guest "$tmp/"
 cd "$tmp"
 
 graph() {
