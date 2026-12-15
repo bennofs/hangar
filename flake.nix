@@ -16,6 +16,9 @@
         in
         rec {
           inherit (pkgs.callPackage ./nix/guest.nix { }) pasiv-kernel pasiv-initrd;
+          inherit (pkgs) firecracker cloud-hypervisor;
+          gvisor = pkgs.callPackage ./nix/gvisor.nix { };
+          pasiv-image = pkgs.callPackage ./nix/initial-image.nix { };
           pasiv = pkgs.callPackage ./nix/package.nix { };
           pasiv-guest = pkgs.pkgsStatic.callPackage ./nix/package.nix { guest = true; };
           default = pasiv;
@@ -33,11 +36,7 @@
               self.nixosModules.default
               {
                 system.stateVersion = "26.11";
-                services.pasiv = {
-                  enable = true;
-                  settings.oauth_url = "https://identity.example.org/introspect";
-                  environmentFile = "/run/secrets/pasiv.env";
-                };
+                services.pasiv.enable = true;
               }
             ];
           };
@@ -52,6 +51,10 @@
           service = host.config.systemd.units."pasiv.service".unit;
         }
         // nixpkgs.lib.optionalAttrs (system == "x86_64-linux") {
+          local = import ./nix/service-test.nix {
+            pkgs = nixpkgs.legacyPackages.${system};
+            module = self.nixosModules.default;
+          };
           boot = nixpkgs.legacyPackages.${system}.callPackage ./nix/boot-check.nix {
             inherit (self.packages.${system}) pasiv-kernel pasiv-initrd;
           };

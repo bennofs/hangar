@@ -235,6 +235,17 @@ pub fn receive<T: serde::de::DeserializeOwned>(s: &mut impl std::io::Read) -> st
 }
 
 #[cfg(feature = "http")]
+pub const LOCAL_SESSION: &str = "/run/pasiv/session";
+
+#[cfg(feature = "http")]
+#[derive(Serialize, Deserialize, Default)]
+pub struct Login {
+    pub url: String,
+    pub token: String,
+    pub scope: Option<String>,
+}
+
+#[cfg(feature = "http")]
 pub fn check_endpoint(endpoint: &str) -> anyhow::Result<()> {
     let url = url::Url::parse(endpoint)?;
     anyhow::ensure!(

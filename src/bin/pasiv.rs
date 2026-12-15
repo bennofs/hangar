@@ -1,7 +1,6 @@
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
 use pasiv::*;
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     fs::{self, File},
@@ -11,14 +10,14 @@ use std::{
 };
 #[derive(Parser)]
 struct Cli {
-    #[arg(long, env = "PASIV_URL", default_value = "http://127.0.0.1:8787")]
-    url: String,
+    #[arg(long, env = "PASIV_URL")]
+    url: Option<String>,
     #[command(subcommand)]
     cmd: Cmd,
 }
 #[derive(Subcommand)]
 enum Cmd {
-    /// Save a user OAuth access token and select the personal scope.
+    /// Select the local personal scope or log in with an OAuth access token.
     Login,
     #[command(subcommand)]
     Scope(Scope),
@@ -73,12 +72,6 @@ enum Image {
         image: String,
     },
     List,
-}
-#[derive(Serialize, Deserialize, Default)]
-struct Login {
-    url: String,
-    token: String,
-    scope: Option<String>,
 }
 struct Client {
     login: Login,
@@ -199,21 +192,35 @@ impl Drop for Terminal {
 }
 fn run() -> Result<i32> {
     let cli = Cli::parse();
-    check_endpoint(&cli.url)?;
-    let file = std::env::var_os("PASIV_SESSION")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
-                .join(".config/pasiv/session")
-        });
+    // Never use the daemon-generated login with a caller-supplied endpoint or profile.
+    let local = cli.url.is_none()
+        && std::env::var_os("PASIV_SESSION").is_none()
+        && std::env::var_os("PASIV_TOKEN").is_none()
+        && PathBuf::from(LOCAL_SESSION).is_file();
+    let file = if local {
+        PathBuf::from(LOCAL_SESSION)
+    } else {
+        std::env::var_os("PASIV_SESSION")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
+                    .join(".config/pasiv/session")
+            })
+    };
     let mut login = if file.try_exists()? {
         serde_json::from_reader::<_, Login>(File::open(&file)?)?
     } else {
         Login::default()
     };
-    if login.url != cli.url {
+    let url = if local {
+        login.url.clone()
+    } else {
+        cli.url.unwrap_or_else(|| "http://127.0.0.1:8787".into())
+    };
+    check_endpoint(&url)?;
+    if login.url != url {
         login = Login {
-            url: cli.url,
+            url,
             ..Default::default()
         };
     }
@@ -233,10 +240,12 @@ fn run() -> Result<i32> {
     };
     let v = match cli.cmd {
         Cmd::Login => {
-            c.login.token = match std::env::var("PASIV_TOKEN") {
-                Ok(t) => t,
-                _ => rpassword::prompt_password("OAuth access token: ")?,
-            };
+            if !local {
+                c.login.token = match std::env::var("PASIV_TOKEN") {
+                    Ok(t) => t,
+                    _ => rpassword::prompt_password("OAuth access token: ")?,
+                };
+            }
             c.login.scope = None;
             let v = c.call(Action::Whoami)?;
             c.save()?;

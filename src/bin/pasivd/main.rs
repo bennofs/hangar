@@ -28,6 +28,7 @@ struct Session {
 }
 struct Api {
     store: Store,
+    local_token_hash: Option<String>,
     sessions: Mutex<HashMap<String, Session>>,
 }
 fn header<'a>(r: &'a Request, k: &'static str) -> Option<&'a str> {
@@ -36,7 +37,21 @@ fn header<'a>(r: &'a Request, k: &'static str) -> Option<&'a str> {
         .find(|h| h.field.equiv(k))
         .map(|h| h.value.as_str())
 }
-fn introspect(c: &Config, token: &str) -> Result<String> {
+fn local_login(dir: &Path, listen: std::net::SocketAddr) -> Result<String> {
+    let login = Login {
+        url: format!("http://{listen}"),
+        token: random(),
+        scope: None,
+    };
+    save(dir, "session", &login)?;
+    Ok(hash(login.token.as_bytes()))
+}
+
+fn authenticate(c: &Config, local_hash: Option<&str>, token: &str) -> Result<String> {
+    if let Some(expected) = local_hash {
+        ensure!(hash(token.as_bytes()) == expected, "invalid local login");
+        return Ok("pasiv-local".into());
+    }
     let client = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(5))
         .redirects(0)
@@ -77,7 +92,14 @@ impl Api {
         let (user, key) = if token.starts_with("psv_") {
             (None, Some(token))
         } else {
-            (Some(introspect(&self.store.config, token)?), None)
+            (
+                Some(authenticate(
+                    &self.store.config,
+                    self.local_token_hash.as_deref(),
+                    token,
+                )?),
+                None,
+            )
         };
         self.store
             .state
@@ -235,15 +257,46 @@ fn main() -> Result<()> {
         config.listen.ip().is_loopback(),
         "bind loopback and use a TLS reverse proxy"
     );
-    check_endpoint(&config.oauth_url)?;
-    ensure!(!config.audience.is_empty(), "empty OAuth audience");
+    let local = config.oauth_url == "local";
+    if local {
+        ensure!(
+            config.listen.ip() == std::net::Ipv4Addr::LOCALHOST && config.listen.port() != 0,
+            "local login requires 127.0.0.1 and a fixed port"
+        );
+    } else {
+        check_endpoint(&config.oauth_url)?;
+        ensure!(!config.audience.is_empty(), "empty OAuth audience");
+    }
     net::Address::new(&config, 0)?;
     let store = Store::open(config)?;
     ops::recover(&store)?;
+    if let Some(archive) = std::env::var_os("PASIV_INITIAL_IMAGE")
+        && store.state.lock().unwrap().images.is_empty()
+    {
+        import::import(
+            &store,
+            &Access::personal("pasiv-local"),
+            "-",
+            Some("default"),
+            true,
+            Some(&mut File::open(archive)?),
+        )
+        .context("importing initial image")?;
+    }
     let server =
         Arc::new(tiny_http::Server::http(store.config.listen).map_err(|e| anyhow::anyhow!("{e}"))?);
+    // Publish a fresh login only after the daemon owns the listening socket.
+    let local_token_hash = local
+        .then(|| {
+            local_login(
+                Path::new(LOCAL_SESSION).parent().unwrap(),
+                store.config.listen,
+            )
+        })
+        .transpose()?;
     let api = Arc::new(Api {
         store,
+        local_token_hash,
         sessions: Mutex::default(),
     });
     let sampler = api.clone();
@@ -287,6 +340,25 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn local_session_is_private_and_rotates() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir()?;
+        let config: Config = toml::from_str(include_str!("../../../pasiv.example.toml"))?;
+        let first = local_login(dir.path(), config.listen)?;
+        let path = dir.path().join("session");
+        assert_eq!(path.metadata()?.permissions().mode() & 0o777, 0o600);
+        let login: Login = load(&path)?;
+        assert_eq!(login.url, format!("http://{}", config.listen));
+        assert_eq!(
+            authenticate(&config, Some(&first), &login.token)?,
+            "pasiv-local"
+        );
+        assert!(authenticate(&config, Some(&first), "").is_err());
+        let next = local_login(dir.path(), config.listen)?;
+        assert!(authenticate(&config, Some(&next), &login.token).is_err());
+        Ok(())
+    }
     #[test]
     fn introspection_requires_an_active_subject_and_audience() {
         let mut token = json!({"active":true,"sub":"alice","aud":["other","pasiv"]});

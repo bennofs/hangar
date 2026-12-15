@@ -10,51 +10,81 @@ isolation review.
 
 ## Nix and NixOS
 
-On x86-64 and ARM64 Linux (`x86_64-linux` and `aarch64-linux`),
-`nix build` produces `result/bin/pasiv` and
-`result/bin/pasivd`. Use `nix run . -- --help` to try the CLI, or
-`nix build .#pasiv-guest` for the static musl guest agent.
-Build the VM boot files separately with `nix build .#pasiv-kernel .#pasiv-initrd`.
-`nix flake check` builds the packages and a sample NixOS service unit. On
-x86-64 it also boots a test disk under QEMU using both VirtIO PCI and MMIO.
-
-Add this repository as a flake input named `pasiv` and include the following
-in your NixOS system's modules list, with `pasiv` in scope:
+Add this repository as a flake input named `pasiv`. On x86-64 or ARM64
+Linux, include these entries in your NixOS system's `modules` list:
 
 ```nix
 pasiv.nixosModules.default
-{
-  services.pasiv = {
-    enable = true;
-    settings = {
-      oauth_url = "https://identity.example.org/introspect";
-      root = "/var/lib/pasiv";
-    };
-    # Optional file containing PASIV_INTROSPECTION_AUTH=...
-    environmentFile = "/run/secrets/pasiv.env";
-  };
-}
+{ services.pasiv.enable = true; }
 ```
 
-Replace the example endpoint and omit `environmentFile` if unused. The
-module installs the CLI, starts `pasiv.service` as root and enables the
-NixOS containers configuration for Skopeo. It supplies gVisor, the static
-guest agent and the VM boot files. Other settings default to
-[pasiv.example.toml](pasiv.example.toml). Keep secrets out of `settings`,
-which is written to the Nix store.
+After switching to the new configuration, try:
 
-Firecracker and Cloud Hypervisor share a kernel and initrd from the flake's
-pinned Nixpkgs Linux package. The kernel is a stripped ELF on x86-64 and an
-uncompressed `Image` on ARM64. The minimal initrd includes static BusyBox,
-ext4 and the matching VirtIO drivers. It mounts `/dev/vda` and starts
-`/.pasiv/agent` from the imported disk. To use a custom pair, set both
-`services.pasiv.settings.kernel` and `services.pasiv.settings.initrd` to
-the corresponding file paths. Keep the same pair for memory snapshot restores.
+```sh
+sudo pasiv whoami
+sudo pasiv launch --memory 512M
+```
 
-Provide a reflink-capable store and configure forwarding and the firewall
-as described below. For VM backends, supply the static VMM binaries at
-the configured paths. Use binaries and container images for the host
-architecture.
+The module installs the CLI and starts `pasiv.service` on loopback. On
+startup it generates a private login for the local administrator in
+`/run/pasiv/session`. The root CLI automatically uses it unless you specify
+a URL, token or session. The token rotates on restart. The local user's
+data persists and the active scope resets to personal.
+
+On an empty image catalog the service imports a BusyBox OCI archive built
+by Nix as `public/default`, so the first shell works without a registry.
+Set `services.pasiv.initialImage` to another OCI archive or `null` to skip
+this. For a fuller userland, run `sudo pasiv image import debian:13 --name default`.
+
+### Host setup
+
+- The module supplies gVisor, Firecracker, Cloud Hypervisor, the static guest
+  agent, BusyBox and the image tools. Both VMMs come from pinned Nixpkgs.
+  Their isolated roots receive read-only mounts of the executable, loader
+  and required libraries. VM backends require host KVM support.
+- The module enables IPv4 and IPv6 forwarding and allows traffic from
+  `pvs*` through the NixOS nftables forwarding filter when active.
+  Set `services.pasiv.enableForwarding = false` to manage routing yourself.
+  Reserve the interface prefix, subnets and VM IDs described below.
+- The default store is `/var/lib/pasiv`. On an empty directory without
+  reflinks the module creates a sparse Btrfs image at
+  `/var/lib/pasiv-storage/store.btrfs` and mounts it on the store. Its
+  initial capacity is 75% of available space. This does not reserve space.
+  Monitor the backing filesystem as well as `pasiv usage`. The module
+  reuses the image on reboot and never formats an existing store. Set
+  `services.pasiv.autoStorage = false` to disable this fallback. A custom
+  `settings.root` must support reflinks directly.
+
+### External OAuth and overrides
+
+Set an introspection endpoint to disable the local login and use
+`pasiv login` with your identity provider. Omit the environment file if the
+endpoint needs no authorization header.
+
+```nix
+services.pasiv = {
+  enable = true;
+  settings.oauth_url = "https://identity.example.org/introspect";
+  settings.audience = "pasiv";
+  environmentFile = "/run/secrets/pasiv.env"; # PASIV_INTROSPECTION_AUTH=...
+};
+```
+
+Other daemon settings follow [pasiv.example.toml](pasiv.example.toml).
+Keep secrets out of `settings`, which is written to the Nix store.
+Custom VMM paths should point to static binaries. Firecracker and Cloud
+Hypervisor share a stripped ELF kernel on x86-64 or an uncompressed
+`Image` on ARM64. The matching initrd mounts `/dev/vda` and starts
+`/.pasiv/agent`. Override `settings.kernel` and `settings.initrd` together
+and keep the same pair for memory snapshot restores.
+
+### Flake outputs
+
+`nix build` produces `result/bin/pasiv` and `result/bin/pasivd`.
+The flake also exposes `pasiv-guest`, `pasiv-kernel`, `pasiv-initrd`,
+`pasiv-image`, `gvisor`, `firecracker` and `cloud-hypervisor`. On x86-64,
+`nix flake check` also exercises local login and first startup in a NixOS
+VM and boots a test disk under QEMU using both VirtIO PCI and MMIO.
 
 ## Build and run
 

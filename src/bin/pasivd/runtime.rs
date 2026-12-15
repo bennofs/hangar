@@ -385,6 +385,18 @@ fn vm(st: &Store, o: &Object, a: &Address, restore: bool) -> Result<()> {
         path(&cfg.kernel),
         path(&cfg.initrd)
     ));
+    // NixOS provides a build-time list of the VMM's loader and shared libraries.
+    let libraries = if fc {
+        "PASIV_FIRECRACKER_LIBS"
+    } else {
+        "PASIV_CLOUD_HYPERVISOR_LIBS"
+    };
+    if let Some(manifest) = std::env::var_os(libraries) {
+        let paths = fs::read_to_string(manifest)?;
+        if !paths.trim().is_empty() {
+            prop(format!("BindReadOnlyPaths={}", paths.trim()));
+        }
+    }
     prop(format!(
         "BindPaths={}:/io {}:/disk {}:/memory",
         path(&io),
