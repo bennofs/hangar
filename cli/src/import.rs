@@ -1,4 +1,4 @@
-//! Image import is a CLI workflow over ordinary VM and snapshot operations.
+//! Image import is a CLI workflow over ordinary VM and image operations.
 use super::*;
 use clap::ValueEnum;
 use std::io::{self, Cursor};
@@ -228,10 +228,10 @@ pub fn run_import(q: Request) -> Result<()> {
             timeout: 60.try_into().unwrap(),
         })?;
         ensure!(!INTERRUPTED.load(Ordering::Relaxed), "import interrupted");
-        let id = builder.call(Op::Snapshot(SnapOp::Create {
+        let id = builder.call(Op::Image(ImageOp::Create {
             vm: vm.clone(),
             name,
-            disk: true,
+            memory: false,
             public,
             replace: true,
             size: length,

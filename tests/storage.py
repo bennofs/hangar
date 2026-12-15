@@ -89,10 +89,12 @@ def exhausted(root):
 
 def catalog(s):
     db = json.loads((s.db / "catalog").read_text())
-    # Both views refer to the same snapshot records on disk.
-    db["images"] = {k: v for k, v in db["snaps"].items() if not v["resume"]}
-    db["snaps"] = {k: v for k, v in db["snaps"].items() if v["resume"]}
+    db["images"] = db.pop("snaps")
     return db
+
+
+def memory_images(db):
+    return {key for key, image in db["images"].items() if image["resume"]}
 
 
 def audit(s, label):
@@ -101,7 +103,7 @@ def audit(s, label):
     def check(ok, reason):
         s.check(ok, f"{label}: {reason}")
     expected = set()
-    for table in ("images", "vms", "snaps"):
+    for table in ("images", "vms"):
         for key, entry in db[table].items():
             require(re.fullmatch("[0-9a-f]{24}", key), "invalid catalog ID")
             check(key == entry["id"] and key not in expected, f"invalid {table} ID {key}")
@@ -115,7 +117,7 @@ def audit(s, label):
                         digest = "sha256:" + hashlib.sha256(disk.read_bytes()).hexdigest()
                         check(entry["digest"] == digest, f"changed raw image {key}")
                 check(all(scope in db["scopes"] for scope in entry["shares"]), "missing share")
-            if table == "snaps" and entry["resume"]:
+            if table == "images" and entry["resume"]:
                 state = disk.parent / "state"
                 files = list(state.iterdir()) if state.is_dir() else []
                 check(bool(files) and all(f.is_file() and f.stat().st_size and
@@ -137,11 +139,11 @@ def audit(s, label):
             check(other and not other["running"] and other["scope"] == vm["scope"]
                   and donor != key and donor not in attached, f"invalid attachment {key}")
             attached.add(donor)
-    for table, cmd in (("images", ("image", "list")), ("vms", ("list",)),
-                       ("snaps", ("snapshot", "list"))):
+    for table, cmd in (("images", ("image", "list")), ("vms", ("list",))):
         rows = json.loads(s.run(*cmd))
-        if table == "snaps":
-            rows = [i for i in rows if i["memory_snapshot"]]
+        if table == "images":
+            check({i["id"] for i in rows if i["memory_snapshot"]} ==
+                  memory_images(db), "memory image mismatch")
         check({i["id"]: i["name"] for i in rows} ==
               {k: v["name"] for k, v in db[table].items()}, f"live and durable {table} differ")
     return db
@@ -185,7 +187,7 @@ def stage_disk(s, name, data):
     require(result.returncode == 0, result.stderr)
     digest = "sha256:" + hashlib.sha256(data).hexdigest()
     require(json.loads(result.stdout)["digest"] == digest, "staged disk mismatch")
-    return ("snapshot", "create", "builder", name, "--disk", "--replace", "--digest", digest)
+    return ("image", "create", "builder", name, "--replace", "--digest", digest)
 
 
 def baseline(s):
@@ -326,12 +328,12 @@ def snapshot_retry(s, label):
     s.boot()
     db = audit(s, label)
     live(s, label + " recovered")
-    require(not db["snaps"], f"{label}: partial snapshot published")
-    s.run("snapshot", "create", "source", "saved")
+    require(not memory_images(db), f"{label}: partial snapshot published")
+    s.run("image", "create", "source", "saved", "--memory")
     s.boot()
     audit(s, label + " retry")
     s.run("restore", "saved", "restored")
-    s.run("snapshot", "delete", "saved")
+    s.run("image", "delete", "saved")
     s.boot()
     audit(s, label + " after restore")
     require(s.run("exec", "restored", "cat", "/proof", "/run/proof") == "disk\nram",
@@ -345,7 +347,7 @@ def pressure_vm(s, root, backend):
     # EIO, remount read-only or lose a buffered write at the capacity limit.
     print(backend, "snapshot on full Btrfs", flush=True)
     with exhausted(root):
-        result = s.cli("snapshot", "create", "source", "saved", timeout=50)
+        result = s.cli("image", "create", "source", "saved", "--memory", timeout=50)
         s.check(result.returncode == 1 and "os error 28" in result.stderr,
                 f"{backend}: expected snapshot ENOSPC, got {result}")
         print("snapshot result", result.returncode, result.stderr.strip(), flush=True)
@@ -419,20 +421,20 @@ def vm_faults(s, root, fixture, backend):
     s.run("start", "source")
     s.run("exec", "source", "sh", "-ec", "echo disk >/proof; echo ram >/run/proof; sync")
     # A late commit error must preserve the published snapshot and its disk.
-    inject(s, "catalog.dir-sync", "eio", "snapshot", "create", "source", "saved")
-    require(len(audit(s, backend + " published snapshot")["snaps"]) == 1,
+    inject(s, "catalog.dir-sync", "eio", "image", "create", "source", "saved", "--memory")
+    require(len(memory_images(audit(s, backend + " published snapshot"))) == 1,
             "published snapshot missing")
     live(s, backend + " after snapshot publication")
     s.boot()
     audit(s, backend + " published snapshot recovered")
-    inject(s, "catalog.durable", "enospc", "snapshot", "delete", "saved")
-    require(not audit(s, backend + " published snapshot delete")["snaps"],
+    inject(s, "catalog.durable", "enospc", "image", "delete", "saved")
+    require(not memory_images(audit(s, backend + " published snapshot delete")),
             "deleted snapshot still visible")
     cases = [("snapshot.paused", "kill"), ("snapshot.disk", "enospc"),
              ("snapshot.memory", "kill"), ("snapshot.resume", "eio")]
     s.rng.shuffle(cases)
     for phase, action in cases:
-        label = inject(s, phase, action, "snapshot", "create", "source", "saved")
+        label = inject(s, phase, action, "image", "create", "source", "saved", "--memory")
         if action != "kill":
             live(s, backend + " " + label)
         snapshot_retry(s, backend + " " + label)

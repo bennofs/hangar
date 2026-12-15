@@ -14,12 +14,13 @@ The CLI builds images in a temporary VM in the selected scope. The VM follows th
 
 ```sh
 pasiv image import base ./rootfs.oci.tar --public
-pasiv image default base
+pasiv image default base --global
 pasiv scope create team
+pasiv --scope team image default base
 pasiv --scope team key create
 pasiv --scope team run builder -d --offline -- /bin/sleep 3600
 pasiv --scope team exec builder -t /bin/sh
-pasiv --scope team snapshot create builder checkpoint
+pasiv --scope team image create builder checkpoint --memory
 pasiv --scope team restore checkpoint copy
 pasiv --scope team fork copy branch --disk
 pasiv --scope team inspect branch
@@ -28,6 +29,14 @@ pasiv --scope team trim branch
 pasiv --scope team stop branch
 pasiv --scope team delete branch
 ```
+
+## Default images
+
+`pasiv image default IMAGE` pins the selected scope to an image ID. Without `--scope` or `PASIV_SCOPE`, this selects your personal scope. Use `pasiv --scope team image default IMAGE` for a shared scope. A human member can select any image visible to the scope.
+
+`pasiv image default IMAGE --global` sets the broker-wide fallback and requires a public image. The first public image becomes the fallback automatically. A new shared scope pins the creating scope’s default if public, otherwise it pins the current fallback. Changing the fallback leaves existing pins intact.
+
+`pasiv run` uses an explicit `--image` first, then the scope default, then the broker-wide fallback. Check `default` and `global_default` in `image list` or `image inspect IMAGE` to see which IDs are pinned.
 
 ## Raw disks
 
@@ -137,18 +146,32 @@ pasiv stop desktop --timeout 120
 
 **`pasiv kill NAME` cuts power immediately**, even while another client waits for `stop`. It skips guest shutdown and sync, so unsaved data can be lost. Both commands keep the VM and its disk for `pasiv start NAME`.
 
-## Disk snapshots as images
+## Creating and restoring images
 
 ```sh
 pasiv run builder -d --image base
 pasiv exec builder sh -c 'echo ready >/marker'
+pasiv image create builder checkpoint --memory
+pasiv image inspect checkpoint
+pasiv restore checkpoint resumed
 pasiv stop builder
-pasiv snapshot create builder prepared --disk
+pasiv image create builder prepared
 pasiv run fresh --image prepared -- cat /marker
 pasiv restore prepared same-settings
 ```
 
-A disk-only snapshot is an image. `run --image` uses only the disk with fresh settings. `restore` boots it with the original VM configuration, including initrd mode for snapshots made by the importer. Memory snapshots can only be restored. Create disk snapshots from running managed VMs or stopped VMs with no attached disks. Use `--public` to publish a disk and `--replace` to reassign its name while retaining the previous disk by ID. Both `snapshot delete` and `image delete` remove the same disk and clear references from defaults.
+`image create VM NAME` captures the disk of a running managed VM or a stopped VM, including a stopped UEFI guest. Detach secondary disks first. Add `--memory` on a running managed VM to save execution state too. Use `--replace` to move a name while keeping the previous image by ID and preserving pinned defaults.
+
+| Operation | Disk image | Image with memory |
+| --- | --- | --- |
+| `run --image IMAGE` | Fresh boot | Fresh boot from disk |
+| `restore IMAGE NAME` | Boot with saved settings | Resume execution |
+| `image export IMAGE PATH` | Sparse raw disk | Sparse raw disk |
+| `image share IMAGE SCOPE` or `--public` | Disk access | Disk access only |
+
+Only the owning scope can restore. Other scopes see a disk image with no saved settings or memory. In the owning scope, `image list` and `image inspect` report `memory_snapshot` for resumable images. Restoring memory requires compatible CPU and VMM versions. Restoring an imported disk uses the import VM’s initrd settings. Use `run --image` for a normal boot.
+
+`image delete IMAGE` removes the entire image, including saved memory, and clears defaults that refer to it.
 
 ## Running VMs
 
@@ -158,7 +181,7 @@ A disk-only snapshot is an image. `run --image` uses only the disk with fresh se
 - OCI imports get a sparse 1 TiB ext4 or XFS disk. Clones and restores inherit the source capacity. In `inspect`, `disk_capacity_bytes` is logical capacity and `disk_bytes` is the allocated block count in bytes, including shared blocks. Provision enough real space for concurrent writes.
 - `pasiv trim VM` asks the running guest to send discard requests for free space using Linux FITRIM. Both ext4 and XFS roots are mounted without continuous discard, so deleting files alone does not immediately release host storage. Both backends support native discard. Firecracker enables it on every writable drive using the Sync I/O engine.
 - Stop both VMs, then `attach RECEIVER DONOR`. Start the receiver to access /dev/vdb in the guest. Stop it and `detach RECEIVER` before starting or deleting the donor. Snapshotting with a secondary disk is disabled.
-- A snapshot captures memory and disk unless given `--disk`. Memory restores require the original backend and compatible CPU and VMM versions. A disk restore runs the boot workload again.
+- `fork VM NAME` clones a running VM with its execution state. Use `fork VM NAME --disk` for a fresh boot with the same settings.
 
 ## Memory
 

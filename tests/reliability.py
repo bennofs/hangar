@@ -493,12 +493,12 @@ class Suite:
                         self.run("fork", "parent", "child", "--disk")
                     else:
                         self.run("exec", "parent", "sh", "-ec", "echo captured >/run/marker")
-                        self.success(*self.batch(("snapshot", "create", "parent", "save"),
+                        self.success(*self.batch(("image", "create", "parent", "save", "--memory"),
                                                  ("fork", "parent", "donor", "--disk")))
                         restores = self.batch(("restore", "save", "child"),
                                               ("restore", "save", "child"))
                         self.winner(restores, ["VM exists"] * 2)
-                        self.run("snapshot", "delete", "save")
+                        self.run("image", "delete", "save")
                         require(self.run("exec", "child", "cat", "/run/marker") == "captured",
                                 "memory restore lost tmpfs")
                     require(self.run("exec", "child", "cat", "/state") == value, "bad clone")

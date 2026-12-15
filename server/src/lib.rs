@@ -38,10 +38,10 @@ pub enum Op {
     Login,
     /// Forget saved OAuth credentials for this broker
     Logout,
-    /// Manage OCI and raw disk images
+    /// Manage disk images and saved VM state
     #[command(subcommand)]
     Image(ImageOp),
-    /// Manage memberships, defaults and scope connectivity
+    /// Manage memberships and scope connectivity
     #[command(subcommand)]
     Scope(ScopeOp),
     /// Issue or revoke scope automation keys
@@ -167,12 +167,9 @@ pub enum Op {
     Detach {
         vm: String,
     },
-    /// Save memory and disk or create a disk-only checkpoint
-    #[command(subcommand)]
-    Snapshot(SnapOp),
-    /// Create a new VM from a snapshot
+    /// Resume a saved VM or boot a disk with its saved settings in the owning scope
     Restore {
-        snapshot: String,
+        image: String,
         name: String,
     },
     /// Clone a running VM, preserving its backend
@@ -196,6 +193,31 @@ pub enum Op {
 }
 #[derive(Clone, Subcommand, Serialize, Deserialize)]
 pub enum ImageOp {
+    /// Capture a VM disk and optionally its memory
+    Create {
+        vm: String,
+        name: String,
+        /// Also capture execution state for restore in this scope
+        #[arg(long)]
+        memory: bool,
+        /// Make this disk available to all scopes
+        #[arg(long)]
+        public: bool,
+        /// Retain the previous image by ID and move its name to this image
+        #[arg(long)]
+        replace: bool,
+        /// Keep only the first SIZE bytes of a stopped VM's disk
+        #[arg(long, conflicts_with = "memory", value_parser = disk_size)]
+        size: Option<u64>,
+        /// Source digest supplied by the creator
+        #[arg(long, conflicts_with = "memory")]
+        digest: Option<String>,
+        /// Filesystem label for image listings
+        #[arg(long, conflicts_with = "memory")]
+        filesystem: Option<String>,
+    },
+    /// Show disk metadata and any restore settings available to this scope
+    Inspect { image: String },
     /// Build a disk in a temporary initrd VM from a file, registry or HTTPS URL
     #[serde(skip)]
     Import {
@@ -218,21 +240,19 @@ pub enum ImageOp {
         digest: Option<String>,
     },
     /// Delete an image owned by this scope by name, ID or digest
-    Delete {
-        image: String,
-    },
+    Delete { image: String },
     /// Save a sparse raw copy of the immutable disk
-    Export {
-        image: String,
-        path: PathBuf,
-    },
+    Export { image: String, path: PathBuf },
+    /// List visible images and their default and restore status
     List,
-    Share {
-        image: String,
-        scope: String,
-    },
+    /// Share only the disk with another scope
+    Share { image: String, scope: String },
+    /// Set the default image for the selected scope
     Default {
         image: String,
+        /// Set the broker-wide fallback (requires a public image)
+        #[arg(long)]
+        global: bool,
     },
 }
 #[derive(Clone, Subcommand, Serialize, Deserialize)]
@@ -245,9 +265,6 @@ pub enum ScopeOp {
         #[arg(env = "PASIV_INVITE", hide_env_values = true)]
         invite: String,
     },
-    Default {
-        image: String,
-    },
     Network {
         mode: Mode,
     },
@@ -257,34 +274,6 @@ pub enum KeyOp {
     Create,
     List,
     Revoke { id: String },
-}
-#[derive(Clone, Subcommand, Serialize, Deserialize)]
-pub enum SnapOp {
-    Create {
-        vm: String,
-        name: String,
-        #[arg(long)]
-        disk: bool,
-        /// Make this disk available to all scopes
-        #[arg(long, requires = "disk")]
-        public: bool,
-        /// Retain the previous snapshot by ID and move its name to this disk
-        #[arg(long, requires = "disk")]
-        replace: bool,
-        /// Keep only the first SIZE bytes of a stopped VM's disk
-        #[arg(long, requires = "disk", value_parser = disk_size)]
-        size: Option<u64>,
-        /// Source digest supplied by the creator
-        #[arg(long, requires = "disk")]
-        digest: Option<String>,
-        /// Filesystem label for image listings
-        #[arg(long, requires = "disk")]
-        filesystem: Option<String>,
-    },
-    List,
-    Delete {
-        snapshot: String,
-    },
 }
 #[derive(Clone, Copy, Serialize, Deserialize, ValueEnum, PartialEq)]
 pub enum Mode {

@@ -66,14 +66,14 @@ impl Access {
         self.user.as_deref().context("human membership required")
     }
     pub fn visible(&self, i: &Snapshot) -> bool {
-        !i.resume && (i.public || i.scope == self.scope || i.shares.contains(&self.scope))
+        i.public || i.scope == self.scope || i.shares.contains(&self.scope)
     }
     pub fn delete_image(&self, c: &mut Catalog, reference: &str) -> Result<String> {
         self.human()?;
         let mut matches = c
             .snaps
             .values()
-            .filter(|i| !i.resume && i.scope == self.scope && i.matches(reference));
+            .filter(|i| i.scope == self.scope && i.matches(reference));
         let id = matches.next().context(DENIED)?.id.clone();
         ensure!(
             matches.next().is_none(),
@@ -99,13 +99,6 @@ impl Access {
             .values()
             .filter(|i| self.visible(i) && i.matches(s))
             .min_by_key(|i| i.scope != self.scope)
-            .context(DENIED)
-    }
-    pub fn snapshot(&self, c: &Catalog, s: &str) -> Result<Vm> {
-        c.snaps
-            .values()
-            .find(|v| v.scope == self.scope && (v.id == s || !v.name.is_empty() && v.name == s))
-            .map(|v| v.vm.clone())
             .context(DENIED)
     }
     pub fn vm(&self, map: &Map<Vm>, s: &str) -> Result<Vm> {
@@ -181,11 +174,17 @@ impl Access {
                 ensure!(c.keys.get(id) == Some(&self.scope), DENIED);
                 c.keys.remove(id);
             }
-            Op::Scope(ScopeOp::Default { image }) => {
+            Op::Image(ImageOp::Default {
+                image,
+                global: false,
+            }) => {
                 let id = self.image(c, Some(image))?.id.clone();
                 c.scopes.get_mut(&self.scope).unwrap().default = Some(id);
             }
-            Op::Image(ImageOp::Default { image }) => {
+            Op::Image(ImageOp::Default {
+                image,
+                global: true,
+            }) => {
                 let i = self.image(c, Some(image))?;
                 ensure!(i.public, DENIED);
                 c.public = Some(i.id.clone());

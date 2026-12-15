@@ -127,8 +127,13 @@ check_policy() {
 
   section "Image deletion and defaults"
   old=$(p image import disposable "$tmp/sector.raw" --raw --public | jq -er .id)
-  p image default "$old"
-  p --scope team scope default "$old"
+  p image default "$old" --global
+  deny p --scope team image default secret --global
+  p --scope team image default secret
+  p --scope team image inspect secret | jq -e '.default and (.global_default | not)' >/dev/null
+  p image inspect secret | jq -e '.default | not' >/dev/null
+  p image inspect "$old" | jq -e '.global_default' >/dev/null
+  p --scope team image default "$old"
   sector_digest=$(p image import disposable "$tmp/sector.raw" --raw --public | jq -er .digest)
   deny p image delete "$sector_digest"
   p image delete "$old"
@@ -138,8 +143,8 @@ check_policy() {
   jq -e '.public == null' "$PASIV_ROOT/catalog" >/dev/null
   p image delete "$sector_digest"
   deny p image export disposable "$tmp/deleted"
-  p image default base
-  p --scope team scope default base
+  p image default base --global
+  p --scope team image default base
 }
 
 check_raw() {
@@ -250,7 +255,7 @@ recover_firmware() {
   p metrics firmware >/dev/null
   deny p exec firmware echo
   deny p trim firmware
-  deny p snapshot create firmware unsupported
+  deny p image create firmware unsupported
   deny p fork firmware unsupported --disk
   p stop firmware --timeout 10
   vm_stopped firmware
@@ -305,7 +310,9 @@ check_initrd() {
     test -s /etc/ssl/certs/ca-certificates.crt
   ' sh 'derivation { name="check"; system=builtins.currentSystem; builder="/bin/sh"; args=["-c" "echo ready > $out"]; }'
   deny p start debug --tpm
-  p snapshot create debug blank --disk
+  deny p image create debug stopped --memory
+  p image create debug blank
+  p image inspect blank | jq -e '.owned and .restore.initrd and (.memory_snapshot | not) and .disk_capacity_bytes == 1073741824' >/dev/null
   p delete debug
   deny p run debug --image blank --initrd --uefi
   deny p run debug --image blank --initrd --systemd
@@ -343,7 +350,7 @@ check_initrd() {
   p start debug
   p exec debug test -x /init
   p stop debug
-  p snapshot create debug from-debug --disk
+  p image create debug from-debug
   p delete debug
   p restore from-debug restored-debug
   p inspect restored-debug | jq -e '.initrd and .backend == "CloudHypervisor"' >/dev/null
@@ -355,7 +362,7 @@ check_initrd() {
     test "$PATH" = /bin
   '
   p delete from-disk
-  p snapshot delete from-debug
+  p image delete from-debug
   deny p image export from-debug "$tmp/missing"
 }
 
@@ -467,7 +474,20 @@ recover_backend() {
   after=$(p trim "$original" | jq .disk_bytes)
   test "$after" -lt "$before"
   p metrics "$original" | jq -e '.smaps_kib and .timestamp' >/dev/null
-  p snapshot create "$original" "$save"
+  p image create "$original" "$save" --memory
+  p image inspect "$save" | jq -e --arg b "${backend/-/}" '.memory_snapshot and (.restore.backend | ascii_downcase) == $b' >/dev/null
+  p image list | jq -e --arg n "$save" 'any(.[]; .name == $n and .memory_snapshot)' >/dev/null
+  deny p --scope team image inspect "$save"
+  p image share "$save" team
+  p --scope team image inspect "$save" | jq -e '(.memory_snapshot | not) and .restore == null and .shares == null' >/dev/null
+  deny p --scope team restore "$save" "$sibling"
+  if [[ $backend == firecracker ]]; then
+    p --scope team image export "$save" "$tmp/shared-disk"
+    test -s "$tmp/shared-disk"
+    p --scope team image default "$save"
+    p --scope team run fresh --offline -- sh -ec 'test ! -e /run/volatile && cat /state' | grep -qx disk
+    p --scope team delete fresh
+  fi
   section "$backend – guest reboot and poweroff after broker recovery"
   check_guest_reboot "$original"
   p exec "$original" cat /state | grep -qx disk
@@ -495,7 +515,7 @@ recover_backend() {
 prepare_attachment() {
   local restored=$2 save=save-$1
   p inspect "$restored" | jq -e '.effective_online==true' >/dev/null
-  p snapshot delete "$save"
+  p image delete "$save"
   # A forced power cut would skip the application's final write.
   p exec "$restored" sh -c 'trap "echo saved >/shutdown; exit 0" TERM; touch /run/ready; sleep 60' >/dev/null 2>&1 &
   local writer=$!

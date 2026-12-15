@@ -118,6 +118,17 @@ fn relay(s: &UnixStream, r: BufReader<&UnixStream>, mut guest: UnixStream) -> Re
     let _ = s.shutdown(std::net::Shutdown::Both);
     Ok(())
 }
+// Only the owner can see or restore execution state. Other scopes see a disk.
+fn image_info(i: &Snapshot, a: &Access, c: &Catalog) -> Value {
+    let owned = i.scope == a.scope;
+    json!({
+        "id":i.id, "name":i.name, "digest":i.digest, "public":i.public,
+        "raw":i.fs.is_none(), "fs":i.fs, "owned":owned,
+        "memory_snapshot":owned && i.resume,
+        "default":c.scopes[&a.scope].default.as_ref() == Some(&i.id),
+        "global_default":c.public.as_ref() == Some(&i.id)
+    })
+}
 fn inspect(v: &Vm, c: &Catalog) -> Result<Value> {
     let mut val = json!(v);
     let mut addresses = json!(network::addresses(v));
@@ -167,20 +178,31 @@ impl Server {
                     self.read(|c| Ok(File::open(a.image(c, Some(image))?.dir().join("disk"))?))?;
                 return export_disk(s, file);
             }
+            Op::Image(ImageOp::Create { .. }) => return self.vm_op(s, r, q, a),
             Op::Image(ImageOp::List) => self.read(|c| {
-                let items = c
-                    .snaps
-                    .values()
-                    .filter(|i| a.visible(i))
-                    .map(|i| {
-                        json!({
-                          "id":i.id,"name":i.name,
-                          "digest":i.digest,"public":i.public,"raw":i.fs.is_none(),
-                          "fs":i.fs
-                        })
-                    })
-                    .collect();
-                Ok(Value::Array(items))
+                Ok(Value::Array(
+                    c.snaps
+                        .values()
+                        .filter(|i| a.visible(i))
+                        .map(|i| image_info(i, &a, c))
+                        .collect(),
+                ))
+            })?,
+            Op::Image(ImageOp::Inspect { image }) => self.read(|c| {
+                let i = a.image(c, Some(image))?;
+                let mut info = image_info(i, &a, c);
+                let disk = i.dir().join("disk").metadata()?;
+                info["disk_bytes"] = json!(disk.blocks() * 512);
+                info["disk_capacity_bytes"] = json!(disk.len());
+                if i.scope == a.scope {
+                    info["shares"] = json!(i.shares);
+                    info["restore"] = json!({
+                        "backend":i.backend, "cpus":i.cpus, "memory":i.memory,
+                        "max_memory":i.max, "initrd":i.initrd, "uefi":i.uefi,
+                        "online":i.online, "tpm":i.tpm, "systemd":i.job.init
+                    });
+                }
+                Ok(info)
             })?,
             Op::Scope(ScopeOp::Network { mode }) => {
                 a.human()?;
@@ -188,13 +210,10 @@ impl Server {
             }
             Op::Key(KeyOp::List) | Op::Scope(ScopeOp::List) => self.read(|c| a.list(c, &q.op))?,
             Op::Key(_) | Op::Scope(_) | Op::Image(_) => self.transaction(|c| a.manage(c, &q.op))?,
-            Op::List | Op::Snapshot(SnapOp::List) => self.read(|c| {
-                let entries: Box<dyn Iterator<Item = &Vm> + '_> = if matches!(q.op, Op::List) {
-                    Box::new(c.vms.values())
-                } else {
-                    Box::new(c.snaps.values().map(|snap| &snap.vm))
-                };
-                let items = entries
+            Op::List => self.read(|c| {
+                let items = c
+                    .vms
+                    .values()
                     .filter(|v| v.scope == *sid && !v.pending)
                     .map(|v| {
                         json!({
@@ -209,23 +228,13 @@ impl Server {
                 a.human()?;
                 metrics::sample(None)?
             }
-            Op::Snapshot(SnapOp::Delete { snapshot }) => {
-                let snap = self.read(|c| a.snapshot(c, snapshot))?;
-                let _guard = self.lock(vec![snap.id.clone()]);
-                let ((), published) = self.publish(|c| {
-                    if snap.resume {
-                        c.snaps.remove(&snap.id).context(DENIED)?;
-                    } else {
-                        a.delete_image(c, &snap.id)?;
-                    }
-                    Ok(())
-                })?;
-                published.remove(snap.dir())?;
-                Value::Null
-            }
             Op::Run { .. } => return self.launch(s, r, &q.op, &a),
-            Op::Restore { snapshot, name: n } => {
-                let mut v = self.read(|c| a.snapshot(c, snapshot))?;
+            Op::Restore { image, name: n } => {
+                let mut v = self.read(|c| {
+                    let i = a.image(c, Some(image))?;
+                    ensure!(i.scope == a.scope, DENIED);
+                    Ok(i.vm.clone())
+                })?;
                 let src = v.id.clone();
                 v.name = n.clone();
                 return self.create(v, Source::Clone(src), true, s, r);
@@ -416,7 +425,7 @@ impl Server {
             | Op::Tunnel { vm, .. }
             | Op::Exec { vm, .. }
             | Op::Fork { vm, .. }
-            | Op::Snapshot(SnapOp::Create { vm, .. })
+            | Op::Image(ImageOp::Create { vm, .. })
             | Op::Metrics { vm: Some(vm) }
             | Op::Resize { vm, .. } => vm,
             _ => bail!(DENIED),
@@ -429,14 +438,14 @@ impl Server {
         let guard = self.lock(locks);
         let mut v = self.read(|c| a.vm(&c.vms, &id))?;
         if v.uefi
-            && (v.running && matches!(q.op, Op::Snapshot(_))
+            && (v.running && matches!(q.op, Op::Image(ImageOp::Create { .. }))
                 || matches!(
                     q.op,
                     Op::Exec { .. }
                         | Op::Trim { .. }
                         | Op::Resize { .. }
                         | Op::Fork { .. }
-                        | Op::Snapshot(SnapOp::Create { disk: false, .. })
+                        | Op::Image(ImageOp::Create { memory: true, .. })
                 ))
         {
             bail!("operation unsupported for UEFI guests");
@@ -578,15 +587,21 @@ impl Server {
                 published.finish()?;
                 Value::Null
             }
-            Op::Fork { name: n, disk, .. } | Op::Snapshot(SnapOp::Create { name: n, disk, .. }) => {
+            Op::Fork { name: n, .. } | Op::Image(ImageOp::Create { name: n, .. }) => {
+                let memory = matches!(
+                    q.op,
+                    Op::Fork { disk: false, .. } | Op::Image(ImageOp::Create { memory: true, .. })
+                );
                 name(n)?;
                 let running = v.running;
                 let mut d = Stage::new()?;
                 if running {
-                    runtime::snapshot(&v, &d.0, !disk)?;
+                    runtime::snapshot(&v, &d.0, memory)?;
                 } else {
                     ensure!(
-                        *disk && matches!(q.op, Op::Snapshot(_)) && v.attached.is_none(),
+                        !memory
+                            && matches!(q.op, Op::Image(ImageOp::Create { .. }))
+                            && v.attached.is_none(),
                         "requires an unattached stopped disk"
                     );
                     self.read(|c| c.free(&id))?;
@@ -594,13 +609,13 @@ impl Server {
                 }
                 v.id = d.id();
                 v.name = n.clone();
-                v.resume = !*disk;
+                v.resume = memory;
                 v.mark_stopped();
                 if matches!(q.op, Op::Fork { .. }) {
                     drop(guard);
                     return self.create(v, Source::Clone(d.id()), true, s, r);
                 }
-                let Op::Snapshot(SnapOp::Create {
+                let Op::Image(ImageOp::Create {
                     public,
                     replace,
                     digest,
@@ -612,13 +627,8 @@ impl Server {
                     unreachable!()
                 };
                 ensure!(
-                    *disk
-                        || (!public
-                            && !replace
-                            && digest.is_none()
-                            && filesystem.is_none()
-                            && size.is_none()),
-                    "disk options require --disk"
+                    !memory || (digest.is_none() && filesystem.is_none() && size.is_none()),
+                    "disk size and labels conflict with --memory"
                 );
                 if *public {
                     a.human()?;
@@ -632,17 +642,15 @@ impl Server {
                     file.set_len(*size)?;
                     file.sync_all()?;
                 }
-                if *disk {
-                    if let Some(label) = digest {
-                        ensure!(
-                            label
-                                .strip_prefix("sha256:")
-                                .is_some_and(|s| s.len() == 64 && hex::decode(s).is_ok()),
-                            "invalid source digest"
-                        );
-                    }
-                    v.digest = digest.clone().unwrap_or_default();
+                if let Some(label) = digest {
+                    ensure!(
+                        label
+                            .strip_prefix("sha256:")
+                            .is_some_and(|s| s.len() == 64 && hex::decode(s).is_ok()),
+                        "invalid source digest"
+                    );
                 }
+                v.digest = digest.clone().unwrap_or_default();
                 File::open(&d.0)?.sync_all()?;
                 let ((), published) = self.publish(|c| {
                     for old in c
@@ -651,8 +659,8 @@ impl Server {
                         .filter(|x| x.name == *n && (x.scope == *sid || *public && x.public))
                     {
                         ensure!(
-                            *replace && !old.resume && old.public == *public && old.scope == *sid,
-                            "snapshot exists"
+                            *replace && old.public == *public && old.scope == *sid,
+                            "image exists"
                         );
                         old.vm.name.clear();
                     }
