@@ -2,10 +2,6 @@
 use super::*;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use ring::signature::{RSA_PKCS1_2048_8192_SHA256, RsaPublicKeyComponents};
-use sha2::{Digest, Sha256};
-pub fn hash(s: &str) -> String {
-    hex::encode(Sha256::digest(s.as_bytes()))
-}
 pub fn oidc(token: &str) -> Result<(String, u64)> {
     let issuer = env::var("PASIV_ISSUER")?;
     let audience = env::var("PASIV_AUDIENCE")?;

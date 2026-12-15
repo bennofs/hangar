@@ -62,7 +62,7 @@ in {
         PASIV_CLIENT_ID = if cfg.oidc.clientId == null then cfg.oidc.audience else cfg.oidc.clientId;
       };
       serviceConfig = {
-        ExecStart = "${package}/bin/pasiv serve";
+        ExecStart = "${package}/bin/pasivd";
         StateDirectory = "pasiv";
         StateDirectoryMode = "0700";
         RuntimeDirectory = "pasiv";

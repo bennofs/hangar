@@ -16,7 +16,7 @@ cleanup() {
   kill "$broker"; wait "$broker"
   rm -rf "$PASIV_ROOT" "$PASIV_RUN"
 }
-"$bin" serve & broker=$!
+"$(dirname "$bin")/pasivd" & broker=$!
 trap cleanup EXIT
 for _ in {1..100}; do if p list >/dev/null 2>&1; then break; fi; sleep .02; done
 p image import base "$2" --public

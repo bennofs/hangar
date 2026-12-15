@@ -6,23 +6,23 @@ let
     version = "0.1.0";
     src = lib.fileset.toSource {
       root = ./.;
-      fileset = lib.fileset.unions ([ ./Cargo.lock ./Cargo.toml ./src/lib.rs ]
-        ++ (if name == "pasiv-init" then [ ./guest/main.rs ] else [ ./src ]));
+      fileset = lib.fileset.unions [ ./Cargo.lock ./Cargo.toml ./cli ./server ./guest ];
     };
     cargoLock.lockFile = ./Cargo.lock;
-    cargoBuildFlags = [ "--bin" name ] ++ extra;
+    cargoBuildFlags = extra;
     doCheck = false; # Functional tests require KVM, systemd and reflinks.
   };
-  init = build pkgs.pkgsStatic "pasiv-init" [ "--no-default-features" ];
+  init = build pkgs.pkgsStatic "pasiv-init" [ "-p" "pasiv-guest" "--bin" "pasiv-init" ];
   guest = import ./guest { inherit pkgs init; };
-  host = build pkgs "pasiv" [];
+  host = build pkgs "pasiv" [ "-p" "pasiv" "-p" "pasiv-server" ];
   firmware = if pkgs.stdenv.hostPlatform.isAarch64 then "CLOUDHV_EFI.fd" else "CLOUDHV.fd";
   vmms = [ pkgs.firecracker pkgs.cloud-hypervisor ];
   importTools = [ host pkgs.skopeo pkgs.umoci pkgs.e2fsprogs.bin pkgs.xfsprogs.bin ];
   closure = rootPaths: "${pkgs.closureInfo { inherit rootPaths; }}/store-paths";
 in pkgs.runCommand "pasiv" { nativeBuildInputs = [ pkgs.makeWrapper ]; passthru = { inherit guest host; }; } ''
   mkdir -p $out/bin
-  makeWrapper ${host}/bin/pasiv $out/bin/pasiv \
+  makeWrapper ${host}/bin/pasiv $out/bin/pasiv --prefix PATH : ${lib.makeBinPath [ pkgs.skopeo pkgs.curl ]}
+  makeWrapper ${host}/bin/pasivd $out/bin/pasivd \
     --prefix PATH : ${lib.makeBinPath (vmms ++ importTools ++ (with pkgs; [ skopeo curl iproute2 nftables systemd coreutils procps ]))} \
     --set PASIV_FIRMWARE ${pkgs.OVMF-cloud-hypervisor.fd}/FV/${firmware} \
     --set PASIV_DNSMASQ ${pkgs.dnsmasq}/bin/dnsmasq \

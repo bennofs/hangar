@@ -1,0 +1,20 @@
+[package]
+name = "pasiv-server"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow.workspace = true
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+clap.workspace = true
+pasiv-guest = { path = "../guest" }
+sha2 = "0.10"
+hex = "0.4"
+base64 = "0.22"
+ring = "0.17"
+
+[[bin]]
+name = "pasivd"
+path = "src/main.rs"

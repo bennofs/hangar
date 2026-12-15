@@ -49,7 +49,7 @@ eventually() {
 }
 broker_ready() { p list >/dev/null 2>&1; }
 boot() {
-  "$bin" serve >>"$PASIV_RUN/log" 2>&1 &
+  "$(dirname "$bin")/pasivd" >>"$PASIV_RUN/log" 2>&1 &
   broker=$!
   eventually broker_ready
 }

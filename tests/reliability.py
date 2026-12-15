@@ -116,7 +116,7 @@ class Suite:
 
     def boot(self, under_pressure=False, scope=None):
         self.stop()
-        cmd = [self.binary, "serve"]
+        cmd = [str(Path(self.binary).with_name("pasivd"))]
         if scope:
             cmd = ["systemd-run", "--quiet", "--collect", "--scope", "--unit=" + scope,
                    "-p", "MemoryAccounting=yes", "-p", "TasksAccounting=yes", *cmd]

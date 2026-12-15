@@ -139,7 +139,7 @@ impl Access {
                 return Ok(json!(n));
             }
             Op::Scope(ScopeOp::Join { invite }) => {
-                let id = c.keys.get(&auth::hash(invite)).context(DENIED)?;
+                let id = c.keys.get(&hash(invite)).context(DENIED)?;
                 let s = c.scopes.get_mut(id).context(DENIED)?;
                 ensure!(user.starts_with("oidc-") && s.shared, DENIED);
                 if !s.members.iter().any(|u| u == user) {
@@ -149,7 +149,7 @@ impl Access {
             }
             Op::Key(KeyOp::Create) => {
                 let key = random(32)?;
-                c.keys.insert(auth::hash(&key), self.scope.clone());
+                c.keys.insert(hash(&key), self.scope.clone());
                 return Ok(json!(key));
             }
             Op::Key(KeyOp::Revoke { id }) => {
@@ -193,7 +193,7 @@ impl Catalog {
 
     pub fn access(&mut self, q: &Request, user: Option<String>) -> Result<Access> {
         let scope = if let Some(u) = &user {
-            let home = format!("home-{}", &auth::hash(u)[..20]);
+            let home = format!("home-{}", &hash(u)[..20]);
             if !self.scopes.contains_key(&home) {
                 self.scopes.insert(
                     home.clone(),
@@ -216,7 +216,7 @@ impl Catalog {
         } else {
             let id = self
                 .keys
-                .get(&auth::hash(q.token.as_deref().context(DENIED)?))
+                .get(&hash(q.token.as_deref().context(DENIED)?))
                 .context(DENIED)?;
             ensure!(q.scope.as_ref().is_none_or(|s| s == id), DENIED);
             id.clone()

@@ -238,10 +238,33 @@ name = "pasiv"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "clap",
+ "libc",
+ "pasiv-server",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "pasiv-guest"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "libc",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "pasiv-server"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
  "base64",
  "clap",
  "hex",
  "libc",
+ "pasiv-guest",
  "ring",
  "serde",
  "serde_json",

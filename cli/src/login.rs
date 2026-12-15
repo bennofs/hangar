@@ -17,7 +17,7 @@ fn path() -> Result<PathBuf> {
                 .map(|p| p.join(".local/state"))
         })
         .context("set XDG_STATE_HOME to a private absolute directory")?;
-    let id = auth::hash(sockets().to_str().context("invalid socket path")?);
+    let id = hash(sockets().to_str().context("invalid socket path")?);
     Ok(base.join("pasiv").join(id))
 }
 

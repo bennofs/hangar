@@ -19,7 +19,7 @@ cleanup() {
   kill "$broker"; wait "$broker"
   rm -rf "$PASIV_ROOT" "$PASIV_RUN" "$tmp"
 }
-"$bin" serve & broker=$!
+"$(dirname "$bin")/pasivd" & broker=$!
 trap cleanup EXIT
 for _ in {1..200}; do
   if p list >/dev/null 2>&1; then break; fi

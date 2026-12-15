@@ -43,25 +43,6 @@ fn worker(jail: &Path, closure: &str) -> Result<Command> {
     Ok(c)
 }
 
-// Both ends must agree on whether a size and upload follow the request.
-pub fn server_fetch(source: &str, raw: bool, client_pull: bool) -> Result<bool> {
-    let registry = source.starts_with("docker://");
-    ensure!(
-        !client_pull || registry,
-        "--client-pull requires a docker:// reference"
-    );
-    ensure!(
-        !raw || !registry,
-        "--raw requires a local disk file or HTTPS URL"
-    );
-    if source.starts_with("https://") {
-        ensure!(raw, "HTTPS disk imports require --raw");
-        return Ok(true);
-    }
-    ensure!(!source.starts_with("http://"), "disk URLs require HTTPS");
-    Ok(registry && !client_pull)
-}
-
 fn check_registry(source: &str) -> Result<()> {
     let reference = source
         .strip_prefix("docker://")
@@ -172,43 +153,6 @@ pub fn fetch(d: &Path, id: &str, slot: u32, source: &str) -> Result<()> {
 }
 
 const DEFAULT_PATH: &str = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
-
-pub fn check_raw_size(size: u64) -> Result<()> {
-    ensure!(
-        size > 0 && size.is_multiple_of(512),
-        "raw disk size must be a positive multiple of 512 bytes"
-    );
-    Ok(())
-}
-
-// Keep zero-filled regions sparse, including a trailing hole. Only write new files.
-pub fn copy_raw(
-    mut input: impl Read,
-    output: &mut File,
-    size: u64,
-    mut hash: Option<&mut Sha256>,
-) -> Result<()> {
-    use std::io::{Seek, SeekFrom};
-    check_raw_size(size)?;
-    let mut buf = [0u8; 65536];
-    let mut left = size;
-    while left > 0 {
-        let n = left.min(buf.len() as u64) as usize;
-        let chunk = &mut buf[..n];
-        input.read_exact(chunk).context("short raw disk")?;
-        if let Some(h) = &mut hash {
-            h.update(&*chunk);
-        }
-        if chunk.iter().all(|&b| b == 0) {
-            output.seek(SeekFrom::Current(n as i64))?;
-        } else {
-            output.write_all(chunk)?;
-        }
-        left -= n as u64;
-    }
-    output.set_len(size)?;
-    Ok(())
-}
 
 pub fn import_raw(d: &Path, input: impl Read, size: u64) -> Result<(String, Job)> {
     let mut disk = File::create_new(d.join("disk"))?;

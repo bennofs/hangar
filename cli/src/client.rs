@@ -99,11 +99,11 @@ pub fn request(mut q: Request) -> Result<()> {
         raw,
         ..
     }) = &q.op
-        && !images::server_fetch(source, *raw, *client_pull)?
+        && !server_fetch(source, *raw, *client_pull)?
     {
         archive = Some(if *raw {
             let disk = File::open(source)?;
-            images::check_raw_size(disk.metadata()?.len())?;
+            check_raw_size(disk.metadata()?.len())?;
             disk
         } else if *client_pull {
             let d = env::temp_dir().join(random(16)?);
@@ -157,7 +157,7 @@ pub fn request(mut q: Request) -> Result<()> {
         let mut out = File::create_new(&tmp)?;
         let result = (|| -> Result<()> {
             if response["raw"] == true {
-                images::copy_raw(r, &mut out, n, None)?;
+                copy_raw(r, &mut out, n, None)?;
             } else {
                 ensure!(io::copy(&mut r.take(n), &mut out)? == n, "short export");
             }

@@ -1,39 +1,25 @@
-use anyhow::{Context, Result, bail, ensure};
+//! Broker API and transfer helpers shared with the CLI.
+use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand, ValueEnum};
-use pasiv::*;
+pub use pasiv_guest::*;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
     env,
-    fs::{self, File},
-    io::{BufReader, Read, Write},
-    os::unix::{fs::MetadataExt, net::UnixStream},
-    path::{Path, PathBuf},
+    fs::File,
+    io::{Read, Write},
+    path::PathBuf,
     process::Command,
-    sync::Mutex,
-    thread,
-    time::{Duration, Instant},
 };
 
-mod auth;
-mod catalog;
-mod client;
-mod images;
-mod login;
-mod metrics;
-mod network;
-mod runtime;
-mod service;
-
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, ValueEnum, PartialEq, Default)]
-enum Backend {
+pub enum Backend {
     #[default]
     Firecracker,
     CloudHypervisor,
 }
 impl Backend {
-    fn exe(self) -> &'static str {
+    pub fn exe(self) -> &'static str {
         match self {
             Self::Firecracker => "firecracker",
             Self::CloudHypervisor => "cloud-hypervisor",
@@ -43,22 +29,16 @@ impl Backend {
 
 #[derive(Parser, Serialize, Deserialize)]
 #[command(version, about = "Run isolated virtual machines")]
-struct Request {
+pub struct Request {
     #[arg(long, env = "PASIV_SCOPE")]
-    scope: Option<String>,
+    pub scope: Option<String>,
     #[arg(skip)]
-    token: Option<String>,
+    pub token: Option<String>,
     #[command(subcommand)]
-    op: Op,
+    pub op: Op,
 }
 #[derive(Subcommand, Serialize, Deserialize)]
-enum Op {
-    #[command(hide = true)]
-    Serve,
-    #[command(hide = true)]
-    Unpack {
-        fs: RootFs,
-    },
+pub enum Op {
     /// Sign in using a browser on any device
     Login,
     /// Forget saved OAuth credentials for this broker
@@ -174,7 +154,7 @@ enum Op {
     },
 }
 #[derive(Subcommand, Serialize, Deserialize)]
-enum ImageOp {
+pub enum ImageOp {
     /// Import a local file or have the server fetch docker:// or https:// (--raw)
     Import {
         name: String,
@@ -213,7 +193,7 @@ enum ImageOp {
     },
 }
 #[derive(Subcommand, Serialize, Deserialize)]
-enum ScopeOp {
+pub enum ScopeOp {
     List,
     Create {
         name: String,
@@ -230,13 +210,13 @@ enum ScopeOp {
     },
 }
 #[derive(Subcommand, Serialize, Deserialize)]
-enum KeyOp {
+pub enum KeyOp {
     Create,
     List,
     Revoke { id: String },
 }
 #[derive(Subcommand, Serialize, Deserialize)]
-enum SnapOp {
+pub enum SnapOp {
     Create {
         vm: String,
         name: String,
@@ -249,81 +229,25 @@ enum SnapOp {
     },
 }
 #[derive(Clone, Copy, Serialize, Deserialize, ValueEnum, PartialEq)]
-enum Mode {
+pub enum Mode {
     Online,
     Offline,
 }
 
 #[derive(Clone, Copy, Default, Serialize, Deserialize, ValueEnum)]
 #[serde(rename_all = "lowercase")]
-enum RootFs {
+pub enum RootFs {
     #[default]
     Ext4,
     Xfs,
 }
 
-#[derive(Clone, Serialize, Deserialize, Default)]
-struct Image {
-    id: String,
-    name: String,
-    scope: String,
-    digest: String,
-    public: bool,
-    #[serde(default)]
-    raw: bool,
-    #[serde(default)]
-    fs: RootFs,
-    shares: Vec<String>,
-    job: Job,
-}
-#[derive(Clone, Serialize, Deserialize, Default)]
-struct Vm {
-    id: String,
-    name: String,
-    scope: String,
-    digest: String,
-    job: Job,
-    #[serde(default)]
-    uefi: bool,
-    backend: Backend,
-    cpus: u16,
-    memory: u64,
-    max: u64,
-    target: u64,
-    balloon: Option<u64>,
-    online: bool,
-    slot: u32,
-    uid: u32,
-    #[serde(default)]
-    pending: bool,
-    #[serde(default)]
-    detached: bool,
-    running: bool,
-    attached: Option<String>,
-    resume: bool,
-}
-impl Vm {
-    fn dir(&self) -> PathBuf {
-        root().join(&self.id)
-    }
-    fn unit(&self) -> String {
-        format!("pasiv-{}.service", self.id)
-    }
-    fn iface(&self) -> String {
-        format!("pv{}", &self.id[..12])
-    }
-}
-fn root() -> PathBuf {
-    env::var_os("PASIV_ROOT")
-        .map(PathBuf::from)
-        .unwrap_or("/var/lib/pasiv".into())
-}
-fn sockets() -> PathBuf {
+pub fn sockets() -> PathBuf {
     env::var_os("PASIV_RUN")
         .map(PathBuf::from)
         .unwrap_or("/run/pasiv".into())
 }
-fn run(c: &mut Command) -> Result<String> {
+pub fn run(c: &mut Command) -> Result<String> {
     let o = c.output()?;
     ensure!(
         o.status.success(),
@@ -333,18 +257,66 @@ fn run(c: &mut Command) -> Result<String> {
     );
     Ok(String::from_utf8_lossy(&o.stdout).trim().to_string())
 }
-fn random(n: usize) -> Result<String> {
+pub fn random(n: usize) -> Result<String> {
     let mut b = vec![0; n];
     File::open("/dev/urandom")?.read_exact(&mut b)?;
     Ok(hex::encode(b))
 }
-fn main() -> Result<()> {
-    let q = Request::parse();
-    match q.op {
-        Op::Login => login::login(),
-        Op::Logout => login::logout(),
-        Op::Serve => service::serve(),
-        Op::Unpack { fs } => images::unpack(fs),
-        _ => client::request(q),
+pub fn hash(s: &str) -> String {
+    hex::encode(Sha256::digest(s.as_bytes()))
+}
+// Both ends must agree on whether a size and upload follow the request.
+pub fn server_fetch(source: &str, raw: bool, client_pull: bool) -> Result<bool> {
+    let registry = source.starts_with("docker://");
+    ensure!(
+        !client_pull || registry,
+        "--client-pull requires a docker:// reference"
+    );
+    ensure!(
+        !raw || !registry,
+        "--raw requires a local disk file or HTTPS URL"
+    );
+    if source.starts_with("https://") {
+        ensure!(raw, "HTTPS disk imports require --raw");
+        return Ok(true);
     }
+    ensure!(!source.starts_with("http://"), "disk URLs require HTTPS");
+    Ok(registry && !client_pull)
+}
+
+pub fn check_raw_size(size: u64) -> Result<()> {
+    ensure!(
+        size > 0 && size.is_multiple_of(512),
+        "raw disk size must be a positive multiple of 512 bytes"
+    );
+    Ok(())
+}
+
+// Keep zero-filled regions sparse, including a trailing hole. Only write new files.
+pub fn copy_raw(
+    mut input: impl Read,
+    output: &mut File,
+    size: u64,
+    mut hash: Option<&mut Sha256>,
+) -> Result<()> {
+    use std::io::{Seek, SeekFrom};
+    check_raw_size(size)?;
+    let mut buf = [0u8; 65536];
+    let mut left = size;
+    while left > 0 {
+        let n = left.min(buf.len() as u64) as usize;
+        let chunk = &mut buf[..n];
+        input.read_exact(chunk).context("short raw disk")?;
+        if let Some(h) = &mut hash {
+            h.update(&*chunk);
+        }
+        if chunk.iter().all(|&b| b == 0) {
+            output.seek(SeekFrom::Current(n as i64))?;
+        } else {
+            output.write_all(chunk)?;
+        }
+        left -= n as u64;
+    }
+    output.set_len(size)?;
+    Ok(())
 }

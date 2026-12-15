@@ -1,6 +1,6 @@
 //! Guest-only init and independent vsock sessions.
 use anyhow::{Context, Result, ensure};
-use pasiv::*;
+use pasiv_guest::*;
 use std::{
     ffi::CString,
     fs::{self, File},

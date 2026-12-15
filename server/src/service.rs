@@ -117,7 +117,7 @@ impl Server {
         let a = self.db.lock().unwrap().access(&q, user)?;
         let sid = &a.scope;
         let value = match &q.op {
-            Op::Serve | Op::Unpack { .. } | Op::Login | Op::Logout => bail!(DENIED),
+            Op::Login | Op::Logout => bail!(DENIED),
             Op::Image(ImageOp::Import { .. }) => self.import(r, &q.op, &a)?,
             Op::Image(ImageOp::Delete { image }) => {
                 let id = self.transaction(|c| a.delete_image(c, image))?;
@@ -217,7 +217,7 @@ impl Server {
         let sid = &a.scope;
 
         name(n)?;
-        let fetch = images::server_fetch(source, *raw, *client_pull)?;
+        let fetch = server_fetch(source, *raw, *client_pull)?;
         if *public || fetch {
             a.human()?;
         }

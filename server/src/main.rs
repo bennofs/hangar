@@ -1,0 +1,99 @@
+use anyhow::{Context, Result, bail, ensure};
+use clap::{Parser, ValueEnum};
+use pasiv_server::*;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeMap,
+    env,
+    fs::{self, File},
+    io::{BufReader, Read, Write},
+    os::unix::{fs::MetadataExt, net::UnixStream},
+    path::{Path, PathBuf},
+    process::Command,
+    sync::Mutex,
+    thread,
+    time::{Duration, Instant},
+};
+
+mod auth;
+mod catalog;
+mod images;
+mod metrics;
+mod network;
+mod runtime;
+mod service;
+
+#[derive(Clone, Serialize, Deserialize, Default)]
+struct Image {
+    id: String,
+    name: String,
+    scope: String,
+    digest: String,
+    public: bool,
+    #[serde(default)]
+    raw: bool,
+    #[serde(default)]
+    fs: RootFs,
+    shares: Vec<String>,
+    job: Job,
+}
+#[derive(Clone, Serialize, Deserialize, Default)]
+struct Vm {
+    id: String,
+    name: String,
+    scope: String,
+    digest: String,
+    job: Job,
+    #[serde(default)]
+    uefi: bool,
+    backend: Backend,
+    cpus: u16,
+    memory: u64,
+    max: u64,
+    target: u64,
+    balloon: Option<u64>,
+    online: bool,
+    slot: u32,
+    uid: u32,
+    #[serde(default)]
+    pending: bool,
+    #[serde(default)]
+    detached: bool,
+    running: bool,
+    attached: Option<String>,
+    resume: bool,
+}
+impl Vm {
+    fn dir(&self) -> PathBuf {
+        root().join(&self.id)
+    }
+    fn unit(&self) -> String {
+        format!("pasiv-{}.service", self.id)
+    }
+    fn iface(&self) -> String {
+        format!("pv{}", &self.id[..12])
+    }
+}
+fn root() -> PathBuf {
+    env::var_os("PASIV_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or("/var/lib/pasiv".into())
+}
+#[derive(Parser)]
+#[command(version, about = "Pasiv VM broker")]
+struct Daemon {
+    #[command(subcommand)]
+    worker: Option<Worker>,
+}
+#[derive(clap::Subcommand)]
+enum Worker {
+    #[command(hide = true)]
+    Unpack { fs: RootFs },
+}
+fn main() -> Result<()> {
+    match Daemon::parse().worker {
+        None => service::serve(),
+        Some(Worker::Unpack { fs }) => images::unpack(fs),
+    }
+}

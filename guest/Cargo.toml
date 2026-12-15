@@ -1,0 +1,14 @@
+[package]
+name = "pasiv-guest"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow.workspace = true
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[[bin]]
+name = "pasiv-init"
+path = "src/main.rs"

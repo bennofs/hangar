@@ -43,7 +43,7 @@ token=$header.$claims.$sig
 claims=$(printf '{"iss":"%s","aud":"%s","sub":"member","exp":%d}' "$PASIV_ISSUER" "$PASIV_AUDIENCE" "$(($(date +%s)+1200))" | b64)
 sig=$(printf '%s' "$header.$claims" | openssl dgst -sha256 -sign "$issuer" | b64)
 printf %s "$header.$claims.$sig" >"$PASIV_ROOT/renewed"
-"$bin" serve & broker=$!
+"$(dirname "$bin")/pasivd" & broker=$!
 for _ in {1..100}; do if p list >/dev/null 2>&1; then break; fi; sleep .02; done
 p scope create team
 if PASIV_TOKEN="$token" p --scope team list; then exit 1; fi
@@ -71,7 +71,7 @@ if PASIV_TOKEN="$invite" p list; then exit 1; fi
 if PASIV_TOKEN="$token.invalid" p list; then exit 1; fi
 kill "$broker"; wait "$broker" || :
 unset PASIV_LOCAL_UID
-"$bin" serve & broker=$!
+"$(dirname "$bin")/pasivd" & broker=$!
 for _ in {1..100}; do if PASIV_TOKEN="$token" "$bin" list >/dev/null 2>&1; then break; fi; sleep .02; done
 test ! -e "$PASIV_RUN/local"
 PASIV_TOKEN="$token" "$bin" --scope team list
