@@ -100,6 +100,9 @@ fn root() -> PathBuf {
 #[derive(Parser)]
 #[command(version, about = "Pasiv VM broker")]
 struct Daemon {
+    /// Additional HTTP listen address (repeatable)
+    #[arg(long)]
+    listen: Vec<std::net::SocketAddr>,
     #[command(subcommand)]
     worker: Option<Worker>,
 }
@@ -113,8 +116,9 @@ enum Worker {
     },
 }
 fn main() -> Result<()> {
-    match Daemon::parse().worker {
-        None => service::serve(),
+    let daemon = Daemon::parse();
+    match daemon.worker {
+        None => service::serve(daemon.listen),
         Some(Worker::Router { slot, online }) => network::advertisements::serve(slot, online),
     }
 }

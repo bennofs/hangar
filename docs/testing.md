@@ -30,7 +30,9 @@ The harness runs OCI, systemd and UEFI checks concurrently against one broker. E
 
 ## Separate integration checks
 
-Run `sudo bash tests/oidc.sh "$package/bin/pasiv" /mnt/reflinks` with Python 3 and OpenSSL installed for the local OIDC tests.
+Run `sudo bash tests/oidc.sh "$package/bin/pasiv" /mnt/reflinks` with Python 3 and OpenSSL installed for the local OIDC tests. The harness checks Unix sockets, systemd-style TCP descriptor passing, direct TCP binding, host selection and per-destination logins.
+
+Run `sudo bash tests/https.sh "$package/bin/pasiv" /mnt/reflinks` with nginx, Python 3, OpenSSL and curl. This activates the broker through a transient systemd socket, terminates TLS in a temporary nginx instance, checks certificate verification, and exercises REST operations, exec, TCP and UDP tunnels, and sparse disk export through the proxy.
 
 To test guest downloads separately, run `sudo bash tests/registry.sh "$package/bin/pasiv" /mnt/reflinks`. This contacts Docker Hub from both the tools VM and the explicit client fallback. An optional third argument selects another public `docker://` reference. Supply a public HTTPS raw disk URL and its `sha256:…` digest as the fourth and fifth arguments to verify guest disk import and export with a disconnected client.
 

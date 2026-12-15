@@ -8,6 +8,7 @@ ref=${3:-docker://docker.io/library/busybox:latest}
 export PASIV_ROOT=$(mktemp -d "$2/pasiv.XXXXXXXX")
 export PASIV_RUN=$(mktemp -d /run/pasiv.XXXXXXXX)
 export PASIV_LOCAL_UID=${SUDO_UID:-65534}
+export PASIV_HOST=unix
 unset PASIV_TOKEN PASIV_SCOPE
 chmod 755 "$PASIV_RUN"
 tmp=$(mktemp -d)

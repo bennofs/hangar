@@ -4,9 +4,29 @@
 
 Run `pasiv login`. Open the displayed URL in a browser and enter the code. The provider must advertise the device authorization and token endpoints via OIDC discovery and issue RS256 JWT bearer access tokens for the configured audience. Register a public device client without a client secret. The CLI requests `openid offline_access` and sends the configured audience. The broker accepts an HTTPS JWKS URL or an absolute path to a trusted local public key set.
 
-The CLI saves broker-validated credentials in a mode 0600 file per broker socket directory under `$XDG_STATE_HOME/pasiv` (default `~/.local/state/pasiv`). When the provider issues a refresh token, the CLI renews the access token on the next command near or after expiry. Only the provider receives the refresh token. Run `pasiv login` again if the provider declines refresh or the session has no refresh token and expires. `pasiv logout` removes the saved credentials.
+By default Pasiv connects over Unix sockets. Use `pasiv --host https://vm.example.org login` for one command or set a default for all commands, including login and logout.
 
-Set `PASIV_TOKEN` to an automation key or an OIDC access token. The broker checks permissions for either credential. An explicit token overrides the saved login and is never refreshed by the CLI. With neither credential, the CLI uses the local human socket. Pass `--scope team` before the command or set `PASIV_SCOPE`. Human users start in a personal scope.
+```sh
+config=${XDG_CONFIG_HOME:-$HOME/.config}/pasiv
+mkdir -p "$config"
+printf '%s\n' https://vm.example.org >"$config/host"
+pasiv login
+pasiv list
+```
+
+`--host` overrides `PASIV_HOST`, which overrides the single line in
+`$XDG_CONFIG_HOME/pasiv/host` (default `~/.config/pasiv/host`). Use
+`--host unix` to select local sockets explicitly. A bare hostname or
+`host:port` selects HTTPS. The CLI verifies the server name and certificate
+using system trust roots. Use `SSL_CERT_FILE` for a private CA bundle.
+For direct loopback access specify `http://127.0.0.1:7400` or
+`http://[::1]:7400`. HTTP exposes credentials and VM data to anyone able to
+observe the connection. See [HTTPS deployment](install.md#https) and the
+[HTTP API](api.md).
+
+The CLI saves broker-validated credentials in a mode 0600 file per TCP destination or Unix socket directory under `$XDG_STATE_HOME/pasiv` (default `~/.local/state/pasiv`). When the provider issues a refresh token, the CLI renews the access token on the next command near or after expiry. Only the provider receives the refresh token. Run `pasiv login` again if the provider declines refresh or the session has no refresh token and expires. `pasiv logout` removes the saved credentials.
+
+Set `PASIV_TOKEN` to an automation key or an OIDC access token. The broker checks permissions for either credential. An explicit token overrides the saved login and is never refreshed by the CLI. With neither credential, the CLI uses the local human socket for Unix connections. TCP operations require authentication. Pass `--scope team` before the command or set `PASIV_SCOPE`. Human users start in a personal scope.
 
 The CLI builds images in a temporary VM in the selected scope. The VM follows the scope's network policy. Automation keys can build private images. Only human members can publish public images, share images or delete them.
 

@@ -69,20 +69,23 @@ fn interactive(mut r: BufReader<UnixStream>, tty: bool) -> Result<i32> {
                 io::stdout().flush()?
             }
             Frame::Error(d) => io::stderr().write_all(&d)?,
-            Frame::Exit(n) => return Ok(n),
+            Frame::Exit(n) => {
+                // Let the bridge finish the WebSocket close before process exit.
+                let _ = r.fill_buf();
+                return Ok(n);
+            }
             _ => bail!("unexpected guest frame"),
         }
     }
 }
 type ArcWriter = std::sync::Arc<Mutex<UnixStream>>;
-pub fn connect(q: &mut Request) -> Result<UnixStream> {
+pub fn exchange(q: &mut Request) -> Result<http::Reply> {
     q.token = match env::var("PASIV_TOKEN") {
         Ok(token) => Some(token),
         Err(env::VarError::NotPresent) => login::saved()?,
         Err(e) => return Err(e.into()),
     };
-    let endpoint = if q.token.is_some() { "api" } else { "local" };
-    UnixStream::connect(sockets().join(endpoint)).context("cannot connect to pasiv service")
+    http::call(q)
 }
 pub fn request(mut q: Request) -> Result<()> {
     if let Op::Run {
@@ -100,13 +103,15 @@ pub fn request(mut q: Request) -> Result<()> {
     if matches!(q.op, Op::Image(ImageOp::Import { .. })) {
         return crate::import::run_import(q);
     }
-    let (mut r, response) = exchange(&mut q)?;
-    if response["stream"] == true {
+    let response = exchange(&mut q)?;
+    if matches!(response, http::Reply::Stream(_)) && !matches!(q.op, Op::Image(_)) {
         let tty = matches!(q.op, Op::Run { tty: true, .. } | Op::Exec { tty: true, .. });
-        std::process::exit(interactive(r, tty)?);
+        std::process::exit(interactive(response.stream()?, tty)?);
     }
     if let Op::Image(ImageOp::Export { path, .. }) = q.op {
-        let n = response["bytes"].as_u64().context("missing disk size")?;
+        let mut r = response.stream()?;
+        let meta: Value = recv(&mut r)?;
+        let n = meta["bytes"].as_u64().context("missing disk size")?;
         let tmp = path.with_file_name(format!(".pasiv-{}", random(12)?));
         let mut out = File::create_new(&tmp)?;
         let result = (|| -> Result<()> {
@@ -140,31 +145,10 @@ pub fn request(mut q: Request) -> Result<()> {
         }
         return result;
     }
-    match &response["ok"] {
+    match &response.json()? {
         Value::Null => {}
         Value::String(s) => println!("{s}"),
         v => println!("{}", serde_json::to_string_pretty(v)?),
     }
     Ok(())
-}
-pub fn exchange(q: &mut Request) -> Result<(BufReader<UnixStream>, Value)> {
-    let s = connect(q)?;
-    let mut r = BufReader::new(s);
-    if let Err(error) = send(r.get_ref(), q) {
-        // Under descriptor pressure the broker can reject us before we write.
-        if error
-            .downcast_ref::<io::Error>()
-            .is_some_and(|e| e.kind() == io::ErrorKind::BrokenPipe)
-            && let Ok(response) = recv::<Value>(&mut r)
-            && let Some(message) = response["error"].as_str()
-        {
-            bail!("{message}");
-        }
-        return Err(error);
-    }
-    let response: Value = recv(&mut r)?;
-    if let Some(e) = response["error"].as_str() {
-        bail!("{e}")
-    }
-    Ok((r, response))
 }

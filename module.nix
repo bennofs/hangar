@@ -7,6 +7,12 @@ let
 in {
   options.services.pasiv = {
     enable = lib.mkEnableOption "pasiv microVM service";
+    listen = mkOption {
+      type = types.listOf types.str;
+      default = [];
+      example = [ "127.0.0.1:7400" "[::1]:7400" ];
+      description = "HTTP API listeners in systemd ListenStream syntax. Use only on protected networks.";
+    };
     localUid = mkOption {
       type = types.nullOr types.ints.unsigned;
       default = null;
@@ -50,7 +56,12 @@ in {
       "vm.swappiness" = lib.mkDefault 100;
     };
     swapDevices = lib.optional (cfg.swapMiB > 0) { device = "/var/lib/pasiv-swap"; size = cfg.swapMiB; };
+    systemd.sockets.pasiv = lib.mkIf (cfg.listen != []) {
+      wantedBy = [ "sockets.target" ];
+      listenStreams = cfg.listen;
+    };
     systemd.services.pasiv = {
+      requires = lib.optional (cfg.listen != []) "pasiv.socket";
       description = "pasiv privileged broker";
       after = [ "network.target" "systemd-modules-load.service" ];
       wantedBy = [ "multi-user.target" ];

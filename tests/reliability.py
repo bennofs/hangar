@@ -60,7 +60,7 @@ class Suite:
         self.db = base / "db"
         self.client = base / "client"
         self.env = {k: v for k, v in os.environ.items() if not k.startswith("PASIV_")}
-        self.env.update(PASIV_ROOT=str(self.db), PASIV_RUN=str(base / "run"),
+        self.env.update(PASIV_HOST="unix", PASIV_ROOT=str(self.db), PASIV_RUN=str(base / "run"),
                         PASIV_LOCAL_UID="65534", XDG_STATE_HOME=str(self.client))
         self.control = base / "faults"
         self.control.mkdir(mode=0o700)

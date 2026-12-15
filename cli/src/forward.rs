@@ -5,15 +5,7 @@ use std::{
 };
 
 fn open(q: &mut Request) -> Result<BufReader<UnixStream>> {
-    let stream = client::connect(q)?;
-    send(&stream, q)?;
-    let mut r = BufReader::new(stream);
-    let response: Value = recv(&mut r)?;
-    if let Some(e) = response["error"].as_str() {
-        bail!("{e}");
-    }
-    ensure!(response["tunnel"] == true, "expected tunnel response");
-    Ok(r)
+    client::exchange(q)?.stream()
 }
 
 pub fn run(mut q: Request, listen: Option<SocketAddr>, udp: bool) -> Result<()> {

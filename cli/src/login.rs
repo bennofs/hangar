@@ -4,20 +4,12 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::process::Stdio;
 
 fn path() -> Result<PathBuf> {
-    let base = env::var_os("XDG_STATE_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| {
-            env::home_dir()
-                .filter(|p| {
-                    p.is_absolute()
-                        && p.metadata()
-                            .is_ok_and(|m| m.uid() == rustix::process::geteuid().as_raw())
-                })
-                .map(|p| p.join(".local/state"))
-        })
+    let base = xdg_dir("XDG_STATE_HOME", ".local/state")
         .context("set XDG_STATE_HOME to a private absolute directory")?;
-    let id = hash(sockets().to_str().context("invalid socket path")?);
+    let id = match host() {
+        Some(address) => hash(address),
+        None => hash(sockets().to_str().context("invalid socket path")?),
+    };
     Ok(base.join("pasiv").join(id))
 }
 
@@ -137,24 +129,12 @@ pub fn logout() -> Result<()> {
 }
 
 fn broker(token: Option<String>) -> Result<Value> {
-    let s =
-        UnixStream::connect(sockets().join("api")).context("cannot connect to pasiv service")?;
-    send(
-        &s,
-        &Request {
-            op: Op::Login,
-            scope: None,
-            token,
-        },
-    )?;
-    let response: Value = recv(&mut BufReader::new(s))?;
-    if let Some(e) = response["error"].as_str() {
-        bail!("{e}")
-    }
-    response
-        .get("ok")
-        .cloned()
-        .context("invalid broker response")
+    http::call(&Request {
+        op: Op::Login,
+        scope: None,
+        token,
+    })?
+    .json()
 }
 
 fn field<'a>(v: &'a Value, key: &str) -> Result<&'a str> {

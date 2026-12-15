@@ -8,6 +8,7 @@ source "$(dirname "$0")/jq.sh"
 export PASIV_ROOT=$(mktemp -d "$3/pasiv.XXXXXXXX")
 export PASIV_RUN=$(mktemp -d /run/pasiv.XXXXXXXX)
 export PASIV_LOCAL_UID=${SUDO_UID:-65534}
+export PASIV_HOST=unix
 unset PASIV_TOKEN PASIV_SCOPE
 chmod 755 "$PASIV_RUN"
 p() { setpriv --reuid "$PASIV_LOCAL_UID" --regid "$PASIV_LOCAL_UID" --clear-groups "$bin" "$@"; }

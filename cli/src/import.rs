@@ -1,7 +1,7 @@
 //! Image import is a CLI workflow over ordinary VM and image operations.
 use super::*;
 use clap::ValueEnum;
-use std::io::{self, Cursor};
+use std::io::{self, BufRead, Cursor};
 use std::net::Shutdown;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -31,6 +31,7 @@ fn receive(mut r: BufReader<UnixStream>) -> Result<Vec<u8>> {
             }
             Frame::Error(bytes) => io::stderr().write_all(&bytes)?,
             Frame::Exit(code) => {
+                let _ = r.fill_buf();
                 ensure!(code == 0, "import helper failed ({code})");
                 return Ok(output);
             }
@@ -52,21 +53,17 @@ impl Builder {
         }
     }
     fn call(&self, op: Op) -> Result<Value> {
-        let (_, mut response) = client::exchange(&mut self.request(op))?;
-        response
-            .get_mut("ok")
-            .map(Value::take)
-            .context("missing response")
+        client::exchange(&mut self.request(op))?.json()
     }
     fn exec(&self, args: &[&str], input: impl Read + Send) -> Result<Vec<u8>> {
         let mut command = vec!["/bin/pasiv-import".into()];
         command.extend(args.iter().map(|s| s.to_string()));
-        let (r, response) = client::exchange(&mut self.request(Op::Exec {
+        let r = client::exchange(&mut self.request(Op::Exec {
             vm: self.vm.clone(),
             tty: false,
             command,
-        }))?;
-        ensure!(response["stream"] == true, "expected guest session");
+        }))?
+        .stream()?;
         let socket = r.get_ref().try_clone()?;
         thread::scope(|scope| {
             let sender = scope.spawn(|| {

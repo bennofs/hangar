@@ -14,7 +14,9 @@ export XDG_STATE_HOME="$PASIV_RUN/state"
 mkdir -m 700 "$XDG_STATE_HOME"
 chown "$PASIV_LOCAL_UID" "$XDG_STATE_HOME"
 export PASIV_JWKS=$PASIV_ROOT/keys.json
-unset PASIV_TOKEN PASIV_SCOPE
+unset PASIV_TOKEN PASIV_SCOPE PASIV_HOST
+export XDG_CONFIG_HOME="$PASIV_RUN/config"
+mkdir -p "$XDG_CONFIG_HOME/pasiv"
 chmod 755 "$PASIV_RUN"
 cleanup() {
   if [[ -n ${broker:-} ]]; then kill "$broker" || :; wait "$broker" || :; fi
@@ -45,8 +47,22 @@ token=$header.$claims.$sig
 claims=$(printf '{"iss":"%s","aud":"%s","sub":"member","exp":%d}' "$PASIV_ISSUER" "$PASIV_AUDIENCE" "$(($(date +%s)+1200))" | b64)
 sig=$(printf '%s' "$header.$claims" | openssl dgst -sha256 -sign "$issuer" | b64)
 printf %s "$header.$claims.$sig" >"$PASIV_ROOT/renewed"
-"$(dirname "$bin")/pasivd" & broker=$!
+# Pass a kernel-assigned loopback listener using systemd's descriptor protocol.
+python3 - "$(dirname "$bin")/pasivd" <<'PYTHON' &
+import os, socket, sys
+listener = socket.create_server(("127.0.0.1", 0))
+with open(os.environ["PASIV_ROOT"] + "/address", "w") as out:
+    print("127.0.0.1:%d" % listener.getsockname()[1], file=out)
+os.dup2(listener.fileno(), 3)
+os.set_inheritable(3, True)
+os.environ.update(LISTEN_PID=str(os.getpid()), LISTEN_FDS="1")
+os.execl(sys.argv[1], sys.argv[1])
+PYTHON
+broker=$!
 for _ in {1..100}; do if p list >/dev/null 2>&1; then break; fi; sleep .02; done
+address=http://$(cat "$PASIV_ROOT/address")
+if p --host "$address" list >"$PASIV_ROOT/output" 2>&1; then exit 1; fi
+grep -Fq 'authentication required' "$PASIV_ROOT/output"
 p scope create team
 if PASIV_TOKEN="$token" p --scope team list; then exit 1; fi
 invite=$(p --scope team key create)
@@ -61,7 +77,7 @@ expect_import_error() {
 }
 truncate -s 512 "$PASIV_RUN/sector.raw"
 PASIV_TOKEN="$invite" expect_import_error 'human membership required' "$PASIV_RUN/sector.raw" --raw --public
-PASIV_TOKEN="$invite" p image import uploaded "$PASIV_RUN/sector.raw" --raw
+PASIV_HOST="$address" PASIV_TOKEN="$invite" p image import uploaded "$PASIV_RUN/sector.raw" --raw
 PASIV_TOKEN="$token" PASIV_INVITE="$invite" p scope join
 # Both human credentials reach registry validation without needing network access.
 expect_import_error 'invalid registry import' docker://
@@ -72,17 +88,22 @@ if PASIV_TOKEN="$invite" p list; then exit 1; fi
 if PASIV_TOKEN="$token.invalid" p list; then exit 1; fi
 kill "$broker"; wait "$broker" || :
 unset PASIV_LOCAL_UID
-"$(dirname "$bin")/pasivd" & broker=$!
+"$(dirname "$bin")/pasivd" --listen "${address#http://}" & broker=$!
 for _ in {1..100}; do if PASIV_TOKEN="$token" "$bin" list >/dev/null 2>&1; then break; fi; sleep .02; done
 test ! -e "$PASIV_RUN/local"
 PASIV_TOKEN="$token" "$bin" --scope team list
 PASIV_LOCAL_UID=${SUDO_UID:-65534}
+printf '%s\n' "$address" >"$XDG_CONFIG_HOME/pasiv/host"
+PASIV_HOST=unix PASIV_TOKEN="$token" p --host "$address" list
 printf %s "$token" >"$PASIV_ROOT/access"
 p login >"$PASIV_ROOT/output" 2>&1 || { cat "$PASIV_ROOT/output"; exit 1; }
 grep -Fq "$PASIV_ISSUER/verify" "$PASIV_ROOT/output"
 grep -Fq TEST-CODE "$PASIV_ROOT/output"
 if grep -Fq "$token" "$PASIV_ROOT/output"; then exit 1; fi
 test "$(stat -c %a "$XDG_STATE_HOME"/pasiv/*)" = 600
+# A TCP login must not authorize requests to the Unix API.
+if PASIV_HOST=unix p list; then exit 1; fi
+PASIV_HOST=unix p logout
 sleep 1
 if PASIV_TOKEN=invalid p list; then exit 1; fi
 PASIV_TOKEN="$token" p --scope team list

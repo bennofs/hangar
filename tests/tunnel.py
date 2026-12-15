@@ -1,5 +1,8 @@
 """Run as the CLI user against a running BusyBox fixture VM."""
+import base64
 import contextlib
+import hashlib
+import struct
 import json
 import os
 import socket
@@ -27,23 +30,53 @@ def listener(*args):
             proc.terminate()
 
 
+def receive_frame(reader):
+    opcode, length = reader.read(2)
+    assert length & 128
+    length &= 127
+    if length == 126:
+        length, = struct.unpack('!H', reader.read(2))
+    mask = reader.read(4)
+    return opcode, bytes(c ^ mask[i % 4] for i, c in enumerate(reader.read(length)))
+
+
 # ProxyCommand must deliver a banner even if it arrives in the same read
-# as the broker handshake and neither side sends anything else yet.
+# as the WebSocket session acknowledgement.
 with tempfile.TemporaryDirectory() as root, socket.socket(socket.AF_UNIX) as broker:
     broker.bind(root + '/local')
     broker.listen()
-    env = dict(os.environ, PASIV_RUN=root, XDG_STATE_HOME=root)
+    env = dict(os.environ, PASIV_HOST='unix', PASIV_RUN=root, XDG_STATE_HOME=root)
     env.pop('PASIV_TOKEN', None)
     with sp.Popen([binary, 'tunnel', vm, '22', '--stdio'], env=env,
                   stdin=sp.PIPE, stdout=sp.PIPE) as proc:
         with broker.accept()[0] as stream:
-            assert json.loads(stream.makefile('rb').readline())['op']['Tunnel']['port'] == 22
+            reader = stream.makefile('rb')
+            assert reader.readline() == f'GET /v1/vms/{vm}/tunnel HTTP/1.1\r\n'.encode()
+            headers = {}
+            for line in iter(reader.readline, b'\r\n'):
+                name, value = line.split(b': ', 1)
+                headers[name.lower()] = value.strip()
+            key = headers[b'sec-websocket-key'] + b'258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
+            accept = base64.b64encode(hashlib.sha1(key).digest())
+            stream.sendall(b'HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\n'
+                           b'Upgrade: websocket\r\nSec-WebSocket-Accept: ' + accept + b'\r\n\r\n')
+            opcode, params = receive_frame(reader)
+            assert opcode == 129 and json.loads(params)['port'] == 22
             banner = b'SSH-2.0-test\r\n' + bytes(range(256))
-            stream.sendall(b'{"tunnel":true}\n' + banner)
+            stream.sendall(b'\x81\x0e{"ready":true}\x82\x7e' + struct.pack('!H', len(banner)) + banner)
             assert proc.stdout.read(len(banner)) == banner
             proc.stdin.write(banner)
             proc.stdin.close()
-            assert stream.makefile('rb').read() == banner
+            data = bytearray()
+            while True:
+                opcode, chunk = receive_frame(reader)
+                if opcode == 129:
+                    assert chunk == b'eof'
+                    break
+                assert opcode == 130
+                data.extend(chunk)
+            assert data == banner
+            stream.sendall(b'\x81\x03eof')
         assert proc.wait(timeout=2) == 0
 
 run('exec', vm, 'sh', '-ec', '''

@@ -1,7 +1,9 @@
 //! Broker API and transfer helpers shared with the CLI.
 use anyhow::{Result, ensure};
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Args, Subcommand, ValueEnum};
 pub use pasiv_guest::*;
+pub mod api;
+pub mod transport;
 pub mod tunnel;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -22,8 +24,7 @@ impl Backend {
     }
 }
 
-#[derive(Clone, Parser, Serialize, Deserialize)]
-#[command(version, about = "Run isolated virtual machines")]
+#[derive(Clone, Args)]
 pub struct Request {
     #[arg(long, env = "PASIV_SCOPE")]
     pub scope: Option<String>,
@@ -33,6 +34,7 @@ pub struct Request {
     pub op: Op,
 }
 #[derive(Clone, Subcommand, Serialize, Deserialize)]
+#[serde(tag = "kind")]
 pub enum Op {
     /// Sign in using a browser on any device
     Login,
@@ -57,12 +59,15 @@ pub enum Op {
         blank: Option<u64>,
         /// Boot a raw disk with Cloud Hypervisor firmware, detached without a guest agent
         #[arg(long)]
+        #[serde(default)]
         uefi: bool,
         /// Boot with x86-64 UEFI, Hyper-V enlightenments and a private TPM 2.0
         #[arg(long)]
+        #[serde(default)]
         windows: bool,
         /// Run a BusyBox shell or command in the initrd with the image disk unmounted
         #[arg(long, conflicts_with_all = ["uefi", "windows", "systemd"])]
+        #[serde(default)]
         initrd: bool,
         #[arg(
             long,
@@ -87,16 +92,22 @@ pub enum Op {
         #[arg(long, value_parser = memory_mib)]
         max_memory: Option<u64>,
         #[arg(long)]
+        #[serde(default)]
         balloon: bool,
         #[arg(long)]
+        #[serde(default)]
         offline: bool,
         #[arg(long)]
+        #[serde(default)]
         systemd: bool,
         #[arg(short, long)]
+        #[serde(default)]
         detach: bool,
         #[arg(short, long)]
+        #[serde(default)]
         tty: bool,
         #[arg(last = true)]
+        #[serde(default)]
         command: Vec<String>,
     },
     List,
@@ -127,9 +138,11 @@ pub enum Op {
         port: std::num::NonZeroU16,
         /// Use UDP instead of TCP
         #[arg(long)]
+        #[serde(default)]
         udp: bool,
         /// Use stdin and stdout (UDP uses a two-byte big-endian length per packet)
         #[arg(long)]
+        #[serde(default)]
         stdio: bool,
         /// Bind a local PORT (loopback) or IP:PORT
         #[arg(short, long, value_parser = tunnel::listen_addr)]
@@ -140,6 +153,7 @@ pub enum Op {
     Exec {
         vm: String,
         #[arg(short, long)]
+        #[serde(default)]
         tty: bool,
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<String>,
@@ -163,6 +177,7 @@ pub enum Op {
         name: String,
         /// Boot a copy of the disk without cloning memory (required for UEFI)
         #[arg(long)]
+        #[serde(default)]
         disk_only: bool,
     },
     /// Read host or VM memory and pressure counters
@@ -174,10 +189,12 @@ pub enum Op {
         vm: String,
         mib: u64,
         #[arg(long)]
+        #[serde(default)]
         balloon: bool,
     },
 }
 #[derive(Clone, Subcommand, Serialize, Deserialize)]
+#[serde(tag = "action")]
 pub enum DiskOp {
     /// Attach the donor VM's disk to the receiver while both VMs are stopped
     Attach {
@@ -191,6 +208,7 @@ pub enum DiskOp {
     Trim { vm: String },
 }
 #[derive(Clone, Subcommand, Serialize, Deserialize)]
+#[serde(tag = "action")]
 pub enum ImageOp {
     /// Capture a VM disk and optionally its memory
     Create {
@@ -198,12 +216,15 @@ pub enum ImageOp {
         name: String,
         /// Also capture execution state for restore in this scope
         #[arg(long)]
+        #[serde(default)]
         memory: bool,
         /// Make this disk available to all scopes
         #[arg(long)]
+        #[serde(default)]
         public: bool,
         /// Retain the previous image by ID and move its name to this image
         #[arg(long)]
+        #[serde(default)]
         replace: bool,
         /// Keep only the first SIZE bytes of a stopped VM's disk
         #[arg(long, conflicts_with = "memory", value_parser = disk_size)]
@@ -239,7 +260,11 @@ pub enum ImageOp {
     /// Delete an image owned by this scope by name, ID or digest
     Delete { image: String },
     /// Save a sparse raw copy of the immutable disk
-    Export { image: String, path: PathBuf },
+    Export {
+        image: String,
+        #[serde(skip)]
+        path: PathBuf,
+    },
     /// List visible images and their default and restore status
     List,
     /// Share only the disk with another scope
@@ -249,10 +274,12 @@ pub enum ImageOp {
         image: String,
         /// Set the broker-wide fallback (requires a public image)
         #[arg(long)]
+        #[serde(default)]
         global: bool,
     },
 }
 #[derive(Clone, Subcommand, Serialize, Deserialize)]
+#[serde(tag = "action")]
 pub enum ScopeOp {
     List,
     Create {
@@ -267,6 +294,7 @@ pub enum ScopeOp {
     },
 }
 #[derive(Clone, Subcommand, Serialize, Deserialize)]
+#[serde(tag = "action")]
 pub enum KeyOp {
     Create,
     List,

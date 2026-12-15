@@ -25,6 +25,7 @@ PASIV_ROOT=$(mktemp -d "$store/pasiv.XXXXXXXX")
 PASIV_RUN=$(mktemp -d /run/pasiv.XXXXXXXX)
 export PASIV_ROOT PASIV_RUN
 export PASIV_LOCAL_UID=${SUDO_UID:-65534}
+export PASIV_HOST=unix
 unset PASIV_TOKEN PASIV_SCOPE
 chmod 755 "$PASIV_RUN"
 tmp=$(mktemp -d)

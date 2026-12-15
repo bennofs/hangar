@@ -2,6 +2,7 @@
 //! passed through only after the broker has sent the initial guest request.
 use super::*;
 use crate::catalog::*;
+use socket2::Socket;
 use std::collections::BTreeSet;
 use std::os::unix::{fs::PermissionsExt, net::UnixListener};
 use std::sync::{Arc, Condvar};
@@ -96,22 +97,22 @@ impl Drop for Stage {
         }
     }
 }
-fn reply(s: &UnixStream, value: Value) -> Result<()> {
-    send(s, &json!({"ok":value}))
-}
-fn relay(s: &UnixStream, r: BufReader<&UnixStream>, mut guest: UnixStream) -> Result<()> {
+mod http;
+use http::{Reply, Session};
+
+fn relay(session: Session, mut guest: UnixStream) -> Result<Reply> {
+    let s = http::open(session)?;
     guest.set_read_timeout(None)?;
     guest.set_write_timeout(None)?;
     let mut input = guest.try_clone()?;
-    let mut r = std::io::Cursor::new(r.buffer().to_vec()).chain(s.try_clone()?);
+    let mut r = s.try_clone()?;
     thread::Builder::new().spawn(move || {
         let _ = std::io::copy(&mut r, &mut input);
         let _ = input.shutdown(std::net::Shutdown::Both);
     })?;
-    send(s, &json!({"stream":true}))?;
-    let _ = std::io::copy(&mut guest, &mut &*s);
+    let _ = std::io::copy(&mut guest, &mut &s);
     let _ = s.shutdown(std::net::Shutdown::Both);
-    Ok(())
+    Ok(Reply::Done)
 }
 // Only the owner can see or restore execution state. Other scopes see a disk.
 fn image_info(i: &Snapshot, a: &Access, c: &Catalog) -> Value {
@@ -140,22 +141,19 @@ fn inspect(v: &Vm, c: &Catalog) -> Result<Value> {
     Ok(val)
 }
 impl Server {
-    fn handle(&self, s: &UnixStream, local: bool) -> Result<()> {
-        let mut r = BufReader::new(s);
-        let q: Request = recv(&mut r)?;
+    fn handle(&self, q: Request, local: bool, session: Session) -> Result<Reply> {
         if matches!(q.op, Op::Login) {
             if let Some(token) = &q.token {
                 let (user, expiry) =
                     auth::oidc(token).map_err(|_| anyhow::anyhow!("invalid OIDC token"))?;
-                return reply(s, json!({"user":user, "exp":expiry}));
+                return Ok(Reply::Json(json!({"user":user, "exp":expiry})));
             }
             let issuer = env::var("PASIV_ISSUER").context("OIDC login is disabled")?;
             let audience = env::var("PASIV_AUDIENCE")?;
             let client_id = env::var("PASIV_CLIENT_ID").unwrap_or_else(|_| audience.clone());
-            return reply(
-                s,
+            return Ok(Reply::Json(
                 json!({"issuer":issuer,"client_id":client_id,"audience":audience}),
-            );
+            ));
         }
         let user = auth::user(&q, local)?;
         let a = self.db.lock().unwrap().access(&q, user)?;
@@ -171,9 +169,9 @@ impl Server {
             Op::Image(ImageOp::Export { image, .. }) => {
                 let file =
                     self.read(|c| Ok(File::open(a.image(c, Some(image))?.dir().join("disk"))?))?;
-                return export_disk(s, file);
+                return Ok(Reply::Disk(file));
             }
-            Op::Image(ImageOp::Create { .. }) => return self.vm_op(s, r, q, a),
+            Op::Image(ImageOp::Create { .. }) => return self.vm_op(session, q, a),
             Op::Image(ImageOp::List) => self.read(|c| {
                 Ok(Value::Array(
                     c.snaps
@@ -223,7 +221,7 @@ impl Server {
                 a.human()?;
                 metrics::sample(None)?
             }
-            Op::Run { .. } => return self.launch(s, r, &q.op, &a),
+            Op::Run { .. } => return self.launch(session, &q.op, &a),
             Op::Restore { image, name: n } => {
                 let mut v = self.read(|c| {
                     let i = a.image(c, Some(image))?;
@@ -232,11 +230,11 @@ impl Server {
                 })?;
                 let src = v.id.clone();
                 v.name = n.clone();
-                return self.create(v, Source::Clone(src), true, s, r);
+                return self.create(v, Source::Clone(src), true, session);
             }
-            _ => return self.vm_op(s, r, q, a),
+            _ => return self.vm_op(session, q, a),
         };
-        reply(s, value)
+        Ok(Reply::Json(value))
     }
     fn connectivity(&self, scope: &str, id: Option<&str>, mode: Mode) -> Result<Value> {
         let mut current = self.db.lock().unwrap();
@@ -289,7 +287,7 @@ impl Server {
         published.finish()?;
         Ok(json!({"offline":!online}))
     }
-    fn launch(&self, s: &UnixStream, r: BufReader<&UnixStream>, op: &Op, a: &Access) -> Result<()> {
+    fn launch(&self, session: Session, op: &Op, a: &Access) -> Result<Reply> {
         let Op::Run {
             name: n,
             image,
@@ -401,15 +399,9 @@ impl Server {
             job,
             ..Vm::default()
         };
-        self.create(v, source, *detach || *systemd || uefi, s, r)
+        self.create(v, source, *detach || *systemd || uefi, session)
     }
-    fn vm_op(
-        &self,
-        s: &UnixStream,
-        r: BufReader<&UnixStream>,
-        q: Request,
-        a: Access,
-    ) -> Result<()> {
+    fn vm_op(&self, session: Session, q: Request, a: Access) -> Result<Reply> {
         let sid = &a.scope;
         let reference = match &q.op {
             Op::Disk(DiskOp::Trim { vm })
@@ -507,7 +499,8 @@ impl Server {
                 ensure!(v.running, "VM stopped");
                 let socket = network::tunnel(&v, port.get(), *udp)?;
                 drop(guard);
-                send(s, &json!({"tunnel":true}))?;
+                let s = http::open(session)?;
+                let r = BufReader::new(&s);
                 // After the handshake, a failure must never inject JSON into the payload.
                 let result = if *udp {
                     tunnel::udp(r, socket.into(), *stdio)
@@ -517,7 +510,7 @@ impl Server {
                 if let Err(e) = result {
                     eprintln!("pasivd: tunnel: {e}");
                 }
-                return Ok(());
+                return Ok(Reply::Done);
             }
             Op::Exec { command, tty, .. } => {
                 ensure!(v.running, "VM stopped");
@@ -529,7 +522,7 @@ impl Server {
                 };
                 let stream = runtime::stream(&v, &Guest::Run(job))?;
                 drop(guard);
-                return relay(s, r, stream);
+                return relay(session, stream);
             }
             Op::Disk(DiskOp::Attach { donor, .. }) => self.transaction(|c| {
                 let donor = a.vm(&c.vms, donor)?;
@@ -553,7 +546,7 @@ impl Server {
                 // A cold boot still needs to reapply a saved non-boot target.
                 // Only deduplicate requests against a verified live VM here.
                 if !balloon && v.max > v.memory && v.target == *mib {
-                    return reply(s, Value::Null);
+                    return Ok(Reply::Json(Value::Null));
                 }
                 runtime::resize(&v, *mib, *balloon)?;
                 let result = self.publish(|c| {
@@ -612,7 +605,7 @@ impl Server {
                 v.mark_stopped();
                 if matches!(q.op, Op::Fork { .. }) {
                     drop(guard);
-                    return self.create(v, Source::Clone(d.id()), true, s, r);
+                    return self.create(v, Source::Clone(d.id()), true, session);
                 }
                 let Op::Image(ImageOp::Create {
                     public,
@@ -683,16 +676,9 @@ impl Server {
             }
             _ => bail!(DENIED),
         };
-        reply(s, value)
+        Ok(Reply::Json(value))
     }
-    fn create(
-        &self,
-        mut v: Vm,
-        source: Source,
-        detach: bool,
-        s: &UnixStream,
-        r: BufReader<&UnixStream>,
-    ) -> Result<()> {
+    fn create(&self, mut v: Vm, source: Source, detach: bool, session: Session) -> Result<Reply> {
         name(&v.name)?;
         let mut d = Stage::new()?;
         v.id = d.id();
@@ -748,7 +734,7 @@ impl Server {
         };
         drop(guard);
         if let Some(io) = stream {
-            let res = relay(s, r, io);
+            let res = relay(session, io);
             let _guard = self.lock(vec![v.id.clone()]);
             if let Some(mut live) = self.read(|c| Ok(c.vms.get(&v.id).cloned()))?
                 && live.running
@@ -760,7 +746,7 @@ impl Server {
             }
             res
         } else {
-            reply(s, json!(v.id))
+            Ok(Reply::Json(json!(v.id)))
         }
     }
     fn start(&self, v: &mut Vm, state: Option<&Path>, detach: bool) -> Result<Option<UnixStream>> {
@@ -868,7 +854,22 @@ fn listener(name: &str, uid: Option<u32>) -> Result<UnixListener> {
     )?;
     Ok(l)
 }
-pub fn serve() -> Result<()> {
+pub fn serve(addresses: Vec<std::net::SocketAddr>) -> Result<()> {
+    // Claim inherited descriptors before recovery can spawn child processes.
+    let mut activation = listenfd::ListenFd::from_env();
+    let mut listeners = Vec::new();
+    for i in 0..activation.len() {
+        let socket = Socket::from(
+            activation
+                .take_tcp_listener(i)?
+                .context("missing TCP listener")?,
+        );
+        ensure!(socket.is_listener()?, "expected a listening TCP socket");
+        listeners.push((socket, false));
+    }
+    for address in addresses {
+        listeners.push((std::net::TcpListener::bind(address)?.into(), false));
+    }
     // The broker never reads stdin. Reuse fd 0 before starting threads so
     // we can still reject a client if the soft descriptor limit drops to 3.
     nix::unistd::close(libc::STDIN_FILENO)?;
@@ -940,11 +941,16 @@ pub fn serve() -> Result<()> {
     });
     fs::create_dir_all(sockets())?;
     let _ = fs::remove_file(sockets().join("local"));
-    let mut listeners = vec![(listener("api", None)?, false)];
+    listeners.push((listener("api", None)?.into(), false));
     if let Ok(uid) = env::var("PASIV_LOCAL_UID") {
-        listeners.push((listener("local", Some(uid.parse()?))?, true))
+        listeners.push((listener("local", Some(uid.parse()?))?.into(), true))
     }
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
     for (l, local) in listeners {
+        let handle = runtime.handle().clone();
         let server = server.clone();
         let reserve = reserve.clone();
         l.set_nonblocking(true)?;
@@ -975,10 +981,10 @@ pub fn serve() -> Result<()> {
                 };
                 let server = server.clone();
                 let conn = s.clone();
+                let handle = handle.clone();
                 if let Err(e) = thread::Builder::new().spawn(move || {
-                    if let Err(e) = server.handle(&conn, local) {
+                    if let Err(e) = handle.block_on(http::serve(server, conn, local)) {
                         eprintln!("pasiv: {e:#}");
-                        reject(&conn, &e);
                     }
                 }) {
                     reject(&s, &e);
@@ -994,10 +1000,14 @@ pub fn serve() -> Result<()> {
     }
 }
 
-fn reject(s: &UnixStream, error: &dyn std::fmt::Display) {
-    // Closing a Unix stream with unread upload bytes resets the peer. Stop
-    // new writes, drain queued bytes, and leave the error readable.
+fn reject(s: &Socket, error: &dyn std::fmt::Display) {
+    // Let the client send its headers before rejecting it. Otherwise its first
+    // write can fail before the HTTP client starts reading the 503 response.
+    // Bound the wait because this runs on the accept thread under pressure.
+    if s.set_read_timeout(Some(Duration::from_millis(50))).is_ok() {
+        let _ = (&*s).read(&mut [0; 8192]);
+    }
     let _ = s.shutdown(std::net::Shutdown::Read);
     let _ = std::io::copy(&mut &*s, &mut std::io::sink());
-    let _ = send(s, &json!({"error":error.to_string()}));
+    http::unavailable(s, error);
 }
