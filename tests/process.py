@@ -115,7 +115,7 @@ class Process(unittest.TestCase):
             upstream.settimeout(0.2)
             port = upstream.getsockname()[1]
             data = datagram(port)
-            allow = self.base + f"[[rules]]\nprotocol='udp'\nhost='127.0.0.1'\nport={port}\n"
+            allow = self.base + f"[[rules]]\nmode='pass'\nprotocol='udp'\nhost='127.0.0.1'\nport={port}\n"
             self.config.write_text(allow)
             with process(self.root, ["--ethernet-fd", str(link.fileno())], [link]) as (_, ready):
                 self.assertEqual(os.read(ready, 1), b"1")

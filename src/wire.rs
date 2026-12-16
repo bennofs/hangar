@@ -283,6 +283,13 @@ pub fn dhcp(c: &Config, p: &Packet, mac: [u8; 6]) -> Option<Vec<u8>> {
     ))
 }
 pub fn dns(shared: &Shared, b: &[u8], tcp: bool) -> Option<Vec<u8>> {
+    answer_dns(shared, b, tcp, false)
+}
+/// Inbound DNS is limited to the gateway name and never runs a host lookup.
+pub fn internal_dns(shared: &Shared, b: &[u8]) -> Option<Vec<u8>> {
+    answer_dns(shared, b, false, true)
+}
+fn answer_dns(shared: &Shared, b: &[u8], tcp: bool, internal_only: bool) -> Option<Vec<u8>> {
     if b.len() < 17 || b[2] & 0xf8 != 0 || word(&b[4..]) != 1 || b[6..10] != [0; 4] {
         return None;
     }
@@ -314,7 +321,11 @@ pub fn dns(shared: &Shared, b: &[u8], tcp: bool) -> Option<Vec<u8>> {
     r[10..12].fill(0);
     let kind = simple_dns::TYPE::from(q);
     let limit = if tcp { u16::MAX as usize } else { 512 };
-    match Policy::resolve(shared, &labels.join(".").to_ascii_lowercase(), kind) {
+    let name = labels.join(".").to_ascii_lowercase();
+    if internal_only && name != "relai.internal" {
+        return None;
+    }
+    match Policy::resolve(shared, &name, kind) {
         Err(code) => r[3] |= code as u8,
         Ok(answers) => {
             let mut count = 0u16;

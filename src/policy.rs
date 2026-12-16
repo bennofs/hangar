@@ -14,16 +14,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[derive(Deserialize, Clone, PartialEq, Debug)]
-#[serde(deny_unknown_fields)]
-pub struct Route {
-    pub fd: i32,
-    #[serde(default = "mtu")]
-    pub mtu: usize,
-}
-fn mtu() -> usize {
-    1500
-}
 #[derive(Deserialize, Clone, Debug, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Limits {
@@ -99,7 +89,7 @@ pub struct Config {
     pub gateway: Option<Ipv4Addr>,
     pub ipv6: Option<String>,
     pub inbound: Vec<i32>,
-    pub routes: HashMap<String, Route>,
+    pub provider_port: Option<u16>,
     pub limits: Limits,
     pub log: Log,
     pub pcap: Pcap,
@@ -113,24 +103,38 @@ pub struct Config {
     #[serde(skip)]
     pub targets: Vec<Target>,
 }
+// The flattened tag consumes the remaining fields. Reject unknown fields
+// here so a pass rule cannot silently ignore a hook token.
+#[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(tag = "mode", rename_all = "lowercase", deny_unknown_fields)]
+pub enum RuleMode {
+    Pass {},
+    Hook { hook_token: String },
+}
+impl RuleMode {
+    pub fn hook_token(&self) -> Option<&str> {
+        match self {
+            Self::Pass {} => None,
+            Self::Hook { hook_token } => Some(hook_token),
+        }
+    }
+}
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Fetch {
     pub rule: String,
-    #[serde(default)]
-    pub route: Option<String>,
+    #[serde(flatten)]
+    pub mode: RuleMode,
 }
 #[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
 pub struct Rule {
     pub protocol: Proto,
     pub host: String,
     #[serde(default)]
     pub port: u16,
+    #[serde(flatten)]
+    pub mode: RuleMode,
     #[serde(default)]
-    pub route: Option<String>,
-    #[serde(default)]
-    pub intercept: bool,
+    pub tls_mitm: bool,
 }
 #[derive(Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "lowercase")]
@@ -153,7 +157,28 @@ pub fn name(s: &str) -> bool {
                     .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
         })
 }
+impl Rule {
+    pub fn route(&self) -> String {
+        match self.mode {
+            RuleMode::Hook { .. } => "hook",
+            RuleMode::Pass {} => "pass",
+        }
+        .into()
+    }
+}
 impl Config {
+    pub fn providers_enabled(&self) -> bool {
+        self.rules.iter().any(|r| r.mode.hook_token().is_some())
+    }
+    pub fn provider_port(&self) -> u16 {
+        self.provider_port.unwrap_or(7443)
+    }
+    pub fn gateway6(&self) -> Option<Ipv6Addr> {
+        self.prefix().map(|p| Ipv6Addr::from_bits(p.to_bits() + 1))
+    }
+    pub fn internal(&self, addr: IpAddr) -> bool {
+        addr == self.gw() || self.gateway6().is_some_and(|ip| addr == ip)
+    }
     pub fn v4(&self) -> Ipv4Addr {
         self.ipv4.unwrap_or(Ipv4Addr::new(10, 0, 2, 15))
     }
@@ -207,25 +232,18 @@ impl Config {
             "invalid limits"
         );
         let mut fds = HashSet::new();
-        for fd in c
-            .inbound
-            .iter()
-            .copied()
-            .chain(c.routes.values().map(|r| r.fd))
-        {
+        for &fd in &c.inbound {
             ensure!(fd >= 0 && fds.insert(fd), "invalid or duplicate fd")
         }
-        for (n, r) in &c.routes {
-            ensure!(
-                !n.is_empty() && n != "direct" && (1280..=65535).contains(&r.mtu),
-                "invalid route"
-            )
-        }
+        ensure!(
+            !matches!(c.provider_port, Some(0 | 53)),
+            "invalid provider port"
+        );
         for n in c.dns.keys() {
             ensure!(name(n) && n.parse::<IpAddr>().is_err(), "invalid DNS name")
         }
         for f in &c.fetch {
-            for t in Target::parse(&f.rule, f.route.clone())? {
+            for t in Target::parse(&f.rule, f.mode.clone())? {
                 c.rules.push(t.rule.clone());
                 c.targets.push(t);
             }
@@ -238,12 +256,15 @@ impl Config {
             );
             ensure!((r.port == 0) == (r.protocol == Proto::Icmp), "invalid port");
             ensure!(
-                r.route.as_ref().is_none_or(|n| c.routes.contains_key(n)),
-                "unknown route"
+                r.mode.hook_token().is_none_or(|n| !n.is_empty()
+                    && n.len() <= 256
+                    && n.bytes().all(|b| b.is_ascii_graphic())
+                    && r.port != 53),
+                "expected a 1-256 byte printable ASCII hook_token outside DNS"
             );
             ensure!(
-                !r.intercept || r.protocol == Proto::Tls,
-                "intercept requires TLS"
+                !r.tls_mitm || r.protocol == Proto::Tls,
+                "tls_mitm requires TLS"
             );
             ensure!(
                 r.protocol != Proto::Fetch || c.targets.iter().any(|t| t.rule == *r),
@@ -272,7 +293,7 @@ impl Config {
             ensure!(
                 c.ca_key.is_none()
                     && c.ca_cert.is_none()
-                    && !c.rules.iter().any(|r| r.intercept)
+                    && !c.rules.iter().any(|r| r.tls_mitm)
                     && !c.targets.iter().any(|t| t.https),
                 "CA certificate and key required"
             )
@@ -308,7 +329,7 @@ impl Policy {
                 && old.gateway == c.gateway
                 && old.ipv6 == c.ipv6
                 && old.inbound == c.inbound
-                && old.routes == c.routes
+                && old.provider_port == c.provider_port
                 && old.log == c.log
                 && old.pcap == c.pcap,
             "network devices, addresses, logging and capture require restart"
@@ -330,6 +351,15 @@ impl Policy {
         Ok(())
     }
     pub fn resolve(shared: &Shared, n: &str, kind: TYPE) -> Answers {
+        if n == "relai.internal" {
+            let p = shared.lock().unwrap();
+            let ip = match kind {
+                TYPE::A => Some(IpAddr::V4(p.cfg.gw())),
+                TYPE::AAAA => p.cfg.gateway6().map(IpAddr::V6),
+                _ => None,
+            };
+            return Ok(ip.into_iter().map(|ip| Answer { ip, ttl: 60 }).collect());
+        }
         Self::lookup_and_cache(shared, n, kind, None)
     }
     pub fn verify(shared: &Shared, n: &str, dst: SocketAddr) -> Result<()> {
@@ -544,8 +574,58 @@ mod tests {
         assert!(!s.known("a.test", "192.0.2.1".parse().unwrap()));
     }
     #[test]
+    fn require_unambiguous_mode() {
+        for base in [
+            "[[rules]]\nprotocol='tls'\nhost='a.test'\nport=443",
+            "[[fetch]]\nrule='GET http://a.test/files/*'",
+        ] {
+            for invalid in [
+                "",
+                "token='test'",
+                "transport='passthrough'",
+                "mode='passthrough'",
+                "mode='unknown'",
+                "mode='hook'",
+                "mode='hook'\nhook_token=''",
+                "mode='pass'\nhook_token='test'",
+                "mode='pass'\ntoken='test'",
+                "mode='hook'\nhook_token='test'\nextra=true",
+            ] {
+                assert!(
+                    Config::parse(&format!("{base}\n{invalid}")).is_err(),
+                    "{invalid}"
+                );
+            }
+            let claimed =
+                Config::parse(&format!("{base}\nmode='hook'\nhook_token='test'")).unwrap();
+            assert!(claimed.providers_enabled());
+            let direct = Config::parse(&format!("{base}\nmode='pass'")).unwrap();
+            assert!(!direct.providers_enabled());
+        }
+    }
+    #[test]
+    fn provider_selection_is_independent_of_tls_passthrough() {
+        let base = "[[rules]]\nprotocol='tls'\nhost='a.test'\nport=443";
+        let direct = format!("{base}\nmode='pass'");
+        let claimed = format!("{base}\nmode='hook'\nhook_token='test'");
+        for (rule, expected) in [(direct.as_str(), None), (claimed.as_str(), Some("test"))] {
+            let config = Config::parse(&format!(
+                "[dns]\n'a.test'=['192.0.2.1']\n[[rules]]\nmode='pass'\nprotocol='tcp'\nhost='*'\nport=443\n{rule}"
+            )).unwrap();
+            let policy = Policy::new(config);
+            let selected = policy
+                .lock()
+                .unwrap()
+                .choose("192.0.2.1:443".parse().unwrap(), Proto::Tcp, Some("a.test"))
+                .unwrap();
+            assert_eq!(selected.mode.hook_token(), expected);
+            assert!(!selected.tls_mitm);
+        }
+        assert!(Config::parse(&format!("{direct}\n{claimed}")).is_err());
+    }
+    #[test]
     fn no_broader_retry() {
-        let c=Config::parse("[dns]\n'a.test'=['127.0.0.1']\n'b.test'=['127.0.0.1']\n[[rules]]\nprotocol='tcp'\nhost='*'\nport=80\n[[rules]]\nprotocol='tls'\nhost='a.test'\nport=80\n[[fetch]]\nrule='GET http://a.test/files/*'").unwrap();
+        let c=Config::parse("[dns]\n'a.test'=['127.0.0.1']\n'b.test'=['127.0.0.1']\n[[rules]]\nmode='pass'\nprotocol='tcp'\nhost='*'\nport=80\n[[rules]]\nmode='pass'\nprotocol='tls'\nhost='a.test'\nport=80\n[[fetch]]\nmode='pass'\nrule='GET http://a.test/files/*'").unwrap();
         let s = Policy::new(c);
         let p = s.lock().unwrap();
         let addr = "127.0.0.1:80".parse().unwrap();

@@ -93,24 +93,24 @@ fn transfer(proto: &str, mode: &str, capture: bool, size: usize) -> Duration {
     } else {
         listener.local_addr().unwrap()
     };
-    let secure = matches!(proto, "tls" | "intercept");
+    let secure = matches!(proto, "tls" | "tls_mitm");
     let rule = if proto == "fetch" {
         format!(
-            "[[fetch]]\nrule='GET http://local.test:{}/data'",
+            "[[fetch]]\nmode='pass'\nrule='GET http://local.test:{}/data'",
             dst.port()
         )
     } else {
         format!(
-            "[[rules]]\nhost='local.test'\nport={}\nprotocol='{}'\nintercept={}",
+            "[[rules]]\nmode='pass'\nhost='local.test'\nport={}\nprotocol='{}'\ntls_mitm={}",
             dst.port(),
             if secure { "tls" } else { proto },
-            proto == "intercept"
+            proto == "tls_mitm"
         )
     };
     let mut l = Lab::new("");
     let mut cfg = Config::parse(&format!(
         "[dns]\n'local.test'=['127.0.0.1']\n{}\n[log]\ndirectory='{}'\n[pcap]\nenabled={capture}\ndirectory='{}/pcap'",
-        rule.replace("intercept=true", "intercept=false"),
+        rule.replace("tls_mitm=true", "tls_mitm=false"),
         l.dir.display(),
         l.dir.display()
     ))
@@ -120,8 +120,8 @@ fn transfer(proto: &str, mode: &str, capture: bool, size: usize) -> Duration {
     let key = rcgen::KeyPair::generate().unwrap();
     let cert = ca.self_signed(&key).unwrap();
     cfg.issuer = Some(rcgen::Issuer::new(ca, key));
-    if proto == "intercept" {
-        cfg.rules[0].intercept = true
+    if proto == "tls_mitm" {
+        cfg.rules[0].tls_mitm = true
     }
     let journal = audit::Journal::open(cfg.log.clone(), &cfg.pcap).unwrap();
     l.e = Engine::new(cfg, journal, false);

@@ -17,9 +17,15 @@ as the client. The raw Ethernet descriptor carries no TAP packet-info header.
 
 Edits and replacements are polled every 200 ms. Invalid changes leave the
 active policy intact. Changes to startup addresses, packet descriptors,
-route definitions, logging and capture settings require a restart. Change the
-`route` field on a rule to move future flows between configured routes.
-Omitting it selects direct sockets. A wildcard host is limited to public
+the provider port, logging and capture settings require a restart. Every
+`[[rules]]` and `[[fetch]]` entry must specify a mode.
+
+* `mode = "pass"` uses direct host sockets. Omit `hook_token`.
+* `mode = "hook"` requires a `hook_token`. A proxy must connect
+  to Relai and present that token before Relai can forward matching traffic.
+  If no proxy holds the claim, Relai denies the traffic.
+
+A wildcard host is limited to public
 destinations outside the host. ICMP rules omit the port. TCP and UDP port
 53 always go to the local DNS service.
 
@@ -41,9 +47,55 @@ the pair and advances the generation, triggering flow reauthorization.
 
 FETCH uses HTTP/1.1. The proxy opens a fresh upstream connection per
 request. Grant each redirect target separately. POST requires a length and
-one of `json`, `form-data`, `git-upload-pack` or `git-lfs-download`. An
-explicit TLS intercept rule skips upstream chain verification. HTTPS FETCH
+one of `json`, `form-data`, `git-upload-pack` or `git-lfs-download`. HTTPS FETCH
 uses host trust roots. A supplied issuer must be a matching PEM CA and key.
+
+TLS rules pass the original TLS stream through by default. Setting
+`tls_mitm = true` makes Relai terminate client TLS with the configured CA
+and open a fresh TLS connection without validating the upstream certificate.
+The TLS setting is independent of the rule mode. Mode selection has no
+effect on rule priority.
+
+## Hook connections
+
+For `hook_token`, use a private, random string of 1–256 printable ASCII
+characters without spaces. A token can
+cover multiple rules. Keep the configuration private. The claim protocol
+sends the bearer token in cleartext and assumes a protected overlay or
+equivalent isolation. Protect both TCP and UDP with the host firewall.
+
+While any hook rule is configured, Relai listens on all host IPv4 and IPv6
+addresses on `provider_port` (default 7443). Give each instance its own
+port. Point `relai.internal` in the overlay DNS at the reachable host
+address. On inbound packet sockets, query the gateway on UDP port 53 for
+`relai.internal` or use the gateway address directly. The guest Ethernet
+interface has no claim handler. Guest connections still follow the ordinary
+outbound rules. Account for locally generated traffic in host firewall rules.
+
+* For TCP, TLS and FETCH, connect over TCP, send `CLAIM <token>\n` with
+  one LF, then wait for `OK\n`. Exchange raw IP packets in both directions,
+  each prefixed by its four-byte unsigned big-endian byte length. Multiple
+  flows share the connection. An invalid or duplicate claim closes it.
+* For UDP and ICMP echo, send one UDP datagram containing `CLAIM <token>`
+  without a newline. Wait for an `OK` datagram. Send and receive one raw
+  IP packet per datagram using the same address and port. Invalid claims
+  get no response. Repeat the claim to renew the lease.
+* One provider can hold each token per transport. Claims expire after
+  `limits.idle_secs` of inactivity. For UDP, only provider datagrams
+  renew the lease. Reconnect or renew as needed. Losing
+  a claim ends its flows. Hook rules never fall back to direct access.
+  Replies must match a flow on that claim, including related ICMP errors.
+
+Packets use a 1500-byte inner MTU. The source address inside the tunnel
+is the VM address. Relai originates an independent TCP connection inside
+the tunnel, including a fresh TLS session for intercepted connections.
+Direct sockets use normal host source address selection. Configure any
+required source translation on the host.
+
+Inbound descriptors carry one raw IP packet per Unix datagram. Relai
+delivers packets addressed to the guest without applying outbound policy.
+Use the host firewall for inbound filtering. Relai tracks return paths
+within the configured flow and idle limits.
 
 ## Audit files
 
@@ -51,8 +103,10 @@ Relai always aggregates matching attempts into a single metadata record
 until it flushes. Set `pcap.enabled = true` to capture packets independently.
 
 Use private directories. Relai creates them with mode 0700. Captures
-contain guest traffic and TLS secrets. Keep
-exports equally private. Logs use microseconds since the Unix epoch and
+contain original guest Ethernet traffic and TLS secrets. Provider setup
+and transport framing stay outside the capture. The metadata route is
+`hook` or `pass` for outbound rules. Keep exports equally private.
+Logs use microseconds since the Unix epoch and
 two-element counters ordered by request and reply.
 
 ```sh

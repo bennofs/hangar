@@ -461,7 +461,11 @@ mod tests {
     }
     #[test]
     fn clone_scope() {
-        let t = Target::parse("GITCLONE https://code.test/org/:repo", None).unwrap();
+        let t = Target::parse(
+            "GITCLONE https://code.test/org/:repo",
+            crate::policy::RuleMode::Pass {},
+        )
+        .unwrap();
         assert!(
             t[0].pattern
                 .is_match("/org/repo.git/info/refs?service=git-upload-pack")

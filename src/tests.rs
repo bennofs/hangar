@@ -80,7 +80,7 @@ fn dual_stack_udp() {
         s.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
         let dst = s.local_addr().unwrap();
         let mut l = Lab::new(&format!(
-            "ipv6='fd00::/64'\n[[rules]]\nprotocol='udp'\nhost='{}'\nport={}",
+            "ipv6='fd00::/64'\n[[rules]]\nmode='pass'\nprotocol='udp'\nhost='{}'\nport={}",
             dst.ip(),
             dst.port()
         ));
@@ -103,7 +103,7 @@ fn tcp_half_close() {
     let s = TcpListener::bind("127.0.0.1:0").unwrap();
     let dst = s.local_addr().unwrap();
     let mut l = Lab::new(&format!(
-        "[[rules]]\nprotocol='tcp'\nhost='127.0.0.1'\nport={}",
+        "[[rules]]\nmode='pass'\nprotocol='tcp'\nhost='127.0.0.1'\nport={}",
         dst.port()
     ));
     let t = thread::spawn(move || {
@@ -121,7 +121,7 @@ fn fetch_filters_and_streams() {
     let s = TcpListener::bind("127.0.0.1:0").unwrap();
     let dst = s.local_addr().unwrap();
     let mut l = Lab::new(&format!(
-        "[dns]\n'local.test'=['127.0.0.1']\n[[fetch]]\nrule='GET http://local.test:{}/:name?ok'",
+        "[dns]\n'local.test'=['127.0.0.1']\n[[fetch]]\nmode='pass'\nrule='GET http://local.test:{}/:name?ok'",
         dst.port()
     ));
     let t = thread::spawn(move || {
@@ -141,28 +141,85 @@ fn fetch_filters_and_streams() {
     t.join().unwrap()
 }
 #[test]
-fn packet_routes_and_inbound() {
+fn inbound_udp_provider_and_capture() {
     let (a, b) = UnixDatagram::pair().unwrap();
-    let (x, y) = UnixDatagram::pair().unwrap();
+    b.set_nonblocking(true).unwrap();
     let mut l = Lab::new(&format!(
-        "inbound=[{}]\n[routes.vpn]\nfd={}\n[[rules]]\nprotocol='udp'\nhost='192.0.2.1'\nport=1000\nroute='vpn'",
-        a.as_raw_fd(),
-        x.as_raw_fd()
+        "inbound=[{}]\n[[rules]]\nmode='hook'\nprotocol='udp'\nhost='192.0.2.1'\nport=1000\nhook_token='private-test-token'",
+        a.as_raw_fd()
     ));
+    let mut pcap = l.e.cfg.pcap.clone();
+    pcap.enabled = true;
+    pcap.directory = l.dir.join("capture").to_str().unwrap().into();
+    l.e.audit = audit::Journal::open(l.e.cfg.log.clone(), &pcap).unwrap();
+    let api = Key(
+        "192.0.2.99:4567".parse().unwrap(),
+        "10.0.2.2:7443".parse().unwrap(),
+        17,
+    );
+    let mut buf = [0; 512];
+    let dns = Key(api.0, "10.0.2.2:53".parse().unwrap(), 17);
+    b.send(&udp(
+        dns,
+        b"\0\x01\x01\0\0\x01\0\0\0\0\0\0\x05relai\x08internal\0\0\x01\0\x01",
+    ))
+    .unwrap();
+    l.tick();
+    let n = b.recv(&mut buf).unwrap();
+    assert!(buf[..n].ends_with(&[10, 0, 2, 2]));
+    b.send(&udp(api, b"CLAIM bad")).unwrap();
+    l.tick();
+    assert!(b.recv(&mut buf).is_err());
+    b.send(&udp(api, b"CLAIM private-test-token")).unwrap();
+    l.tick();
+    let n = b.recv(&mut buf).unwrap();
+    assert_eq!(buf[..n], udp(api.reverse(), b"OK"));
     let k = Key(
         CLIENT.parse().unwrap(),
         "192.0.2.1:1000".parse().unwrap(),
         17,
     );
-    let mut buf = [0; 512];
-    y.set_nonblocking(true).unwrap();
     l.push(&udp(k, b"ping"));
-    let n = y.recv(&mut buf).unwrap();
-    assert_eq!(buf[..n], udp(k, b"ping"));
-    y.send(&udp(k.reverse(), b"pong")).unwrap();
+    let n = b.recv(&mut buf).unwrap();
+    assert_eq!(buf[..n], udp(api.reverse(), &udp(k, b"ping")));
+    let other = Key("192.0.2.100:4567".parse().unwrap(), api.1, 17);
+    b.send(&udp(other, b"CLAIM private-test-token")).unwrap();
+    b.send(&udp(other, &udp(k.reverse(), b"wrong provider")))
+        .unwrap();
+    l.tick();
+    assert!(b.recv(&mut buf).is_err());
+    assert!(l.e.out.is_empty());
+    b.send(&udp(api, &udp(k.reverse(), b"pong"))).unwrap();
     assert_eq!(l.pop(), udp(k.reverse(), b"pong"));
+    l.e.audit.lock().unwrap().tick().unwrap();
+    let file = fs::File::open(
+        fs::read_dir(&pcap.directory)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path(),
+    )
+    .unwrap();
+    let mut capture = vec![];
+    ruzstd::decoding::StreamingDecoder::new(file)
+        .unwrap()
+        .read_to_end(&mut capture)
+        .unwrap();
+    for packet in [udp(k, b"ping"), udp(k.reverse(), b"pong")] {
+        assert_eq!(
+            capture
+                .windows(packet.len())
+                .filter(|p| *p == packet)
+                .count(),
+            1
+        );
+    }
+    let token = b"private-test-token";
+    assert!(!capture.windows(token.len()).any(|p| p == token));
+    assert!(!capture.windows(4).any(|p| p == [192, 0, 2, 99]));
     let j = Key(k.0, "192.0.2.1:2000".parse().unwrap(), 17);
-    y.send(&udp(j.reverse(), b"stray")).unwrap();
+    b.send(&udp(api, &udp(j.reverse(), b"stray"))).unwrap();
     l.tick();
     assert!(l.e.out.is_empty());
     b.send(&udp(j.reverse(), b"hi")).unwrap();
@@ -173,9 +230,87 @@ fn packet_routes_and_inbound() {
     assert_eq!(&buf[..n], udp(j, b"reply"));
 }
 #[test]
+fn inbound_tcp_claim_and_revocation() {
+    let (a, b) = UnixDatagram::pair().unwrap();
+    b.set_nonblocking(true).unwrap();
+    let base = format!(
+        "inbound=[{}]\n[[rules]]\nprotocol='tls'\nhost='github.com'\nport=443",
+        a.as_raw_fd()
+    );
+    let mut l = Lab::new(&format!("{base}\nmode='hook'\nhook_token='secret'"));
+    let (socket, mut provider) = UnixStream::pair().unwrap();
+    let mut client = stack::Endpoint::new(
+        "192.0.2.77:9999".parse().unwrap(),
+        Some("10.0.2.2:7443".parse().unwrap()),
+        1500,
+        65536,
+        64,
+        socket,
+    )
+    .unwrap();
+    provider.set_nonblocking(true).unwrap();
+    provider.write_all(b"CLAIM secret\n").unwrap();
+    let mut buf = [0; 1600];
+    let mut reply = vec![];
+    for _ in 0..500 {
+        let input = b.recv(&mut buf).ok().map(|n| buf[..n].to_vec());
+        for packet in client.step(input).unwrap() {
+            b.send(&packet).unwrap();
+        }
+        l.tick();
+        if let Ok(n) = provider.read(&mut buf) {
+            reply.extend_from_slice(&buf[..n])
+        }
+        if reply.len() >= 3 {
+            break;
+        }
+    }
+    assert_eq!(reply, b"OK\n");
+    assert!(l.e.out.is_empty());
+    assert!(l.e.providers.claim("secret", false).is_some());
+    let update = Config::parse(&format!(
+        "{base}\nmode='pass'\n[log]\ndirectory='{}'",
+        l.dir.display()
+    ))
+    .unwrap();
+    l.e.reload(update).unwrap();
+    assert!(l.e.providers.claim("secret", false).is_none());
+}
+
+#[test]
+fn provider_tokens_are_protocol_specific() {
+    let (a, b) = UnixDatagram::pair().unwrap();
+    let mut l = Lab::new(&format!(
+        "inbound=[{}]\n[[rules]]\nmode='hook'\nprotocol='tls'\nhost='github.com'\nport=443\nhook_token='secret'\n[[rules]]\nmode='hook'\nprotocol='udp'\nhost='*'\nport=443\nhook_token='other'",
+        a.as_raw_fd()
+    ));
+    b.set_nonblocking(true).unwrap();
+    let api = Key(
+        CLIENT.parse().unwrap(),
+        "10.0.2.2:7443".parse().unwrap(),
+        17,
+    );
+    b.send(&udp(api, b"CLAIM secret")).unwrap();
+    l.push(&udp(api, b"CLAIM other"));
+    l.tick();
+    assert!(l.e.providers.claim("secret", true).is_none());
+    assert!(l.e.providers.claim("other", true).is_none());
+    assert!(b.recv(&mut [0; 64]).is_err());
+    assert!(l.e.out.is_empty());
+    for token in ["", "two words", "line\nbreak"] {
+        assert!(
+            Config::parse(&format!(
+                "[[rules]]\nmode='hook'\nprotocol='tcp'\nhost='*'\nport=443\nhook_token={token:?}"
+            ))
+            .is_err()
+        );
+    }
+}
+
+#[test]
 fn dns_and_wildcards() {
     let mut l = Lab::new(
-        "[dns]\n'example.org'=['192.0.2.4']\n[[rules]]\nprotocol='udp'\nhost='*'\nport=53",
+        "[dns]\n'example.org'=['192.0.2.4']\n[[rules]]\nmode='pass'\nprotocol='udp'\nhost='*'\nport=53",
     );
     let k = Key(CLIENT.parse().unwrap(), "1.1.1.1:53".parse().unwrap(), 17);
     for (name, code) in [("example", 0), ("invalid", 5)] {
@@ -193,31 +328,55 @@ fn dns_and_wildcards() {
 }
 
 #[test]
-fn tls_intercept_and_passthrough() {
-    for intercept in [true, false] {
+fn tls_mitm_and_passthrough() {
+    for (tls_mitm, claimed) in [(true, false), (false, false), (true, true), (false, true)] {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let dst = listener.local_addr().unwrap();
-        let mut l = Lab::new("");
+        let port = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let mut l = Lab::new(&format!("provider_port={port}"));
         let key = rcgen::KeyPair::generate().unwrap();
         let mut ca = rcgen::CertificateParams::default();
         ca.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
         let cert = ca.self_signed(&key).unwrap();
         fs::write(l.dir.join("ca.pem"), cert.pem()).unwrap();
         fs::write(l.dir.join("key.pem"), key.serialize_pem()).unwrap();
-        let c=Config::parse(&format!("ca_cert='{0}/ca.pem'\nca_key='{0}/key.pem'\n[dns]\n'local.test'=['127.0.0.1']\n[[rules]]\nprotocol='tls'\nport={1}\nhost='local.test'\nintercept={2}\n[log]\ndirectory='{0}'",l.dir.display(),dst.port(),intercept)).unwrap();
-        let server = tls::server(&c, "local.test", &l.e.audit).unwrap();
-        l.e.policy.lock().unwrap().reload(c).unwrap();
-        l.e.cfg = l.e.policy.lock().unwrap().cfg.clone();
+        let mode = if claimed {
+            "mode='hook'\nhook_token='vpn'"
+        } else {
+            "mode='pass'"
+        };
+        let c=Config::parse(&format!("provider_port={port}\nca_cert='{0}/ca.pem'\nca_key='{0}/key.pem'\n[dns]\n'local.test'=['127.0.0.1']\n[[rules]]\nprotocol='tls'\nport={1}\nhost='local.test'\ntls_mitm={tls_mitm}\n{mode}\n[log]\ndirectory='{0}'",l.dir.display(),dst.port())).unwrap();
+        // A mismatched upstream certificate only succeeds with interception.
+        let name = if tls_mitm { "wrong.test" } else { "local.test" };
+        let server = tls::server(&c, name, &l.e.audit).unwrap();
+        l.e.reload(c).unwrap();
+        let tunnel = claimed.then(|| claim_tcp(&mut l, dst));
         let remote = thread::spawn(move || {
-            let (sock, _) = listener.accept().unwrap();
-            sock.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let (sock, task) = if let Some((socket, task)) = tunnel {
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                (app::Transport::Local(socket), Some(task))
+            } else {
+                let (sock, _) = listener.accept().unwrap();
+                sock.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                (app::Transport::Host(sock), None)
+            };
             let mut s = rustls::StreamOwned::new(server, sock);
             let mut b = [0; 5];
             s.read_exact(&mut b).unwrap();
             assert_eq!(&b, b"hello");
             s.write_all(b"world").unwrap();
             s.conn.send_close_notify();
-            s.flush().unwrap()
+            s.flush().unwrap();
+            drop(s);
+            if let Some(task) = task {
+                task.join().unwrap()
+            }
         });
         let (a, b) = UnixStream::pair().unwrap();
         let local = thread::spawn(move || {
@@ -242,7 +401,7 @@ fn tls_intercept_and_passthrough() {
         let mut client =
             stack::Endpoint::new(CLIENT.parse().unwrap(), Some(dst), 1500, 65536, 64, a).unwrap();
         for _ in 0..2500 {
-            if local.is_finished() {
+            if local.is_finished() && remote.is_finished() {
                 break;
             }
             let input = l.e.out.pop_front().map(|b| b[14..].to_vec());
@@ -257,23 +416,21 @@ fn tls_intercept_and_passthrough() {
 }
 
 #[test]
-fn route_change_revokes_and_never_falls_back() {
-    let (a, b) = UnixDatagram::pair().unwrap();
+fn token_change_revokes_and_never_falls_back() {
     let host = UdpSocket::bind("127.0.0.1:0").unwrap();
     host.set_nonblocking(true).unwrap();
     let dst = host.local_addr().unwrap();
     let k = Key(CLIENT.parse().unwrap(), dst, 17);
     let base = format!(
-        "[routes.vpn]\nfd={}\n[[rules]]\nprotocol='udp'\nhost='127.0.0.1'\nport={}\n",
-        a.as_raw_fd(),
+        "[[rules]]\nprotocol='udp'\nhost='127.0.0.1'\nport={}\n",
         dst.port()
     );
-    let mut l = Lab::new(&base);
+    let mut l = Lab::new(&format!("{base}mode='pass'"));
     l.push(&udp(k, b"old"));
     let mut buf = [0; 100];
     let (_, peer) = host.recv_from(&mut buf).unwrap();
     let updated = Config::parse(&format!(
-        "{base}route='vpn'\n[log]\ndirectory='{}'",
+        "{base}mode='hook'\nhook_token='vpn'\n[log]\ndirectory='{}'",
         l.dir.display()
     ))
     .unwrap();
@@ -283,18 +440,11 @@ fn route_change_revokes_and_never_falls_back() {
     l.tick();
     assert!(l.e.out.is_empty());
     l.push(&udp(k, b"new"));
-    b.set_nonblocking(true).unwrap();
-    let n = b.recv(&mut buf).unwrap();
-    assert_eq!(&buf[..n], udp(k, b"new"));
-    drop(b);
-    let mut f = ethernet(MAC, &udp(k, b"never direct"));
-    f[6..12].fill(2);
-    assert!(l.e.frame(&f).is_err());
     assert!(host.recv(&mut buf).is_err())
 }
 
 #[test]
-fn inbound_expires_and_counts_against_limit() {
+fn inbound_delivery_is_unrestricted_and_return_paths_expire() {
     let (a, b) = UnixDatagram::pair().unwrap();
     let mut l = Lab::new(&format!(
         "inbound=[{}]\n[limits]\nflows=1\nidle_secs=1",
@@ -308,9 +458,8 @@ fn inbound_expires_and_counts_against_limit() {
     let j = Key(k.0, "192.0.2.1:2222".parse().unwrap(), 17);
     b.send(&udp(k.reverse(), b"hi")).unwrap();
     l.pop();
-    b.send(&udp(j.reverse(), b"drop")).unwrap();
-    l.tick();
-    assert!(l.e.out.is_empty());
+    b.send(&udp(j.reverse(), b"deliver")).unwrap();
+    assert_eq!(l.pop(), udp(j.reverse(), b"deliver"));
     thread::sleep(Duration::from_millis(1020));
     l.tick();
     l.push(&udp(k, b"late"));
@@ -335,44 +484,82 @@ fn hostile_and_truncated_frames() {
     }
     assert!(l.e.out.is_empty());
     assert!(
-        Config::parse("[[rules]]\nprotocol='tcp'\nhost='*'\nport=80\nroute='missing'").is_err()
+        Config::parse("[[rules]]\nmode='pass'\nprotocol='tcp'\nhost='*'\nport=80\nroute='missing'")
+            .is_err()
     );
     assert!(Config::parse("ipv6='fd00::1/64'").is_err());
 }
 
 #[test]
-fn routed_tcp_uses_independent_stack() {
-    let (a, b) = UnixDatagram::pair().unwrap();
+fn claimed_tcp_uses_independent_stack() {
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
     let mut l = Lab::new(&format!(
-        "[routes.vpn]\nfd={}\n[[rules]]\nprotocol='tcp'\nhost='192.0.2.44'\nport=443\nroute='vpn'",
-        a.as_raw_fd()
+        "provider_port={port}\n[[rules]]\nmode='hook'\nprotocol='tcp'\nhost='192.0.2.44'\nport=443\nhook_token='vpn'"
     ));
+    l.e.providers.listen(&l.e.cfg).unwrap();
     let dst = "192.0.2.44:443".parse().unwrap();
-    let (server, mut peer) = UnixStream::pair().unwrap();
+    let (mut peer, task) = claim_tcp(&mut l, dst);
+    let server = thread::spawn(move || {
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut buf = [0; 5];
+        peer.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"hello");
+        peer.write_all(b"world").unwrap();
+    });
+    assert_eq!(l.tcp(dst, b"hello"), b"world");
+    server.join().unwrap();
+    task.join().unwrap()
+}
+
+fn claim_tcp(l: &mut Lab, dst: SocketAddr) -> (UnixStream, thread::JoinHandle<()>) {
+    let port = l.e.cfg.provider_port();
+    let mut b = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    b.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    b.set_nodelay(true).unwrap();
+    b.write_all(b"CLAIM v").unwrap();
+    l.tick();
+    assert!(l.e.providers.claim("vpn", false).is_none());
+    b.write_all(b"pn\n").unwrap();
+    l.tick();
+    let mut ok = [0; 3];
+    b.read_exact(&mut ok).unwrap();
+    assert_eq!(&ok, b"OK\n");
+    let (server, peer) = UnixStream::pair().unwrap();
     let mut upstream = stack::Endpoint::new(dst, None, 1500, 65536, 64, server).unwrap();
     b.set_nonblocking(true).unwrap();
-    peer.set_nonblocking(true).unwrap();
     let task = thread::spawn(move || {
         let mut buf = [0; 1600];
-        let mut received = false;
+        let mut rx = vec![];
+        let mut started = false;
         for _ in 0..1500 {
-            let packet = b.recv(&mut buf).ok().map(|n| buf[..n].to_vec());
+            if let Ok(n) = b.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                rx.extend_from_slice(&buf[..n])
+            }
+            let packet = if rx.len() >= 4 {
+                let n = u32::from_be_bytes(rx[..4].try_into().unwrap()) as usize;
+                (rx.len() >= 4 + n).then(|| rx.drain(..4 + n).skip(4).collect::<Vec<_>>())
+            } else {
+                None
+            };
             if let Some(raw) = &packet {
+                started = true;
                 assert_eq!(
                     parse(raw).unwrap().key.0.ip(),
                     CLIENT.parse::<SocketAddr>().unwrap().ip()
                 );
             }
             for p in upstream.step(packet).unwrap() {
-                b.send(&p).unwrap();
+                b.write_all(&(p.len() as u32).to_be_bytes()).unwrap();
+                b.write_all(&p).unwrap();
             }
-            if let Ok(5) = peer.read(&mut buf) {
-                assert_eq!(&buf[..5], b"hello");
-                peer.write_all(b"world").unwrap();
-                peer.shutdown(Shutdown::Write).unwrap();
-                received = true;
-            }
-            if received
+            if started
                 && matches!(
                     upstream.state(),
                     smoltcp::socket::tcp::State::Closed | smoltcp::socket::tcp::State::TimeWait
@@ -382,10 +569,9 @@ fn routed_tcp_uses_independent_stack() {
             }
             thread::sleep(Duration::from_millis(1))
         }
-        assert!(received);
+        assert!(started);
     });
-    assert_eq!(l.tcp(dst, b"hello"), b"world");
-    task.join().unwrap()
+    (peer, task)
 }
 
 #[test]
@@ -400,7 +586,7 @@ fn denied_fetch_never_connects() {
         let server = TcpListener::bind("127.0.0.1:0").unwrap();
         let dst = server.local_addr().unwrap();
         let mut l = Lab::new(&format!(
-            "[[fetch]]\nrule='GET http://{dst}/ok'\n[[fetch]]\nrule='POST http://{dst}/ok json'"
+            "[[fetch]]\nmode='pass'\nrule='GET http://{dst}/ok'\n[[fetch]]\nmode='pass'\nrule='POST http://{dst}/ok json'"
         ));
         let response = l.tcp(dst, format!("{req}\r\nHost: {dst}\r\n\r\n").as_bytes());
         assert!(response.is_empty());
@@ -440,21 +626,31 @@ fn reliability() {
 mod bench;
 
 #[test]
-fn echo_and_route_mtu() {
-    let (a, b) = UnixDatagram::pair().unwrap();
+fn host_udp_provider_echo_and_mtu() {
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
     let mut l = Lab::new(&format!(
-        "ipv6='fd00::/64'\n[routes.vpn]\nfd={}\nmtu=1280\n[[rules]]\nprotocol='icmp'\nhost='2001:db8::1'\nroute='vpn'",
-        a.as_raw_fd()
+        "provider_port={port}\nipv6='fd00::/64'\n[[rules]]\nmode='hook'\nprotocol='icmp'\nhost='2001:db8::1'\nhook_token='vpn'"
     ));
+    l.e.providers.listen(&l.e.cfg).unwrap();
+    let b = UdpSocket::bind("[::1]:0").unwrap();
+    b.connect((Ipv6Addr::LOCALHOST, port)).unwrap();
+    b.set_nonblocking(true).unwrap();
+    b.send(b"CLAIM vpn").unwrap();
+    l.tick();
+    assert_eq!(b.recv(&mut [0; 5]).unwrap(), 2);
     let src = "fd00::2".parse().unwrap();
     let dst = "2001:db8::1".parse().unwrap();
     let mut body = vec![128, 0, 0, 0, 1, 2, 0, 7];
-    body.resize(1300, 42);
+    body.resize(1500, 42);
     l.push(&ip(src, dst, 58, body.clone()));
     let r = l.pop();
     let error = parse(&r).unwrap();
     assert_eq!(error.body[0], 2);
-    assert_eq!(word(&error.body[6..]), 1280);
+    assert_eq!(word(&error.body[6..]), 1500);
     body.truncate(24);
     let q = ip(src, dst, 58, body.clone());
     l.push(&q);
@@ -535,7 +731,7 @@ fn gzip_limit_and_request_reuse() {
     let server = TcpListener::bind("127.0.0.1:0").unwrap();
     let dst = server.local_addr().unwrap();
     let mut l = Lab::new(&format!(
-        "[limits]\nbody_bytes=128\n[[fetch]]\nrule='GET http://{dst}/ok'\n[[fetch]]\nrule='POST http://{dst}/post json'"
+        "[limits]\nbody_bytes=128\n[[fetch]]\nmode='pass'\nrule='GET http://{dst}/ok'\n[[fetch]]\nmode='pass'\nrule='POST http://{dst}/post json'"
     ));
     let thread = thread::spawn(move || {
         let (mut s, _) = server.accept().unwrap();
@@ -563,7 +759,7 @@ fn gzip_limit_and_request_reuse() {
 #[cfg(target_os = "linux")]
 fn direct_echo_on_ping_sockets() {
     let mut l = Lab::new(
-        "ipv6='fd00::/64'\n[[rules]]\nprotocol='icmp'\nhost='127.0.0.1'\n[[rules]]\nprotocol='icmp'\nhost='::1'",
+        "ipv6='fd00::/64'\n[[rules]]\nmode='pass'\nprotocol='icmp'\nhost='127.0.0.1'\n[[rules]]\nmode='pass'\nprotocol='icmp'\nhost='::1'",
     );
     for (client, peer, proto, request, reply) in [
         ("10.0.2.15", "127.0.0.1", 1, 8, 0),
@@ -580,7 +776,7 @@ fn direct_echo_on_ping_sockets() {
 #[test]
 fn tcp_dns_is_local_even_under_tcp_allow() {
     let mut l = Lab::new(
-        "[dns]\n'local.test'=['127.0.0.1']\n[[rules]]\nprotocol='tcp'\nhost='192.0.2.8'\nport=53",
+        "[dns]\n'local.test'=['127.0.0.1']\n[[rules]]\nmode='pass'\nprotocol='tcp'\nhost='192.0.2.8'\nport=53",
     );
     let mut question = vec![0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
     question.extend(b"\x05local\x04test\0\0\x01\0\x01");
@@ -598,7 +794,7 @@ fn failed_upstreams_and_recovery() {
         let server = TcpListener::bind("127.0.0.1:0").unwrap();
         let dst = server.local_addr().unwrap();
         let mut l = Lab::new(&format!(
-            "[limits]\nhandshake_secs=1\n[[fetch]]\nrule='GET http://{dst}/ok'"
+            "[limits]\nhandshake_secs=1\n[[fetch]]\nmode='pass'\nrule='GET http://{dst}/ok'"
         ));
         let upstream = thread::spawn(move || {
             if fault == "missing" {

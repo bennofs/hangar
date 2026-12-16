@@ -7,7 +7,7 @@
 #
 # For rootless runsc, install this configuration beside the executable with
 # the executable's extension replaced by .toml. Use an absolute log path,
-# omit inbound, routes and IPv6, and keep the default IPv4 settings.
+# omit inbound and IPv6, and keep the default IPv4 settings.
 # runsc --rootless --network=sandbox --passt-binary=/absolute/path/relai run ID
 
 ipv4 = "10.0.2.15"
@@ -17,11 +17,10 @@ gateway = "10.0.2.2"
 # ca_cert = "/private/relai/ca.pem"
 # ca_key = "/private/relai/ca-key.pem"
 
-# All packet descriptors must be separate, connected Unix datagram sockets.
-# To send a rule through this route, put route = "vpn" in that rule.
-# [routes.vpn]
-# fd = 5
-# mtu = 1500
+# Inbound descriptors are connected Unix datagram sockets carrying raw IP.
+# Hook rules enable TCP and UDP listeners on all host interfaces
+# and on the gateway via inbound descriptors. Use a protected network.
+# provider_port = 7443
 
 [limits]
 flows = 512
@@ -57,31 +56,41 @@ segment_secs = 10
 
 # No outbound rule is enabled in this example. Uncomment only what you need.
 # [[rules]]
+# mode = "pass"
 # protocol = "udp"
 # host = "192.0.2.10"
 # port = 123
 
 # [[rules]]
+# mode = "pass"
 # protocol = "icmp"
 # host = "192.0.2.10"
 
 # [[rules]]
+# mode = "hook"
 # protocol = "tls"
-# host = "mirror.test"
+# host = "github.com"
 # port = 443
-# intercept = false
+# A proxy must connect to Relai and present this token.
+# hook_token = "replace-with-a-private-token"
+# Omit tls_mitm to preserve the original TLS stream.
+# tls_mitm = true
 
 # [[rules]]
+# mode = "pass"
 # protocol = "tcp"
 # host = "mirror.test"
 # port = 9418
 
 # TLS interception and HTTPS FETCH both require the CA files above.
 # [[fetch]]
+# mode = "pass"
 # rule = "GET https://mirror.test/packages/:release/*"
 
 # [[fetch]]
+# mode = "pass"
 # rule = "POST https://mirror.test/lookup? json"
 
 # [[fetch]]
+# mode = "pass"
 # rule = "GITCLONE https://mirror.test/org/:repo"

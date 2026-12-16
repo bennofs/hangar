@@ -17,7 +17,8 @@ fn socket() -> UdpSocket {
     socket
 }
 fn policy(servers: Vec<SocketAddr>) -> Shared {
-    let cfg = Config::parse("[[rules]]\nprotocol='tls'\nhost='origin.test'\nport=443").unwrap();
+    let cfg = Config::parse("[[rules]]\nmode='pass'\nprotocol='tls'\nhost='origin.test'\nport=443")
+        .unwrap();
     let p = Policy::new(cfg);
     p.lock().unwrap().servers = Arc::new(move |_| Ok(servers.clone()));
     p

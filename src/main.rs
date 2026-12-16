@@ -4,6 +4,7 @@ mod app;
 mod audit;
 mod engine;
 mod policy;
+mod provider;
 mod stack;
 mod tls;
 #[cfg(target_os = "linux")]
@@ -179,7 +180,7 @@ fn main() -> Result<()> {
     let c = Config::parse(&text)?;
     if passt {
         ensure!(
-            c.prefix().is_none() && c.inbound.is_empty() && c.routes.is_empty(),
+            c.prefix().is_none() && c.inbound.is_empty(),
             "passt is outbound IPv4 only"
         );
         for (key, expected) in [
@@ -210,12 +211,7 @@ fn main() -> Result<()> {
             "invalid ingress"
         )
     }
-    for p in c
-        .inbound
-        .iter()
-        .copied()
-        .chain(c.routes.values().map(|r| r.fd))
-    {
+    for &p in &c.inbound {
         ensure!(
             p != fd && socket::getsockopt(p, socket::sockopt::SockType)? == SockType::Datagram,
             "invalid packet fd"
@@ -224,6 +220,7 @@ fn main() -> Result<()> {
     }
     let audit = audit::Journal::open(c.log.clone(), &c.pcap)?;
     let mut e = Engine::new(c, audit.clone(), passt);
+    e.providers.listen(&e.cfg)?;
     #[cfg(target_os = "linux")]
     let mut backend = vhost
         .map(|p| vhost::Backend::open(p.as_ref()))
@@ -276,9 +273,8 @@ fn main() -> Result<()> {
                 match fs::read_to_string(&path) {
                     Ok(new) if new != text => {
                         text = new;
-                        let mut s = e.policy.lock().unwrap();
-                        match Config::parse(&text).and_then(|c| s.reload(c)) {
-                            Ok(()) => e.cfg = s.cfg.clone(),
+                        match Config::parse(&text).and_then(|c| e.reload(c)) {
+                            Ok(()) => (),
                             Err(err) => eprintln!("reload rejected: {err:#}"),
                         }
                     }

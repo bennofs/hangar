@@ -13,7 +13,7 @@ run_case() {
     output=$(RELAI_CASE="$*" "$binary" benchmark --ignored --nocapture) || { echo "$output" >&2; exit 1; }
     echo "$output" | sed -n "s/^RESULT //p"
 }
-for proto in tcp udp tls intercept fetch; do
+for proto in tcp udp tls tls_mitm fetch; do
     run_case "$proto" direct off
     for device in raw stream vhost; do
         for pcap in off on; do

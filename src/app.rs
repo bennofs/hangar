@@ -1,4 +1,4 @@
-//! TCP workers connect only to the checked numeric address. Named routes
+//! TCP workers connect only to the checked numeric address. Provider claims
 //! request an independent active TCP endpoint from the Ethernet event loop.
 mod fetch;
 use crate::{
@@ -72,11 +72,11 @@ impl Worker {
     pub fn connect(&self, p: &mut Permit) -> Result<Transport> {
         self.check(p)?;
         let timeout = Duration::from_secs(self.policy.lock().unwrap().cfg.limits.handshake_secs);
-        let s = if let Some(r) = &p.rule.route {
+        let s = if let Some(r) = p.rule.mode.hook_token() {
             let (a, b) = UnixStream::pair()?;
             self.dial
-                .try_send(Dial(self.key, r.clone(), b))
-                .map_err(|_| anyhow::anyhow!("route unavailable"))?;
+                .try_send(Dial(self.key, r.to_owned(), b))
+                .map_err(|_| anyhow::anyhow!("provider unavailable"))?;
             Transport::Local(a)
         } else {
             let t = TcpStream::connect_timeout(&self.key.1, timeout)?;
@@ -157,7 +157,7 @@ impl Worker {
                 rule.host.clone()
             }
         });
-        event.route = rule.route.clone().unwrap_or("direct".into());
+        event.route = rule.route();
         event.protocol = format!("{:?}", rule.protocol).to_uppercase();
         Ok(Permit {
             rule,
@@ -208,7 +208,7 @@ impl Worker {
         }
         self.record(&p.event, true, false, 0)?;
         let mut back = self.connect(&mut p)?;
-        if p.rule.intercept {
+        if p.rule.tls_mitm {
             front = front.tls(tls::server(&c, &p.event.peer, &self.audit)?.into());
             back = back.tls(tls::client(&p.event.peer, true, &self.audit, c.pcap.enabled)?.into())
         }

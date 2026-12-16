@@ -51,7 +51,7 @@ impl Event {
             .into(),
             peer: k.1.ip().to_string(),
             port: k.1.port(),
-            route: "direct".into(),
+            route: "pass".into(),
             decision: "allow",
             outcome: "forwarded",
             reason: String::new(),
