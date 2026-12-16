@@ -56,7 +56,8 @@ in pkgs.runCommand "pasiv" { nativeBuildInputs = [ pkgs.makeWrapper ]; passthru 
   mkdir -p $out/bin
   makeWrapper ${bin}/pasiv $out/bin/pasiv --prefix PATH : ${lib.makeBinPath [ pkgs.skopeo pkgs.curl ]}
   makeWrapper ${bin}/pasivd $out/bin/pasivd \
-    --prefix PATH : ${lib.makeBinPath (vmms ++ (with pkgs; [ iproute2 nftables systemd coreutils procps ]))} \
+    --prefix PATH : ${lib.makeBinPath (vmms ++ (with pkgs; [ iproute2 nftables systemd coreutils procps openssl ]))} \
+    --set PASIV_RELAI_ROOTS ${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt \
     --set PASIV_RELAI ${relaiBin}/relai \
     --set PASIV_RELAI_LAUNCHER ${./server/relai.py} \
     --set PASIV_PYTHON ${pkgs.python3}/bin/python3 \

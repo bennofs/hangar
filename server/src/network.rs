@@ -229,12 +229,61 @@ fn advertise(v: &Vm) -> Result<()> {
     Ok(())
 }
 
+// The broker holds the store lock. Publish both files together so a failed
+// first start can be retried without replacing an established CA.
+pub fn prepare_ca() -> Result<String> {
+    let dir = root().join("ca");
+    if !dir.try_exists()? {
+        let stage = root().join("ca.new");
+        fs::create_dir_all(&stage)?;
+        run(Command::new("openssl").current_dir(&stage).args([
+            "req",
+            "-new",
+            "-x509",
+            "-newkey",
+            "ec",
+            "-pkeyopt",
+            "ec_paramgen_curve:P-256",
+            "-noenc",
+            "-days",
+            "3650",
+            "-subj",
+            "/CN=Pasiv Relai CA",
+            "-addext",
+            "basicConstraints=critical,CA:TRUE,pathlen:0",
+            "-addext",
+            "keyUsage=critical,keyCertSign,cRLSign",
+            "-keyout",
+            "ca.key",
+            "-out",
+            "ca.crt",
+        ]))?;
+        for file in ["ca.key", "ca.crt"] {
+            File::open(stage.join(file))?.sync_all()?;
+        }
+        File::open(&stage)?.sync_all()?;
+        fs::rename(stage, &dir)?;
+        File::open(root())?.sync_all()?;
+    }
+    fs::write(
+        dir.join("check.toml"),
+        "policies = [\"/dev/stdin\"]\nca_cert = \"ca.crt\"\nca_key = \"ca.key\"\n",
+    )?;
+    validate("").context("checking Relai CA")?;
+    // Export only the certificate, even if the PEM file contains other data.
+    let cert = run(Command::new("openssl")
+        .current_dir(dir)
+        .args(["x509", "-in", "ca.crt", "-outform", "PEM"]))?;
+    Ok(format!("{cert}\n"))
+}
+
 // Only policy fields come from clients. In particular a request cannot
 // select broker files, redirect logs or name inherited descriptors.
 pub fn validate(policy: &str) -> Result<()> {
     let mut child = Command::new(env::var("PASIV_RELAI")?)
         .arg("check")
-        .arg(sockets().join("relai-check.toml"))
+        .current_dir(root().join("ca"))
+        .arg("check.toml")
         .stdin(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
@@ -297,7 +346,7 @@ pub fn configure(v: &Vm, scope_relai: bool) -> Result<()> {
         }
         let prefix = prefix(v.slot);
         let config = format!(
-            "policies = {policies:?}\nipv4 = \"{guest}\"\ngateway = \"{gateway}\"\nipv6 = \"{prefix}\"\ninbound = [1]\n[log]\nbudget = 8388608\n"
+            "ca_cert = \"/run/credentials/{unit}/ca.crt\"\nca_key = \"/run/credentials/{unit}/ca.key\"\npolicies = {policies:?}\nipv4 = \"{guest}\"\ngateway = \"{gateway}\"\nipv6 = \"{prefix}\"\ninbound = [1]\n[log]\nbudget = 8388608\n"
         );
         replace(&dir, "network.toml", &config)?;
         if running {
@@ -346,6 +395,9 @@ pub fn configure(v: &Vm, scope_relai: bool) -> Result<()> {
                 dir.display(),
                 scope.display()
             ),
+            &format!("--property=LoadCredential=ca.crt:{}/ca/ca.crt", root().display()),
+            &format!("--property=LoadCredential=ca.key:{}/ca/ca.key", root().display()),
+            &format!("--setenv=SSL_CERT_FILE={}", env::var("PASIV_RELAI_ROOTS")?),
             &format!("--property=RuntimeDirectory=pasiv-relai-{ns}"),
             &format!("--property=WorkingDirectory=/run/pasiv-relai-{ns}"),
             "--property=DynamicUser=yes",

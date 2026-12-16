@@ -122,6 +122,7 @@ fn export_sparse(mut socket: &UnixStream, mut file: File) -> Result<()> {
     send(socket, &(size, 0))
 }
 struct Server {
+    ca_cert: hyper::body::Bytes,
     // A TAP can exist before its VM is published or disappear during reboot.
     // Serialize attachment and removal with policy updates, before locking db.
     networks: Mutex<BTreeMap<String, Vm>>,
@@ -1167,6 +1168,7 @@ pub fn serve(addresses: Vec<std::net::SocketAddr>) -> Result<()> {
     fs::set_permissions(root(), fs::Permissions::from_mode(0o700))?;
     let lock = File::create(root().join("lock"))?;
     lock.try_lock()?;
+    let ca_cert = network::prepare_ca()?.into();
     let mut store = Store::open(&root())?;
     let mut db = store.current.clone();
     let mut changed = false;
@@ -1210,16 +1212,13 @@ pub fn serve(addresses: Vec<std::net::SocketAddr>) -> Result<()> {
         }
     }
     let server = Arc::new(Server {
+        ca_cert,
         networks: Mutex::new(networks),
         db: Mutex::new(store),
         busy: Mutex::default(),
         changed: Condvar::new(),
     });
     fs::create_dir_all(sockets())?;
-    fs::write(
-        sockets().join("relai-check.toml"),
-        r#"policies = ["/dev/stdin"]"#,
-    )?;
     let _ = fs::remove_file(sockets().join("local"));
     listeners.push((listener("api", None)?.into(), false));
     if let Ok(uid) = env::var("PASIV_LOCAL_UID") {

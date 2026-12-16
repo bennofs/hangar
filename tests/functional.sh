@@ -351,9 +351,21 @@ check_initrd() {
   deny p run debug --blank 512
   deny p run debug --initrd --blank 1GiB --from base
   deny p run debug --initrd --blank 513
-  p run debug --initrd --blank 1GiB -- sh -ec '
+  cat >"$tmp/fetch.toml" <<'EOF'
+[dns]
+"packages.test" = ["192.0.2.10"]
+[[fetch]]
+mode = "pass"
+rule = "GET https://packages.test/allowed"
+EOF
+  p run debug --initrd --blank 1GiB --relai-config "$tmp/fetch.toml" -- sh -ec '
     skopeo --version
-    curl --version
+    # The denied path never needs an upstream. Only a verified TLS handshake
+    # sets time_appconnect, even when Relai closes the request afterwards.
+    echo "$2" >/tmp/ca.crt
+    elapsed=$(curl --cacert /tmp/ca.crt --max-time 5 -so /dev/null -w "%{time_appconnect}" https://packages.test/denied || :)
+    test -n "$elapsed"
+    test "$elapsed" != 0.000000
     umoci --version
     features=$(nix config show experimental-features)
     echo "$features" | grep -w flakes
@@ -362,7 +374,7 @@ check_initrd() {
     test "$(cat "$path")" = ready
     test -x /bin/pasiv-import
     test -s /etc/ssl/certs/ca-certificates.crt
-  ' sh 'derivation { name="check"; system=builtins.currentSystem; builder="/bin/sh"; args=["-c" "echo ready > $out"]; }'
+  ' sh 'derivation { name="check"; system=builtins.currentSystem; builder="/bin/sh"; args=["-c" "echo ready > $out"]; }' "$(cat "$tmp/ca.crt")"
   # A failed trim must leave the blank disk and the VM available.
   deny p disk trim debug
   vm_stopped debug
@@ -493,6 +505,8 @@ check_relai_policy() (
   PASIV_TOKEN="$key" p network "$vm" relai --config "$tmp/allow"
   eventually fetch 192.0.2.10 | grep -qx allowed
   deny fetch 192.0.2.9
+  echo 'ca_key = "/tmp/key"' >"$tmp/bad"
+  deny p network "$vm" relai --config "$tmp/bad"
   echo 'inbound = [42]' >"$tmp/bad"
   deny p network "$vm" relai --config "$tmp/bad"
   echo '[[rules]]' >"$tmp/bad"
@@ -767,6 +781,11 @@ oci_checks() {
 
 trap cleanup EXIT
 boot
+get_ca() { curl -fsS --unix-socket "$PASIV_RUN/api" http://localhost/v1/ca.crt; }
+get_ca >"$tmp/ca.crt"
+cmp "$tmp/ca.crt" "$PASIV_ROOT/ca/ca.crt"
+test "$(stat -c %a "$PASIV_ROOT/ca/ca.key")" = 600
+deny curl -fs --unix-socket "$PASIV_RUN/api" http://localhost/v1/ca.key
 home=$(p ls scope --json | jq -er '.[] | select(.selected) | .name')
 truncate -s 512 "$tmp/sector.raw"
 size=$(stat -c %s "$raw")
@@ -789,6 +808,7 @@ start_job check_relai firecracker
 start_job check_relai cloud-hypervisor
 join_jobs
 restart_broker
+get_ca | cmp - "$tmp/ca.crt"
 
 # Keep the modified restore from each backend for the attachment test.
 start_job recover_firmware

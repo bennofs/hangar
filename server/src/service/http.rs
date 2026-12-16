@@ -188,6 +188,16 @@ async fn dispatch(
     .await?
     .map_err(|_| anyhow::anyhow!("invalid or oversized request"))?
     .to_bytes();
+    if method == "GET" && path == "/v1/ca.crt" {
+        return Ok(Response::builder()
+            .header("content-type", "application/x-pem-file")
+            .header("cache-control", "no-store")
+            .body(
+                Full::new(server.ca_cert.clone())
+                    .map_err(|never| match never {})
+                    .boxed_unsync(),
+            )?);
+    }
     let params = if body.is_empty() {
         json!({})
     } else {

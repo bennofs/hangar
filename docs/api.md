@@ -30,6 +30,7 @@ MiB, disk sizes in bytes, commands as arrays of strings and network mode as
 
 | Method | Path | Purpose |
 | --- | --- | --- |
+| GET | /ca.crt | Download the broker’s public Relai CA certificate as PEM without authentication |
 | GET | /login | Discover or validate login |
 | GET | /instances | List accessible scopes and the selected scope’s VMs and images |
 | POST | /vms | Run detached with optional `from` and `fresh` (set `no_create` to require an existing VM) |
@@ -45,6 +46,10 @@ MiB, disk sizes in bytes, commands as arrays of strings and network mode as
 | POST | /scopes | Create or join `name` with optional `key`. Set `join` to require an existing scope |
 | GET, POST | /keys | List or issue an automation key |
 | DELETE | /keys/{id} | Revoke a key |
+
+`GET /v1/ca.crt` returns the same certificate for every scope as
+`application/x-pem-file`. Fetch it over a trusted connection before installing
+it in a guest. See [network policy](usage.md#network-policy) for an example.
 
 Run requests accept `online: true`, `relai: true` or a `relai_config` TOML string that selects Relai. Online conflicts with either Relai option. Without an override, runs inherit the saved setting or default to Relai with an empty policy.
 

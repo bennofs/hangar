@@ -173,7 +173,27 @@ Use the `dns`, `rules` and `fetch` sections from [Relai's policy example](../rel
 - `mode = "pass"` continues to the next enabled policy. Direct outbound connections require a pass at every enabled layer and still go through the host firewall.
 - `mode = "hook"` sends matching traffic to a provider that has claimed the configured `hook_token`. A VM hook skips the scope policy. Without a provider, Relai denies the connection. Providers can connect inside the VM's network namespace on port 1094 using [Relai's claim protocol](../relai/OPERATIONS.md#hook-connections).
 
-Pasiv manages addresses, sockets, logs and limits. CA files, TLS interception and HTTPS FETCH are unavailable. Relai checks DNS queries in the same order. A static answer ends the lookup at that layer and grants no connection. Permitted queries without a static answer go to 1.1.1.1.
+Pasiv manages addresses, sockets, logs, limits and the Relai CA. Relai checks DNS queries in the same order. A static answer ends the lookup at that layer and grants no connection. Permitted queries without a static answer go to 1.1.1.1.
+
+Pasiv generates one CA per broker data directory on first startup and reuses it across scopes, VMs and restarts. Back up the `ca` directory under `PASIV_ROOT` securely. The broker supplies the key to Relai through systemd credentials. Policies cannot supply their own CA paths.
+
+For HTTPS FETCH, download the public certificate over a trusted connection and give it to the guest application. Pasiv does not change guest trust stores.
+
+```sh
+curl -fsS --unix-socket /run/pasiv/api http://localhost/v1/ca.crt -o pasiv-ca.crt
+pasiv exec builder sh -c 'cat >/tmp/pasiv-ca.crt' <pasiv-ca.crt
+pasiv exec builder curl --cacert /tmp/pasiv-ca.crt https://registry.npmjs.org/left-pad
+```
+
+This policy allows the example request.
+
+```toml
+[[fetch]]
+mode = "pass"
+rule = "GET https://registry.npmjs.org/*"
+```
+
+HTTPS FETCH verifies upstream certificates by default. An explicit `tls_mitm = true` on a TLS rule also uses the broker CA for the guest connection, but skips upstream certificate validation. Ordinary TLS rules pass through unchanged.
 
 ## Tunnels
 
