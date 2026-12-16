@@ -1,0 +1,255 @@
+//! Local recursive server fixtures keep TTL and retry tests independent of host DNS.
+use super::*;
+use crate::{
+    policy::{Config, Policy, Shared},
+    wire,
+};
+use simple_dns::{ResourceRecord, rdata::CNAME};
+use std::{net::TcpListener, thread};
+
+const HOST: &str = "origin.test";
+const IP: &str = "192.0.2.10";
+fn socket() -> UdpSocket {
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    socket
+}
+fn policy(servers: Vec<SocketAddr>) -> Shared {
+    let cfg = Config::parse("[[rules]]\nprotocol='tls'\nhost='origin.test'\nport=443").unwrap();
+    let p = Policy::new(cfg);
+    p.lock().unwrap().servers = Arc::new(move |_| Ok(servers.clone()));
+    p
+}
+fn request(kind: TYPE) -> Vec<u8> {
+    let mut req = Packet::new_query(1234);
+    req.questions.push(Question::new(
+        Name::new(HOST).unwrap(),
+        QTYPE::TYPE(kind),
+        QCLASS::CLASS(CLASS::IN),
+        false,
+    ));
+    req.build_bytes_vec().unwrap()
+}
+fn address(name: &'static str, ip: &str, ttl: u32) -> ResourceRecord<'static> {
+    let data = match ip.parse().unwrap() {
+        IpAddr::V4(v) => RData::A(v.into()),
+        IpAddr::V6(v) => RData::AAAA(v.into()),
+    };
+    ResourceRecord::new(Name::new(name).unwrap(), CLASS::IN, ttl, data)
+}
+fn respond(socket: &UdpSocket, kind: TYPE, answers: Vec<ResourceRecord<'static>>) {
+    let mut buf = [0; 512];
+    let (n, peer) = socket.recv_from(&mut buf).unwrap();
+    let q = Packet::parse(&buf[..n]).unwrap();
+    assert_eq!(q.questions[0].qname, Name::new(HOST).unwrap());
+    assert_eq!(q.questions[0].qtype, QTYPE::TYPE(kind));
+    assert!(q.has_flags(PacketFlag::RECURSION_DESIRED));
+    let mut reply = q.into_reply();
+    reply.answers = answers;
+    socket
+        .send_to(&reply.build_bytes_vec_compressed().unwrap(), peer)
+        .unwrap();
+}
+#[test]
+fn host_configuration() {
+    assert_eq!(
+        resolv_conf(
+            "search example.org\n nameserver 127.0.0.53 # stub\nnameserver ::1\nnameserver bad"
+        ),
+        vec![
+            "127.0.0.53:53".parse().unwrap(),
+            "[::1]:53".parse().unwrap()
+        ]
+    );
+    let config = "resolver #1\n  nameserver[0] : 192.0.2.1\nresolver #2\n  domain   : corp.test\n  nameserver[0] : 2001:db8::1\n  port : 5300\nDNS configuration (for scoped queries)\nresolver #3\n  domain : app.corp.test\n  nameserver[0] : 192.0.2.3";
+    assert_eq!(
+        mac_servers(config, "app.corp.test"),
+        vec!["[2001:db8::1]:5300".parse().unwrap()]
+    );
+    assert_eq!(
+        mac_servers(config, "othercorp.test"),
+        vec!["192.0.2.1:53".parse().unwrap()]
+    );
+}
+#[test]
+fn ttl_rotation_and_reverification() {
+    let s = socket();
+    let p = policy(vec![s.local_addr().unwrap()]);
+    let responder = thread::spawn(move || {
+        respond(
+            &s,
+            TYPE::A,
+            vec![
+                address(HOST, IP, 7200),
+                address("other.test", "192.0.2.55", 86400),
+            ],
+        );
+        respond(
+            &s,
+            TYPE::A,
+            vec![address(HOST, IP, 5), address(HOST, "192.0.2.20", 0)],
+        );
+        respond(&s, TYPE::A, vec![address(HOST, "192.0.2.20", 1)]);
+        respond(&s, TYPE::A, vec![address(HOST, IP, 86400)]);
+        respond(&s, TYPE::A, vec![]);
+    });
+    let start = Instant::now();
+    let key = (HOST.to_owned(), IP.parse().unwrap());
+    let other = (HOST.to_owned(), "192.0.2.20".parse().unwrap());
+    let bytes = wire::dns(&p, &request(TYPE::A), false).unwrap();
+    let answer = Packet::parse(&bytes).unwrap();
+    assert_eq!(answer.id(), 1234);
+    assert_eq!(answer.answers.len(), 1);
+    assert_eq!(answer.answers[0].ttl, 7200);
+    let until = p.lock().unwrap().pairs[&key];
+    assert!(until >= start + Duration::from_secs(7200));
+    let bytes = wire::dns(&p, &request(TYPE::A), true).unwrap();
+    let answer = Packet::parse(&bytes).unwrap();
+    assert_eq!(answer.answers[0].ttl, 5);
+    assert_eq!(answer.answers[1].ttl, 0);
+    Policy::resolve(&p, HOST, TYPE::A).unwrap();
+    let generation = {
+        let mut state = p.lock().unwrap();
+        assert_eq!(state.pairs.len(), 2);
+        assert_eq!(state.pairs[&key], until);
+        assert!(state.pairs[&other] >= start + Duration::from_secs(3600));
+        state.pairs.insert(key.clone(), Instant::now());
+        state.generation
+    };
+    Policy::expire(&p);
+    {
+        let mut state = p.lock().unwrap();
+        assert_eq!(state.generation, generation);
+        assert!(state.pairs[&key] >= start + Duration::from_secs(86400));
+        for t in state.pairs.values_mut() {
+            *t = Instant::now()
+        }
+    }
+    Policy::expire(&p);
+    let state = p.lock().unwrap();
+    assert!(state.pairs.is_empty());
+    assert_eq!(state.generation, generation + 2);
+    responder.join().unwrap()
+}
+#[test]
+fn verified_authority_follows_only_its_alias() {
+    let s = socket();
+    let p = policy(vec![s.local_addr().unwrap()]);
+    let worker = thread::spawn(move || {
+        respond(
+            &s,
+            TYPE::AAAA,
+            vec![
+                address("other.test", "2001:db8::99", 9999),
+                address("cdn.test", "2001:db8::1", 9000),
+                ResourceRecord::new(
+                    Name::new(HOST).unwrap(),
+                    CLASS::IN,
+                    5000,
+                    RData::CNAME(CNAME(Name::new("cdn.test").unwrap())),
+                ),
+            ],
+        );
+    });
+    let start = Instant::now();
+    let addr = "[2001:db8::1]:443".parse().unwrap();
+    Policy::verify(&p, HOST, addr).unwrap();
+    worker.join().unwrap();
+    let state = p.lock().unwrap();
+    assert_eq!(state.pairs.len(), 1);
+    let until = state.pairs[&(HOST.into(), "2001:db8::1".parse().unwrap())];
+    assert!(
+        until >= start + Duration::from_secs(5000)
+            && until <= Instant::now() + Duration::from_secs(5000)
+    );
+}
+#[test]
+fn truncated_udp_falls_back_to_tcp() {
+    let udp = socket();
+    let addr = udp.local_addr().unwrap();
+    let tcp = TcpListener::bind(addr).unwrap();
+    let p = policy(vec![addr]);
+    let worker = thread::spawn(move || {
+        let mut b = [0; 512];
+        let (n, peer) = udp.recv_from(&mut b).unwrap();
+        let mut r = Packet::parse(&b[..n]).unwrap().into_reply();
+        r.set_flags(PacketFlag::TRUNCATION);
+        udp.send_to(&r.build_bytes_vec().unwrap(), peer).unwrap();
+        let (mut stream, _) = tcp.accept().unwrap();
+        let mut len = [0; 2];
+        stream.read_exact(&mut len).unwrap();
+        let mut query = vec![0; u16::from_be_bytes(len) as usize];
+        stream.read_exact(&mut query).unwrap();
+        assert_eq!(query, b[..n]);
+        r.remove_flags(PacketFlag::TRUNCATION);
+        for i in 1..=40 {
+            r.answers.push(address(HOST, &format!("192.0.2.{i}"), 123))
+        }
+        let data = r.build_bytes_vec_compressed().unwrap();
+        stream
+            .write_all(&(data.len() as u16).to_be_bytes())
+            .unwrap();
+        stream.write_all(&data).unwrap();
+    });
+    let reply = wire::dns(&p, &request(TYPE::A), true).unwrap();
+    let reply = Packet::parse(&reply).unwrap();
+    assert_eq!(reply.answers.len(), 40);
+    assert!(reply.answers.iter().all(|r| r.ttl == 123));
+    worker.join().unwrap()
+}
+#[test]
+fn mismatched_question_cannot_authorize_and_nxdomain_is_preserved() {
+    let a = socket();
+    let b = socket();
+    let p = policy(vec![a.local_addr().unwrap(), b.local_addr().unwrap()]);
+    let worker = thread::spawn(move || {
+        for s in [&a, &b] {
+            let mut buf = [0; 512];
+            let (n, peer) = s.recv_from(&mut buf).unwrap();
+            let mut r = Packet::parse(&buf[..n]).unwrap().into_reply();
+            if s.local_addr().unwrap() == a.local_addr().unwrap() {
+                r.questions[0].qname = Name::new("other.test").unwrap();
+                r.answers.push(address(HOST, IP, 7200));
+            } else {
+                *r.rcode_mut() = RCODE::NameError;
+            }
+            s.send_to(&r.build_bytes_vec().unwrap(), peer).unwrap();
+        }
+    });
+    let reply = wire::dns(&p, &request(TYPE::A), false).unwrap();
+    assert_eq!(Packet::parse(&reply).unwrap().rcode(), RCODE::NameError);
+    assert!(p.lock().unwrap().pairs.is_empty());
+    worker.join().unwrap();
+}
+
+#[test]
+fn late_expiry_failure_cannot_remove_a_fresh_pair() {
+    let socket = socket();
+    let shared = policy(vec![socket.local_addr().unwrap()]);
+    let key = (HOST.to_owned(), IP.parse().unwrap());
+    shared
+        .lock()
+        .unwrap()
+        .pairs
+        .insert(key.clone(), Instant::now());
+    let worker = shared.clone();
+    let expiry = thread::spawn(move || Policy::expire(&worker));
+    let mut buf = [0; 512];
+    let (n, peer) = socket.recv_from(&mut buf).unwrap();
+    // Hold back the refresh response until the guest's newer lookup completes.
+    let p = shared.clone();
+    let guest = thread::spawn(move || Policy::resolve(&p, HOST, TYPE::A).unwrap());
+    respond(&socket, TYPE::A, vec![address(HOST, IP, 7200)]);
+    guest.join().unwrap();
+    let mut failed = Packet::parse(&buf[..n]).unwrap().into_reply();
+    *failed.rcode_mut() = RCODE::ServerFailure;
+    socket
+        .send_to(&failed.build_bytes_vec().unwrap(), peer)
+        .unwrap();
+    expiry.join().unwrap();
+    let state = shared.lock().unwrap();
+    assert_eq!(state.generation, 0);
+    assert!(state.pairs[&key] > Instant::now() + Duration::from_secs(7100));
+}
