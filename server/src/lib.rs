@@ -1,5 +1,5 @@
 //! Broker API and transfer helpers shared with the CLI.
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result};
 use clap::{Args, Subcommand, ValueEnum};
 pub use pasiv_guest::*;
 pub mod api;
@@ -380,15 +380,27 @@ pub fn sockets() -> PathBuf {
         .unwrap_or("/run/pasiv".into())
 }
 pub fn run(c: &mut Command) -> Result<String> {
-    let o = c.output()?;
-    ensure!(
-        o.status.success(),
-        "{:?}: {}",
-        c.get_program(),
-        String::from_utf8_lossy(&o.stderr)
-    );
+    let program = c.get_program().to_string_lossy().into_owned();
+    let o = c.output().with_context(|| format!("running {program}"))?;
+    check_output(&program, &o)?;
     Ok(String::from_utf8_lossy(&o.stdout).trim().to_string())
 }
+// Never include argv, environment or stdout. They can contain credentials.
+pub fn check_output(program: &str, output: &std::process::Output) -> Result<()> {
+    if output.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let detail = stderr.trim();
+    let mut error = anyhow::Error::msg(output.status);
+    if !detail.is_empty() {
+        error = error.context(format!("{program} failed: {detail}"));
+    } else {
+        error = error.context(format!("{program} failed"));
+    }
+    Err(error)
+}
+
 pub fn random(n: usize) -> Result<String> {
     let mut b = vec![0; n];
     File::open("/dev/urandom")?.read_exact(&mut b)?;

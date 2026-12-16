@@ -36,6 +36,10 @@ pub(super) fn open(session: Session) -> Result<UnixStream> {
     Ok(stream)
 }
 
+fn report(tag: &'static str, e: &anyhow::Error) {
+    eprintln!("pasivd: operation={tag} {}", diagnostic(e));
+}
+
 fn json(status: StatusCode, value: Value) -> Response<Body> {
     let body = Full::new(Bytes::from(value.to_string()))
         .map_err(|never| match never {})
@@ -80,6 +84,7 @@ async fn websocket(
         ),
     )
     .await;
+    let mut decoded = false;
     let start = async {
         let msg = tokio::time::timeout(Duration::from_secs(30), ws.next())
             .await?
@@ -88,14 +93,20 @@ async fn websocket(
             msg.is_text() && msg.len() <= api::LIMIT,
             "expected JSON parameters"
         );
-        q.op = api::decode("WS", &path, serde_json::from_slice(&msg.into_data())?)?;
+        let tag;
+        (q.op, tag) = api::decode("WS", &path, serde_json::from_slice(&msg.into_data())?)?;
+        decoded = true;
         let session = if matches!(q.op, Op::Tunnel { .. }) {
             transport::Session::Tunnel
         } else {
             transport::Session::Guest
         };
         let (tx, rx) = oneshot::channel();
-        let task = tokio::task::spawn_blocking(move || server.handle(q, local, Some(tx)));
+        let task = tokio::task::spawn_blocking(move || {
+            server
+                .handle(q, local, Some(tx))
+                .inspect_err(|e| report(tag, e))
+        });
         match rx.await {
             Ok(peer) => Ok((peer, session)),
             Err(_) => {
@@ -111,7 +122,10 @@ async fn websocket(
             transport::bridge(ws, peer, session).await
         }
         Err(e) => {
-            ws.send(Message::text(json!({"error":e.to_string()}).to_string()))
+            if !decoded {
+                report("WebSocket parameters", &e);
+            }
+            ws.send(Message::text(json!({"error":format!("{e:#}")}).to_string()))
                 .await?;
             ws.close(None).await?;
             Ok(())
@@ -123,6 +137,7 @@ async fn dispatch(
     server: Arc<Server>,
     local: bool,
     mut req: HttpRequest<Incoming>,
+    tag: &mut &'static str,
 ) -> Result<Response<Body>> {
     let headers = req.headers();
     let header = |name: &str| -> Result<Option<&str>> {
@@ -163,7 +178,7 @@ async fn dispatch(
         let upgrade = hyper::upgrade::on(&mut req);
         tokio::spawn(async move {
             if let Err(e) = websocket(server, local, q, path, upgrade).await {
-                eprintln!("pasivd: WebSocket: {e:#}");
+                report("WebSocket", &e);
             }
         });
         return Ok(Response::builder()
@@ -218,7 +233,7 @@ async fn dispatch(
             .context("expected JSON object")?
             .insert("follow".into(), json!(follow));
     }
-    q.op = api::decode(method.as_str(), &path, params)?;
+    (q.op, *tag) = api::decode(method.as_str(), &path, params)?;
     match server.handle(q, local, None)? {
         Reply::Json(v) => Ok(json(StatusCode::OK, v)),
         Reply::Audit(stream, pcap) => {
@@ -242,7 +257,7 @@ async fn dispatch(
             let (writer, reader) = transport::pair()?;
             thread::Builder::new().spawn(move || {
                 if let Err(e) = export.send(&writer) {
-                    eprintln!("pasivd: export: {e}");
+                    report("Export", &e);
                 }
             })?;
             let stream = tokio_util::io::ReaderStream::new(reader).map(|r| r.map(Frame::data));
@@ -264,17 +279,23 @@ pub(super) async fn serve(server: Arc<Server>, socket: Arc<Socket>, local: bool)
     let service = service_fn(move |req| {
         let server = server.clone();
         async move {
-            let res = dispatch(server, local, req).await.unwrap_or_else(|e| {
-                eprintln!("pasiv: {e:#}");
-                let message = e.to_string();
-                let status = match message.as_str() {
-                    "authentication required" | "invalid OIDC token" => StatusCode::UNAUTHORIZED,
-                    DENIED | "unknown API route" => StatusCode::NOT_FOUND,
-                    "human membership required" => StatusCode::FORBIDDEN,
-                    _ => StatusCode::BAD_REQUEST,
-                };
-                json(status, json!({"error":message}))
-            });
+            let mut tag = "HTTP";
+            let res = dispatch(server, local, req, &mut tag)
+                .await
+                .unwrap_or_else(|e| {
+                    report(tag, &e);
+                    let message = format!("{e:#}");
+                    let status = match message.as_str() {
+                        "authentication required" | "invalid OIDC token" => {
+                            StatusCode::UNAUTHORIZED
+                        }
+                        DENIED | "unknown API route" => StatusCode::NOT_FOUND,
+                        "human membership required" => StatusCode::FORBIDDEN,
+                        _ if e.is::<UnitFailure>() => StatusCode::INTERNAL_SERVER_ERROR,
+                        _ => StatusCode::BAD_REQUEST,
+                    };
+                    json(status, json!({"error":message}))
+                });
             Ok::<_, std::convert::Infallible>(res)
         }
     });

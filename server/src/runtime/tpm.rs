@@ -53,13 +53,7 @@ pub(super) fn start(v: &Vm) -> Result<()> {
     ensure!(file.metadata()?.is_file(), "invalid TPM state");
 
     let mut cmd = Command::new("systemd-run");
-    cmd.args([
-        "--quiet",
-        "--collect",
-        "--service-type=exec",
-        "--unit",
-        &unit(v),
-    ]);
+    cmd.args(["--collect", "--service-type=exec", "--unit", &unit(v)]);
     for prop in [
         "DynamicUser=yes",
         "PrivatePIDs=yes",
@@ -112,7 +106,7 @@ pub(super) fn start(v: &Vm) -> Result<()> {
         "--tpmstate",
         "backend-uri=file:///state,mode=0600,lock",
     ]);
-    run(&mut cmd)?;
+    start_unit(&mut cmd, &unit(v), "starting software TPM")?;
     // swtpm opens state on the first INIT from Cloud Hypervisor. Assign
     // this boot's dynamic UID before the VMM can connect.
     let uid = verify(v)?;

@@ -181,7 +181,8 @@ pub fn request(mut q: Request) -> Result<()> {
         std::process::exit(interactive(stream, tty, detachable)?);
     }
     if let Op::Export { path, .. } = q.op {
-        return export(&mut response.stream()?, &path);
+        return export(&mut response.stream()?, &path)
+            .with_context(|| format!("exporting to {}", path.display()));
     }
     if let Op::List { filter, json } = q.op {
         return list(response.json()?, filter, json);

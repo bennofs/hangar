@@ -180,10 +180,12 @@ fn request(url: &str, fields: &[(&str, &str)], timeout: u64) -> Result<Value> {
         .args(["--", url])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .spawn()?;
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("starting curl for OAuth request")?;
     let sent = child.stdin.take().unwrap().write_all(input.as_bytes());
     let out = child.wait_with_output()?;
-    ensure!(out.status.success(), "OAuth request failed");
+    check_output("curl", &out).context("OAuth request failed")?;
     sent?;
     serde_json::from_slice(&out.stdout).context("invalid OAuth response")
 }

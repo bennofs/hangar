@@ -94,7 +94,8 @@ fn trim(path: &str) -> Result<()> {
         .output()?;
     ensure!(
         output.status.success(),
-        "fstrim {path}: {}",
+        "fstrim {path} failed ({}): {}",
+        output.status,
         String::from_utf8_lossy(&output.stderr)
     );
     Ok(())
@@ -137,7 +138,8 @@ fn ip_command(args: &str) -> Result<String> {
         .output()?;
     ensure!(
         output.status.success(),
-        "ip {args}: {}",
+        "ip {args} failed ({}): {}",
+        output.status,
         String::from_utf8_lossy(&output.stderr)
     );
     Ok(String::from_utf8(output.stdout)?)
@@ -416,7 +418,7 @@ fn launch(
             .stderr(Stdio::piped());
     }
     let tty = job.tty;
-    let mut child = cmd.spawn()?;
+    let mut child = cmd.spawn().context("starting guest workload")?;
     drop(cmd);
     let pid = Pid::from_child(&child);
     let mut pumps = vec![];
@@ -654,7 +656,7 @@ fn main() -> Result<()> {
             if let Ok(peer) = s.try_clone()
                 && let Err(e) = serve(peer, &defaults)
             {
-                let _ = send(&s, &Frame::Error(e.to_string().into_bytes()));
+                let _ = send(&s, &Frame::Error(format!("{e:#}").into_bytes()));
                 let _ = send(&s, &Frame::Exit(127));
             }
             let _ = s.shutdown(std::net::Shutdown::Both);

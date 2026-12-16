@@ -16,8 +16,9 @@ use tappers::{Interface, Tap, Tun};
 
 pub fn serve(slot: u32, ip: PathBuf, relai: PathBuf) -> Result<()> {
     let [guest, gateway, ..] = slot_addresses(slot);
-    let tap = Tap::new_named(Interface::new("relai0")?)?;
-    let mut tun = Tun::new_named(Interface::new("inject0")?)?;
+    let tap = Tap::new_named(Interface::new("relai0")?).context("creating Relai TAP relai0")?;
+    let mut tun =
+        Tun::new_named(Interface::new("inject0")?).context("creating injection TUN inject0")?;
     tun.set_nonblocking(true)?;
     run(Command::new(&ip).args(["link", "set", "relai0", "master", "br0", "up"]))?;
     run(Command::new(&ip).args(["link", "set", "inject0", "up"]))?;
@@ -59,17 +60,19 @@ pub fn serve(slot: u32, ip: PathBuf, relai: PathBuf) -> Result<()> {
             "--ready-fd",
         ])
         .arg(signal.as_raw_fd().to_string())
+        .env("PASIV_MANAGED_RELAI", "1")
         .stdin(tap.as_fd().try_clone_to_owned()?)
         .stdout(OwnedFd::from(inbound))
-        .spawn()?;
+        .spawn()
+        .context("starting Relai packet processor")?;
     drop(signal);
     drop(tap);
     let pid = pidfd_open(Pid::from_child(&child), PidfdFlags::empty())?;
     let mut byte = [0];
-    ensure!(
-        ready.read(&mut byte)? == 1 && byte == *b"1",
-        "Relai failed to start"
-    );
+    if ready.read(&mut byte)? == 0 {
+        bail!("Relai exited before readiness: {}", child.wait()?);
+    }
+    ensure!(byte == *b"1", "invalid Relai readiness signal");
     drop(ready);
     UnixDatagram::unbound()?.send_to(
         b"READY=1",

@@ -314,7 +314,7 @@ impl Server {
         if next.instances.len() > db.current.instances.len() {
             File::open(root())?.sync_all()?;
         }
-        let published = db.commit(next)?;
+        let published = db.commit(next).context("committing catalog transaction")?;
         Ok((value, published))
     }
     fn read<T>(&self, f: impl FnOnce(&Catalog) -> Result<T>) -> Result<T> {
@@ -325,7 +325,7 @@ struct Stage(PathBuf, bool);
 impl Stage {
     fn new() -> Result<Self> {
         let path = root().join(random(12)?);
-        fs::create_dir(&path)?;
+        fs::create_dir(&path).context("creating instance directory")?;
         Ok(Self(path, false))
     }
     fn id(&self) -> String {
@@ -557,7 +557,8 @@ impl Server {
                 published.finish()?;
             }
             Err(e) => {
-                apply(&current.current)?;
+                apply(&current.current)
+                    .with_context(|| format!("network rollback failed after {e:#}"))?;
                 return Err(e);
             }
         }
@@ -756,7 +757,7 @@ impl Server {
                     tunnel::tcp(r, socket.into())
                 };
                 if let Err(e) = result {
-                    eprintln!("pasivd: tunnel: {e}");
+                    eprintln!("pasivd: tunnel: {}", diagnostic(&e));
                 }
                 return Ok(Reply::Done);
             }
@@ -885,7 +886,7 @@ impl Server {
                         !running && valid_size(*size) && *size <= file.metadata()?.len(),
                         "invalid stopped disk size"
                     );
-                    file.set_len(*size)?;
+                    file.set_len(*size).context("setting disk capacity")?;
                     file.sync_all()?;
                 }
                 if let Some(label) = digest {
@@ -943,7 +944,7 @@ impl Server {
         let d = Stage::new()?;
         let memory = (v.resume || v.running && !v.uefi) && !fresh;
         if v.running {
-            runtime::snapshot(&v, &d.0, memory)?;
+            runtime::snapshot(&v, &d.0, memory).context("capturing VM snapshot")?;
         } else {
             ensure!(v.attached.is_none(), "detach secondary disk before copying");
             self.read(|c| c.free(&v.id))?;
@@ -975,8 +976,8 @@ impl Server {
         // Keep the source locked until its disk is cloned and any RAM restored.
         let state_guard = match &source {
             Source::Blank(size) => {
-                let file = File::create_new(&disk)?;
-                file.set_len(*size)?;
+                let file = File::create_new(&disk).context("creating blank VM disk")?;
+                file.set_len(*size).context("setting disk capacity")?;
                 file.sync_all()?;
                 None
             }
@@ -1069,7 +1070,7 @@ impl Server {
             runtime::boot(v, state, |v| {
                 let mut networks = self.networks.lock().unwrap();
                 let scope_relai = self.read(|c| Ok(c.scopes[&v.scope].relai))?;
-                network::tap(v, scope_relai)?;
+                network::tap(v, scope_relai).context("configuring VM networking")?;
                 networks.insert(v.id.clone(), v.clone());
                 Ok(())
             })?;
@@ -1077,9 +1078,10 @@ impl Server {
             let mut io = None;
             if state.is_none() && !v.uefi {
                 if v.job.init {
-                    runtime::guest(v, Guest::Systemd)?;
+                    runtime::guest(v, Guest::Systemd).context("checking guest systemd")?;
                 } else if detach {
-                    runtime::guest(v, Guest::Launch(v.job.clone()))?;
+                    runtime::guest(v, Guest::Launch(v.job.clone()))
+                        .context("launching detached workload")?;
                 } else {
                     io = Some(runtime::stream(v, &Guest::Foreground(v.job.clone()))?)
                 }
@@ -1098,10 +1100,19 @@ impl Server {
             })?;
             Ok(io)
         })();
-        if result.is_err() {
-            self.stop_runtime(v)?;
+        if let Err(e) = &result {
+            eprintln!(
+                "pasivd: VM={} backend={} cpus={} memory_mib={} startup: {}",
+                v.id,
+                v.backend.exe(),
+                v.cpus,
+                v.memory,
+                diagnostic(e)
+            );
+            self.stop_runtime(v)
+                .with_context(|| format!("cleanup failed after startup error: {e:#}"))?;
         }
-        result
+        result.with_context(|| format!("starting {} VM {}", v.backend.exe(), v.id))
     }
     fn stop_runtime(&self, v: &Vm) -> Result<()> {
         let mut networks = self.networks.lock().unwrap();
@@ -1188,24 +1199,33 @@ pub fn serve(addresses: Vec<std::net::SocketAddr>) -> Result<()> {
         listeners.push((socket, false));
     }
     for address in addresses {
-        listeners.push((std::net::TcpListener::bind(address)?.into(), false));
+        listeners.push((
+            std::net::TcpListener::bind(address)
+                .with_context(|| format!("binding API listener at {address}"))?
+                .into(),
+            false,
+        ));
     }
     // The broker never reads stdin. Reuse fd 0 before starting threads so
     // we can still reject a client if the soft descriptor limit drops to 3.
     nix::unistd::close(libc::STDIN_FILENO)?;
     let reserve = Arc::new(Mutex::new(Some(File::open("/dev/null")?)));
     ensure!(
-        kvm_ioctls::Kvm::new()?.get_api_version() == 12,
+        kvm_ioctls::Kvm::new()
+            .context("opening /dev/kvm")?
+            .get_api_version()
+            == 12,
         "KVM required"
     );
     #[cfg(feature = "fault-injection")]
     crate::faults::ready()?;
-    fs::create_dir_all(root())?;
+    fs::create_dir_all(root()).context("creating Pasiv store")?;
     fs::set_permissions(root(), fs::Permissions::from_mode(0o700))?;
     let lock = File::create(root().join("lock"))?;
-    lock.try_lock()?;
-    let ca_cert = network::prepare_ca()?.into();
-    let mut store = Store::open(&root())?;
+    lock.try_lock()
+        .context("locking Pasiv store (is another broker running?)")?;
+    let ca_cert = network::prepare_ca().context("preparing Relai CA")?.into();
+    let mut store = Store::open(&root()).context("opening Pasiv catalog")?;
     let mut db = store.current.clone();
     let mut changed = false;
     let mut identities = BTreeSet::new();
@@ -1214,7 +1234,7 @@ pub fn serve(addresses: Vec<std::net::SocketAddr>) -> Result<()> {
             match runtime::recover(v) {
                 Ok(()) if identities.insert(v.uid) => continue,
                 Ok(()) => eprintln!("pasiv: duplicate VMM identity for {}", v.id),
-                Err(e) => eprintln!("pasiv: cannot recover {}: {e:#}", v.id),
+                Err(e) => eprintln!("pasivd: cannot recover {}: {}", v.id, diagnostic(&e)),
             }
         }
         runtime::stop(v)?;
@@ -1299,7 +1319,7 @@ pub fn serve(addresses: Vec<std::net::SocketAddr>) -> Result<()> {
                 let handle = handle.clone();
                 if let Err(e) = thread::Builder::new().spawn(move || {
                     if let Err(e) = handle.block_on(http::serve(server, conn, local)) {
-                        eprintln!("pasiv: {e:#}");
+                        eprintln!("pasivd: connection: {}", diagnostic(&e));
                     }
                 }) {
                     reject(&s, &e);
@@ -1309,7 +1329,7 @@ pub fn serve(addresses: Vec<std::net::SocketAddr>) -> Result<()> {
     }
     loop {
         if let Err(e) = server.monitor() {
-            eprintln!("pasiv: monitoring VMM exits: {e:#}");
+            eprintln!("pasivd: monitoring VMM exits: {}", diagnostic(&e));
             thread::sleep(Duration::from_secs(1));
         }
     }

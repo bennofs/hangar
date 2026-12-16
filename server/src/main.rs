@@ -27,6 +27,51 @@ macro_rules! checkpoint {
     };
 }
 
+// Only log static context and typed system diagnostics. Arbitrary error
+// messages can contain policy source, guest data or request parameters.
+fn diagnostic(error: &anyhow::Error) -> String {
+    let stage = error
+        .downcast_ref::<&'static str>()
+        .copied()
+        .unwrap_or("operation failed");
+    if let Some(status) = error.downcast_ref::<std::process::ExitStatus>() {
+        format!("{stage} ({status})")
+    } else if let Some(code) = error
+        .downcast_ref::<std::io::Error>()
+        .and_then(|e| e.raw_os_error())
+    {
+        format!("{stage} ({})", std::io::Error::from_raw_os_error(code))
+    } else if let Some(code) = error.downcast_ref::<hyper::StatusCode>() {
+        format!("{stage} (HTTP {code})")
+    } else if let Some(errno) = error.downcast_ref::<rustix::io::Errno>() {
+        format!("{stage} ({errno})")
+    } else if let Some(e) = error.downcast_ref::<rusqlite::Error>() {
+        format!("{stage} (SQLite {:?})", e.sqlite_error_code())
+    } else if let Some(e) = error.downcast_ref::<serde_json::Error>() {
+        format!("{stage} (JSON line {} column {})", e.line(), e.column())
+    } else {
+        stage.to_owned()
+    }
+}
+
+#[derive(Debug)]
+struct UnitFailure(String);
+
+impl std::fmt::Display for UnitFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "unit {0} (see journalctl -b -u {0})", self.0)
+    }
+}
+
+// Units are derived exclusively from broker-generated instance IDs.
+fn start_unit(cmd: &mut Command, unit: &str, role: &'static str) -> Result<()> {
+    run(cmd).context(role).map_err(|e| {
+        eprintln!("pasivd: unit={unit} {}", diagnostic(&e));
+        e.context(UnitFailure(unit.to_owned()))
+    })?;
+    Ok(())
+}
+
 mod auth;
 mod catalog;
 mod metrics;
@@ -120,5 +165,41 @@ fn main() -> Result<()> {
         None => service::serve(daemon.listen),
         Some(Worker::Router { slot }) => network::advertisements::serve(slot),
         Some(Worker::Relai { slot, ip, relai }) => network::relai::serve(slot, ip, relai),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn silent_unit_failure_identifies_the_unit_and_its_journal() {
+        let e = start_unit(
+            &mut Command::new("false"),
+            "pasiv-test.service",
+            "starting Relai",
+        )
+        .unwrap_err();
+        assert!(e.is::<UnitFailure>());
+        let message = format!("{e:#}");
+        assert!(message.contains("journalctl -b -u pasiv-test.service"));
+        assert!(message.contains("starting Relai: false failed: exit status: 1"));
+    }
+
+    #[test]
+    fn command_failure_keeps_status_and_separates_private_details() {
+        for script in ["exit 42", "echo private-policy >&2; exit 42"] {
+            let error = run(Command::new("sh").args(["-c", script, "private-argument"]))
+                .context("checking policy")
+                .unwrap_err();
+            let reply = format!("{error:#}");
+            assert!(reply.contains("sh failed") && reply.contains("exit status: 42"));
+            assert!(!reply.contains("private-argument"));
+            assert_eq!(reply.contains("private-policy"), script.contains("echo"));
+            assert_eq!(diagnostic(&error), "checking policy (exit status: 42)");
+        }
+        let error = run(&mut Command::new("/nonexistent/pasiv-helper")).unwrap_err();
+        assert!(format!("{error:#}").contains("/nonexistent/pasiv-helper"));
+        assert!(diagnostic(&error).contains("os error 2"));
     }
 }

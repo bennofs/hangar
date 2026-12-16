@@ -5,7 +5,7 @@ pub mod advertisements;
 pub mod relai;
 use std::process::Stdio;
 fn ip(args: &[&str]) -> Result<()> {
-    run(Command::new("ip").args(args))?;
+    run(Command::new("ip").args(args)).with_context(|| format!("ip {}", args.join(" ")))?;
     Ok(())
 }
 // The namespace route points to tap0 for direct routing or to the private
@@ -173,10 +173,15 @@ fn apply(ns: Option<&str>, rules: &str) -> Result<()> {
     } else {
         Command::new("nft")
     };
-    let mut child = cmd.args(["-f", "-"]).stdin(Stdio::piped()).spawn()?;
-    child.stdin.take().unwrap().write_all(rules.as_bytes())?;
-    ensure!(child.wait()?.success(), "network policy failed");
-    Ok(())
+    let mut child = cmd
+        .args(["-f", "-"])
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("starting nft")?;
+    let write = child.stdin.take().unwrap().write_all(rules.as_bytes());
+    check_output("nft", &child.wait_with_output()?).context("applying network policy")?;
+    write.context("writing nft rules")
 }
 pub fn tap(v: &Vm, scope_relai: bool) -> Result<()> {
     ip(&[
@@ -197,7 +202,6 @@ pub fn tap(v: &Vm, scope_relai: bool) -> Result<()> {
 fn advertise(v: &Vm) -> Result<()> {
     let mut cmd = Command::new("systemd-run");
     cmd.args([
-        "--quiet",
         "--collect",
         "--service-type=notify",
         &format!("--unit=pasiv-dhcp-{}", v.id),
@@ -215,7 +219,11 @@ fn advertise(v: &Vm) -> Result<()> {
     .arg(env::current_exe()?)
     .arg("router")
     .arg(v.slot.to_string());
-    run(&mut cmd)?;
+    start_unit(
+        &mut cmd,
+        &format!("pasiv-dhcp-{}.service", v.id),
+        "starting DHCP router",
+    )?;
     Ok(())
 }
 
@@ -296,14 +304,12 @@ fn check(file: &str, text: &str) -> Result<Value> {
         .stdout(Stdio::piped())
         .stdin(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()?;
-    child.stdin.take().unwrap().write_all(text.as_bytes())?;
+        .spawn()
+        .context("starting Relai configuration check")?;
+    let write = child.stdin.take().unwrap().write_all(text.as_bytes());
     let result = child.wait_with_output()?;
-    ensure!(
-        result.status.success(),
-        "invalid Relai configuration: {}",
-        String::from_utf8_lossy(&result.stderr)
-    );
+    check_output("relai check", &result).context("invalid Relai configuration")?;
+    write.context("writing Relai configuration")?;
     Ok(serde_json::from_slice(&result.stdout)?)
 }
 
@@ -316,10 +322,16 @@ pub fn audit(v: &Vm, kind: u8, follow: bool) -> Result<UnixStream> {
 }
 
 fn active(unit: &str) -> Result<bool> {
-    Ok(Command::new("systemctl")
+    let output = Command::new("systemctl")
         .args(["is-active", "--quiet", unit])
-        .status()?
-        .success())
+        .output()
+        .context("checking systemd unit state")?;
+    // systemctl reports inactive and unknown units with codes 3 and 4.
+    if matches!(output.status.code(), Some(3 | 4)) {
+        return Ok(false);
+    }
+    check_output("systemctl is-active", &output).with_context(|| format!("checking {unit}"))?;
+    Ok(true)
 }
 
 fn replace(dir: &Path, name: &str, contents: &str) -> Result<()> {
@@ -421,8 +433,7 @@ pub fn configure(v: &Vm, scope_relai: bool) -> Result<()> {
         let scope = scope_dir(&v.scope);
         fs::create_dir_all(&scope)?;
         fs::write(dir.join("resolv.conf"), "nameserver 1.1.1.1\n")?;
-        run(Command::new("systemd-run").args([
-            "--quiet",
+        start_unit(Command::new("systemd-run").args([
             "--collect",
             "--service-type=notify",
             &format!("--unit={unit}"),
@@ -451,7 +462,7 @@ pub fn configure(v: &Vm, scope_relai: bool) -> Result<()> {
             &v.slot.to_string(),
             &env::var("PASIV_IP")?,
             &env::var("PASIV_RELAI")?,
-        ]))?;
+        ]), &unit, "starting Relai")?;
     } else {
         if running {
             run(Command::new("systemctl").args(["stop", &unit]))?;

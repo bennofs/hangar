@@ -143,7 +143,7 @@ pub fn run_import(q: Request) -> Result<()> {
     } else if client_pull {
         Some(local_pull(&source)?)
     } else {
-        let file = File::open(&source)?;
+        let file = File::open(&source).with_context(|| format!("opening import file {source}"))?;
         ensure!(file.metadata()?.is_file(), "expected a local file");
         Some(file)
     };
@@ -211,7 +211,8 @@ pub fn run_import(q: Request) -> Result<()> {
             }
             builder.exec(&["unpack"], io::empty())?
         };
-        let report: Value = serde_json::from_slice(&data)?;
+        let report: Value =
+            serde_json::from_slice(&data).context("decoding guest import report")?;
         let hash = report["digest"].as_str().context("missing digest")?;
         ensure!(
             digest.as_deref().is_none_or(|d| d == hash),

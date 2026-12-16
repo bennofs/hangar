@@ -118,9 +118,12 @@ pub fn call(q: &Request) -> Result<Reply> {
             } else {
                 "local"
             };
-            let socket = tokio::net::UnixStream::connect(sockets().join(endpoint))
+            let path = sockets().join(endpoint);
+            let socket = tokio::net::UnixStream::connect(&path)
                 .await
-                .context("cannot connect to pasiv service")?;
+                .with_context(|| {
+                    format!("cannot connect to pasiv service at {}", path.display())
+                })?;
             exchange(socket, q, &Uri::from_static("http://localhost")).await
         }
     })

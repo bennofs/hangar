@@ -1,7 +1,7 @@
 //! Shared HTTP routes. The operation tag selects a route locally and never
 //! comes from a request body. Path parameters are authoritative.
 use crate::*;
-use anyhow::{Context, bail};
+use anyhow::{Context, bail, ensure};
 use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use serde_json::{Value, json};
 
@@ -90,7 +90,7 @@ pub fn encode(op: &Op) -> Result<(&'static str, String, Value)> {
     Ok((method, path, body))
 }
 
-pub fn decode(method: &str, path: &str, mut body: Value) -> Result<Op> {
+pub fn decode(method: &str, path: &str, mut body: Value) -> Result<(Op, &'static str)> {
     let fields = body.as_object_mut().context("expected JSON object")?;
     for &(verb, template, tag) in ROUTES {
         if method != verb {
@@ -135,7 +135,7 @@ pub fn decode(method: &str, path: &str, mut body: Value) -> Result<Op> {
             interactive(&op) == (method == "WS"),
             "foreground runs require WebSocket /v1/runs"
         );
-        return Ok(op);
+        return Ok((op, tag));
     }
     bail!("unknown API route")
 }
@@ -161,18 +161,18 @@ mod tests {
             if tag == "Copy" {
                 fields["from"] = json!("source");
             }
-            let op = decode(method, &path, fields).unwrap_or_else(|e| panic!("{tag}: {e}"));
+            let (op, _) = decode(method, &path, fields).unwrap_or_else(|e| panic!("{tag}: {e}"));
             let (verb, url, params) = encode(&op).unwrap();
             assert_eq!((verb, &url), (method, &path), "{tag}");
             assert!(params.get("kind").is_none() && params.get("action").is_none());
-            let decoded = decode(verb, &url, params).unwrap();
+            let (decoded, _) = decode(verb, &url, params).unwrap();
             assert_eq!(json!(op), json!(decoded));
         }
     }
 
     #[test]
     fn path_and_method_control_operation_and_target() {
-        let op = decode(
+        let (op, _) = decode(
             "GET",
             "/v1/instances/first",
             json!({"kind":"Delete","vm":"second"}),

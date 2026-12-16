@@ -14,7 +14,8 @@ pub fn clone_file(src: &Path, dst: &Path, mode: u32) -> Result<()> {
         .open(src)?;
     ensure!(input.metadata()?.is_file(), "expected regular file");
     let output = File::create_new(dst)?;
-    rustix::fs::ioctl_ficlone(&output, &input)?;
+    rustix::fs::ioctl_ficlone(&output, &input)
+        .context("cloning disk or snapshot (store requires reflink support)")?;
     output.set_permissions(fs::Permissions::from_mode(mode))?;
     output.sync_all()?;
     Ok(())
@@ -23,7 +24,9 @@ fn pid(v: &Vm) -> Result<u32> {
     unit_pid(&v.unit())
 }
 fn unit_pid(unit: &str) -> Result<u32> {
-    Ok(run(Command::new("systemctl").args(["show", "--value", "-p", "MainPID", unit]))?.parse()?)
+    run(Command::new("systemctl").args(["show", "--value", "-p", "MainPID", unit]))
+        .and_then(|pid| Ok(pid.parse()?))
+        .with_context(|| format!("reading MainPID for {unit}"))
 }
 fn same(a: &Path, b: &Path) -> Result<bool> {
     let x = a.metadata()?;
@@ -110,7 +113,20 @@ fn socket(v: &Vm, name: &str) -> Result<UnixStream> {
     Ok(s)
 }
 pub fn api(v: &Vm, method: &str, path: &str, data: Value) -> Result<Value> {
-    let mut s = socket(v, "api")?;
+    vmm_request(v, method, path, data)
+        .inspect_err(|e| {
+            eprintln!(
+                "pasivd: VM={} {} {method} {path}: {}",
+                v.id,
+                v.backend.exe(),
+                diagnostic(e)
+            )
+        })
+        .with_context(|| format!("{} {method} {path}", v.backend.exe()))
+}
+
+fn vmm_request(v: &Vm, method: &str, path: &str, data: Value) -> Result<Value> {
+    let mut s = socket(v, "api").context("connecting to VMM API")?;
     let body = if data.is_null() {
         String::new()
     } else {
@@ -123,12 +139,16 @@ pub fn api(v: &Vm, method: &str, path: &str, data: Value) -> Result<Value> {
     )?;
     let mut r = BufReader::new(s);
     let mut line = String::new();
-    r.read_line(&mut line)
-        .with_context(|| format!("VM {} waiting for {method} {path} response", v.id))?;
-    let ok = line
+    ensure!(
+        r.read_line(&mut line).context("reading VMM status")? > 0,
+        "VMM closed the API socket before responding"
+    );
+    let code: hyper::StatusCode = line
         .split_whitespace()
         .nth(1)
-        .is_some_and(|s| s.starts_with('2'));
+        .context("missing VMM status")?
+        .parse()
+        .context("invalid VMM status")?;
     let mut len = 0;
     loop {
         line.clear();
@@ -143,7 +163,12 @@ pub fn api(v: &Vm, method: &str, path: &str, data: Value) -> Result<Value> {
     ensure!(len < 4 << 20, "oversized reply");
     let mut b = vec![0; len];
     r.read_exact(&mut b)?;
-    ensure!(ok, "{path}: {}", String::from_utf8_lossy(&b));
+    if !code.is_success() {
+        let detail = String::from_utf8_lossy(&b);
+        return Err(
+            anyhow::Error::msg(code).context(format!("VMM rejected request ({})", detail.trim()))
+        );
+    }
     Ok(if len == 0 {
         Value::Null
     } else {
@@ -151,7 +176,7 @@ pub fn api(v: &Vm, method: &str, path: &str, data: Value) -> Result<Value> {
     })
 }
 pub fn stream(v: &Vm, msg: &Guest) -> Result<UnixStream> {
-    let mut s = socket(v, "vsock")?;
+    let mut s = socket(v, "vsock").context("connecting to guest vsock")?;
     s.write_all(b"CONNECT 1024\n")?;
     let mut line = String::new();
     BufReader::new((&s).take(128))
@@ -174,7 +199,8 @@ pub fn guest(v: &Vm, msg: Guest) -> Result<String> {
             Frame::Data(b) => out.extend(b),
             Frame::Exit(0) => return Ok(String::from_utf8(out)?),
             Frame::Error(b) => bail!("guest: {}", String::from_utf8_lossy(&b)),
-            _ => bail!("guest request failed"),
+            Frame::Exit(code) => bail!("guest request exited with status {code}"),
+            _ => bail!("unexpected guest reply"),
         }
     }
 }
@@ -270,7 +296,8 @@ pub fn request_poweroff(v: &Vm, watch: &Watch) -> Result<Option<UnixStream>> {
 
 pub fn stop(v: &Vm) -> Result<()> {
     if pid(v)? != 0 {
-        run(Command::new("systemctl").args(["stop", &v.unit()]))?;
+        run(Command::new("systemctl").args(["stop", &v.unit()]))
+            .with_context(|| format!("stopping {}", v.unit()))?;
     }
     ensure!(pid(v)? == 0, "VMM still running");
     if v.windows {
@@ -313,17 +340,14 @@ pub fn boot(
     fs::create_dir(jail.join("save"))?;
     fs::set_permissions(jail.join("io"), fs::Permissions::from_mode(0o777))?;
     let mut cmd = Command::new("systemd-run");
-    cmd.args([
-        "--quiet",
-        "--collect",
-        "--service-type=exec",
-        "--unit",
-        &v.unit(),
-    ]);
+    cmd.args(["--collect", "--service-type=exec", "--unit", &v.unit()]);
     let mut property = |s: &str| {
         cmd.arg(format!("--property={s}"));
     };
     for s in [
+        // The guest controls the serial console.
+        "StandardOutput=null",
+        "StandardError=journal",
         "MountAPIVFS=yes",
         "PrivateDevices=yes",
         "PrivateIPC=yes",
@@ -410,8 +434,8 @@ pub fn boot(
             cmd.args(["--guest-reset-action", "exit-vmm"]);
         }
     }
-    network::prepare(v)?;
-    run(&mut cmd)?;
+    network::prepare(v).context("preparing VM network namespace")?;
+    start_unit(&mut cmd, &v.unit(), "starting VMM")?;
     for _ in 0..150 {
         if jail.join("io/api").exists() {
             break;
@@ -419,6 +443,12 @@ pub fn boot(
         thread::sleep(Duration::from_millis(10))
     }
     let main_pid = pid(v)?;
+    ensure!(
+        main_pid != 0 && jail.join("io/api").exists(),
+        "VMM {} (PID {main_pid}) did not provide its API socket within 1.5s. See journalctl -b -u {}",
+        v.backend.exe(),
+        v.unit()
+    );
     v.uid = fs::metadata(format!("/proc/{main_pid}"))?.uid();
     watch(v, main_pid)?;
     verify(v)?;
@@ -467,16 +497,23 @@ pub fn boot(
                 Guest::Identity(format!("p-{}", &v.id[..12]), network::addresses(v)),
             ) {
                 Ok(_) => break,
-                Err(e) if start.elapsed() > Duration::from_secs(10) => {
-                    return Err(e).with_context(|| {
+                Err(e) => {
+                    let watch = v.watch.as_ref().context("missing VMM watch")?;
+                    let reason = if watch.wait_exit(Duration::from_millis(25))? {
+                        "VMM exited before the guest agent was ready"
+                    } else if start.elapsed() >= Duration::from_secs(10) {
+                        "timed out setting guest identity"
+                    } else {
+                        continue;
+                    };
+                    return Err(e).context(reason).with_context(|| {
                         format!(
-                            "VM {} failed to set guest identity after {:?}",
-                            v.id,
-                            start.elapsed()
+                            "guest boot with {} MiB RAM (see journalctl -b -u {})",
+                            v.memory,
+                            v.unit()
                         )
                     });
                 }
-                _ => thread::sleep(Duration::from_millis(25)),
             }
         }
     }
