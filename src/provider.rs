@@ -47,8 +47,7 @@ pub struct Providers {
 }
 
 fn allowed(cfg: &Config, token: &str, udp: bool) -> bool {
-    cfg.rules
-        .iter()
+    cfg.rules()
         .any(|r| (r.protocol < Proto::Tcp) == udp && r.mode.hook_token() == Some(token))
 }
 impl Providers {

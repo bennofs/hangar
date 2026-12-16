@@ -115,19 +115,22 @@ class Process(unittest.TestCase):
             upstream.settimeout(0.2)
             port = upstream.getsockname()[1]
             data = datagram(port)
-            allow = self.base + f"[[rules]]\nmode='pass'\nprotocol='udp'\nhost='127.0.0.1'\nport={port}\n"
-            self.config.write_text(allow)
+            allow = f"[[rules]]\nmode='pass'\nprotocol='udp'\nhost='127.0.0.1'\nport={port}\n"
+            outer = self.root / "outer.toml"
+            outer.write_text(allow)
+            (self.root / "inner.toml").write_text(allow)
+            self.config.write_text('policies=["outer.toml","inner.toml"]\n' + self.base)
             with process(self.root, ["--ethernet-fd", str(link.fileno())], [link]) as (_, ready):
                 self.assertEqual(os.read(ready, 1), b"1")
                 guest.send(data)
                 self.assertEqual(upstream.recv(8), b"test")
-                self.config.write_text("invalid config")
+                outer.write_text("invalid policy")
                 time.sleep(.35)
                 guest.send(data)
                 self.assertEqual(upstream.recv(8), b"test")
                 replacement = self.root / "replacement"
-                replacement.write_text(self.base)
-                replacement.replace(self.config)
+                replacement.write_text("")
+                replacement.replace(outer)
                 time.sleep(.35)
                 guest.send(data)
                 with self.assertRaises(TimeoutError):

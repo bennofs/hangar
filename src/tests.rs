@@ -329,7 +329,23 @@ fn dns_and_wildcards() {
 
 #[test]
 fn tls_mitm_and_passthrough() {
-    for (tls_mitm, claimed) in [(true, false), (false, false), (true, true), (false, true)] {
+    fn read_header(s: &mut impl Read) -> Vec<u8> {
+        let mut header = Vec::new();
+        while !header.ends_with(b"\r\n\r\n") {
+            let mut byte = [0];
+            s.read_exact(&mut byte).unwrap();
+            header.push(byte[0]);
+        }
+        header
+    }
+
+    for (tls_mitm, claimed, fetch) in [
+        (true, false, false),
+        (false, false, false),
+        (true, true, false),
+        (false, true, false),
+        (true, false, true),
+    ] {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let dst = listener.local_addr().unwrap();
         let port = TcpListener::bind("127.0.0.1:0")
@@ -349,7 +365,16 @@ fn tls_mitm_and_passthrough() {
         } else {
             "mode='pass'"
         };
-        let c=Config::parse(&format!("provider_port={port}\nca_cert='{0}/ca.pem'\nca_key='{0}/key.pem'\n[dns]\n'local.test'=['127.0.0.1']\n[[rules]]\nprotocol='tls'\nport={1}\nhost='local.test'\ntls_mitm={tls_mitm}\n{mode}\n[log]\ndirectory='{0}'",l.dir.display(),dst.port())).unwrap();
+        let mut c=Config::parse(&format!("provider_port={port}\nca_cert='{0}/ca.pem'\nca_key='{0}/key.pem'\n[dns]\n'local.test'=['127.0.0.1']\n[[rules]]\nprotocol='tls'\nport={1}\nhost='local.test'\ntls_mitm={tls_mitm}\n{mode}\n[log]\ndirectory='{0}'",l.dir.display(),dst.port())).unwrap();
+        if fetch {
+            c.layers.push(
+                policy::Layer::parse(&format!(
+                    "[[fetch]]\nmode='pass'\nrule='GET https://local.test:{}/ok'",
+                    dst.port()
+                ))
+                .unwrap(),
+            );
+        }
         // A mismatched upstream certificate only succeeds with interception.
         let name = if tls_mitm { "wrong.test" } else { "local.test" };
         let server = tls::server(&c, name, &l.e.audit).unwrap();
@@ -369,8 +394,15 @@ fn tls_mitm_and_passthrough() {
             let mut s = rustls::StreamOwned::new(server, sock);
             let mut b = [0; 5];
             s.read_exact(&mut b).unwrap();
-            assert_eq!(&b, b"hello");
-            s.write_all(b"world").unwrap();
+            if fetch {
+                assert_eq!(&b, b"GET /");
+                read_header(&mut s);
+                s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nworld")
+                    .unwrap();
+            } else {
+                assert_eq!(&b, b"hello");
+                s.write_all(b"world").unwrap();
+            }
             s.conn.send_close_notify();
             s.flush().unwrap();
             drop(s);
@@ -392,8 +424,20 @@ fn tls_mitm_and_passthrough() {
                     .unwrap();
             b.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
             let mut s = rustls::StreamOwned::new(client, b);
-            s.write_all(b"hello").unwrap();
-            s.flush().unwrap();
+            if fetch {
+                write!(
+                    s,
+                    "GET /ok HTTP/1.1\r\nHost: local.test:{}\r\nConnection: close\r\n\r\n",
+                    dst.port()
+                )
+                .unwrap();
+                s.flush().unwrap();
+                let header = read_header(&mut s);
+                assert!(header.starts_with(b"HTTP/1.1 200"));
+            } else {
+                s.write_all(b"hello").unwrap();
+                s.flush().unwrap();
+            }
             let mut b = [0; 5];
             s.read_exact(&mut b).unwrap();
             assert_eq!(&b, b"world");
@@ -572,6 +616,40 @@ fn claim_tcp(l: &mut Lab, dst: SocketAddr) -> (UnixStream, thread::JoinHandle<()
         assert!(started);
     });
     (peer, task)
+}
+
+#[test]
+fn stacked_fetch_checks_every_layer_on_reuse() {
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let dst = server.local_addr().unwrap();
+    let mut l = Lab::new("");
+    let mut cfg = Config::parse(&format!("[log]\ndirectory='{}'", l.dir.display())).unwrap();
+    cfg.layers = ["outer", "inner"]
+        .map(|path| {
+            policy::Layer::parse(&format!(
+                "[[fetch]]\nmode='pass'\nrules=['GET http://{dst}/ok','GET http://{dst}/{path}']"
+            ))
+            .unwrap()
+        })
+        .into();
+    l.e.reload(cfg).unwrap();
+    let responder = thread::spawn(move || {
+        let (mut stream, _) = server.accept().unwrap();
+        let mut buf = [0; 512];
+        let n = stream.read(&mut buf).unwrap();
+        assert!(buf[..n].starts_with(b"GET /ok "));
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+            .unwrap();
+        server
+    });
+    let request = format!(
+        "GET /ok HTTP/1.1\r\nHost: {dst}\r\n\r\nGET /inner HTTP/1.1\r\nHost: {dst}\r\n\r\n"
+    );
+    assert!(l.tcp(dst, request.as_bytes()).ends_with(b"\r\n\r\nok"));
+    let server = responder.join().unwrap();
+    server.set_nonblocking(true).unwrap();
+    assert!(server.accept().is_err());
 }
 
 #[test]

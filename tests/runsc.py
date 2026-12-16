@@ -14,8 +14,11 @@ with tempfile.TemporaryDirectory() as tmp:
     shutil.copy(busybox, root / "rootfs/busybox")
     shutil.copy(relai, root / "relai")
     (root / "relai.toml").write_text(f"""
+policies = ["policy.toml"]
 [log]
 directory = "{root}/logs"
+""")
+    (root / "policy.toml").write_text("""
 [dns]
 'allowed.test' = ['192.0.2.42']
 """)

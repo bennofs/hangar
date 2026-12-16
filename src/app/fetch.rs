@@ -1,5 +1,5 @@
 //! Parse and reconstruct each HTTP transaction, including on reused connections.
-use crate::policy::{Target, authority, canonical};
+use crate::policy::{Config, Proto, Rule, Target, authority, canonical};
 use crate::{
     app::{Permit, Transport, Worker},
     policy::Shared,
@@ -162,14 +162,39 @@ fn length(headers: &[httparse::Header]) -> Result<Option<usize>> {
         })
         .transpose()
 }
-fn matches(t: &Target, p: &Permit, https: bool, method: &str, url: &str) -> bool {
-    t.rule == p.rule
+fn matches(t: &Target, rule: &Rule, https: bool, method: &str, url: &str) -> bool {
+    t.rule == *rule
         && t.https == https
         && t.pattern.is_match(url)
         && matches!(
             (method, &t.filter),
             ("GET" | "HEAD", None) | ("POST", Some(_))
         )
+}
+fn allowed(
+    cfg: &Config,
+    p: &Permit,
+    https: bool,
+    method: &str,
+    url: &str,
+    body: Option<(&str, &[u8])>,
+) -> bool {
+    p.decision
+        .steps
+        .iter()
+        .filter(|(_, r)| r.protocol == Proto::Fetch)
+        .all(|(depth, rule)| {
+            cfg.layers.get(*depth).is_some_and(|layer| {
+                layer.targets.iter().any(|t| {
+                    matches(t, rule, https, method, url)
+                        && body.is_none_or(|(ct, data)| {
+                            t.filter
+                                .as_deref()
+                                .is_some_and(|f| validate(f, ct, data).is_ok())
+                        })
+                })
+            })
+        })
 }
 pub fn serve(w: &Worker, p: &mut Permit, front: Transport, https: bool) -> Result<()> {
     let mut client = BufReader::new(front);
@@ -210,13 +235,8 @@ pub fn serve(w: &Worker, p: &mut Permit, front: Transport, https: bool) -> Resul
             ensure!(len <= cfg.limits.body_bytes, "body too large");
             let mut body = vec![];
             let mut permit = None;
-            let targets: Vec<_> = cfg
-                .targets
-                .iter()
-                .filter(|t| matches(t, p, https, method, &url))
-                .collect();
-            ensure!(!targets.is_empty(), "FETCH denied");
-            let mut filter = None;
+            ensure!(allowed(&cfg, p, https, method, &url, None), "FETCH denied");
+            let mut media = None;
             if method == "POST" {
                 {
                     let mut s = w.policy.lock().unwrap();
@@ -242,13 +262,8 @@ pub fn serve(w: &Worker, p: &mut Permit, front: Transport, https: bool) -> Resul
                     _ => bail!("unsupported encoding"),
                 }
                 let ct = single(r.headers, "content-type")?.context("missing media type")?;
-                filter = Some(
-                    targets
-                        .iter()
-                        .filter_map(|t| t.filter.as_deref())
-                        .find(|f| validate(f, ct, &body).is_ok())
-                        .context("invalid POST")?,
-                );
+                media = Some((ct, body.as_slice()));
+                ensure!(allowed(&cfg, p, https, method, &url, media), "invalid POST");
             } else {
                 ensure!(len == 0, "body denied")
             }
@@ -286,11 +301,7 @@ pub fn serve(w: &Worker, p: &mut Permit, front: Transport, https: bool) -> Resul
                 if !std::sync::Arc::ptr_eq(&checked_cfg, &current) {
                     ensure!(
                         len.max(decoded_len) <= current.limits.body_bytes
-                            && current
-                                .targets
-                                .iter()
-                                .any(|t| matches(t, p, https, method, &url)
-                                    && t.filter.as_deref() == filter),
+                            && allowed(&current, p, https, method, &url, media),
                         "FETCH authorization revoked"
                     );
                     checked_cfg = current;
@@ -301,7 +312,9 @@ pub fn serve(w: &Worker, p: &mut Permit, front: Transport, https: bool) -> Resul
             w.record(&p.event, true, false, request.len() + body.len())?;
             let mut upstream = w.connect(p)?;
             if https {
-                upstream = upstream.tls(tls::client(&n, false, &w.audit, cfg.pcap.enabled)?.into())
+                upstream = upstream.tls(
+                    tls::client(&n, p.decision.upstream_mitm(), &w.audit, cfg.pcap.enabled)?.into(),
+                )
             }
             check(p)?;
             upstream.write_all(request.as_bytes())?;

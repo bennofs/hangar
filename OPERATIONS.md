@@ -15,19 +15,39 @@ The vhost-user backend listens for one connection, with one RX/TX queue
 pair and shared, writable file-backed guest memory. Configure the VMM
 as the client. The raw Ethernet descriptor carries no TAP packet-info header.
 
-Edits and replacements are polled every 200 ms. Invalid changes leave the
-active policy intact. Changes to startup addresses, packet descriptors,
-the provider port, logging and capture settings require a restart. Every
+The runtime config lists policy files in order from outermost to innermost.
+For example, set `policies = ["master.toml", "inner.toml"]` at the top
+of the config. Relative policy paths resolve beside the config file.
+Each policy file contains only `[dns]`, `[[rules]]` and `[[fetch]]`.
+An empty or omitted list denies outbound traffic.
+
+Relai polls the config and all policy files every 200 ms. Invalid changes
+leave the entire active stack intact. Changes to startup addresses, packet
+descriptors, the provider port, logging and capture require a restart. Every
 `[[rules]]` and `[[fetch]]` entry must specify a mode.
 
-* `mode = "pass"` uses direct host sockets. Omit `hook_token`.
+* `mode = "pass"` continues to the next outer policy. Only a pass at
+  the outermost layer uses a host socket. Omit `hook_token`.
 * `mode = "hook"` requires a `hook_token`. A proxy must connect
   to Relai and present that token before Relai can forward matching traffic.
-  If no proxy holds the claim, Relai denies the traffic.
+  The hook bypasses all remaining outer policies. If no proxy holds the
+  claim, Relai denies the traffic. Tokens identify providers across the stack.
+
+Relai starts at the innermost policy. Each reached layer must have a
+matching rule. Rule priority is local to each layer. All reached TLS
+requirements apply, and every FETCH layer must allow each request.
+A rule change in any reached layer can revoke an open flow.
 
 A wildcard host is limited to public
 destinations outside the host. ICMP rules omit the port. TCP and UDP port
 53 always go to the local DNS service.
+
+DNS queries also start at the innermost policy. A rule hostname or
+`[dns]` entry allows the query at that layer. A static entry answers
+locally, even if an outer layer would refuse the name. Otherwise each
+outer layer must allow the query until one answers or the host resolves
+it. A static address is trusted only at its defining layer and further
+inward. Static grants change only on reload. Host answers are global.
 
 Relai queries the host’s configured DNS servers directly for A and AAAA
 records. Linux uses nameservers from `/etc/resolv.conf`, including local
@@ -37,11 +57,11 @@ names without search suffixes. Truncated UDP replies are retried over TCP.
 Static overrides stay local and have a one-hour TTL.
 
 Before signaling readiness, Relai looks up A and AAAA records for each
-distinct hostname in outbound rules, including FETCH, and caches verified
+eligible hostname in outbound rules, including FETCH, and caches verified
 addresses. A background worker repeats the sweep 60 seconds after each
 pass and on successful config reload. Failed lookups are retried on the
 next pass. Nonempty `[dns]` entries supply trusted addresses directly and
-never trigger upstream queries. Empty arrays delegate to the host resolver.
+never trigger upstream queries. Empty arrays delegate outward.
 Names listed only in `[dns]` are resolved on demand.
 
 Clients receive the upstream address TTL, capped by the shortest CNAME TTL
@@ -60,7 +80,10 @@ Each `[[fetch]]` block takes either a single `rule` string or a nonempty
 FETCH uses HTTP/1.1. The proxy opens a fresh upstream connection per
 request. Grant each redirect target separately. POST requires a length and
 one of `json`, `form-data`, `git-upload-pack` or `git-lfs-download`. HTTPS FETCH
-uses host trust roots. A supplied issuer must be a matching PEM CA and key.
+uses host trust roots unless an outer TLS interception rule takes over
+upstream certificate handling. When multiple layers terminate TLS, the
+outermost such layer determines upstream certificate validation.
+A supplied issuer must be a matching PEM CA and key.
 
 TLS rules pass the original TLS stream through by default. Setting
 `tls_mitm = true` makes Relai terminate client TLS with the configured CA

@@ -3,7 +3,7 @@
 use crate::{
     app::{Dial, Worker},
     audit::{Audit, Event},
-    policy::{Config, Policy, Proto, Rule, Shared},
+    policy::{Config, Decision, Policy, Proto, Shared},
     provider::{Output, Providers},
     stack::Endpoint,
     wire::*,
@@ -31,7 +31,7 @@ struct Inbound {
     sequence: u16,
 }
 struct Datagram {
-    rule: Rule,
+    decision: Decision,
     generation: u64,
     last: Instant,
     socket: Option<UdpSocket>,
@@ -407,11 +407,11 @@ impl Engine {
                 denied(&self.audit, k, "flow limit");
                 return Ok(());
             }
-            let Some(rule) = self.policy.lock().unwrap().choose(dst, proto, None) else {
+            let Some(decision) = self.policy.lock().unwrap().choose(dst, proto, None) else {
                 denied(&self.audit, k, "no matching rule");
                 return Ok(());
             };
-            let claim = if let Some(token) = rule.mode.hook_token() {
+            let claim = if let Some(token) = decision.terminal().mode.hook_token() {
                 let Some(id) = self.providers.claim(token, true) else {
                     denied(&self.audit, k, "no UDP provider");
                     return Ok(());
@@ -423,7 +423,7 @@ impl Engine {
             self.data.insert(
                 k,
                 Datagram {
-                    rule,
+                    decision,
                     generation,
                     last: Instant::now(),
                     socket: None,
@@ -435,7 +435,7 @@ impl Engine {
         }
         let d = self.data.get_mut(&k).unwrap();
         let mut e = Event::new(k, false);
-        e.route = d.rule.route();
+        e.route = d.decision.terminal().route();
         self.audit
             .lock()
             .unwrap()
@@ -478,8 +478,8 @@ impl Engine {
             return;
         }
         let mut dst = k.1;
-        dst.set_port(d.rule.port);
-        if s.choose(dst, d.rule.protocol, None).as_ref() != Some(&d.rule) {
+        dst.set_port(d.decision.terminal().port);
+        if s.choose(dst, d.decision.protocol(), None).as_ref() != Some(&d.decision) {
             self.data.remove(&k);
         } else {
             d.generation = s.generation
@@ -584,7 +584,7 @@ impl Engine {
     fn datagram_reply(&mut self, k: Key, b: &[u8]) {
         let d = self.data.get_mut(&k).unwrap();
         let mut e = Event::new(k, false);
-        e.route = d.rule.route();
+        e.route = d.decision.terminal().route();
         if self
             .audit
             .lock()

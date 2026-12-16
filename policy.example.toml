@@ -1,0 +1,46 @@
+# Keys are lowercase names. An empty array delegates to the next outer policy or host resolver.
+# A nonempty array supplies local answers. Neither grants a connection.
+[dns]
+"mirror.test" = ["192.0.2.10", "2001:db8::10"]
+# "lookup.example" = []
+
+# No outbound rule is enabled in this example. Uncomment only what you need.
+# [[rules]]
+# mode = "pass"
+# protocol = "udp"
+# host = "192.0.2.10"
+# port = 123
+
+# [[rules]]
+# mode = "pass"
+# protocol = "icmp"
+# host = "192.0.2.10"
+
+# [[rules]]
+# mode = "hook"
+# protocol = "tls"
+# host = "github.com"
+# port = 443
+# A proxy must connect to Relai and present this token.
+# hook_token = "replace-with-a-private-token"
+# Omit tls_mitm to preserve the original TLS stream.
+# tls_mitm = true
+
+# [[rules]]
+# mode = "pass"
+# protocol = "tcp"
+# host = "mirror.test"
+# port = 9418
+
+# TLS interception and HTTPS FETCH both require the CA files above.
+# [[fetch]]
+# mode = "pass"
+# rules = [
+#   "GET https://mirror.test/packages/:release/*",
+#   "GET https://mirror.test/releases",
+#   "POST https://mirror.test/lookup? json",
+# ]
+
+# [[fetch]]
+# mode = "pass"
+# rule = "GITCLONE https://mirror.test/org/:repo"

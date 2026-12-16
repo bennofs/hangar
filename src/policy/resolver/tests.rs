@@ -306,24 +306,24 @@ port=22
                 .choose(SocketAddr::new(old, 123), crate::policy::Proto::Udp, None)
                 .is_some()
         );
-        assert!(state.known(HOST, "2001:db8::1".parse().unwrap()));
+        assert!(state.known(0, HOST, "2001:db8::1".parse().unwrap()));
     }
     Policy::refresh_rules(&p);
     worker.join().unwrap();
     {
         let mut state = p.lock().unwrap();
-        assert!(state.known(HOST, old));
-        assert!(state.known(HOST, "192.0.2.11".parse().unwrap()));
+        assert!(state.known(0, HOST, old));
+        assert!(state.known(0, HOST, "192.0.2.11".parse().unwrap()));
         state.reload(config("'192.0.2.99'")).unwrap();
         state.servers = Arc::new(|_| panic!("unexpected upstream DNS request"));
     }
     Policy::refresh_rules(&p);
     let mut state = p.lock().unwrap();
     assert!(state.pairs.is_empty());
-    assert!(state.known(HOST, fixed));
-    assert!(!state.known(HOST, old));
+    assert!(state.known(0, HOST, fixed));
+    assert!(!state.known(0, HOST, old));
     state.reload(config("")).unwrap();
-    assert!(!state.known(HOST, fixed));
+    assert!(!state.known(0, HOST, fixed));
 }
 
 #[test]
@@ -345,6 +345,35 @@ fn rule_refresh_discards_answers_after_reload() {
         .unwrap();
     refresh.join().unwrap();
     let state = p.lock().unwrap();
-    assert!(!state.known(HOST, IP.parse().unwrap()));
-    assert!(state.known(HOST, "192.0.2.99".parse().unwrap()));
+    assert!(!state.known(0, HOST, IP.parse().unwrap()));
+    assert!(state.known(0, HOST, "192.0.2.99".parse().unwrap()));
+}
+
+#[test]
+fn global_expiry_preserves_an_identical_inner_static_grant() {
+    let socket = socket();
+    let p = policy(vec![socket.local_addr().unwrap()]);
+    let mut c =
+        Config::parse("[[rules]]\nmode='pass'\nprotocol='tls'\nhost='origin.test'\nport=443")
+            .unwrap();
+    c.layers
+        .push(crate::policy::Layer::parse("[dns]\n'origin.test'=['192.0.2.10']").unwrap());
+    p.lock().unwrap().reload(c).unwrap();
+    let worker = thread::spawn(move || {
+        respond(&socket, TYPE::A, vec![address(HOST, IP, 60)]);
+        respond(&socket, TYPE::AAAA, vec![]);
+        respond(&socket, TYPE::A, vec![]);
+    });
+    let ip = IP.parse().unwrap();
+    Policy::refresh_rules(&p);
+    {
+        let mut s = p.lock().unwrap();
+        assert!(s.known(0, HOST, ip));
+        *s.pairs.get_mut(&(HOST.into(), ip)).unwrap() = Instant::now();
+    }
+    Policy::expire(&p);
+    worker.join().unwrap();
+    let s = p.lock().unwrap();
+    assert!(!s.known(0, HOST, ip));
+    assert!(s.known(1, HOST, ip));
 }

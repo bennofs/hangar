@@ -121,7 +121,7 @@ fn transfer(proto: &str, mode: &str, capture: bool, size: usize) -> Duration {
     let cert = ca.self_signed(&key).unwrap();
     cfg.issuer = Some(rcgen::Issuer::new(ca, key));
     if proto == "tls_mitm" {
-        cfg.rules[0].tls_mitm = true
+        cfg.layers[0].rules[0].tls_mitm = true
     }
     let journal = audit::Journal::open(cfg.log.clone(), &cfg.pcap).unwrap();
     l.e = Engine::new(cfg, journal, false);

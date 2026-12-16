@@ -18,9 +18,9 @@ use nix::{
     sys::socket::{self, SockType, UnixAddr},
     unistd,
 };
-use policy::{Config, Policy};
+use policy::{Policy, Sources};
 use std::{
-    env, fs,
+    env,
     io::{Read, Write},
     path::PathBuf,
     process::{Command, Stdio},
@@ -32,6 +32,8 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+#[cfg(test)]
+use {policy::Config, std::fs};
 
 fn random_u64() -> Result<u64> {
     let mut data = [0; 8];
@@ -120,7 +122,7 @@ fn main() -> Result<()> {
     }
     match args.first().map(String::as_str) {
         Some("check") => {
-            Config::parse(&fs::read_to_string(args.get(1).context("config path")?)?)?;
+            Sources::read(args.get(1).context("config path")?.as_ref())?.compile()?;
             return Ok(());
         }
         Some("logs" | "pcap") => {
@@ -176,9 +178,8 @@ fn main() -> Result<()> {
         ensure!(b == [1], "daemon not ready");
         return Ok(());
     }
-    let mut text =
-        fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
-    let c = Config::parse(&text)?;
+    let mut sources = Sources::read(&path)?;
+    let c = sources.compile()?;
     if passt {
         ensure!(
             c.prefix().is_none() && c.inbound.is_empty(),
@@ -283,10 +284,10 @@ fn main() -> Result<()> {
             }
             if last.elapsed() >= Duration::from_millis(200) {
                 last = Instant::now();
-                match fs::read_to_string(&path) {
-                    Ok(new) if new != text => {
-                        text = new;
-                        match Config::parse(&text).and_then(|c| e.reload(c)) {
+                match Sources::read(&path) {
+                    Ok(new) if new != sources => {
+                        sources = new;
+                        match sources.compile().and_then(|c| e.reload(c)) {
                             Ok(()) => {
                                 // A pending refresh will pick up the latest config.
                                 let _ = refresh.try_send(());

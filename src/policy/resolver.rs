@@ -119,14 +119,6 @@ pub fn lookup(cfg: &super::Config, servers: &Servers, name: &str, kind: TYPE) ->
     if !matches!(kind, TYPE::A | TYPE::AAAA) {
         return Ok(vec![]);
     }
-    if let Some(addrs) = cfg.dns.get(name).filter(|ips| !ips.is_empty()) {
-        return Ok(addrs
-            .iter()
-            .copied()
-            .filter(|ip| family(*ip) == kind)
-            .map(|ip| Answer { ip, ttl: 3600 })
-            .collect());
-    }
     if !super::name(name) {
         return Err(RCODE::FormatError);
     }
