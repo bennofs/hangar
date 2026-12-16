@@ -131,7 +131,10 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     q: &Request,
     origin: &Uri,
 ) -> Result<Reply> {
-    let (method, path, params) = api::encode(&q.op)?;
+    let (method, mut path, params) = api::encode(&q.op)?;
+    if params["follow"] == true {
+        path.push_str("?follow=true");
+    }
     let authority = origin.authority().unwrap().as_str();
     if method == "WS" {
         let scheme = if origin.scheme_str() == Some("https") {
@@ -180,7 +183,12 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     let response = sender.send_request(req).await?;
     let status = response.status();
     let mut body = response.into_body();
-    if status.is_success() && matches!(q.op, Op::Export { .. }) {
+    if status.is_success()
+        && matches!(
+            q.op,
+            Op::Export { .. } | Op::Relai(RelaiOp::Logs { .. } | RelaiOp::Pcap { .. })
+        )
+    {
         let (stream, mut peer) = transport::pair()?;
         tokio::spawn(async move {
             while let Some(Ok(frame)) = body.frame().await {

@@ -186,8 +186,11 @@ pub enum Op {
         #[serde(default)]
         relai: bool,
         /// Replace the Relai policy with TOML from FILE
-        #[arg(long, value_name = "FILE", value_parser = read_policy, conflicts_with = "online")]
+        #[arg(long, value_name = "FILE", value_parser = read_toml, conflicts_with = "online")]
         relai_config: Option<String>,
+        /// Replace this VM's Relai limits, logging and capture settings
+        #[arg(long, value_name = "FILE", value_parser = read_toml)]
+        relai_settings: Option<String>,
         #[arg(long)]
         #[serde(default)]
         systemd: bool,
@@ -267,12 +270,15 @@ pub enum Op {
         vm: String,
         mode: Mode,
         /// Replace the Relai policy with TOML from FILE
-        #[arg(long, value_name = "FILE", value_parser = read_policy)]
+        #[arg(long, value_name = "FILE", value_parser = read_toml)]
         config: Option<String>,
     },
     /// Attach, detach or trim VM disks
     #[command(subcommand)]
     Disk(DiskOp),
+    /// Manage VM Relai settings and read network activity
+    #[command(subcommand)]
+    Relai(RelaiOp),
     /// Read host or VM memory and pressure counters
     Metrics { vm: Option<String> },
     /// Set total RAM or balloon inflation in MiB
@@ -282,6 +288,40 @@ pub enum Op {
         #[arg(long)]
         #[serde(default)]
         balloon: bool,
+    },
+}
+#[derive(Clone, Subcommand, Serialize, Deserialize)]
+#[serde(tag = "action")]
+pub enum RelaiOp {
+    /// Show saved overrides and effective defaults
+    Get {
+        vm: String,
+        /// Write the saved TOML overrides exactly as supplied
+        #[arg(long)]
+        #[serde(skip)]
+        raw: bool,
+    },
+    /// Replace settings from TOML (use - for stdin, empty input restores defaults)
+    Set {
+        vm: String,
+        #[arg(value_name = "FILE", value_parser = read_settings)]
+        settings: String,
+    },
+    /// Show active settings, resource use and storage budgets
+    Usage { vm: String },
+    /// Write retained JSON Lines to stdout
+    Logs {
+        vm: String,
+        #[arg(short, long)]
+        #[serde(default)]
+        follow: bool,
+    },
+    /// Write retained pcapng to stdout, including captured TLS secrets
+    Pcap {
+        vm: String,
+        #[arg(short, long)]
+        #[serde(default)]
+        follow: bool,
     },
 }
 #[derive(Clone, Subcommand, Serialize, Deserialize)]
@@ -314,7 +354,15 @@ pub enum Mode {
     Relai,
 }
 
-fn read_policy(path: &str) -> std::io::Result<String> {
+fn read_settings(path: &str) -> std::io::Result<String> {
+    if path == "-" {
+        std::io::read_to_string(std::io::stdin().lock())
+    } else {
+        read_toml(path)
+    }
+}
+
+fn read_toml(path: &str) -> std::io::Result<String> {
     std::fs::read_to_string(path)
 }
 

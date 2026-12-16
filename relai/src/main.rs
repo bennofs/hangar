@@ -122,7 +122,10 @@ fn main() -> Result<()> {
     }
     match args.first().map(String::as_str) {
         Some("check") => {
-            Sources::read(args.get(1).context("config path")?.as_ref())?.compile()?;
+            let config = Sources::read(args.get(1).context("config path")?.as_ref())?.compile()?;
+            if flag("--settings") {
+                println!("{}", config.settings());
+            }
             return Ok(());
         }
         Some("logs" | "pcap") => {
@@ -135,7 +138,7 @@ fn main() -> Result<()> {
         }
         None | Some("--help" | "-h") => {
             println!(
-                "relai check FILE\nrelai run --config FILE (--fd STREAM | --ethernet-fd RAW | --vhost-user PATH) [--ready-fd FD]\nrelai logs DIR [--filter TEXT] [--follow]\nrelai pcap DIR [--follow]"
+                "relai check FILE [--settings]\nrelai run --config FILE (--fd STREAM | --ethernet-fd RAW | --vhost-user PATH) [--ready-fd FD]\nrelai logs DIR [--filter TEXT] [--follow]\nrelai pcap DIR [--follow]"
             );
             return Ok(());
         }
@@ -221,6 +224,11 @@ fn main() -> Result<()> {
         socket::getpeername::<UnixAddr>(p)?;
     }
     let audit = audit::Journal::open(c.log.clone(), &c.pcap)?;
+    let usage = c
+        .audit_socket
+        .as_ref()
+        .map(|path| audit::live::listen(path, audit.clone(), c.pcap.directory.clone()))
+        .transpose()?;
     let mut e = Engine::new(c, audit.clone(), passt);
     e.providers.listen(&e.cfg)?;
     #[cfg(target_os = "linux")]
@@ -281,6 +289,11 @@ fn main() -> Result<()> {
             let connected = link.pump(&mut e, &mut buf)?;
             if !connected {
                 break;
+            }
+            if let Some(requests) = &usage
+                && let Ok(reply) = requests.try_recv()
+            {
+                let _ = reply.send(e.usage());
             }
             if last.elapsed() >= Duration::from_millis(200) {
                 last = Instant::now();

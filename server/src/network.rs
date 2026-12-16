@@ -269,6 +269,10 @@ pub fn prepare_ca() -> Result<String> {
         dir.join("check.toml"),
         "policies = [\"/dev/stdin\"]\nca_cert = \"ca.crt\"\nca_key = \"ca.key\"\n",
     )?;
+    fs::write(
+        dir.join("settings.toml"),
+        format!("settings = \"/dev/stdin\"\n{OUTPUTS}"),
+    )?;
     validate("").context("checking Relai CA")?;
     // Export only the certificate, even if the PEM file contains other data.
     let cert = run(Command::new("openssl")
@@ -277,24 +281,48 @@ pub fn prepare_ca() -> Result<String> {
     Ok(format!("{cert}\n"))
 }
 
-// Only policy fields come from clients. In particular a request cannot
-// select broker files, redirect logs or name inherited descriptors.
+// Both validation and startup use the same broker-owned defaults.
+const OUTPUTS: &str = r#"[log]
+directory = "relai-logs"
+budget = 8388608
+[pcap]
+directory = "relai-pcap"
+"#;
+
 pub fn validate(policy: &str) -> Result<()> {
+    check("check.toml", policy).map(|_| ())
+}
+
+pub fn settings(text: &str) -> Result<Value> {
+    let effective = check("settings.toml", text)?;
+    Ok(json!({"settings":text, "effective":effective}))
+}
+
+fn check(file: &str, text: &str) -> Result<Value> {
     let mut child = Command::new(env::var("PASIV_RELAI")?)
         .arg("check")
         .current_dir(root().join("ca"))
-        .arg("check.toml")
+        .args([file, "--settings"])
+        .stdout(Stdio::piped())
         .stdin(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
-    child.stdin.take().unwrap().write_all(policy.as_bytes())?;
+    child.stdin.take().unwrap().write_all(text.as_bytes())?;
     let result = child.wait_with_output()?;
     ensure!(
         result.status.success(),
-        "invalid Relai policy: {}",
+        "invalid Relai configuration: {}",
         String::from_utf8_lossy(&result.stderr)
     );
-    Ok(())
+    Ok(serde_json::from_slice(&result.stdout)?)
+}
+
+pub fn audit(v: &Vm, kind: u8, follow: bool) -> Result<UnixStream> {
+    ensure!(v.running, "VM stopped");
+    let mut stream = UnixStream::connect(format!("/run/pasiv-relai-{}/audit.sock", v.iface()))
+        .context("Relai is not running")?;
+    stream.write_all(&[kind, u8::from(follow)])?;
+    Ok(stream)
 }
 
 fn active(unit: &str) -> Result<bool> {
@@ -344,13 +372,14 @@ pub fn configure(v: &Vm, scope_relai: bool) -> Result<()> {
             replace(&dir, "vm.toml", &v.relai_config)?;
             policies.push("vm.toml");
         }
+        replace(&dir, "settings.toml", &v.relai_settings)?;
         let prefix = prefix(v.slot);
         let config = format!(
-            "ca_cert = \"/run/credentials/{unit}/ca.crt\"\nca_key = \"/run/credentials/{unit}/ca.key\"\npolicies = {policies:?}\nipv4 = \"{guest}\"\ngateway = \"{gateway}\"\nipv6 = \"{prefix}\"\ninbound = [1]\n[log]\nbudget = 8388608\n"
+            "ca_cert = \"/run/credentials/{unit}/ca.crt\"\nca_key = \"/run/credentials/{unit}/ca.key\"\npolicies = {policies:?}\nipv4 = \"{guest}\"\ngateway = \"{gateway}\"\nipv6 = \"{prefix}\"\ninbound = [1]\naudit_socket = \"audit.sock\"\nsettings = \"settings.toml\"\n{OUTPUTS}"
         );
         replace(&dir, "network.toml", &config)?;
         if running {
-            // Relai reloads both the policy list and the individual layers.
+            // Relai polls the integration, settings and policy files.
             return Ok(());
         }
         if v.uefi && active(&dhcp)? {

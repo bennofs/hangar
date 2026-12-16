@@ -175,7 +175,7 @@ Use the `dns`, `rules` and `fetch` sections from [Relai's policy example](../rel
 - `mode = "pass"` continues to the next enabled policy. Direct outbound connections require a pass at every enabled layer and still go through the host firewall.
 - `mode = "hook"` sends matching traffic to a provider that has claimed the configured `hook_token`. A VM hook skips the scope policy. Without a provider, Relai denies the connection. Providers can connect inside the VM's network namespace on port 1094 using [Relai's claim protocol](../relai/OPERATIONS.md#hook-connections).
 
-Pasiv manages addresses, sockets, logs, limits and the Relai CA. Relai checks DNS queries in the same order. A static answer ends the lookup at that layer and grants no connection. Permitted queries without a static answer go to 1.1.1.1.
+Pasiv manages addresses, sockets, output directories and the Relai CA. Relai checks DNS queries in the same order. A static answer ends the lookup at that layer and grants no connection. Permitted queries without a static answer go to 1.1.1.1.
 
 Pasiv generates one CA per broker data directory on first startup and reuses it across scopes, VMs and restarts. Back up the `ca` directory under `PASIV_ROOT` securely. The broker supplies the key to Relai through systemd credentials. Policies cannot supply their own CA paths.
 
@@ -196,6 +196,59 @@ rule = "GET https://registry.npmjs.org/*"
 ```
 
 HTTPS FETCH verifies upstream certificates by default. An explicit `tls_mitm = true` on a TLS rule also uses the broker CA for the guest connection, but skips upstream certificate validation. Ordinary TLS rules pass through unchanged.
+
+## Relai settings and capture
+
+Each VM has one settings file, independent of the VM and scope policies.
+Pasiv supplies the network addresses, descriptors, provider port, CA, policy
+paths and output directories. You can override the fields in `[limits]`,
+`[log]` and `[pcap]` shown in [Relai’s settings example](../relai/settings.example.toml).
+Pasiv defaults to an 8 MiB log budget. Capture starts disabled.
+
+For example, save this as `settings.toml` to enable capture with a 64 MiB
+budget and allow immediate reuse of closed capture files.
+
+```toml
+[limits]
+flows = 64
+
+[pcap]
+enabled = true
+budget = 67108864
+retention_secs = 0
+```
+
+```sh
+pasiv run builder -d --relai-settings settings.toml
+pasiv relai get builder
+pasiv relai set builder settings.toml
+pasiv relai usage builder
+pasiv relai logs builder --follow
+umask 077
+pasiv relai pcap builder > traffic.pcapng
+pasiv relai pcap builder --follow | wireshark -k -i -
+pasiv relai set builder /dev/null
+```
+
+Use `pasiv relai get builder --raw > saved.toml` to save the exact TOML
+overrides, including comments. This produces an empty file when the VM
+uses defaults. Edit the file and apply it with `pasiv relai set builder saved.toml`
+or supply it on stdin with `pasiv relai set builder - < saved.toml`.
+
+Each set replaces all overrides. Omitted values revert to defaults. Relai
+polls for updates about every 200 ms. Reducing the flow limit preserves
+existing flows and stops new admissions until usage drops below the limit.
+New endpoints use the updated buffer sizes. Lower storage budgets apply on
+the next reservation. If retention prevents reclaiming enough space, Relai
+pauses forwarding until space is available. The default minimum retention
+is five minutes for each output.
+
+Logs and captures are local to the running Relai service. Disabling capture
+keeps earlier segments readable. Stopping the VM or switching both layers
+online removes the runtime directory. Export data before stopping the
+service. Following logs flushes pending records more often, which can
+increase storage use. Capture files can include TLS secrets.
+
 
 ## Tunnels
 

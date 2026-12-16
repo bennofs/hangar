@@ -184,6 +184,7 @@ pub fn run_import(q: Request) -> Result<()> {
         online,
         relai: false,
         relai_config: None,
+        relai_settings: None,
         systemd: false,
         detach: true,
         tty: None,

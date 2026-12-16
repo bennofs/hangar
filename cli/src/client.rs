@@ -143,6 +143,28 @@ pub fn request(mut q: Request) -> Result<()> {
         q.scope = Some(target.strip_prefix("scope/").unwrap_or(target).to_owned());
     }
     let response = exchange(&mut q)?;
+    if matches!(q.op, Op::Relai(RelaiOp::Get { raw: true, .. })) {
+        let value = response.json()?;
+        let settings = value["settings"]
+            .as_str()
+            .context("missing Relai settings")?;
+        io::stdout().write_all(settings.as_bytes())?;
+        return Ok(());
+    }
+    if matches!(q.op, Op::Relai(RelaiOp::Logs { .. } | RelaiOp::Pcap { .. })) {
+        let mut reader = response.stream()?;
+        let mut out = io::stdout().lock();
+        loop {
+            let bytes = reader.fill_buf()?;
+            if bytes.is_empty() {
+                return Ok(());
+            }
+            out.write_all(bytes)?;
+            out.flush()?;
+            let n = bytes.len();
+            reader.consume(n);
+        }
+    }
     if matches!(response, http::Reply::Stream(_)) && !matches!(q.op, Op::Export { .. }) {
         let mut stream = response.stream()?;
         let tty = match q.op {

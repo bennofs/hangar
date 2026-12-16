@@ -22,6 +22,7 @@ type Body = UnsyncBoxBody<Bytes, std::io::Error>;
 pub(super) enum Reply {
     Json(Value),
     Export(Export),
+    Audit(UnixStream, bool),
     Done,
 }
 pub(super) type Session = Option<oneshot::Sender<tokio::net::UnixStream>>;
@@ -176,6 +177,7 @@ async fn dispatch(
                     .boxed_unsync(),
             )?);
     }
+    let follow = req.uri().query().map(str::to_owned);
     let method = req.method().clone();
     ensure!(
         matches!(method.as_str(), "GET" | "POST" | "PUT" | "DELETE"),
@@ -198,14 +200,44 @@ async fn dispatch(
                     .boxed_unsync(),
             )?);
     }
-    let params = if body.is_empty() {
+    let mut params = if body.is_empty() {
         json!({})
     } else {
         serde_json::from_slice(&body)?
     };
+    if let Some(query) = follow
+        && (path.ends_with("/relai/logs") || path.ends_with("/relai/pcap"))
+    {
+        let follow = match query.as_str() {
+            "follow=true" | "follow=1" => true,
+            "follow=false" | "follow=0" => false,
+            _ => bail!("expected follow=true or follow=false"),
+        };
+        params
+            .as_object_mut()
+            .context("expected JSON object")?
+            .insert("follow".into(), json!(follow));
+    }
     q.op = api::decode(method.as_str(), &path, params)?;
     match server.handle(q, local, None)? {
         Reply::Json(v) => Ok(json(StatusCode::OK, v)),
+        Reply::Audit(stream, pcap) => {
+            stream.set_nonblocking(true)?;
+            let reader = tokio::net::UnixStream::from_std(stream)?;
+            let stream = tokio_util::io::ReaderStream::new(reader).map(|r| r.map(Frame::data));
+            Ok(Response::builder()
+                .header(
+                    "content-type",
+                    if pcap {
+                        "application/x-pcapng"
+                    } else {
+                        "application/x-ndjson"
+                    },
+                )
+                .header("cache-control", "no-store")
+                .header("x-accel-buffering", "no")
+                .body(StreamBody::new(stream).boxed_unsync())?)
+        }
         Reply::Export(export) => {
             let (writer, reader) = transport::pair()?;
             thread::Builder::new().spawn(move || {

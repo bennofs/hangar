@@ -477,6 +477,53 @@ start_backend() {
 }
 
 # A routed HTTP fixture and a host listener with matching Relai grants.
+check_relai_settings() (
+  set -e
+  section "Relai settings, usage and live exports"
+  local vm=relai-settings id service pid logs capture bad
+  printf '# saved settings\n[limits]\nflows=128' >"$tmp/settings"
+  id=$(p run "$vm" --initrd --blank 512MiB -d --relai-settings "$tmp/settings" -- sleep 3600)
+  service="pasiv-relai-pv${id:0:12}.service"
+  pid=$(systemctl show -p MainPID --value "$service")
+  p relai get "$vm" | jq -e '.effective | .limits.flows == 128 and .log.budget == 8388608 and (.pcap.enabled | not)' >/dev/null
+  p relai get "$vm" --raw | cmp - "$tmp/settings"
+  for bad in 'ipv4="10.0.2.3"' 'log.directory="other"' 'pcap.directory="/tmp"' 'limits.flows=0' 'pcap.unknown=true'; do
+    echo "$bad" >"$tmp/bad-settings"
+    deny p relai set "$vm" "$tmp/bad-settings"
+  done
+  p relai usage "$vm" | jq -e '.settings.limits.flows == 128 and .log.used_bytes >= 0' >/dev/null
+  p relai logs "$vm" --follow > "$tmp/live.log" &
+  logs=$!
+  p relai pcap "$vm" --follow > "$tmp/live.pcap" &
+  capture=$!
+  printf '[limits]\nflows=64\n[log]\nbudget=4194304\n[pcap]\nenabled=true\n' >"$tmp/settings"
+  p relai set "$vm" - <"$tmp/settings" >/dev/null
+  p relai get "$vm" --raw | cmp - "$tmp/settings"
+  applied() { p relai usage "$vm" | jq -e '.settings.limits.flows == 64 and .log.budget == 4194304 and .pcap.enabled' >/dev/null; }
+  eventually applied
+  deny p exec "$vm" curl --max-time 1 http://192.0.2.123/
+  eventually grep -q 192.0.2.123 "$tmp/live.log"
+  eventually test -s "$tmp/live.pcap"
+  deny p exec "$vm" curl --max-time 1 http://192.0.2.124/
+  eventually grep -q 192.0.2.124 "$tmp/live.log"
+  p relai logs "$vm" | grep 192.0.2.123 >/dev/null
+  p relai usage "$vm" | jq -e '.log.used_bytes > 0 and .pcap.used_bytes > 0 and .log.disk_bytes > 0 and .pcap.disk_bytes > 0' >/dev/null
+  p relai pcap "$vm" > "$tmp/retained.pcap"
+  test "$(od -An -tx1 -N4 "$tmp/retained.pcap" | tr -d ' ')" = 0a0d0d0a
+  p relai set "$vm" /dev/null >/dev/null
+  reset_settings() { p relai usage "$vm" | jq -e '(.pcap.enabled | not) and .pcap.used_bytes > 0 and .log.budget == 8388608' >/dev/null; }
+  eventually reset_settings
+  test "$pid" = "$(systemctl show -p MainPID --value "$service")"
+  p kill "$vm"
+  wait "$logs" "$capture"
+  p relai get "$vm" | jq -e '.settings == ""' >/dev/null
+  p relai get "$vm" --raw | cmp - /dev/null
+  deny p relai usage "$vm"
+  p relai set "$vm" "$tmp/settings" >/dev/null
+  p relai get "$vm" | jq -e '.effective.pcap.enabled' >/dev/null
+  p rm "$vm"
+)
+
 # Only the routed fixture may be reached, and only through both policies.
 check_relai_policy() (
   set -e
@@ -799,6 +846,7 @@ start_job systemd_checks
 start_job oci_checks
 join_jobs
 
+check_relai_settings
 check_relai_policy
 section "TCP and UDP tunnels"
 deny p --scope team tunnel original-firecracker 5353 --udp --stdio </dev/null

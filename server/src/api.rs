@@ -19,6 +19,11 @@ const ROUTES: &[(&str, &str, &str)] = &[
     ("POST", "/v1/vms/:vm/stop", "Stop"),
     ("POST", "/v1/vms/:vm/kill", "Kill"),
     ("PUT", "/v1/instances/:vm/network", "Network"),
+    ("GET", "/v1/vms/:vm/relai", "Relai.Get"),
+    ("PUT", "/v1/vms/:vm/relai", "Relai.Set"),
+    ("GET", "/v1/vms/:vm/relai/usage", "Relai.Usage"),
+    ("GET", "/v1/vms/:vm/relai/logs", "Relai.Logs"),
+    ("GET", "/v1/vms/:vm/relai/pcap", "Relai.Pcap"),
     ("PUT", "/v1/vms/:vm/memory", "Resize"),
     ("GET", "/v1/vms/:vm/metrics", "Metrics"),
     ("GET", "/v1/metrics", "Metrics"),
@@ -150,6 +155,9 @@ mod tests {
                 "name":"demo", "command":["cat"], "port":22, "mib":512,
                 "mode":"Online", "donor":"disk", "invite":"test", "scope":"team",
             });
+            if tag == "Relai.Set" {
+                fields["settings"] = json!("[pcap]\nenabled=true");
+            }
             if tag == "Copy" {
                 fields["from"] = json!("source");
             }

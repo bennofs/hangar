@@ -21,10 +21,21 @@ of the config. Relative policy paths resolve beside the config file.
 Each policy file contains only `[dns]`, `[[rules]]` and `[[fetch]]`.
 An empty or omitted list denies outbound traffic.
 
-Relai polls the config and all policy files every 200 ms. Invalid changes
-leave the entire active stack intact. Changes to startup addresses, packet
-descriptors, the provider port, logging and capture require a restart. Every
-`[[rules]]` and `[[fetch]]` entry must specify a mode.
+The integration may set `settings = "settings.toml"`. This file resolves
+beside the config and accepts only [limits, log and pcap settings](settings.example.toml).
+Output directories belong to the integration. Inline settings in the
+integration supply defaults for omitted fields. Run `relai check FILE --settings`
+to print the resulting settings as JSON.
+
+Relai polls the integration, settings and policy files every 200 ms. Invalid
+changes leave the active stack intact. Addresses, packet descriptors, the
+provider port, output directories and the optional private `audit_socket`
+require a restart. Limits, logging and capture reload live. Lower count limits
+block growth while existing work drains. Disabling capture seals the active
+segment. Use a private runtime directory for the Unix socket, which exposes
+usage and uncompressed live exports to the supervisor.
+
+Every `[[rules]]` and `[[fetch]]` entry must specify a mode.
 
 * `mode = "pass"` continues to the next outer policy. Only a pass at
   the outermost layer uses a host socket. Omit `hook_token`.

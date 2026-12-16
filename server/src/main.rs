@@ -58,6 +58,8 @@ struct Vm {
     online: bool,
     #[serde(default)]
     relai_config: String,
+    #[serde(default)]
+    relai_settings: String,
     slot: u32,
     uid: u32,
     pending: bool,

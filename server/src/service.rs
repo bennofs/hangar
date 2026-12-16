@@ -61,6 +61,7 @@ fn configure_run(v: &mut Vm, op: &Op) -> Result<bool> {
         relai,
         online,
         relai_config,
+        relai_settings,
         systemd,
         detach,
         tty,
@@ -85,6 +86,10 @@ fn configure_run(v: &mut Vm, op: &Op) -> Result<bool> {
             <= 1,
         "conflicting boot modes"
     );
+    if let Some(text) = relai_settings {
+        network::settings(text)?;
+        v.relai_settings.clone_from(text);
+    }
     select_network(v, *online, *relai, relai_config);
     let mode = *linux || *uefi || *windows || *initrd || *systemd;
     if v.resume {
@@ -391,7 +396,7 @@ fn inspect(v: &Vm, c: &Catalog) -> Result<Value> {
         info["restore"] = json!({
             "backend":v.backend, "cpus":v.cpus, "memory":v.memory,
             "max_memory":v.max, "initrd":v.initrd, "uefi":v.uefi,
-            "online":v.online, "relai_config":v.relai_config, "windows":v.windows, "systemd":v.job.init,
+            "online":v.online, "relai_config":v.relai_config, "relai_settings":v.relai_settings, "windows":v.windows, "systemd":v.job.init,
             "balloon":v.balloon, "tty":v.job.tty, "command":v.job.args
         });
         info
@@ -459,7 +464,7 @@ impl Server {
                     ensure!(scope != "global" && a.can_read(c, scope), DENIED);
                     Ok(())
                 })?;
-                self.connectivity(scope, None, *mode, config.as_deref())?
+                self.connectivity(scope, None, *mode, config.as_deref(), None)?
             }
             Op::Key(KeyOp::List) => self.read(|c| a.keys(c))?,
             Op::Key(_) | Op::Scope { .. } => self.transaction(|c| a.manage(c, &q.op))?,
@@ -497,6 +502,7 @@ impl Server {
         id: Option<&str>,
         mode: Mode,
         config: Option<&str>,
+        overrides: Option<&str>,
     ) -> Result<Value> {
         if let Some(policy) = config {
             ensure!(mode == Mode::Relai, "config requires Relai");
@@ -509,6 +515,9 @@ impl Server {
         if let Some(id) = id {
             let v = next.instances.get_mut(id).context(DENIED)?;
             v.online = online;
+            if let Some(settings) = overrides {
+                v.relai_settings = settings.into();
+            }
             if let Some(policy) = config {
                 v.relai_config = policy.into();
             }
@@ -523,8 +532,10 @@ impl Server {
         let apply = |c: &Catalog| {
             let settings = &c.scopes[scope];
             if let Some(id) = id {
-                if networks.contains_key(id) {
-                    network::configure(&c.instances[id], settings.relai)?;
+                let v = &c.instances[id];
+                if networks.contains_key(id) && (overrides.is_none() || !v.online || settings.relai)
+                {
+                    network::configure(v, settings.relai)?;
                 }
             } else {
                 network::publish_scope(scope, &settings.relai_config)?;
@@ -643,6 +654,13 @@ impl Server {
             Op::Disk(DiskOp::Trim { vm })
             | Op::Stop { vm, .. }
             | Op::Kill { vm }
+            | Op::Relai(
+                RelaiOp::Get { vm, .. }
+                | RelaiOp::Set { vm, .. }
+                | RelaiOp::Usage { vm }
+                | RelaiOp::Logs { vm, .. }
+                | RelaiOp::Pcap { vm, .. },
+            )
             | Op::Network { vm, .. }
             | Op::Disk(DiskOp::Attach { vm, .. })
             | Op::Disk(DiskOp::Detach { vm })
@@ -781,7 +799,25 @@ impl Server {
                 Ok(Value::Null)
             })?,
             Op::Network { mode, config, .. } => {
-                self.connectivity(&v.scope, Some(&id), *mode, config.as_deref())?
+                self.connectivity(&v.scope, Some(&id), *mode, config.as_deref(), None)?
+            }
+            Op::Relai(RelaiOp::Get { .. }) => network::settings(&v.relai_settings)?,
+            Op::Relai(RelaiOp::Set { settings, .. }) => {
+                let info = network::settings(settings)?;
+                let mode = if v.online { Mode::Online } else { Mode::Relai };
+                self.connectivity(&v.scope, Some(&id), mode, None, Some(settings))?;
+                info
+            }
+            Op::Relai(RelaiOp::Usage { .. }) => {
+                let stream = network::audit(&v, 2, false)?;
+                drop(guard);
+                stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+                serde_json::from_reader(stream)?
+            }
+            Op::Relai(RelaiOp::Logs { follow, .. } | RelaiOp::Pcap { follow, .. }) => {
+                let pcap = matches!(q.op, Op::Relai(RelaiOp::Pcap { .. }));
+                let stream = network::audit(&v, u8::from(pcap), *follow)?;
+                return Ok(Reply::Audit(stream, pcap));
             }
             Op::Resize { mib, balloon, .. } => {
                 ensure!(v.running, "VM stopped");

@@ -37,6 +37,10 @@ MiB, disk sizes in bytes, commands as arrays of strings and network mode as
 | GET, DELETE | /instances/{name} | Inspect or delete a VM or image |
 | POST | /vms/{vm}/stop, /kill | Shut down with optional timeout in seconds, or force power off |
 | PUT | /instances/{target}/network | Set mode for a VM, `scope` or `scope/NAME` |
+| GET, PUT | /vms/{vm}/relai | Read or replace VM Relai settings |
+| GET | /vms/{vm}/relai/usage | Active settings and current resource use |
+| GET | /vms/{vm}/relai/logs | JSON Lines, optional `?follow=true` |
+| GET | /vms/{vm}/relai/pcap | pcapng, optional `?follow=true` |
 | PUT | /vms/{vm}/memory | Set mib and optional balloon |
 | GET | /metrics, /vms/{vm}/metrics | Host or VM metrics |
 | PUT, DELETE | /vms/{vm}/disk | Attach a donor or detach |
@@ -58,6 +62,39 @@ For network updates, send `{"mode":"Relai","config":"..."}` with the full TOML p
 For runs and copies, `from` accepts `NAME`, `SCOPE/NAME` or `SCOPE/KIND/NAME`. The scope header selects the destination. Without a source, new VMs use the image named `default` in that scope or in `global`.
 
 Exports use `application/octet-stream`. The first line is a JSON object with the disk's logical size in `bytes`. For memory images it also contains `snapshot.settings` and `snapshot.state`, an ordered array of `[filename,size]` pairs. File streams follow in order, starting with the disk and continuing with each state file. Each newline-terminated JSON pair `[offset,length]` precedes exactly that many raw bytes. Holes read as zeros. Require a final `[size,0]` marker for each file before publishing the export. State filenames must be single path components.
+
+## Relai settings and usage
+
+Use `GET /v1/vms/{vm}/relai` to read the saved TOML string in `settings`
+and the resulting values with defaults in `effective`. To replace the
+overrides, send a JSON object to `PUT` at the same path.
+
+```json
+{"settings":"[limits]\nflows = 64\n[log]\nbudget = 16777216\n[pcap]\nenabled = true\n"}
+```
+
+PUT returns the same shape as GET. An empty string restores Pasiv defaults.
+A run request can also supply `relai_settings` as a TOML string. Settings
+belong to the VM and leave its network mode and both policies unchanged.
+They can be edited while stopped. See [settings and capture](usage.md#relai-settings-and-capture)
+for the allowed fields and storage lifetime.
+
+`GET /v1/vms/{vm}/relai/usage` queries the running Relai instance. Compare
+its `settings` object with GET’s `effective` to check for a pending reload.
+The response includes the flow count and its `tcp`, `datagrams` and `inbound`
+breakdown, plus `handshakes`, `workers`, cached `dns` pairs, active FETCH
+`bodies`, queue depths in `queues` and separate `providers` counts.
+Both `log` and `pcap` report `used_bytes`, `budget` in bytes and `blocked`.
+The budget counts compressed file lengths and outstanding reservations.
+Each output also reports `disk_bytes` from the filesystem blocks allocated
+to its files. The two measurements can differ. `log.records` counts
+pending records. `pcap.enabled` and `forwarding_paused` report live state.
+
+Logs stream as `application/x-ndjson` and captures as `application/x-pcapng`.
+Both endpoints flush pending output and return retained data. Append
+`?follow=true` to keep reading until disconnect or Relai shutdown.
+A capture stream can wait for capture to be enabled. Protect captures as
+sensitive data because they can include TLS secrets.
 
 ## WebSockets
 
