@@ -222,7 +222,7 @@ pub fn run_import(q: Request) -> Result<()> {
             timeout: 60.try_into().unwrap(),
         })?;
         ensure!(!INTERRUPTED.load(Ordering::Relaxed), "import interrupted");
-        let id = builder.call(Op::Freeze {
+        let id = builder.call(Op::Capture {
             from: vm.clone(),
             name,
             fresh: true,

@@ -28,7 +28,7 @@ const ROUTES: &[(&str, &str, &str)] = &[
     ("PUT", "/v1/vms/:vm/disk", "Disk.Attach"),
     ("DELETE", "/v1/vms/:vm/disk", "Disk.Detach"),
     ("POST", "/v1/vms/:vm/trim", "Disk.Trim"),
-    ("POST", "/v1/images", "Freeze"),
+    ("POST", "/v1/images", "Capture"),
     ("GET", "/v1/images/:image/disk", "Export"),
     ("POST", "/v1/images/:image/shares", "Share"),
     ("PUT", "/v1/images/:image/default", "Scope.DefaultImage"),
@@ -155,7 +155,7 @@ mod tests {
                 "name":"demo", "command":["cat"], "port":22, "mib":512,
                 "mode":"Online", "donor":"disk", "invite":"test", "scope":"team",
             });
-            if tag == "Freeze" {
+            if tag == "Capture" {
                 fields["from"] = json!("source");
             }
             let op = decode(method, &path, fields).unwrap_or_else(|e| panic!("{tag}: {e}"));

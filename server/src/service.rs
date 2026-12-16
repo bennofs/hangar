@@ -589,7 +589,7 @@ impl Server {
             | Op::Tunnel { vm, .. }
             | Op::Attach { vm }
             | Op::Exec { vm, .. }
-            | Op::Freeze { from: vm, .. }
+            | Op::Capture { from: vm, .. }
             | Op::Metrics { vm: Some(vm) }
             | Op::Resize { vm, .. } => vm,
             _ => bail!(DENIED),
@@ -756,7 +756,7 @@ impl Server {
                 published.finish()?;
                 Value::Null
             }
-            Op::Freeze {
+            Op::Capture {
                 name: n,
                 fresh,
                 public,

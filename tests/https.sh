@@ -70,7 +70,7 @@ printf 'over wss\n' | remote exec test cat | grep -qx 'over wss'
 for _ in {1..10}; do remote exec test true </dev/null; done
 PASIV_TOKEN=$key PASIV_HOST=$host timeout 45 python3 "$(dirname "$0")/tunnel.py" "$bin" test
 remote kill test
-remote freeze sample --from test --fresh
+remote capture sample --from test --fresh
 remote export sample "$tmp/disk"
 test "$(stat -c %s "$tmp/disk")" = 4194304
 remote rm test

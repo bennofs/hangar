@@ -31,7 +31,7 @@ MiB, disk sizes in bytes, commands as arrays of strings and network mode as
 | Method | Path | Purpose |
 | --- | --- | --- |
 | GET | /login | Discover or validate login |
-| GET | /instances | List VMs and frozen images |
+| GET | /instances | List VMs and images |
 | POST | /vms | Run detached with optional `from` and `fresh` (set `no_create` to require an existing VM) |
 | GET, DELETE | /instances/{name} | Inspect or delete a VM or image |
 | POST | /vms/{vm}/stop, /kill | Shut down with optional timeout in seconds, or force power off |
@@ -40,7 +40,7 @@ MiB, disk sizes in bytes, commands as arrays of strings and network mode as
 | GET | /metrics, /vms/{vm}/metrics | Host or VM metrics |
 | PUT, DELETE | /vms/{vm}/disk | Attach a donor or detach |
 | POST | /vms/{vm}/trim | Trim disk |
-| POST | /images | Freeze VM `from` as `name` with optional `fresh` |
+| POST | /images | Capture VM `from` as image `name` with optional `fresh` |
 | GET | /images/{image}/disk | Download sparse disk |
 | POST | /images/{image}/shares | Share with scope |
 | PUT | /images/{image}/default | Select default with optional global |

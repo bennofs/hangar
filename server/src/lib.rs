@@ -47,7 +47,7 @@ pub enum Op {
     /// Forget saved OAuth credentials for this broker
     Logout,
     /// Create an immutable image from a VM
-    Freeze {
+    Capture {
         name: String,
         #[arg(long)]
         from: String,
@@ -67,7 +67,7 @@ pub enum Op {
         #[arg(long, value_parser = disk_size)]
         size: Option<u64>,
         // The importer supplies the disk's default command, including an
-        // empty command for raw disks. Regular freezes preserve the VM job.
+        // empty command for raw disks. Regular captures preserve the VM job.
         #[arg(skip)]
         import_command: Option<Vec<String>>,
         /// Source digest supplied by the creator
@@ -172,7 +172,7 @@ pub enum Op {
         #[serde(default)]
         command: Vec<String>,
     },
-    /// List VMs and frozen images
+    /// List VMs and images
     #[command(name = "ls")]
     List {
         #[arg(value_enum)]

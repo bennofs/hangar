@@ -199,7 +199,7 @@ def stage_disk(s, name, data):
     require(result.returncode == 0, result.stderr)
     digest = "sha256:" + hashlib.sha256(data).hexdigest()
     require(json.loads(result.stdout)["digest"] == digest, "staged disk mismatch")
-    return ("freeze", name, "--from", "builder", "--replace", "--digest", digest)
+    return ("capture", name, "--from", "builder", "--replace", "--digest", digest)
 
 
 def baseline(s):
@@ -341,7 +341,7 @@ def snapshot_retry(s, label):
     db = audit(s, label)
     live(s, label + " recovered")
     require(not memory_images(db), f"{label}: partial snapshot published")
-    s.run("freeze", "saved", "--from", "source")
+    s.run("capture", "saved", "--from", "source")
     s.boot()
     audit(s, label + " retry")
     s.run("run", "restored", "-d", "--from", "saved")
@@ -359,7 +359,7 @@ def pressure_vm(s, root, backend):
     # EIO, remount read-only or lose a buffered write at the capacity limit.
     print(backend, "snapshot on full Btrfs", flush=True)
     with exhausted(root):
-        result = s.cli("freeze", "saved", "--from", "source", timeout=50)
+        result = s.cli("capture", "saved", "--from", "source", timeout=50)
         s.check(result.returncode == 1 and "os error 28" in result.stderr,
                 f"{backend}: expected snapshot ENOSPC, got {result}")
         print("snapshot result", result.returncode, result.stderr.strip(), flush=True)
@@ -433,7 +433,7 @@ def vm_faults(s, root, fixture, backend):
     s.run("run", "-d", "--no-create", "source")
     s.run("exec", "source", "sh", "-ec", "echo disk >/proof; echo ram >/run/proof; sync")
     # A late commit error must preserve the published snapshot and its disk.
-    inject(s, "catalog.durable", "eio", "freeze", "saved", "--from", "source")
+    inject(s, "catalog.durable", "eio", "capture", "saved", "--from", "source")
     require(len(memory_images(audit(s, backend + " published snapshot"))) == 1,
             "published snapshot missing")
     live(s, backend + " after snapshot publication")
@@ -446,7 +446,7 @@ def vm_faults(s, root, fixture, backend):
              ("snapshot.memory", "kill"), ("snapshot.resume", "eio")]
     s.rng.shuffle(cases)
     for phase, action in cases:
-        label = inject(s, phase, action, "freeze", "saved", "--from", "source")
+        label = inject(s, phase, action, "capture", "saved", "--from", "source")
         if action != "kill":
             live(s, backend + " " + label)
         snapshot_retry(s, backend + " " + label)

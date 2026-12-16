@@ -279,10 +279,10 @@ recover_firmware() {
   p metrics firmware >/dev/null
   deny p exec firmware echo
   deny p disk trim firmware
-  deny p freeze unsupported --from firmware --memory
+  deny p capture unsupported --from firmware --memory
 
   section "Live UEFI disk capture and fork"
-  p freeze live-efi --from firmware
+  p capture live-efi --from firmware
   p run restored-efi -d --from live-efi
   p run forked-efi -d --from firmware --fresh
   for copy in restored-efi forked-efi; do
@@ -361,15 +361,15 @@ check_initrd() {
   deny p disk trim debug
   vm_stopped debug
   deny systemctl is-active --quiet "pasiv-$(p inspect debug | jq -r .id).service"
-  deny p freeze stopped --from debug --memory
-  p freeze image/blank --from vm/debug
+  deny p capture stopped --from debug --memory
+  p capture image/blank --from vm/debug
   p ls | grep -E '^image/blank +frozen'
   p ls vm | grep -E '^vm/debug +stopped'
   p ls --json | jq -e 'any(.[]; .name == "debug" and .kind == "vm") and
                        any(.[]; .name == "blank" and .state == "frozen")' >/dev/null
   deny p run blank
   deny p run image/blank
-  deny p freeze debug --from debug
+  deny p capture debug --from debug
   p inspect image/blank | jq -e '.owned and .restore.initrd and (.memory_snapshot | not) and .disk_capacity_bytes == 1073741824' >/dev/null
   p rm debug
   deny p run debug --from blank --initrd --uefi
@@ -409,7 +409,7 @@ check_initrd() {
   p exec debug test -x /init
   p stop debug
   p disk trim debug | jq -e '.initrd and (.running | not)' >/dev/null
-  p freeze from-debug --from debug --fresh
+  p capture from-debug --from debug --fresh
   p rm debug
   p run restored-debug -d --from from-debug
   p inspect restored-debug | jq -e '.initrd and .backend == "CloudHypervisor"' >/dev/null
@@ -534,7 +534,8 @@ recover_backend() {
   after=$(p disk trim "$original" | jq .disk_bytes)
   test "$after" -lt "$before"
   p metrics "$original" | jq -e '.smaps_kib and .timestamp' >/dev/null
-  p freeze "$save" --from "$original"
+  p capture "$save" --from "$original"
+  p exec "$original" cat /run/volatile | grep -qx ram
   p inspect "$save" | jq -e --arg b "${backend/-/}" '.memory_snapshot and (.restore.backend | ascii_downcase) == $b' >/dev/null
   p ls image --json | jq -e --arg n "$save" 'any(.[]; .name == $n and .memory_snapshot)' >/dev/null
   deny p --scope team inspect "$save"

@@ -32,7 +32,7 @@ The CLI builds images in a temporary VM in the selected scope. The VM follows th
 
 ## Instances
 
-A VM is running or stopped. An image is a frozen instance. Use `run NAME --from IMAGE` to create a VM from an image. An image cannot start in place.
+A VM is running or stopped. An image is an immutable snapshot. Use `run NAME --from IMAGE` to create a VM from an image. An image cannot start in place.
 
 ```sh
 pasiv ls
@@ -54,7 +54,7 @@ pasiv --scope team scope default-image base
 pasiv --scope team key create
 pasiv --scope team run builder -d --offline -- /bin/sleep 3600
 pasiv --scope team exec builder -t /bin/sh
-pasiv --scope team freeze checkpoint --from builder
+pasiv --scope team capture checkpoint --from builder
 pasiv --scope team run copy --from checkpoint
 pasiv --scope team run branch -d --from copy --fresh
 pasiv --scope team inspect branch
@@ -135,12 +135,12 @@ Each VM has a private IPv6 /64 shown as `ipv6_prefix` in inspect. Managed Linux 
 ### Copying a running UEFI guest
 
 ```sh
-pasiv freeze checkpoint --from vm
+pasiv capture checkpoint --from vm
 pasiv run restored --from checkpoint
 pasiv run clone --from vm --fresh
 ```
 
-Both `freeze` and `run --from VM --fresh` briefly pause the VM while copying its disk. The source resumes automatically. The copies are **crash-consistent**. Pasiv cannot flush the guest’s caches, so recent writes may be missing and applications may need recovery on boot. For a clean copy, shut down the guest before running `freeze`.
+Both `capture` and `run --from VM --fresh` briefly pause the VM while copying its disk. The source resumes automatically. The copies are **crash-consistent**. Pasiv cannot flush the guest’s caches, so recent writes may be missing and applications may need recovery on boot. For a clean copy, shut down the guest before running `capture`.
 
 Both copies boot without the source’s RAM or TPM state. Windows-mode copies each get a fresh TPM. If disk encryption depends on the original TPM, you may need a recovery key.
 
@@ -192,30 +192,30 @@ pasiv stop desktop --timeout 120
 
 **`pasiv kill NAME` cuts power immediately**, even while another client waits for `stop`. It skips guest shutdown and sync, so unsaved data can be lost. Both commands keep the VM and its disk for `pasiv run NAME`.
 
-## Freezing and copying instances
+## Capturing and copying instances
 
 ```sh
 pasiv run builder -d --from base
 pasiv exec builder sh -c 'echo ready >/marker'
-pasiv freeze checkpoint --from builder
+pasiv capture checkpoint --from builder
 pasiv inspect image/checkpoint
 pasiv run resumed --from checkpoint
 pasiv run sibling --from vm/builder
 pasiv run fresh --from checkpoint --fresh -- cat /marker
-pasiv freeze prepared --from builder --fresh
+pasiv capture prepared --from builder --fresh
 pasiv stop builder
 pasiv rm vm/builder
 pasiv rm image/checkpoint
 ```
 
-`freeze NAME --from VM` saves an immutable image. The source stays in its original state. Detach secondary disks first. Use `--replace` to move the name while keeping the previous image by ID and preserving pinned defaults.
+`capture NAME --from VM` saves an immutable image. A running source resumes automatically. A stopped source stays stopped. Detach secondary disks first. Use `--replace` to move the name while keeping the previous image by ID and preserving pinned defaults.
 
 | Source | `run NAME --from SOURCE` | With `--fresh` |
 | --- | --- | --- |
 | Running managed VM or image with memory | Resume a copy, detached | Boot a disk copy |
 | Stopped VM, UEFI VM or disk-only image | Boot a disk copy | Boot a disk copy |
 
-By default, freezing a running managed VM saves memory as well as the disk. Use `freeze --fresh` to save just the disk and boot settings. Resuming memory requires compatible CPUs and VMM versions. Use `run --fresh` to change the machine or command when the source has memory.
+By default, capturing a running managed VM saves memory as well as the disk. Use `capture --fresh` to save just the disk and boot settings. Resuming memory requires compatible CPUs and VMM versions. Use `run --fresh` to change the machine or command when the source has memory.
 
 A disk boot inherits the source settings. Supply options such as `--cpus 2`, `--memory 1GiB` or a command after `--` to override them on the new VM. Imports start with the normal managed boot defaults. OCI imports save the entrypoint followed by the command as one argument list. A raw import has no broker-supplied command. The `tty` setting controls allocation of a pseudo-terminal for the main workload.
 

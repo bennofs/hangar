@@ -499,7 +499,7 @@ class Suite:
                         self.run("run", "child", "-d", "--from", "parent", "--fresh")
                     else:
                         self.run("exec", "parent", "sh", "-ec", "echo captured >/run/marker")
-                        self.success(*self.batch(("freeze", "save", "--from", "parent"),
+                        self.success(*self.batch(("capture", "save", "--from", "parent"),
                                                  ("run", "donor", "-d", "--from", "parent", "--fresh")))
                         restores = self.batch(("run", "child", "-d", "--from", "save"),
                                               ("run", "child", "-d", "--from", "save"))

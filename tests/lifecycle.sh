@@ -103,7 +103,7 @@ p stop d
 p disk detach d
 p run vm/copied -d --from vm/foreground --offline --cpus 2 --balloon -- sleep 3600
 p inspect vm/copied | jq -e '.memory == 256 and .max == 1024 and .cpus == 2 and .online == false and .balloon == 0'
-p freeze image/frozen --from vm/copied --fresh
+p capture image/frozen --from vm/copied --fresh
 p stop copied
 p rm vm/copied
 p run copied -d --from image/frozen --memory 384 --max-memory 512 -- sleep 600
