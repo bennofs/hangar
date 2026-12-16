@@ -25,7 +25,7 @@ impl Lab {
     fn new(s: &str) -> Self {
         let dir = env::temp_dir().join(format!("relai-{}", crate::random_u64().unwrap()));
         let cfg = Config::parse(&format!("{s}\n[log]\ndirectory='{}'", dir.display())).unwrap();
-        let audit = audit::Journal::open(cfg.log.clone()).unwrap();
+        let audit = audit::Journal::open(cfg.log.clone(), &cfg.pcap).unwrap();
         Self {
             e: Engine::new(cfg, audit, false),
             dir,

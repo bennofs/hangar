@@ -1,7 +1,9 @@
-//! Reserve a private file before accepting an event. Finalization overwrites
-//! allocated extents and truncates in place, without creating directory entries.
-use crate::policy::Log;
+//! Metadata and packet capture reserve space independently before accepting
+//! events. Both must have capacity for forwarding to continue.
+mod capture;
+use crate::policy::{Log, Pcap};
 use anyhow::{Result, ensure};
+use capture::Capture;
 use ruzstd::{
     decoding::StreamingDecoder,
     encoding::{CompressionLevel, compress_to_vec},
@@ -10,7 +12,7 @@ use serde::Serialize;
 use std::{
     collections::{HashMap, VecDeque},
     fs::{self, File, OpenOptions},
-    io::{self, Read, Write},
+    io::{self, BufReader, Read, Seek, SeekFrom, Write},
     os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -26,8 +28,6 @@ fn now() -> u64 {
 }
 #[derive(Hash, Eq, PartialEq, Clone, Serialize, Debug)]
 pub struct Event {
-    #[serde(skip)]
-    flow: Option<crate::wire::Key>,
     pub direction: &'static str,
     pub protocol: String,
     pub peer: String,
@@ -42,7 +42,6 @@ pub struct Event {
 impl Event {
     pub fn new(k: crate::wire::Key, inbound: bool) -> Self {
         Self {
-            flow: Some(k),
             direction: if inbound { "inbound" } else { "outbound" },
             protocol: match k.2 {
                 6 => "TCP",
@@ -88,23 +87,26 @@ struct Pending {
 }
 pub struct Journal {
     cfg: Log,
+    logs: Store,
+    capture: Option<Capture>,
+    pending: HashMap<Event, Pending>,
+    stopped: bool,
+}
+struct Store {
+    directory: PathBuf,
+    budget: u64,
+    retention_secs: u64,
     used: u64,
     serial: u64,
     closed: VecDeque<(u64, PathBuf, u64)>,
-    pending: HashMap<Event, Pending>,
     blocked: Option<u64>,
-    stopped: bool,
 }
-fn files(dir: &Path) -> Result<Vec<(u64, PathBuf, u64)>> {
+fn files(dir: &Path, ext: &str) -> Result<Vec<(u64, PathBuf, u64)>> {
     let mut v = vec![];
     for e in fs::read_dir(dir)? {
         let e = e?;
         let p = e.path();
-        if !matches!(
-            p.extension().and_then(|v| v.to_str()),
-            Some("logz" | "pcapz")
-        ) || !e.file_type()?.is_file()
-        {
+        if p.extension().and_then(|v| v.to_str()) != Some(ext) {
             continue;
         }
         if p.file_stem()
@@ -114,19 +116,25 @@ fn files(dir: &Path) -> Result<Vec<(u64, PathBuf, u64)>> {
         {
             continue;
         }
-        let m = e.metadata()?;
+        let m = match e.metadata() {
+            // Rotation may reclaim a file during a live directory scan.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            result => result?,
+        };
+        if !m.is_file() {
+            continue;
+        }
         v.push((
             m.modified()?.duration_since(UNIX_EPOCH)?.as_micros() as u64,
             p,
             m.len(),
         ));
     }
-    v.sort();
     Ok(v)
 }
-impl Journal {
-    pub fn open(cfg: Log) -> Result<Audit> {
-        let dir = Path::new(&cfg.directory);
+impl Store {
+    fn open(directory: &str, budget: u64, retention_secs: u64, ext: &str) -> Result<Self> {
+        let dir = Path::new(directory);
         fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
@@ -136,24 +144,25 @@ impl Journal {
             meta.is_dir() && meta.permissions().mode() & 0o077 == 0,
             "log directory must be private (0700)"
         );
-        let closed = files(dir)?;
+        let mut closed = files(dir, ext)?;
+        closed.sort();
         let used = closed.iter().map(|t| t.2).sum();
-        Ok(Arc::new(Mutex::new(Self {
-            cfg,
+        Ok(Self {
+            directory: dir.to_owned(),
+            budget,
+            retention_secs,
             used,
             serial: now(),
             closed: closed.into(),
-            pending: HashMap::new(),
             blocked: None,
-            stopped: false,
-        })))
+        })
     }
     fn reclaim(&mut self) -> Result<()> {
         let Some((t, p, size)) = self.closed.front() else {
             anyhow::bail!("no reclaimable log space")
         };
         ensure!(
-            now().saturating_sub(*t) / 1_000_000 >= self.cfg.retention_secs,
+            now().saturating_sub(*t) / 1_000_000 >= self.retention_secs,
             "retention protects oldest log"
         );
         fs::remove_file(p)?;
@@ -161,43 +170,34 @@ impl Journal {
         self.closed.pop_front();
         Ok(())
     }
-    // A failed allocation gates existing records as well. Periodically
-    // retry the failed reservation so unrelated flows can resume.
-    pub fn available(&self) -> bool {
-        !self.stopped && self.blocked.is_none()
-    }
-    // Serialize the last flush with workers that may still be unwinding
-    // from a host lookup, connect, or TLS shutdown.
-    pub fn close(&mut self) -> Result<()> {
-        self.stopped = true;
-        self.flush(true)
-    }
-    pub fn retry(&mut self) -> Result<()> {
-        if let Some(size) = self.blocked {
-            self.flush(true)?;
-            if let Ok(probe) = self.allocate(size, "probe") {
-                fs::remove_file(probe.path)?;
-                self.used -= probe.size;
-                self.blocked = None;
-            }
+    fn retry(&mut self) -> Result<()> {
+        if let Some(size) = self.blocked
+            && let Ok(probe) = self.allocate(size, "probe")
+        {
+            fs::remove_file(probe.path)?;
+            self.used -= probe.size;
+            self.blocked = None;
         }
         Ok(())
     }
     fn reserve(&mut self, size: u64, ext: &str) -> Result<Slot> {
-        ensure!(self.available(), "journal paused");
         let r = self.allocate(size, ext);
         if r.is_err() {
-            self.blocked = Some(size.min(self.cfg.budget).max(1))
+            self.blocked = Some(size.min(self.budget).max(1))
         }
         r
     }
-    fn allocate(&mut self, size: u64, ext: &str) -> Result<Slot> {
-        ensure!(size <= self.cfg.budget, "record exceeds log budget");
-        while self.used > self.cfg.budget - size {
+    fn make_room(&mut self, size: u64) -> Result<()> {
+        ensure!(size <= self.budget, "record exceeds log budget");
+        while self.used > self.budget - size {
             self.reclaim()?
         }
+        Ok(())
+    }
+    fn allocate(&mut self, size: u64, ext: &str) -> Result<Slot> {
+        self.make_room(size)?;
         self.serial = now().max(self.serial + 1);
-        let path = Path::new(&self.cfg.directory).join(format!("{:020}.{ext}", self.serial));
+        let path = self.directory.join(format!("{:020}.{ext}", self.serial));
         loop {
             let result = (|| -> io::Result<File> {
                 let f = OpenOptions::new()
@@ -223,17 +223,62 @@ impl Journal {
             }
         }
     }
-    fn finish(&mut self, mut s: Slot, b: &[u8]) -> Result<()> {
+    fn append(&mut self, s: &mut Slot, offset: u64, b: &[u8]) -> Result<()> {
         let z = compress_to_vec(b, CompressionLevel::Fastest);
-        let len = z.len() as u64;
+        let len = offset + z.len() as u64;
         ensure!(len <= s.size, "reservation exhausted");
         s.file.write_all(&z)?;
         s.file.set_len(len)?;
         self.used -= s.size - len;
-        self.closed.push_back((now(), s.path, len));
+        s.size = len;
         Ok(())
     }
-    pub fn flush(&mut self, all: bool) -> Result<()> {
+    fn seal(&mut self, s: Slot) {
+        self.closed.push_back((now(), s.path, s.size));
+    }
+    fn finish(&mut self, mut s: Slot, b: &[u8]) -> Result<()> {
+        self.append(&mut s, 0, b)?;
+        self.seal(s);
+        Ok(())
+    }
+}
+impl Journal {
+    pub fn open(cfg: Log, pcap: &Pcap) -> Result<Audit> {
+        let logs = Store::open(&cfg.directory, cfg.budget, cfg.retention_secs, "logz")?;
+        let capture = pcap.enabled.then(|| Capture::open(pcap)).transpose()?;
+        Ok(Arc::new(Mutex::new(Self {
+            cfg,
+            logs,
+            capture,
+            pending: HashMap::new(),
+            stopped: false,
+        })))
+    }
+    pub fn available(&self) -> bool {
+        !self.stopped
+            && self.logs.blocked.is_none()
+            && self
+                .capture
+                .as_ref()
+                .is_none_or(|c| c.store.blocked.is_none())
+    }
+    pub fn close(&mut self) -> Result<()> {
+        self.stopped = true;
+        self.flush_logs(true)?;
+        if let Some(c) = &mut self.capture {
+            c.seal()?;
+        }
+        Ok(())
+    }
+    pub fn tick(&mut self) -> Result<()> {
+        if let Some(c) = &mut self.capture {
+            c.tick()?;
+            c.store.retry()?;
+        }
+        self.flush_logs(self.logs.blocked.is_some())?;
+        self.logs.retry()
+    }
+    fn flush_logs(&mut self, all: bool) -> Result<()> {
         let t = now();
         let keys = self
             .pending
@@ -243,30 +288,19 @@ impl Journal {
             .collect::<Vec<_>>();
         for k in keys {
             let p = self.pending.remove(&k).unwrap();
-            self.finish(p.slot, &serde_json::to_vec(&p.rec)?)?
+            self.logs.finish(p.slot, &serde_json::to_vec(&p.rec)?)?
         }
         Ok(())
     }
     pub fn record(&mut self, e: &Event, start: bool, back: bool, bytes: usize) -> Result<()> {
         ensure!(self.available(), "journal paused");
         let t = now();
-        let mut key = e.clone();
-        if !self.cfg.full {
-            key.flow = None
-        }
-        let e = &key;
-        if self.cfg.full
-            && start
-            && let Some(p) = self.pending.remove(e)
-        {
-            self.finish(p.slot, &serde_json::to_vec(&p.rec)?)?;
-        }
         if !self.pending.contains_key(e) {
             if self.pending.len() >= self.cfg.records {
-                self.flush(true)?
+                self.flush_logs(true)?
             }
             let size = 2048 + 2 * serde_json::to_vec(e)?.len() as u64;
-            let slot = self.reserve(size, "logz")?;
+            let slot = self.logs.reserve(size, "logz")?;
             self.pending.insert(
                 e.clone(),
                 Pending {
@@ -291,68 +325,55 @@ impl Journal {
     }
     pub fn capture(&mut self, data: &[u8], secret: bool) -> Result<()> {
         ensure!(self.available(), "journal paused");
-        if !self.cfg.full {
-            return Ok(());
+        if let Some(c) = &mut self.capture {
+            c.push(data, secret)?;
         }
-        let mut b = vec![];
-        block(
-            &mut b,
-            0x0a0d0d0a,
-            &[0x1a2b3c4d, 1, u32::MAX, u32::MAX],
-            &[],
-        );
-        block(&mut b, 1, &[1, 0], &[]);
-        let t = now();
-        let n = data.len() as u32;
-        if secret {
-            block(&mut b, 10, &[0x544c534b, n], data)
-        } else {
-            block(&mut b, 6, &[0, (t >> 32) as u32, t as u32, n, n], data)
-        }
-        let slot = self.reserve(1024 + 2 * b.len() as u64, "pcapz")?;
-        self.finish(slot, &b)
+        Ok(())
     }
-}
-fn block(b: &mut Vec<u8>, kind: u32, fields: &[u32], data: &[u8]) {
-    let len = (12 + 4 * fields.len() + data.len().next_multiple_of(4)) as u32;
-    for v in [kind, len].iter().chain(fields) {
-        b.extend(v.to_le_bytes())
-    }
-    b.extend(data);
-    b.resize(b.len().next_multiple_of(4), 0);
-    b.extend(len.to_le_bytes())
 }
 pub fn export(dir: &str, pcap: bool, filter: &str, follow: bool) -> Result<()> {
-    let mut seen = std::collections::HashSet::new();
+    let mut offsets = HashMap::new();
+    let ext = if pcap { "pcapz" } else { "logz" };
+    let mut out = io::stdout().lock();
     loop {
-        let mut all = files(Path::new(dir))?;
-        all.sort_by_key(|t| t.1.clone());
-        for (_, path, _) in &all {
-            if path.extension().unwrap() != if pcap { "pcapz" } else { "logz" }
-                || seen.contains(path)
-            {
+        let mut all = files(Path::new(dir), ext)?;
+        all.sort_by(|a, b| a.1.cmp(&b.1));
+        let mut previous = std::mem::take(&mut offsets);
+        for (_, path, len) in all {
+            let start = previous.remove(&path).unwrap_or(0);
+            let offset = offsets.entry(path.clone()).or_insert(start);
+            if *offset >= len {
                 continue;
             }
-            let Ok(mut decoder) = StreamingDecoder::new(File::open(path)?) else {
-                continue;
+            let file = match File::open(&path) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                f => f?,
             };
-            let mut b = vec![];
-            if decoder.read_to_end(&mut b).is_err() {
-                continue;
+            let mut reader = BufReader::new(file);
+            reader.seek(SeekFrom::Start(*offset))?;
+            // Only publish complete frames. A live reservation may still contain zeros.
+            while *offset < len {
+                let Ok(mut decoder) = StreamingDecoder::new(&mut reader) else {
+                    break;
+                };
+                let mut b = Vec::new();
+                if decoder.read_to_end(&mut b).is_err() {
+                    break;
+                }
+                if pcap {
+                    out.write_all(&b)?;
+                } else if let Ok(s) = String::from_utf8(b)
+                    && s.contains(filter)
+                {
+                    writeln!(out, "{s}")?;
+                }
+                *offset = reader.stream_position()?;
             }
-            if pcap {
-                io::stdout().write_all(&b)?
-            } else if let Ok(s) = String::from_utf8(b)
-                && s.contains(filter)
-            {
-                println!("{s}")
-            }
-            seen.insert(path.clone());
         }
+        out.flush()?;
         if !follow {
             return Ok(());
         }
-        seen.retain(|p| p.exists());
         std::thread::sleep(std::time::Duration::from_millis(200))
     }
 }
@@ -360,32 +381,86 @@ pub fn export(dir: &str, pcap: bool, filter: &str, follow: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn reserved_flush_and_retention() {
-        let dir = std::env::temp_dir().join(format!("relai-log-{}", crate::random_u64().unwrap()));
-        let log = Journal::open(Log {
-            directory: dir.display().to_string(),
-            budget: 2700,
-            retention_secs: 300,
-            ..Default::default()
-        })
-        .unwrap();
-        let mut journal = log.lock().unwrap();
-        let mut e = Event::new(
+    fn event(source_port: u16) -> Event {
+        Event::new(
             crate::wire::Key(
-                "10.0.2.15:1000".parse().unwrap(),
+                ([10, 0, 2, 15], source_port).into(),
                 "192.0.2.1:443".parse().unwrap(),
                 6,
             ),
             false,
-        );
+        )
+    }
+
+    #[test]
+    fn separate_budgets_and_recovery() {
+        let dir =
+            std::env::temp_dir().join(format!("relai-budgets-{}", crate::random_u64().unwrap()));
+        // Even when sharing a directory, each store owns only its own files.
+        let log = Log {
+            directory: dir.display().to_string(),
+            budget: 2700,
+            ..Default::default()
+        };
+        let pcap = Pcap {
+            enabled: true,
+            directory: log.directory.clone(),
+            budget: 1280,
+            segment_bytes: 128,
+            ..Default::default()
+        };
+        let audit = Journal::open(log.clone(), &pcap).unwrap();
+        let mut journal = audit.lock().unwrap();
+        journal.record(&event(1000), true, false, 48).unwrap();
+        journal.capture(&[1; 48], false).unwrap();
+        assert!(journal.capture(&[2; 48], false).is_err());
+        assert!(!journal.available());
+        journal.flush_logs(true).unwrap();
+        journal.tick().unwrap();
+        assert!(!journal.available());
+        let log_path = journal.logs.closed[0].1.clone();
+        let capture = journal.capture.as_mut().unwrap();
+        capture.store.retention_secs = 0;
+        journal.tick().unwrap();
+        assert!(journal.available());
+        assert!(log_path.exists());
+        journal.capture(&[3; 48], false).unwrap();
+        journal.close().unwrap();
+        let audit = Journal::open(log, &pcap).unwrap();
+        let mut reopened = audit.lock().unwrap();
+        assert_eq!(reopened.logs.used, log_path.metadata().unwrap().len());
+        let capture = &reopened.capture.as_ref().unwrap().store;
+        let path = capture.closed[0].1.clone();
+        assert_eq!(capture.used, path.metadata().unwrap().len());
+        reopened.logs.budget = reopened.logs.used;
+        assert!(reopened.record(&event(1000), true, false, 10).is_err());
+        assert!(!reopened.available());
+        assert!(path.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn reserved_flush_and_retention() {
+        let dir = std::env::temp_dir().join(format!("relai-log-{}", crate::random_u64().unwrap()));
+        let log = Journal::open(
+            Log {
+                directory: dir.display().to_string(),
+                budget: 2700,
+                retention_secs: 300,
+                ..Default::default()
+            },
+            &Pcap::default(),
+        )
+        .unwrap();
+        let mut journal = log.lock().unwrap();
+        let mut e = event(1000);
         journal.record(&e, true, false, 3).unwrap();
-        journal.record(&e, true, true, 4).unwrap();
+        journal.record(&event(1001), true, true, 4).unwrap();
         e.port = 80;
         assert!(journal.record(&e, true, false, 2).is_err());
         assert!(!journal.available());
-        journal.flush(true).unwrap();
-        let p = &journal.closed[0].1;
+        journal.flush_logs(true).unwrap();
+        let p = &journal.logs.closed[0].1;
         let mut s = String::new();
         StreamingDecoder::new(File::open(p).unwrap())
             .unwrap()
@@ -393,12 +468,12 @@ mod tests {
             .unwrap();
         assert!(s.contains("\"attempts\":2"));
         assert!(s.contains("\"bytes\":[3,4]"));
-        assert!(journal.reclaim().is_err());
-        journal.cfg.retention_secs = 0;
-        journal.reclaim().unwrap();
-        journal.retry().unwrap();
+        assert!(journal.logs.reclaim().is_err());
+        journal.logs.retention_secs = 0;
+        journal.logs.reclaim().unwrap();
+        journal.tick().unwrap();
         assert!(journal.available());
-        assert_eq!(journal.used, 0);
+        assert_eq!(journal.logs.used, 0);
         fs::remove_dir_all(dir).unwrap()
     }
 }

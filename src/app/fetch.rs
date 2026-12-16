@@ -301,7 +301,7 @@ pub fn serve(w: &Worker, p: &mut Permit, front: Transport, https: bool) -> Resul
             w.record(&p.event, true, false, request.len() + body.len())?;
             let mut upstream = w.connect(p)?;
             if https {
-                upstream = upstream.tls(tls::client(&n, false, &w.audit, cfg.log.full)?.into())
+                upstream = upstream.tls(tls::client(&n, false, &w.audit, cfg.pcap.enabled)?.into())
             }
             check(p)?;
             upstream.write_all(request.as_bytes())?;

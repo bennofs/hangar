@@ -222,7 +222,7 @@ fn main() -> Result<()> {
         );
         socket::getpeername::<UnixAddr>(p)?;
     }
-    let audit = audit::Journal::open(c.log.clone())?;
+    let audit = audit::Journal::open(c.log.clone(), &c.pcap)?;
     let mut e = Engine::new(c, audit.clone(), passt);
     #[cfg(target_os = "linux")]
     let mut backend = vhost
@@ -285,9 +285,7 @@ fn main() -> Result<()> {
                     Err(err) => eprintln!("reload failed: {err}"),
                     _ => (),
                 }
-                let mut journal = audit.lock().unwrap();
-                journal.flush(false)?;
-                journal.retry()?;
+                audit.lock().unwrap().tick()?;
             }
             thread::sleep(Duration::from_millis(1))
         }

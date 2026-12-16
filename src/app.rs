@@ -210,7 +210,7 @@ impl Worker {
         let mut back = self.connect(&mut p)?;
         if p.rule.intercept {
             front = front.tls(tls::server(&c, &p.event.peer, &self.audit)?.into());
-            back = back.tls(tls::client(&p.event.peer, true, &self.audit, c.log.full)?.into())
+            back = back.tls(tls::client(&p.event.peer, true, &self.audit, c.pcap.enabled)?.into())
         }
         front.nonblocking()?;
         back.nonblocking()?;

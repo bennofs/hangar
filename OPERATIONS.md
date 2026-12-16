@@ -18,7 +18,7 @@ as the client. The raw Ethernet descriptor carries no TAP packet-info header.
 
 Edits and replacements are polled every 200 ms. Invalid changes leave the
 active policy intact. Changes to startup addresses, packet descriptors,
-route definitions and logging settings require a restart. Change the
+route definitions, logging and capture settings require a restart. Change the
 `route` field on a rule to move future flows between configured routes.
 Omitting it selects direct sockets. A wildcard host is limited to public
 destinations outside the host. ICMP rules omit the port. TCP and UDP port
@@ -48,23 +48,35 @@ uses host trust roots. A supplied issuer must be a matching PEM CA and key.
 
 ## Audit files
 
-Use a dedicated directory accessible only to its owner. Relai creates it
-with mode 0700. Full capture contains guest traffic and TLS secrets. Keep
+Relai always aggregates matching attempts into a single metadata record
+until it flushes. Set `pcap.enabled = true` to capture packets independently.
+
+Use private directories. Relai creates them with mode 0700. Captures
+contain guest traffic and TLS secrets. Keep
 exports equally private. Logs use microseconds since the Unix epoch and
 two-element counters ordered by request and reply.
 
 ```sh
 umask 077
 relai logs relai-logs --filter FETCH > fetch.jsonl
-relai pcap relai-logs > traffic.pcapng
-relai pcap relai-logs --follow | wireshark -k -i -
+relai pcap relai-pcap > traffic.pcapng
+relai pcap relai-pcap --follow | wireshark -k -i -
 ```
 
-The budget covers reserved and compressed file lengths. Allow additional
-filesystem space for directory entries, allocation granularity and inodes.
-Reservation requires filesystem preallocation support. Light records are
-visible after a flush. Shutdown flushes pending metadata. Each full capture
-file is an independent pcapng section. The reader concatenates them.
+Each output has a separate byte budget (1 GiB by default) covering
+reservations and compressed file lengths. Allow extra space for filesystem
+blocks, directories and inodes. The filesystem must support preallocation.
+Under pressure each output reclaims its own oldest closed files first.
+`retention_secs` protects recent files for at least 300 seconds by default.
+If either output cannot reserve space, forwarding pauses until it can.
+
+Both outputs use Zstandard. Metadata becomes visible after a flush.
+Each `.pcapz` segment contains one pcapng section. By default segments
+rotate after 10 seconds or before the next packet would exceed 16 MiB
+of uncompressed pcapng data, whichever comes first. Individual packets
+stay intact. Adjust these thresholds with `pcap.segment_secs` and
+`pcap.segment_bytes`. Capture batches flush every 200 ms or when full.
+The reader can follow the active segment. Shutdown flushes both outputs.
 
 ## Verification
 

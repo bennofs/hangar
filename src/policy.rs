@@ -56,7 +56,6 @@ impl Default for Limits {
 #[serde(default, deny_unknown_fields)]
 pub struct Log {
     pub directory: String,
-    pub full: bool,
     pub budget: u64,
     pub retention_secs: u64,
     pub records: usize,
@@ -65,10 +64,31 @@ impl Default for Log {
     fn default() -> Self {
         Self {
             directory: "relai-logs".into(),
-            full: false,
             budget: 1 << 30,
             retention_secs: 300,
             records: 1024,
+        }
+    }
+}
+#[derive(Clone, Deserialize, PartialEq, Debug)]
+#[serde(default, deny_unknown_fields)]
+pub struct Pcap {
+    pub enabled: bool,
+    pub directory: String,
+    pub budget: u64,
+    pub retention_secs: u64,
+    pub segment_bytes: usize,
+    pub segment_secs: u64,
+}
+impl Default for Pcap {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            directory: "relai-pcap".into(),
+            budget: 1 << 30,
+            retention_secs: 300,
+            segment_bytes: 16 << 20,
+            segment_secs: 10,
         }
     }
 }
@@ -82,6 +102,7 @@ pub struct Config {
     pub routes: HashMap<String, Route>,
     pub limits: Limits,
     pub log: Log,
+    pub pcap: Pcap,
     pub dns: HashMap<String, Vec<IpAddr>>,
     pub rules: Vec<Rule>,
     pub fetch: Vec<Fetch>,
@@ -180,7 +201,9 @@ impl Config {
                 && l.idle_secs > 0
                 && l.handshake_secs > 0
                 && l.body_bytes > 0
-                && c.log.records > 0,
+                && c.log.records > 0
+                && c.pcap.segment_bytes > 0
+                && c.pcap.segment_secs > 0,
             "invalid limits"
         );
         let mut fds = HashSet::new();
@@ -286,8 +309,9 @@ impl Policy {
                 && old.ipv6 == c.ipv6
                 && old.inbound == c.inbound
                 && old.routes == c.routes
-                && old.log == c.log,
-            "network devices, addresses and logging require restart"
+                && old.log == c.log
+                && old.pcap == c.pcap,
+            "network devices, addresses, logging and capture require restart"
         );
         let keep = |(n, _): &(String, IpAddr)| {
             (c.permitted(n)

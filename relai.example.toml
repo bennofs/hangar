@@ -36,10 +36,18 @@ body_bytes = 1048576
 
 [log]
 directory = "relai-logs"
-full = false
 budget = 1073741824
 retention_secs = 300
 records = 1024
+
+# Independent of metadata logging. Captures include traffic and TLS secrets.
+[pcap]
+enabled = false
+directory = "relai-pcap"
+budget = 1073741824
+retention_secs = 300
+segment_bytes = 16777216
+segment_secs = 10
 
 # Keys are lowercase names. An empty array delegates to the host resolver.
 # A nonempty array supplies local answers. Neither grants a connection.

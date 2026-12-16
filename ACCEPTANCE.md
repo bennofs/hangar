@@ -116,21 +116,21 @@ originates every upstream connection, datagram and ping.
 - Log FETCH per request in place of transport records. Include method and
   canonical path without query, e.g.
   `FETCH cf.install.determinate.systems:443 POST /check-in`.
-- Lightweight mode stores metadata only. Merge by direction, protocol, peer,
+- Merge metadata by direction, protocol, peer,
   port, route, decision, outcome, reason and FETCH method and path.
   Flush after five minutes of inactivity, at the memory limit and on
   shutdown. Start a new record after each flush.
-- Full mode keeps each attempt separate and captures raw Ethernet traffic
-  as pcapng for storage and live streaming. Embed available TLS session
-  keys in Decryption Secrets Blocks. Restrict access to both outputs.
+- When packet capture is enabled, store raw Ethernet traffic in rotating
+  pcapng segments for storage and live streaming. Embed available TLS
+  session keys in Decryption Secrets Blocks. Restrict access to both outputs.
 - Before accepting a record into memory, preallocate enough disk space
   for its worst-case encoded size and all flush overhead. Flushing must
   succeed even if the disk fills afterward. Crashes may lose unflushed
   records. Compress logs and captures with Zstandard at low CPU cost.
   Provide CLI reading, filtering and export.
-- Apply one disk budget to logs and captures. Reclaim oldest first, keeping
-  every record newer than the configured minimum retention age, measured
-  from its last event. Stop forwarding, including on open flows, whenever
+- Apply separate budgets to logs and captures. Within each, reclaim the
+  oldest files first. Protect each file for the configured minimum
+  retention age from its last event. Stop forwarding, including on open flows, whenever
   space cannot be reserved. Resume when space becomes available.
 
 ## Documentation, review and testing
@@ -154,4 +154,4 @@ originates every upstream connection, datagram and ping.
   midstream resets, stalled, truncated and malformed responses and recovery.
 - Benchmark TCP, UDP, TLS passthrough, intercepted TLS and FETCH against
   direct transfers per ingress. Measure throughput, latency, CPU and memory
-  under concurrent load with each logging mode.
+  under concurrent load with and without packet capture.

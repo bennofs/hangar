@@ -86,12 +86,12 @@ pub fn server(c: &Config, n: &str, a: &Audit) -> Result<ServerConnection> {
             vec![leaf.der().clone()],
             PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
         )?;
-    if c.log.full {
+    if c.pcap.enabled {
         cfg.key_log = Arc::new(Keys(a.clone()))
     }
     Ok(ServerConnection::new(Arc::new(cfg))?)
 }
-pub fn client(n: &str, intercept: bool, a: &Audit, full: bool) -> Result<ClientConnection> {
+pub fn client(n: &str, intercept: bool, a: &Audit, capture: bool) -> Result<ClientConnection> {
     let b =
         ClientConfig::builder_with_provider(provider()).with_safe_default_protocol_versions()?;
     let mut cfg = if intercept {
@@ -104,7 +104,7 @@ pub fn client(n: &str, intercept: bool, a: &Audit, full: bool) -> Result<ClientC
         ensure!(!roots.is_empty(), "no trust roots");
         b.with_root_certificates(roots).with_no_client_auth()
     };
-    if full {
+    if capture {
         cfg.key_log = Arc::new(Keys(a.clone()))
     }
     Ok(ClientConnection::new(

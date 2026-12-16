@@ -3,6 +3,7 @@ from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
+import select
 import socket
 import struct
 import subprocess
@@ -52,11 +53,13 @@ class Process(unittest.TestCase):
         self.root = Path(temp.name)
         self.config = self.root / "config"
         self.logs = self.root / "logs"
+        self.pcap = self.root / "pcap"
+        self.capture = f'[pcap]\nenabled=true\ndirectory="{self.pcap}"\n'
         self.base = f'[log]\ndirectory="{self.logs}"\n'
         self.config.write_text(self.base)
 
-    def test_stream_and_full_capture(self):
-        self.config.write_text(self.base + "full=true\n")
+    def test_stream_and_capture(self):
+        self.config.write_text(self.base + self.capture)
         with self.stream() as (guest, link):
             with process(self.root, ["--fd", str(link.fileno())], [link]) as (p, ready):
                 self.assertEqual(os.read(ready, 1), b"1")
@@ -68,9 +71,36 @@ class Process(unittest.TestCase):
                     self.assertEqual(guest.recv(42, socket.MSG_WAITALL)[:12], MAC + GATEWAY)
                 guest.close()
                 self.assertEqual(p.wait(2), 0)
-        data = subprocess.check_output([RELAI, "pcap", self.logs])
-        self.assertEqual(data.count(b"\x0a\x0d\x0d\x0a"), 4)
-        self.assertIn(ARP, data)
+        data = subprocess.check_output([RELAI, "pcap", self.pcap])
+        self.assertEqual(data.count(b"\x0a\x0d\x0d\x0a"), 1)
+        self.assertEqual(data.count(ARP), 2)
+        self.assertEqual(len(list(self.pcap.iterdir())), 1)
+        self.assertEqual(list(self.logs.iterdir()), [])
+
+    def test_follow_across_flush_and_rotation(self):
+        # A section header and four padded 42-byte packets fit in 352 bytes.
+        self.config.write_text(self.base + self.capture + "segment_bytes=352\n")
+        with self.stream(socket.SOCK_DGRAM) as (guest, link):
+            with process(self.root, ["--ethernet-fd", str(link.fileno())], [link]) as (_, ready):
+                self.assertEqual(os.read(ready, 1), b"1")
+                with subprocess.Popen([RELAI, "pcap", self.pcap, "--follow"],
+                                      stdout=subprocess.PIPE) as reader:
+                    live = bytearray()
+                    try:
+                        for expected in [200, 352, 552]:
+                            guest.send(ARP)
+                            self.assertEqual(guest.recv(42)[:12], MAC + GATEWAY)
+                            while len(live) < expected:
+                                self.assertTrue(select.select([reader.stdout], [], [], 3)[0])
+                                chunk = os.read(reader.stdout.fileno(), 4096)
+                                self.assertTrue(chunk)
+                                live.extend(chunk)
+                            self.assertEqual(len(live), expected)
+                    finally:
+                        reader.terminate()
+        self.assertEqual(len(list(self.pcap.iterdir())), 2)
+        self.assertEqual(live, subprocess.check_output([RELAI, "pcap", self.pcap]))
+        self.assertEqual(live.count(ARP), 3)
 
     @contextmanager
     def stream(self, kind=socket.SOCK_STREAM):
@@ -105,6 +135,7 @@ class Process(unittest.TestCase):
 
     @unittest.skipUnless(os.environ.get("RELAI_TEST_TMPFS"), "needs isolated tmpfs")
     def test_full_disk(self):
+        self.config.write_text(self.base + self.capture)
         with self.stream(socket.SOCK_DGRAM) as (guest, link):
             with process(self.root, ["--ethernet-fd", str(link.fileno())], [link]) as (_, ready):
                 self.assertEqual(os.read(ready, 1), b"1")
@@ -120,6 +151,7 @@ class Process(unittest.TestCase):
                     self.assertEqual(os.statvfs(self.root).f_bavail, 0)
             record = json.loads(subprocess.check_output([RELAI, "logs", self.logs]))
             self.assertEqual(record["decision"], "deny")
+            self.assertIn(datagram(8080), subprocess.check_output([RELAI, "pcap", self.pcap]))
 
     @unittest.skipUnless(sys.platform == "linux", "vhost-user is Linux-only")
     def test_vhost_user(self):
