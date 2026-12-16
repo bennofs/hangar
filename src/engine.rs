@@ -29,14 +29,24 @@ struct Inbound {
     last: Instant,
     sequence: u16,
 }
+enum Route {
+    Provider(u64),
+    Host {
+        socket: Option<UdpSocket>,
+        original: Vec<u8>,
+    },
+}
 struct Datagram {
     decision: Decision,
     generation: u64,
     last: Instant,
-    socket: Option<UdpSocket>,
+    route: Route,
     sequence: u16,
-    original: Vec<u8>,
-    claim: Option<u64>,
+}
+impl Datagram {
+    fn claimed_by(&self, id: u64) -> bool {
+        matches!(self.route, Route::Provider(claim) if claim == id)
+    }
 }
 struct Tcp {
     active: crate::app::Active,
@@ -44,7 +54,6 @@ struct Tcp {
     back: Option<(u64, Endpoint)>,
     last: Instant,
     born: Instant,
-    started: bool,
     ready: Arc<AtomicBool>,
     cancel: Arc<AtomicBool>,
     worker: Option<(Worker, UnixStream)>,
@@ -247,7 +256,7 @@ impl Engine {
                     if let Some(p) = parse(&b) {
                         let k = p.key;
                         self.revalidate(k);
-                        if self.data.get(&k).is_some_and(|d| d.claim == Some(id)) {
+                        if self.data.get(&k).is_some_and(|d| d.claimed_by(id)) {
                             self.reply(&error_packet(k, &b, Some(mtu)));
                         }
                     }
@@ -424,7 +433,6 @@ impl Engine {
                         back: None,
                         born: Instant::now(),
                         last: Instant::now(),
-                        started: false,
                         ready,
                         cancel,
                         worker: Some((w, b)),
@@ -496,14 +504,17 @@ impl Engine {
                 denied(&self.audit, k, "no matching rule");
                 return Ok(());
             };
-            let claim = if let Some(token) = decision.terminal().mode.hook_token() {
-                let Some(id) = self.providers.claim(token, true) else {
+            let route = if let Some(token) = decision.terminal().mode.hook_token() {
+                let Some(id) = self.providers.udp_claim(token) else {
                     denied(&self.audit, k, "no UDP provider");
                     return Ok(());
                 };
-                Some(id)
+                Route::Provider(id)
             } else {
-                None
+                Route::Host {
+                    socket: None,
+                    original: vec![],
+                }
             };
             self.data.insert(
                 k,
@@ -511,10 +522,8 @@ impl Engine {
                     decision,
                     generation,
                     last: Instant::now(),
-                    socket: None,
                     sequence: 0,
-                    original: vec![],
-                    claim,
+                    route,
                 },
             );
         }
@@ -527,25 +536,29 @@ impl Engine {
             .record(&e, new, false, p.raw.len())?;
         d.last = Instant::now();
         d.sequence = word(&p.body[6..]);
-        d.original = p.raw[..p.raw.len().min(1232)].to_vec();
-        if let Some(id) = d.claim {
-            match self.providers.send(id, p.raw, &self.cfg) {
+        match &mut d.route {
+            Route::Provider(id) => match self.providers.send(*id, p.raw, &self.cfg) {
                 Ok(out) => self.outputs(out),
                 Err(err) => {
                     self.data.remove(&k);
                     denied(&self.audit, k, "provider unavailable");
                     return Err(err);
                 }
-            }
-        } else {
-            if d.socket.is_none() {
-                d.socket = Some(socket(dst, k.2)?);
-            }
-            let s = d.socket.as_ref().unwrap();
-            if let Err(err) = s.send(if k.2 == 17 { &p.body[8..] } else { p.body }) {
-                self.data.remove(&k);
-                self.reply(&error_packet(k, p.raw, None));
-                return Err(err.into());
+            },
+            Route::Host {
+                socket: host,
+                original,
+            } => {
+                *original = p.raw[..p.raw.len().min(1232)].to_vec();
+                let s = match host {
+                    Some(s) => s,
+                    None => host.insert(socket(dst, k.2)?),
+                };
+                if let Err(err) = s.send(if k.2 == 17 { &p.body[8..] } else { p.body }) {
+                    self.data.remove(&k);
+                    self.reply(&error_packet(k, p.raw, None));
+                    return Err(err.into());
+                }
             }
         }
         Ok(())
@@ -629,8 +642,7 @@ impl Engine {
         }
         if let Some(quoted) = related(&p) {
             self.revalidate(quoted);
-            if quoted.0.ip() == k.0.ip()
-                && self.data.get(&quoted).is_some_and(|d| d.claim == Some(id))
+            if quoted.0.ip() == k.0.ip() && self.data.get(&quoted).is_some_and(|d| d.claimed_by(id))
             {
                 self.datagram_reply(quoted, b);
             } else if quoted.0.ip() == k.0.ip()
@@ -661,7 +673,7 @@ impl Engine {
         } else {
             self.revalidate(k);
             if let Some(d) = self.data.get(&k)
-                && d.claim == Some(id)
+                && d.claimed_by(id)
                 && (k.2 == 17 || echo(&p, true) && d.sequence == word(&p.body[6..]))
             {
                 self.datagram_reply(k, b);
@@ -714,14 +726,16 @@ impl Engine {
             .retain(|_, f| f.last.elapsed().as_secs() < l.idle_secs);
         let outputs = self.providers.poll(&cfg, buf);
         self.outputs(outputs);
-        self.data
-            .retain(|_, f| f.claim.is_none_or(|id| self.providers.active(id)));
+        self.data.retain(|_, f| match f.route {
+            Route::Host { .. } => true,
+            Route::Provider(id) => self.providers.active(id),
+        });
         while let Some(b) = self.answers.pop() {
             self.reply(&b)
         }
         while let Some(Dial(k, token, pipe)) = self.dials.pop() {
             if let Some(t) = self.tcp.get_mut(&k)
-                && let Some(id) = self.providers.claim(&token, false)
+                && let Some(id) = self.providers.tcp_claim(&token)
                 && let Ok(back) = Endpoint::new(k.0, Some(k.1), 1500, l.buffer, l.queue, pipe)
             {
                 t.back = Some((id, back))
@@ -740,7 +754,13 @@ impl Engine {
         for k in self.data.keys().copied().collect::<Vec<_>>() {
             self.revalidate(k);
             let Some(d) = self.data.get(&k) else { continue };
-            let Some(s) = &d.socket else { continue };
+            let Route::Host {
+                socket: Some(s),
+                original,
+            } = &d.route
+            else {
+                continue;
+            };
             let b = match s.recv(buf) {
                 Ok(n) if k.2 == 17 && n <= 65507 => udp(k.reverse(), &buf[..n]),
                 Ok(n) if k.2 != 17 => {
@@ -762,7 +782,7 @@ impl Engine {
                     ip(k.1.ip(), k.0.ip(), k.2, payload.to_vec())
                 }
                 Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
-                    error_packet(k, &d.original, None)
+                    error_packet(k, original, None)
                 }
                 _ => continue,
             };
@@ -781,9 +801,10 @@ impl Engine {
             if t.last.elapsed().as_secs() >= l.idle_secs {
                 continue;
             }
-            if !t.started && matches!(t.front.state(), State::Established | State::CloseWait) {
+            if matches!(t.front.state(), State::Established | State::CloseWait)
+                && let Some((w, pipe)) = t.worker.take()
+            {
                 let Ok(token) = self.worker() else { continue };
-                let (w, pipe) = t.worker.take().unwrap();
                 if std::thread::Builder::new()
                     .spawn(move || {
                         let _token = token;
@@ -795,7 +816,6 @@ impl Engine {
                 {
                     continue;
                 }
-                t.started = true;
             }
             if let Some((claim, back)) = &mut t.back {
                 let Ok(packets) = back.step(None) else {
