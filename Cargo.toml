@@ -1,5 +1,6 @@
 [workspace]
-members = ["cli", "server", "guest", "relai"]
+members = ["cli", "server", "guest"]
+exclude = ["relai"]
 resolver = "3"
 
 [workspace.dependencies]

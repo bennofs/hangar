@@ -10,7 +10,7 @@ let
         src = lib.fileset.toSource {
           root = ./.;
           fileset = lib.fileset.unions ([
-            ./Cargo.lock ./Cargo.toml ./cli/Cargo.toml ./server/Cargo.toml ./guest/Cargo.toml ./relai/Cargo.toml
+            ./Cargo.lock ./Cargo.toml ./cli/Cargo.toml ./server/Cargo.toml ./guest/Cargo.toml
           ] ++ sources);
         };
         cargoExtraArgs = "--locked --offline " + flags;
@@ -21,7 +21,7 @@ let
       cargoArtifacts = craneLib.buildDepsOnly args;
     } // extra);
   # Explicit binary targets let Cargo load members whose sources are omitted.
-  relai = build pkgs "relai" [ ./relai/src ] "-p relai" {};
+  relai = import ./relai/package.nix { inherit pkgs crane; };
   init = build pkgs.pkgsStatic "pasiv-init" [ ./guest/src ] "-p pasiv-guest --bins" {};
   guest = import ./guest { inherit pkgs init; };
   host = build pkgs "pasiv" [ ./cli/src ./server/src ./guest/src/lib.rs ] "-p pasiv -p pasiv-server" {

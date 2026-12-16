@@ -8,7 +8,7 @@ Run `./build` for the release package. It prints the package path and forwards a
 
 For quick host edits use `package=$(./build --dev)` with a local Rust toolchain. Cargo reuses `target/debug` across edits. Nix snapshots the `pasiv`, `pasivd` and `relai` debug executables and wraps them with the same guest and runtime dependencies as the release build. Use this package on the build host only. Run `./build` for release verification and timing.
 
-Run `./build .#relai` for the standalone Relai package. See [Operating Relai](../relai/OPERATIONS.md) for its process tests.
+Relai has its own Cargo manifest, lockfile and Nix flake. Pasiv imports Relai’s package with Pasiv’s pinned Nix inputs. Run `./build .#relai` to build it with those inputs or `./build ./relai#default` to use Relai’s pins. Run the [Relai process tests](../relai/OPERATIONS.md) from the `relai` directory.
 
 Crane caches compiled dependencies separately for the Pasiv host binaries, static guest and Relai. A change to the shared guest library rebuilds the host and guest. Run `tests/build.sh` to check which derivations change after source edits.
 
