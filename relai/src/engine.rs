@@ -132,15 +132,19 @@ fn socket(dst: SocketAddr, p: u8) -> Result<UdpSocket> {
 fn error_packet(k: Key, b: &[u8], mtu: Option<usize>) -> Vec<u8> {
     let v4 = k.0.is_ipv4();
     let mut payload = vec![0; 8];
-    payload[..2].copy_from_slice(&match (v4, mtu.is_some()) {
-        (true, true) => [3, 4],
-        (true, false) => [3, 3],
-        (false, true) => [2, 0],
-        (false, false) => [1, 4],
-    });
-    if let Some(m) = mtu {
-        payload[4..8].copy_from_slice(&(m as u32).to_be_bytes())
-    }
+    // A missing hint after EMSGSIZE (zero) or an unusable IPv6 link
+    // calls for unreachable, since the sender cannot use that MTU.
+    let code = match (v4, mtu) {
+        (true, None) => [3, 3],
+        (false, None) => [1, 4],
+        (true, Some(0)) => [3, 0],
+        (false, Some(..1280)) => [1, 0],
+        (_, Some(m)) => {
+            payload[4..8].copy_from_slice(&(m as u32).to_be_bytes());
+            if v4 { [3, 4] } else { [2, 0] }
+        }
+    };
+    payload[..2].copy_from_slice(&code);
     payload.extend(&b[..b.len().min(if v4 { 548 } else { 1232 })]);
     ip(k.1.ip(), k.0.ip(), if v4 { 1 } else { 58 }, payload)
 }
@@ -216,6 +220,15 @@ impl Engine {
                 }
                 Output::Link(fd, b) => {
                     let _ = packet_send(fd, &b);
+                }
+                Output::Mtu(id, b, mtu) => {
+                    if let Some(p) = parse(&b) {
+                        let k = p.key;
+                        self.revalidate(k);
+                        if self.data.get(&k).is_some_and(|d| d.claim == Some(id)) {
+                            self.reply(&error_packet(k, &b, Some(mtu)));
+                        }
+                    }
                 }
                 Output::Packet(id, b) => {
                     let _ = self.provider_packet(id, &b);
@@ -478,10 +491,6 @@ impl Engine {
         d.sequence = word(&p.body[6..]);
         d.original = p.raw[..p.raw.len().min(1232)].to_vec();
         if let Some(id) = d.claim {
-            if p.raw.len() > 1500 {
-                self.reply(&error_packet(k, p.raw, Some(1500)));
-                return Ok(());
-            }
             match self.providers.send(id, p.raw, &self.cfg) {
                 Ok(out) => self.outputs(out),
                 Err(err) => {
@@ -524,6 +533,12 @@ impl Engine {
             if p.key.2 == 17 && p.key.1.port() == 53 && self.cfg.internal(p.key.1.ip()) {
                 if let Some(answer) = internal_dns(&self.policy, &p.body[8..]) {
                     packet_send(fd, &udp(p.key.reverse(), &answer))?;
+                }
+                return Ok(());
+            }
+            if matches!(p.key.2, 1 | 58) && self.cfg.internal(p.key.1.ip()) {
+                if let Some(out) = self.providers.link_mtu(fd, &p) {
+                    self.outputs(vec![out]);
                 }
                 return Ok(());
             }
