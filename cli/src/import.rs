@@ -157,8 +157,10 @@ pub fn run_import(q: Request) -> Result<()> {
     } else {
         None
     };
+    let global = q.scope.as_deref() == Some("global");
+    let public = public || global;
     let mut builder = Builder {
-        scope: q.scope,
+        scope: if global { None } else { q.scope },
         vm: format!("import-{}", random(12)?),
     };
     for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
@@ -222,7 +224,7 @@ pub fn run_import(q: Request) -> Result<()> {
             timeout: 60.try_into().unwrap(),
         })?;
         ensure!(!INTERRUPTED.load(Ordering::Relaxed), "import interrupted");
-        let id = builder.call(Op::Capture {
+        let id = builder.call(Op::Copy {
             from: vm.clone(),
             name,
             fresh: true,

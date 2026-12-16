@@ -31,30 +31,24 @@ MiB, disk sizes in bytes, commands as arrays of strings and network mode as
 | Method | Path | Purpose |
 | --- | --- | --- |
 | GET | /login | Discover or validate login |
-| GET | /instances | List VMs and images |
+| GET | /instances | List accessible scopes and the selected scope’s VMs and images |
 | POST | /vms | Run detached with optional `from` and `fresh` (set `no_create` to require an existing VM) |
 | GET, DELETE | /instances/{name} | Inspect or delete a VM or image |
 | POST | /vms/{vm}/stop, /kill | Shut down with optional timeout in seconds, or force power off |
-| PUT | /vms/{vm}/network | Set mode |
+| PUT | /instances/{target}/network | Set mode for a VM, `scope` or `scope/NAME` |
 | PUT | /vms/{vm}/memory | Set mib and optional balloon |
 | GET | /metrics, /vms/{vm}/metrics | Host or VM metrics |
 | PUT, DELETE | /vms/{vm}/disk | Attach a donor or detach |
 | POST | /vms/{vm}/trim | Trim disk |
-| POST | /images | Capture VM `from` as image `name` with optional `fresh` |
-| GET | /images/{image}/disk | Download sparse disk |
-| POST | /images/{image}/shares | Share with scope |
-| PUT | /images/{image}/default | Select default with optional global |
-| GET, POST | /scopes | List or create by name |
-| POST | /scopes/join | Join with invite |
-| PUT | /scope/network | Set selected scope's mode |
+| POST | /images | Copy VM or image `from` as image `name` with optional `fresh` |
+| GET | /images/{image}/disk | Export disk and any saved memory |
+| POST | /scopes | Create or join `name` with optional `key`. Set `join` to require an existing scope |
 | GET, POST | /keys | List or issue an automation key |
 | DELETE | /keys/{id} | Revoke a key |
 
-Disk downloads use `application/octet-stream`. A newline-terminated
-`{"bytes":size}` header gives the logical disk size. Each subsequent
-newline-terminated JSON pair `[offset,length]` precedes exactly that many
-raw bytes. Holes read as zeros. Require the final `[size,0]` marker before
-publishing the file. Image import is a CLI workflow using VM and image routes.
+For runs and copies, `from` accepts `NAME`, `SCOPE/NAME` or `SCOPE/KIND/NAME`. The scope header selects the destination. Without a source, new VMs use the image named `default` in that scope or in `global`.
+
+Exports use `application/octet-stream`. The first line is a JSON object with the disk's logical size in `bytes`. For memory images it also contains `snapshot.settings` and `snapshot.state`, an ordered array of `[filename,size]` pairs. File streams follow in order, starting with the disk and continuing with each state file. Each newline-terminated JSON pair `[offset,length]` precedes exactly that many raw bytes. Holes read as zeros. Require a final `[size,0]` marker for each file before publishing the export. State filenames must be single path components.
 
 ## WebSockets
 

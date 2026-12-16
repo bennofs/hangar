@@ -35,21 +35,12 @@ mod runtime;
 mod service;
 
 #[derive(Clone, Serialize, Deserialize, Default)]
-struct Image {
-    #[serde(flatten)]
-    vm: Vm,
-    public: bool,
-    shares: Vec<String>,
-    fs: Option<String>,
-}
-impl std::ops::Deref for Image {
-    type Target = Vm;
-    fn deref(&self) -> &Vm {
-        &self.vm
-    }
-}
-#[derive(Clone, Serialize, Deserialize, Default)]
 struct Vm {
+    // Catalog columns are separate from the saved machine settings.
+    #[serde(skip)]
+    frozen: bool,
+    #[serde(skip)]
+    fs: Option<String>,
     id: String,
     name: String,
     scope: String,

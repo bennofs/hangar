@@ -30,6 +30,18 @@ pub enum InstanceKind {
     Image,
 }
 
+#[derive(Serialize, Deserialize)]
+pub struct ExportHeader {
+    pub bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<SnapshotHeader>,
+}
+#[derive(Serialize, Deserialize)]
+pub struct SnapshotHeader {
+    pub settings: serde_json::Value,
+    pub state: Vec<(String, u64)>,
+}
+
 #[derive(Clone, Args)]
 pub struct Request {
     #[arg(long, env = "PASIV_SCOPE")]
@@ -46,8 +58,9 @@ pub enum Op {
     Login,
     /// Forget saved OAuth credentials for this broker
     Logout,
-    /// Create an immutable image from a VM
-    Capture {
+    /// Copy a VM or image into a frozen image in the selected scope
+    #[command(name = "cp")]
+    Copy {
         name: String,
         #[arg(long)]
         from: String,
@@ -55,7 +68,7 @@ pub enum Op {
         #[arg(long)]
         #[serde(default)]
         fresh: bool,
-        /// Make this disk available to all scopes
+        /// Publish in global, including saved memory
         #[arg(long)]
         #[serde(default)]
         public: bool,
@@ -67,7 +80,7 @@ pub enum Op {
         #[arg(long, value_parser = disk_size)]
         size: Option<u64>,
         // The importer supplies the disk's default command, including an
-        // empty command for raw disks. Regular captures preserve the VM job.
+        // empty command for raw disks. Regular copies preserve the VM job.
         #[arg(skip)]
         import_command: Option<Vec<String>>,
         /// Source digest supplied by the creator
@@ -91,22 +104,28 @@ pub enum Op {
         /// Pull with local Skopeo credentials and upload the resulting archive
         #[arg(long)]
         client_pull: bool,
+        /// Publish this image in global
         #[arg(long)]
         public: bool,
         #[arg(long)]
         digest: Option<String>,
     },
-    /// Save a sparse raw copy of the immutable disk
+    /// Export a sparse raw disk or a directory with disk, settings and saved memory
     Export {
         image: String,
         #[serde(skip)]
         path: PathBuf,
     },
-    /// Share only the disk with another scope
-    Share { image: String, scope: String },
-    /// Manage memberships and scope connectivity
-    #[command(subcommand)]
-    Scope(ScopeOp),
+    /// Create a scope or join it using a scope key
+    Scope {
+        name: String,
+        /// Fail if the scope does not exist
+        #[arg(long)]
+        #[serde(default)]
+        join: bool,
+        #[arg(long, env = "PASIV_INVITE", hide_env_values = true)]
+        key: Option<String>,
+    },
     /// Issue or revoke scope automation keys
     #[command(subcommand)]
     Key(KeyOp),
@@ -172,12 +191,12 @@ pub enum Op {
         #[serde(default)]
         command: Vec<String>,
     },
-    /// List VMs and images
+    /// List VMs, images and scopes, or look inside a scope
     #[command(name = "ls")]
     List {
-        #[arg(value_enum)]
+        #[arg(value_name = "vm|image|scope|SCOPE")]
         #[serde(skip)]
-        filter: Option<InstanceKind>,
+        filter: Option<String>,
         #[arg(long)]
         #[serde(skip)]
         json: bool,
@@ -231,8 +250,12 @@ pub enum Op {
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<String>,
     },
-    /// Set the VM network preference
-    Network { vm: String, mode: Mode },
+    /// Set networking for a VM, scope/NAME or the selected scope (scope)
+    Network {
+        #[arg(value_name = "TARGET")]
+        vm: String,
+        mode: Mode,
+    },
     /// Attach, detach or trim VM disks
     #[command(subcommand)]
     Disk(DiskOp),
@@ -260,30 +283,6 @@ pub enum DiskOp {
     Detach { vm: String },
     /// Reclaim unused primary disk blocks live or via an offline initrd boot
     Trim { vm: String },
-}
-#[derive(Clone, Subcommand, Serialize, Deserialize)]
-#[serde(tag = "action")]
-pub enum ScopeOp {
-    /// Set the default image for the selected scope
-    DefaultImage {
-        image: String,
-        /// Set the broker-wide fallback (requires a public image)
-        #[arg(long)]
-        #[serde(default)]
-        global: bool,
-    },
-    #[command(name = "ls")]
-    List,
-    Create {
-        name: String,
-    },
-    Join {
-        #[arg(env = "PASIV_INVITE", hide_env_values = true)]
-        invite: String,
-    },
-    Network {
-        mode: Mode,
-    },
 }
 #[derive(Clone, Subcommand, Serialize, Deserialize)]
 #[serde(tag = "action")]

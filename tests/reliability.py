@@ -179,7 +179,6 @@ class Suite:
         # perturb the seed's subsequent operations. Fall back to the unique ID.
         unique = sum(payload == data for _, payload in self.images.values()) == 1
         ref = self.rng.choice([key, name or key, digest if unique else key])
-        self.run("scope", "default-image", key)
         dest = self.client / "racing-export"
         first, second, export = self.batch(("rm", ref),
                                            ("rm", key),
@@ -195,8 +194,7 @@ class Suite:
         del self.images[key]
         self.verify()
         self.boot()
-        scopes = json.loads(self.run("scope", "ls"))
-        require(all(s["default"] != key for s in scopes), "deleted default survived restart")
+        self.verify()
 
     def verify(self):
         actual = json.loads(self.run("ls", "image", "--json"))
@@ -245,13 +243,13 @@ class Suite:
     def pressure(self):
         original = b"A" * (256 << 10)
         self.upload("base", original)
-        self.run("scope", "create", "keep")
+        self.run("scope", "keep")
         for kind in ("blocks", "inodes"):
             print("broker pressure", kind, flush=True)
             before = (self.db / "catalog.sqlite").read_bytes()
             with self.full_catalog(kind):
-                commands = [("ls", "vm", "--json"), ("scope", "ls"), ("key", "ls"), ("ls", "image", "--json")]
-                r, delete, *reads = self.batch(("scope", "create", kind),
+                commands = [("ls", "vm", "--json"), ("ls", "scope", "--json"), ("key", "ls"), ("ls", "image", "--json")]
+                r, delete, *reads = self.batch(("scope", kind),
                                                ("rm", "base"), *commands)
                 # SQLite may fail to allocate a journal inode or a journal page.
                 errors = ("database or disk is full", "unable to open database file", "disk I/O error")
@@ -266,9 +264,9 @@ class Suite:
                     self.success(*self.batch(*commands))
                     self.export("base", original)
             self.boot()
-            scopes = {i["scope"] for i in json.loads(self.run("scope", "ls"))}
+            scopes = {i["name"] for i in json.loads(self.run("ls", "scope", "--json"))}
             require("keep" in scopes and kind not in scopes, "incorrect rollback")
-            self.run("scope", "create", kind)
+            self.run("scope", kind)
             self.export("base", original)
             self.verify()
 
@@ -369,7 +367,7 @@ class Suite:
 
     def random_walk(self, steps):
         rng = self.rng
-        self.run("scope", "create", "other")
+        self.run("scope", "other")
         self.replace("start", b"S" * 512)
         self.remove_image(next(k for k, (name, _) in self.images.items() if name == "start"))
         self.verify()
@@ -445,11 +443,11 @@ class Suite:
 
     def vm_walk(self, fixture, steps):
         for backend in ("firecracker", "cloud-hypervisor"):
-            self.run("import", "base", fixture, "--public")
+            self.run("import", "default", fixture)
             self.run("run", "parent", "-d", "--offline", "--memory", "256",
                      "--max-memory", "384", "--backend", backend)
             value = "initial"
-            self.success(*self.batch(("rm", "base"),
+            self.success(*self.batch(("rm", "default"),
                                      ("exec", "parent", "sh", "-ec", "echo initial >/state")))
             require(json.loads(self.run("ls", "image", "--json")) == [], "base image still visible")
             choices = ["write", "restart", "reboot", "trim", "resize", "fork", "snapshot"]
@@ -466,14 +464,14 @@ class Suite:
                 elif op == "reboot":
                     self.run("stop", "parent")
                     a, b, offline = self.batch(("run", "-d", "--no-create", "parent"), ("run", "-d", "--no-create", "parent"),
-                                               ("scope", "network", "offline"))
+                                               ("network", "scope", "offline"))
                     self.winner([a, b], ["already running"] * 2)
                     self.success(offline)
                     self.run("network", "parent", "online")
                     require(not json.loads(self.run("inspect", "parent"))["effective_online"],
                             "startup bypassed scope override")
                     self.run("network", "parent", "offline")
-                    self.run("scope", "network", "online")
+                    self.run("network", "scope", "online")
                 elif op == "trim":
                     self.run("disk", "trim", "parent")
                 elif op == "resize":
@@ -499,7 +497,7 @@ class Suite:
                         self.run("run", "child", "-d", "--from", "parent", "--fresh")
                     else:
                         self.run("exec", "parent", "sh", "-ec", "echo captured >/run/marker")
-                        self.success(*self.batch(("capture", "save", "--from", "parent"),
+                        self.success(*self.batch(("cp", "save", "--from", "parent"),
                                                  ("run", "donor", "-d", "--from", "parent", "--fresh")))
                         restores = self.batch(("run", "child", "-d", "--from", "save"),
                                               ("run", "child", "-d", "--from", "save"))

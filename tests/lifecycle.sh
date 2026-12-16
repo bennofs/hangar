@@ -21,7 +21,7 @@ cleanup() {
 "$(dirname "$bin")/pasivd" & broker=$!
 trap cleanup EXIT
 for _ in {1..100}; do if p ls >/dev/null 2>&1; then break; fi; sleep .02; done
-p import base "$2" --public
+p import default "$2"
 setpriv --reuid "$PASIV_LOCAL_UID" --regid "$PASIV_LOCAL_UID" --clear-groups python3 "$(dirname "$0")/attach.py" "$bin"
 # Targets are absolute MiB. The plugged portion converges asynchronously.
 wait_ram() {
@@ -103,7 +103,7 @@ p stop d
 p disk detach d
 p run vm/copied -d --from vm/foreground --offline --cpus 2 --balloon -- sleep 3600
 p inspect vm/copied | jq -e '.memory == 256 and .max == 1024 and .cpus == 2 and .online == false and .balloon == 0'
-p capture image/frozen --from vm/copied --fresh
+p cp image/frozen --from vm/copied --fresh
 p stop copied
 p rm vm/copied
 p run copied -d --from image/frozen --memory 384 --max-memory 512 -- sleep 600

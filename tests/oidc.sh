@@ -63,7 +63,7 @@ for _ in {1..100}; do if p ls >/dev/null 2>&1; then break; fi; sleep .02; done
 address=http://$(cat "$PASIV_ROOT/address")
 if p --host "$address" ls >"$PASIV_ROOT/output" 2>&1; then exit 1; fi
 grep -Fq 'authentication required' "$PASIV_ROOT/output"
-p scope create team
+p scope team
 if PASIV_TOKEN="$token" p --scope team ls; then exit 1; fi
 invite=$(p --scope team key create)
 PASIV_TOKEN="$invite" p --scope team ls
@@ -78,7 +78,15 @@ expect_import_error() {
 truncate -s 512 "$PASIV_RUN/sector.raw"
 PASIV_TOKEN="$invite" expect_import_error 'human membership required' "$PASIV_RUN/sector.raw" --raw --public
 PASIV_HOST="$address" PASIV_TOKEN="$invite" p import uploaded "$PASIV_RUN/sector.raw" --raw
-PASIV_TOKEN="$token" PASIV_INVITE="$invite" p scope join
+if PASIV_TOKEN="$token" p cp private --from team/uploaded; then exit 1; fi
+if PASIV_TOKEN="$token" p scope team --join --key invalid; then exit 1; fi
+p --scope team cp published --from uploaded --public
+PASIV_TOKEN="$token" p cp local --from global/published
+PASIV_TOKEN="$token" p cp published --from local --replace --public
+if PASIV_TOKEN="$invite" p --scope global rm published; then exit 1; fi
+p --scope global rm published
+PASIV_TOKEN="$token" PASIV_INVITE="$invite" p scope team --join
+PASIV_TOKEN="$token" p cp private --from team/image/uploaded
 # Both human credentials reach registry validation without needing network access.
 expect_import_error 'invalid registry import' docker://
 PASIV_TOKEN="$token" expect_import_error 'invalid registry import' docker://

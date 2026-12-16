@@ -18,7 +18,7 @@ const ROUTES: &[(&str, &str, &str)] = &[
     ("DELETE", "/v1/instances/:vm", "Delete"),
     ("POST", "/v1/vms/:vm/stop", "Stop"),
     ("POST", "/v1/vms/:vm/kill", "Kill"),
-    ("PUT", "/v1/vms/:vm/network", "Network"),
+    ("PUT", "/v1/instances/:vm/network", "Network"),
     ("PUT", "/v1/vms/:vm/memory", "Resize"),
     ("GET", "/v1/vms/:vm/metrics", "Metrics"),
     ("GET", "/v1/metrics", "Metrics"),
@@ -28,14 +28,9 @@ const ROUTES: &[(&str, &str, &str)] = &[
     ("PUT", "/v1/vms/:vm/disk", "Disk.Attach"),
     ("DELETE", "/v1/vms/:vm/disk", "Disk.Detach"),
     ("POST", "/v1/vms/:vm/trim", "Disk.Trim"),
-    ("POST", "/v1/images", "Capture"),
+    ("POST", "/v1/images", "Copy"),
     ("GET", "/v1/images/:image/disk", "Export"),
-    ("POST", "/v1/images/:image/shares", "Share"),
-    ("PUT", "/v1/images/:image/default", "Scope.DefaultImage"),
-    ("GET", "/v1/scopes", "Scope.List"),
-    ("POST", "/v1/scopes", "Scope.Create"),
-    ("POST", "/v1/scopes/join", "Scope.Join"),
-    ("PUT", "/v1/scope/network", "Scope.Network"),
+    ("POST", "/v1/scopes", "Scope"),
     ("GET", "/v1/keys", "Key.List"),
     ("POST", "/v1/keys", "Key.Create"),
     ("DELETE", "/v1/keys/:id", "Key.Revoke"),
@@ -155,7 +150,7 @@ mod tests {
                 "name":"demo", "command":["cat"], "port":22, "mib":512,
                 "mode":"Online", "donor":"disk", "invite":"test", "scope":"team",
             });
-            if tag == "Capture" {
+            if tag == "Copy" {
                 fields["from"] = json!("source");
             }
             let op = decode(method, &path, fields).unwrap_or_else(|e| panic!("{tag}: {e}"));

@@ -90,10 +90,18 @@ join_jobs() {
 
 check_oci() {
   section "OCI import, filesystem selection and export"
-  p import base "$fixture" --public
+  p import base "$fixture"
   p inspect image/base | jq -e '.restore | .online and (.initrd | not) and .memory == 512 and
       .cpus == 1 and .backend == "Firecracker" and .command == ["/bin/sleep","3600"]' >/dev/null
-  p scope create team
+  deny p scope global
+  deny p scope missing --join
+  p scope team
+  deny p scope team
+  p ls | grep '^scope/team '
+  p ls scope --json | jq -e 'any(.[]; .name == "global") and all(.kind == "scope")' >/dev/null
+  p network scope/team offline
+  p ls scope --json | jq -e 'any(.[]; .name == "team" and .offline)' >/dev/null
+  p --scope team network scope online
   p export base "$tmp/export"
   test "$(stat -c %s "$tmp/export")" = 1099511627776
   test "$(stat -c %b "$tmp/export")" -lt 2097152
@@ -109,45 +117,44 @@ check_policy() {
   private=$(p ls image --json | jq -er '.[] | select(.name == "secret") | .id')
   p ls image --json | jq -e 'any(.[]; .name == "base" and .fs == "ext4") and
                         any(.[]; .name == "secret" and .fs == "xfs")' >/dev/null
-  section "Scope permissions, sharing and key revocation"
+  section "Scope permissions, copies and key revocation"
   deny env PASIV_TOKEN=invalid "$bin" ls
   key=$(p --scope team key create)
   deny env PASIV_TOKEN="$key" "$bin" key create
-  deny env PASIV_TOKEN="$key" "$bin" scope network offline
+  deny env PASIV_TOKEN="$key" "$bin" network scope offline
   deny env PASIV_TOKEN="$key" "$bin" import bad "$fixture" --public
   deny env PASIV_TOKEN="$key" "$bin" export "$private" "$tmp/denied"
   deny env PASIV_TOKEN="$key" "$bin" export secret "$tmp/denied"
-  p share secret team
-  deny p --scope team rm secret
-  deny p --scope team rm base
-  p --scope team import temporary "$fixture"
-  deny env PASIV_TOKEN="$key" "$bin" rm temporary
-  p --scope team rm temporary
-  PASIV_TOKEN="$key" p export "$private" "$tmp/shared"
-  test "$(head -c4 "$tmp/shared")" = XFSB
+  deny env PASIV_TOKEN="$key" "$bin" cp stolen --from "$home/secret"
+  deny env PASIV_TOKEN="$key" "$bin" run stolen --from "$home/image/secret" -d
+  deny env PASIV_TOKEN="$key" "$bin" ls "$home"
+  p --scope team cp private-copy --from "$home/image/secret"
+  p ls team --json | jq -e 'any(.[]; .name == "private-copy") and all(.kind != "scope")' >/dev/null
+  p ls scope/team | grep '^image/private-copy '
+  deny p inspect private-copy
+  deny env PASIV_TOKEN="$key" "$bin" rm private-copy
+  PASIV_TOKEN="$key" p export private-copy "$tmp/copied"
+  test "$(head -c4 "$tmp/copied")" = XFSB
+  p --scope team rm private-copy
+  deny p --scope team run no-default -d
+  p cp default --from base --public
+  PASIV_TOKEN="$key" p cp local --from global/default
+  p --scope team rm local
+  PASIV_TOKEN="$key" p run fallback -- sh -ec 'test -f /.pasiv.json'
+  p --scope team rm fallback
   p --scope team key revoke "$(p --scope team key ls | jq -r '.[0]')"
   deny env PASIV_TOKEN="$key" "$bin" ls
 
   section "Image deletion and defaults"
   old=$(p import disposable "$tmp/sector.raw" --raw --public | jq -er .id)
-  p scope default-image "$old" --global
-  deny p --scope team scope default-image secret --global
-  p --scope team scope default-image secret
-  p --scope team inspect secret | jq -e '.default and (.global_default | not)' >/dev/null
-  p inspect secret | jq -e '.default | not' >/dev/null
-  p inspect "$old" | jq -e '.global_default' >/dev/null
-  p --scope team scope default-image "$old"
-  sector_digest=$(p import disposable "$tmp/sector.raw" --raw --public | jq -er .digest)
-  deny p rm "$sector_digest"
-  p rm "$old"
+  p --scope global inspect "$old" | jq -e '.public' >/dev/null
+  sector_digest=$(p --scope global import disposable "$tmp/sector.raw" --raw | jq -er .digest)
+  deny p --scope global rm "$sector_digest"
+  p --scope global rm "$old"
   test ! -e "$PASIV_ROOT/$old"
-  deny p rm "$old"
-  p scope ls | jq -e 'any(.[]; .scope == "team" and .default == null)' >/dev/null
-  p ls image --json | jq -e 'all(.global_default | not)' >/dev/null
-  p rm "$sector_digest"
-  deny p export disposable "$tmp/deleted"
-  p scope default-image base --global
-  p --scope team scope default-image base
+  deny p --scope global rm "$old"
+  p --scope global rm "$sector_digest"
+  deny p --scope global export disposable "$tmp/deleted"
 }
 
 check_raw() {
@@ -279,10 +286,10 @@ recover_firmware() {
   p metrics firmware >/dev/null
   deny p exec firmware echo
   deny p disk trim firmware
-  deny p capture unsupported --from firmware --memory
+  deny p cp unsupported --from firmware --memory
 
-  section "Live UEFI disk capture and fork"
-  p capture live-efi --from firmware
+  section "Live UEFI disk copy and fork"
+  p cp live-efi --from firmware
   p run restored-efi -d --from live-efi
   p run forked-efi -d --from firmware --fresh
   for copy in restored-efi forked-efi; do
@@ -361,16 +368,16 @@ check_initrd() {
   deny p disk trim debug
   vm_stopped debug
   deny systemctl is-active --quiet "pasiv-$(p inspect debug | jq -r .id).service"
-  deny p capture stopped --from debug --memory
-  p capture image/blank --from vm/debug
+  deny p cp stopped --from debug --memory
+  p cp image/blank --from vm/debug
   p ls | grep -E '^image/blank +frozen'
   p ls vm | grep -E '^vm/debug +stopped'
   p ls --json | jq -e 'any(.[]; .name == "debug" and .kind == "vm") and
                        any(.[]; .name == "blank" and .state == "frozen")' >/dev/null
   deny p run blank
   deny p run image/blank
-  deny p capture debug --from debug
-  p inspect image/blank | jq -e '.owned and .restore.initrd and (.memory_snapshot | not) and .disk_capacity_bytes == 1073741824' >/dev/null
+  deny p cp debug --from debug
+  p inspect image/blank | jq -e '.restore.initrd and (.memory_snapshot | not) and .disk_capacity_bytes == 1073741824' >/dev/null
   p rm debug
   deny p run debug --from blank --initrd --uefi
   deny p run debug --from blank --initrd --systemd
@@ -409,18 +416,14 @@ check_initrd() {
   p exec debug test -x /init
   p stop debug
   p disk trim debug | jq -e '.initrd and (.running | not)' >/dev/null
-  p capture from-debug --from debug --fresh
+  p cp from-debug --from debug --fresh
   p rm debug
   p run restored-debug -d --from from-debug
   p inspect restored-debug | jq -e '.initrd and .backend == "CloudHypervisor"' >/dev/null
   p stop restored-debug
   p rm restored-debug
-  p share from-debug team
-  p --scope team run from-disk --from from-debug -- sh -ec '
-    test ! -f /bin/pasiv-import
-    test -f /.pasiv.json
-    test "$PATH" = /bin
-  '
+  p --scope team run from-disk --from "$home/from-debug" -- sh -ec 'test -x /init'
+  p --scope team inspect from-disk | jq -e '.initrd and .backend == "CloudHypervisor"' >/dev/null
   p --scope team rm from-disk
   p rm from-debug
   deny p export from-debug "$tmp/missing"
@@ -523,6 +526,7 @@ recover_backend() {
   local backend=$1 original=original-$1 save=save-$1 restored=$2 sibling=sibling-$1
   local id pid before after
   id=$(p inspect "$original" | jq -er .id)
+  deny p --scope team inspect "$original"
   pid=$(<"$PASIV_RUN/$backend-pid")
   test "$(systemctl show -p MainPID --value "pasiv-$id.service")" = "$pid"
   p inspect "$original" | jq -e '.running and (.effective_online == false)' >/dev/null
@@ -534,21 +538,30 @@ recover_backend() {
   after=$(p disk trim "$original" | jq .disk_bytes)
   test "$after" -lt "$before"
   p metrics "$original" | jq -e '.smaps_kib and .timestamp' >/dev/null
-  p capture "$save" --from "$original"
+  p cp "$save" --from "$original"
   p exec "$original" cat /run/volatile | grep -qx ram
   p inspect "$save" | jq -e --arg b "${backend/-/}" '.memory_snapshot and (.restore.backend | ascii_downcase) == $b' >/dev/null
   p ls image --json | jq -e --arg n "$save" 'any(.[]; .name == $n and .memory_snapshot)' >/dev/null
   deny p --scope team inspect "$save"
-  p share "$save" team
-  p --scope team inspect "$save" | jq -e '(.memory_snapshot | not) and .restore == null and .shares == null' >/dev/null
-  p --scope team run "$sibling" --from "$save" --offline -- sh -ec 'test ! -e /run/volatile'
+  local copied out="$tmp/export-$backend"
+  copied=$(p --scope team cp "$save" --from "$home/image/$save")
+  p --scope team inspect "$save" | jq -e '.memory_snapshot and .scope == "team"' >/dev/null
+  p --scope team export "$save" "$out"
+  jq -e --arg id "$copied" '.resume and .id == $id' "$out/settings.json" >/dev/null
+  test "$(stat -c %s "$out/disk")" = "$(stat -c %s "$PASIV_ROOT/$copied/disk")"
+  diff -r "$PASIV_ROOT/$copied/state" "$out/state"
+  deny p --scope team export "$save" "$out"
+  p --scope team run "$sibling" -d --from "$save" --offline
+  p --scope team exec "$sibling" cat /run/volatile | grep -qx ram
+  deny p inspect "$sibling"
+  p --scope team stop "$sibling"
   p --scope team rm "$sibling"
+  p --scope team rm "$save"
   if [[ $backend == firecracker ]]; then
-    p --scope team export "$save" "$tmp/shared-disk"
-    test -s "$tmp/shared-disk"
-    p --scope team scope default-image "$save"
-    p --scope team run fresh --offline -- sh -ec 'test ! -e /run/volatile && cat /state' | grep -qx disk
+    p --scope team cp default --from "$home/vm/$original"
+    p --scope team run fresh --fresh --offline -- sh -ec 'test ! -e /run/volatile && cat /state' | grep -qx disk
     p --scope team rm fresh
+    p --scope team rm default
   fi
   section "$backend – guest reboot and poweroff after broker recovery"
   check_guest_reboot "$original"
@@ -556,6 +569,8 @@ recover_backend() {
   deny p exec "$original" cat /run/volatile
   p inspect "$original" | jq -e --arg id "$id" '.id == $id and .effective_online == false' >/dev/null
   check_guest_exit "$original" busybox poweroff
+  p --scope team run "copy-$backend" --from "$home/$original" --offline -- cat /state | grep -qx disk
+  p --scope team rm "copy-$backend"
   p rm "$original"
   deny p run "$restored" -d --from "$save" --cpus 2
   p run "$restored" -d --from "image/$save"
@@ -663,6 +678,7 @@ oci_checks() {
 
 trap cleanup EXIT
 boot
+home=$(p ls scope --json | jq -er '.[] | select(.selected) | .name')
 truncate -s 512 "$tmp/sector.raw"
 size=$(stat -c %s "$raw")
 start_job start_firmware
@@ -677,7 +693,7 @@ p inspect firmware | jq -e '.effective_online == false' >/dev/null
 setpriv --reuid "$PASIV_LOCAL_UID" --regid "$PASIV_LOCAL_UID" --clear-groups \
   timeout 30 python3 - "$bin" original-firecracker <"$(dirname "$0")/tunnel.py"
 
-p scope network offline
+p network scope offline
 printf 'GET / HTTP/1.0\r\n\r\n' | p tunnel original-firecracker 8080 --stdio | grep tunnel-ok
 start_job check_offline firecracker
 start_job check_offline cloud-hypervisor
@@ -690,7 +706,7 @@ start_job recover_backend firecracker donor
 start_job recover_backend cloud-hypervisor receiver
 join_jobs
 
-p scope network online
+p network scope online
 start_job restart_firmware
 start_job prepare_attachment firecracker donor
 start_job prepare_attachment cloud-hypervisor receiver

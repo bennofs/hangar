@@ -92,16 +92,13 @@ def catalog(s):
         require(conn.execute("PRAGMA integrity_check").fetchone() == ("ok",), "bad database")
         require(not conn.execute("PRAGMA foreign_key_check").fetchall(), "broken references")
         db = {"images": {}, "vms": {}, "keys": dict(conn.execute("SELECT hash, scope FROM keys")),
-              "public": conn.execute("SELECT global_image FROM defaults").fetchone()[0],
-              "scopes": {k: {"default": v} for k, v in conn.execute("SELECT name, default_image FROM scopes")}}
-        for key, kind, settings, public, fs in conn.execute(
-                "SELECT id, kind, settings, public, filesystem FROM instances"):
+              "scopes": {k for (k,) in conn.execute("SELECT name FROM scopes")}}
+        for key, kind, settings, fs in conn.execute(
+                "SELECT id, kind, settings, filesystem FROM instances"):
             entry = json.loads(settings)
             if kind == "image":
-                entry.update(public=public, fs=fs, shares=[])
+                entry["fs"] = fs
             db[kind + "s"][key] = entry
-        for key, scope in conn.execute("SELECT image, scope FROM shares"):
-            db["images"][key]["shares"].append(scope)
     return db
 
 
@@ -128,7 +125,6 @@ def audit(s, label):
                     if disk.is_file():
                         digest = "sha256:" + hashlib.sha256(disk.read_bytes()).hexdigest()
                         check(entry["digest"] == digest, f"changed raw image {key}")
-                check(all(scope in db["scopes"] for scope in entry["shares"]), "missing share")
             if table == "images" and entry["resume"]:
                 state = disk.parent / "state"
                 files = list(state.iterdir()) if state.is_dir() else []
@@ -137,10 +133,6 @@ def audit(s, label):
                       f"missing or mutable snapshot backing {key}")
     actual = {p.name for p in s.db.iterdir() if re.fullmatch("[0-9a-f]{24}", p.name)}
     check(actual == expected, f"storage directory mismatch {actual ^ expected}")
-    check(db["public"] is None or db["images"].get(db["public"], {}).get("public"),
-          "missing public default")
-    for scope in db["scopes"].values():
-        check(scope["default"] is None or scope["default"] in db["images"], "dangling default")
     check(all(scope in db["scopes"] for scope in db["keys"].values()), "dangling key")
     attached = set()
     for key, vm in db["vms"].items():
@@ -199,15 +191,14 @@ def stage_disk(s, name, data):
     require(result.returncode == 0, result.stderr)
     digest = "sha256:" + hashlib.sha256(data).hexdigest()
     require(json.loads(result.stdout)["digest"] == digest, "staged disk mismatch")
-    return ("capture", name, "--from", "builder", "--replace", "--digest", digest)
+    return ("cp", name, "--from", "builder", "--replace", "--digest", digest)
 
 
 def baseline(s):
     src = s.client / "input"
     src.write_bytes(b"A" * 65536)
-    old = json.loads(s.run("import", "base", src, "--raw", "--public"))["id"]
-    s.run("scope", "default-image", old)
-    return old, (*stage_disk(s, "base", b"B" * 65536), "--public")
+    old = json.loads(s.run("import", "base", src, "--raw"))["id"]
+    return old, stage_disk(s, "base", b"B" * 65536)
 
 
 def catalog_cases(s, root):
@@ -231,7 +222,6 @@ def catalog_cases(s, root):
                     s.check(old in images and len(images) == 1 + published
                             and images[old]["name"] == ("" if published else "base"),
                             f"{label}: replacement phase mismatch")
-                    s.check(state["public"] == old, f"{label}: changed public pin")
                 else:
                     s.check((old not in images) == published, f"{label}: delete phase mismatch")
                 if not published:
@@ -341,7 +331,7 @@ def snapshot_retry(s, label):
     db = audit(s, label)
     live(s, label + " recovered")
     require(not memory_images(db), f"{label}: partial snapshot published")
-    s.run("capture", "saved", "--from", "source")
+    s.run("cp", "saved", "--from", "source")
     s.boot()
     audit(s, label + " retry")
     s.run("run", "restored", "-d", "--from", "saved")
@@ -359,7 +349,7 @@ def pressure_vm(s, root, backend):
     # EIO, remount read-only or lose a buffered write at the capacity limit.
     print(backend, "snapshot on full Btrfs", flush=True)
     with exhausted(root):
-        result = s.cli("capture", "saved", "--from", "source", timeout=50)
+        result = s.cli("cp", "saved", "--from", "source", timeout=50)
         s.check(result.returncode == 1 and "os error 28" in result.stderr,
                 f"{backend}: expected snapshot ENOSPC, got {result}")
         print("snapshot result", result.returncode, result.stderr.strip(), flush=True)
@@ -395,7 +385,7 @@ def pressure_vm(s, root, backend):
 def vm_faults(s, root, fixture, backend):
     print("VM fault matrix", backend, flush=True)
     start(s, root / backend)
-    s.run("import", "base", fixture, "--public")
+    s.run("import", "default", fixture)
     inject(s, "catalog.durable", "enospc", "run", "donor", "-d", "--offline",
            "--memory", "256", "--backend", backend)
     require(not audit(s, backend + " failed pending commit")["vms"],
@@ -433,7 +423,7 @@ def vm_faults(s, root, fixture, backend):
     s.run("run", "-d", "--no-create", "source")
     s.run("exec", "source", "sh", "-ec", "echo disk >/proof; echo ram >/run/proof; sync")
     # A late commit error must preserve the published snapshot and its disk.
-    inject(s, "catalog.durable", "eio", "capture", "saved", "--from", "source")
+    inject(s, "catalog.durable", "eio", "cp", "saved", "--from", "source")
     require(len(memory_images(audit(s, backend + " published snapshot"))) == 1,
             "published snapshot missing")
     live(s, backend + " after snapshot publication")
@@ -446,7 +436,7 @@ def vm_faults(s, root, fixture, backend):
              ("snapshot.memory", "kill"), ("snapshot.resume", "eio")]
     s.rng.shuffle(cases)
     for phase, action in cases:
-        label = inject(s, phase, action, "capture", "saved", "--from", "source")
+        label = inject(s, phase, action, "cp", "saved", "--from", "source")
         if action != "kill":
             live(s, backend + " " + label)
         snapshot_retry(s, backend + " " + label)

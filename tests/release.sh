@@ -9,7 +9,7 @@ test -c /dev/kvm
 test "$(pasiv ls vm --json)" = '[]'
 cleanup() {
   set +e
-  pasiv scope network online
+  pasiv network scope online
   for vm in release-base child-1 child-2 child-3 disk; do
     pasiv inspect "vm/$vm" >/dev/null 2>&1 || continue
     pasiv stop "$vm"
@@ -23,9 +23,9 @@ for backend in firecracker cloud-hypervisor; do
   pasiv resize release-base 0 --balloon
   for target in "$PASIV_IPV4_URL" "$PASIV_IPV6_URL"; do
     pasiv exec release-base busybox wget -T 5 -O /dev/null "$target"
-    pasiv scope network offline
+    pasiv network scope offline
     if pasiv exec release-base busybox wget -T 2 -O /dev/null "$target"; then exit 1; fi
-    pasiv scope network online
+    pasiv network scope online
     pasiv exec release-base busybox wget -T 5 -O /dev/null "$target"
   done
   parent=release-base

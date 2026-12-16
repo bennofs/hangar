@@ -28,49 +28,47 @@ The CLI saves broker-validated credentials in a mode 0600 file per TCP destinati
 
 Set `PASIV_TOKEN` to an automation key or an OIDC access token. The broker checks permissions for either credential. An explicit token overrides the saved login and is never refreshed by the CLI. With neither credential, the CLI uses the local human socket for Unix connections. TCP operations require authentication. Pass `--scope team` before the command or set `PASIV_SCOPE`. Human users start in a personal scope.
 
-The CLI builds images in a temporary VM in the selected scope. The VM follows the scope's network policy. Automation keys can build private images. Only human members can publish public images, share images or delete them.
+## Instances and scopes
 
-## Instances
-
-A VM is running or stopped. An image is an immutable snapshot. Use `run NAME --from IMAGE` to create a VM from an image. An image cannot start in place.
+An image is a frozen VM. It cannot start in place. Use `run NAME --from SOURCE` to create a VM or `cp NAME --from SOURCE` to save a frozen copy. VMs and images in one scope share a namespace. Use names, IDs or the explicit `vm/` and `image/` prefixes.
 
 ```sh
 pasiv ls
-pasiv ls image
-pasiv ls vm --json
-pasiv inspect image/base
-pasiv rm vm/dev
+pasiv ls scope
+pasiv scope team
+pasiv ls team
+pasiv ls scope/team
+pasiv --scope team ls image --json
+pasiv --scope team key create
 ```
 
-VMs and images owned by a scope share one namespace. The table shows `vm/` and `image/` prefixes. You can omit them unless a shared image and a local VM have the same name. Use an ID to distinguish images with the same name. Add `--json` to any instance listing for an array with separate `kind`, `name`, `id` and `state` fields.
+`ls` shows the selected scope's VMs and images alongside accessible scopes as `scope/NAME`. Use `ls vm`, `ls image` or `ls scope` to filter by kind. Add `--json` for structured output. The selected scope has `selected: true` in its scope row.
 
-## Shared scope example
+`pasiv scope NAME` creates a missing scope. If it already exists, supply a valid key for that scope through `PASIV_INVITE` or `--key`. Use `pasiv scope NAME --join` to prevent creation on a typo. Joining grants lasting membership to the authenticated human. Revoking the key does not remove members. Use `key ls` to find fingerprints for `key revoke`.
+
+## Copying between scopes
 
 ```sh
-pasiv import base ./rootfs.oci.tar --public
-pasiv scope default-image base --global
-pasiv scope create team
-pasiv --scope team scope default-image base
-pasiv --scope team key create
+pasiv import default ./rootfs.oci.tar --public
+pasiv --scope team cp default --from global/image/default
 pasiv --scope team run builder -d --offline -- /bin/sleep 3600
-pasiv --scope team exec builder -t /bin/sh
-pasiv --scope team capture checkpoint --from builder
-pasiv --scope team run copy --from checkpoint
-pasiv --scope team run branch -d --from copy --fresh
-pasiv --scope team inspect branch
-pasiv --scope team metrics branch
-pasiv --scope team disk trim branch
-pasiv --scope team stop branch
-pasiv --scope team rm branch
+pasiv cp checkpoint --from team/vm/builder
+pasiv run branch --from team/builder
+pasiv --scope team cp prepared --from builder --fresh
+pasiv run fresh --from team/image/prepared
+pasiv network scope/team offline
+pasiv network scope/team online
 ```
+
+`--scope` selects the destination. An unqualified source uses that same scope. To copy from another scope, use `SCOPE/NAME`, `SCOPE/vm/NAME` or `SCOPE/image/NAME`. Human users need membership in both private scopes. Automation keys can use only their own scope and read global images. Each copy is independent of the source and follows the destination's network policy.
+
+The reserved `global` scope contains public images. Everyone can read them. Any human user can publish, replace or delete them. Use `--public` on `import` or `cp` to publish there, `pasiv ls global` to list them and `pasiv --scope global rm IMAGE` to delete one. **Publishing a memory snapshot exposes its saved memory and settings.** Use `cp --fresh` to omit memory. Check the disk and boot command for sensitive data before publishing.
+
+The CLI builds imports in a temporary VM in the selected scope. If you select `global` directly, the builder runs in your personal scope. Automation keys can build private images.
 
 ## Default images
 
-`pasiv scope default-image IMAGE` pins the selected scope to an image ID. Without `--scope` or `PASIV_SCOPE`, this selects your personal scope. Use `pasiv --scope team scope default-image IMAGE` for a shared scope. A human member can select any image visible to the scope.
-
-`pasiv scope default-image IMAGE --global` sets the broker-wide fallback and requires a public image. The first public image becomes the fallback automatically. A new shared scope pins the creating scope’s default if public, otherwise it pins the current fallback. Changing the fallback leaves existing pins intact.
-
-When creating a VM, `pasiv run` uses an explicit `--from` first, then the scope default, then the broker-wide fallback. Check `default` and `global_default` in `ls image --json` or `inspect IMAGE` to see which IDs are pinned.
+When creating a VM without `--from` or `--blank`, Pasiv looks for an image named `default` in the selected scope, then `global/default`. If neither exists, specify a source. Replace a scope's default with `pasiv cp default --from SOURCE --replace`. Existing VMs keep their own disks.
 
 ## Raw disks
 
@@ -135,12 +133,12 @@ Each VM has a private IPv6 /64 shown as `ipv6_prefix` in inspect. Managed Linux 
 ### Copying a running UEFI guest
 
 ```sh
-pasiv capture checkpoint --from vm
+pasiv cp checkpoint --from vm
 pasiv run restored --from checkpoint
 pasiv run clone --from vm --fresh
 ```
 
-Both `capture` and `run --from VM --fresh` briefly pause the VM while copying its disk. The source resumes automatically. The copies are **crash-consistent**. Pasiv cannot flush the guest’s caches, so recent writes may be missing and applications may need recovery on boot. For a clean copy, shut down the guest before running `capture`.
+Both `cp` and `run --from VM --fresh` briefly pause the VM while copying its disk. The source resumes automatically. The copies are **crash-consistent**. Pasiv cannot flush the guest’s caches, so recent writes may be missing and applications may need recovery on boot. For a clean copy, shut down the guest before running `cp`.
 
 Both copies boot without the source’s RAM or TPM state. Windows-mode copies each get a fresh TPM. If disk encryption depends on the original TPM, you may need a recovery key.
 
@@ -173,9 +171,13 @@ The CLI launches a temporary Firecracker VM with a blank disk and the tools init
 - Registry pulls run anonymously in the VM. For registries requiring local credentials or private connectivity, use `--client-pull` to fetch with the client's Skopeo. Local single-platform OCI archives and client pulls stream to an offline VM.
 - The CLI takes the VM offline before extraction. The helper checks the manifest, layers and configuration and writes the entrypoint, command, environment, user and working directory to `/.pasiv.json`. The core agent reads this file at boot. An explicit command replaces the entrypoint and command.
 - Use `--digest sha256:…` to require an expected manifest or raw disk hash at import. The digest on a snapshot is a source label supplied by the creator. The broker does not authenticate it or hash the resulting filesystem. Use the immutable ID to select a specific snapshot.
-- `export IMAGE FILE` writes a sparse raw disk to a new file, including for OCI imports. The original OCI archive is discarded. The `fs` field in `ls image --json` shows the filesystem label supplied at creation. Use `share IMAGE SCOPE` for private sharing.
-- Human members of the owning scope can run `pasiv rm IMAGE` with a name, ID, or digest. Use the ID from `pasiv ls image --json` if multiple owned images match. Deletion removes the stored image and clears any scope or public defaults pointing to it. Scopes without a default fall back to the public default if one exists. Existing VMs and other images keep their own disks.
-- `scope join` reads PASIV_INVITE for an OIDC member joining a shared scope. `key ls` shows key fingerprints for `key revoke`. Issued keys can operate workloads, including deleting stopped VMs in their own scope.
+- Humans can delete an image by name, ID or digest with `pasiv rm IMAGE`. Use an ID if multiple images match the digest. Existing VMs and other images keep their disks.
+
+## Exporting images
+
+`pasiv export IMAGE PATH` requires a new destination. A disk-only image produces a sparse raw file, including for OCI imports. The original OCI archive is discarded.
+
+An image with saved memory produces a private directory containing the sparse `disk`, VM settings in `settings.json` and the backend's memory and device files in `state/`. To export just the disk, first make a disk-only copy with `pasiv cp disk-only --from IMAGE --fresh`. The raw importer accepts the disk file. It cannot restore an exported memory directory.
 
 ## Shutting down a VM
 
@@ -192,34 +194,32 @@ pasiv stop desktop --timeout 120
 
 **`pasiv kill NAME` cuts power immediately**, even while another client waits for `stop`. It skips guest shutdown and sync, so unsaved data can be lost. Both commands keep the VM and its disk for `pasiv run NAME`.
 
-## Capturing and copying instances
+## Copying instances
 
 ```sh
 pasiv run builder -d --from base
 pasiv exec builder sh -c 'echo ready >/marker'
-pasiv capture checkpoint --from builder
+pasiv cp checkpoint --from builder
 pasiv inspect image/checkpoint
 pasiv run resumed --from checkpoint
 pasiv run sibling --from vm/builder
 pasiv run fresh --from checkpoint --fresh -- cat /marker
-pasiv capture prepared --from builder --fresh
+pasiv cp prepared --from builder --fresh
 pasiv stop builder
 pasiv rm vm/builder
 pasiv rm image/checkpoint
 ```
 
-`capture NAME --from VM` saves an immutable image. A running source resumes automatically. A stopped source stays stopped. Detach secondary disks first. Use `--replace` to move the name while keeping the previous image by ID and preserving pinned defaults.
+`cp NAME --from SOURCE` saves an immutable image from a VM or another image. A running source resumes automatically. A stopped source stays stopped. Detach secondary disks first. Use `--replace` to move the name while keeping the previous image by ID.
 
 | Source | `run NAME --from SOURCE` | With `--fresh` |
 | --- | --- | --- |
 | Running managed VM or image with memory | Resume a copy, detached | Boot a disk copy |
 | Stopped VM, UEFI VM or disk-only image | Boot a disk copy | Boot a disk copy |
 
-By default, capturing a running managed VM saves memory as well as the disk. Use `capture --fresh` to save just the disk and boot settings. Resuming memory requires compatible CPUs and VMM versions. Use `run --fresh` to change the machine or command when the source has memory.
+By default, copying a running managed VM saves memory as well as the disk. Use `cp --fresh` to save just the disk and boot settings. Resuming memory requires compatible CPUs and VMM versions. Use `run --fresh` to change the machine or command when the source has memory.
 
 A disk boot inherits the source settings. Supply options such as `--cpus 2`, `--memory 1GiB` or a command after `--` to override them on the new VM. Imports start with the normal managed boot defaults. OCI imports save the entrypoint followed by the command as one argument list. A raw import has no broker-supplied command. The `tty` setting controls allocation of a pseudo-terminal for the main workload.
-
-Only the owning scope sees saved settings or memory. Other scopes boot a fresh copy from the shared disk using normal defaults. Export always writes just the disk.
 
 ## Running VMs
 
@@ -239,7 +239,7 @@ Press **Ctrl-P then Ctrl-Q** during a terminal run or attachment to leave the wo
 
 Exiting the main shell during a foreground run stops the VM. Pasiv marks stopped interactive shells with `"trash": true` in `ls --json` and `inspect`. This flag leaves the disk intact and clears on the next boot. Explicit stops, detaches and exits from separate `exec` shells do not set it. Detached VMs remain running after their main workload ends. Use `pasiv rm NAME` to remove a stopped VM.
 
-- `network VM offline` and `scope network offline` have matching online modes. The scope override preserves individual preferences. Offline mode keeps IPv4 ARP, IPv6 neighbor discovery and broker tunnels available. The host blocks external traffic even if a guest adds its own routes. Managed guests remove both default routes while offline and restore them when online. Exec uses vsock independently of IP connectivity.
+- `network VM offline` and `network scope offline` have matching online modes. The scope override preserves individual preferences. Offline mode keeps IPv4 ARP, IPv6 neighbor discovery and broker tunnels available. The host blocks external traffic even if a guest adds its own routes. Managed guests remove both default routes while offline and restore them when online. Exec uses vsock independently of IP connectivity.
 - For UEFI guests, Pasiv omits the DHCPv4 router option and advertises a zero IPv6 router lifetime while offline. After a live change, the OS may keep an old route until DHCP renewal or the next router advertisement. Pasiv cannot remove static routes inside an agentless guest.
 - OCI imports get a sparse 1 TiB ext4 or XFS disk. Clones and restores inherit the source capacity. In `inspect`, `disk_capacity_bytes` is logical capacity and `disk_bytes` is the allocated block count in bytes, including shared blocks. Provision enough real space for concurrent writes.
 - `pasiv disk trim VM` reclaims unused blocks on the primary disk with Linux FITRIM. On a running managed VM it trims the mounted root filesystem. Stop a UEFI or initrd VM before trimming.

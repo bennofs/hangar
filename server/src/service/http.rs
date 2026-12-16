@@ -21,7 +21,7 @@ use tokio_tungstenite::{
 type Body = UnsyncBoxBody<Bytes, std::io::Error>;
 pub(super) enum Reply {
     Json(Value),
-    Disk(File),
+    Export(Export),
     Done,
 }
 pub(super) type Session = Option<oneshot::Sender<tokio::net::UnixStream>>;
@@ -196,10 +196,10 @@ async fn dispatch(
     q.op = api::decode(method.as_str(), &path, params)?;
     match server.handle(q, local, None)? {
         Reply::Json(v) => Ok(json(StatusCode::OK, v)),
-        Reply::Disk(file) => {
+        Reply::Export(export) => {
             let (writer, reader) = transport::pair()?;
             thread::Builder::new().spawn(move || {
-                if let Err(e) = export_disk(&writer, file) {
+                if let Err(e) = export.send(&writer) {
                     eprintln!("pasivd: export: {e}");
                 }
             })?;

@@ -22,16 +22,13 @@ type Map<T> = BTreeMap<String, T>;
 pub struct Scope {
     pub members: Vec<String>,
     pub shared: bool,
-    pub default: Option<String>,
     pub offline: bool,
 }
 #[derive(Default, Clone)]
 pub struct Catalog {
     pub scopes: Map<Scope>,
     pub keys: Map<String>,
-    pub public: Option<String>,
-    pub vms: Map<Vm>,
-    pub images: Map<Image>,
+    pub instances: Map<Vm>,
 }
 pub struct Access {
     pub scope: String,
@@ -52,148 +49,105 @@ pub fn name(s: &str) -> Result<()> {
     );
     Ok(())
 }
-impl Image {
-    fn matches(&self, reference: &str) -> bool {
-        self.id == reference
-            || !self.digest.is_empty() && self.digest == reference
-            || !self.name.is_empty() && self.name == reference
-    }
-}
 impl Access {
     pub fn human(&self) -> Result<&str> {
         self.user.as_deref().context("human membership required")
     }
-    pub fn visible(&self, i: &Image) -> bool {
-        i.public || i.scope == self.scope || i.shares.contains(&self.scope)
+    pub fn member(&self, scope: &Scope) -> bool {
+        self.user
+            .as_ref()
+            .is_some_and(|user| scope.members.contains(user))
     }
-    // A visible image from another scope may still collide with a local VM.
-    pub fn resolve(&self, c: &Catalog, reference: &str) -> Result<InstanceKind> {
-        let vm = self.vm(&c.vms, reference).is_ok();
-        let image = !reference.starts_with("vm/")
-            && c.images.values().any(|i| {
-                self.visible(i) && i.matches(reference.strip_prefix("image/").unwrap_or(reference))
-            });
-        match (vm, image) {
-            (true, true) => {
-                bail!("ambiguous name '{reference}'; specify vm/{reference} or image/{reference}")
-            }
-            (true, false) => Ok(InstanceKind::Vm),
-            (false, true) => Ok(InstanceKind::Image),
-            _ => bail!(DENIED),
-        }
+    pub fn can_read(&self, c: &Catalog, scope: &str) -> bool {
+        scope == self.scope
+            || scope == "global"
+            || c.scopes.get(scope).is_some_and(|s| self.member(s))
     }
-    pub fn delete_image(&self, c: &mut Catalog, reference: &str) -> Result<String> {
-        self.human()?;
-        let reference = reference.strip_prefix("image/").unwrap_or(reference);
-        let mut matches = c
-            .images
-            .values()
-            .filter(|i| i.scope == self.scope && i.matches(reference));
-        let id = matches.next().context(DENIED)?.id.clone();
-        ensure!(
-            matches.next().is_none(),
-            "ambiguous image, specify an image ID"
-        );
-        c.images.remove(&id);
-        if c.public.as_ref() == Some(&id) {
-            c.public = None;
-        }
-        for scope in c.scopes.values_mut() {
-            if scope.default.as_ref() == Some(&id) {
-                scope.default = None;
-            }
-        }
-        Ok(id)
+    pub fn source<'a>(&self, c: &'a Catalog, reference: Option<&str>) -> Result<&'a Vm> {
+        let Some(reference) = reference else {
+            return c
+                .find(&self.scope, "default", Some(InstanceKind::Image))?
+                .or(c.find("global", "default", Some(InstanceKind::Image))?)
+                .context("no default image");
+        };
+        let (scope, name) = match reference.split_once('/') {
+            Some(("vm" | "image", _)) | None => (self.scope.as_str(), reference),
+            Some((scope, rest)) => (scope, rest),
+        };
+        ensure!(self.can_read(c, scope), DENIED);
+        c.find(scope, name, None)?.context(DENIED)
     }
-    pub fn image<'a>(&self, c: &'a Catalog, id: Option<&str>) -> Result<&'a Image> {
-        let s = id
-            .or(c.scopes[&self.scope].default.as_deref())
-            .or(c.public.as_deref())
-            .context("no default image")?;
-        let s = s.strip_prefix("image/").unwrap_or(s);
-        let mut matches = c
-            .images
-            .values()
-            .filter(|i| self.visible(i) && i.matches(s));
-        let mut best = matches.next().context(DENIED)?;
-        let mut ambiguous = false;
-        for i in matches {
-            if i.scope == self.scope && best.scope != self.scope {
-                best = i;
-                ambiguous = false;
-            } else if (i.scope == self.scope) == (best.scope == self.scope) {
-                ambiguous = true;
-            }
-        }
-        ensure!(!ambiguous, "ambiguous image, specify an image ID");
-        Ok(best)
+    pub fn resolve<'a>(&self, c: &'a Catalog, reference: &str) -> Result<&'a Vm> {
+        c.find(&self.scope, reference, None)?.context(DENIED)
     }
-    pub fn vm(&self, map: &Map<Vm>, s: &str) -> Result<Vm> {
-        let s = s.strip_prefix("vm/").unwrap_or(s);
-        map.values()
-            .find(|v| v.scope == self.scope && (v.id == s || v.name == s))
+    pub fn vm(&self, c: &Catalog, reference: &str) -> Result<Vm> {
+        c.find(&self.scope, reference, Some(InstanceKind::Vm))?
             .cloned()
             .context(DENIED)
     }
-    pub fn list(&self, c: &Catalog, op: &Op) -> Result<Value> {
-        let user = self.human()?;
-        match op {
-            Op::Scope(ScopeOp::List) => {
-                let mut items = Vec::new();
-                for (n, s) in &c.scopes {
-                    if s.members.iter().any(|u| u == user) {
-                        items.push(json!({"scope":n,"shared":s.shared,"offline":s.offline,"default":s.default}));
-                    }
-                }
-                Ok(Value::Array(items))
-            }
-            Op::Key(KeyOp::List) => {
-                let ids: Vec<_> = c
-                    .keys
-                    .iter()
-                    .filter(|(_, s)| **s == self.scope)
-                    .map(|(k, _)| k)
-                    .collect();
-                Ok(json!(ids))
-            }
-            _ => bail!("unsupported listing"),
+    pub fn delete(&self, c: &mut Catalog, id: &str) -> Result<()> {
+        let v = c.instances.get(id).context(DENIED)?;
+        ensure!(v.scope == self.scope, DENIED);
+        if v.frozen {
+            self.human()?;
         }
+        ensure!(!v.running, "stop VM first");
+        c.free(id)?;
+        c.instances.remove(id);
+        Ok(())
+    }
+    pub fn scopes(&self, c: &Catalog) -> Vec<Value> {
+        c.scopes
+            .iter()
+            .filter(|(n, s)| *n == "global" || **n == self.scope || self.member(s))
+            .map(|(n, s)| {
+                json!({"kind":"scope", "name":n, "shared":s.shared, "offline":s.offline,
+                "state":if s.offline {"offline"} else {"online"}, "selected":*n == self.scope})
+            })
+            .collect()
+    }
+    pub fn keys(&self, c: &Catalog) -> Result<Value> {
+        self.human()?;
+        Ok(json!(
+            c.keys
+                .iter()
+                .filter(|(_, s)| **s == self.scope)
+                .map(|(k, _)| k)
+                .collect::<Vec<_>>()
+        ))
     }
     pub fn manage(&self, c: &mut Catalog, op: &Op) -> Result<Value> {
         let user = self.human()?;
         match op {
-            Op::Scope(ScopeOp::Create { name: n }) => {
+            Op::Scope { name: n, join, key } => {
                 name(n)?;
                 ensure!(
-                    !n.starts_with("home-") && !c.scopes.contains_key(n),
+                    !n.starts_with("home-") && !matches!(n.as_str(), "global" | "vm" | "image"),
                     "scope unavailable"
                 );
-                let default = c.scopes[&self.scope]
-                    .default
-                    .clone()
-                    .filter(|id| c.images[id].public)
-                    .or(c.public.clone());
-                c.scopes.insert(
-                    n.clone(),
-                    Scope {
-                        members: vec![user.into()],
-                        shared: true,
-                        default,
-                        ..Scope::default()
-                    },
-                );
+                if let Some(scope) = c.scopes.get_mut(n) {
+                    let key = key
+                        .as_deref()
+                        .context("scope key required (--key or PASIV_INVITE)")?;
+                    ensure!(scope.shared && c.keys.get(&hash(key)) == Some(n), DENIED);
+                    if !scope.members.iter().any(|u| u == user) {
+                        scope.members.push(user.into());
+                    }
+                } else {
+                    ensure!(!join, DENIED);
+                    c.scopes.insert(
+                        n.clone(),
+                        Scope {
+                            members: vec![user.into()],
+                            shared: true,
+                            ..Scope::default()
+                        },
+                    );
+                }
                 return Ok(json!(n));
             }
-            Op::Scope(ScopeOp::Join { invite }) => {
-                let id = c.keys.get(&hash(invite)).context(DENIED)?;
-                let s = c.scopes.get_mut(id).context(DENIED)?;
-                ensure!(user.starts_with("oidc-") && s.shared, DENIED);
-                if !s.members.iter().any(|u| u == user) {
-                    s.members.push(user.into())
-                }
-                return Ok(json!(id));
-            }
             Op::Key(KeyOp::Create) => {
+                ensure!(self.scope != "global", DENIED);
                 let key = random(32)?;
                 c.keys.insert(hash(&key), self.scope.clone());
                 return Ok(json!(key));
@@ -202,41 +156,48 @@ impl Access {
                 ensure!(c.keys.get(id) == Some(&self.scope), DENIED);
                 c.keys.remove(id);
             }
-            Op::Scope(ScopeOp::DefaultImage {
-                image,
-                global: false,
-            }) => {
-                let id = self.image(c, Some(image))?.id.clone();
-                c.scopes.get_mut(&self.scope).unwrap().default = Some(id);
-            }
-            Op::Scope(ScopeOp::DefaultImage {
-                image,
-                global: true,
-            }) => {
-                let i = self.image(c, Some(image))?;
-                ensure!(i.public, DENIED);
-                c.public = Some(i.id.clone());
-            }
-            Op::Share { image, scope } => {
-                let i = self.image(c, Some(image))?;
-                ensure!(
-                    i.scope == self.scope && c.scopes.contains_key(scope),
-                    DENIED
-                );
-                let id = i.id.clone();
-                let shares = &mut c.images.get_mut(&id).unwrap().shares;
-                if !shares.contains(scope) {
-                    shares.push(scope.clone())
-                }
-            }
             _ => bail!("unsupported operation"),
         }
         Ok(Value::Null)
     }
 }
 impl Catalog {
+    pub fn find(
+        &self,
+        scope: &str,
+        reference: &str,
+        kind: Option<InstanceKind>,
+    ) -> Result<Option<&Vm>> {
+        let (prefix, name) = if let Some(s) = reference.strip_prefix("vm/") {
+            (Some(InstanceKind::Vm), s)
+        } else if let Some(s) = reference.strip_prefix("image/") {
+            (Some(InstanceKind::Image), s)
+        } else {
+            (None, reference)
+        };
+        ensure!(kind.is_none() || prefix.is_none() || kind == prefix, DENIED);
+        let kind = kind.or(prefix);
+        let mut matches = self.instances.values().filter(|v| {
+            v.scope == scope
+                && kind.is_none_or(|k| v.frozen == (k == InstanceKind::Image))
+                && (v.id == name
+                    || !name.is_empty() && (v.name == name || v.frozen && v.digest == name))
+        });
+        let result = matches.next();
+        ensure!(
+            matches.next().is_none(),
+            "ambiguous image, specify an image ID"
+        );
+        Ok(result)
+    }
+
     pub fn free_slot(&self) -> Result<u32> {
-        let used: std::collections::BTreeSet<_> = self.vms.values().map(|x| x.slot).collect();
+        let used: std::collections::BTreeSet<_> = self
+            .instances
+            .values()
+            .filter(|v| !v.frozen)
+            .map(|x| x.slot)
+            .collect();
         (1..1048575)
             .find(|n| !used.contains(n))
             .context("address pool full")
@@ -244,7 +205,10 @@ impl Catalog {
 
     pub fn free(&self, id: &str) -> Result<()> {
         ensure!(
-            !self.vms.values().any(|x| x.attached.as_deref() == Some(id)),
+            !self
+                .instances
+                .values()
+                .any(|x| x.attached.as_deref() == Some(id)),
             "disk already attached"
         );
         Ok(())
@@ -283,7 +247,7 @@ impl Store {
             }
             conn.execute_batch(include_str!("schema.sql"))?;
         } else {
-            ensure!(version == 1, "unsupported catalog version {version}");
+            ensure!(version == 2, "unsupported catalog version {version}");
         }
         let status: String = conn.query_row("PRAGMA quick_check", [], |row| row.get(0))?;
         ensure!(status == "ok", "catalog integrity check failed: {status}");
@@ -293,8 +257,7 @@ impl Store {
         );
         let mut c = Catalog::default();
         {
-            let mut stmt =
-                conn.prepare("SELECT name,members,shared,offline,default_image FROM scopes")?;
+            let mut stmt = conn.prepare("SELECT name,members,shared,offline FROM scopes")?;
             let mut rows = stmt.query([])?;
             while let Some(row) = rows.next()? {
                 c.scopes.insert(
@@ -303,43 +266,22 @@ impl Store {
                         members: serde_json::from_str(&row.get::<_, String>(1)?)?,
                         shared: row.get(2)?,
                         offline: row.get(3)?,
-                        default: row.get(4)?,
                     },
                 );
             }
-            let mut stmt = conn.prepare("SELECT kind,settings,public,filesystem FROM instances")?;
+            let mut stmt = conn.prepare("SELECT kind,settings,filesystem FROM instances")?;
             let mut rows = stmt.query([])?;
             while let Some(row) = rows.next()? {
-                let v: Vm = serde_json::from_str(&row.get::<_, String>(1)?)?;
-                if row.get::<_, String>(0)? == "vm" {
-                    c.vms.insert(v.id.clone(), v);
-                } else {
-                    c.images.insert(
-                        v.id.clone(),
-                        Image {
-                            vm: v,
-                            public: row.get(2)?,
-                            fs: row.get(3)?,
-                            shares: vec![],
-                        },
-                    );
-                }
-            }
-            let mut stmt = conn.prepare("SELECT image,scope FROM shares")?;
-            let mut rows = stmt.query([])?;
-            while let Some(row) = rows.next()? {
-                c.images
-                    .get_mut(&row.get::<_, String>(0)?)
-                    .context("invalid image share")?
-                    .shares
-                    .push(row.get(1)?);
+                let mut v: Vm = serde_json::from_str(&row.get::<_, String>(1)?)?;
+                v.frozen = row.get::<_, String>(0)? == "image";
+                v.fs = row.get(2)?;
+                c.instances.insert(v.id.clone(), v);
             }
         }
         c.keys = conn
             .prepare("SELECT hash,scope FROM keys")?
             .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?;
-        c.public = conn.query_row("SELECT global_image FROM defaults", [], |row| row.get(0))?;
         Ok(Self { conn, current: c })
     }
 
@@ -353,9 +295,9 @@ impl Store {
         for (key, s) in &next.scopes {
             if old.scopes.get(key) != Some(s) {
                 tx.execute(
-                    "INSERT INTO scopes VALUES(?,?,?,?,?) ON CONFLICT(name) DO UPDATE SET
-                     members=excluded.members,offline=excluded.offline,default_image=excluded.default_image",
-                    (key, serde_json::to_string(&s.members)?, s.shared, s.offline, &s.default),
+                    "INSERT INTO scopes VALUES(?,?,?,?) ON CONFLICT(name) DO UPDATE SET
+                     members=excluded.members,offline=excluded.offline",
+                    (key, serde_json::to_string(&s.members)?, s.shared, s.offline),
                 )?;
             }
         }
@@ -368,51 +310,34 @@ impl Store {
             }
         }
         for id in old
-            .vms
+            .instances
             .keys()
-            .chain(old.images.keys())
-            .filter(|k| !next.vms.contains_key(*k) && !next.images.contains_key(*k))
+            .filter(|id| !next.instances.contains_key(*id))
         {
             tx.execute("DELETE FROM instances WHERE id=?", [id])?;
         }
         // Release replaced names before inserting their new owners, regardless of ID order.
-        for (id, i) in &next.images {
-            if let Some(prev) = old.images.get(id)
-                && prev.name != i.name
+        for (id, v) in &next.instances {
+            if old
+                .instances
+                .get(id)
+                .is_some_and(|prev| prev.name != v.name)
             {
                 tx.execute(
                     "UPDATE instances SET settings=? WHERE id=?",
-                    (serde_json::to_string(&i.vm)?, id),
+                    (serde_json::to_string(v)?, id),
                 )?;
             }
         }
-        for (id, i) in &next.images {
-            let prev = old.images.get(id);
-            if prev.is_none() {
-                tx.execute(
-                    "INSERT INTO instances(id,kind,settings,public,filesystem) VALUES(?,'image',?,?,?)",
-                    (id, serde_json::to_string(&i.vm)?, i.public, &i.fs),
-                )?;
+        for (id, i) in &next.instances {
+            let prev = old.instances.get(id);
+            if prev.is_none() || !i.frozen {
+                let kind = if i.frozen { "image" } else { "vm" };
+                tx.prepare_cached(
+                    "INSERT INTO instances(id,kind,settings,filesystem) VALUES(?,?,?,?) ON CONFLICT(id)
+                     DO UPDATE SET settings=excluded.settings WHERE settings<>excluded.settings",
+                )?.execute((id, kind, serde_json::to_string(i)?, &i.fs))?;
             }
-            for scope in i
-                .shares
-                .iter()
-                .filter(|s| prev.is_none_or(|p| !p.shares.contains(s)))
-            {
-                tx.execute("INSERT INTO shares VALUES(?,?)", (id, scope))?;
-            }
-        }
-        {
-            let mut put = tx.prepare_cached(
-                "INSERT INTO instances(id,kind,settings) VALUES(?,'vm',?) ON CONFLICT(id)
-                 DO UPDATE SET settings=excluded.settings WHERE settings<>excluded.settings",
-            )?;
-            for (id, v) in &next.vms {
-                put.execute((id, serde_json::to_string(v)?))?;
-            }
-        }
-        if old.public != next.public {
-            tx.execute("UPDATE defaults SET global_image=?", [&next.public])?;
         }
         checkpoint!("catalog.commit");
         tx.commit()?;
@@ -439,10 +364,12 @@ impl Store {
             }
             let id = q.scope.clone().unwrap_or(home);
             ensure!(
-                self.current
-                    .scopes
-                    .get(&id)
-                    .is_some_and(|s| s.members.contains(u)),
+                id == "global"
+                    || self
+                        .current
+                        .scopes
+                        .get(&id)
+                        .is_some_and(|s| s.members.contains(u)),
                 DENIED
             );
             id
@@ -452,8 +379,17 @@ impl Store {
                 .keys
                 .get(&hash(q.token.as_deref().context(DENIED)?))
                 .context(DENIED)?;
-            ensure!(q.scope.as_ref().is_none_or(|s| s == id), DENIED);
-            id.clone()
+            let selected = q.scope.as_ref().unwrap_or(id);
+            ensure!(
+                selected == id
+                    || selected == "global"
+                        && matches!(
+                            q.op,
+                            Op::List { .. } | Op::Inspect { .. } | Op::Export { .. }
+                        ),
+                DENIED
+            );
+            selected.clone()
         };
         Ok(Access { scope, user })
     }
@@ -464,70 +400,66 @@ mod tests {
     use super::*;
 
     #[test]
-    fn catalog_rolls_back_name_conflicts_and_recovers_pins() -> Result<()> {
+    fn scope_sources_and_defaults_survive_restart() -> Result<()> {
         let dir = env::temp_dir().join(format!("pasiv-test-{}", random(12)?));
         fs::create_dir(&dir)?;
         let mut store = Store::open(&dir)?;
-        let mut c = Catalog::default();
-        for scope in ["owner", "team"] {
-            c.scopes.insert(scope.into(), Scope::default());
-        }
-        let id = random(12)?;
-        let vm = Vm {
-            id: id.clone(),
-            scope: "owner".into(),
-            name: "base".into(),
-            ..Vm::default()
-        };
-        c.images.insert(
-            id.clone(),
-            Image {
-                vm: vm.clone(),
-                public: true,
-                shares: vec!["team".into()],
-                fs: None,
-            },
-        );
-        c.public = Some(id.clone());
-        store.commit(c)?.finish()?;
-        let mut next = store.current.clone();
-        next.scopes.get_mut("team").unwrap().default = Some(id.clone());
-        store.commit(next)?.finish()?;
-
-        let mut conflict = store.current.clone();
-        conflict.keys.insert("rollback".into(), "owner".into());
-        let mut copy = vm;
-        copy.id = random(12)?;
-        conflict.vms.insert(copy.id.clone(), copy.clone());
-        assert!(store.commit(conflict).is_err());
-        assert!(store.current.keys.is_empty());
-        drop(store);
-
-        let mut store = Store::open(&dir)?;
-        assert!(store.current.keys.is_empty());
-        assert_eq!(store.current.images[&id].shares, ["team"]);
-        assert_eq!(store.current.scopes["team"].default.as_ref(), Some(&id));
-        let mut next = store.current.clone();
-        copy.scope = "team".into();
-        next.vms.insert(copy.id.clone(), copy);
-        let team = Access {
+        let mut c = store.current.clone();
+        let user = Access {
             scope: "team".into(),
-            user: Some("user".into()),
+            user: Some("alice".into()),
         };
-        assert!(team.resolve(&next, "base").is_err());
-        assert!(team.resolve(&next, "vm/base")? == InstanceKind::Vm);
-        assert!(team.resolve(&next, "image/base")? == InstanceKind::Image);
-        assert!(team.delete_image(&mut next, "image/base").is_err());
-        let owner = Access {
-            scope: "owner".into(),
-            user: Some("user".into()),
+        let key = Access {
+            scope: "team".into(),
+            user: None,
         };
-        owner.delete_image(&mut next, "image/base")?;
-        store.commit(next)?.finish()?;
+        for scope in ["team", "other"] {
+            c.scopes.insert(
+                scope.into(),
+                Scope {
+                    members: vec!["alice".into()],
+                    ..Scope::default()
+                },
+            );
+        }
+        for (scope, name, frozen) in [
+            ("global", "default", true),
+            ("other", "default", true),
+            ("other", "live", false),
+        ] {
+            let id = random(12)?;
+            c.instances.insert(
+                id.clone(),
+                Vm {
+                    id,
+                    name: name.into(),
+                    scope: scope.into(),
+                    frozen,
+                    ..Vm::default()
+                },
+            );
+        }
+        store.commit(c)?.finish()?;
+        let mut conflict = store.current.clone();
+        let mut copy = user.source(&conflict, None)?.clone();
+        copy.id = random(12)?;
+        conflict.instances.insert(copy.id.clone(), copy);
+        conflict.keys.insert("rollback".into(), "team".into());
+        assert!(store.commit(conflict).is_err());
         drop(store);
-        let c = Store::open(&dir)?.current;
-        assert!(c.images.is_empty() && c.public.is_none() && c.scopes["team"].default.is_none());
-        assert_eq!(c.vms.len(), 1);
+        let mut c = Store::open(&dir)?.current;
+        assert!(c.keys.is_empty());
+        assert_eq!(key.source(&c, None)?.scope, "global");
+        assert_eq!(user.source(&c, Some("other/image/default"))?.scope, "other");
+        assert!(!user.source(&c, Some("other/live"))?.frozen);
+        assert!(key.source(&c, Some("other/vm/live")).is_err());
+        assert!(key.source(&c, Some("global/default"))?.frozen);
+        assert!(user.vm(&c, "other/live").is_err());
+        let mut local = user.source(&c, None)?.clone();
+        local.id = random(12)?;
+        local.scope = "team".into();
+        c.instances.insert(local.id.clone(), local);
+        assert_eq!(user.source(&c, None)?.scope, "team");
         fs::remove_dir_all(dir)?;
         Ok(())
     }

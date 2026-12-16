@@ -36,10 +36,10 @@ source with Nix. No prebuilt binaries.
 - Treat automation as untrusted. A key alone grants access to one scope
   without membership or administrative rights. Enforce identical visibility
   for listings, names, IDs and digests.
-- Everyone can read public images. Only humans can write them. Private
-  images require explicit sharing. VMs, disks and snapshots belong to the
-  launching scope. Each scope can set a default image. New shared scopes
-  pin the creator's default by digest if public, otherwise the public default.
+- Everyone can read images in the reserved global scope. Any human can
+  publish, replace or delete them. Private cross-scope copies require
+  membership in both scopes. New VMs use the local image named `default`
+  or fall back to `global/default` when no source is specified.
 - Online VMs get unique dual-stack addresses and outbound access without
   host or peer access. VM network settings are reversible and survive
   restarts and restores. Only human members may toggle scope-wide offline
@@ -49,8 +49,9 @@ source with Nix. No prebuilt binaries.
 ## Behavior
 
 - Import digest-verified OCI images from registries or archives. Preserve
-  filesystem and workload semantics. Export originals. Replacing tags or
-  names never alters existing VMs, snapshots or pinned scope defaults.
+  filesystem and workload semantics. Export disk-only images as raw files
+  and memory images with settings and saved state. Replacing names never
+  alters existing VMs or snapshots.
 - Run OCI commands or systemd. Signal readiness when commands can execute.
   Support detached starts, interactive launches that stop on disconnect,
   inspection, persistent restarts and deletion. Independent exec sessions

@@ -134,6 +134,14 @@ pub fn request(mut q: Request) -> Result<()> {
     if matches!(q.op, Op::Import { .. }) {
         return crate::import::run_import(q);
     }
+    if let Op::List {
+        filter: Some(target),
+        ..
+    } = &q.op
+        && !matches!(target.as_str(), "vm" | "image" | "scope")
+    {
+        q.scope = Some(target.strip_prefix("scope/").unwrap_or(target).to_owned());
+    }
     let response = exchange(&mut q)?;
     if matches!(response, http::Reply::Stream(_)) && !matches!(q.op, Op::Export { .. }) {
         let mut stream = response.stream()?;
@@ -151,41 +159,7 @@ pub fn request(mut q: Request) -> Result<()> {
         std::process::exit(interactive(stream, tty, detachable)?);
     }
     if let Op::Export { path, .. } = q.op {
-        let mut r = response.stream()?;
-        let meta: Value = recv(&mut r)?;
-        let n = meta["bytes"].as_u64().context("missing disk size")?;
-        let tmp = path.with_file_name(format!(".pasiv-{}", random(12)?));
-        let mut out = File::create_new(&tmp)?;
-        let result = (|| -> Result<()> {
-            use std::io::{Seek, SeekFrom};
-            out.set_len(n)?;
-            let mut end = 0;
-            loop {
-                let (offset, len): (u64, u64) = recv(&mut r)?;
-                if (offset, len) == (n, 0) {
-                    break;
-                }
-                ensure!(
-                    offset >= end && offset < n && len > 0 && len <= n - offset,
-                    "invalid disk extent"
-                );
-                out.seek(SeekFrom::Start(offset))?;
-                ensure!(
-                    io::copy(&mut r.by_ref().take(len), &mut out)? == len,
-                    "short export"
-                );
-                end = offset + len;
-            }
-            out.sync_all()?;
-            // Publish a complete file without replacing an existing path.
-            use rustix::fs::{CWD, RenameFlags, renameat_with};
-            renameat_with(CWD, &tmp, CWD, path, RenameFlags::NOREPLACE)?;
-            Ok(())
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(tmp);
-        }
-        return result;
+        return export(&mut response.stream()?, &path);
     }
     if let Op::List { filter, json } = q.op {
         return list(response.json()?, filter, json);
@@ -197,14 +171,12 @@ pub fn request(mut q: Request) -> Result<()> {
     }
     Ok(())
 }
-fn list(mut result: Value, filter: Option<InstanceKind>, json: bool) -> Result<()> {
+fn list(mut result: Value, filter: Option<String>, json: bool) -> Result<()> {
     let rows = result.as_array_mut().context("invalid instance list")?;
-    if let Some(kind) = filter {
-        let kind = match kind {
-            InstanceKind::Vm => "vm",
-            InstanceKind::Image => "image",
-        };
-        rows.retain(|r| r["kind"] == kind);
+    match filter.as_deref() {
+        Some(kind @ ("vm" | "image" | "scope")) => rows.retain(|r| r["kind"] == kind),
+        Some(_) => rows.retain(|r| r["kind"] != "scope"),
+        None => {}
     }
     fn sort_key(row: &Value) -> (bool, &str, &str) {
         (
@@ -231,7 +203,7 @@ fn list(mut result: Value, filter: Option<InstanceKind>, json: bool) -> Result<(
         .collect();
     let width = names.iter().map(String::len).max().unwrap_or(0).max(4);
     println!(
-        "{:<width$}  {:<8}  {:>10}  {:>4}  DEFAULT",
+        "{:<width$}  {:<8}  {:>10}  {:>4}",
         "NAME", "STATE", "MEMORY", "CPUS"
     );
     for (row, name) in rows.iter().zip(names) {
@@ -243,16 +215,117 @@ fn list(mut result: Value, filter: Option<InstanceKind>, json: bool) -> Result<(
         let cpus = row["cpus"]
             .as_u64()
             .map_or_else(|| "-".into(), |n| n.to_string());
-        let default = match (row["default"] == true, row["global_default"] == true) {
-            (true, true) => "scope,global",
-            (true, false) => "scope",
-            (false, true) => "global",
-            _ => "-",
-        };
         println!(
-            "{name:<width$}  {:<8}  {memory:>10}  {cpus:>4}  {default}",
+            "{name:<width$}  {:<8}  {memory:>10}  {cpus:>4}",
             row["state"].as_str().unwrap_or("-")
         );
     }
     Ok(())
+}
+
+fn receive_sparse(r: &mut impl BufRead, mut out: File, n: u64) -> Result<()> {
+    use std::io::{Seek, SeekFrom};
+    out.set_len(n)?;
+    let mut end = 0;
+    loop {
+        let (offset, len): (u64, u64) = recv(r)?;
+        if (offset, len) == (n, 0) {
+            break;
+        }
+        ensure!(
+            offset >= end && offset < n && len > 0 && len <= n - offset,
+            "invalid export extent"
+        );
+        out.seek(SeekFrom::Start(offset))?;
+        ensure!(
+            io::copy(&mut r.by_ref().take(len), &mut out)? == len,
+            "short export"
+        );
+        end = offset + len;
+    }
+    out.sync_all()?;
+    Ok(())
+}
+
+fn export(r: &mut impl BufRead, path: &Path) -> Result<()> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    use std::os::unix::fs::DirBuilderExt;
+    let header: ExportHeader = recv(r)?;
+    let tmp = path.with_file_name(format!(".pasiv-{}", random(12)?));
+    let directory = header.snapshot.is_some();
+    let disk = if directory {
+        fs::DirBuilder::new().mode(0o700).create(&tmp)?;
+        None
+    } else {
+        Some(File::create_new(&tmp)?)
+    };
+    let result = (|| -> Result<()> {
+        if let Some(snapshot) = header.snapshot {
+            receive_sparse(r, File::create_new(tmp.join("disk"))?, header.bytes)?;
+            let settings = File::create_new(tmp.join("settings.json"))?;
+            serde_json::to_writer_pretty(&settings, &snapshot.settings)?;
+            settings.sync_all()?;
+            let state = tmp.join("state");
+            fs::create_dir(&state)?;
+            ensure!(!snapshot.state.is_empty(), "missing snapshot state");
+            for (name, bytes) in snapshot.state {
+                ensure!(
+                    Path::new(&name).file_name() == Some(name.as_ref()),
+                    "invalid snapshot filename"
+                );
+                receive_sparse(r, File::create_new(state.join(name))?, bytes)?;
+            }
+            File::open(state)?.sync_all()?;
+            File::open(&tmp)?.sync_all()?;
+        } else {
+            receive_sparse(r, disk.unwrap(), header.bytes)?;
+        }
+        renameat_with(CWD, &tmp, CWD, path, RenameFlags::NOREPLACE)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        if directory {
+            let _ = fs::remove_dir_all(tmp);
+        } else {
+            let _ = fs::remove_file(tmp);
+        }
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn incomplete_snapshot_export_leaves_no_files() -> Result<()> {
+        let dir = env::temp_dir().join(format!("pasiv-export-{}", random(12)?));
+        fs::create_dir(&dir)?;
+        let dest = dir.join("snapshot");
+        let mut data = Vec::new();
+        send(
+            &mut data,
+            &ExportHeader {
+                bytes: 512,
+                snapshot: Some(SnapshotHeader {
+                    settings: serde_json::json!({"resume":true}),
+                    state: vec![("ram".into(), 4096)],
+                }),
+            },
+        )?;
+        send(&mut data, &(512, 0))?;
+        send(&mut data, &(0, 3))?;
+        data.extend_from_slice(b"ram");
+        assert!(export(&mut data.as_slice(), &dest).is_err());
+        assert_eq!(fs::read_dir(&dir)?.count(), 0);
+
+        send(&mut data, &(4096, 0))?;
+        export(&mut data.as_slice(), &dest)?;
+        assert_eq!(fs::metadata(dest.join("disk"))?.len(), 512);
+        assert_eq!(&fs::read(dest.join("state/ram"))?[..3], b"ram");
+        assert!(export(&mut data.as_slice(), &dest).is_err());
+        assert_eq!(fs::read_dir(&dir)?.count(), 1);
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
 }
