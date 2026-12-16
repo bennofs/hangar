@@ -108,7 +108,9 @@ fn configure_run(v: &mut Vm, op: &Op) -> Result<bool> {
     }
     let firmware = *uefi || *windows;
     let switching = mode && (v.uefi != firmware || v.initrd != *initrd || v.windows != *windows);
-    if switching || (mode && v.job.init != *systemd) || *linux {
+    // Explicit initrd and Linux boots discard the saved workload even when
+    // the image already uses that mode. An ordinary restart keeps it.
+    if switching || (mode && v.job.init != *systemd) || *linux || *initrd {
         v.uefi = firmware;
         v.windows = *windows;
         v.initrd = *initrd;
@@ -347,11 +349,6 @@ impl Drop for Stage {
 mod http;
 use http::{Reply, Session};
 
-enum SessionEnd {
-    Disconnected,
-    Exit,
-    ShellExit,
-}
 fn terminal(v: &Vm, exec: Option<String>) -> Frame {
     Frame::Terminal(TerminalSession {
         vm: v.id.clone(),
@@ -360,8 +357,42 @@ fn terminal(v: &Vm, exec: Option<String>) -> Frame {
     })
 }
 
-fn relay(session: Session, mut guest: UnixStream, handshake: Option<Frame>) -> Result<SessionEnd> {
-    let s = http::open(session)?;
+fn relay(
+    session: Session,
+    guest: UnixStream,
+    handshake: Option<Frame>,
+    finish: impl FnOnce(Option<&Frame>) -> Result<()>,
+) -> Result<()> {
+    let socket = match http::open(session) {
+        Ok(socket) => socket,
+        Err(e) => {
+            finish(None)?;
+            return Err(e);
+        }
+    };
+    let result = forward(&socket, guest, handshake);
+    // A client can immediately copy or restart the VM after receiving its
+    // exit status. Publish the foreground stop before acknowledging exit.
+    let finished = finish(result.as_ref().ok().and_then(Option::as_ref));
+    if finished.is_err() {
+        let _ = send(
+            &socket,
+            &Frame::Error(b"failed to finalize VM session\n".to_vec()),
+        );
+        let _ = send(&socket, &Frame::Exit(1));
+    } else if let Ok(Some(frame)) = &result {
+        let _ = send(&socket, frame);
+    }
+    let _ = socket.shutdown(std::net::Shutdown::Both);
+    finished?;
+    result.map(|_| ())
+}
+
+fn forward(
+    mut s: &UnixStream,
+    mut guest: UnixStream,
+    handshake: Option<Frame>,
+) -> Result<Option<Frame>> {
     guest.set_read_timeout(None)?;
     guest.set_write_timeout(None)?;
     let mut input = guest.try_clone()?;
@@ -372,30 +403,23 @@ fn relay(session: Session, mut guest: UnixStream, handshake: Option<Frame>) -> R
     })?;
     // A snapshot can reset vsock even though the foreground job is alive.
     // Only an explicit guest exit frame should end the VM.
-    let mut end = SessionEnd::Disconnected;
     if let Some(frame) = handshake {
         let tty = matches!(frame, Frame::Terminal(_));
-        send(&s, &frame)?;
+        send(s, &frame)?;
         let mut reader = BufReader::new(guest);
         while let Ok(frame) = recv::<Frame>(&mut reader) {
-            end = match frame {
-                Frame::ShellExit(_) if tty => SessionEnd::ShellExit,
-                Frame::Exit(_) => SessionEnd::Exit,
+            match frame {
+                Frame::ShellExit(_) if tty => return Ok(Some(frame)),
+                Frame::Exit(_) => return Ok(Some(frame)),
                 Frame::Detached => break,
-                _ => SessionEnd::Disconnected,
-            };
-            if send(&s, &frame).is_err() || !matches!(end, SessionEnd::Disconnected) {
-                break;
+                _ => send(s, &frame)?,
             }
         }
-        if matches!(end, SessionEnd::Disconnected) {
-            let _ = send(&s, &Frame::Detached);
-        }
+        Ok(Some(Frame::Detached))
     } else {
-        let _ = std::io::copy(&mut guest, &mut &s);
+        let _ = std::io::copy(&mut guest, &mut s);
+        Ok(None)
     }
-    let _ = s.shutdown(std::net::Shutdown::Both);
-    Ok(end)
 }
 fn image_info(i: &Vm) -> Value {
     json!({
@@ -814,7 +838,12 @@ impl Server {
                 }
                 drop(guard);
                 if exec.is_some() {
-                    relay(session, stream.into_inner(), Some(terminal(&v, exec)))?;
+                    relay(
+                        session,
+                        stream.into_inner(),
+                        Some(terminal(&v, exec)),
+                        |_| Ok(()),
+                    )?;
                     return Ok(Reply::Done);
                 }
                 return self.run_session(v, Some(stream.into_inner()), session);
@@ -838,7 +867,7 @@ impl Server {
                 };
                 let stream = runtime::stream(&v, &request)?;
                 drop(guard);
-                relay(session, stream, handshake)?;
+                relay(session, stream, handshake, |_| Ok(()))?;
                 return Ok(Reply::Done);
             }
             Op::Disk(DiskOp::Attach { donor, .. }) => self.transaction(|c| {
@@ -1096,30 +1125,32 @@ impl Server {
             } else {
                 Frame::Attached(false)
             };
-            let res = relay(session, io, Some(frame));
-            let _guard = self.lock(vec![v.id.clone()]);
-            if let Some(mut live) = self.read(|c| Ok(c.instances.get(&v.id).cloned()))?
-                && live.running
-                && live
-                    .watch
-                    .as_ref()
-                    .zip(v.watch.as_ref())
-                    .is_some_and(|(a, b)| Arc::ptr_eq(a, b))
-                && !live.detached
-                && !live.watch.as_ref().is_some_and(|w| w.powering_off())
-            {
-                if matches!(res, Ok(SessionEnd::Exit | SessionEnd::ShellExit)) {
-                    live.trash = matches!(res, Ok(SessionEnd::ShellExit));
-                    let _ = runtime::guest(&live, Guest::Sync);
-                    self.guest_exit(&mut live)?;
-                } else {
-                    self.transaction(|c| {
-                        c.instances.get_mut(&v.id).unwrap().detached = true;
-                        Ok(())
-                    })?;
+            relay(session, io, Some(frame), |end| {
+                let _guard = self.lock(vec![v.id.clone()]);
+                if let Some(mut live) = self.read(|c| Ok(c.instances.get(&v.id).cloned()))?
+                    && live.running
+                    && live
+                        .watch
+                        .as_ref()
+                        .zip(v.watch.as_ref())
+                        .is_some_and(|(a, b)| Arc::ptr_eq(a, b))
+                    && !live.detached
+                    && !live.watch.as_ref().is_some_and(|w| w.powering_off())
+                {
+                    if matches!(end, Some(Frame::Exit(_) | Frame::ShellExit(_))) {
+                        live.trash = matches!(end, Some(Frame::ShellExit(_)));
+                        let _ = runtime::guest(&live, Guest::Sync);
+                        self.guest_exit(&mut live)?;
+                    } else {
+                        self.transaction(|c| {
+                            c.instances.get_mut(&v.id).unwrap().detached = true;
+                            Ok(())
+                        })?;
+                    }
                 }
-            }
-            res.map(|_| Reply::Done)
+                Ok(())
+            })?;
+            Ok(Reply::Done)
         } else if session.is_some() {
             // A saved systemd or firmware boot always runs detached.
             let socket = http::open(session)?;

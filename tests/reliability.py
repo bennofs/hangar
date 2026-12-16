@@ -203,7 +203,7 @@ class Suite:
         for key, (name, data) in self.images.items():
             disk = self.db / key / "disk"
             require(disk.read_bytes() == data, f"changed backing for {key}")
-        dirs = {p.name for p in self.db.iterdir() if p.is_dir()}
+        dirs = {p.name for p in self.db.iterdir() if p.is_dir()} - {"ca", "scopes"}
         require(dirs == self.images.keys(), f"unexpected staged directories: {dirs}")
         with contextlib.closing(sqlite3.connect(self.db / "catalog.sqlite")) as conn:
             ids = {row[0] for row in conn.execute("SELECT id FROM instances WHERE kind='image'")}
@@ -483,7 +483,8 @@ class Suite:
                     staging.mkdir()
                     try:
                         r = self.cli("resize", "parent", "320" if old != 320 else "256")
-                        require(r.returncode != 0 and "database" in r.stderr.lower(),
+                        require(r.returncode == 1 and "committing catalog transaction" in r.stderr
+                                and "disk I/O error" in r.stderr,
                                 f"expected catalog write failure: {r}")
                     finally:
                         staging.rmdir()

@@ -142,6 +142,9 @@ fn prepare(kind: &str, source: Option<&String>) -> Result<()> {
     tool(
         "skopeo",
         &[
+            // Skopeo uses /var/tmp for image data independently of TMPDIR.
+            "--tmpdir",
+            WORK,
             "--insecure-policy",
             "--command-timeout",
             "10m",

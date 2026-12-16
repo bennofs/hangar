@@ -88,11 +88,7 @@ p exec a sh -ec 'touch /two; while ! test -f /one; do sleep .05; done'
 wait "$session"
 p exec a -t sh -ec 'test -t 0'
 p run foreground --memory 256MiB --max-memory 1GiB -- sh -ec 'echo foreground' | grep -qx foreground
-for _ in {1..100}; do
-  if p inspect foreground | jq -e '.running==false' >/dev/null; then break; fi
-  sleep .02
-done
-p inspect foreground | jq -e '.memory == 256 and .max == 1024' >/dev/null
+p inspect foreground | jq -e '.running == false and .memory == 256 and .max == 1024' >/dev/null
 # Firecracker must also advertise discard on secondary writable drives.
 p stop d
 p disk attach d foreground
@@ -128,4 +124,18 @@ for backend in firecracker cloud-hypervisor; do
   p stop auto
   p rm auto
 done
+# This OCI archive is large enough to exhaust the import initrd's /var/tmp.
+if (( $# >= 4 )); then
+  p import init-test "$4"
+  p run manager --systemd --from init-test
+  p exec manager /bin/busybox cat /proc/1/comm | grep -qx systemd
+  # The guest agent can accept exec before the oneshot service finishes.
+  for _ in {1..100}; do
+    if p exec manager /bin/busybox test -e /run/started; then break; fi
+    sleep .1
+  done
+  p exec manager /bin/busybox test -e /run/started
+  p stop manager
+  p rm manager
+fi
 echo "lifecycle checks passed"
