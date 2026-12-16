@@ -85,11 +85,11 @@ segment_secs = 10
 # TLS interception and HTTPS FETCH both require the CA files above.
 # [[fetch]]
 # mode = "pass"
-# rule = "GET https://mirror.test/packages/:release/*"
-
-# [[fetch]]
-# mode = "pass"
-# rule = "POST https://mirror.test/lookup? json"
+# rules = [
+#   "GET https://mirror.test/packages/:release/*",
+#   "GET https://mirror.test/releases",
+#   "POST https://mirror.test/lookup? json",
+# ]
 
 # [[fetch]]
 # mode = "pass"

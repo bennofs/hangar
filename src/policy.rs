@@ -121,7 +121,8 @@ impl RuleMode {
 }
 #[derive(Deserialize)]
 pub struct Fetch {
-    pub rule: String,
+    rule: Option<String>,
+    rules: Option<Vec<String>>,
     #[serde(flatten)]
     pub mode: RuleMode,
 }
@@ -243,9 +244,16 @@ impl Config {
             ensure!(name(n) && n.parse::<IpAddr>().is_err(), "invalid DNS name")
         }
         for f in &c.fetch {
-            for t in Target::parse(&f.rule, f.mode.clone())? {
-                c.rules.push(t.rule.clone());
-                c.targets.push(t);
+            let lines = match (&f.rule, &f.rules) {
+                (Some(line), None) => std::slice::from_ref(line),
+                (None, Some(lines)) if !lines.is_empty() => lines.as_slice(),
+                _ => anyhow::bail!("expected either rule or a nonempty rules array in [[fetch]]"),
+            };
+            for line in lines {
+                for t in Target::parse(line, f.mode.clone())? {
+                    c.rules.push(t.rule.clone());
+                    c.targets.push(t);
+                }
             }
         }
         let mut seen = HashMap::new();
@@ -572,6 +580,41 @@ mod tests {
             .unwrap();
         assert_eq!(s.generation, 2);
         assert!(!s.known("a.test", "192.0.2.1".parse().unwrap()));
+    }
+    #[test]
+    fn fetch_list_shares_hook_across_targets() {
+        let c = Config::parse(
+            "[[fetch]]
+             mode='hook'
+             hook_token='vpn'
+             rules=[
+                 'GET http://a.test/foo',
+                 'GET http://a.test/bar',
+                 'GITCLONE http://b.test/org/repo',
+             ]",
+        )
+        .unwrap();
+        assert_eq!(c.targets.len(), 4);
+        assert!(
+            c.targets
+                .iter()
+                .all(|t| t.rule.mode.hook_token() == Some("vpn"))
+        );
+    }
+    #[test]
+    fn reject_invalid_fetch_lists() {
+        for fields in [
+            "",
+            "rules=[]",
+            "rule='GET http://a.test/foo'\nrules=['GET http://a.test/bar']",
+            "rules=['GET http://a.test/foo', 'invalid']",
+            "rules='GET http://a.test/foo'",
+        ] {
+            assert!(
+                Config::parse(&format!("[[fetch]]\nmode='pass'\n{fields}")).is_err(),
+                "{fields}"
+            );
+        }
     }
     #[test]
     fn require_unambiguous_mode() {

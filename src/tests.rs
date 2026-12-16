@@ -121,7 +121,7 @@ fn fetch_filters_and_streams() {
     let s = TcpListener::bind("127.0.0.1:0").unwrap();
     let dst = s.local_addr().unwrap();
     let mut l = Lab::new(&format!(
-        "[dns]\n'local.test'=['127.0.0.1']\n[[fetch]]\nmode='pass'\nrule='GET http://local.test:{}/:name?ok'",
+        "[dns]\n'local.test'=['127.0.0.1']\n[[fetch]]\nmode='pass'\nrules=['GET http://local.test:{0}/other', 'GET http://local.test:{0}/:name?ok']",
         dst.port()
     ));
     let t = thread::spawn(move || {
@@ -586,7 +586,7 @@ fn denied_fetch_never_connects() {
         let server = TcpListener::bind("127.0.0.1:0").unwrap();
         let dst = server.local_addr().unwrap();
         let mut l = Lab::new(&format!(
-            "[[fetch]]\nmode='pass'\nrule='GET http://{dst}/ok'\n[[fetch]]\nmode='pass'\nrule='POST http://{dst}/ok json'"
+            "[[fetch]]\nmode='pass'\nrules=['GET http://{dst}/ok', 'POST http://{dst}/ok json']"
         ));
         let response = l.tcp(dst, format!("{req}\r\nHost: {dst}\r\n\r\n").as_bytes());
         assert!(response.is_empty());

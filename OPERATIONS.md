@@ -45,6 +45,10 @@ remains authorized during verification. A successful match renews it
 without affecting open flows. A missing address or lookup failure removes
 the pair and advances the generation, triggering flow reauthorization.
 
+Each `[[fetch]]` block takes either a single `rule` string or a nonempty
+`rules` array of strings. All entries in the array share the block’s
+`mode` and, for hooks, its `hook_token`. A request may match any entry.
+
 FETCH uses HTTP/1.1. The proxy opens a fresh upstream connection per
 request. Grant each redirect target separately. POST requires a length and
 one of `json`, `form-data`, `git-upload-pack` or `git-lfs-download`. HTTPS FETCH
