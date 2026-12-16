@@ -108,6 +108,10 @@ struct Vm {
     slot: u32,
     uid: u32,
     pending: bool,
+    // Derived afresh on every broker start. Keep the disk reserved until
+    // the broker has verified that the previous runtime is gone.
+    #[serde(skip)]
+    cleanup_required: bool,
     detached: bool,
     #[serde(default)]
     boot_id: String,
@@ -120,7 +124,27 @@ struct Vm {
     resume: bool,
 }
 impl Vm {
+    fn state(&self) -> &'static str {
+        if self.cleanup_required {
+            "cleanup-required"
+        } else if self.running {
+            "running"
+        } else {
+            "stopped"
+        }
+    }
+
+    fn check_cleanup(&self) -> Result<()> {
+        ensure!(
+            !self.cleanup_required,
+            "VM cleanup incomplete. Retry pasiv kill {}",
+            self.id
+        );
+        Ok(())
+    }
+
     fn mark_stopped(&mut self) {
+        self.cleanup_required = false;
         self.running = false;
         self.watch = None;
         self.uid = 0;

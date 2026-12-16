@@ -205,6 +205,7 @@ impl Catalog {
     }
 
     pub fn free(&self, id: &str) -> Result<()> {
+        self.instances.get(id).context(DENIED)?.check_cleanup()?;
         ensure!(
             !self
                 .instances

@@ -417,7 +417,7 @@ fn inspect(v: &Vm, c: &Catalog) -> Result<Value> {
     } else {
         let mut info = json!(v);
         info["kind"] = json!("vm");
-        info["state"] = json!(if v.running { "running" } else { "stopped" });
+        info["state"] = json!(v.state());
         let mut addresses = json!(network::addresses(v));
         if v.uefi {
             // The guest chooses its own SLAAC interface identifier.
@@ -467,7 +467,9 @@ impl Server {
             }
             Op::Export { image, .. } => {
                 return self.read(|c| {
-                    let v = c.find(sid, image, Some(InstanceKind::Image))?.context(DENIED)?;
+                    let v = c
+                        .find(sid, image, Some(InstanceKind::Image))?
+                        .context(DENIED)?;
                     Ok(Reply::Export(Export::open(v)?))
                 });
             }
@@ -484,21 +486,22 @@ impl Server {
             Op::Key(_) | Op::Scope { .. } => self.transaction(|c| a.manage(c, &q.op))?,
             Op::List { .. } => self.read(|c| {
                 let mut items = a.scopes(c);
-                items.extend(c
-                    .instances
-                    .values()
-                    .filter(|v| v.scope == *sid && !v.pending)
-                    .map(|v| {
-                        if v.frozen {
-                            return image_info(v);
-                        }
-                        json!({
-                            "kind":"vm", "scope":v.scope, "state":if v.running {"running"} else {"stopped"},
-                            "memory":v.memory, "cpus":v.cpus,
-                            "name":v.name, "id":v.id, "running":v.running, "trash":v.trash,
-                            "backend":v.backend, "memory_snapshot":v.resume
-                        })
-                    }));
+                items.extend(
+                    c.instances
+                        .values()
+                        .filter(|v| v.scope == *sid && (!v.pending || v.cleanup_required))
+                        .map(|v| {
+                            if v.frozen {
+                                return image_info(v);
+                            }
+                            json!({
+                                "kind":"vm", "scope":v.scope, "state":v.state(),
+                                "memory":v.memory, "cpus":v.cpus,
+                                "name":v.name, "id":v.id, "running":v.running, "trash":v.trash,
+                                "backend":v.backend, "memory_snapshot":v.resume
+                            })
+                        }),
+                );
                 Ok(Value::Array(items))
             })?,
             Op::Metrics { vm: None } => {
@@ -604,6 +607,14 @@ impl Server {
         })? {
             let guard = self.lock(vec![id.clone()]);
             let mut v = self.read(|c| a.vm(c, &id))?;
+            v.check_cleanup()?;
+            // The exit monitor polls once a second. Reap an already exited
+            // boot under the same lease before accepting an explicit restart.
+            if let Some(watch) = &v.watch
+                && watch.wait_exit(Duration::ZERO)?
+            {
+                self.guest_exit(&mut v)?;
+            }
             ensure!(!v.running, "already running");
             ensure!(
                 from.is_none() && blank.is_none() && !*fresh,
@@ -702,6 +713,9 @@ impl Server {
         }
         let guard = self.lock(locks);
         let mut v = self.read(|c| c.instances.get(&id).cloned().context(DENIED))?;
+        if !matches!(q.op, Op::Kill { .. } | Op::Stop { .. }) {
+            v.check_cleanup()?;
+        }
         if v.uefi
             && matches!(
                 q.op,
@@ -721,7 +735,11 @@ impl Server {
                     runtime::guest(&v, Guest::Trim)?;
                 } else {
                     self.read(|c| c.free(&id))?;
-                    runtime::trim_stopped(&v)?;
+                    let trimmed = runtime::trim_stopped(&v);
+                    // The guest unmounts before acknowledging. Apply the same
+                    // disk protection as a normal boot if teardown fails.
+                    self.stop_runtime(&v)?;
+                    trimmed?;
                 }
                 self.read(|c| inspect(&v, c))?
             }
@@ -1054,6 +1072,10 @@ impl Server {
         let stream = match start() {
             Ok(x) => x,
             Err(e) => {
+                // A failed teardown can leave a VMM using this disk and slot.
+                if self.read(|c| Ok(c.instances[&v.id].cleanup_required))? {
+                    return Err(e);
+                }
                 let ((), removed) = self.publish(|c| {
                     c.instances.remove(&v.id);
                     Ok(())
@@ -1163,7 +1185,18 @@ impl Server {
     }
     fn stop_runtime(&self, v: &Vm) -> Result<()> {
         let mut networks = self.networks.lock().unwrap();
-        runtime::stop(v)?;
+        if let Err(e) = runtime::stop(v) {
+            let mut db = self.db.lock().unwrap();
+            if let Some(entry) = db.current.instances.get_mut(&v.id)
+                && !entry.running
+            {
+                entry.cleanup_required = true;
+            }
+            return Err(e.context(format!(
+                "VM {} cleanup incomplete. Retry pasiv kill {}",
+                v.id, v.id
+            )));
+        }
         networks.remove(&v.id);
         Ok(())
     }
@@ -1213,6 +1246,7 @@ impl Server {
     fn finish_stop(&self, v: &mut Vm) -> Result<()> {
         self.stop_runtime(v)?;
         v.mark_stopped();
+        v.pending = false;
         self.transaction(|c| {
             c.instances.insert(v.id.clone(), v.clone());
             Ok(())
@@ -1284,11 +1318,24 @@ pub fn serve(addresses: Vec<std::net::SocketAddr>) -> Result<()> {
                 Err(e) => eprintln!("pasivd: cannot recover {}: {}", v.id, diagnostic(&e)),
             }
         }
-        runtime::stop(v)?;
+        if let Err(e) = runtime::stop(v) {
+            // A broken resource belonging to a stopped VM must not prevent
+            // recovery of unrelated sessions. Keep its disk and slot reserved.
+            if v.running {
+                if runtime::pid(v)? != 0 {
+                    return Err(e.context(format!("stopping unrecovered VM {}", v.id)));
+                }
+                v.mark_stopped();
+                changed = true;
+            }
+            eprintln!("pasivd: VM={} cleanup required: {}", v.id, diagnostic(&e));
+            v.cleanup_required = true;
+            continue;
+        }
         changed |= v.running || v.uid != 0 || v.pending;
         v.mark_stopped();
     }
-    db.instances.retain(|_, v| !v.pending);
+    db.instances.retain(|_, v| !v.pending || v.cleanup_required);
     // A crash can separate a network change from its catalog commit.
     for (name, scope) in &db.scopes {
         if scope.relai {

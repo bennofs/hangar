@@ -304,6 +304,10 @@ pasiv stop desktop --timeout 120
 
 **`pasiv kill NAME` cuts power immediately**, even while another client waits for `stop`. It skips guest shutdown and sync, so unsaved data can be lost. Both commands keep the VM and its disk for `pasiv run NAME`.
 
+Even if the VM is already stopped, `kill` clears failed transient services on the host. A new `run` also clears leftover services, network namespaces, interfaces and firewall tables before booting. Neither operation repairs disk damage. To bypass a saved systemd boot configuration, use `pasiv run NAME --linux -t`.
+
+If `pasiv ls` or `pasiv inspect NAME` shows `cleanup-required`, Pasiv could not finish removing host resources. It reserves the disk and network slot so another VM cannot reuse them. Run `pasiv kill NAME` to retry cleanup and see any remaining host error. Once cleanup succeeds, restart the VM with `pasiv run NAME`.
+
 ## Copying instances
 
 ```sh

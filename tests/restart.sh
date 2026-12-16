@@ -24,7 +24,10 @@ cleanup() {
   local status=$?
   set +e
   if (( status )); then cat "$PASIV_RUN"/{log,*.out,*.err} >&2; fi
+  if [[ -n ${blocked:-} ]]; then rmdir "$blocked" 2>/dev/null; fi
   p kill term 2>/dev/null
+  p kill stuck 2>/dev/null
+  if [[ -n ${unit:-} ]]; then systemctl reset-failed "$unit" "$worker" 2>/dev/null; fi
   kill "$broker"
   wait "$broker"
   rm -rf "$PASIV_ROOT" "$PASIV_RUN"
@@ -75,7 +78,49 @@ eventually grep -q again-main attach.out
 wait "$attached"
 p inspect term | grep -q '"running": true'
 p kill term
+
+# Failed transient units can retain names without a PID or a network namespace.
+id=$(p inspect term | awk -F'"' '$2 == "id" {print $4}')
+[[ $id =~ ^[0-9a-f]{24}$ ]]
+unit=pasiv-$id.service
+worker=pasiv-relai-pv${id:0:12}.service
+retain_failed() {
+  if systemd-run --quiet --wait --unit="$1" /bin/false; then exit 1; fi
+  test "$(systemctl show --value -p ActiveState "$1")" = failed
+}
+retain_failed "$unit"
+retain_failed "$worker"
+p kill term
+for name in "$unit" "$worker"; do
+  test "$(systemctl show --value -p LoadState "$name")" = not-found
+done
+# A direct retry must also work without an intervening kill.
+retain_failed "$unit"
+# A crash during ip netns add can leave just the namespace file.
+touch "/run/netns/pv${id:0:12}"
+test "$(p run term -d -- sleep 3600)" = "$id"
+# A live mode change must recover a failed worker without a VM reboot.
+p network term online
+retain_failed "$worker"
+p network term relai
+systemctl is-active --quiet "$worker"
+# Retry immediately, even if the exit monitor has not reaped the VMM yet.
+systemctl stop "$unit"
+test "$(p run term -d)" = "$id"
+p kill term
 p rm term
+# A namespace path that ip cannot delete must not break another VM's
+# terminal on broker restart, or allow the affected disk to be reused.
+stuck=$(p run stuck --initrd --blank 64MiB --memory 512 -d)
+p kill stuck
+# This blank disk has no filesystem to trim. Its maintenance VM must exit.
+if p disk trim stuck 2>trim.err; then exit 1; fi
+test "$(systemctl show --value -p LoadState "pasiv-$stuck.service")" = not-found
+test ! -e "/run/netns/pv${stuck:0:12}"
+blocked=/run/netns/pv${stuck:0:12}
+mkdir "$blocked"
+if p kill stuck 2>cleanup.err; then exit 1; fi
+grep -q 'cleanup incomplete' cleanup.err
 # A reconnected foreground shell still controls the VM lifetime.
 p run term --backend cloud-hypervisor --initrd --blank 64MiB --memory 512 -t -- sh <&3 >cloud.out 2>cloud.err &
 main=$!
@@ -85,6 +130,17 @@ kill "$broker"
 wait "$broker" || :
 boot
 eventually grep -q 'terminal reconnected' cloud.err
+p inspect stuck | grep -q '"state": "cleanup-required"'
+for op in rm run; do
+  if p "$op" stuck 2>cleanup.err; then exit 1; fi
+  grep -q 'Retry pasiv kill' cleanup.err
+done
+rmdir "$blocked"
+unset blocked
+p kill stuck
+test "$(p run stuck -d)" = "$stuck"
+p kill stuck
+p rm stuck
 echo 'echo resumed-$v; exit 9' >&3
 eventually grep -q resumed-cloud cloud.out
 if wait "$main"; then exit 1; else test "$?" = 9; fi

@@ -5,7 +5,11 @@ pub mod advertisements;
 pub mod relai;
 use std::process::Stdio;
 fn ip(args: &[&str]) -> Result<()> {
-    run(Command::new("ip").args(args)).with_context(|| format!("ip {}", args.join(" ")))?;
+    // These arguments are broker-generated interface names, addresses and
+    // fixed operations. Never log subprocess output or policy contents.
+    run(Command::new("ip").args(args))
+        .inspect_err(|e| eprintln!("pasivd: ip {}: {}", args.join(" "), diagnostic(e)))
+        .with_context(|| format!("ip {}", args.join(" ")))?;
     Ok(())
 }
 // The namespace route points to tap0 for direct routing or to the private
@@ -56,15 +60,20 @@ fn slot_addresses(slot: u32) -> [String; 4] {
 }
 pub fn remove(v: &Vm) -> Result<()> {
     let h = v.iface();
-    if Path::new("/sys/class/net").join(&h).exists() {
-        ip(&["link", "del", &h])?
+    // sysfs can be mounted for a different network namespace than the
+    // broker's. Query the namespace where ip created the veth instead.
+    let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, None)?;
+    match rustix::net::netdevice::name_to_index(&socket, h.as_str()) {
+        Ok(_) => ip(&["link", "del", &h])?,
+        Err(rustix::io::Errno::NODEV) => (),
+        Err(e) => return Err(e).context("looking up VM network interface"),
     }
-    if Path::new("/run/netns").join(&h).exists() {
+    if Path::new("/run/netns").join(&h).try_exists()? {
         ip(&["netns", "del", &h])?
     }
-    let _ = Command::new("nft")
-        .args(["delete", "table", "inet", &h])
-        .output();
+    // destroy is idempotent when the table has already gone away.
+    run(Command::new("nft").args(["destroy", "table", "inet", &h]))
+        .with_context(|| format!("removing VM firewall table {h}"))?;
     Ok(())
 }
 pub fn prepare(v: &Vm) -> Result<()> {
@@ -392,8 +401,12 @@ pub fn configure(v: &Vm, scope_relai: bool) -> Result<()> {
             // Relai polls the integration, settings and policy files.
             return Ok(());
         }
-        if v.uefi && active(&dhcp)? {
-            run(Command::new("systemctl").args(["stop", &dhcp]))?;
+        // Recovery and mode changes can reuse a worker name without a VM
+        // reboot. Also cancel any outstanding automatic restart.
+        if v.uefi {
+            runtime::release_transient_units(&[unit.clone(), dhcp])?;
+        } else {
+            runtime::release_transient_units(std::slice::from_ref(&unit))?;
         }
         ip(&[
             "netns",
@@ -465,9 +478,7 @@ pub fn configure(v: &Vm, scope_relai: bool) -> Result<()> {
             &env::var("PASIV_RELAI")?,
         ]), &unit, "starting Relai")?;
     } else {
-        if running {
-            run(Command::new("systemctl").args(["stop", &unit]))?;
-        }
+        runtime::release_transient_units(&[unit])?;
         // Hand the addresses back to the guest before enabling forwarding.
         local(&["addr", "flush", "dev", "uplink", "scope", "global"])?;
         default_v4()?;
@@ -515,6 +526,7 @@ pub fn configure(v: &Vm, scope_relai: bool) -> Result<()> {
             "nodad",
         ])?;
         if v.uefi && !active(&dhcp)? {
+            runtime::release_transient_units(&[dhcp])?;
             advertise(v)?;
         }
     }

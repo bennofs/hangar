@@ -20,7 +20,7 @@ pub fn clone_file(src: &Path, dst: &Path, mode: u32) -> Result<()> {
     output.sync_all()?;
     Ok(())
 }
-fn pid(v: &Vm) -> Result<u32> {
+pub(super) fn pid(v: &Vm) -> Result<u32> {
     unit_pid(&v.unit())
 }
 fn unit_pid(unit: &str) -> Result<u32> {
@@ -294,15 +294,86 @@ pub fn request_poweroff(v: &Vm, watch: &Watch) -> Result<Option<UnixStream>> {
     }
 }
 
+// A transient unit can reserve its name without a PID, even after stop.
+// Check all helpers regardless of saved boot mode or namespace existence:
+// a failed launch may have used settings that were never committed.
+fn release_units(v: &Vm) -> Result<()> {
+    release_transient_units(&[
+        v.unit(),
+        format!("pasiv-relai-{}.service", v.iface()),
+        format!("pasiv-dhcp-{}.service", v.id),
+        tpm::unit(v),
+    ])
+}
+
+pub(super) fn release_transient_units(units: &[String]) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let timed_out = Instant::now() >= deadline;
+        let states = run(Command::new("systemctl")
+            .args(["show", "-p", "Id,LoadState,ActiveState,Transient"])
+            .args(units))
+        .context("checking VM systemd units")?;
+        let mut pending = false;
+        for block in states.split("\n\n") {
+            let fields: BTreeMap<_, _> = block
+                .lines()
+                .filter_map(|line| line.split_once('='))
+                .collect();
+            if fields.get("LoadState") == Some(&"not-found") {
+                continue;
+            }
+            let unit = *fields.get("Id").context("missing systemd unit ID")?;
+            ensure!(
+                units.iter().any(|name| name == unit) && fields.get("Transient") == Some(&"yes"),
+                "refusing to stop unexpected or non-transient unit {unit}"
+            );
+            let state = *fields
+                .get("ActiveState")
+                .context("missing systemd unit state")?;
+            ensure!(
+                !timed_out,
+                "systemd still holds {unit} ({state}). See journalctl -b -u {unit}"
+            );
+            pending = true;
+            if state == "inactive" {
+                // A dependent unit can hold this name until it stops.
+                continue;
+            }
+            let action = if state == "failed" {
+                "reset-failed"
+            } else {
+                "stop"
+            };
+            if state == "failed" {
+                eprintln!("pasivd: clearing failed transient unit {unit}");
+            }
+            let output = Command::new("systemctl")
+                .args([action, unit])
+                .output()
+                .context("releasing VM systemd unit")?;
+            // BindsTo and --collect can remove a worker between show and stop.
+            if !output.status.success()
+                && run(Command::new("systemctl").args([
+                    "show",
+                    "--value",
+                    "-p",
+                    "LoadState",
+                    unit,
+                ]))? != "not-found"
+            {
+                check_output("systemctl", &output).with_context(|| format!("{action} {unit}"))?;
+            }
+        }
+        if !pending {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
 pub fn stop(v: &Vm) -> Result<()> {
-    if pid(v)? != 0 {
-        run(Command::new("systemctl").args(["stop", &v.unit()]))
-            .with_context(|| format!("stopping {}", v.unit()))?;
-    }
-    ensure!(pid(v)? == 0, "VMM still running");
-    if v.windows {
-        tpm::stop(v)?;
-    }
+    release_units(v)?;
     network::remove(v)
 }
 // The caller holds the VM lease. Keep the catalog stopped throughout, so
@@ -320,11 +391,10 @@ pub fn trim_stopped(v: &Vm) -> Result<()> {
         max: 512,
         ..Vm::default()
     };
-    let result = boot(&mut maintenance, None, |v| network::tap(v, false))
-        .and_then(|_| guest(&maintenance, Guest::TrimDisk));
-    // The guest unmounts before acknowledging. Always clean up on failure too.
-    stop(&maintenance)?;
-    result.map(|_| ())
+    // The caller handles teardown even if the maintenance boot fails.
+    boot(&mut maintenance, None, |v| network::tap(v, false))?;
+    guest(&maintenance, Guest::TrimDisk)?;
+    Ok(())
 }
 pub fn boot(
     v: &mut Vm,
@@ -332,6 +402,9 @@ pub fn boot(
     attach: impl FnOnce(&Vm) -> Result<()>,
 ) -> Result<()> {
     ensure!(pid(v)? == 0, "already running");
+    // An interrupted boot may have created the namespace, veth or firewall
+    // before ever starting a VMM.
+    stop(v).context("clearing previous VM runtime before boot")?;
     let jail = v.dir().join("jail");
     if jail.exists() {
         fs::remove_dir_all(&jail)?

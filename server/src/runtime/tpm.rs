@@ -5,15 +5,6 @@ pub(super) fn unit(v: &Vm) -> String {
     format!("pasiv-tpm-{}.service", v.id)
 }
 
-pub(super) fn stop(v: &Vm) -> Result<()> {
-    let unit = unit(v);
-    if unit_pid(&unit)? != 0 {
-        run(Command::new("systemctl").args(["stop", &unit]))?;
-    }
-    ensure!(unit_pid(&unit)? == 0, "software TPM still running");
-    Ok(())
-}
-
 pub(super) fn verify(v: &Vm) -> Result<u32> {
     let p = PathBuf::from(format!("/proc/{}", unit_pid(&unit(v))?));
     let uid = fs::metadata(&p)?.uid();
