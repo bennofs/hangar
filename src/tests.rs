@@ -474,6 +474,28 @@ fn echo_and_route_mtu() {
 }
 
 #[test]
+fn unsolicited_router_refresh() {
+    let mut l = Lab::new("ipv6='fd00::/64'");
+    l.e.next_advertisement = Some(Instant::now());
+    l.tick();
+    let frame = l.e.out.pop_front().unwrap();
+    assert_eq!(&frame[..6], &[0x33, 0x33, 0, 0, 0, 1]);
+    let packet = parse(&frame[14..]).unwrap();
+    assert_eq!(packet.key.1.ip(), ALL_NODES);
+    assert_eq!(packet.body[0], 134);
+    assert!(
+        l.e.next_advertisement
+            .unwrap()
+            .duration_since(Instant::now())
+            .as_secs()
+            < 1800
+    );
+    l.tick();
+    assert!(l.e.out.is_empty());
+    assert!(Lab::new("").e.next_advertisement.is_none());
+}
+
+#[test]
 fn address_configuration() {
     let mut l = Lab::new("ipv6='fd00::/64'");
     let mut discover = vec![0; 240];
