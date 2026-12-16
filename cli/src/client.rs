@@ -12,13 +12,21 @@ impl Drop for Terminal {
         let _ = termios::tcsetattr(io::stdin(), OptionalActions::Now, &self.0);
     }
 }
-fn interactive(mut r: BufReader<UnixStream>, tty: bool) -> Result<i32> {
+fn interactive(mut r: BufReader<UnixStream>, tty: bool, detachable: bool) -> Result<i32> {
     signal_hook::flag::register(libc::SIGINT, &INTERRUPT)?;
     signal_hook::flag::register(libc::SIGWINCH, &RESIZE)?;
-    let _terminal = if tty && io::stdin().is_terminal() {
+    let _terminal = if (tty || detachable) && io::stdin().is_terminal() {
         let mut term = termios::tcgetattr(io::stdin())?;
         let guard = Terminal(term.clone());
-        term.make_raw();
+        if tty {
+            term.make_raw();
+        } else {
+            // Pass the detach keys immediately, keeping local echo and signals.
+            term.input_modes.remove(termios::InputModes::IXON);
+            term.local_modes.remove(termios::LocalModes::ICANON);
+            term.special_codes[termios::SpecialCodeIndex::VMIN] = 1;
+            term.special_codes[termios::SpecialCodeIndex::VTIME] = 0;
+        }
         termios::tcsetattr(io::stdin(), OptionalActions::Now, &term)?;
         Some(guard)
     } else {
@@ -28,18 +36,37 @@ fn interactive(mut r: BufReader<UnixStream>, tty: bool) -> Result<i32> {
     let input = w.clone();
     thread::spawn(move || {
         let mut b = [0; 8192];
+        let mut prefix = false;
         while let Ok(n) = io::stdin().read(&mut b) {
-            if send(
-                &*input.lock().unwrap(),
-                &if n == 0 {
-                    Frame::Eof
-                } else {
-                    Frame::Data(b[..n].to_vec())
-                },
-            )
-            .is_err()
-                || n == 0
-            {
+            let mut data = Vec::with_capacity(n + 1);
+            let mut detach = false;
+            let mut eof = n == 0;
+            for &byte in &b[..n] {
+                if prefix {
+                    if byte == 17 {
+                        detach = true;
+                        break;
+                    }
+                    data.push(16);
+                }
+                if detachable && !tty && byte == 4 {
+                    eof = true;
+                    break;
+                }
+                prefix = detachable && byte == 16;
+                if !prefix {
+                    data.push(byte);
+                }
+            }
+            if n == 0 && prefix {
+                data.push(16);
+            }
+            let w = input.lock().unwrap();
+            if !data.is_empty() && send(&*w, &Frame::Data(data)).is_err() {
+                break;
+            }
+            if detach || eof {
+                let _ = send(&*w, &if detach { Frame::Detach } else { Frame::Eof });
                 break;
             }
         }
@@ -69,7 +96,11 @@ fn interactive(mut r: BufReader<UnixStream>, tty: bool) -> Result<i32> {
                 io::stdout().flush()?
             }
             Frame::Error(d) => io::stderr().write_all(&d)?,
-            Frame::Exit(n) => {
+            Frame::Detached => {
+                let _ = r.fill_buf();
+                return Ok(0);
+            }
+            Frame::Exit(n) | Frame::ShellExit(n) => {
                 // Let the bridge finish the WebSocket close before process exit.
                 let _ = r.fill_buf();
                 return Ok(n);
@@ -105,8 +136,19 @@ pub fn request(mut q: Request) -> Result<()> {
     }
     let response = exchange(&mut q)?;
     if matches!(response, http::Reply::Stream(_)) && !matches!(q.op, Op::Image(_)) {
-        let tty = matches!(q.op, Op::Run { tty: true, .. } | Op::Exec { tty: true, .. });
-        std::process::exit(interactive(response.stream()?, tty)?);
+        let mut stream = response.stream()?;
+        let tty = match q.op {
+            Op::Run { .. } | Op::Attach { .. } => match recv(&mut stream)? {
+                Frame::Attached(tty) => tty,
+                Frame::Error(e) => bail!("{}", String::from_utf8_lossy(&e)),
+                _ => bail!("expected workload attachment"),
+            },
+            Op::Exec { tty, .. } => tty,
+            _ => false,
+        };
+        let detachable = matches!(q.op, Op::Run { .. } | Op::Attach { .. })
+            && (tty || io::stdin().is_terminal());
+        std::process::exit(interactive(stream, tty, detachable)?);
     }
     if let Op::Image(ImageOp::Export { path, .. }) = q.op {
         let mut r = response.stream()?;

@@ -65,7 +65,7 @@ in {
       description = "pasiv privileged broker";
       after = [ "network.target" "systemd-modules-load.service" ];
       wantedBy = [ "multi-user.target" ];
-      environment = { PASIV_SYSTEMD = "1"; } // lib.optionalAttrs (cfg.localUid != null) {
+      environment = lib.optionalAttrs (cfg.localUid != null) {
         PASIV_LOCAL_UID = toString cfg.localUid;
       } // lib.optionalAttrs (cfg.oidc != null) {
         PASIV_ISSUER = cfg.oidc.issuer;

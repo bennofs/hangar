@@ -59,14 +59,14 @@ os.environ.update(LISTEN_PID=str(os.getpid()), LISTEN_FDS="1")
 os.execl(sys.argv[1], sys.argv[1])
 PYTHON
 broker=$!
-for _ in {1..100}; do if p list >/dev/null 2>&1; then break; fi; sleep .02; done
+for _ in {1..100}; do if p ls >/dev/null 2>&1; then break; fi; sleep .02; done
 address=http://$(cat "$PASIV_ROOT/address")
-if p --host "$address" list >"$PASIV_ROOT/output" 2>&1; then exit 1; fi
+if p --host "$address" ls >"$PASIV_ROOT/output" 2>&1; then exit 1; fi
 grep -Fq 'authentication required' "$PASIV_ROOT/output"
 p scope create team
-if PASIV_TOKEN="$token" p --scope team list; then exit 1; fi
+if PASIV_TOKEN="$token" p --scope team ls; then exit 1; fi
 invite=$(p --scope team key create)
-PASIV_TOKEN="$invite" p --scope team list
+PASIV_TOKEN="$invite" p --scope team ls
 if PASIV_TOKEN="$invite" p --scope team key create; then exit 1; fi
 # Check the error explicitly so a failed download cannot pass as a denial.
 expect_import_error() {
@@ -82,19 +82,19 @@ PASIV_TOKEN="$token" PASIV_INVITE="$invite" p scope join
 # Both human credentials reach registry validation without needing network access.
 expect_import_error 'invalid registry import' docker://
 PASIV_TOKEN="$token" expect_import_error 'invalid registry import' docker://
-p --scope team key revoke "$(p --scope team key list | jq -r '.[0]')"
-PASIV_TOKEN="$token" p --scope team list
-if PASIV_TOKEN="$invite" p list; then exit 1; fi
-if PASIV_TOKEN="$token.invalid" p list; then exit 1; fi
+p --scope team key revoke "$(p --scope team key ls | jq -r '.[0]')"
+PASIV_TOKEN="$token" p --scope team ls
+if PASIV_TOKEN="$invite" p ls; then exit 1; fi
+if PASIV_TOKEN="$token.invalid" p ls; then exit 1; fi
 kill "$broker"; wait "$broker" || :
 unset PASIV_LOCAL_UID
 "$(dirname "$bin")/pasivd" --listen "${address#http://}" & broker=$!
-for _ in {1..100}; do if PASIV_TOKEN="$token" "$bin" list >/dev/null 2>&1; then break; fi; sleep .02; done
+for _ in {1..100}; do if PASIV_TOKEN="$token" "$bin" ls >/dev/null 2>&1; then break; fi; sleep .02; done
 test ! -e "$PASIV_RUN/local"
-PASIV_TOKEN="$token" "$bin" --scope team list
+PASIV_TOKEN="$token" "$bin" --scope team ls
 PASIV_LOCAL_UID=${SUDO_UID:-65534}
 printf '%s\n' "$address" >"$XDG_CONFIG_HOME/pasiv/host"
-PASIV_HOST=unix PASIV_TOKEN="$token" p --host "$address" list
+PASIV_HOST=unix PASIV_TOKEN="$token" p --host "$address" ls
 printf %s "$token" >"$PASIV_ROOT/access"
 p login >"$PASIV_ROOT/output" 2>&1 || { cat "$PASIV_ROOT/output"; exit 1; }
 grep -Fq "$PASIV_ISSUER/verify" "$PASIV_ROOT/output"
@@ -102,14 +102,14 @@ grep -Fq TEST-CODE "$PASIV_ROOT/output"
 if grep -Fq "$token" "$PASIV_ROOT/output"; then exit 1; fi
 test "$(stat -c %a "$XDG_STATE_HOME"/pasiv/*)" = 600
 # A TCP login must not authorize requests to the Unix API.
-if PASIV_HOST=unix p list; then exit 1; fi
+if PASIV_HOST=unix p ls; then exit 1; fi
 PASIV_HOST=unix p logout
 sleep 1
-if PASIV_TOKEN=invalid p list; then exit 1; fi
-PASIV_TOKEN="$token" p --scope team list
+if PASIV_TOKEN=invalid p ls; then exit 1; fi
+PASIV_TOKEN="$token" p --scope team ls
 test ! -e "$PASIV_ROOT/refresh-count"
-p --scope team list & first=$!
-p --scope team list & second=$!
+p --scope team ls & first=$!
+p --scope team ls & second=$!
 wait "$first"
 wait "$second"
 test "$(cat "$PASIV_ROOT/refresh-count")" = 1
@@ -117,22 +117,22 @@ state=$(find "$XDG_STATE_HOME/pasiv" -type f -print -quit)
 test "$(stat -c %a "$state")" = 600
 jq -e --rawfile renewed "$PASIV_ROOT/renewed" '.access_token == $renewed and .refresh_token == "rotated"' "$state"
 sleep 2
-p --scope team list
+p --scope team ls
 test "$(cat "$PASIV_ROOT/refresh-count")" = 2
 jq -e '.refresh_token == "rotated"' "$state"
 sleep 2
-if p list >"$PASIV_ROOT/output" 2>&1; then exit 1; fi
+if p ls >"$PASIV_ROOT/output" 2>&1; then exit 1; fi
 grep -Fq 'run pasiv login' "$PASIV_ROOT/output"
 touch "$PASIV_ROOT/no-refresh"
 p login
-p --scope team list
+p --scope team ls
 printf %s invalid >"$PASIV_ROOT/access"
 if p login; then exit 1; fi
 touch "$PASIV_ROOT/deny"
 if p login >"$PASIV_ROOT/output" 2>&1; then exit 1; fi
 grep -Fq 'login declined' "$PASIV_ROOT/output"
-p --scope team list
+p --scope team ls
 p logout
 test -z "$(find "$XDG_STATE_HOME/pasiv" -type f -print -quit)"
-if p list; then exit 1; fi
+if p ls; then exit 1; fi
 echo 'OIDC membership and device login checks passed'

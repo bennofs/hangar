@@ -24,6 +24,8 @@ pub const DEFAULT_PATH: &str = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/u
 pub enum Guest {
     Run(Job),
     Launch(Job),
+    Foreground(Job),
+    Attach,
     Trim,
     TrimDisk,
     Identity(String, [String; 4], bool),
@@ -40,9 +42,13 @@ pub enum Frame {
     Data(Vec<u8>),
     Error(Vec<u8>),
     Eof,
+    Attached(bool),
+    Detach,
+    Detached,
     Interrupt,
     Size(u16, u16),
     Exit(i32),
+    ShellExit(i32),
 }
 pub fn send(mut w: impl Write, msg: &impl Serialize) -> Result<()> {
     let mut b = serde_json::to_vec(msg)?;

@@ -52,7 +52,7 @@ CONF
 nginx -p "$tmp" -c "$tmp/nginx.conf" & proxy=$!
 host=https://127.0.0.1:$frontend
 for _ in {1..100}; do if test -s "$tmp/nginx.pid"; then break; fi; sleep .02; done
-if "$bin" --host "$host" list >"$tmp/output" 2>&1; then exit 1; fi
+if "$bin" --host "$host" ls >"$tmp/output" 2>&1; then exit 1; fi
 grep -q 'TLS handshake failed' "$tmp/output"
 export SSL_CERT_FILE=$tmp/ca.pem
 # The first HTTP request activates the service.
@@ -60,7 +60,7 @@ test "$(curl --noproxy '*' --cacert "$SSL_CERT_FILE" -sS -o /dev/null -w '%{http
 "$bin" scope create team
 key=$("$bin" --scope team key create)
 remote() { PASIV_TOKEN=$key "$bin" --host "$host" "$@"; }
-remote list
+remote ls
 remote run foreground --initrd --blank 4MiB -- echo ready | grep -qx ready
 # Use an independent REST client with just the required fields and overrides.
 curl --noproxy '*' --cacert "$SSL_CERT_FILE" -fsS -H "Authorization: Bearer $key" \
@@ -73,5 +73,5 @@ remote kill test
 remote image create test sample
 remote image export sample "$tmp/disk"
 test "$(stat -c %s "$tmp/disk")" = 4194304
-remote delete test
+remote rm test
 echo 'HTTPS, systemd activation and WebSocket checks passed'

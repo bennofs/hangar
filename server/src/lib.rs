@@ -49,9 +49,13 @@ pub enum Op {
     /// Issue or revoke scope automation keys
     #[command(subcommand)]
     Key(KeyOp),
-    /// Boot a new VM from an image or the scope default
+    /// Boot an existing VM or create one from an image
     Run {
         name: String,
+        /// Fail if the VM does not exist
+        #[arg(long)]
+        #[serde(default)]
+        no_create: bool,
         #[arg(short, long)]
         image: Option<String>,
         /// Start with a sparse zero-filled disk (bytes or KiB, MiB, GiB, TiB)
@@ -69,25 +73,15 @@ pub enum Op {
         #[arg(long, conflicts_with_all = ["uefi", "windows", "systemd"])]
         #[serde(default)]
         initrd: bool,
-        #[arg(
-            long,
-            value_enum,
-            default_value = "firecracker",
-            default_value_if("uefi", "true", "cloud-hypervisor"),
-            default_value_if("windows", "true", "cloud-hypervisor")
-        )]
-        backend: Backend,
-        #[arg(long, default_value_t = 1, default_value_if("windows", "true", "2"))]
-        cpus: u16,
-        /// Boot RAM (bare numbers in MiB, or KiB, MiB, GiB, TiB). Defaults to 2GiB with --initrd or 4GiB with --windows
-        #[arg(
-            long,
-            value_parser = memory_mib,
-            default_value_t = 512,
-            default_value_if("initrd", "true", "2048"),
-            default_value_if("windows", "true", "4096")
-        )]
-        memory: u64,
+        /// Defaults to Firecracker, or Cloud Hypervisor with UEFI
+        #[arg(long, value_enum)]
+        backend: Option<Backend>,
+        /// Defaults to one CPU, or two with --windows
+        #[arg(long)]
+        cpus: Option<u16>,
+        /// Boot RAM (MiB, KiB, GiB, TiB). Defaults to 512MiB, 2GiB with --initrd or 4GiB with --windows
+        #[arg(long, value_parser = memory_mib)]
+        memory: Option<u64>,
         /// Maximum RAM in the same units as --memory (defaults to host RAM rounded down)
         #[arg(long, value_parser = memory_mib)]
         max_memory: Option<u64>,
@@ -100,9 +94,11 @@ pub enum Op {
         #[arg(long)]
         #[serde(default)]
         systemd: bool,
+        /// Run in the background. Use attach to connect later
         #[arg(short, long)]
         #[serde(default)]
         detach: bool,
+        /// Allocate a persistent terminal (Ctrl-P Ctrl-Q to detach)
         #[arg(short, long)]
         #[serde(default)]
         tty: bool,
@@ -110,11 +106,9 @@ pub enum Op {
         #[serde(default)]
         command: Vec<String>,
     },
+    #[command(name = "ls")]
     List,
     Inspect {
-        vm: String,
-    },
-    Start {
         vm: String,
     },
     /// Request a graceful shutdown and wait for the VM to exit
@@ -128,6 +122,7 @@ pub enum Op {
     Kill {
         vm: String,
     },
+    #[command(name = "rm")]
     Delete {
         vm: String,
     },
@@ -148,6 +143,10 @@ pub enum Op {
         #[arg(short, long, value_parser = tunnel::listen_addr)]
         #[serde(skip)]
         listen: Option<std::net::SocketAddr>,
+    },
+    /// Connect to the main workload (Ctrl-P Ctrl-Q to detach)
+    Attach {
+        vm: String,
     },
     /// Execute a command over vsock
     Exec {
@@ -258,6 +257,7 @@ pub enum ImageOp {
         digest: Option<String>,
     },
     /// Delete an image owned by this scope by name, ID or digest
+    #[command(name = "rm")]
     Delete { image: String },
     /// Save a sparse raw copy of the immutable disk
     Export {
@@ -266,6 +266,7 @@ pub enum ImageOp {
         path: PathBuf,
     },
     /// List visible images and their default and restore status
+    #[command(name = "ls")]
     List,
     /// Share only the disk with another scope
     Share { image: String, scope: String },
@@ -281,6 +282,7 @@ pub enum ImageOp {
 #[derive(Clone, Subcommand, Serialize, Deserialize)]
 #[serde(tag = "action")]
 pub enum ScopeOp {
+    #[command(name = "ls")]
     List,
     Create {
         name: String,
@@ -297,8 +299,11 @@ pub enum ScopeOp {
 #[serde(tag = "action")]
 pub enum KeyOp {
     Create,
+    #[command(name = "ls")]
     List,
-    Revoke { id: String },
+    Revoke {
+        id: String,
+    },
 }
 #[derive(Clone, Copy, Serialize, Deserialize, ValueEnum, PartialEq)]
 pub enum Mode {

@@ -127,7 +127,7 @@ class Suite:
             self.proc = sp.Popen(cmd, env=self.env, stderr=log)
         deadline = time.monotonic() + 5
         while self.proc.poll() is None and time.monotonic() < deadline:
-            if self.cli("list", timeout=2).returncode == 0:
+            if self.cli("ls", timeout=2).returncode == 0:
                 return
             time.sleep(.025)
         if under_pressure:
@@ -159,11 +159,11 @@ class Suite:
         for path, payload in zip(paths, inputs):
             path.write_bytes(payload)
         results = self.batch(*[("image", "import", name, p, "--raw") for p in paths],
-                             ("--scope", "other", "image", "list"))
+                             ("--scope", "other", "image", "ls"))
         self.success(*results)
         require(json.loads(results[-1].stdout) == [], "private image crossed scopes")
         items = [json.loads(r.stdout) for r in results[:2]]
-        rows = json.loads(self.run("image", "list"))
+        rows = json.loads(self.run("image", "ls"))
         owners = [row["id"] for row in rows if row["name"] == name]
         require(len(owners) == 1 and owners[0] in [i["id"] for i in items],
                 "replacement did not publish exactly one new owner")
@@ -180,8 +180,8 @@ class Suite:
         ref = self.rng.choice([key, name or key, digest if unique else key])
         self.run("scope", "default", key)
         dest = self.client / "racing-export"
-        first, second, export = self.batch(("image", "delete", ref),
-                                           ("image", "delete", key),
+        first, second, export = self.batch(("image", "rm", ref),
+                                           ("image", "rm", key),
                                            ("image", "export", key, dest))
         denied = "not found or access denied"
         self.winner([first, second], [denied, denied])
@@ -194,11 +194,11 @@ class Suite:
         del self.images[key]
         self.verify()
         self.boot()
-        scopes = json.loads(self.run("scope", "list"))
+        scopes = json.loads(self.run("scope", "ls"))
         require(all(s["default"] != key for s in scopes), "deleted default survived restart")
 
     def verify(self):
-        actual = json.loads(self.run("image", "list"))
+        actual = json.loads(self.run("image", "ls"))
         require({i["id"]: i["name"] for i in actual} ==
                 {k: v[0] for k, v in self.images.items()}, "image model mismatch")
         for key, (name, data) in self.images.items():
@@ -248,9 +248,9 @@ class Suite:
             print("broker pressure", kind, flush=True)
             before = (self.db / "catalog").read_bytes()
             with self.full_catalog(kind):
-                commands = [("list",), ("scope", "list"), ("key", "list"), ("image", "list")]
+                commands = [("ls",), ("scope", "ls"), ("key", "ls"), ("image", "ls")]
                 r, delete, *reads = self.batch(("scope", "create", kind),
-                                               ("image", "delete", "base"), *commands)
+                                               ("image", "rm", "base"), *commands)
                 require(r.returncode != 0 and "os error 28" in r.stderr, r.stderr)
                 require(delete.returncode != 0 and "os error 28" in delete.stderr, delete.stderr)
                 require((self.db / "catalog").read_bytes() == before, "lost catalog")
@@ -261,7 +261,7 @@ class Suite:
                     self.success(*self.batch(*commands))
                     self.export("base", original)
             self.boot()
-            scopes = {i["scope"] for i in json.loads(self.run("scope", "list"))}
+            scopes = {i["scope"] for i in json.loads(self.run("scope", "ls"))}
             require("keep" in scopes and kind not in scopes, "incorrect rollback")
             self.run("scope", "create", kind)
             self.export("base", original)
@@ -300,7 +300,7 @@ class Suite:
         try:
             resource.prlimit(pid, resource.RLIMIT_NOFILE, (3, old[1]))
             try:
-                for r in self.batch(("list",), ("image", "list"), timeout=1):
+                for r in self.batch(("ls",), ("image", "ls"), timeout=1):
                     self.check(r.returncode == 0 or "os error 24" in r.stderr,
                                f"descriptor pressure: {r.stderr.strip()}")
             except sp.TimeoutExpired:
@@ -308,7 +308,7 @@ class Suite:
         finally:
             if self.proc.poll() is None:
                 resource.prlimit(pid, resource.RLIMIT_NOFILE, old)
-        self.run("list")
+        self.run("ls")
         self.verify()
 
     def isolated_scope(self):
@@ -332,7 +332,7 @@ class Suite:
             time.sleep(.01)
         limit.write_text((group / "pids.current").read_text())
         try:
-            for r in self.batch(("list",), ("image", "list"), timeout=2):
+            for r in self.batch(("ls",), ("image", "ls"), timeout=2):
                 self.check(r.returncode == 0 or "os error 11" in r.stderr,
                            f"task pressure: {r.stderr.strip()}")
         except sp.TimeoutExpired:
@@ -342,7 +342,7 @@ class Suite:
         events = dict(line.split() for line in (group / "pids.events").read_text().splitlines())
         require(int(events["max"]) > 0, "task limit was not exercised")
         try:
-            result = self.cli("list", timeout=2)
+            result = self.cli("ls", timeout=2)
             recovered = result.returncode == 0
         except sp.TimeoutExpired:
             recovered = False
@@ -426,8 +426,8 @@ class Suite:
             attached = json.loads(self.run("inspect", name))["attached"]
             require(attached == (donor if i == winner else None), "incorrect disk ownership")
         self.run("disk", "detach", owners[winner])
-        self.run("delete", "donor")
-        self.run("start", "parent")
+        self.run("rm", "donor")
+        self.run("run", "-d", "--no-create", "parent")
 
     def wait_memory(self, target):
         for _ in range(50):
@@ -443,9 +443,9 @@ class Suite:
             self.run("run", "parent", "-d", "--offline", "--memory", "256",
                      "--max-memory", "384", "--backend", backend)
             value = "initial"
-            self.success(*self.batch(("image", "delete", "base"),
+            self.success(*self.batch(("image", "rm", "base"),
                                      ("exec", "parent", "sh", "-ec", "echo initial >/state")))
-            require(json.loads(self.run("image", "list")) == [], "base image still visible")
+            require(json.loads(self.run("image", "ls")) == [], "base image still visible")
             choices = ["write", "restart", "reboot", "trim", "resize", "fork", "snapshot"]
             for step in range(steps):
                 if step % len(choices) == 0:
@@ -459,7 +459,7 @@ class Suite:
                     self.interrupt_sessions(step)
                 elif op == "reboot":
                     self.run("stop", "parent")
-                    a, b, offline = self.batch(("start", "parent"), ("start", "parent"),
+                    a, b, offline = self.batch(("run", "-d", "--no-create", "parent"), ("run", "-d", "--no-create", "parent"),
                                                ("scope", "network", "offline"))
                     self.winner([a, b], ["already running"] * 2)
                     self.success(offline)
@@ -498,28 +498,28 @@ class Suite:
                         restores = self.batch(("restore", "save", "child"),
                                               ("restore", "save", "child"))
                         self.winner(restores, ["VM exists"] * 2)
-                        self.run("image", "delete", "save")
+                        self.run("image", "rm", "save")
                         require(self.run("exec", "child", "cat", "/run/marker") == "captured",
                                 "memory restore lost tmpfs")
                     require(self.run("exec", "child", "cat", "/state") == value, "bad clone")
                     self.run("exec", "child", "sh", "-ec", "echo child >/state")
                     if op == "snapshot":
                         self.compete_for_disk()
-                        self.run("delete", "child")
+                        self.run("rm", "child")
                     else:
-                        stop, delete = self.batch(("stop", "child"), ("delete", "child"))
+                        stop, delete = self.batch(("stop", "child"), ("rm", "child"))
                         self.success(stop)
                         if delete.returncode:
                             require(delete.returncode == 1 and "stop VM first" in delete.stderr,
                                     f"unexpected delete failure: {delete}")
-                            self.run("delete", "child")
-                    require([v["name"] for v in json.loads(self.run("list"))] == ["parent"],
+                            self.run("rm", "child")
+                    require([v["name"] for v in json.loads(self.run("ls"))] == ["parent"],
                             "unexpected VM after cleanup")
                 require(self.run("exec", "parent", "cat", "/state") == value, "lost parent data")
                 info = json.loads(self.run("inspect", "parent"))
                 require(info["running"] and not info["effective_online"], "wrong VM state")
             self.run("stop", "parent")
-            self.run("delete", "parent")
+            self.run("rm", "parent")
 
 
 def vm_case(args, suite):
@@ -533,13 +533,13 @@ def vm_case(args, suite):
     finally:
         try:
             suite.boot()
-            vms = json.loads(suite.run("list"))
+            vms = json.loads(suite.run("ls"))
             for vm in vms:
                 suite.run("stop", vm["id"])
                 if json.loads(suite.run("inspect", vm["id"])).get("attached"):
                     suite.run("disk", "detach", vm["id"])
             for vm in vms:
-                suite.run("delete", vm["id"])
+                suite.run("rm", vm["id"])
         except Exception:
             print("cleanup failed, retained store", store)
             print(suite.log.read_text()[-2000:])

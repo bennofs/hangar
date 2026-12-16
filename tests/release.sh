@@ -6,14 +6,14 @@ set -euo pipefail
 test -c /dev/kvm
 : "${PASIV_IPV4_URL:?set an IPv4 HTTP probe URL}"
 : "${PASIV_IPV6_URL:?set an IPv6 HTTP probe URL}"
-test "$(pasiv list)" = '[]'
+test "$(pasiv ls)" = '[]'
 cleanup() {
   set +e
   pasiv scope network online
   for vm in base child-1 child-2 child-3 disk; do
     pasiv inspect "$vm" >/dev/null 2>&1 || continue
     pasiv stop "$vm"
-    pasiv delete "$vm"
+    pasiv rm "$vm"
   done
 }
 trap cleanup EXIT
@@ -35,7 +35,7 @@ for backend in firecracker cloud-hypervisor; do
     time pasiv fork "$parent" "$next"
     test "$(pasiv exec "$next" cat /run/sequence)" = "$generation"
     pasiv stop "$parent"
-    pasiv delete "$parent"
+    pasiv rm "$parent"
     parent=$next
   done
   export parent

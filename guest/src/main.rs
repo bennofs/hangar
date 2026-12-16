@@ -197,7 +197,44 @@ fn ids(name: &str, file: &str) -> Result<(u32, u32)> {
     }
     Ok((name.parse()?, 0))
 }
-type Output = Arc<Mutex<UnixStream>>;
+// The workload owns its streams. Only an attached client has an output queue.
+struct Client {
+    socket: Arc<UnixStream>,
+    tx: std::sync::mpsc::SyncSender<Frame>,
+}
+#[derive(Default)]
+struct Console {
+    client: Mutex<Option<Client>>,
+}
+impl Console {
+    fn subscribe(&self, socket: Arc<UnixStream>) -> Result<std::sync::mpsc::Receiver<Frame>> {
+        let mut slot = self.client.lock().unwrap();
+        ensure!(slot.is_none(), "workload already attached");
+        let (tx, rx) = std::sync::mpsc::sync_channel(64);
+        *slot = Some(Client { socket, tx });
+        Ok(rx)
+    }
+    fn output(&self, frame: impl FnOnce() -> Frame) {
+        let mut slot = self.client.lock().unwrap();
+        if let Some(client) = slot.as_ref()
+            && client.tx.try_send(frame()).is_err()
+        {
+            // Never let a stalled vsock writer block the PTY reader.
+            let client = slot.take().unwrap();
+            drop(slot);
+            let _ = client.socket.shutdown(std::net::Shutdown::Both);
+        }
+    }
+    fn disconnect(&self, socket: &Arc<UnixStream>) -> Option<Client> {
+        let mut slot = self.client.lock().unwrap();
+        slot.take_if(|c| Arc::ptr_eq(&c.socket, socket))
+    }
+}
+#[derive(Clone)]
+enum Output {
+    Exec(Arc<Mutex<UnixStream>>),
+    Main(Arc<Console>),
+}
 fn pump(mut r: impl Read + Send + 'static, w: Output, err: bool) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         let mut b = [0; 8192];
@@ -205,37 +242,37 @@ fn pump(mut r: impl Read + Send + 'static, w: Output, err: bool) -> thread::Join
             if n == 0 {
                 break;
             }
-            let d = b[..n].to_vec();
-            if send(
-                &*w.lock().unwrap(),
-                &if err { Frame::Error(d) } else { Frame::Data(d) },
-            )
-            .is_err()
-            {
-                break;
+            let frame = || {
+                let data = b[..n].to_vec();
+                if err {
+                    Frame::Error(data)
+                } else {
+                    Frame::Data(data)
+                }
+            };
+            match &w {
+                Output::Exec(s) => {
+                    if send(&*s.lock().unwrap(), &frame()).is_err() {
+                        break;
+                    }
+                }
+                Output::Main(console) => console.output(frame),
             }
         }
     })
 }
-fn command(job: &Job, defaults: &Defaults, session: bool) -> Result<Command> {
-    let args = if job.args.is_empty() {
-        &defaults.args
-    } else {
-        &job.args
-    };
+fn command(args: &[String], tty: bool, defaults: &Defaults) -> Result<Command> {
     ensure!(!args.is_empty(), "no command configured");
-    let mut cmd = if session {
+    let mut cmd = if tty {
         // setsid execs the job in place, keeping its PID for group signals.
         let mut cmd = Command::new("/run/busybox");
         cmd.arg("setsid");
-        if job.tty {
-            cmd.arg("-c");
-        }
+        cmd.arg("-c");
         cmd.arg("--").args(args);
         cmd
     } else {
         let mut cmd = Command::new(&args[0]);
-        cmd.args(&args[1..]);
+        cmd.process_group(0).args(&args[1..]);
         cmd
     };
     cmd.env_clear();
@@ -262,8 +299,128 @@ fn command(job: &Job, defaults: &Defaults, session: bool) -> Result<Command> {
         });
     Ok(cmd)
 }
-fn run(job: Job, defaults: &Defaults, mut r: BufReader<UnixStream>, w: Output) -> Result<i32> {
-    let mut cmd = command(&job, defaults, true)?;
+struct Workload {
+    pid: Pid,
+    tty: bool,
+    input: Mutex<Option<File>>,
+    console: Arc<Console>,
+}
+static MAIN: Mutex<Option<Arc<Workload>>> = Mutex::new(None);
+
+fn read_input(job: &Workload, mut r: BufReader<UnixStream>, persistent: bool) -> bool {
+    while let Ok(frame) = recv(&mut r) {
+        match frame {
+            Frame::Interrupt => {
+                let _ = process::kill_process_group(job.pid, Signal::INT);
+            }
+            Frame::Size(rows, cols) if job.tty => {
+                if let Some(f) = &*job.input.lock().unwrap() {
+                    let _ = tcsetwinsize(
+                        f,
+                        Winsize {
+                            ws_row: rows,
+                            ws_col: cols,
+                            ws_xpixel: 0,
+                            ws_ypixel: 0,
+                        },
+                    );
+                }
+            }
+            Frame::Input(n) if !persistent => {
+                let mut input = job.input.lock().unwrap();
+                let Some(f) = input.as_mut() else { break };
+                if std::io::copy(&mut r.by_ref().take(n.into()), f).ok() != Some(n.into()) {
+                    break;
+                }
+            }
+            Frame::Data(b) => {
+                if let Some(f) = job.input.lock().unwrap().as_mut() {
+                    let _ = f.write_all(&b);
+                }
+            }
+            Frame::Eof => {
+                let mut input = job.input.lock().unwrap();
+                if job.tty {
+                    if let Some(f) = input.as_mut() {
+                        let _ = f.write_all(&[4]);
+                    }
+                } else {
+                    input.take();
+                }
+            }
+            Frame::Detach if persistent => return true,
+            _ => break,
+        }
+    }
+    false
+}
+
+fn attach(
+    job: Arc<Workload>,
+    r: BufReader<UnixStream>,
+    socket: Arc<UnixStream>,
+    rx: std::sync::mpsc::Receiver<Frame>,
+) -> Result<Frame> {
+    let console = job.console.clone();
+    let peer = socket.clone();
+    thread::spawn(move || {
+        let detach = read_input(&job, r, true);
+        if let Some(client) = job.console.disconnect(&peer)
+            && detach
+        {
+            let _ = client.tx.send(Frame::Detached);
+        }
+    });
+    let result = (|| {
+        for frame in rx {
+            if matches!(
+                frame,
+                Frame::Exit(_) | Frame::ShellExit(_) | Frame::Detached
+            ) {
+                return Ok(frame);
+            }
+            send(&*socket, &frame)?;
+        }
+        anyhow::bail!("workload disconnected")
+    })();
+    console.disconnect(&socket);
+    result
+}
+
+fn launch(
+    job: Job,
+    defaults: &Defaults,
+    mut connection: Option<(BufReader<UnixStream>, UnixStream)>,
+    persistent: bool,
+) -> Result<Frame> {
+    let console = Arc::new(Console::default());
+    let mut subscription = None;
+    let w = if persistent {
+        if let Some((r, s)) = connection.take() {
+            let s = Arc::new(s);
+            subscription = Some((r, s.clone(), console.subscribe(s)?));
+        }
+        Output::Main(console.clone())
+    } else {
+        Output::Exec(Arc::new(Mutex::new(
+            connection.as_ref().unwrap().1.try_clone()?,
+        )))
+    };
+    let args = if job.args.is_empty() {
+        &defaults.args
+    } else {
+        &job.args
+    };
+    let mut cmd = command(args, job.tty, defaults)?;
+    // Only classify a shell with no script or command as interactive.
+    let shell = job.tty
+        && matches!(
+            args[0].rsplit('/').next().unwrap(),
+            "sh" | "ash" | "bash" | "dash" | "zsh" | "ksh" | "fish" | "nu"
+        )
+        && args[1..]
+            .iter()
+            .all(|arg| matches!(arg.as_str(), "-i" | "-l" | "-il" | "-li" | "--login"));
     let mut master = None;
     if job.tty {
         let flags = OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC;
@@ -284,7 +441,7 @@ fn run(job: Job, defaults: &Defaults, mut r: BufReader<UnixStream>, w: Output) -
     drop(cmd);
     let pid = Pid::from_child(&child);
     let mut pumps = vec![];
-    let mut input: Option<File> = Some(if let Some(m) = master {
+    let input: Option<File> = Some(if let Some(m) = master {
         pumps.push(pump(m.try_clone()?, w, false));
         m
     } else {
@@ -292,79 +449,65 @@ fn run(job: Job, defaults: &Defaults, mut r: BufReader<UnixStream>, w: Output) -
         pumps.push(pump(child.stderr.take().unwrap(), w, true));
         File::from(std::os::fd::OwnedFd::from(child.stdin.take().unwrap()))
     });
+    let job = Arc::new(Workload {
+        pid,
+        tty,
+        input: Mutex::new(input),
+        console: console.clone(),
+    });
+    let wait = move || -> Result<i32> {
+        let status = child.wait()?;
+        for t in pumps {
+            let _ = t.join();
+        }
+        Ok(status
+            .code()
+            .unwrap_or_else(|| 128 + status.signal().unwrap_or_default()))
+    };
+    if !persistent {
+        let (r, _) = connection.unwrap();
+        thread::spawn(move || {
+            read_input(&job, r, false);
+            let _ = process::kill_process_group(pid, Signal::HUP);
+        });
+        return Ok(Frame::Exit(wait()?));
+    }
+    *MAIN.lock().unwrap() = Some(job.clone());
     thread::spawn(move || {
-        loop {
-            match recv(&mut r) {
-                Ok(Frame::Interrupt) => {
-                    let _ = process::kill_process_group(pid, Signal::INT);
-                }
-                Ok(Frame::Size(rows, cols)) if tty => {
-                    if let Some(f) = &input {
-                        let _ = tcsetwinsize(
-                            f,
-                            Winsize {
-                                ws_row: rows,
-                                ws_col: cols,
-                                ws_xpixel: 0,
-                                ws_ypixel: 0,
-                            },
-                        );
-                    }
-                }
-                Ok(Frame::Input(n)) => {
-                    let Some(f) = &mut input else { break };
-                    if std::io::copy(&mut r.by_ref().take(n.into()), f).ok() != Some(n.into()) {
-                        break;
-                    }
-                }
-                Ok(Frame::Data(b)) => {
-                    if let Some(f) = &mut input {
-                        let _ = f.write_all(&b);
-                    }
-                }
-                Ok(Frame::Eof) => {
-                    if tty {
-                        if let Some(f) = &mut input {
-                            let _ = f.write_all(&[4]);
-                        }
-                    } else {
-                        input = None
-                    }
-                }
-                Err(_) => {
-                    let _ = process::kill_process_group(pid, Signal::HUP);
-                    break;
-                }
-                _ => {}
-            }
+        let code = wait().unwrap_or(127);
+        MAIN.lock().unwrap().take();
+        let client = console.client.lock().unwrap().take();
+        if let Some(client) = client {
+            let _ = client.tx.send(if shell {
+                Frame::ShellExit(code)
+            } else {
+                Frame::Exit(code)
+            });
         }
     });
-    let status = child.wait()?;
-    for t in pumps {
-        let _ = t.join();
+    match subscription {
+        Some((r, s, rx)) => attach(job, r, s, rx),
+        None => Ok(Frame::Exit(0)),
     }
-    Ok(status
-        .code()
-        .unwrap_or_else(|| 128 + status.signal().unwrap_or_default()))
 }
 fn serve(s: UnixStream, defaults: &Defaults) -> Result<()> {
     let mut r = BufReader::new(s.try_clone()?);
-    let code = match recv(&mut r)? {
+    let response = match recv(&mut r)? {
         Guest::Identity(h, n, online) => {
             identity(h, n, online)?;
-            0
+            Frame::Exit(0)
         }
         Guest::Routes(gateways) => {
             routes(gateways)?;
-            0
+            Frame::Exit(0)
         }
         Guest::Poweroff => {
             poweroff()?;
-            0
+            Frame::Exit(0)
         }
         Guest::Sync => {
             rustix::fs::sync();
-            0
+            Frame::Exit(0)
         }
         Guest::Metrics => {
             for p in [
@@ -374,41 +517,45 @@ fn serve(s: UnixStream, defaults: &Defaults) -> Result<()> {
             ] {
                 send(&s, &Frame::Data(fs::read(p)?))?
             }
-            0
+            Frame::Exit(0)
         }
-        Guest::Run(job) => run(job, defaults, r, Arc::new(Mutex::new(s.try_clone()?)))?,
+        Guest::Run(job) => launch(job, defaults, Some((r, s.try_clone()?)), false)?,
+        Guest::Foreground(job) => launch(job, defaults, Some((r, s.try_clone()?)), true)?,
+        Guest::Attach => {
+            let main = MAIN.lock().unwrap();
+            let job = main.clone().context("no running main workload")?;
+            let socket = Arc::new(s.try_clone()?);
+            let rx = job.console.subscribe(socket.clone())?;
+            drop(main);
+            if let Err(e) = send(&s, &Frame::Attached(job.tty)) {
+                job.console.disconnect(&socket);
+                return Err(e);
+            }
+            attach(job, r, socket, rx)?
+        }
         Guest::Trim => {
             trim("/")?;
-            0
+            Frame::Exit(0)
         }
         Guest::TrimDisk => {
             trim_disk()?;
-            0
+            Frame::Exit(0)
         }
         Guest::Launch(job) => {
             if job.args.is_empty() && defaults.args.is_empty() {
                 return send(&s, &Frame::Exit(0));
             }
-            let mut cmd = command(&job, defaults, false)?;
-            let mut child = cmd
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()?;
-            thread::spawn(move || {
-                let _ = child.wait();
-            });
-            0
+            launch(job, defaults, None, true)?
         }
         Guest::Systemd => {
             ensure!(
                 fs::read_to_string("/proc/1/comm")?.trim() == "systemd",
                 "systemd did not start"
             );
-            0
+            Frame::Exit(0)
         }
     };
-    send(&s, &Frame::Exit(code))
+    send(&s, &response)
 }
 fn poweroff() -> Result<()> {
     if std::process::id() != 1 {

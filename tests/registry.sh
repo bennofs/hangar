@@ -24,7 +24,7 @@ cleanup() {
 "$(dirname "$bin")/pasivd" & broker=$!
 trap cleanup EXIT
 for _ in {1..200}; do
-  if p list >/dev/null 2>&1; then break; fi
+  if p ls >/dev/null 2>&1; then break; fi
   sleep .02
 done
 if p image import malformed docker://; then exit 1; fi
@@ -33,9 +33,9 @@ if p image import missingflag https://example.org/disk.raw; then exit 1; fi
 if p image import bad "$ref" --client-pull; then exit 1; fi
 digest=$(p image import remote "$ref" | jq -er .digest)
 p run pulled --image remote -- /bin/sh -c 'test -f /.pasiv.json'
-p delete pulled
+p rm pulled
 if p image import remote "$ref" --digest "sha256:$(printf '%064d' 0)"; then exit 1; fi
-p image list | jq -e --arg d "$digest" 'length == 1 and all(.digest == $d) and any(.name == "remote")'
+p image ls | jq -e --arg d "$digest" 'length == 1 and all(.digest == $d) and any(.name == "remote")'
 "${client[@]}" image import fallback "$ref" --client-pull --digest "$digest"
 if (( $# >= 4 )); then
   [[ $4 == https://* ]]
@@ -44,4 +44,4 @@ if (( $# >= 4 )); then
   hash=$(sha256sum "$tmp/disk.raw")
   test "sha256:${hash%% *}" = "$5"
 fi
-test "$(p list)" = '[]'
+test "$(p ls)" = '[]'

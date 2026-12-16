@@ -31,9 +31,9 @@ MiB, disk sizes in bytes, commands as arrays of strings and network mode as
 | Method | Path | Purpose |
 | --- | --- | --- |
 | GET | /login | Discover or validate login |
-| GET, POST | /vms | List or create a detached VM |
+| GET, POST | /vms | List VMs or run detached (set `no_create` to require an existing VM) |
 | GET, DELETE | /vms/{vm} | Inspect or delete |
-| POST | /vms/{vm}/start, /stop, /kill | Start, shut down with optional timeout in seconds, or force power off |
+| POST | /vms/{vm}/stop, /kill | Shut down with optional timeout in seconds, or force power off |
 | POST | /vms/{vm}/fork | Fork with a new name and optional disk_only |
 | PUT | /vms/{vm}/network | Set mode |
 | PUT | /vms/{vm}/memory | Set mib and optional balloon |
@@ -67,12 +67,19 @@ message containing the JSON parameters. The first server text message is
 | Path | Example first message |
 | --- | --- |
 | /v1/runs | `{"name":"shell","image":"base","command":["sh"],"tty":true}` |
+| /v1/vms/{vm}/attach | `{}` |
 | /v1/vms/{vm}/exec | `{"command":["cat"]}` |
 | /v1/vms/{vm}/tunnel | `{"port":8080,"udp":false,"stdio":true}` |
 
 After readiness, concatenate binary messages in each direction as a byte
 stream. TCP tunnels carry raw bytes. UDP tunnels prefix each datagram with
-its two-byte big-endian length. Run and exec carry newline-delimited guest
+its two-byte big-endian length. Run, attach and exec carry newline-delimited guest
 [frames](../guest/src/lib.rs) for input, output, terminal events and exit
 status. A text message containing the three characters `eof` ends one
 direction while allowing the other side to finish sending its response.
+
+Run and attach begin with an `Attached` frame whose boolean indicates whether
+the workload uses a PTY. Send `"Detach"` to disconnect and wait for
+`"Detached"`. Output starts at attachment and is never replayed. An `Exit` or
+`ShellExit` frame carries the final status. Both run routes accept `no_create`
+and reuse the saved configuration of a stopped VM.

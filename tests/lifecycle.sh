@@ -14,14 +14,15 @@ chmod 755 "$PASIV_RUN"
 p() { setpriv --reuid "$PASIV_LOCAL_UID" --regid "$PASIV_LOCAL_UID" --clear-groups "$bin" "$@"; }
 cleanup() {
   set +e
-  for vm in $(p list | jq -r '.[].id'); do p stop "$vm"; done
+  for vm in $(p ls | jq -r '.[].id'); do p stop "$vm"; done
   kill "$broker"; wait "$broker"
   rm -rf "$PASIV_ROOT" "$PASIV_RUN"
 }
 "$(dirname "$bin")/pasivd" & broker=$!
 trap cleanup EXIT
-for _ in {1..100}; do if p list >/dev/null 2>&1; then break; fi; sleep .02; done
+for _ in {1..100}; do if p ls >/dev/null 2>&1; then break; fi; sleep .02; done
 p image import base "$2" --public
+setpriv --reuid "$PASIV_LOCAL_UID" --regid "$PASIV_LOCAL_UID" --clear-groups python3 "$(dirname "$0")/attach.py" "$bin"
 # Targets are absolute MiB. The plugged portion converges asynchronously.
 wait_ram() {
   local vm=$1 target=$2 reading
@@ -69,13 +70,13 @@ p fork b c
 wait_ram c 384
 p exec a cat /persistent | grep -qx original
 p stop b
-p delete b
+p rm b
 p exec c cat /run/volatile | grep -qx child
 p inspect c | jq -e '.online==false' >/dev/null
 p fork c d --disk-only
 wait_ram d 384
 p stop d
-p start d
+p run -d --no-create d
 wait_ram d 384
 p resize d 256
 wait_ram d 256
@@ -95,12 +96,12 @@ p inspect foreground | jq -e '.memory == 256 and .max == 1024' >/dev/null
 # Firecracker must also advertise discard on secondary writable drives.
 p stop d
 p disk attach d foreground
-p start d
+p run -d --no-create d
 test "$(p exec d cat /sys/block/vdb/queue/discard_max_bytes)" -gt 0
 p exec d sh -ec 'mount /dev/vdb /tmp; busybox fstrim /tmp; umount /tmp'
 p stop d
 p disk detach d
-p delete foreground
+p rm foreground
 host_mib=$(awk '/^MemTotal:/ {print int($2 / 1024)}' /proc/meminfo)
 if (( host_mib > 1048576 )); then host_mib=1048576; fi
 for backend in firecracker cloud-hypervisor; do
@@ -109,6 +110,6 @@ for backend in firecracker cloud-hypervisor; do
   p metrics auto | jq -e --argjson max "$max" '.bounds_mib == [256,$max] and .target_mib == 256'
   p resize auto 320
   p stop auto
-  p delete auto
+  p rm auto
 done
 echo "lifecycle checks passed"

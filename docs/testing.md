@@ -38,7 +38,7 @@ To test guest downloads separately, run `sudo bash tests/registry.sh "$package/b
 
 The timing budget includes service startup, imports and cleanup with prebuilt binaries and local fixtures. The development host has two x86-64 vCPUs on a Xeon Gold 5218, 8 GiB RAM, Linux 6.12, systemd 257 and a loop-backed Btrfs test volume.
 
-The separate lifecycle checks exercise Firecracker memory growth and shrink, sparse capacity, recursive memory forks, a disk fork, concurrent exec, a PTY and foreground shutdown. A systemd fixture has a oneshot unit that creates /run/started. Run the latter in a disposable local scope.
+The separate lifecycle checks exercise Firecracker memory growth and shrink, sparse capacity, recursive memory forks, a disk fork, concurrent exec, live terminal attachment, detach and reattach across a fork, output draining, restart conflicts, trash marking and foreground shutdown. A systemd fixture has a oneshot unit that creates /run/started. Run the latter in a disposable local scope.
 
 ```sh
 sudo bash tests/lifecycle.sh "$package/bin/pasiv" "$fixture" /mnt/reflinks
@@ -47,7 +47,7 @@ pasiv run manager --systemd --image init-test
 pasiv exec manager /bin/busybox cat /proc/1/comm
 pasiv exec manager /bin/busybox test -e /run/started
 pasiv stop manager
-pasiv delete manager
+pasiv rm manager
 ```
 
 Exec readiness precedes completion of the systemd boot transaction. Wait for the unit marker when testing a service that starts asynchronously.

@@ -11,7 +11,7 @@ config=${XDG_CONFIG_HOME:-$HOME/.config}/pasiv
 mkdir -p "$config"
 printf '%s\n' https://vm.example.org >"$config/host"
 pasiv login
-pasiv list
+pasiv ls
 ```
 
 `--host` overrides `PASIV_HOST`, which overrides the single line in
@@ -47,7 +47,7 @@ pasiv --scope team inspect branch
 pasiv --scope team metrics branch
 pasiv --scope team disk trim branch
 pasiv --scope team stop branch
-pasiv --scope team delete branch
+pasiv --scope team rm branch
 ```
 
 ## Default images
@@ -56,7 +56,7 @@ pasiv --scope team delete branch
 
 `pasiv image default IMAGE --global` sets the broker-wide fallback and requires a public image. The first public image becomes the fallback automatically. A new shared scope pins the creating scope’s default if public, otherwise it pins the current fallback. Changing the fallback leaves existing pins intact.
 
-`pasiv run` uses an explicit `--image` first, then the scope default, then the broker-wide fallback. Check `default` and `global_default` in `image list` or `image inspect IMAGE` to see which IDs are pinned.
+When creating a VM, `pasiv run` uses an explicit `--image` first, then the scope default, then the broker-wide fallback. Check `default` and `global_default` in `image ls` or `image inspect IMAGE` to see which IDs are pinned.
 
 ## Raw disks
 
@@ -110,7 +110,7 @@ pasiv inspect vm
 
 Use a whole raw disk for the host architecture with an EFI system partition, a fallback bootloader (`EFI/BOOT/BOOTX64.EFI` on x86-64 or `EFI/BOOT/BOOTAA64.EFI` on AArch64) and VirtIO block and network drivers. Pasiv provides read-only Cloud Hypervisor firmware with Secure Boot support. It boots in Setup Mode without enrolled keys, so it accepts unsigned bootloaders. EFI variables do not persist across power cycles. Pasiv does not provide an installer or graphical console.
 
-On x86-64, use `pasiv run win --image windows-disk --windows` for a prepared Windows disk. This selects UEFI and Cloud Hypervisor, enables Hyper-V enlightenments and attaches a persistent software TPM 2.0. It defaults to two vCPUs and 4 GiB of RAM. Override these with `--cpus` and `--memory`. A later `pasiv start win` keeps the same configuration. Plain `--uefi` leaves both Hyper-V enlightenments and TPM disabled.
+On x86-64, use `pasiv run win --image windows-disk --windows` for a prepared Windows disk. This selects UEFI and Cloud Hypervisor, enables Hyper-V enlightenments and attaches a persistent software TPM 2.0. It defaults to two vCPUs and 4 GiB of RAM. Override these with `--cpus` and `--memory`. A later `pasiv run win` keeps the same configuration. Plain `--uefi` leaves both Hyper-V enlightenments and TPM disabled.
 
 Each TPM runs in a separate sandbox. Its state lives outside the guest disk, survives stops and is removed when you delete the VM. Disk snapshots exclude TPM state. The host can read this state. Protect it along with the disk when backing up the host.
 
@@ -150,18 +150,18 @@ Use `--fs xfs` to build an XFS root disk. The default is `--fs ext4`. This works
 
 ```sh
 pasiv image import builder docker://docker.io/library/busybox:latest --fs xfs
-pasiv image list
+pasiv image ls
 pasiv run build --image builder -t -- /bin/sh
 ```
 
-The CLI launches a temporary Firecracker VM with a blank disk and the tools initrd. It runs the importer with `exec`, stops the VM, creates a disk-only snapshot and deletes the temporary VM. If the client is killed or loses contact before cleanup, look for an `import-` VM in `pasiv list`. Stop and delete it once you have confirmed it is unused.
+The CLI launches a temporary Firecracker VM with a blank disk and the tools initrd. It runs the importer with `exec`, stops the VM, creates a disk-only snapshot and deletes the temporary VM. If the client is killed or loses contact before cleanup, look for an `import-` VM in `pasiv ls`. Stop and delete it once you have confirmed it is unused.
 
 - Registry pulls run anonymously in the VM. For registries requiring local credentials or private connectivity, use `--client-pull` to fetch with the client's Skopeo. Local single-platform OCI archives and client pulls stream to an offline VM.
 - The CLI takes the VM offline before extraction. The helper checks the manifest, layers and configuration and writes the entrypoint, command, environment, user and working directory to `/.pasiv.json`. The core agent reads this file at boot. An explicit command replaces the entrypoint and command.
 - Use `--digest sha256:…` to require an expected manifest or raw disk hash at import. The digest on a snapshot is a source label supplied by the creator. The broker does not authenticate it or hash the resulting filesystem. Use the immutable ID to select a specific snapshot.
-- `image export IMAGE FILE` writes a sparse raw disk to a new file, including for OCI imports. The original OCI archive is discarded. The `fs` field in `image list` shows the filesystem label supplied at creation. Use `image share IMAGE SCOPE` for private sharing.
-- Human members of the owning scope can run `pasiv image delete IMAGE` with a name, ID, or digest. Use the ID from `pasiv image list` if multiple owned images match. Deletion removes the stored image and clears any scope or public defaults pointing to it. Scopes without a default fall back to the public default if one exists. Existing VMs and snapshots keep their own disks.
-- `scope join` reads PASIV_INVITE for an OIDC member joining a shared scope. `key list` shows key fingerprints for `key revoke`. Issued keys can operate workloads, including deleting stopped VMs in their own scope.
+- `image export IMAGE FILE` writes a sparse raw disk to a new file, including for OCI imports. The original OCI archive is discarded. The `fs` field in `image ls` shows the filesystem label supplied at creation. Use `image share IMAGE SCOPE` for private sharing.
+- Human members of the owning scope can run `pasiv image rm IMAGE` with a name, ID, or digest. Use the ID from `pasiv image ls` if multiple owned images match. Deletion removes the stored image and clears any scope or public defaults pointing to it. Scopes without a default fall back to the public default if one exists. Existing VMs and snapshots keep their own disks.
+- `scope join` reads PASIV_INVITE for an OIDC member joining a shared scope. `key ls` shows key fingerprints for `key revoke`. Issued keys can operate workloads, including deleting stopped VMs in their own scope.
 
 ## Shutting down a VM
 
@@ -176,7 +176,7 @@ pasiv stop desktop --timeout 120
 - With `--systemd`, Pasiv asks systemd to start `poweroff.target`. The guest controls service shutdown and timeouts.
 - With `--uefi`, Pasiv presses the virtual power button. A guest that ignores it or requires confirmation may stay running.
 
-**`pasiv kill NAME` cuts power immediately**, even while another client waits for `stop`. It skips guest shutdown and sync, so unsaved data can be lost. Both commands keep the VM and its disk for `pasiv start NAME`.
+**`pasiv kill NAME` cuts power immediately**, even while another client waits for `stop`. It skips guest shutdown and sync, so unsaved data can be lost. Both commands keep the VM and its disk for `pasiv run NAME`.
 
 ## Creating and restoring images
 
@@ -201,13 +201,28 @@ pasiv restore prepared same-settings
 | `image export IMAGE PATH` | Sparse raw disk | Sparse raw disk |
 | `image share IMAGE SCOPE` or `--public` | Disk access | Disk access only |
 
-Only the owning scope can restore. Other scopes see a disk image with no saved settings or memory. In the owning scope, `image list` and `image inspect` report `memory_snapshot` for resumable images. Restoring memory requires compatible CPU and VMM versions. Restoring an imported disk uses the import VM’s initrd settings. Use `run --image` for a normal boot.
+Only the owning scope can restore. Other scopes see a disk image with no saved settings or memory. In the owning scope, `image ls` and `image inspect` report `memory_snapshot` for resumable images. Restoring memory requires compatible CPU and VMM versions. Restoring an imported disk uses the import VM’s initrd settings. Use `run --image` for a normal boot.
 
-`image delete IMAGE` removes the entire image, including saved memory, and clears defaults that refer to it.
+`image rm IMAGE` removes the entire image, including saved memory, and clears defaults that refer to it.
 
 ## Running VMs
 
-- `run` defaults to Firecracker, one CPU, 512 MiB RAM (2048 MiB with `--initrd`) and the image command. Arguments after `--` replace the command. Use `-d` for detached operation, `-t` for a terminal, or `--systemd` for an image with systemd. The broker stops a foreground VM on disconnect. Use `start` to boot the same disk again.
+`pasiv run NAME` boots a stopped VM with its existing disk, command and machine settings. It attaches by default. Use `-d` to start detached. Systemd and UEFI boots always run detached. A running VM returns an error. Use `pasiv attach NAME` to join its main workload or `pasiv exec NAME -t sh` for a separate shell.
+
+If the name is new, `run` creates the VM unless you pass `--no-create`. New VMs default to Firecracker, one CPU, 512 MiB RAM (2048 MiB with `--initrd`) and the image command. Arguments after `--` replace that command. Use `-t` to allocate a terminal. On restart, omit `--image` and `--blank`. Options that conflict with saved settings fail.
+
+```sh
+pasiv run dev -dt --image base -- /bin/sh
+pasiv attach dev
+# Press Ctrl-P then Ctrl-Q to detach.
+pasiv stop dev
+pasiv run dev --no-create
+```
+
+Press **Ctrl-P then Ctrl-Q** during a terminal run or attachment to leave the workload running. Only one client can attach at a time. Pasiv drains output while detached and shows only new output on attach. Press Enter for a fresh shell prompt if the terminal is blank. If a reader falls behind and fills its output queue, Pasiv disconnects it. A memory fork can disconnect the terminal. Use `attach` on the source or clone to reconnect.
+
+Exiting the main shell during a foreground run stops the VM. Pasiv marks stopped interactive shells with `"trash": true` in `ls` and `inspect`. This flag leaves the disk intact and clears on the next boot. Explicit stops, detaches and exits from separate `exec` shells do not set it. Detached VMs remain running after their main workload ends. Use `pasiv rm NAME` to remove a stopped VM.
+
 - `network VM offline` and `scope network offline` have matching online modes. The scope override preserves individual preferences. Offline mode keeps IPv4 ARP, IPv6 neighbor discovery and broker tunnels available. The host blocks external traffic even if a guest adds its own routes. Managed guests remove both default routes while offline and restore them when online. Exec uses vsock independently of IP connectivity.
 - For UEFI guests, Pasiv omits the DHCPv4 router option and advertises a zero IPv6 router lifetime while offline. After a live change, the OS may keep an old route until DHCP renewal or the next router advertisement. Pasiv cannot remove static routes inside an agentless guest.
 - OCI imports get a sparse 1 TiB ext4 or XFS disk. Clones and restores inherit the source capacity. In `inspect`, `disk_capacity_bytes` is logical capacity and `disk_bytes` is the allocated block count in bytes, including shared blocks. Provision enough real space for concurrent writes.
@@ -226,4 +241,4 @@ Only the owning scope can restore. Other scopes see a disk image with no saved s
 
 ## Broker restarts
 
-- Detached VMs (including `start`, `restore`, `fork` and `--systemd`) keep running across broker stops and restarts. On startup the broker verifies each surviving VMM and reapplies network policy. Open exec sessions disconnect. Use `pasiv exec` to open a new session. Foreground VMs and VMs that fail recovery are stopped. Use `pasiv start` to boot saved disks after a host reboot.
+- Detached VMs (including `run -d`, `restore`, `fork` and `--systemd`) keep running across broker stops and restarts. On startup the broker verifies each surviving VMM and reapplies network policy. Open exec sessions disconnect. Use `pasiv exec` to open a new session. Foreground VMs and VMs that fail recovery are stopped. Use `pasiv run --no-create` to boot saved disks after a host reboot.

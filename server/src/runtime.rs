@@ -352,10 +352,6 @@ pub fn boot(v: &mut Vm, state: Option<&Path>, online: bool) -> Result<()> {
     ] {
         property(s)
     }
-    if !v.detached && env::var_os("PASIV_SYSTEMD").is_some() {
-        property("BindsTo=pasiv.service");
-        property("After=pasiv.service");
-    }
     if v.windows {
         tpm::start(v)?;
         property(&format!("BindsTo={}", tpm::unit(v)));

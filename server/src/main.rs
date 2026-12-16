@@ -69,6 +69,8 @@ struct Vm {
     uid: u32,
     pending: bool,
     detached: bool,
+    #[serde(default)]
+    trash: bool,
     running: bool,
     #[serde(skip)]
     watch: Option<std::sync::Arc<runtime::Watch>>,

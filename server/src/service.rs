@@ -100,7 +100,12 @@ impl Drop for Stage {
 mod http;
 use http::{Reply, Session};
 
-fn relay(session: Session, mut guest: UnixStream) -> Result<Reply> {
+enum SessionEnd {
+    Disconnected,
+    Exit,
+    ShellExit,
+}
+fn relay(session: Session, mut guest: UnixStream, foreground: Option<bool>) -> Result<SessionEnd> {
     let s = http::open(session)?;
     guest.set_read_timeout(None)?;
     guest.set_write_timeout(None)?;
@@ -110,9 +115,31 @@ fn relay(session: Session, mut guest: UnixStream) -> Result<Reply> {
         let _ = std::io::copy(&mut r, &mut input);
         let _ = input.shutdown(std::net::Shutdown::Both);
     })?;
-    let _ = std::io::copy(&mut guest, &mut &s);
+    // A snapshot can reset vsock even though the foreground job is alive.
+    // Only an explicit guest exit frame should end the VM.
+    let mut end = SessionEnd::Disconnected;
+    if let Some(tty) = foreground {
+        send(&s, &Frame::Attached(tty))?;
+        let mut reader = BufReader::new(guest);
+        while let Ok(frame) = recv::<Frame>(&mut reader) {
+            end = match frame {
+                Frame::ShellExit(_) if tty => SessionEnd::ShellExit,
+                Frame::Exit(_) => SessionEnd::Exit,
+                Frame::Detached => break,
+                _ => SessionEnd::Disconnected,
+            };
+            if send(&s, &frame).is_err() || !matches!(end, SessionEnd::Disconnected) {
+                break;
+            }
+        }
+        if matches!(end, SessionEnd::Disconnected) {
+            let _ = send(&s, &Frame::Detached);
+        }
+    } else {
+        let _ = std::io::copy(&mut guest, &mut &s);
+    }
     let _ = s.shutdown(std::net::Shutdown::Both);
-    Ok(Reply::Done)
+    Ok(end)
 }
 // Only the owner can see or restore execution state. Other scopes see a disk.
 fn image_info(i: &Snapshot, a: &Access, c: &Catalog) -> Value {
@@ -210,7 +237,7 @@ impl Server {
                     .filter(|v| v.scope == *sid && !v.pending)
                     .map(|v| {
                         json!({
-                        "name":v.name, "id":v.id, "running":v.running,
+                        "name":v.name, "id":v.id, "running":v.running, "trash":v.trash,
                         "backend":v.backend, "memory_snapshot":v.resume
                         })
                     })
@@ -290,6 +317,7 @@ impl Server {
     fn launch(&self, session: Session, op: &Op, a: &Access) -> Result<Reply> {
         let Op::Run {
             name: n,
+            no_create,
             image,
             blank,
             backend,
@@ -309,16 +337,59 @@ impl Server {
         else {
             unreachable!()
         };
+        if let Some(id) = self.read(|c| Ok(a.vm(&c.vms, n).ok().map(|v| v.id)))? {
+            let guard = self.lock(vec![id.clone()]);
+            let mut v = self.read(|c| a.vm(&c.vms, &id))?;
+            ensure!(!v.running, "already running");
+            ensure!(
+                image.is_none() && blank.is_none(),
+                "cannot replace an existing VM's disk"
+            );
+            ensure!(
+                backend.is_none_or(|b| b == v.backend)
+                    && cpus.is_none_or(|c| c == v.cpus)
+                    && memory.is_none_or(|m| m == v.memory)
+                    && max_memory.is_none_or(|m| m == v.max)
+                    && (!*uefi || v.uefi)
+                    && (!*windows || v.windows)
+                    && (!*initrd || v.initrd)
+                    && (!*systemd || v.job.init)
+                    && (!*offline || !v.online)
+                    && (!*balloon || v.balloon.is_some())
+                    && (!*tty || v.job.tty)
+                    && (command.is_empty() || *command == v.job.args),
+                "run options conflict with saved VM settings"
+            );
+            self.read(|c| c.free(&id))?;
+            let detached = *detach || v.uefi || v.job.init;
+            let stream = self.start(&mut v, None, detached)?;
+            drop(guard);
+            return self.run_session(v, stream, session);
+        }
+        ensure!(!*no_create, "VM does not exist");
         ensure!(
             !*windows || cfg!(target_arch = "x86_64"),
             "--windows requires an x86-64 host"
         );
         let uefi = *uefi || *windows;
+        let backend = backend.unwrap_or(if uefi {
+            Backend::CloudHypervisor
+        } else {
+            Backend::Firecracker
+        });
+        let cpus = cpus.unwrap_or(if *windows { 2 } else { 1 });
+        let memory = memory.unwrap_or(if *windows {
+            4096
+        } else if *initrd {
+            2048
+        } else {
+            512
+        });
         const MAX_MIB: u64 = 1 << 20;
         const SLOT_MIB: u64 = 128;
         let max = match max_memory {
             Some(mib) => *mib,
-            None if uefi => *memory,
+            None if uefi => memory,
             None => {
                 let total = fs::read_to_string("/proc/meminfo")?
                     .lines()
@@ -327,19 +398,19 @@ impl Server {
                     .context("missing host MemTotal")?
                     .parse::<u64>()?
                     / 1024;
-                let growth = total.min(MAX_MIB).saturating_sub(*memory);
+                let growth = total.min(MAX_MIB).saturating_sub(memory);
                 memory + growth / SLOT_MIB * SLOT_MIB
             }
         };
         ensure!(
-            (128..=MAX_MIB).contains(memory)
-                && (*memory..=MAX_MIB).contains(&max)
-                && *cpus > 0
-                && *cpus <= 128,
+            (128..=MAX_MIB).contains(&memory)
+                && (memory..=MAX_MIB).contains(&max)
+                && cpus > 0
+                && cpus <= 128,
             "invalid machine size"
         );
         ensure!(
-            (max - *memory).is_multiple_of(SLOT_MIB),
+            (max - memory).is_multiple_of(SLOT_MIB),
             "max-memory minus memory must be a multiple of {SLOT_MIB} MiB"
         );
         let (source, digest, raw) = if let Some(size) = blank {
@@ -360,21 +431,21 @@ impl Server {
         };
         if uefi {
             ensure!(
-                raw && *backend == Backend::CloudHypervisor,
+                raw && backend == Backend::CloudHypervisor,
                 "UEFI requires a raw image and Cloud Hypervisor"
             );
             ensure!(
                 !*systemd && !*tty && command.is_empty(),
                 "UEFI does not support --systemd, a terminal or a workload"
             );
-            ensure!(!*balloon && max == *memory, "UEFI requires fixed memory");
+            ensure!(!*balloon && max == memory, "UEFI requires fixed memory");
         }
         ensure!(
             !*initrd || !uefi && !*systemd,
             "--initrd conflicts with --uefi and --systemd"
         );
         let job = Job {
-            args: if *initrd && !*detach && command.is_empty() {
+            args: if *initrd && (!*detach || *tty) && command.is_empty() {
                 vec!["/bin/sh".into()]
             } else {
                 command.clone()
@@ -386,13 +457,13 @@ impl Server {
             scope: a.scope.clone(),
             name: n.clone(),
             digest,
-            backend: *backend,
+            backend,
             uefi,
             windows: *windows,
             initrd: *initrd,
-            cpus: *cpus,
-            memory: *memory,
-            target: *memory,
+            cpus,
+            memory,
+            target: memory,
             max,
             balloon: balloon.then_some(0),
             online: !*offline,
@@ -406,7 +477,6 @@ impl Server {
         let reference = match &q.op {
             Op::Disk(DiskOp::Trim { vm })
             | Op::Inspect { vm }
-            | Op::Start { vm }
             | Op::Stop { vm, .. }
             | Op::Kill { vm }
             | Op::Delete { vm }
@@ -414,6 +484,7 @@ impl Server {
             | Op::Disk(DiskOp::Attach { vm, .. })
             | Op::Disk(DiskOp::Detach { vm })
             | Op::Tunnel { vm, .. }
+            | Op::Attach { vm }
             | Op::Exec { vm, .. }
             | Op::Fork { vm, .. }
             | Op::Image(ImageOp::Create { vm, .. })
@@ -428,7 +499,12 @@ impl Server {
         }
         let guard = self.lock(locks);
         let mut v = self.read(|c| a.vm(&c.vms, &id))?;
-        if v.uefi && matches!(q.op, Op::Exec { .. } | Op::Resize { .. }) {
+        if v.uefi
+            && matches!(
+                q.op,
+                Op::Attach { .. } | Op::Exec { .. } | Op::Resize { .. }
+            )
+        {
             bail!("operation unsupported for UEFI guests");
         }
         let value = match &q.op {
@@ -448,12 +524,6 @@ impl Server {
             }
             Op::Inspect { .. } => self.read(|c| inspect(&v, c))?,
             Op::Metrics { .. } => metrics::sample(Some(&v))?,
-            Op::Start { .. } => {
-                ensure!(!v.running, "already running");
-                self.read(|c| c.free(&id))?;
-                self.start(&mut v, None, true)?;
-                json!(v.id)
-            }
             Op::Stop { timeout, .. } if v.running => {
                 let watch = v.watch.as_ref().context("missing VMM watch")?;
                 let request = runtime::request_poweroff(&v, watch);
@@ -512,6 +582,14 @@ impl Server {
                 }
                 return Ok(Reply::Done);
             }
+            Op::Attach { .. } => {
+                ensure!(v.running, "VM stopped");
+                runtime::verify(&v)?;
+                let stream = runtime::stream(&v, &Guest::Attach)?;
+                drop(guard);
+                relay(session, stream, None)?;
+                return Ok(Reply::Done);
+            }
             Op::Exec { command, tty, .. } => {
                 ensure!(v.running, "VM stopped");
                 runtime::verify(&v)?;
@@ -522,7 +600,8 @@ impl Server {
                 };
                 let stream = runtime::stream(&v, &Guest::Run(job))?;
                 drop(guard);
-                return relay(session, stream);
+                relay(session, stream, None)?;
+                return Ok(Reply::Done);
             }
             Op::Disk(DiskOp::Attach { donor, .. }) => self.transaction(|c| {
                 let donor = a.vm(&c.vms, donor)?;
@@ -733,18 +812,41 @@ impl Server {
             }
         };
         drop(guard);
+        self.run_session(v, stream, session)
+    }
+    fn run_session(&self, v: Vm, stream: Option<UnixStream>, session: Session) -> Result<Reply> {
         if let Some(io) = stream {
-            let res = relay(session, io);
+            let res = relay(session, io, Some(v.job.tty));
             let _guard = self.lock(vec![v.id.clone()]);
             if let Some(mut live) = self.read(|c| Ok(c.vms.get(&v.id).cloned()))?
                 && live.running
+                && live
+                    .watch
+                    .as_ref()
+                    .zip(v.watch.as_ref())
+                    .is_some_and(|(a, b)| Arc::ptr_eq(a, b))
                 && !live.detached
                 && !live.watch.as_ref().is_some_and(|w| w.powering_off())
             {
-                let _ = runtime::guest(&live, Guest::Sync);
-                self.guest_exit(&mut live)?;
+                if matches!(res, Ok(SessionEnd::Exit | SessionEnd::ShellExit)) {
+                    live.trash = matches!(res, Ok(SessionEnd::ShellExit));
+                    let _ = runtime::guest(&live, Guest::Sync);
+                    self.guest_exit(&mut live)?;
+                } else {
+                    self.transaction(|c| {
+                        c.vms.get_mut(&v.id).unwrap().detached = true;
+                        Ok(())
+                    })?;
+                }
             }
-            res
+            res.map(|_| Reply::Done)
+        } else if session.is_some() {
+            // A saved systemd or firmware boot always runs detached.
+            let socket = http::open(session)?;
+            send(&socket, &Frame::Attached(false))?;
+            send(&socket, &Frame::Data(format!("{}\n", v.id).into_bytes()))?;
+            send(&socket, &Frame::Exit(0))?;
+            Ok(Reply::Done)
         } else {
             Ok(Reply::Json(json!(v.id)))
         }
@@ -752,6 +854,7 @@ impl Server {
     fn start(&self, v: &mut Vm, state: Option<&Path>, detach: bool) -> Result<Option<UnixStream>> {
         let result = (|| {
             v.detached = detach;
+            v.trash = false;
             let online = self.read(|c| Ok(v.online && !c.scopes[&v.scope].offline))?;
             runtime::boot(v, state, online)?;
             checkpoint!("vm.booted");
@@ -762,7 +865,7 @@ impl Server {
                 } else if detach {
                     runtime::guest(v, Guest::Launch(v.job.clone()))?;
                 } else {
-                    io = Some(runtime::stream(v, &Guest::Run(v.job.clone()))?)
+                    io = Some(runtime::stream(v, &Guest::Foreground(v.job.clone()))?)
                 }
             }
             v.resume = false;

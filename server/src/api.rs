@@ -16,7 +16,6 @@ const ROUTES: &[(&str, &str, &str)] = &[
     ("WS", "/v1/runs", "Run"),
     ("GET", "/v1/vms/:vm", "Inspect"),
     ("DELETE", "/v1/vms/:vm", "Delete"),
-    ("POST", "/v1/vms/:vm/start", "Start"),
     ("POST", "/v1/vms/:vm/stop", "Stop"),
     ("POST", "/v1/vms/:vm/kill", "Kill"),
     ("POST", "/v1/vms/:vm/fork", "Fork"),
@@ -24,6 +23,7 @@ const ROUTES: &[(&str, &str, &str)] = &[
     ("PUT", "/v1/vms/:vm/memory", "Resize"),
     ("GET", "/v1/vms/:vm/metrics", "Metrics"),
     ("GET", "/v1/metrics", "Metrics"),
+    ("WS", "/v1/vms/:vm/attach", "Attach"),
     ("WS", "/v1/vms/:vm/exec", "Exec"),
     ("WS", "/v1/vms/:vm/tunnel", "Tunnel"),
     ("PUT", "/v1/vms/:vm/disk", "Disk.Attach"),
@@ -49,7 +49,8 @@ const ROUTES: &[(&str, &str, &str)] = &[
 fn interactive(op: &Op) -> bool {
     matches!(
         op,
-        Op::Exec { .. }
+        Op::Attach { .. }
+            | Op::Exec { .. }
             | Op::Tunnel { .. }
             | Op::Run {
                 detach: false,
@@ -130,25 +131,7 @@ pub fn decode(method: &str, path: &str, mut body: Value) -> Result<Op> {
         };
         fields.insert("kind".into(), json!(kind));
         if kind == "Run" {
-            let windows = fields.get("windows") == Some(&Value::Bool(true));
-            let uefi = windows || fields.get("uefi") == Some(&Value::Bool(true));
-            let initrd = fields.get("initrd") == Some(&Value::Bool(true));
             fields.entry("detach").or_insert(json!(method != "WS"));
-            fields.entry("backend").or_insert(json!(if uefi {
-                Backend::CloudHypervisor
-            } else {
-                Backend::Firecracker
-            }));
-            fields
-                .entry("cpus")
-                .or_insert(json!(if windows { 2 } else { 1 }));
-            fields.entry("memory").or_insert(json!(if windows {
-                4096
-            } else if initrd {
-                2048
-            } else {
-                512
-            }));
         } else if kind == "Stop" {
             fields.entry("timeout").or_insert(json!(60));
         }

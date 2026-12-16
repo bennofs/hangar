@@ -49,7 +49,7 @@ eventually() {
     sleep .05
   done
 }
-broker_ready() { p list >/dev/null 2>&1; }
+broker_ready() { p ls >/dev/null 2>&1; }
 boot() {
   "$(dirname "$bin")/pasivd" >>"$PASIV_RUN/log" 2>&1 &
   broker=$!
@@ -66,7 +66,7 @@ cleanup() {
   join_jobs
   if (( status != 0 )); then tail -30 "$PASIV_RUN/log" >&2; fi
   if [[ -f $PASIV_ROOT/catalog ]]; then
-    for vm in $(p list | jq -r '.[].id'); do p kill "$vm"; done
+    for vm in $(p ls | jq -r '.[].id'); do p kill "$vm"; done
   fi
   kill "$broker"
   wait "$broker"
@@ -104,11 +104,11 @@ check_oci() {
 
 check_policy() {
   local private key old sector_digest
-  private=$(p image list | jq -er '.[] | select(.name == "secret") | .id')
-  p image list | jq -e 'any(.[]; .name == "base" and .fs == "ext4") and
+  private=$(p image ls | jq -er '.[] | select(.name == "secret") | .id')
+  p image ls | jq -e 'any(.[]; .name == "base" and .fs == "ext4") and
                         any(.[]; .name == "secret" and .fs == "xfs")' >/dev/null
   section "Scope permissions, sharing and key revocation"
-  deny env PASIV_TOKEN=invalid "$bin" list
+  deny env PASIV_TOKEN=invalid "$bin" ls
   key=$(p --scope team key create)
   deny env PASIV_TOKEN="$key" "$bin" key create
   deny env PASIV_TOKEN="$key" "$bin" scope network offline
@@ -116,15 +116,15 @@ check_policy() {
   deny env PASIV_TOKEN="$key" "$bin" image export "$private" "$tmp/denied"
   deny env PASIV_TOKEN="$key" "$bin" image export secret "$tmp/denied"
   p image share secret team
-  deny p --scope team image delete secret
-  deny p --scope team image delete base
+  deny p --scope team image rm secret
+  deny p --scope team image rm base
   p --scope team image import temporary "$fixture"
-  deny env PASIV_TOKEN="$key" "$bin" image delete temporary
-  p --scope team image delete temporary
+  deny env PASIV_TOKEN="$key" "$bin" image rm temporary
+  p --scope team image rm temporary
   PASIV_TOKEN="$key" p image export "$private" "$tmp/shared"
   test "$(head -c4 "$tmp/shared")" = XFSB
-  p --scope team key revoke "$(p --scope team key list | jq -r '.[0]')"
-  deny env PASIV_TOKEN="$key" "$bin" list
+  p --scope team key revoke "$(p --scope team key ls | jq -r '.[0]')"
+  deny env PASIV_TOKEN="$key" "$bin" ls
 
   section "Image deletion and defaults"
   old=$(p image import disposable "$tmp/sector.raw" --raw --public | jq -er .id)
@@ -136,13 +136,13 @@ check_policy() {
   p image inspect "$old" | jq -e '.global_default' >/dev/null
   p --scope team image default "$old"
   sector_digest=$(p image import disposable "$tmp/sector.raw" --raw --public | jq -er .digest)
-  deny p image delete "$sector_digest"
-  p image delete "$old"
+  deny p image rm "$sector_digest"
+  p image rm "$old"
   test ! -e "$PASIV_ROOT/$old"
-  deny p image delete "$old"
-  p scope list | jq -e 'any(.[]; .scope == "team" and .default == null)' >/dev/null
+  deny p image rm "$old"
+  p scope ls | jq -e 'any(.[]; .scope == "team" and .default == null)' >/dev/null
   jq -e '.public == null' "$PASIV_ROOT/catalog" >/dev/null
-  p image delete "$sector_digest"
+  p image rm "$sector_digest"
   deny p image export disposable "$tmp/deleted"
   p image default base --global
   p --scope team image default base
@@ -158,7 +158,7 @@ check_raw() {
   deny p image import invalid "$tmp/sector.raw" --raw --digest sha256:0000
 
   p image import system "$raw" --raw --digest "$digest" | jq -e --arg d "$digest" '.digest == $d' >/dev/null
-  p image list | jq -e 'any(.[]; .name == "system" and .raw and .fs == null)' >/dev/null
+  p image ls | jq -e 'any(.[]; .name == "system" and .raw and .fs == null)' >/dev/null
 }
 
 check_manager() {
@@ -169,12 +169,12 @@ check_manager() {
   eventually p exec "$manager" /bin/busybox test -e /run/started
   p stop "$manager" --timeout 10
   vm_stopped "$manager"
-  p start "$manager"
+  p run -d --no-create "$manager"
   p exec "$manager" /bin/busybox test -e /poweroff-requested
   check_guest_reboot "$manager" -f
   eventually p exec "$manager" /bin/busybox test -e /run/started
   check_guest_exit "$manager" /bin/busybox poweroff -f
-  p delete "$manager"
+  p rm "$manager"
 }
 
 check_export() {
@@ -234,7 +234,7 @@ start_firmware() {
   test ! -e "$PASIV_ROOT/$id/tpm-state"
   deny systemctl is-active --quiet "pasiv-tpm-$id.service"
   p kill plain
-  p delete plain
+  p rm plain
   if [[ $(uname -m) == x86_64 ]]; then
     id=$(p run firmware --windows --image efi --offline --cpus 1 --memory 512MiB)
     p inspect firmware | jq -e '.windows and .cpus == 1 and .memory == 512' >/dev/null
@@ -296,9 +296,9 @@ recover_firmware() {
     fi
     grep -Fx prior-boot "$tmp/routes"
     p kill "$copy"
-    p delete "$copy"
+    p rm "$copy"
   done
-  p image delete live-efi
+  p image rm live-efi
   printf 'GET / HTTP/1.0\r\n\r\n' | p tunnel firmware 80 --stdio | grep '/30 scope global'
   p stop firmware --timeout 10
   vm_stopped firmware
@@ -319,7 +319,7 @@ restart_firmware() {
   id=$(<"$PASIV_RUN/firmware-id")
   prefix=$(<"$PASIV_RUN/firmware-prefix")
   section "UEFI online DHCP and router advertisements"
-  p start firmware
+  p run -d --no-create firmware
   p inspect firmware | jq -e --arg prefix "$prefix" '.uefi and .effective_online and .ipv6_prefix == $prefix' >/dev/null
   addr=$(p inspect firmware | jq -r '.addresses[0]')
   eventually ip netns exec "pv${id:0:12}" curl --noproxy '*' -fs --max-time 1 "http://$addr/" -o "$tmp/routes"
@@ -334,7 +334,7 @@ restart_firmware() {
   vm_stopped firmware
   deny systemctl is-active --quiet "pasiv-tpm-$id.service"
 
-  p delete firmware
+  p rm firmware
   test ! -e "$PASIV_ROOT/$id"
   deny systemctl is-active --quiet "pasiv-dhcp-$id.service"
 }
@@ -363,13 +363,13 @@ check_initrd() {
   deny p image create debug stopped --memory
   p image create debug blank
   p image inspect blank | jq -e '.owned and .restore.initrd and (.memory_snapshot | not) and .disk_capacity_bytes == 1073741824' >/dev/null
-  p delete debug
+  p rm debug
   deny p run debug --image blank --initrd --uefi
   deny p run debug --image blank --initrd --systemd
   printf '%s\n' 'test -b /dev/vda && test -x /init && echo ready' |
     p run debug --image blank --initrd | grep -qx ready
-  p delete debug
-  p image delete blank
+  p rm debug
+  p image rm blank
 
   p run debug --backend cloud-hypervisor --image base --initrd -- sleep 60 </dev/null 2>"$tmp/debug.log" &
   local foreground=$!
@@ -397,23 +397,23 @@ check_initrd() {
   wait "$pending"
   wait "$blocker" || :
   vm_stopped debug
-  p start debug
+  p run -d --no-create debug
   p exec debug test -x /init
   p stop debug
   p disk trim debug | jq -e '.initrd and (.running | not)' >/dev/null
   p image create debug from-debug
-  p delete debug
+  p rm debug
   p restore from-debug restored-debug
   p inspect restored-debug | jq -e '.initrd and .backend == "CloudHypervisor"' >/dev/null
   p stop restored-debug
-  p delete restored-debug
+  p rm restored-debug
   p run from-disk --image from-debug -- sh -ec '
     test ! -f /bin/pasiv-import
     test -f /.pasiv.json
     test "$PATH" = /bin
   '
-  p delete from-disk
-  p image delete from-debug
+  p rm from-disk
+  p image rm from-debug
   deny p image export from-debug "$tmp/missing"
 }
 
@@ -440,8 +440,8 @@ start_backend() {
   deny p disk attach "$original" "$original"
   addr6=$(p inspect "$original" | jq -r '.addresses[2]')
   p exec "$original" busybox ip -6 addr show dev eth0 | grep -F "$addr6/64"
-  deny p start "$original"
-  deny p delete "$original"
+  deny p run -d --no-create "$original"
+  deny p rm "$original"
   deny p resize "$original" 8 --balloon
   p resize "$original" 320
   p resize "$original" 256
@@ -527,7 +527,7 @@ recover_backend() {
   p metrics "$original" | jq -e '.smaps_kib and .timestamp' >/dev/null
   p image create "$original" "$save" --memory
   p image inspect "$save" | jq -e --arg b "${backend/-/}" '.memory_snapshot and (.restore.backend | ascii_downcase) == $b' >/dev/null
-  p image list | jq -e --arg n "$save" 'any(.[]; .name == $n and .memory_snapshot)' >/dev/null
+  p image ls | jq -e --arg n "$save" 'any(.[]; .name == $n and .memory_snapshot)' >/dev/null
   deny p --scope team image inspect "$save"
   p image share "$save" team
   p --scope team image inspect "$save" | jq -e '(.memory_snapshot | not) and .restore == null and .shares == null' >/dev/null
@@ -537,7 +537,7 @@ recover_backend() {
     test -s "$tmp/shared-disk"
     p --scope team image default "$save"
     p --scope team run fresh --offline -- sh -ec 'test ! -e /run/volatile && cat /state' | grep -qx disk
-    p --scope team delete fresh
+    p --scope team rm fresh
   fi
   section "$backend – guest reboot and poweroff after broker recovery"
   check_guest_reboot "$original"
@@ -545,7 +545,7 @@ recover_backend() {
   deny p exec "$original" cat /run/volatile
   p inspect "$original" | jq -e --arg id "$id" '.id == $id and .effective_online == false' >/dev/null
   check_guest_exit "$original" busybox poweroff
-  p delete "$original"
+  p rm "$original"
   p restore "$save" "$restored"
   p inspect "$restored" | jq -e '.effective_online==false' >/dev/null
   p exec "$restored" cat /run/volatile | grep -qx ram
@@ -557,16 +557,16 @@ recover_backend() {
   test "$(p inspect "$sibling" | jq -r .ipv6_prefix)" != "$(p inspect "$restored" | jq -r .ipv6_prefix)"
   section "$backend – kernel panic and cold restart"
   check_guest_exit "$sibling" sh -c 'echo c >/proc/sysrq-trigger'
-  p start "$sibling"
+  p run -d --no-create "$sibling"
   p exec "$sibling" cat /state | grep -qx disk
   p stop "$sibling"
-  p delete "$sibling"
+  p rm "$sibling"
 }
 
 prepare_attachment() {
   local restored=$2 save=save-$1
   p inspect "$restored" | jq -e '.effective_online==true' >/dev/null
-  p image delete "$save"
+  p image rm "$save"
   p exec "$restored" sh -ec 'busybox dd if=/dev/urandom of=/junk bs=1M count=16 2>/dev/null; sync; busybox rm /junk; sync'
   # A forced power cut would skip the application's final write.
   p exec "$restored" sh -c 'trap "echo saved >/shutdown; exit 0" TERM; touch /run/ready; sleep 60' >/dev/null 2>&1 &
@@ -597,15 +597,15 @@ check_attachment() {
   deny p disk attach donor donor
   p disk attach receiver donor
   deny p disk trim donor
-  deny p start donor
-  deny p delete donor
-  p start receiver
+  deny p run -d --no-create donor
+  deny p rm donor
+  p run -d --no-create receiver
   check_reboot receiver
   p exec receiver sh -ec 'mount /dev/vdb /tmp; echo across >/tmp/check; umount /tmp'
   p stop receiver
   p disk detach receiver
-  p delete receiver
-  p start donor
+  p rm receiver
+  p run -d --no-create donor
   check_reboot donor
   p exec donor cat /check | grep -qx across
   p exec donor sh -c 'echo persisted >/written; sync'
@@ -616,10 +616,10 @@ check_attachment() {
 
 finish_donor() {
   p inspect donor | jq -e '.running==false' >/dev/null
-  p start donor
+  p run -d --no-create donor
   p exec donor cat /written | grep -qx persisted
   p stop donor
-  p delete donor
+  p rm donor
 }
 
 foreground_running() {
@@ -694,7 +694,7 @@ restart_broker
 start_job finish_donor
 wait "$client" || :
 p inspect foreground | jq -e '.running == false' >/dev/null
-p delete foreground
+p rm foreground
 join_jobs
-test "$(p list)" = '[]'
+test "$(p ls)" = '[]'
 echo "functional suite passed"

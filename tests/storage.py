@@ -139,7 +139,7 @@ def audit(s, label):
             check(other and not other["running"] and other["scope"] == vm["scope"]
                   and donor != key and donor not in attached, f"invalid attachment {key}")
             attached.add(donor)
-    for table, cmd in (("images", ("image", "list")), ("vms", ("list",))):
+    for table, cmd in (("images", ("image", "ls")), ("vms", ("ls",))):
         rows = json.loads(s.run(*cmd))
         if table == "images":
             check({i["id"] for i in rows if i["memory_snapshot"]} ==
@@ -207,7 +207,7 @@ def catalog_cases(s, root):
             try:
                 start(s, Path(db))
                 old, replace = baseline(s)
-                cmd = replace if op == "replace" else ("image", "delete", old)
+                cmd = replace if op == "replace" else ("image", "rm", old)
                 label = f"{op} " + inject(s, phase, action, *cmd)
                 if action != "kill":
                     audit(s, label + " before restart")
@@ -249,7 +249,7 @@ def random_crashes(s, root, steps):
                 name = s.rng.choice(("a", "b", "c"))
                 delete = name in expected and s.rng.choice([True, False])
                 if delete:
-                    cmd = ("image", "delete", name)
+                    cmd = ("image", "rm", name)
                 else:
                     data = s.rng.randbytes(s.rng.choice((512, 65536, 66048)))
                     cmd = stage_disk(s, name, data)
@@ -265,7 +265,7 @@ def random_crashes(s, root, steps):
                     del expected[name]
                 else:
                     expected[name] = data
-                    s.run("delete", "builder")
+                    s.run("rm", "builder")
                 state = audit(s, f"{label} step {i}")
                 names = [item["name"] for item in state["images"].values() if item["name"]]
                 require(sorted(names) == sorted(expected), "wrong live image names")
@@ -333,13 +333,13 @@ def snapshot_retry(s, label):
     s.boot()
     audit(s, label + " retry")
     s.run("restore", "saved", "restored")
-    s.run("image", "delete", "saved")
+    s.run("image", "rm", "saved")
     s.boot()
     audit(s, label + " after restore")
     require(s.run("exec", "restored", "cat", "/proof", "/run/proof") == "disk\nram",
             f"{label}: retry restore lost data")
     s.run("stop", "restored")
-    s.run("delete", "restored")
+    s.run("rm", "restored")
 
 
 def pressure_vm(s, root, backend):
@@ -373,7 +373,7 @@ def pressure_vm(s, root, backend):
     s.boot()
     audit(s, backend + " after guest ENOSPC")
     s.run("stop", "source")
-    s.run("start", "source")
+    s.run("run", "-d", "--no-create", "source")
     require(s.run("exec", "source", "cat", "/proof") == "disk", "lost earlier synced write")
     s.run(*write)
     s.run("exec", "source", "sh", "-ec", "test $(busybox wc -c </load) = 16777216")
@@ -410,15 +410,15 @@ def vm_faults(s, root, fixture, backend):
     s.run("disk", "attach", "source", "donor")
     s.boot()
     audit(s, "attachment retry")
-    require(s.cli("start", "donor").returncode != 0, "attached donor started")
+    require(s.cli("run", "-d", "--no-create", "donor").returncode != 0, "attached donor started")
     inject(s, "catalog.dir-sync", "kill", "disk", "detach", "source")
     s.boot()
     audit(s, "after detach publication")
     require(json.loads(s.run("inspect", "source"))["attached"] is None, "lost detach")
-    inject(s, "catalog.dir-sync", "eio", "delete", "donor")
+    inject(s, "catalog.dir-sync", "eio", "rm", "donor")
     require(len(audit(s, backend + " published VM delete")["vms"]) == 1,
             "deleted donor still visible")
-    s.run("start", "source")
+    s.run("run", "-d", "--no-create", "source")
     s.run("exec", "source", "sh", "-ec", "echo disk >/proof; echo ram >/run/proof; sync")
     # A late commit error must preserve the published snapshot and its disk.
     inject(s, "catalog.dir-sync", "eio", "image", "create", "source", "saved", "--memory")
@@ -427,7 +427,7 @@ def vm_faults(s, root, fixture, backend):
     live(s, backend + " after snapshot publication")
     s.boot()
     audit(s, backend + " published snapshot recovered")
-    inject(s, "catalog.durable", "enospc", "image", "delete", "saved")
+    inject(s, "catalog.durable", "enospc", "image", "rm", "saved")
     require(not memory_images(audit(s, backend + " published snapshot delete")),
             "deleted snapshot still visible")
     cases = [("snapshot.paused", "kill"), ("snapshot.disk", "enospc"),
@@ -439,7 +439,7 @@ def vm_faults(s, root, fixture, backend):
             live(s, backend + " " + label)
         snapshot_retry(s, backend + " " + label)
     pressure_vm(s, root, backend)
-    s.run("delete", "source")
+    s.run("rm", "source")
     audit(s, backend + " final")
 
 
@@ -457,7 +457,7 @@ def run(s, fixture, steps):
             finally:
                 try:
                     s.boot()
-                    vms = json.loads(s.run("list"))
+                    vms = json.loads(s.run("ls"))
                     for vm in vms:
                         s.run("stop", vm["id"])
                 finally:
