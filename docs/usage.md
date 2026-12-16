@@ -341,7 +341,7 @@ To change a stopped VM, pass the new settings to `run`. For example, `pasiv run 
 
 You can also change `--backend`, `--max-memory`, networking and boot mode. Setting `--memory` resets the RAM target and balloon inflation and recalculates the maximum. Pass `--max-memory` in the same command to specify a ceiling.
 
-Switching modes with `--systemd`, `--initrd`, `--uefi` or `--windows` clears the previous workload and applies the new mode’s defaults. Use `--linux` to return to direct Linux boot with the disk’s default command, or supply a replacement after `--`.
+Switching modes with `--systemd`, `--initrd`, `--uefi` or `--windows` clears the previous workload and applies the new mode’s defaults. Use `--linux` to return to direct Linux boot with the disk’s default command, or supply a replacement after `--`. After a systemd boot, `pasiv run NAME -t` also returns to direct boot with a terminal. An explicit `--systemd` always starts detached, even with `-t`. To open a shell while systemd is running, use `pasiv exec NAME -t sh`.
 
 ```sh
 pasiv run dev -dt --from base -- /bin/sh

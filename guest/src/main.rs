@@ -510,7 +510,7 @@ fn launch(
         None => Ok(Frame::Exit(0)),
     }
 }
-fn serve(s: UnixStream, defaults: &Defaults) -> Result<()> {
+fn serve(s: UnixStream, defaults: &Defaults, systemd_error: &str) -> Result<()> {
     let mut r = BufReader::new(s.try_clone()?);
     let response = match recv(&mut r)? {
         Guest::Identity(h, n) => {
@@ -582,6 +582,7 @@ fn serve(s: UnixStream, defaults: &Defaults) -> Result<()> {
             launch(job, defaults, None, true, None)?
         }
         Guest::Systemd => {
+            ensure!(systemd_error.is_empty(), "{systemd_error}");
             ensure!(
                 fs::read_to_string("/proc/1/comm")?.trim() == "systemd",
                 "systemd did not start"
@@ -640,12 +641,45 @@ fn user_tasks_running() -> Result<bool> {
     Ok(false)
 }
 
+fn start_systemd() -> Result<()> {
+    // The agent must not report readiness before PID 1 has exec'd systemd.
+    // The pipe closes on a successful exec. On failure keep PID 1 alive
+    // while the agent returns the cause to the broker over vsock.
+    let mut agent = Command::new("/proc/self/exe")
+        .arg("--agent")
+        .stdin(Stdio::piped())
+        .spawn()?;
+    let bin = [
+        "/usr/lib/systemd/systemd",
+        "/lib/systemd/systemd",
+        "/sbin/init",
+    ]
+    .into_iter()
+    .find(|p| std::path::Path::new(p).exists());
+    let error = match bin {
+        Some(bin) => {
+            // This is a VM with a writable root disk. In container mode
+            // systemd skips the final filesystem sync and unmount.
+            let error = Command::new(bin).exec();
+            format!("cannot start {bin}: {error}")
+        }
+        None => {
+            "systemd is missing from the guest disk. Install systemd or boot with --linux".into()
+        }
+    };
+    agent.stdin.take().unwrap().write_all(error.as_bytes())?;
+    agent.wait()?;
+    anyhow::bail!("{error}")
+}
+
 fn main() -> Result<()> {
+    let mut systemd_error = String::new();
     let initrd = if std::env::args_os()
         .nth(1)
         .is_some_and(|arg| arg == "--agent")
     {
         process::setsid()?;
+        std::io::stdin().read_to_string(&mut systemd_error)?;
         false
     } else {
         let initrd = init()?;
@@ -653,17 +687,7 @@ fn main() -> Result<()> {
             .split_whitespace()
             .any(|a| a == "pasiv.systemd=1")
         {
-            let bin = [
-                "/usr/lib/systemd/systemd",
-                "/lib/systemd/systemd",
-                "/sbin/init",
-            ]
-            .into_iter()
-            .find(|p| std::path::Path::new(p).exists())
-            .context("systemd is missing")?;
-            // Keep PID 1 for systemd and start the static agent inside the new root.
-            Command::new("/proc/self/exe").arg("--agent").spawn()?;
-            return Err(Command::new(bin).env("container", "pasiv").exec().into());
+            return start_systemd();
         }
         // BusyBox sends SIGTERM for reboot and SIGUSR2 for poweroff.
         let mut signals = signal_hook::iterator::Signals::new([SIGUSR2, SIGTERM])?;
@@ -700,6 +724,7 @@ fn main() -> Result<()> {
             Err(e) => return Err(e.into()),
         }
     });
+    let systemd_error = Arc::new(systemd_error);
     let listener = Socket::new(Domain::VSOCK, Type::STREAM, None)?;
     listener.bind(&SockAddr::vsock(u32::MAX, 1024))?;
     listener.listen(128)?;
@@ -709,9 +734,10 @@ fn main() -> Result<()> {
         };
         let s = UnixStream::from(std::os::fd::OwnedFd::from(s));
         let defaults = defaults.clone();
+        let systemd_error = systemd_error.clone();
         thread::spawn(move || {
             if let Ok(peer) = s.try_clone()
-                && let Err(e) = serve(peer, &defaults)
+                && let Err(e) = serve(peer, &defaults, &systemd_error)
             {
                 let _ = send(&s, &Frame::Error(format!("{e:#}").into_bytes()));
                 let _ = send(&s, &Frame::Exit(127));

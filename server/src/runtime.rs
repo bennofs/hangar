@@ -490,7 +490,9 @@ pub fn boot(
         configure(v, disks.len())?;
     }
     if !v.uefi {
-        let start = Instant::now();
+        // A single vsock attempt can consume the whole 10s socket timeout
+        // while a busy host is still booting the guest. Allow another try.
+        let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             match guest(
                 v,
@@ -501,8 +503,8 @@ pub fn boot(
                     let watch = v.watch.as_ref().context("missing VMM watch")?;
                     let reason = if watch.wait_exit(Duration::from_millis(25))? {
                         "VMM exited before the guest agent was ready"
-                    } else if start.elapsed() >= Duration::from_secs(10) {
-                        "timed out setting guest identity"
+                    } else if Instant::now() >= deadline {
+                        "guest agent did not complete identity setup within 30s"
                     } else {
                         continue;
                     };
@@ -532,7 +534,9 @@ fn configure(v: &Vm, count: usize) -> Result<()> {
         if v.initrd {
             " pasiv.initrd=1"
         } else if v.job.init {
-            " pasiv.systemd=1"
+            // Clients use vsock. A generated serial getty can block boot on
+            // dev-ttyS0.device when a container image has no udev daemon.
+            " pasiv.systemd=1 systemd.getty_auto=no"
         } else {
             ""
         }

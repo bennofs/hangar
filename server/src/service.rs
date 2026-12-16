@@ -157,7 +157,12 @@ fn configure_run(v: &mut Vm, op: &Op) -> Result<bool> {
     if let Some(enabled) = balloon {
         v.balloon = enabled.then_some(0);
     }
-    v.job.tty = tty.unwrap_or(v.job.tty);
+    // systemd boots detached and has no main terminal. An explicit TTY
+    // request on a later run selects the disk's normal workload again.
+    if v.job.init && !*systemd && *tty == Some(true) {
+        v.job = Job::default();
+    }
+    v.job.tty = !v.job.init && tty.unwrap_or(v.job.tty);
     if !command.is_empty() {
         ensure!(!*systemd, "systemd does not accept a workload");
         v.job.args = command.clone();

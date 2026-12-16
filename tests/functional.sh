@@ -174,17 +174,25 @@ check_manager() {
   local manager=manager-$1
   p run "$manager" -f system --backend "$1" -d --initrd --memory 512
   p stop "$manager"
-  p run "$manager" --systemd
-  p inspect "$manager" | jq -e --argjson n "$size" '.disk_capacity_bytes == $n' >/dev/null
+  p run "$manager" -t --systemd
+  p inspect "$manager" | jq -e --argjson n "$size" '.disk_capacity_bytes == $n and .job.init and (.job.tty | not)' >/dev/null
   p exec "$manager" /bin/busybox cat /proc/1/comm | grep -qx systemd
   eventually p exec "$manager" /bin/busybox test -e /run/started
+  # Container shutdown can lose dirty pages on a real VM disk.
+  p exec "$manager" /bin/busybox test ! -e /run/systemd/container
+  p exec "$manager" /bin/sh -c 'echo persisted >/last-write'
   p stop "$manager" --timeout 10
   vm_stopped "$manager"
   p run -d --no-create "$manager"
   p exec "$manager" /bin/busybox test -e /poweroff-requested
+  p exec "$manager" /bin/busybox cat /last-write | grep -qx persisted
   check_guest_reboot "$manager" -f
   eventually p exec "$manager" /bin/busybox test -e /run/started
+  # Give this raw disk the same default shell as an imported container.
+  p exec "$manager" /bin/sh -c 'echo "{\"args\":[\"/bin/sh\"]}" >/.pasiv.json'
   check_guest_exit "$manager" /bin/busybox poweroff -f
+  printf '%s\n' 'test -t 0 && echo direct-$((1+2))' exit | p run "$manager" -t | grep direct-3
+  eventually vm_stopped "$manager"
   p run "$manager" --linux -d
   p inspect "$manager" | jq -e '(.job.init or .initrd or .uefi) | not' >/dev/null
   p stop "$manager"
@@ -449,6 +457,16 @@ failed_launch() {
   section "Failed launch cleanup"
   deny p run missing -d --from base --memory 256 -- /nothing-here
   deny p inspect missing
+
+  p run retry -d --from base -- sh -c 'touch /saved; exec sleep 3600'
+  eventually p exec retry busybox test -e /saved
+  p stop retry
+  if p run retry -t --systemd 2>"$tmp/missing-systemd"; then exit 1; fi
+  grep -q 'systemd is missing from the guest disk' "$tmp/missing-systemd"
+  p inspect retry | jq -e '(.running or .job.init or .job.tty) | not' >/dev/null
+  p run retry -t -- sh -ec 'test -t 0 && test -e /saved'
+  eventually vm_stopped retry
+  p rm retry
 }
 
 start_backend() {
