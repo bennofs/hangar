@@ -480,11 +480,17 @@ start_backend() {
 check_relai_settings() (
   set -e
   section "Relai settings, usage and live exports"
-  local vm=relai-settings id service pid logs capture bad
+  local vm=relai-settings id service pid child field logs capture bad
   printf '# saved settings\n[limits]\nflows=128' >"$tmp/settings"
   id=$(p run "$vm" --initrd --blank 512MiB -d --relai-settings "$tmp/settings" -- sleep 3600)
   service="pasiv-relai-pv${id:0:12}.service"
   pid=$(systemctl show -p MainPID --value "$service")
+  # Network administration ends before the worker starts Relai.
+  child=$(pgrep -P "$pid" -x relai)
+  for field in CapInh CapPrm CapEff CapAmb; do
+    grep -Eq "^$field:[[:space:]]+0+$" "/proc/$pid/status"
+    grep -Eq "^$field:[[:space:]]+0+$" "/proc/$child/status"
+  done
   p relai get "$vm" | jq -e '.effective | .limits.flows == 128 and .log.budget == 8388608 and (.pcap.enabled | not)' >/dev/null
   p relai get "$vm" --raw | cmp - "$tmp/settings"
   for bad in 'ipv4="10.0.2.3"' 'log.directory="other"' 'pcap.directory="/tmp"' 'limits.flows=0' 'pcap.unknown=true'; do

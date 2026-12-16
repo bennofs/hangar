@@ -107,11 +107,18 @@ struct Daemon {
 enum Worker {
     #[command(hide = true)]
     Router { slot: u32 },
+    #[command(hide = true)]
+    Relai {
+        slot: u32,
+        ip: PathBuf,
+        relai: PathBuf,
+    },
 }
 fn main() -> Result<()> {
     let daemon = Daemon::parse();
     match daemon.worker {
         None => service::serve(daemon.listen),
         Some(Worker::Router { slot }) => network::advertisements::serve(slot),
+        Some(Worker::Relai { slot, ip, relai }) => network::relai::serve(slot, ip, relai),
     }
 }

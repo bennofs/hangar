@@ -50,21 +50,28 @@ let
     cargoBuildFlags = [ "--bin" "cloud-hypervisor" ];
     cargoTestFlags = [ "-p" "tpm" ];
   });
+  # swtpm installs its Python test suite alongside the runtime.
+  swtpm = pkgs.swtpm.overrideAttrs (old: {
+    postInstall = (old.postInstall or "") + ''
+      rm -rf "$out/libexec/installed-tests"
+    '';
+  });
   vmms = [ pkgs.firecracker cloudHypervisor ];
   closure = rootPaths: "${pkgs.closureInfo { inherit rootPaths; }}/store-paths";
-in pkgs.runCommand "pasiv" { nativeBuildInputs = [ pkgs.makeWrapper ]; passthru = { inherit guest host init relai; }; } ''
+in pkgs.runCommand "pasiv" {
+  nativeBuildInputs = [ pkgs.makeWrapper ];
+  disallowedRequisites = [ pkgs.python3 ];
+  passthru = { inherit guest host init relai; };
+} ''
   mkdir -p $out/bin
   makeWrapper ${bin}/pasiv $out/bin/pasiv --prefix PATH : ${lib.makeBinPath [ pkgs.skopeo pkgs.curl ]}
   makeWrapper ${bin}/pasivd $out/bin/pasivd \
     --prefix PATH : ${lib.makeBinPath (vmms ++ (with pkgs; [ iproute2 nftables systemd coreutils procps openssl ]))} \
     --set PASIV_RELAI_ROOTS ${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt \
     --set PASIV_RELAI ${relaiBin}/relai \
-    --set PASIV_RELAI_LAUNCHER ${./server/relai.py} \
-    --set PASIV_PYTHON ${pkgs.python3}/bin/python3 \
     --set PASIV_IP ${pkgs.iproute2}/bin/ip \
-    --set PASIV_SETPRIV ${pkgs.util-linux}/bin/setpriv \
-    --set PASIV_SWTPM ${pkgs.swtpm}/bin/swtpm \
-    --set PASIV_SWTPM_CLOSURE ${closure [ pkgs.swtpm ]} \
+    --set PASIV_SWTPM ${swtpm}/bin/swtpm \
+    --set PASIV_SWTPM_CLOSURE ${closure [ swtpm ]} \
     --set PASIV_FIRMWARE ${ovmf.fd}/FV/${firmware} \
     --set PASIV_GUEST ${guest} \
     --set PASIV_CLOSURE ${closure vmms}

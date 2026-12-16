@@ -2,6 +2,7 @@
 //! The host firewall is installed before the uplink is brought up.
 use super::*;
 pub mod advertisements;
+pub mod relai;
 use std::process::Stdio;
 fn ip(args: &[&str]) -> Result<()> {
     run(Command::new("ip").args(args))?;
@@ -445,14 +446,11 @@ pub fn configure(v: &Vm, scope_relai: bool) -> Result<()> {
             "--property=CapabilityBoundingSet=CAP_NET_ADMIN",
             "--property=AmbientCapabilities=CAP_NET_ADMIN",
             "--property=TimeoutStartSec=10",
-            &env::var("PASIV_PYTHON")?,
-            "-I",
-            &env::var("PASIV_RELAI_LAUNCHER")?,
+            env::current_exe()?.to_str().context("invalid pasivd path")?,
+            "relai",
+            &v.slot.to_string(),
             &env::var("PASIV_IP")?,
-            &env::var("PASIV_SETPRIV")?,
             &env::var("PASIV_RELAI")?,
-            &guest,
-            &gateway,
         ]))?;
     } else {
         if running {

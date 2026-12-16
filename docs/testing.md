@@ -1,6 +1,6 @@
 # Functional checks
 
-Run on a dedicated systemd host with KVM and a writable reflink filesystem. The harness runs as root to set up systemd units and networking. It uses an unprivileged CLI for workload operations. Install Bash, Python 3, util-linux, jq, coreutils, grep, diffutils, iproute2, curl, awk and ping. If jq is missing from the test process’s PATH, the shell tests use `./build .#jq` to resolve the pinned jq before creating any resources. This also works when sudo omits the default Nix profile from PATH.
+Run on a dedicated systemd host with KVM and a writable reflink filesystem. The harness runs as root to set up systemd units and networking. It uses an unprivileged CLI for workload operations. Install Bash, Python 3, util-linux, jq, coreutils, grep, diffutils, procps, iproute2, curl, awk and ping. If jq is missing from the test process’s PATH, the shell tests use `./build .#jq` to resolve the pinned jq before creating any resources. This also works when sudo omits the default Nix profile from PATH.
 
 ## Building locally
 
