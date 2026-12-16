@@ -21,7 +21,7 @@ use std::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc::{self, Receiver, SyncSender},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 struct Inbound {
@@ -74,6 +74,7 @@ pub struct Engine {
     pub policy: Shared,
     pub audit: Audit,
     pub cfg: Arc<Config>,
+    pub(crate) next_advertisement: Option<Instant>,
     pub mac: [u8; 6],
     pub out: VecDeque<Vec<u8>>,
     inbound: HashMap<Key, Inbound>,
@@ -147,6 +148,9 @@ impl Engine {
         let policy = Policy::new(cfg);
         let cfg = policy.lock().unwrap().cfg.clone();
         Self {
+            next_advertisement: cfg
+                .prefix()
+                .map(|_| Instant::now() + Duration::from_secs(10)),
             policy,
             cfg,
             audit,
@@ -542,6 +546,19 @@ impl Engine {
     pub fn tick(&mut self, buf: &mut [u8]) {
         if !self.audit.lock().unwrap().available() {
             return;
+        }
+        // Hosts stop soliciting after learning a router. Refresh the
+        // default route and recursive DNS server before their 1800s expiry.
+        if self
+            .next_advertisement
+            .is_some_and(|at| Instant::now() >= at)
+            && let Some(prefix) = self.cfg.prefix()
+        {
+            self.emit(ethernet(
+                [0x33, 0x33, 0, 0, 0, 1],
+                &advertisement(prefix, ALL_NODES),
+            ));
+            self.next_advertisement = Some(Instant::now() + Duration::from_secs(300));
         }
         let cfg = self.cfg.clone();
         let l = &cfg.limits;
