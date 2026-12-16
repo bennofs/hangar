@@ -95,7 +95,8 @@ for family in ('-4', '-6'):
     assert b'default' in run('exec', vm, 'busybox', 'ip', family, 'route')
 # The broker must still reject guest-initiated packets to a host socket.
 with socket.socket(type=socket.SOCK_DGRAM) as host:
-    host.bind((info['addresses'][1], 0))
+    link = json.loads(sp.check_output(['ip', '-j', '-4', 'addr', 'show', 'dev', 'pv' + vm_id[:12]]))
+    host.bind((link[0]['addr_info'][0]['local'], 0))
     run('exec', vm, 'busybox', 'nc', '-u', '-w', '1', *map(str, host.getsockname()), data=b'test')
     host.setblocking(False)
     try:

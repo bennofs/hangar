@@ -19,7 +19,6 @@ clap = { version = "4", features = ["derive", "env"] }
 nix = "0.31"
 rustix = "1.1"
 signal-hook = "0.4"
-toml = "0.5"
 rustls-native-certs = "0.8"
 socket2 = { version = "0.6.7", features = ["all"] }
 

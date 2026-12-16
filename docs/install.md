@@ -2,7 +2,7 @@
 
 Add Pasiv as a flake input (for example, `inputs.pasiv.url = "path:/path/to/pasiv";`). In your flake outputs, include the following module in the NixOS configuration with the `pasiv` input in scope.
 
-The service uses a private directory on a reflink-capable filesystem such as Btrfs or XFS. The host needs KVM, cgroup v2, nftables, systemd with private PID namespaces, IPv4 and IPv6 forwarding and an upstream route for each address family. Reserve `10.192.0.0/10` and `fd84:7061:7370::/44` for guests and `10.160.0.0/11` for UEFI router links. Each VM gets its own private IPv6 /64. The host masquerades outbound traffic, so this does not require public prefix delegation.
+The service uses a private directory on a reflink-capable filesystem such as Btrfs or XFS. The host needs KVM, cgroup v2, nftables, systemd with private PID namespaces, IPv4 and IPv6 forwarding and an upstream route for each address family. Reserve `10.192.0.0/10` and `fd84:7061:7370::/44` for guests and `10.160.0.0/11` and `fd84:7061:7360::/44` for VM uplinks. Each VM gets its own private IPv6 /64. The host masquerades outbound traffic, so this does not require public prefix delegation.
 
 ```nix
 {

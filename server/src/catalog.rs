@@ -25,11 +25,6 @@ pub struct Scope {
     pub relai: bool,
     pub relai_config: String,
 }
-impl Scope {
-    pub fn policy(&self) -> Option<&str> {
-        self.relai.then_some(self.relai_config.as_str())
-    }
-}
 #[derive(Default, Clone)]
 pub struct Catalog {
     pub scopes: Map<Scope>,

@@ -1,5 +1,5 @@
 //! A separate network namespace gives every VMM the same restore-safe tap name.
-//! Only the broker changes the host end, which starts disconnected.
+//! The host firewall is installed before the uplink is brought up.
 use super::*;
 pub mod advertisements;
 use std::process::Stdio;
@@ -7,15 +7,19 @@ fn ip(args: &[&str]) -> Result<()> {
     run(Command::new("ip").args(args))?;
     Ok(())
 }
-// The namespace route points to tap0 for online VMs or to the private
+// The namespace route points to tap0 for direct routing or to the private
 // injection TUN for Relai. Neither path crosses the scope's egress policy.
-pub fn tunnel(v: &Vm, port: u16, udp: bool) -> Result<socket2::Socket> {
+pub fn tunnel(v: &Vm, scope_relai: bool, port: u16, udp: bool) -> Result<socket2::Socket> {
     use rustix::thread::{LinkNameSpaceType, move_into_link_name_space};
     use socket2::{Domain, Socket, Type};
     use std::os::fd::AsFd;
     let kind = if udp { Type::DGRAM } else { Type::STREAM };
     let ns = File::open(Path::new("/run/netns").join(v.iface()))?;
-    let device = if v.online { "tap0" } else { "inject0" };
+    let device = if v.online && !scope_relai {
+        "tap0"
+    } else {
+        "inject0"
+    };
     let socket = thread::Builder::new()
         .spawn(move || -> Result<Socket> {
             move_into_link_name_space(ns.as_fd(), Some(LinkNameSpaceType::Network))?;
@@ -41,80 +45,40 @@ pub fn prefix(slot: u32) -> String {
     format!("{}/64", std::net::Ipv6Addr::from(subnet(slot)))
 }
 fn slot_addresses(slot: u32) -> [String; 4] {
+    link_addresses(slot, 0x0ac00000, subnet(slot))
+}
+fn link_addresses(slot: u32, base: u32, network: u128) -> [String; 4] {
     let n = slot * 4;
-    let a = |i: u32| std::net::Ipv4Addr::from(0x0ac00000 + n + i).to_string();
-    let b = |i: u128| std::net::Ipv6Addr::from(subnet(slot) + i).to_string();
+    let a = |i: u32| std::net::Ipv4Addr::from(base + n + i).to_string();
+    let b = |i: u128| std::net::Ipv6Addr::from(network + i).to_string();
     [a(2), a(1), b(2), b(1)]
 }
-// Close all affected host links in one batch before changing either stage.
-fn gates<'a>(links: impl IntoIterator<Item = &'a Vm>, open: bool) -> Result<()> {
-    let mut rules = String::new();
-    for v in links {
-        let h = v.iface();
-        for chain in ["rx", "tx"] {
-            rules.push_str(&format!("flush chain netdev {h} {chain}\n"));
-            if open {
-                rules.push_str(&format!("add rule netdev {h} {chain} accept\n"));
-            }
-        }
-    }
-    if !rules.is_empty() {
-        apply(None, &rules)?;
-    }
-    Ok(())
-}
-pub fn enable<'a>(links: impl IntoIterator<Item = &'a Vm>) -> Result<()> {
-    gates(links, true)
-}
-fn outer(v: &Vm) -> String {
-    format!("ps{}", &v.id[..12])
-}
 pub fn remove(v: &Vm) -> Result<()> {
-    remove_link(v.iface())?;
-    let ns = outer(v);
-    if Path::new("/run/netns").join(&ns).exists() {
-        ip(&["netns", "del", &ns])?;
-    }
-    Ok(())
-}
-fn remove_link(h: String) -> Result<()> {
+    let h = v.iface();
     if Path::new("/sys/class/net").join(&h).exists() {
         ip(&["link", "del", &h])?
     }
     if Path::new("/run/netns").join(&h).exists() {
         ip(&["netns", "del", &h])?
     }
-    for family in ["netdev", "inet"] {
-        let _ = Command::new("nft")
-            .args(["delete", "table", family, &h])
-            .output();
-    }
+    let _ = Command::new("nft")
+        .args(["delete", "table", "inet", &h])
+        .output();
     Ok(())
 }
-// Each VM has its own pair of namespaces. Only the outer namespace has
-// a host link. A private /24 and /64 connect the stages, even when either
-// stage is a plain router. No guest can address another VM on this link.
-const TRANSIT: [&str; 4] = ["10.0.2.15", "10.0.2.2", "fd42:feed::2", "fd42:feed::1"];
 pub fn prepare(v: &Vm) -> Result<()> {
     let h = v.iface();
-    let scope = outer(v);
-    let [a, g, b, l] = addresses(v);
+    // The uplink and guest routes share one namespace. Give the uplink
+    // its own /30 and /64 from the reserved router ranges.
+    let [a, g, b, l] = link_addresses(v.slot, 0x0aa00000, subnet(v.slot) - (1 << 84));
     ip(&["netns", "add", &h])?;
-    ip(&["netns", "add", &scope])?;
     ip(&[
-        "link", "add", &h, "type", "veth", "peer", "name", "uplink", "netns", &scope,
-    ])?;
-    ip(&[
-        "-n", &h, "link", "add", "uplink", "type", "veth", "peer", "name", "tap0", "netns", &scope,
+        "link", "add", &h, "type", "veth", "peer", "name", "uplink", "netns", &h,
     ])?;
     ip(&["addr", "add", &format!("{g}/30"), "dev", &h])?;
     ip(&["-6", "addr", "add", &format!("{l}/64"), "dev", &h, "nodad"])?;
     let rules = format!(
         r#"
- table netdev {h} {{
- chain rx {{ type filter hook ingress device "{h}" priority -500; policy drop; }}
- chain tx {{ type filter hook egress device "{h}" priority -500; policy drop; }}
- }}
  table inet {h} {{
  chain input {{
  type filter hook input priority -100; policy accept;
@@ -140,12 +104,12 @@ pub fn prepare(v: &Vm) -> Result<()> {
     );
     apply(None, &rules)?;
     ip(&["link", "set", &h, "up"])?;
-    setup(&scope, [&a, &g, &b, &l])?;
-    setup(&h, TRANSIT)
+    setup(&h, [&a, &g, &b, &l])
 }
 
 fn setup(ns: &str, [a, g, b, l]: [&str; 4]) -> Result<()> {
     let local = |args: &[&str]| ip(&[&["-n", ns][..], args].concat());
+    local(&["link", "set", "lo", "up"])?;
     local(&["link", "set", "uplink", "up"])?;
     local(&[
         "addr",
@@ -191,7 +155,7 @@ fn setup(ns: &str, [a, g, b, l]: [&str; 4]) -> Result<()> {
         "net.ipv6.conf.default.disable_ipv6=1",
         "net.ipv6.conf.uplink.accept_ra=0",
     ])?;
-    // A plain routing stage rewrites guest sources to its own uplink.
+    // Direct routing rewrites guest sources to its own uplink.
     // Forward DNS from a retained Relai DHCP lease after switching online.
     apply(
         Some(ns),
@@ -224,7 +188,7 @@ fn apply(ns: Option<&str>, rules: &str) -> Result<()> {
     ensure!(child.wait()?.success(), "network policy failed");
     Ok(())
 }
-pub fn tap(v: &Vm, scope: Option<&str>) -> Result<()> {
+pub fn tap(v: &Vm, scope_relai: bool) -> Result<()> {
     ip(&[
         "-n",
         &v.iface(),
@@ -237,21 +201,7 @@ pub fn tap(v: &Vm, scope: Option<&str>) -> Result<()> {
         "user",
         &v.uid.to_string(),
     ])?;
-    stages(v, scope)
-}
-
-pub fn configure<'a>(links: impl IntoIterator<Item = (&'a Vm, Option<&'a str>)>) -> Result<()> {
-    let links: Vec<_> = links.into_iter().collect();
-    gates(links.iter().map(|x| x.0), false)?;
-    for &(v, scope) in &links {
-        stages(v, scope)?;
-    }
-    enable(links.iter().map(|x| x.0))
-}
-
-fn stages(v: &Vm, scope: Option<&str>) -> Result<()> {
-    stage(v, true, scope)?;
-    stage(v, false, (!v.online).then_some(v.relai_config.as_str()))
+    configure(v, scope_relai)
 }
 
 fn advertise(v: &Vm) -> Result<()> {
@@ -282,15 +232,9 @@ fn advertise(v: &Vm) -> Result<()> {
 // Only policy fields come from clients. In particular a request cannot
 // select broker files, redirect logs or name inherited descriptors.
 pub fn validate(policy: &str) -> Result<()> {
-    let fields: toml::value::Table = toml::from_str(policy)?;
-    for key in fields.keys() {
-        ensure!(
-            matches!(key.as_str(), "rules" | "dns" | "fetch"),
-            "unsupported Relai policy field: {key}"
-        );
-    }
     let mut child = Command::new(env::var("PASIV_RELAI")?)
-        .args(["check", "/dev/stdin"])
+        .arg("check")
+        .arg(sockets().join("relai-check.toml"))
         .stdin(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
@@ -311,45 +255,56 @@ fn active(unit: &str) -> Result<bool> {
         .success())
 }
 
-fn stage(v: &Vm, scope: bool, policy: Option<&str>) -> Result<()> {
-    let ns = if scope { outer(v) } else { v.iface() };
+fn replace(dir: &Path, name: &str, contents: &str) -> Result<()> {
+    let file = dir.join(name);
+    if fs::read_to_string(&file).as_deref().ok() == Some(contents) {
+        return Ok(());
+    }
+    let tmp = dir.join("next");
+    fs::write(&tmp, contents)?;
+    fs::rename(tmp, file)?;
+    Ok(())
+}
+
+fn scope_dir(scope: &str) -> PathBuf {
+    root().join("scopes").join(hash(scope))
+}
+
+pub fn publish_scope(scope: &str, policy: &str) -> Result<()> {
+    let dir = scope_dir(scope);
+    fs::create_dir_all(&dir)?;
+    replace(&dir, "policy.toml", policy)
+}
+
+pub fn configure(v: &Vm, scope_relai: bool) -> Result<()> {
+    let ns = v.iface();
     let unit = format!("pasiv-relai-{ns}.service");
     let dhcp = format!("pasiv-dhcp-{}.service", v.id);
-    let firmware = !scope && v.uefi;
-    let [guest, gateway, _, gateway6] = if scope {
-        TRANSIT.map(str::to_owned)
-    } else {
-        addresses(v)
-    };
-    let prefix = if scope {
-        "fd42:feed::/64".into()
-    } else {
-        prefix(v.slot)
-    };
+    let [guest, gateway, _, gateway6] = addresses(v);
     let local = |args: &[&str]| ip(&[&["-n", &ns][..], args].concat());
     let dir = v.dir().join(&ns);
-    let file = dir.join("network.toml");
     let running = active(&unit)?;
-    if let Some(policy) = policy {
-        let config = format!(
-            "ipv4 = \"{guest}\"\ngateway = \"{gateway}\"\nipv6 = \"{prefix}\"\ninbound = [1]\n{policy}\n[log]\nbudget = 8388608\n"
-        );
+    if scope_relai || !v.online {
         fs::create_dir_all(&dir)?;
-        let changed = fs::read_to_string(&file).ok().as_ref() != Some(&config);
-        if changed {
-            let tmp = dir.join("next");
-            fs::write(&tmp, config)?;
-            fs::rename(tmp, &file)?;
+        let mut policies = Vec::new();
+        // Relai lists the outermost layer first and evaluates from inside out.
+        if scope_relai {
+            policies.push("../scope/policy.toml");
         }
+        if !v.online {
+            replace(&dir, "vm.toml", &v.relai_config)?;
+            policies.push("vm.toml");
+        }
+        let prefix = prefix(v.slot);
+        let config = format!(
+            "policies = {policies:?}\nipv4 = \"{guest}\"\ngateway = \"{gateway}\"\nipv6 = \"{prefix}\"\ninbound = [1]\n[log]\nbudget = 8388608\n"
+        );
+        replace(&dir, "network.toml", &config)?;
         if running {
-            // VM policy reloads preserve tunnels. Scope changes must take
-            // effect before the host gates reopen, including existing flows.
-            if scope && changed {
-                run(Command::new("systemctl").args(["restart", &unit]))?;
-            }
+            // Relai reloads both the policy list and the individual layers.
             return Ok(());
         }
-        if firmware && active(&dhcp)? {
+        if v.uefi && active(&dhcp)? {
             run(Command::new("systemctl").args(["stop", &dhcp]))?;
         }
         ip(&[
@@ -373,6 +328,10 @@ fn stage(v: &Vm, scope: bool, policy: Option<&str>) -> Result<()> {
             "br0",
             "up",
         ])?;
+        // Mount the directory even in VM-only mode. Relai can then follow
+        // atomic replacements and later enable the layer without restarting.
+        let scope = scope_dir(&v.scope);
+        fs::create_dir_all(&scope)?;
         fs::write(dir.join("resolv.conf"), "nameserver 1.1.1.1\n")?;
         run(Command::new("systemd-run").args([
             "--quiet",
@@ -383,9 +342,9 @@ fn stage(v: &Vm, scope: bool, policy: Option<&str>) -> Result<()> {
             &format!("--property=After={}", v.unit()),
             &format!("--property=NetworkNamespacePath=/run/netns/{ns}"),
             &format!(
-                "--property=BindReadOnlyPaths={}:/run/pasiv-relai-{ns}/policy {}/resolv.conf:/etc/resolv.conf",
+                "--property=BindReadOnlyPaths={0}:/run/pasiv-relai-{ns}/policy {0}/resolv.conf:/etc/resolv.conf {1}:/run/pasiv-relai-{ns}/scope",
                 dir.display(),
-                dir.display()
+                scope.display()
             ),
             &format!("--property=RuntimeDirectory=pasiv-relai-{ns}"),
             &format!("--property=WorkingDirectory=/run/pasiv-relai-{ns}"),
@@ -421,13 +380,7 @@ fn stage(v: &Vm, scope: bool, policy: Option<&str>) -> Result<()> {
             "net.ipv6.conf.all.forwarding=1",
             "net.ipv6.conf.tap0.disable_ipv6=0",
         ])?;
-        local(&[
-            "addr",
-            "replace",
-            &format!("{gateway}/{}", if scope { 24 } else { 30 }),
-            "dev",
-            "tap0",
-        ])?;
+        local(&["addr", "replace", &format!("{gateway}/30"), "dev", "tap0"])?;
         local(&[
             "-6",
             "addr",
@@ -446,7 +399,7 @@ fn stage(v: &Vm, scope: bool, policy: Option<&str>) -> Result<()> {
             "tap0",
             "nodad",
         ])?;
-        if firmware && !active(&dhcp)? {
+        if v.uefi && !active(&dhcp)? {
             advertise(v)?;
         }
     }

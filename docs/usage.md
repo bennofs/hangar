@@ -150,6 +150,7 @@ For example, save this policy as `web.toml` to allow DNS and TLS for one site.
 
 ```toml
 [[rules]]
+mode = "pass"
 protocol = "tls"
 host = "example.org"
 port = 443
@@ -163,11 +164,16 @@ pasiv network builder online
 pasiv network scope/team online
 ```
 
-The CLI reads the local file. Each update replaces the full policy. Omit the file to reuse the saved policy, or supply an empty file to deny all outbound connections. VM policy edits reload within a polling interval of about 200 ms. Switching modes or replacing a scope policy can disconnect existing flows. Use `inspect VM` for the VM's `online`, `relai_config` and `scope_relai` settings and `ls scope --json` for scope policies. `effective_online` means a running VM has direct access at both stages.
+The CLI reads the local file. Each update replaces the full policy. Omit the file to reuse the saved policy, or supply an empty file to deny all outbound connections. All Relai instances in a scope read the same scope policy file. Relai polls both policies for changes about every 200 ms. Changes can revoke existing flows. Switching between Relai and direct routing disconnects existing flows. Use `inspect VM` for the VM's `online`, `relai_config` and `scope_relai` settings and `ls scope --json` for scope policies. `effective_online` means a running VM has both the VM and scope set to online.
 
-A human member can apply policy to `scope` (the selected scope) or `scope/NAME`. Automation keys can change their VMs' policies. Outbound traffic goes through the VM policy first and the scope policy second, then the host firewall. Each VM has its own instance of the scope policy. Both enabled policies must permit each outbound connection. Selecting online for a VM leaves the scope policy in force. Scope online removes only the scope restriction. Scopes start online.
+A human member can apply policy to `scope` (the selected scope) or `scope/NAME`. Automation keys can change their VMs' policies. Each VM runs one Relai instance when either policy is enabled. Relai evaluates the VM policy first, then the scope policy. Selecting online skips only the selected policy. Scopes start online.
 
-Use the `dns`, `rules` and `fetch` sections from [Relai's TOML example](../relai/relai.example.toml). Pasiv manages addresses, sockets, logs and limits. Custom routes, CA files, TLS interception and HTTPS FETCH are unavailable. Relai answers DNS locally and sends permitted upstream queries to 1.1.1.1 through the remaining stages. A static DNS answer grants no connection.
+Use the `dns`, `rules` and `fetch` sections from [Relai's policy example](../relai/policy.example.toml). Every rule and FETCH block needs a mode.
+
+- `mode = "pass"` continues to the next enabled policy. Direct outbound connections require a pass at every enabled layer and still go through the host firewall.
+- `mode = "hook"` sends matching traffic to a provider that has claimed the configured `hook_token`. A VM hook skips the scope policy. Without a provider, Relai denies the connection. Providers can connect inside the VM's network namespace on port 1094 using [Relai's claim protocol](../relai/OPERATIONS.md#hook-connections).
+
+Pasiv manages addresses, sockets, logs and limits. CA files, TLS interception and HTTPS FETCH are unavailable. Relai checks DNS queries in the same order. A static answer ends the lookup at that layer and grants no connection. Permitted queries without a static answer go to 1.1.1.1.
 
 ## Tunnels
 

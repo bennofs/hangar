@@ -122,6 +122,9 @@ fn export_sparse(mut socket: &UnixStream, mut file: File) -> Result<()> {
     send(socket, &(size, 0))
 }
 struct Server {
+    // A TAP can exist before its VM is published or disappear during reboot.
+    // Serialize attachment and removal with policy updates, before locking db.
+    networks: Mutex<BTreeMap<String, Vm>>,
     db: Mutex<Store>,
     busy: Mutex<BTreeSet<String>>,
     changed: Condvar,
@@ -350,6 +353,7 @@ impl Server {
             ensure!(mode == Mode::Relai, "config requires Relai");
             network::validate(policy)?;
         }
+        let mut networks = self.networks.lock().unwrap();
         let mut current = self.db.lock().unwrap();
         let mut next = current.current.clone();
         let online = mode == Mode::Online;
@@ -366,17 +370,32 @@ impl Server {
                 s.relai_config = policy.into();
             }
         }
+        let mode_changed = current.current.scopes[scope].relai != next.scopes[scope].relai;
         let apply = |c: &Catalog| {
-            let links = c
-                .instances
-                .values()
-                .filter(|v| v.scope == scope && v.running && id.is_none_or(|id| id == v.id));
-            network::configure(links.map(|v| (v, c.scopes[scope].policy())))
+            let settings = &c.scopes[scope];
+            if let Some(id) = id {
+                if networks.contains_key(id) {
+                    network::configure(&c.instances[id], settings.relai)?;
+                }
+            } else {
+                network::publish_scope(scope, &settings.relai_config)?;
+                if mode_changed {
+                    for v in networks.values().filter(|v| v.scope == scope) {
+                        network::configure(v, settings.relai)?;
+                    }
+                }
+            }
+            Ok(())
         };
-        // Mode changes touch only host devices. Serialize them with catalog
-        // publication so a scope override also covers boots racing this call.
         match apply(&next).and_then(|_| current.commit(next)) {
-            Ok(published) => published.finish()?,
+            Ok(published) => {
+                if let Some(id) = id
+                    && let Some(link) = networks.get_mut(id)
+                {
+                    link.clone_from(&current.current.instances[id]);
+                }
+                published.finish()?;
+            }
             Err(e) => {
                 apply(&current.current)?;
                 return Err(e);
@@ -706,7 +725,8 @@ impl Server {
                 port, udp, stdio, ..
             } => {
                 ensure!(v.running, "VM stopped");
-                let socket = network::tunnel(&v, port.get(), *udp)?;
+                let scope_relai = self.read(|c| Ok(c.scopes[&v.scope].relai))?;
+                let socket = network::tunnel(&v, scope_relai, port.get(), *udp)?;
                 drop(guard);
                 let s = http::open(session)?;
                 let r = BufReader::new(&s);
@@ -1009,8 +1029,13 @@ impl Server {
         let result = (|| {
             v.detached = detach;
             v.trash = false;
-            let restricted = self.read(|c| Ok(c.scopes[&v.scope].policy().map(str::to_owned)))?;
-            runtime::boot(v, state, restricted.as_deref())?;
+            runtime::boot(v, state, |v| {
+                let mut networks = self.networks.lock().unwrap();
+                let scope_relai = self.read(|c| Ok(c.scopes[&v.scope].relai))?;
+                network::tap(v, scope_relai)?;
+                networks.insert(v.id.clone(), v.clone());
+                Ok(())
+            })?;
             checkpoint!("vm.booted");
             let mut io = None;
             if state.is_none() && !v.uefi {
@@ -1031,21 +1056,21 @@ impl Server {
                         .any(|x| x.id != v.id && x.running && x.uid == v.uid),
                     "duplicate VMM identity"
                 );
-                let scope_relai = c.scopes[&v.scope].policy();
-                if scope_relai != restricted.as_deref() {
-                    network::configure([(&*v, scope_relai)])?;
-                } else {
-                    network::enable([&*v])?;
-                }
                 c.instances.insert(v.id.clone(), v.clone());
                 Ok(())
             })?;
             Ok(io)
         })();
         if result.is_err() {
-            runtime::stop(v)?;
+            self.stop_runtime(v)?;
         }
         result
+    }
+    fn stop_runtime(&self, v: &Vm) -> Result<()> {
+        let mut networks = self.networks.lock().unwrap();
+        runtime::stop(v)?;
+        networks.remove(&v.id);
+        Ok(())
     }
     fn monitor(&self) -> Result<()> {
         let watches = self.read(|c| {
@@ -1083,7 +1108,7 @@ impl Server {
         }
         // Keep the catalog entry running and the VM locked across the cold
         // boot. A foreground session ends with its guest, so resume detached.
-        runtime::stop(v)?;
+        self.stop_runtime(v)?;
         if let Err(e) = self.start(v, None, true) {
             self.finish_stop(v)?;
             return Err(e.context("guest reboot failed"));
@@ -1091,7 +1116,7 @@ impl Server {
         Ok(())
     }
     fn finish_stop(&self, v: &mut Vm) -> Result<()> {
-        runtime::stop(v)?;
+        self.stop_runtime(v)?;
         v.mark_stopped();
         self.transaction(|c| {
             c.instances.insert(v.id.clone(), v.clone());
@@ -1160,12 +1185,16 @@ pub fn serve(addresses: Vec<std::net::SocketAddr>) -> Result<()> {
     }
     db.instances.retain(|_, v| !v.pending);
     // A crash can separate a network change from its catalog commit.
-    network::configure(
-        db.instances
-            .values()
-            .filter(|v| v.running)
-            .map(|v| (v, db.scopes[&v.scope].policy())),
-    )?;
+    for (name, scope) in &db.scopes {
+        if scope.relai {
+            network::publish_scope(name, &scope.relai_config)?;
+        }
+    }
+    let mut networks = BTreeMap::new();
+    for v in db.instances.values().filter(|v| v.running) {
+        network::configure(v, db.scopes[&v.scope].relai)?;
+        networks.insert(v.id.clone(), v.clone());
+    }
     // Make recovered removals durable before collecting abandoned disks.
     if changed {
         store.commit(db)?.finish()?;
@@ -1181,11 +1210,16 @@ pub fn serve(addresses: Vec<std::net::SocketAddr>) -> Result<()> {
         }
     }
     let server = Arc::new(Server {
+        networks: Mutex::new(networks),
         db: Mutex::new(store),
         busy: Mutex::default(),
         changed: Condvar::new(),
     });
     fs::create_dir_all(sockets())?;
+    fs::write(
+        sockets().join("relai-check.toml"),
+        r#"policies = ["/dev/stdin"]"#,
+    )?;
     let _ = fs::remove_file(sockets().join("local"));
     listeners.push((listener("api", None)?.into(), false));
     if let Ok(uid) = env::var("PASIV_LOCAL_UID") {

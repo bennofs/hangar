@@ -480,11 +480,14 @@ check_relai_policy() (
   host=$!
   for address in 192.0.2.9 192.0.2.10; do
     eventually curl --noproxy '*' -fs "http://$address:8091/" -o /dev/null
-    printf '[[rules]]\nprotocol="tcp"\nhost="%s"\nport=8091\n' "$address" >>"$tmp/allow"
+    printf '[[rules]]\nmode="pass"\nprotocol="tcp"\nhost="%s"\nport=8091\n' "$address" >>"$tmp/allow"
   done
+  # Relai resolves rule names before reporting readiness.
+  printf '[[rules]]\nmode="pass"\nprotocol="tls"\nhost="example.org"\nport=443\n' >>"$tmp/allow"
   fetch() { p exec "$vm" busybox wget -T 2 -O - "http://$1:8091/"; }
   p inspect "$vm" | jq -e '(.online | not) and .relai_config == ""' >/dev/null
   deny fetch 192.0.2.10
+  p network "$vm" online
   key=$(p key create)
   deny env PASIV_TOKEN="$key" "$bin" network scope relai --config "$tmp/allow"
   PASIV_TOKEN="$key" p network "$vm" relai --config "$tmp/allow"
@@ -494,13 +497,47 @@ check_relai_policy() (
   deny p network "$vm" relai --config "$tmp/bad"
   echo '[[rules]]' >"$tmp/bad"
   deny p network scope relai --config "$tmp/bad"
+  sed '/mode=/d' "$tmp/allow" >"$tmp/bad"
+  deny p network "$vm" relai --config "$tmp/bad"
   p network scope relai
+  sleep .3
   deny fetch 192.0.2.10
+  sed 's/mode="pass"/mode="hook"\nhook_token="test-provider"/' "$tmp/allow" >"$tmp/hook"
+  p network "$vm" relai --config "$tmp/hook"
+  sleep .3
+  local iface
+  iface=pv$(p inspect "$vm" | jq -r '.id[:12]')
+  test ! -e "/run/netns/ps${iface:2}"
+  eventually ip netns exec "$iface" python3 -c '
+import socket, sys
+with socket.create_connection((sys.argv[1], 1094), timeout=2) as s:
+    s.sendall(bytes.fromhex("08675265c1708253869839ee6754d92f") + b"CLAIM test-provider\n")
+    assert s.recv(3, socket.MSG_WAITALL) == b"OK\n"
+' "$(p inspect "$vm" | jq -r '.addresses[1]')"
+  deny fetch 192.0.2.10
+  p network "$vm" relai --config "$tmp/allow"
   p network "$vm" online
+  sleep .3
   deny fetch 192.0.2.10
+  # Both running services must see one file, including after atomic replacement.
+  scope_file() {
+    local id pid
+    id=$(p inspect "$1" | jq -er .id)
+    pid=$(systemctl show -p MainPID --value "pasiv-relai-pv${id:0:12}.service")
+    echo "/proc/$pid/cwd/scope/policy.toml"
+  }
+  local first second
+  first=$(scope_file "$vm")
+  second=$(scope_file original-cloud-hypervisor)
+  test "$first" -ef "$second"
+  cmp /dev/null "$first"
   p network scope relai --config "$tmp/allow"
+  test "$first" -ef "$second"
+  cmp "$tmp/allow" "$second"
+  sleep .3
+  eventually fetch 192.0.2.10 | grep -qx allowed
   p network "$vm" relai
-  fetch 192.0.2.10 | grep -qx allowed
+  eventually fetch 192.0.2.10 | grep -qx allowed
   p network "$vm" relai --config /dev/null
   sleep .3
   deny fetch 192.0.2.10
@@ -518,10 +555,13 @@ check_relai() {
     routes=$(p exec "$original" busybox ip "$family" route show)
     grep '^default' <<<"$routes"
   done
-  # An online VM can reach its router under a scope policy.
+  if [[ $backend == firecracker ]]; then
+    printf 'GET / HTTP/1.0\r\n\r\n' | p tunnel "$original" 8080 --stdio | grep tunnel-ok
+  fi
+  # Relai answers neighbor discovery, but an empty scope denies ICMP echo.
   local gw6
   gw6=$(p inspect "$original" | jq -r '.addresses[3]')
-  p exec "$original" busybox ping -6 -c 1 -W 1 "$gw6"
+  deny p exec "$original" busybox ping -6 -c 1 -W 1 "$gw6"
   p exec "$original" busybox ip -6 neigh show | grep -F "$gw6 " | grep 'lladdr'
   printf 'stream' | p exec "$original" cat | grep -qx stream
   status=0

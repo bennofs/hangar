@@ -43,8 +43,9 @@ source with Nix. No prebuilt binaries.
 - VMs have dual-stack networking behind the host firewall. Relai is the
   default and starts with no outbound grants. Online is opt-in. VM settings
   survive restarts and restores. Only human members may set scope policy.
-  Traffic passes through the VM policy and then the scope policy. Neither
-  VM mode can bypass the scope policy. TCP and UDP tunnels work through
+  One Relai instance checks the VM policy before the scope policy. Direct
+  connections require every enabled policy to pass. Hooks skip remaining
+  policies and require a claimed provider. TCP and UDP tunnels work through
   the private injection socket even when Relai denies all outbound traffic.
 
 ## Behavior

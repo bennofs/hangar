@@ -293,13 +293,17 @@ pub fn trim_stopped(v: &Vm) -> Result<()> {
         max: 512,
         ..Vm::default()
     };
-    let result =
-        boot(&mut maintenance, None, None).and_then(|_| guest(&maintenance, Guest::TrimDisk));
+    let result = boot(&mut maintenance, None, |v| network::tap(v, false))
+        .and_then(|_| guest(&maintenance, Guest::TrimDisk));
     // The guest unmounts before acknowledging. Always clean up on failure too.
     stop(&maintenance)?;
     result.map(|_| ())
 }
-pub fn boot(v: &mut Vm, state: Option<&Path>, restricted: Option<&str>) -> Result<()> {
+pub fn boot(
+    v: &mut Vm,
+    state: Option<&Path>,
+    attach: impl FnOnce(&Vm) -> Result<()>,
+) -> Result<()> {
     ensure!(pid(v)? == 0, "already running");
     let jail = v.dir().join("jail");
     if jail.exists() {
@@ -424,7 +428,7 @@ pub fn boot(v: &mut Vm, state: Option<&Path>, restricted: Option<&str>) -> Resul
     if v.windows {
         tpm::verify(v)?;
     }
-    network::tap(v, restricted)?;
+    attach(v)?;
     if state.is_some() {
         let mounts = fs::read_to_string(format!("/proc/{}/mountinfo", pid(v)?))?;
         ensure!(

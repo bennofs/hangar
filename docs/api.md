@@ -48,7 +48,7 @@ MiB, disk sizes in bytes, commands as arrays of strings and network mode as
 
 Run requests accept `online: true`, `relai: true` or a `relai_config` TOML string that selects Relai. Online conflicts with either Relai option. Without an override, runs inherit the saved setting or default to Relai with an empty policy.
 
-For network updates, send `{"mode":"Relai","config":"..."}` with the full TOML policy as a string. An empty string clears grants. Omitting `config` retains the saved policy. `{"mode":"Online"}` bypasses only the targeted stage. Only human members may change scope policy. See [network policy](usage.md#network-policy) for the supported fields and ordering.
+For network updates, send `{"mode":"Relai","config":"..."}` with the full TOML policy as a string. An empty string clears grants. Omitting `config` retains the saved policy. `{"mode":"Online"}` bypasses only the targeted policy. Only human members may change scope policy. See [network policy](usage.md#network-policy) for the supported fields and ordering.
 
 For runs and copies, `from` accepts `NAME`, `SCOPE/NAME` or `SCOPE/KIND/NAME`. The scope header selects the destination. Without a source, new VMs use the image named `default` in that scope or in `global`.
 
