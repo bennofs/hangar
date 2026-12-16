@@ -16,6 +16,7 @@ pub fn sample(vm: Option<&Vm>) -> Result<Value> {
         }
     };
     if let Some(v) = vm {
+        let machine = &v.machine;
         let p = runtime::verify(v)?;
         let cg = fs::read_to_string(p.join("cgroup"))?;
         let group = Path::new("/sys/fs/cgroup").join(
@@ -47,43 +48,43 @@ pub fn sample(vm: Option<&Vm>) -> Result<Value> {
                 },
             );
         }
-        if !v.uefi {
+        if !machine.boot.mode.firmware() {
             match runtime::guest(v, Guest::Metrics) {
                 Ok(s) => data["untrusted_guest"] = json!(s),
                 Err(_) => missing.push("untrusted_guest".into()),
             }
         }
-        if v.backend == Backend::CloudHypervisor {
+        if machine.backend == Backend::CloudHypervisor {
             let info = runtime::api(v, "GET", "/api/v1/vm.info", Value::Null)?;
             data["actual_bytes"] = info["memory_actual_size"].clone();
             if data["actual_bytes"].is_null() {
                 missing.push("actual_bytes".into())
             }
         } else {
-            if v.max == v.memory {
-                data["actual_bytes"] = json!(v.memory << 20);
+            if machine.max == machine.memory {
+                data["actual_bytes"] = json!(machine.memory << 20);
             } else {
                 // Firecracker reports only the hotpluggable pool, in MiB.
                 let plugged = runtime::api(v, "GET", "/hotplug/memory", Value::Null)
                     .ok()
                     .and_then(|state| state["plugged_size_mib"].as_u64())
-                    .filter(|size| *size <= v.max - v.memory);
+                    .filter(|size| *size <= machine.max - machine.memory);
                 if let Some(size) = plugged {
-                    data["actual_bytes"] = json!((v.memory + size) << 20);
+                    data["actual_bytes"] = json!((machine.memory + size) << 20);
                 } else {
                     missing.push("actual_bytes".into());
                 }
             }
-            if v.balloon.is_some() {
+            if machine.balloon.is_some() {
                 match runtime::api(v, "GET", "/balloon/statistics", Value::Null) {
                     Ok(stats) => data["balloon"] = stats,
                     Err(_) => missing.push("balloon".into()),
                 }
             }
         }
-        data["bounds_mib"] = json!([v.memory, v.max]);
-        data["target_mib"] = json!(v.target);
-        data["balloon_target_mib"] = json!(v.balloon);
+        data["bounds_mib"] = json!([machine.memory, machine.max]);
+        data["target_mib"] = json!(machine.target);
+        data["balloon_target_mib"] = json!(machine.balloon);
     } else {
         read(
             "memory_kib",

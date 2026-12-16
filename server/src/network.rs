@@ -20,7 +20,7 @@ pub fn tunnel(v: &Vm, scope_relai: bool, port: u16, udp: bool) -> Result<socket2
     use std::os::fd::AsFd;
     let kind = if udp { Type::DGRAM } else { Type::STREAM };
     let ns = File::open(Path::new("/run/netns").join(v.iface()))?;
-    let device = if v.online && !scope_relai {
+    let device = if v.machine.network.direct(scope_relai) {
         "tap0"
     } else {
         "inject0"
@@ -201,7 +201,7 @@ fn apply(ns: Option<&str>, rules: &str) -> Result<()> {
     check_output("nft", &child.wait_with_output()?).context("applying network policy")?;
     write.context("writing nft rules")
 }
-pub fn tap(v: &Vm, scope_relai: bool) -> Result<()> {
+pub fn tap(v: &Vm, scope_relai: bool) -> Result<Link> {
     ip(&[
         "-n",
         &v.iface(),
@@ -212,9 +212,11 @@ pub fn tap(v: &Vm, scope_relai: bool) -> Result<()> {
         "mode",
         "tap",
         "user",
-        &v.uid.to_string(),
+        &v.live.uid.to_string(),
     ])?;
-    configure(v, scope_relai)
+    let link = Link::from(v);
+    link.configure(v, scope_relai)?;
+    Ok(link)
 }
 
 fn advertise(v: &Vm) -> Result<()> {
@@ -332,7 +334,7 @@ fn check(file: &str, text: &str) -> Result<Value> {
 }
 
 pub fn audit(v: &Vm, kind: u8, follow: bool) -> Result<UnixStream> {
-    ensure!(v.running, "VM stopped");
+    ensure!(v.live.running, "VM stopped");
     let mut stream = UnixStream::connect(format!("/run/pasiv-relai-{}/audit.sock", v.iface()))
         .context("Relai is not running")?;
     stream.write_all(&[kind, u8::from(follow)])?;
@@ -373,89 +375,104 @@ pub fn publish_scope(scope: &str, policy: &str) -> Result<()> {
     replace(&dir, "policy.toml", policy)
 }
 
-pub fn configure(v: &Vm, scope_relai: bool) -> Result<()> {
-    let ns = v.iface();
-    let unit = format!("pasiv-relai-{ns}.service");
-    let dhcp = format!("pasiv-dhcp-{}.service", v.id);
-    let [guest, gateway, guest6, gateway6] = addresses(v);
-    let local = |args: &[&str]| ip(&[&["-n", &ns][..], args].concat());
-    // Linux removes the IPv4 default when the last IPv4 address leaves
-    // uplink. Install it after assigning or releasing the guest address.
-    let default_v4 = || {
-        local(&[
-            "-4", "route", "replace", "default", "via", "inet6", "fe80::1", "dev", "uplink",
-        ])
-    };
-    let dir = v.dir().join(&ns);
-    let running = active(&unit)?;
-    if scope_relai || !v.online {
-        fs::create_dir_all(&dir)?;
-        let mut policies = Vec::new();
-        // Relai lists the outermost layer first and evaluates from inside out.
-        if scope_relai {
-            policies.push("../scope/policy.toml");
+// A start can change both policy and firmware before the catalog commits.
+// Identity, scope and slot are stable for the lifetime of the TAP.
+pub struct Link {
+    network: Network,
+    firmware: bool,
+}
+impl From<&Vm> for Link {
+    fn from(v: &Vm) -> Self {
+        Self {
+            network: v.machine.network.clone(),
+            firmware: v.machine.boot.mode.firmware(),
         }
-        if !v.online {
-            replace(&dir, "vm.toml", &v.relai_config)?;
-            policies.push("vm.toml");
-        }
-        replace(&dir, "settings.toml", &v.relai_settings)?;
-        let prefix = prefix(v.slot);
-        let config = format!(
-            "ca_cert = \"/run/credentials/{unit}/ca.crt\"\nca_key = \"/run/credentials/{unit}/ca.key\"\npolicies = {policies:?}\nipv4 = \"{guest}\"\nipv4_prefix_len = {IPV4_PREFIX_LEN}\ngateway = \"{gateway}\"\nipv6 = \"{prefix}\"\ninbound = [1]\naudit_socket = \"audit.sock\"\nsettings = \"settings.toml\"\n{OUTPUTS}"
-        );
-        replace(&dir, "network.toml", &config)?;
-        if running {
-            // Relai polls the integration, settings and policy files.
-            return Ok(());
-        }
-        // Recovery and mode changes can reuse a worker name without a VM
-        // reboot. Also cancel any outstanding automatic restart.
-        if v.uefi {
-            runtime::release_transient_units(&[unit.clone(), dhcp])?;
-        } else {
-            runtime::release_transient_units(std::slice::from_ref(&unit))?;
-        }
-        ip(&[
-            "netns",
-            "exec",
-            &ns,
-            "sysctl",
-            "-qw",
-            "net.ipv4.ip_forward=0",
-            "net.ipv6.conf.all.forwarding=0",
-            "net.ipv6.conf.tap0.disable_ipv6=1",
-        ])?;
-        local(&["addr", "flush", "dev", "tap0"])?;
-        local(&[
-            "link",
-            "set",
-            "tap0",
-            "address",
-            "02:00:00:00:00:04",
-            "master",
-            "br0",
-            "up",
-        ])?;
-        // Relai terminates guest flows and opens new sockets on the uplink.
-        // Use the VM's addresses directly so the host sees the original IPs.
-        local(&["addr", "replace", &format!("{guest}/32"), "dev", "uplink"])?;
-        local(&[
-            "-6",
-            "addr",
-            "replace",
-            &format!("{guest6}/128"),
-            "dev",
-            "uplink",
-            "nodad",
-        ])?;
-        default_v4()?;
-        // Mount the directory even in VM-only mode. Relai can then follow
-        // atomic replacements and later enable the layer without restarting.
-        let scope = scope_dir(&v.scope);
-        fs::create_dir_all(&scope)?;
-        fs::write(dir.join("resolv.conf"), "nameserver 1.1.1.1\n")?;
-        start_unit(Command::new("systemd-run").args([
+    }
+}
+impl Link {
+    pub fn configure(&self, v: &Vm, scope_relai: bool) -> Result<()> {
+        let ns = v.iface();
+        let unit = format!("pasiv-relai-{ns}.service");
+        let dhcp = format!("pasiv-dhcp-{}.service", v.id);
+        let [guest, gateway, guest6, gateway6] = addresses(v);
+        let local = |args: &[&str]| ip(&[&["-n", &ns][..], args].concat());
+        // Linux removes the IPv4 default when the last IPv4 address leaves
+        // uplink. Install it after assigning or releasing the guest address.
+        let default_v4 = || {
+            local(&[
+                "-4", "route", "replace", "default", "via", "inet6", "fe80::1", "dev", "uplink",
+            ])
+        };
+        let dir = v.dir().join(&ns);
+        let running = active(&unit)?;
+        if !self.network.direct(scope_relai) {
+            fs::create_dir_all(&dir)?;
+            let mut policies = Vec::new();
+            // Relai lists the outermost layer first and evaluates from inside out.
+            if scope_relai {
+                policies.push("../scope/policy.toml");
+            }
+            if !self.network.online {
+                replace(&dir, "vm.toml", &self.network.relai_config)?;
+                policies.push("vm.toml");
+            }
+            replace(&dir, "settings.toml", &self.network.relai_settings)?;
+            let prefix = prefix(v.slot);
+            let config = format!(
+                "ca_cert = \"/run/credentials/{unit}/ca.crt\"\nca_key = \"/run/credentials/{unit}/ca.key\"\npolicies = {policies:?}\nipv4 = \"{guest}\"\nipv4_prefix_len = {IPV4_PREFIX_LEN}\ngateway = \"{gateway}\"\nipv6 = \"{prefix}\"\ninbound = [1]\naudit_socket = \"audit.sock\"\nsettings = \"settings.toml\"\n{OUTPUTS}"
+            );
+            replace(&dir, "network.toml", &config)?;
+            if running {
+                // Relai polls the integration, settings and policy files.
+                return Ok(());
+            }
+            // Recovery and mode changes can reuse a worker name without a VM
+            // reboot. Also cancel any outstanding automatic restart.
+            if self.firmware {
+                runtime::release_transient_units(&[unit.clone(), dhcp])?;
+            } else {
+                runtime::release_transient_units(std::slice::from_ref(&unit))?;
+            }
+            ip(&[
+                "netns",
+                "exec",
+                &ns,
+                "sysctl",
+                "-qw",
+                "net.ipv4.ip_forward=0",
+                "net.ipv6.conf.all.forwarding=0",
+                "net.ipv6.conf.tap0.disable_ipv6=1",
+            ])?;
+            local(&["addr", "flush", "dev", "tap0"])?;
+            local(&[
+                "link",
+                "set",
+                "tap0",
+                "address",
+                "02:00:00:00:00:04",
+                "master",
+                "br0",
+                "up",
+            ])?;
+            // Relai terminates guest flows and opens new sockets on the uplink.
+            // Use the VM's addresses directly so the host sees the original IPs.
+            local(&["addr", "replace", &format!("{guest}/32"), "dev", "uplink"])?;
+            local(&[
+                "-6",
+                "addr",
+                "replace",
+                &format!("{guest6}/128"),
+                "dev",
+                "uplink",
+                "nodad",
+            ])?;
+            default_v4()?;
+            // Mount the directory even in VM-only mode. Relai can then follow
+            // atomic replacements and later enable the layer without restarting.
+            let scope = scope_dir(&v.scope);
+            fs::create_dir_all(&scope)?;
+            fs::write(dir.join("resolv.conf"), "nameserver 1.1.1.1\n")?;
+            start_unit(Command::new("systemd-run").args([
             "--collect",
             "--service-type=notify",
             &format!("--unit={unit}"),
@@ -485,58 +502,59 @@ pub fn configure(v: &Vm, scope_relai: bool) -> Result<()> {
             &env::var("PASIV_IP")?,
             &env::var("PASIV_RELAI")?,
         ]), &unit, "starting Relai")?;
-    } else {
-        runtime::release_transient_units(&[unit])?;
-        // Hand the addresses back to the guest before enabling forwarding.
-        local(&["addr", "flush", "dev", "uplink", "scope", "global"])?;
-        default_v4()?;
-        local(&["link", "set", "tap0", "nomaster"])?;
-        local(&["link", "set", "tap0", "address", "02:02:02:02:02:03", "up"])?;
-        ip(&[
-            "netns",
-            "exec",
-            &ns,
-            "sysctl",
-            "-qw",
-            "net.ipv4.ip_forward=1",
-            "net.ipv6.conf.all.forwarding=1",
-            // Send router advertisements from fe80::1, never a MAC-derived address.
-            "net.ipv6.conf.tap0.addr_gen_mode=1",
-            "net.ipv6.conf.tap0.disable_ipv6=0",
-        ])?;
-        local(&[
-            "addr",
-            "replace",
-            &gateway,
-            "peer",
-            &format!("{guest}/32"),
-            "dev",
-            "tap0",
-        ])?;
-        // Keep Relai's advertised DNS address reachable for retained RDNSS leases.
-        let dns6 = std::net::Ipv6Addr::from(subnet(v.slot) + 1);
-        local(&[
-            "-6",
-            "addr",
-            "replace",
-            &format!("{dns6}/64"),
-            "dev",
-            "tap0",
-            "nodad",
-        ])?;
-        local(&[
-            "-6",
-            "addr",
-            "replace",
-            &format!("{gateway6}/64"),
-            "dev",
-            "tap0",
-            "nodad",
-        ])?;
-        if v.uefi && !active(&dhcp)? {
-            runtime::release_transient_units(&[dhcp])?;
-            advertise(v)?;
+        } else {
+            runtime::release_transient_units(&[unit])?;
+            // Hand the addresses back to the guest before enabling forwarding.
+            local(&["addr", "flush", "dev", "uplink", "scope", "global"])?;
+            default_v4()?;
+            local(&["link", "set", "tap0", "nomaster"])?;
+            local(&["link", "set", "tap0", "address", "02:02:02:02:02:03", "up"])?;
+            ip(&[
+                "netns",
+                "exec",
+                &ns,
+                "sysctl",
+                "-qw",
+                "net.ipv4.ip_forward=1",
+                "net.ipv6.conf.all.forwarding=1",
+                // Send router advertisements from fe80::1, never a MAC-derived address.
+                "net.ipv6.conf.tap0.addr_gen_mode=1",
+                "net.ipv6.conf.tap0.disable_ipv6=0",
+            ])?;
+            local(&[
+                "addr",
+                "replace",
+                &gateway,
+                "peer",
+                &format!("{guest}/32"),
+                "dev",
+                "tap0",
+            ])?;
+            // Keep Relai's advertised DNS address reachable for retained RDNSS leases.
+            let dns6 = std::net::Ipv6Addr::from(subnet(v.slot) + 1);
+            local(&[
+                "-6",
+                "addr",
+                "replace",
+                &format!("{dns6}/64"),
+                "dev",
+                "tap0",
+                "nodad",
+            ])?;
+            local(&[
+                "-6",
+                "addr",
+                "replace",
+                &format!("{gateway6}/64"),
+                "dev",
+                "tap0",
+                "nodad",
+            ])?;
+            if self.firmware && !active(&dhcp)? {
+                runtime::release_transient_units(&[dhcp])?;
+                advertise(v)?;
+            }
         }
+        Ok(())
     }
-    Ok(())
 }

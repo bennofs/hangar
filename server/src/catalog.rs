@@ -93,7 +93,7 @@ impl Access {
         if v.frozen {
             self.human()?;
         }
-        ensure!(!v.running, "stop VM first");
+        ensure!(!v.live.running, "stop VM first");
         c.free(id)?;
         c.instances.remove(id);
         Ok(())

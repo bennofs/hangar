@@ -9,7 +9,14 @@ use std::sync::{Arc, Condvar};
 
 enum Source {
     Blank(u64),
-    Clone { id: String, _capture: Option<Stage> },
+    Image(String),
+    Capture(Stage),
+}
+
+enum Change<'a> {
+    Scope(&'a str, Mode, Option<&'a str>),
+    Vm(&'a Vm, Mode, Option<&'a str>),
+    Settings(&'a Vm, &'a str),
 }
 
 const MAX_MIB: u64 = 1 << 20;
@@ -27,27 +34,17 @@ fn default_max(memory: u64) -> Result<u64> {
     Ok(memory + growth / SLOT_MIB * SLOT_MIB)
 }
 
-fn select_network(v: &mut Vm, online: bool, relai: bool, config: &Option<String>) {
-    if online || relai || config.is_some() {
-        v.online = online;
-    }
-    if let Some(config) = config {
-        v.relai_config.clone_from(config);
-    }
-}
-
-fn boot_defaults() -> Result<Vm> {
-    Ok(Vm {
+fn boot_defaults() -> Result<Machine> {
+    Ok(Machine {
         cpus: 1,
         memory: 512,
         target: 512,
         max: default_max(512)?,
-        online: false,
-        ..Vm::default()
+        ..Machine::default()
     })
 }
 
-fn configure_run(v: &mut Vm, op: &Op) -> Result<bool> {
+fn configure_run(v: &mut Vm, op: &Op) -> Result<Start> {
     let Op::Run {
         linux,
         backend,
@@ -75,26 +72,23 @@ fn configure_run(v: &mut Vm, op: &Op) -> Result<bool> {
         !*online || !(*relai || relai_config.is_some()),
         "conflicting network modes"
     );
+    let net = &mut v.machine.network;
     if let Some(policy) = relai_config {
         network::validate(policy)?;
+        net.relai_config.clone_from(policy);
     }
-    ensure!(
-        [*linux, *initrd, *systemd, *uefi || *windows]
-            .into_iter()
-            .filter(|x| *x)
-            .count()
-            <= 1,
-        "conflicting boot modes"
-    );
+    if *online || *relai || relai_config.is_some() {
+        net.online = *online;
+    }
+    let mode = BootMode::requested(*linux, *systemd, *initrd, *uefi, *windows)?;
     if let Some(text) = relai_settings {
         network::settings(text)?;
-        v.relai_settings.clone_from(text);
+        net.relai_settings.clone_from(text);
     }
-    select_network(v, *online, *relai, relai_config);
-    let mode = *linux || *uefi || *windows || *initrd || *systemd;
+
     if v.resume {
         ensure!(
-            !mode
+            mode.is_none()
                 && backend.is_none()
                 && cpus.is_none()
                 && memory.is_none()
@@ -104,107 +98,113 @@ fn configure_run(v: &mut Vm, op: &Op) -> Result<bool> {
                 && command.is_empty(),
             "use --fresh to change settings when resuming execution"
         );
-        return Ok(true);
+        return Ok(Start::Restore(v.dir().join("state")));
     }
-    let firmware = *uefi || *windows;
-    let switching = mode && (v.uefi != firmware || v.initrd != *initrd || v.windows != *windows);
-    // Explicit initrd and Linux boots discard the saved workload even when
-    // the image already uses that mode. An ordinary restart keeps it.
-    if switching || (mode && v.job.init != *systemd) || *linux || *initrd {
-        v.uefi = firmware;
-        v.windows = *windows;
-        v.initrd = *initrd;
-        v.job = Job {
-            init: *systemd,
-            ..Job::default()
+    let m = &mut v.machine;
+    let boot = &mut m.boot;
+    let previous = boot.mode;
+    if let Some(mode) = mode
+        && (mode != previous || matches!(mode, BootMode::Linux | BootMode::Initrd))
+    {
+        *boot = Boot {
+            mode,
+            ..Boot::default()
         };
     }
+    let switching = boot.mode.machine_defaults() != previous.machine_defaults();
     if switching {
-        if v.uefi {
-            v.backend = Backend::CloudHypervisor;
-            v.balloon = None;
+        if boot.mode.firmware() {
+            m.backend = Backend::CloudHypervisor;
+            m.balloon = None;
         }
-        if v.windows {
-            v.cpus = 2;
-            v.memory = 4096;
+        if boot.mode == BootMode::Windows {
+            m.cpus = 2;
+            m.memory = 4096;
         }
-        if v.initrd {
-            v.memory = 2048;
+        if boot.mode == BootMode::Initrd {
+            m.memory = 2048;
         }
     }
     if let Some(b) = backend {
-        v.backend = *b;
+        m.backend = *b;
     }
     if let Some(c) = cpus {
-        v.cpus = *c;
+        m.cpus = *c;
     }
-    if let Some(m) = memory {
-        v.memory = *m;
+    if let Some(size) = memory {
+        m.memory = *size;
     }
     if memory.is_some() || switching {
-        v.target = v.memory;
-        v.max = if v.uefi {
-            v.memory
+        m.target = m.memory;
+        m.max = if boot.mode.firmware() {
+            m.memory
         } else {
-            default_max(v.memory)?
+            default_max(m.memory)?
         };
-        if v.balloon.is_some() {
-            v.balloon = Some(0);
+        if m.balloon.is_some() {
+            m.balloon = Some(0);
         }
     }
-    if let Some(m) = max_memory {
-        v.max = *m;
-        v.target = v.target.min(v.max);
+    if let Some(size) = max_memory {
+        m.max = *size;
+        m.target = m.target.min(m.max);
     }
     if let Some(enabled) = balloon {
-        v.balloon = enabled.then_some(0);
+        m.balloon = enabled.then_some(0);
     }
     // systemd boots detached and has no main terminal. An explicit TTY
     // request on a later run selects the disk's normal workload again.
-    if v.job.init && !*systemd && *tty == Some(true) {
-        v.job = Job::default();
+    if boot.mode == BootMode::Systemd
+        && mode.is_none()
+        && (*tty == Some(true) || !command.is_empty())
+    {
+        *boot = Boot::default();
     }
-    v.job.tty = !v.job.init && tty.unwrap_or(v.job.tty);
+    boot.tty = boot.mode != BootMode::Systemd && tty.unwrap_or(boot.tty);
     if !command.is_empty() {
-        ensure!(!*systemd, "systemd does not accept a workload");
-        v.job.args = command.clone();
-        v.job.init = false;
-    } else if v.initrd && (!*detach || v.job.tty) && v.job.args.is_empty() {
-        v.job.args = vec!["/bin/sh".into()];
+        ensure!(
+            boot.mode != BootMode::Systemd,
+            "systemd does not accept a workload"
+        );
+        boot.args = command.clone();
+    } else if boot.mode == BootMode::Initrd && (!*detach || boot.tty) && boot.args.is_empty() {
+        boot.args = vec!["/bin/sh".into()];
     }
     ensure!(
-        v.balloon.is_none_or(|amount| amount < v.target),
+        m.balloon.is_none_or(|amount| amount < m.target),
         "target must exceed balloon inflation"
     );
     ensure!(
-        !v.windows || cfg!(target_arch = "x86_64"),
+        boot.mode != BootMode::Windows || cfg!(target_arch = "x86_64"),
         "--windows requires an x86-64 host"
     );
     ensure!(
-        (128..=MAX_MIB).contains(&v.memory)
-            && (v.memory..=MAX_MIB).contains(&v.max)
-            && (1..=128).contains(&v.cpus),
+        (128..=MAX_MIB).contains(&m.memory)
+            && (m.memory..=MAX_MIB).contains(&m.max)
+            && (1..=128).contains(&m.cpus),
         "invalid machine size"
     );
     ensure!(
-        (v.max - v.memory).is_multiple_of(SLOT_MIB),
+        (m.max - m.memory).is_multiple_of(SLOT_MIB),
         "max-memory minus memory must be a multiple of {SLOT_MIB} MiB"
     );
-    if v.uefi {
+    if boot.mode.firmware() {
         ensure!(
-            v.fs.is_none() && v.backend == Backend::CloudHypervisor,
+            v.fs.is_none() && m.backend == Backend::CloudHypervisor,
             "UEFI requires a raw image and Cloud Hypervisor"
         );
         ensure!(
-            !v.job.init && !v.job.tty && v.job.args.is_empty(),
+            !boot.tty && boot.args.is_empty(),
             "UEFI does not support --systemd, a terminal or a workload"
         );
         ensure!(
-            v.balloon.is_none() && v.max == v.memory,
+            m.balloon.is_none() && m.max == m.memory,
             "UEFI requires fixed memory"
         );
     }
-    Ok(*detach || v.job.init || v.uefi)
+    Ok(Start::Cold {
+        detach: *detach || boot.mode == BootMode::Systemd || boot.mode.firmware(),
+    })
 }
 
 struct Export {
@@ -285,7 +285,7 @@ struct Server {
     ca_cert: hyper::body::Bytes,
     // A TAP can exist before its VM is published or disappear during reboot.
     // Serialize attachment and removal with policy updates, before locking db.
-    networks: Mutex<BTreeMap<String, Vm>>,
+    networks: Mutex<BTreeMap<String, network::Link>>,
     db: Mutex<Store>,
     busy: Mutex<BTreeSet<String>>,
     changed: Condvar,
@@ -308,6 +308,23 @@ impl Server {
         }
         b.extend(ids.iter().cloned());
         Lease(self, ids)
+    }
+    // A unit name or UID can be reused. Keep the lease through the action
+    // and match the original pidfd watch, even after a concurrent reboot.
+    fn with_boot(
+        &self,
+        id: &str,
+        watch: &Arc<runtime::Watch>,
+        action: impl FnOnce(&mut Vm) -> Result<()>,
+    ) -> Result<()> {
+        let _guard = self.lock(vec![id.to_owned()]);
+        if let Some(mut v) = self.read(|c| Ok(c.instances.get(id).cloned()))?
+            && v.live.running
+            && v.live.watch.as_ref().is_some_and(|w| Arc::ptr_eq(w, watch))
+        {
+            action(&mut v)?;
+        }
+        Ok(())
     }
     fn transaction<T>(&self, f: impl FnOnce(&mut Catalog) -> Result<T>) -> Result<T> {
         let (value, published) = self.publish(f)?;
@@ -425,17 +442,21 @@ fn image_info(i: &Vm) -> Value {
     json!({
         "kind":"image","state":"frozen", "id":i.id, "name":i.name, "digest":i.digest,
         "scope":i.scope, "public":i.scope == "global", "raw":i.fs.is_none(), "fs":i.fs,
-        "memory_snapshot":i.resume, "memory":i.memory, "cpus":i.cpus
+        "memory_snapshot":i.resume, "memory":i.machine.memory, "cpus":i.machine.cpus
     })
 }
 fn inspect(v: &Vm, c: &Catalog) -> Result<Value> {
     let mut val = if v.frozen {
         let mut info = image_info(v);
+        let m = &v.machine;
+        let boot = &m.boot;
         info["restore"] = json!({
-            "backend":v.backend, "cpus":v.cpus, "memory":v.memory,
-            "max_memory":v.max, "initrd":v.initrd, "uefi":v.uefi,
-            "online":v.online, "relai_config":v.relai_config, "relai_settings":v.relai_settings, "windows":v.windows, "systemd":v.job.init,
-            "balloon":v.balloon, "tty":v.job.tty, "command":v.job.args
+            "backend":m.backend, "cpus":m.cpus, "memory":m.memory, "max_memory":m.max,
+            "initrd":boot.mode == BootMode::Initrd, "uefi":boot.mode.firmware(),
+            "windows":boot.mode == BootMode::Windows, "systemd":boot.mode == BootMode::Systemd,
+            "online":m.network.online, "relai_config":m.network.relai_config,
+            "relai_settings":m.network.relai_settings, "balloon":m.balloon,
+            "tty":boot.tty, "command":boot.args
         });
         info
     } else {
@@ -443,14 +464,15 @@ fn inspect(v: &Vm, c: &Catalog) -> Result<Value> {
         info["kind"] = json!("vm");
         info["state"] = json!(v.state());
         let mut addresses = json!(network::addresses(v));
-        if v.uefi {
+        if v.machine.boot.mode.firmware() {
             // The guest chooses its own SLAAC interface identifier.
             addresses[2] = Value::Null;
         }
         info["addresses"] = addresses;
         info["ipv6_prefix"] = json!(network::prefix(v.slot));
         info["scope_relai"] = json!(c.scopes[&v.scope].relai);
-        info["effective_online"] = json!(v.running && v.online && !c.scopes[&v.scope].relai);
+        info["effective_online"] =
+            json!(v.live.running && v.machine.network.direct(c.scopes[&v.scope].relai));
         info
     };
     let disk = v.dir().join("disk").metadata()?;
@@ -504,7 +526,7 @@ impl Server {
                     ensure!(scope != "global" && a.can_read(c, scope), DENIED);
                     Ok(())
                 })?;
-                self.connectivity(scope, None, *mode, config.as_deref(), None)?
+                self.connectivity(Change::Scope(scope, *mode, config.as_deref()))?
             }
             Op::Key(KeyOp::List) => self.read(|c| a.keys(c))?,
             Op::Key(_) | Op::Scope { .. } => self.transaction(|c| a.manage(c, &q.op))?,
@@ -513,16 +535,16 @@ impl Server {
                 items.extend(
                     c.instances
                         .values()
-                        .filter(|v| v.scope == *sid && (!v.pending || v.cleanup_required))
+                        .filter(|v| v.scope == *sid && (!v.pending || v.live.cleanup_required))
                         .map(|v| {
                             if v.frozen {
                                 return image_info(v);
                             }
                             json!({
                                 "kind":"vm", "scope":v.scope, "state":v.state(),
-                                "memory":v.memory, "cpus":v.cpus,
-                                "name":v.name, "id":v.id, "running":v.running, "trash":v.trash,
-                                "backend":v.backend, "memory_snapshot":v.resume
+                                "memory":v.machine.memory, "cpus":v.machine.cpus,
+                                "name":v.name, "id":v.id, "running":v.live.running, "trash":v.trash,
+                                "backend":v.machine.backend, "memory_snapshot":v.resume
                             })
                         }),
                 );
@@ -537,52 +559,57 @@ impl Server {
         };
         Ok(Reply::Json(value))
     }
-    fn connectivity(
-        &self,
-        scope: &str,
-        id: Option<&str>,
-        mode: Mode,
-        config: Option<&str>,
-        overrides: Option<&str>,
-    ) -> Result<Value> {
-        if let Some(policy) = config {
+    fn connectivity(&self, change: Change<'_>) -> Result<Value> {
+        if let Change::Scope(_, mode, Some(policy)) | Change::Vm(_, mode, Some(policy)) = change {
             ensure!(mode == Mode::Relai, "config requires Relai");
             network::validate(policy)?;
         }
         let mut networks = self.networks.lock().unwrap();
         let mut current = self.db.lock().unwrap();
         let mut next = current.current.clone();
-        let online = mode == Mode::Online;
-        if let Some(id) = id {
-            let v = next.instances.get_mut(id).context(DENIED)?;
-            v.online = online;
-            if let Some(settings) = overrides {
-                v.relai_settings = settings.into();
+        let (scope, id, reply) = match change {
+            Change::Scope(scope, mode, config) => {
+                let s = next.scopes.get_mut(scope).context(DENIED)?;
+                s.relai = mode == Mode::Relai;
+                if let Some(policy) = config {
+                    s.relai_config = policy.into();
+                }
+                (scope, None, json!({"relai":s.relai}))
             }
-            if let Some(policy) = config {
-                v.relai_config = policy.into();
+            Change::Vm(v, mode, config) => {
+                let vm = next.instances.get_mut(&v.id).context(DENIED)?;
+                let net = &mut vm.machine.network;
+                net.online = mode == Mode::Online;
+                if let Some(policy) = config {
+                    net.relai_config = policy.into();
+                }
+                (v.scope.as_str(), Some(&v.id), json!({"relai":!net.online}))
             }
-        } else {
-            let s = next.scopes.get_mut(scope).context(DENIED)?;
-            s.relai = !online;
-            if let Some(policy) = config {
-                s.relai_config = policy.into();
+            Change::Settings(v, settings) => {
+                let vm = next.instances.get_mut(&v.id).context(DENIED)?;
+                vm.machine.network.relai_settings = settings.into();
+                (v.scope.as_str(), Some(&v.id), Value::Null)
             }
-        }
+        };
         let mode_changed = current.current.scopes[scope].relai != next.scopes[scope].relai;
         let apply = |c: &Catalog| {
             let settings = &c.scopes[scope];
             if let Some(id) = id {
                 let v = &c.instances[id];
-                if networks.contains_key(id) && (overrides.is_none() || !v.online || settings.relai)
+                if networks.contains_key(id)
+                    && !(matches!(change, Change::Settings(..))
+                        && v.machine.network.direct(settings.relai))
                 {
-                    network::configure(v, settings.relai)?;
+                    network::Link::from(v).configure(v, settings.relai)?;
                 }
             } else {
                 network::publish_scope(scope, &settings.relai_config)?;
                 if mode_changed {
-                    for v in networks.values().filter(|v| v.scope == scope) {
-                        network::configure(v, settings.relai)?;
+                    for (id, link) in networks.iter() {
+                        let v = &c.instances[id];
+                        if v.scope == scope {
+                            link.configure(v, settings.relai)?;
+                        }
                     }
                 }
             }
@@ -593,7 +620,7 @@ impl Server {
                 if let Some(id) = id
                     && let Some(link) = networks.get_mut(id)
                 {
-                    link.clone_from(&current.current.instances[id]);
+                    *link = network::Link::from(&current.current.instances[id]);
                 }
                 published.finish()?;
             }
@@ -603,7 +630,7 @@ impl Server {
                 return Err(e);
             }
         }
-        Ok(json!({"relai":!online}))
+        Ok(reply)
     }
     fn launch(&self, session: Session, op: &Op, a: &Access) -> Result<Reply> {
         ensure!(a.scope != "global", "global is reserved for images");
@@ -634,19 +661,19 @@ impl Server {
             v.check_cleanup()?;
             // The exit monitor polls once a second. Reap an already exited
             // boot under the same lease before accepting an explicit restart.
-            if let Some(watch) = &v.watch
+            if let Some(watch) = &v.live.watch
                 && watch.wait_exit(Duration::ZERO)?
             {
                 self.guest_exit(&mut v)?;
             }
-            ensure!(!v.running, "already running");
+            ensure!(!v.live.running, "already running");
             ensure!(
                 from.is_none() && blank.is_none() && !*fresh,
                 "cannot replace an existing VM's disk"
             );
-            let detached = configure_run(&mut v, op)?;
+            let start = configure_run(&mut v, op)?;
             self.read(|c| c.free(&id))?;
-            let stream = self.start(&mut v, None, detached)?;
+            let stream = self.start(&mut v, start)?;
             drop(guard);
             return self.run_session(v, stream, session);
         }
@@ -666,37 +693,31 @@ impl Server {
                 *initrd && from.is_none() && valid_size(*size),
                 "blank disks require --initrd and a valid size without --from"
             );
-            (Source::Blank(*size), boot_defaults()?)
+            (
+                Source::Blank(*size),
+                Vm {
+                    machine: boot_defaults()?,
+                    ..Vm::default()
+                },
+            )
         } else {
             let original = self.read(|c| Ok(a.source(c, from.as_deref())?.clone()))?;
             if original.frozen {
-                (
-                    Source::Clone {
-                        id: original.id.clone(),
-                        _capture: None,
-                    },
-                    original,
-                )
+                (Source::Image(original.id.clone()), original)
             } else {
                 let _guard = self.lock(vec![original.id.clone()]);
                 let v = self.read(|c| c.instances.get(&original.id).cloned().context(DENIED))?;
                 let (stage, saved) = self.snapshot(v, n, *fresh)?;
-                (
-                    Source::Clone {
-                        id: stage.id(),
-                        _capture: Some(stage),
-                    },
-                    saved,
-                )
+                (Source::Capture(stage), saved)
             }
         };
         v.name = n.into();
         v.scope = a.scope.clone();
         v.frozen = false;
         v.resume &= !*fresh;
-        let detached = configure_run(&mut v, op)?;
+        let start = configure_run(&mut v, op)?;
         v.fs = None;
-        self.create(v, source, detached, session)
+        self.create(v, source, start, session)
     }
     fn vm_op(&self, session: Session, q: Request, a: Access) -> Result<Reply> {
         let sid = &a.scope;
@@ -740,7 +761,7 @@ impl Server {
         if !matches!(q.op, Op::Kill { .. } | Op::Stop { .. }) {
             v.check_cleanup()?;
         }
-        if v.uefi
+        if v.machine.boot.mode.firmware()
             && matches!(
                 q.op,
                 Op::Attach { .. } | Op::Exec { .. } | Op::Resize { .. }
@@ -750,9 +771,9 @@ impl Server {
         }
         let value = match &q.op {
             Op::Disk(DiskOp::Trim { .. }) => {
-                if v.running {
+                if v.live.running {
                     ensure!(
-                        !v.initrd && !v.uefi,
+                        v.machine.boot.mode != BootMode::Initrd && !v.machine.boot.mode.firmware(),
                         "stop the VM before trimming a UEFI or initrd disk"
                     );
                     runtime::verify(&v)?;
@@ -768,8 +789,8 @@ impl Server {
                 self.read(|c| inspect(&v, c))?
             }
             Op::Metrics { .. } => metrics::sample(Some(&v))?,
-            Op::Stop { timeout, .. } if v.running => {
-                let watch = v.watch.as_ref().context("missing VMM watch")?;
+            Op::Stop { timeout, .. } if v.live.running => {
+                let watch = v.live.watch.as_ref().context("missing VMM watch")?;
                 let request = runtime::request_poweroff(&v, watch);
                 // An exit racing the request is already a successful stop.
                 if let Err(e) = &request
@@ -784,14 +805,7 @@ impl Server {
                     watch.wait_exit(Duration::from_secs(timeout.get().into()))?,
                     "shutdown timed out. Use pasiv kill for immediate poweroff"
                 );
-                let _guard = self.lock(vec![id.clone()]);
-                // The monitor or a concurrent kill may already have cleaned up
-                // this VM. Never touch a subsequent boot with the same ID.
-                if let Some(mut live) = self.read(|c| Ok(c.instances.get(&id).cloned()))?
-                    && live.watch.as_ref().is_some_and(|w| Arc::ptr_eq(w, watch))
-                {
-                    self.finish_stop(&mut live)?;
-                }
+                self.with_boot(&id, watch, |v| self.finish_stop(v))?;
                 Value::Null
             }
             Op::Kill { .. } | Op::Stop { .. } => {
@@ -801,7 +815,7 @@ impl Server {
             Op::Tunnel {
                 port, udp, stdio, ..
             } => {
-                ensure!(v.running, "VM stopped");
+                ensure!(v.live.running, "VM stopped");
                 let scope_relai = self.read(|c| Ok(c.scopes[&v.scope].relai))?;
                 let socket = network::tunnel(&v, scope_relai, port.get(), *udp)?;
                 drop(guard);
@@ -819,7 +833,7 @@ impl Server {
                 return Ok(Reply::Done);
             }
             Op::Attach { resume, .. } => {
-                ensure!(v.running, "VM stopped");
+                ensure!(v.live.running, "VM stopped");
                 if let Some(target) = resume {
                     ensure!(
                         target.vm == v.id && target.boot == v.boot_id,
@@ -850,7 +864,7 @@ impl Server {
                 return self.run_session(v, Some(stream.into_inner()), session);
             }
             Op::Exec { command, tty, .. } => {
-                ensure!(v.running, "VM stopped");
+                ensure!(v.live.running, "VM stopped");
                 runtime::verify(&v)?;
                 let job = Job {
                     args: command.clone(),
@@ -875,7 +889,10 @@ impl Server {
                 let donor = a.vm(c, donor)?;
                 ensure!(v.scope == *sid && donor.scope == *sid, DENIED);
                 ensure!(
-                    !donor.running && !v.running && v.id != donor.id && v.attached.is_none(),
+                    !donor.live.running
+                        && !v.live.running
+                        && v.id != donor.id
+                        && v.attached.is_none(),
                     "attachment requires distinct stopped VMs"
                 );
                 c.free(&donor.id)?;
@@ -884,18 +901,17 @@ impl Server {
             })?,
             Op::Disk(DiskOp::Detach { .. }) => self.transaction(|c| {
                 ensure!(v.scope == *sid, DENIED);
-                ensure!(!v.running, "stop VM first");
+                ensure!(!v.live.running, "stop VM first");
                 c.instances.get_mut(&id).unwrap().attached = None;
                 Ok(Value::Null)
             })?,
             Op::Network { mode, config, .. } => {
-                self.connectivity(&v.scope, Some(&id), *mode, config.as_deref(), None)?
+                self.connectivity(Change::Vm(&v, *mode, config.as_deref()))?
             }
-            Op::Relai(RelaiOp::Get { .. }) => network::settings(&v.relai_settings)?,
+            Op::Relai(RelaiOp::Get { .. }) => network::settings(&v.machine.network.relai_settings)?,
             Op::Relai(RelaiOp::Set { settings, .. }) => {
                 let info = network::settings(settings)?;
-                let mode = if v.online { Mode::Online } else { Mode::Relai };
-                self.connectivity(&v.scope, Some(&id), mode, None, Some(settings))?;
+                self.connectivity(Change::Settings(&v, settings))?;
                 info
             }
             Op::Relai(RelaiOp::Usage { .. }) => {
@@ -910,20 +926,20 @@ impl Server {
                 return Ok(Reply::Audit(stream, pcap));
             }
             Op::Resize { mib, balloon, .. } => {
-                ensure!(v.running, "VM stopped");
+                ensure!(v.live.running, "VM stopped");
                 runtime::verify(&v)?;
                 // A cold boot still needs to reapply a saved non-boot target.
                 // Only deduplicate requests against a verified live VM here.
-                if !balloon && v.max > v.memory && v.target == *mib {
+                if !balloon && v.machine.max > v.machine.memory && v.machine.target == *mib {
                     return Ok(Reply::Json(Value::Null));
                 }
                 runtime::resize(&v, *mib, *balloon)?;
                 let result = self.publish(|c| {
                     let v = c.instances.get_mut(&id).unwrap();
                     if *balloon {
-                        v.balloon = Some(*mib)
+                        v.machine.balloon = Some(*mib)
                     } else {
-                        v.target = *mib
+                        v.machine.target = *mib
                     }
                     Ok(())
                 });
@@ -932,9 +948,9 @@ impl Server {
                     Err(e) => {
                         // The VMM accepted the change but storage rejected it.
                         let old = if *balloon {
-                            v.balloon.context("balloon disabled")?
+                            v.machine.balloon.context("balloon disabled")?
                         } else {
-                            v.target
+                            v.machine.target
                         };
                         runtime::resize(&v, old, *balloon)
                             .with_context(|| format!("resize rollback failed after {e:#}"))?;
@@ -957,7 +973,7 @@ impl Server {
             } => {
                 let n = n.strip_prefix("image/").unwrap_or(n);
                 name(n)?;
-                let running = v.running;
+                let running = v.live.running;
                 let frozen = v.frozen;
                 let (mut d, mut v) = self.snapshot(v, n, *fresh)?;
                 v.scope = if *public {
@@ -989,16 +1005,10 @@ impl Server {
                 // Imported disks should never inherit the temporary builder's settings.
                 if let Some(args) = import_command {
                     ensure!(!running && *fresh, "import requires a stopped disk");
-                    v = Vm {
-                        id: v.id,
-                        name: v.name,
-                        scope: v.scope,
-                        job: Job {
-                            args: args.clone(),
-                            ..Job::default()
-                        },
-                        ..boot_defaults()?
-                    };
+                    v.machine = boot_defaults()?;
+                    v.machine.boot.args = args.clone();
+                    v.digest.clear();
+                    v.fs = None;
                 }
                 if !frozen || digest.is_some() {
                     v.digest = digest.clone().unwrap_or_default();
@@ -1029,10 +1039,10 @@ impl Server {
         Ok(Reply::Json(value))
     }
     // Caller holds the source VM lease.
-    fn snapshot(&self, mut v: Vm, n: &str, fresh: bool) -> Result<(Stage, Vm)> {
+    fn snapshot(&self, v: Vm, n: &str, fresh: bool) -> Result<(Stage, Vm)> {
         let d = Stage::new()?;
-        let memory = (v.resume || v.running && !v.uefi) && !fresh;
-        if v.running {
+        let memory = (v.resume || v.live.running && !v.machine.boot.mode.firmware()) && !fresh;
+        if v.live.running {
             runtime::snapshot(&v, &d.0, memory).context("capturing VM snapshot")?;
         } else {
             ensure!(v.attached.is_none(), "detach secondary disk before copying");
@@ -1049,13 +1059,19 @@ impl Server {
                 File::open(state)?.sync_all()?;
             }
         }
-        v.id = d.id();
-        v.name = n.into();
-        v.resume = memory;
-        v.mark_stopped();
-        Ok((d, v))
+        let saved = Vm {
+            id: d.id(),
+            name: n.into(),
+            scope: v.scope,
+            digest: v.digest,
+            fs: v.fs,
+            machine: v.machine,
+            resume: memory,
+            ..Vm::default()
+        };
+        Ok((d, saved))
     }
-    fn create(&self, mut v: Vm, source: Source, detach: bool, session: Session) -> Result<Reply> {
+    fn create(&self, mut v: Vm, source: Source, start: Start, session: Session) -> Result<Reply> {
         name(&v.name)?;
         let mut d = Stage::new()?;
         v.id = d.id();
@@ -1063,18 +1079,21 @@ impl Server {
         let guard = self.lock(vec![v.id.clone()]);
         let disk = d.0.join("disk");
         // Keep the source locked until its disk is cloned and any RAM restored.
-        let state_guard = match &source {
+        let lease = match &source {
             Source::Blank(size) => {
                 let file = File::create_new(&disk).context("creating blank VM disk")?;
                 file.set_len(*size).context("setting disk capacity")?;
                 file.sync_all()?;
                 None
             }
-            Source::Clone { id, .. } => {
-                let src = root().join(id);
+            Source::Image(id) => {
                 let lease = self.lock(vec![id.clone()]);
-                runtime::clone_file(&src.join("disk"), &disk, 0o600)?;
-                v.resume.then(|| (lease, src.join("state")))
+                runtime::clone_file(&root().join(id).join("disk"), &disk, 0o600)?;
+                matches!(start, Start::Restore(_)).then_some(lease)
+            }
+            Source::Capture(stage) => {
+                runtime::clone_file(&stage.0.join("disk"), &disk, 0o600)?;
+                None
             }
         };
         File::open(&d.0)?.sync_all()?;
@@ -1093,17 +1112,13 @@ impl Server {
         let start = || {
             published.finish()?;
             checkpoint!("vm.pending");
-            self.start(
-                &mut v,
-                state_guard.as_ref().map(|(_, path)| path.as_path()),
-                detach,
-            )
+            self.start(&mut v, start)
         };
         let stream = match start() {
             Ok(x) => x,
             Err(e) => {
                 // A failed teardown can leave a VMM using this disk and slot.
-                if self.read(|c| Ok(c.instances[&v.id].cleanup_required))? {
+                if self.read(|c| Ok(c.instances[&v.id].live.cleanup_required))? {
                     return Err(e);
                 }
                 let ((), removed) = self.publish(|c| {
@@ -1114,42 +1129,36 @@ impl Server {
                 return Err(e);
             }
         };
-        drop(state_guard);
+        drop(lease);
         drop(source);
         drop(guard);
         self.run_session(v, stream, session)
     }
     fn run_session(&self, v: Vm, stream: Option<UnixStream>, session: Session) -> Result<Reply> {
         if let Some(io) = stream {
-            let frame = if v.job.tty {
+            let frame = if v.machine.boot.tty {
                 terminal(&v, None)
             } else {
                 Frame::Attached(false)
             };
             relay(session, io, Some(frame), |end| {
-                let _guard = self.lock(vec![v.id.clone()]);
-                if let Some(mut live) = self.read(|c| Ok(c.instances.get(&v.id).cloned()))?
-                    && live.running
-                    && live
-                        .watch
-                        .as_ref()
-                        .zip(v.watch.as_ref())
-                        .is_some_and(|(a, b)| Arc::ptr_eq(a, b))
-                    && !live.detached
-                    && !live.watch.as_ref().is_some_and(|w| w.powering_off())
-                {
+                let watch = v.live.watch.as_ref().context("missing VMM watch")?;
+                self.with_boot(&v.id, watch, |current| {
+                    if current.detached || watch.powering_off() {
+                        return Ok(());
+                    }
                     if matches!(end, Some(Frame::Exit(_) | Frame::ShellExit(_))) {
-                        live.trash = matches!(end, Some(Frame::ShellExit(_)));
-                        let _ = runtime::guest(&live, Guest::Sync);
-                        self.guest_exit(&mut live)?;
+                        current.trash = matches!(end, Some(Frame::ShellExit(_)));
+                        let _ = runtime::guest(current, Guest::Sync);
+                        self.guest_exit(current)?;
                     } else {
                         self.transaction(|c| {
                             c.instances.get_mut(&v.id).unwrap().detached = true;
                             Ok(())
                         })?;
                     }
-                }
-                Ok(())
+                    Ok(())
+                })
             })?;
             Ok(Reply::Done)
         } else if session.is_some() {
@@ -1163,28 +1172,33 @@ impl Server {
             Ok(Reply::Json(json!(v.id)))
         }
     }
-    fn start(&self, v: &mut Vm, state: Option<&Path>, detach: bool) -> Result<Option<UnixStream>> {
+    fn start(&self, v: &mut Vm, start: Start) -> Result<Option<UnixStream>> {
         let result = (|| {
             v.boot_id = random(16)?;
-            v.detached = detach;
+            v.detached = !matches!(start, Start::Cold { detach: false });
             v.trash = false;
-            runtime::boot(v, state, |v| {
+            runtime::boot(v, &start, |v| {
                 let mut networks = self.networks.lock().unwrap();
                 let scope_relai = self.read(|c| Ok(c.scopes[&v.scope].relai))?;
-                network::tap(v, scope_relai).context("configuring VM networking")?;
-                networks.insert(v.id.clone(), v.clone());
+                let link = network::tap(v, scope_relai).context("configuring VM networking")?;
+                networks.insert(v.id.clone(), link);
                 Ok(())
             })?;
             checkpoint!("vm.booted");
             let mut io = None;
-            if state.is_none() && !v.uefi {
-                if v.job.init {
+            if let Start::Cold { detach } = start
+                && !v.machine.boot.mode.firmware()
+            {
+                if v.machine.boot.mode == BootMode::Systemd {
                     runtime::guest(v, Guest::Systemd).context("checking guest systemd")?;
                 } else if detach {
-                    runtime::guest(v, Guest::Launch(v.job.clone()))
+                    runtime::guest(v, Guest::Launch(v.machine.boot.job()))
                         .context("launching detached workload")?;
                 } else {
-                    io = Some(runtime::stream(v, &Guest::Foreground(v.job.clone()))?)
+                    io = Some(runtime::stream(
+                        v,
+                        &Guest::Foreground(v.machine.boot.job()),
+                    )?)
                 }
             }
             checkpoint!("vm.workload.started");
@@ -1194,7 +1208,7 @@ impl Server {
                 ensure!(
                     !c.instances
                         .values()
-                        .any(|x| x.id != v.id && x.running && x.uid == v.uid),
+                        .any(|x| x.id != v.id && x.live.running && x.live.uid == v.live.uid),
                     "duplicate VMM identity"
                 );
                 c.instances.insert(v.id.clone(), v.clone());
@@ -1206,24 +1220,24 @@ impl Server {
             eprintln!(
                 "pasivd: VM={} backend={} cpus={} memory_mib={} startup: {}",
                 v.id,
-                v.backend.exe(),
-                v.cpus,
-                v.memory,
+                v.machine.backend.exe(),
+                v.machine.cpus,
+                v.machine.memory,
                 diagnostic(e)
             );
             self.stop_runtime(v)
                 .with_context(|| format!("cleanup failed after startup error: {e:#}"))?;
         }
-        result.with_context(|| format!("starting {} VM {}", v.backend.exe(), v.id))
+        result.with_context(|| format!("starting {} VM {}", v.machine.backend.exe(), v.id))
     }
     fn stop_runtime(&self, v: &Vm) -> Result<()> {
         let mut networks = self.networks.lock().unwrap();
         if let Err(e) = runtime::stop(v) {
             let mut db = self.db.lock().unwrap();
             if let Some(entry) = db.current.instances.get_mut(&v.id)
-                && !entry.running
+                && !entry.live.running
             {
-                entry.cleanup_required = true;
+                entry.live.cleanup_required = true;
             }
             return Err(e.context(format!(
                 "VM {} cleanup incomplete. Retry pasiv kill {}",
@@ -1237,7 +1251,7 @@ impl Server {
         let watches = self.read(|c| {
             Ok(c.instances
                 .values()
-                .filter_map(|v| Some((v.id.clone(), v.watch.clone()?)))
+                .filter_map(|v| Some((v.id.clone(), v.live.watch.clone()?)))
                 .collect::<Vec<_>>())
         })?;
         let mut fds: Vec<_> = watches
@@ -1251,12 +1265,7 @@ impl Server {
             if fd.revents().is_empty() {
                 continue;
             }
-            let _guard = self.lock(vec![id.clone()]);
-            // A concurrent stop/start can reuse both the unit name and UID.
-            if let Some(mut v) = self.read(|c| Ok(c.instances.get(id).cloned()))?
-                && v.watch.as_ref().is_some_and(|f| Arc::ptr_eq(f, watch))
-                && let Err(e) = self.guest_exit(&mut v)
-            {
+            if let Err(e) = self.with_boot(id, watch, |v| self.guest_exit(v)) {
                 // Retry next pass without blocking cleanup of other exits.
                 result = Err(e.context(format!("cleaning up {id}")));
             }
@@ -1264,13 +1273,13 @@ impl Server {
         result
     }
     fn guest_exit(&self, v: &mut Vm) -> Result<()> {
-        if !v.watch.as_ref().is_some_and(|w| w.reboot_requested()) {
+        if !v.live.watch.as_ref().is_some_and(|w| w.reboot_requested()) {
             return self.finish_stop(v);
         }
         // Keep the catalog entry running and the VM locked across the cold
         // boot. A foreground session ends with its guest, so resume detached.
         self.stop_runtime(v)?;
-        if let Err(e) = self.start(v, None, true) {
+        if let Err(e) = self.start(v, Start::Cold { detach: true }) {
             self.finish_stop(v)?;
             return Err(e.context("guest reboot failed"));
         }
@@ -1278,7 +1287,7 @@ impl Server {
     }
     fn finish_stop(&self, v: &mut Vm) -> Result<()> {
         self.stop_runtime(v)?;
-        v.mark_stopped();
+        v.live = Runtime::default();
         v.pending = false;
         self.transaction(|c| {
             c.instances.insert(v.id.clone(), v.clone());
@@ -1345,9 +1354,9 @@ pub fn serve(addresses: Vec<std::net::SocketAddr>) -> Result<()> {
     let mut changed = false;
     let mut identities = BTreeSet::new();
     for v in db.instances.values_mut().filter(|v| !v.frozen) {
-        if v.running && (v.detached || v.job.tty) && !v.pending {
+        if v.live.running && (v.detached || v.machine.boot.tty) && !v.pending {
             match runtime::recover(v) {
-                Ok(()) if identities.insert(v.uid) => {
+                Ok(()) if identities.insert(v.live.uid) => {
                     checkpoint!("recovery.reconnected");
                     continue;
                 }
@@ -1359,21 +1368,22 @@ pub fn serve(addresses: Vec<std::net::SocketAddr>) -> Result<()> {
         if let Err(e) = runtime::stop(v) {
             // A broken resource belonging to a stopped VM must not prevent
             // recovery of unrelated sessions. Keep its disk and slot reserved.
-            if v.running {
+            if v.live.running {
                 if runtime::pid(v)? != 0 {
                     return Err(e.context(format!("stopping unrecovered VM {}", v.id)));
                 }
-                v.mark_stopped();
+                v.live = Runtime::default();
                 changed = true;
             }
             eprintln!("pasivd: VM={} cleanup required: {}", v.id, diagnostic(&e));
-            v.cleanup_required = true;
+            v.live.cleanup_required = true;
             continue;
         }
-        changed |= v.running || v.uid != 0 || v.pending;
-        v.mark_stopped();
+        changed |= v.live.running || v.live.uid != 0 || v.pending;
+        v.live = Runtime::default();
     }
-    db.instances.retain(|_, v| !v.pending || v.cleanup_required);
+    db.instances
+        .retain(|_, v| !v.pending || v.live.cleanup_required);
     // A crash can separate a network change from its catalog commit.
     for (name, scope) in &db.scopes {
         if scope.relai {
@@ -1381,9 +1391,10 @@ pub fn serve(addresses: Vec<std::net::SocketAddr>) -> Result<()> {
         }
     }
     let mut networks = BTreeMap::new();
-    for v in db.instances.values().filter(|v| v.running) {
-        network::configure(v, db.scopes[&v.scope].relai)?;
-        networks.insert(v.id.clone(), v.clone());
+    for v in db.instances.values().filter(|v| v.live.running) {
+        let link = network::Link::from(v);
+        link.configure(v, db.scopes[&v.scope].relai)?;
+        networks.insert(v.id.clone(), link);
     }
     checkpoint!("recovery.reconciled");
     // Make recovered removals durable before collecting abandoned disks.
@@ -1479,4 +1490,56 @@ fn reject(s: &Socket, error: &dyn std::fmt::Display) {
     let _ = s.shutdown(std::net::Shutdown::Read);
     let _ = std::io::copy(&mut &*s, &mut std::io::sink());
     http::unavailable(s, error);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn boot_modes_keep_flat_catalog_and_inspect_fields() -> Result<()> {
+        for (mode, initrd, systemd, uefi, windows) in [
+            (BootMode::Linux, false, false, false, false),
+            (BootMode::Initrd, true, false, false, false),
+            (BootMode::Systemd, false, true, false, false),
+            (BootMode::Uefi, false, false, true, false),
+            (BootMode::Windows, false, false, true, true),
+        ] {
+            let mut v = Vm::default();
+            v.machine.boot.mode = mode;
+            v.live.running = true;
+            v.machine.network.online = true;
+            let saved = json!(v);
+            assert_eq!(saved["job"]["init"], systemd);
+            assert_eq!(saved["initrd"], initrd);
+            assert_eq!(saved["uefi"], uefi);
+            assert_eq!(saved["windows"], windows);
+            assert_eq!(saved["running"], true);
+            assert_eq!(saved["online"], true);
+            let restored: Vm = serde_json::from_value(saved)?;
+            assert_eq!(restored.machine.boot.mode, mode);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn linux_workload_changes_preserve_hardware_and_resume_requires_fresh() -> Result<()> {
+        let mut v = Vm {
+            machine: boot_defaults()?,
+            ..Vm::default()
+        };
+        v.machine.max = 768;
+        v.machine.target = 640;
+        v.machine.boot.args.push("custom".into());
+        let systemd = serde_json::from_value(json!({"kind":"Run","name":"vm","systemd":true}))?;
+        let linux = serde_json::from_value(json!({"kind":"Run","name":"vm","linux":true}))?;
+        for op in [&systemd, &linux] {
+            configure_run(&mut v, op)?;
+            assert_eq!((v.machine.max, v.machine.target), (768, 640));
+            assert!(v.machine.boot.args.is_empty());
+        }
+        v.resume = true;
+        assert!(configure_run(&mut v, &linux).is_err());
+        Ok(())
+    }
 }

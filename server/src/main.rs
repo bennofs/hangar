@@ -96,44 +96,159 @@ struct Vm {
     name: String,
     scope: String,
     digest: String,
-    job: Job,
-    uefi: bool,
-    windows: bool,
-    initrd: bool,
+    #[serde(flatten)]
+    machine: Machine,
+    #[serde(flatten)]
+    live: Runtime,
+    slot: u32,
+    pending: bool,
+    detached: bool,
+    #[serde(default)]
+    boot_id: String,
+    #[serde(default)]
+    trash: bool,
+    attached: Option<String>,
+    resume: bool,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+struct Runtime {
+    uid: u32,
+    running: bool,
+    #[serde(skip)]
+    watch: Option<std::sync::Arc<runtime::Watch>>,
+    // Recomputed during recovery. Reserve the disk until teardown succeeds.
+    #[serde(skip)]
+    cleanup_required: bool,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+struct Machine {
+    #[serde(flatten)]
+    boot: Boot,
     backend: Backend,
     cpus: u16,
     memory: u64,
     max: u64,
     target: u64,
     balloon: Option<u64>,
+    #[serde(flatten)]
+    network: Network,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+struct Network {
     online: bool,
     #[serde(default)]
     relai_config: String,
     #[serde(default)]
     relai_settings: String,
-    slot: u32,
-    uid: u32,
-    pending: bool,
-    // Derived afresh on every broker start. Keep the disk reserved until
-    // the broker has verified that the previous runtime is gone.
-    #[serde(skip)]
-    cleanup_required: bool,
-    detached: bool,
-    #[serde(default)]
-    boot_id: String,
-    #[serde(default)]
-    trash: bool,
-    running: bool,
-    #[serde(skip)]
-    watch: Option<std::sync::Arc<runtime::Watch>>,
-    attached: Option<String>,
-    resume: bool,
 }
+
+impl Network {
+    fn direct(&self, scope_relai: bool) -> bool {
+        self.online && !scope_relai
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+enum BootMode {
+    #[default]
+    Linux,
+    Systemd,
+    Initrd,
+    Uefi,
+    Windows,
+}
+impl BootMode {
+    fn requested(
+        linux: bool,
+        systemd: bool,
+        initrd: bool,
+        uefi: bool,
+        windows: bool,
+    ) -> Result<Option<Self>> {
+        let mut selected = [
+            linux.then_some(Self::Linux),
+            systemd.then_some(Self::Systemd),
+            initrd.then_some(Self::Initrd),
+            (uefi && !windows).then_some(Self::Uefi),
+            windows.then_some(Self::Windows),
+        ]
+        .into_iter()
+        .flatten();
+        let mode = selected.next();
+        ensure!(selected.next().is_none(), "conflicting boot modes");
+        Ok(mode)
+    }
+    // Linux and systemd use the same hardware defaults.
+    fn machine_defaults(self) -> Self {
+        match self {
+            Self::Systemd => Self::Linux,
+            other => other,
+        }
+    }
+    fn firmware(self) -> bool {
+        matches!(self, Self::Uefi | Self::Windows)
+    }
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(try_from = "SavedBoot", into = "SavedBoot")]
+struct Boot {
+    mode: BootMode,
+    tty: bool,
+    args: Vec<String>,
+}
+impl Boot {
+    fn job(&self) -> Job {
+        Job {
+            init: self.mode == BootMode::Systemd,
+            tty: self.tty,
+            args: self.args.clone(),
+        }
+    }
+}
+
+// Catalog and inspect retain the original flat flags and guest job shape.
+#[derive(Serialize, Deserialize)]
+struct SavedBoot {
+    job: Job,
+    uefi: bool,
+    windows: bool,
+    initrd: bool,
+}
+impl TryFrom<SavedBoot> for Boot {
+    type Error = anyhow::Error;
+    fn try_from(b: SavedBoot) -> Result<Self> {
+        Ok(Self {
+            mode: BootMode::requested(false, b.job.init, b.initrd, b.uefi, b.windows)?
+                .unwrap_or_default(),
+            args: b.job.args,
+            tty: b.job.tty,
+        })
+    }
+}
+impl From<Boot> for SavedBoot {
+    fn from(b: Boot) -> Self {
+        Self {
+            job: b.job(),
+            uefi: b.mode.firmware(),
+            windows: b.mode == BootMode::Windows,
+            initrd: b.mode == BootMode::Initrd,
+        }
+    }
+}
+enum Start {
+    Cold { detach: bool },
+    Restore(PathBuf),
+}
+
 impl Vm {
     fn state(&self) -> &'static str {
-        if self.cleanup_required {
+        if self.live.cleanup_required {
             "cleanup-required"
-        } else if self.running {
+        } else if self.live.running {
             "running"
         } else {
             "stopped"
@@ -142,18 +257,11 @@ impl Vm {
 
     fn check_cleanup(&self) -> Result<()> {
         ensure!(
-            !self.cleanup_required,
+            !self.live.cleanup_required,
             "VM cleanup incomplete. Retry pasiv kill {}",
             self.id
         );
         Ok(())
-    }
-
-    fn mark_stopped(&mut self) {
-        self.cleanup_required = false;
-        self.running = false;
-        self.watch = None;
-        self.uid = 0;
     }
 
     fn dir(&self) -> PathBuf {
