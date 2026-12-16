@@ -1,7 +1,7 @@
 //! Local recursive server fixtures keep TTL and retry tests independent of host DNS.
 use super::*;
 use crate::{
-    policy::{Config, Policy, Shared},
+    policy::{Config, Policy, Shared, VerifiedPair},
     wire,
 };
 use simple_dns::{ResourceRecord, rdata::CNAME};
@@ -41,10 +41,13 @@ fn address(name: &'static str, ip: &str, ttl: u32) -> ResourceRecord<'static> {
     ResourceRecord::new(Name::new(name).unwrap(), CLASS::IN, ttl, data)
 }
 fn respond(socket: &UdpSocket, kind: TYPE, answers: Vec<ResourceRecord<'static>>) {
+    respond_for(socket, HOST, kind, answers)
+}
+fn respond_for(socket: &UdpSocket, host: &str, kind: TYPE, answers: Vec<ResourceRecord<'static>>) {
     let mut buf = [0; 512];
     let (n, peer) = socket.recv_from(&mut buf).unwrap();
     let q = Packet::parse(&buf[..n]).unwrap();
-    assert_eq!(q.questions[0].qname, Name::new(HOST).unwrap());
+    assert_eq!(q.questions[0].qname, Name::new(host).unwrap());
     assert_eq!(q.questions[0].qtype, QTYPE::TYPE(kind));
     assert!(q.has_flags(PacketFlag::RECURSION_DESIRED));
     let mut reply = q.into_reply();
@@ -92,7 +95,6 @@ fn ttl_rotation_and_reverification() {
             TYPE::A,
             vec![address(HOST, IP, 5), address(HOST, "192.0.2.20", 0)],
         );
-        respond(&s, TYPE::A, vec![address(HOST, "192.0.2.20", 1)]);
         respond(&s, TYPE::A, vec![address(HOST, IP, 86400)]);
         respond(&s, TYPE::A, vec![]);
     });
@@ -104,28 +106,47 @@ fn ttl_rotation_and_reverification() {
     assert_eq!(answer.id(), 1234);
     assert_eq!(answer.answers.len(), 1);
     assert_eq!(answer.answers[0].ttl, 7200);
-    let until = p.lock().unwrap().pairs[&key];
+    let until = p.lock().unwrap().pairs[&key].trusted_until;
     assert!(until >= start + Duration::from_secs(7200));
+    p.lock().unwrap().pairs.get_mut(&key).unwrap().fresh_until =
+        Instant::now() + Duration::from_secs(31);
     let bytes = wire::dns(&p, &request(TYPE::A), true).unwrap();
+    let answer = Packet::parse(&bytes).unwrap();
+    assert_eq!(answer.answers.len(), 1);
+    assert!((29..=31).contains(&answer.answers[0].ttl));
+
+    p.lock().unwrap().pairs.get_mut(&key).unwrap().fresh_until = Instant::now();
+    let bytes = wire::dns(&p, &request(TYPE::A), false).unwrap();
     let answer = Packet::parse(&bytes).unwrap();
     assert_eq!(answer.answers[0].ttl, 5);
     assert_eq!(answer.answers[1].ttl, 0);
-    Policy::resolve(&p, HOST, TYPE::A).unwrap();
+    let cached = Policy::resolve(&p, HOST, TYPE::A).unwrap();
+    assert_eq!(cached.len(), 1);
+    assert_eq!(cached[0].ip, key.1);
+    assert!(cached[0].ttl <= 5);
+    Policy::expire(&p);
     let generation = {
         let mut state = p.lock().unwrap();
         assert_eq!(state.pairs.len(), 2);
-        assert_eq!(state.pairs[&key], until);
-        assert!(state.pairs[&other] >= start + Duration::from_secs(3600));
-        state.pairs.insert(key.clone(), Instant::now());
+        assert!(state.pairs[&key].fresh_until <= Instant::now() + Duration::from_secs(5));
+        assert!(state.pairs[&other].fresh_until <= Instant::now());
+        assert_eq!(state.pairs[&key].trusted_until, until);
+        assert!(state.pairs[&other].trusted_until >= start + Duration::from_secs(3600));
+        assert!(state.known(0, HOST, other.1));
+        state
+            .pairs
+            .values_mut()
+            .for_each(|pair| *pair = VerifiedPair::expired());
         state.generation
     };
     Policy::expire(&p);
     {
         let mut state = p.lock().unwrap();
-        assert_eq!(state.generation, generation);
-        assert!(state.pairs[&key] >= start + Duration::from_secs(86400));
+        assert_eq!(state.generation, generation + 1);
+        assert!(!state.pairs.contains_key(&other));
+        assert!(state.pairs[&key].fresh_until >= start + Duration::from_secs(86400));
         for t in state.pairs.values_mut() {
-            *t = Instant::now()
+            *t = VerifiedPair::expired()
         }
     }
     Policy::expire(&p);
@@ -134,6 +155,51 @@ fn ttl_rotation_and_reverification() {
     assert_eq!(state.generation, generation + 2);
     responder.join().unwrap()
 }
+#[test]
+fn client_sees_only_final_addresses_across_cname_queries() {
+    let s = socket();
+    let p = policy(vec![s.local_addr().unwrap()]);
+    let worker = thread::spawn(move || {
+        let alias = |name, target, ttl| {
+            ResourceRecord::new(
+                Name::new(name).unwrap(),
+                CLASS::IN,
+                ttl,
+                RData::CNAME(CNAME(Name::new(target).unwrap())),
+            )
+        };
+        respond(&s, TYPE::A, vec![alias(HOST, "alias.test", 15)]);
+        respond_for(
+            &s,
+            "alias.test",
+            TYPE::A,
+            vec![
+                alias("alias.test", "cdn.test", 30),
+                address("cdn.test", IP, 60),
+            ],
+        );
+    });
+    let bytes = wire::dns(&p, &request(TYPE::A), false).unwrap();
+    worker.join().unwrap();
+    let reply = Packet::parse(&bytes).unwrap();
+    assert_eq!(reply.answers.len(), 1);
+    assert_eq!(reply.answers[0], address(HOST, IP, 15));
+    assert_eq!(reply.answers[0].ttl, 15);
+    p.lock().unwrap().servers = Arc::new(|_| panic!("unexpected upstream DNS request"));
+    let cached = Policy::resolve(&p, HOST, TYPE::A).unwrap();
+    assert_eq!(cached.len(), 1);
+    assert_eq!(cached[0].ip, IP.parse::<IpAddr>().unwrap());
+    assert!(cached[0].ttl <= 15);
+    assert_eq!(p.lock().unwrap().dns_usage(), 1);
+    for target in ["alias.test", "cdn.test"] {
+        assert_eq!(Policy::resolve(&p, target, TYPE::A), Err(RCODE::Refused));
+    }
+    let bytes = wire::dns(&p, &request(TYPE::CNAME), false).unwrap();
+    let reply = Packet::parse(&bytes).unwrap();
+    assert_eq!(reply.rcode(), RCODE::NoError);
+    assert!(reply.answers.is_empty());
+}
+
 #[test]
 fn verified_authority_follows_only_its_alias() {
     let s = socket();
@@ -158,9 +224,14 @@ fn verified_authority_follows_only_its_alias() {
     let addr = "[2001:db8::1]:443".parse().unwrap();
     Policy::verify(&p, HOST, addr).unwrap();
     worker.join().unwrap();
+    p.lock().unwrap().servers = Arc::new(|_| panic!("unexpected upstream DNS request"));
+    let cached = Policy::resolve(&p, HOST, TYPE::AAAA).unwrap();
+    assert_eq!(cached.len(), 1);
+    assert_eq!(cached[0].ip, addr.ip());
+    assert!(cached[0].ttl <= 5000);
     let state = p.lock().unwrap();
     assert_eq!(state.pairs.len(), 1);
-    let until = state.pairs[&(HOST.into(), "2001:db8::1".parse().unwrap())];
+    let until = state.pairs[&(HOST.into(), "2001:db8::1".parse().unwrap())].fresh_until;
     assert!(
         until >= start + Duration::from_secs(5000)
             && until <= Instant::now() + Duration::from_secs(5000)
@@ -234,7 +305,7 @@ fn late_expiry_failure_cannot_remove_a_fresh_pair() {
         .lock()
         .unwrap()
         .pairs
-        .insert(key.clone(), Instant::now());
+        .insert(key.clone(), VerifiedPair::expired());
     let worker = shared.clone();
     let expiry = thread::spawn(move || Policy::expire(&worker));
     let mut buf = [0; 512];
@@ -252,7 +323,7 @@ fn late_expiry_failure_cannot_remove_a_fresh_pair() {
     expiry.join().unwrap();
     let state = shared.lock().unwrap();
     assert_eq!(state.generation, 0);
-    assert!(state.pairs[&key] > Instant::now() + Duration::from_secs(7100));
+    assert!(state.pairs[&key].trusted_until > Instant::now() + Duration::from_secs(7100));
 }
 
 #[test]
@@ -310,12 +381,20 @@ port=22
     }
     Policy::refresh_rules(&p);
     worker.join().unwrap();
+    p.lock().unwrap().servers = Arc::new(|_| panic!("unexpected upstream DNS request"));
+    let cached = Policy::resolve(&p, HOST, TYPE::A).unwrap();
+    assert_eq!(cached.len(), 2);
+    assert!(cached.iter().any(|a| a.ip == old && a.ttl <= 30));
+    assert!(
+        cached
+            .iter()
+            .any(|a| a.ip == "192.0.2.11".parse::<IpAddr>().unwrap() && a.ttl <= 60)
+    );
     {
         let mut state = p.lock().unwrap();
         assert!(state.known(0, HOST, old));
         assert!(state.known(0, HOST, "192.0.2.11".parse().unwrap()));
         state.reload(config("'192.0.2.99'")).unwrap();
-        state.servers = Arc::new(|_| panic!("unexpected upstream DNS request"));
     }
     Policy::refresh_rules(&p);
     let mut state = p.lock().unwrap();
@@ -369,7 +448,7 @@ fn global_expiry_preserves_an_identical_inner_static_grant() {
     {
         let mut s = p.lock().unwrap();
         assert!(s.known(0, HOST, ip));
-        *s.pairs.get_mut(&(HOST.into(), ip)).unwrap() = Instant::now();
+        *s.pairs.get_mut(&(HOST.into(), ip)).unwrap() = VerifiedPair::expired();
     }
     Policy::expire(&p);
     worker.join().unwrap();

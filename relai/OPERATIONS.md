@@ -65,6 +65,9 @@ records. Linux uses nameservers from `/etc/resolv.conf`, including local
 stubs. On macOS Relai selects the most specific matching resolver from
 `scutil --dns`, with `/etc/resolv.conf` as a fallback. Queries use exact
 names without search suffixes. Truncated UDP replies are retried over TCP.
+Relai follows up to 16 CNAMEs, querying missing targets itself. Clients
+see only final addresses under the original name. Explicit CNAME queries
+return no records. Following an alias grants no access to its target name.
 Static overrides stay local and have a one-hour TTL.
 
 Before signaling readiness, Relai looks up A and AAAA records for each
@@ -75,11 +78,17 @@ next pass. Nonempty `[dns]` entries supply trusted addresses directly and
 never trigger upstream queries. Empty arrays delegate outward.
 Names listed only in `[dns]` are resolved on demand.
 
-Clients receive the upstream address TTL, capped by the shortest CNAME TTL
-along the chain. For authorization, Relai keeps each verified name/IP pair
-for at least an hour or its TTL, whichever is longer. A shorter subsequent
-answer cannot move the deadline earlier. A background thread waits 250 ms
-between scans and rechecks due pairs by name and address family. The pair
+Relai answers client queries from unexpired verified addresses for the
+requested name and address family, returning each address’s remaining TTL.
+On a miss, Relai looks up and verifies the addresses before replying.
+The latest upstream address TTL, capped by the shortest CNAME TTL along
+the chain, determines how long Relai can serve the cached answer.
+
+For clients that keep using an address without resolving it again, each
+verification authorizes the name/IP pair for at least one hour or its TTL,
+whichever is longer. A shorter subsequent TTL cannot shorten that grant.
+A background thread waits 250 ms between scans and rechecks pairs whose
+authorization is due to expire by name and address family. The pair
 remains authorized during verification. A successful match renews it
 without affecting open flows. A missing address or lookup failure removes
 the pair and advances the generation, triggering flow reauthorization.
