@@ -172,7 +172,9 @@ check_raw() {
 
 check_manager() {
   local manager=manager-$1
-  p run "$manager" --from system --systemd --backend "$1"
+  p run "$manager" -f system --backend "$1" -d --initrd --memory 512
+  p stop "$manager"
+  p run "$manager" --systemd
   p inspect "$manager" | jq -e --argjson n "$size" '.disk_capacity_bytes == $n' >/dev/null
   p exec "$manager" /bin/busybox cat /proc/1/comm | grep -qx systemd
   eventually p exec "$manager" /bin/busybox test -e /run/started
@@ -183,6 +185,9 @@ check_manager() {
   check_guest_reboot "$manager" -f
   eventually p exec "$manager" /bin/busybox test -e /run/started
   check_guest_exit "$manager" /bin/busybox poweroff -f
+  p run "$manager" --linux -d
+  p inspect "$manager" | jq -e '(.job.init or .initrd or .uefi) | not' >/dev/null
+  p stop "$manager"
   p rm "$manager"
 }
 

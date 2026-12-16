@@ -47,6 +47,154 @@ fn boot_defaults() -> Result<Vm> {
     })
 }
 
+fn configure_run(v: &mut Vm, op: &Op) -> Result<bool> {
+    let Op::Run {
+        linux,
+        backend,
+        uefi,
+        windows,
+        initrd,
+        cpus,
+        memory,
+        max_memory,
+        balloon,
+        relai,
+        online,
+        relai_config,
+        systemd,
+        detach,
+        tty,
+        command,
+        ..
+    } = op
+    else {
+        unreachable!()
+    };
+    ensure!(
+        !*online || !(*relai || relai_config.is_some()),
+        "conflicting network modes"
+    );
+    if let Some(policy) = relai_config {
+        network::validate(policy)?;
+    }
+    ensure!(
+        [*linux, *initrd, *systemd, *uefi || *windows]
+            .into_iter()
+            .filter(|x| *x)
+            .count()
+            <= 1,
+        "conflicting boot modes"
+    );
+    select_network(v, *online, *relai, relai_config);
+    let mode = *linux || *uefi || *windows || *initrd || *systemd;
+    if v.resume {
+        ensure!(
+            !mode
+                && backend.is_none()
+                && cpus.is_none()
+                && memory.is_none()
+                && max_memory.is_none()
+                && balloon.is_none()
+                && tty.is_none()
+                && command.is_empty(),
+            "use --fresh to change settings when resuming execution"
+        );
+        return Ok(true);
+    }
+    let firmware = *uefi || *windows;
+    let switching = mode && (v.uefi != firmware || v.initrd != *initrd || v.windows != *windows);
+    if switching || (mode && v.job.init != *systemd) || *linux {
+        v.uefi = firmware;
+        v.windows = *windows;
+        v.initrd = *initrd;
+        v.job = Job {
+            init: *systemd,
+            ..Job::default()
+        };
+    }
+    if switching {
+        if v.uefi {
+            v.backend = Backend::CloudHypervisor;
+            v.balloon = None;
+        }
+        if v.windows {
+            v.cpus = 2;
+            v.memory = 4096;
+        }
+        if v.initrd {
+            v.memory = 2048;
+        }
+    }
+    if let Some(b) = backend {
+        v.backend = *b;
+    }
+    if let Some(c) = cpus {
+        v.cpus = *c;
+    }
+    if let Some(m) = memory {
+        v.memory = *m;
+    }
+    if memory.is_some() || switching {
+        v.target = v.memory;
+        v.max = if v.uefi {
+            v.memory
+        } else {
+            default_max(v.memory)?
+        };
+        if v.balloon.is_some() {
+            v.balloon = Some(0);
+        }
+    }
+    if let Some(m) = max_memory {
+        v.max = *m;
+        v.target = v.target.min(v.max);
+    }
+    if let Some(enabled) = balloon {
+        v.balloon = enabled.then_some(0);
+    }
+    v.job.tty = tty.unwrap_or(v.job.tty);
+    if !command.is_empty() {
+        ensure!(!*systemd, "systemd does not accept a workload");
+        v.job.args = command.clone();
+        v.job.init = false;
+    } else if v.initrd && (!*detach || v.job.tty) && v.job.args.is_empty() {
+        v.job.args = vec!["/bin/sh".into()];
+    }
+    ensure!(
+        v.balloon.is_none_or(|amount| amount < v.target),
+        "target must exceed balloon inflation"
+    );
+    ensure!(
+        !v.windows || cfg!(target_arch = "x86_64"),
+        "--windows requires an x86-64 host"
+    );
+    ensure!(
+        (128..=MAX_MIB).contains(&v.memory)
+            && (v.memory..=MAX_MIB).contains(&v.max)
+            && (1..=128).contains(&v.cpus),
+        "invalid machine size"
+    );
+    ensure!(
+        (v.max - v.memory).is_multiple_of(SLOT_MIB),
+        "max-memory minus memory must be a multiple of {SLOT_MIB} MiB"
+    );
+    if v.uefi {
+        ensure!(
+            v.fs.is_none() && v.backend == Backend::CloudHypervisor,
+            "UEFI requires a raw image and Cloud Hypervisor"
+        );
+        ensure!(
+            !v.job.init && !v.job.tty && v.job.args.is_empty(),
+            "UEFI does not support --systemd, a terminal or a workload"
+        );
+        ensure!(
+            v.balloon.is_none() && v.max == v.memory,
+            "UEFI requires fixed memory"
+        );
+    }
+    Ok(*detach || v.job.init || v.uefi)
+}
+
 struct Export {
     header: ExportHeader,
     disk: File,
@@ -412,42 +560,14 @@ impl Server {
             from,
             fresh,
             blank,
-            backend,
-            uefi,
-            windows,
             initrd,
-            cpus,
-            memory,
-            max_memory,
-            balloon,
-            relai,
-            online,
-            relai_config,
-            systemd,
-            detach,
-            tty,
-            command,
+            ..
         } = op
         else {
             unreachable!()
         };
-        ensure!(
-            !*online || !(*relai || relai_config.is_some()),
-            "conflicting network modes"
-        );
-        if let Some(policy) = relai_config {
-            network::validate(policy)?;
-        }
         let n = n.strip_prefix("vm/").unwrap_or(n);
         ensure!(!(*fresh && blank.is_some()), "conflicting run options");
-        ensure!(
-            [*initrd, *systemd, *uefi || *windows]
-                .into_iter()
-                .filter(|x| *x)
-                .count()
-                <= 1,
-            "conflicting boot modes"
-        );
         ensure!(
             !n.starts_with("image/"),
             "images cannot be started directly; use run NAME --from IMAGE"
@@ -463,23 +583,8 @@ impl Server {
                 from.is_none() && blank.is_none() && !*fresh,
                 "cannot replace an existing VM's disk"
             );
-            ensure!(
-                backend.is_none_or(|b| b == v.backend)
-                    && cpus.is_none_or(|c| c == v.cpus)
-                    && memory.is_none_or(|m| m == v.memory)
-                    && max_memory.is_none_or(|m| m == v.max)
-                    && (!*uefi || v.uefi)
-                    && (!*windows || v.windows)
-                    && (!*initrd || v.initrd)
-                    && (!*systemd || v.job.init)
-                    && (!*balloon || v.balloon.is_some())
-                    && (!*tty || v.job.tty)
-                    && (command.is_empty() || *command == v.job.args),
-                "run options conflict with saved VM settings"
-            );
-            select_network(&mut v, *online, *relai, relai_config);
+            let detached = configure_run(&mut v, op)?;
             self.read(|c| c.free(&id))?;
-            let detached = *detach || v.uefi || v.job.init;
             let stream = self.start(&mut v, None, detached)?;
             drop(guard);
             return self.run_session(v, stream, session);
@@ -524,117 +629,12 @@ impl Server {
                 )
             }
         };
-        let raw = v.fs.is_none();
         v.name = n.into();
         v.scope = a.scope.clone();
         v.frozen = false;
-        v.fs = None;
         v.resume &= !*fresh;
-        select_network(&mut v, *online, *relai, relai_config);
-        let mode = *uefi || *windows || *initrd || *systemd;
-        if v.resume {
-            ensure!(
-                !mode
-                    && backend.is_none()
-                    && cpus.is_none()
-                    && memory.is_none()
-                    && max_memory.is_none()
-                    && !*balloon
-                    && !*tty
-                    && command.is_empty(),
-                "use --fresh to change settings when resuming execution"
-            );
-            return self.create(v, source, true, session);
-        }
-        let firmware = *uefi || *windows;
-        let switching =
-            mode && (v.uefi != firmware || v.initrd != *initrd || v.windows != *windows);
-        if mode {
-            v.uefi = firmware;
-            v.windows = *windows;
-            v.initrd = *initrd;
-            v.job = Job {
-                init: *systemd,
-                ..Job::default()
-            };
-        }
-        if switching {
-            if v.uefi {
-                v.backend = Backend::CloudHypervisor;
-                v.balloon = None;
-            }
-            if v.windows {
-                v.cpus = 2;
-                v.memory = 4096;
-            }
-            if v.initrd {
-                v.memory = 2048;
-            }
-        }
-        if let Some(b) = backend {
-            v.backend = *b;
-        }
-        if let Some(c) = cpus {
-            v.cpus = *c;
-        }
-        if let Some(m) = memory {
-            v.memory = *m;
-        }
-        if memory.is_some() || switching {
-            v.target = v.memory;
-            v.max = if v.uefi {
-                v.memory
-            } else {
-                default_max(v.memory)?
-            };
-            if v.balloon.is_some() {
-                v.balloon = Some(0);
-            }
-        }
-        if let Some(m) = max_memory {
-            v.max = *m;
-            v.target = v.target.min(v.max);
-        }
-        if *balloon {
-            v.balloon = Some(0);
-        }
-        v.job.tty |= *tty;
-        if !command.is_empty() {
-            ensure!(!*systemd, "systemd does not accept a workload");
-            v.job.args = command.clone();
-            v.job.init = false;
-        } else if v.initrd && (!*detach || v.job.tty) && v.job.args.is_empty() {
-            v.job.args = vec!["/bin/sh".into()];
-        }
-        ensure!(
-            !v.windows || cfg!(target_arch = "x86_64"),
-            "--windows requires an x86-64 host"
-        );
-        ensure!(
-            (128..=MAX_MIB).contains(&v.memory)
-                && (v.memory..=MAX_MIB).contains(&v.max)
-                && (1..=128).contains(&v.cpus),
-            "invalid machine size"
-        );
-        ensure!(
-            (v.max - v.memory).is_multiple_of(SLOT_MIB),
-            "max-memory minus memory must be a multiple of {SLOT_MIB} MiB"
-        );
-        if v.uefi {
-            ensure!(
-                raw && v.backend == Backend::CloudHypervisor,
-                "UEFI requires a raw image and Cloud Hypervisor"
-            );
-            ensure!(
-                !v.job.init && !v.job.tty && v.job.args.is_empty(),
-                "UEFI does not support --systemd, a terminal or a workload"
-            );
-            ensure!(
-                v.balloon.is_none() && v.max == v.memory,
-                "UEFI requires fixed memory"
-            );
-        }
-        let detached = *detach || v.job.init || v.uefi;
+        let detached = configure_run(&mut v, op)?;
+        v.fs = None;
         self.create(v, source, detached, session)
     }
     fn vm_op(&self, session: Session, q: Request, a: Access) -> Result<Reply> {

@@ -83,4 +83,7 @@ Run and attach begin with an `Attached` frame whose boolean indicates whether
 the workload uses a PTY. Send `"Detach"` to disconnect and wait for
 `"Detached"`. Output starts at attachment and is never replayed. An `Exit` or
 `ShellExit` frame carries the final status. Both run routes accept `no_create`
-and reuse the saved configuration of a stopped VM.
+and allow boot settings and the command to be changed on a stopped VM.
+Omit `tty` and `balloon` to inherit their saved values or send `false` to
+disable them. Set `linux` to `true` to return to direct Linux boot with the
+disk’s default command. A successful start saves the updated configuration.

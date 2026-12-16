@@ -172,6 +172,7 @@ pub fn run_import(q: Request) -> Result<()> {
         fresh: false,
         blank: Some(size.unwrap_or(1 << 40)),
         initrd: true,
+        linux: false,
         uefi: false,
         windows: false,
         no_create: false,
@@ -179,13 +180,13 @@ pub fn run_import(q: Request) -> Result<()> {
         cpus: Some(1),
         memory: Some(512),
         max_memory: Some(512),
-        balloon: false,
+        balloon: None,
         online,
         relai: false,
         relai_config: None,
         systemd: false,
         detach: true,
-        tty: false,
+        tty: None,
         command: vec![],
     })?;
     builder.vm = id.as_str().context("missing VM ID")?.into();

@@ -103,11 +103,17 @@ p stop d
 p disk detach d
 p run vm/copied -d --from vm/foreground --relai --cpus 2 --balloon -- sleep 3600
 p inspect vm/copied | jq -e '.memory == 256 and .max == 1024 and .cpus == 2 and .online == false and .balloon == 0'
-p cp image/frozen --from vm/copied --fresh
+p cp image/frozen -f vm/copied --fresh
 p stop copied
 p rm vm/copied
 p run copied -d --from image/frozen --memory 384 --max-memory 512 -- sleep 600
 p inspect copied | jq -e '.memory == 384 and .max == 512 and .cpus == 2 and (.online | not) and .balloon == 0 and .job.args == ["sleep","600"]'
+p stop copied
+p run copied -d --backend cloud-hypervisor --cpus 1 --memory 256 --max-memory 384 --balloon=false -- sleep 900
+p inspect copied | jq -e '.backend == "CloudHypervisor" and .cpus == 1 and .memory == 256 and .max == 384 and .target == 256 and .balloon == null and .job.args == ["sleep","900"]'
+p stop copied
+p run copied -d --balloon
+p inspect copied | jq -e '.backend == "CloudHypervisor" and .max == 384 and .balloon == 0 and .job.args == ["sleep","900"]'
 p stop copied
 p rm copied
 p rm frozen

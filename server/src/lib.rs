@@ -62,7 +62,7 @@ pub enum Op {
     #[command(name = "cp")]
     Copy {
         name: String,
-        #[arg(long)]
+        #[arg(short, long)]
         from: String,
         /// Save only the disk and boot settings
         #[arg(long)]
@@ -137,7 +137,7 @@ pub enum Op {
         #[serde(default)]
         no_create: bool,
         /// Copy a VM or image, resuming saved execution when available
-        #[arg(long)]
+        #[arg(short, long)]
         from: Option<String>,
         /// Boot from disk without resuming execution
         #[arg(long, conflicts_with = "blank")]
@@ -158,6 +158,10 @@ pub enum Op {
         #[arg(long, conflicts_with_all = ["uefi", "windows", "systemd"])]
         #[serde(default)]
         initrd: bool,
+        /// Boot the installed Linux workload without systemd, initrd tools or firmware
+        #[arg(long, conflicts_with_all = ["uefi", "windows", "systemd", "initrd"])]
+        #[serde(default)]
+        linux: bool,
         /// Defaults to Firecracker, or Cloud Hypervisor with UEFI
         #[arg(long, value_enum)]
         backend: Option<Backend>,
@@ -170,9 +174,9 @@ pub enum Op {
         /// Maximum RAM in the same units as --memory (defaults to host RAM rounded down)
         #[arg(long, value_parser = memory_mib)]
         max_memory: Option<u64>,
-        #[arg(long)]
-        #[serde(default)]
-        balloon: bool,
+        /// Enable memory ballooning. Use --balloon=false to disable it
+        #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "true")]
+        balloon: Option<bool>,
         /// Use direct firewalled networking instead of Relai
         #[arg(long)]
         #[serde(default)]
@@ -191,10 +195,9 @@ pub enum Op {
         #[arg(short, long)]
         #[serde(default)]
         detach: bool,
-        /// Allocate a persistent terminal (Ctrl-P Ctrl-Q to detach)
-        #[arg(short, long)]
-        #[serde(default)]
-        tty: bool,
+        /// Allocate a terminal (Ctrl-P Ctrl-Q to detach). Use --tty=false to disable it
+        #[arg(short, long, num_args = 0..=1, require_equals = true, default_missing_value = "true")]
+        tty: Option<bool>,
         #[arg(last = true)]
         #[serde(default)]
         command: Vec<String>,

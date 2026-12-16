@@ -30,6 +30,8 @@ Set `PASIV_TOKEN` to an automation key or an OIDC access token. The broker check
 
 ## Instances and scopes
 
+Both `run` and `cp` accept `-f` as shorthand for `--from`.
+
 An image is a frozen VM. It cannot start in place. Use `run NAME --from SOURCE` to create a VM or `cp NAME --from SOURCE` to save a frozen copy. VMs and images in one scope share a namespace. Use names, IDs or the explicit `vm/` and `image/` prefixes.
 
 ```sh
@@ -278,7 +280,13 @@ A disk boot inherits the source settings. Supply options such as `--cpus 2`, `--
 
 `pasiv run NAME` boots a stopped VM with its existing disk, command and machine settings. It attaches by default. Use `-d` to start detached. Systemd and UEFI boots always run detached. A running VM returns an error. Use `pasiv attach NAME` to join its main workload or `pasiv exec NAME -t sh` for a separate shell.
 
-If the name is new, `run` creates the VM unless you pass `--no-create`. New VMs default to Firecracker, one CPU, 512 MiB RAM (2048 MiB with `--initrd`) and the image command. Arguments after `--` replace that command. Use `-t` to allocate a terminal. On restart, omit `--from` and `--blank`. Options that conflict with saved settings fail.
+If the name is new, `run` creates the VM unless you pass `--no-create`. New VMs default to Firecracker, one CPU, 512 MiB RAM (2048 MiB with `--initrd`) and the image command. Arguments after `--` replace that command. Use `-t` to allocate a terminal. On restart, omit `--from`, `--blank` and `--fresh`. The VM keeps its disk.
+
+To change a stopped VM, pass the new settings to `run`. For example, `pasiv run dev -t --cpus 2 --memory 1GiB --balloon -- /bin/sh` changes the terminal, CPU count, boot RAM, balloon device and command. A successful boot saves the changes for later runs. Use `--tty=false` or `--balloon=false` to disable those devices.
+
+You can also change `--backend`, `--max-memory`, networking and boot mode. Setting `--memory` resets the RAM target and balloon inflation and recalculates the maximum. Pass `--max-memory` in the same command to specify a ceiling.
+
+Switching modes with `--systemd`, `--initrd`, `--uefi` or `--windows` clears the previous workload and applies the new mode’s defaults. Use `--linux` to return to direct Linux boot with the disk’s default command, or supply a replacement after `--`.
 
 ```sh
 pasiv run dev -dt --from base -- /bin/sh

@@ -57,7 +57,7 @@ client = session("run", "term", "--memory", "256", "-t", "--", "sh")
 write(client, b"var=before; echo ready-$var\n")
 until(client, b"ready-before")
 cli("attach", "term", fail=True)
-cli("run", "copy", "-d", "--from", "term")
+cli("run", "copy", "-d", "-f", "term")
 assert client.wait(timeout=10) == 0
 for name in ("term", "copy"):
     check_state(name, True, False)
@@ -68,7 +68,7 @@ for name in ("term", "copy"):
     cli("kill", name)
     check_state(name, False, False)
 cli("rm", "copy")
-for flags in (["--memory", "512"], ["--from", "base"], ["--", "cat"]):
+for flags in (["--memory", "64"], ["--from", "base"], ["--cpus", "0"], ["--fresh"]):
     cli("run", "term", *flags, fail=True)
 client = session("run", "term", "--no-create")
 write(client, b"test -t 0 && echo terminal-$((3+5))\n")
@@ -87,6 +87,12 @@ assert any(v["name"] == "term" and v["trash"] for v in json.loads(cli("ls", "vm"
 cli("run", "term", "-d", "--memory", "256")
 check_state("term", True, False)
 cli("stop", "term")
+client = session("run", "term", "--tty=false", "--", "sh", "-c", "test ! -t 0")
+assert client.wait(timeout=10) == 0
+check_state("term", False, False)
+client = session("run", "-t", "term", "--", "sh", "-c", "test -t 0")
+assert client.wait(timeout=10) == 0
+check_state("term", False, False)
 cli("rm", "term")
 
 # Output larger than the PTY and queue must drain even with no subscriber.

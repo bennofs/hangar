@@ -129,7 +129,7 @@ pub fn request(mut q: Request) -> Result<()> {
         && command.is_empty()
         && io::stdin().is_terminal()
     {
-        *tty = true;
+        tty.get_or_insert(true);
     }
     if matches!(q.op, Op::Import { .. }) {
         return crate::import::run_import(q);
