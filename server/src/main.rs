@@ -65,10 +65,16 @@ impl std::fmt::Display for UnitFailure {
 
 // Units are derived exclusively from broker-generated instance IDs.
 fn start_unit(cmd: &mut Command, unit: &str, role: &'static str) -> Result<()> {
-    run(cmd).context(role).map_err(|e| {
+    checkpoint!("unit.start");
+    #[cfg(feature = "fault-injection")]
+    let result = faults::start_unit(cmd);
+    #[cfg(not(feature = "fault-injection"))]
+    let result = run(cmd);
+    result.context(role).map_err(|e| {
         eprintln!("pasivd: unit={unit} {}", diagnostic(&e));
         e.context(UnitFailure(unit.to_owned()))
     })?;
+    checkpoint!("unit.started");
     Ok(())
 }
 

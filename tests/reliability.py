@@ -17,6 +17,9 @@ import tempfile
 import threading
 import time
 
+import chaos
+import lifecycle
+
 
 def require(ok, message):
     if not ok:
@@ -118,7 +121,7 @@ class Suite:
             self.proc.wait(timeout=5)
             self.proc = None
 
-    def boot(self, under_pressure=False, scope=None):
+    def launch(self, scope=None):
         self.stop()
         cmd = [str(Path(self.binary).with_name("pasivd"))]
         if scope:
@@ -126,7 +129,10 @@ class Suite:
                    "-p", "MemoryAccounting=yes", "-p", "TasksAccounting=yes", *cmd]
         with self.log.open("ab") as log:
             self.proc = sp.Popen(cmd, env=self.env, stderr=log)
-        deadline = time.monotonic() + 5
+
+    def boot(self, under_pressure=False, scope=None):
+        self.launch(scope)
+        deadline = time.monotonic() + 10
         while self.proc.poll() is None and time.monotonic() < deadline:
             if self.cli("ls", timeout=2).returncode == 0:
                 return
@@ -356,14 +362,25 @@ class Suite:
 
         print("broker cgroup OOM and restart", flush=True)
         group = self.isolated_scope()
-        (group / "memory.swap.max").write_text("0")
         require(int((group / "memory.current").read_text()) > 4096,
                 "missing memory accounting")
-        (group / "memory.max").write_text("4096")
+        chaos.oom(group)
         require(self.proc.wait(timeout=5) == -signal.SIGKILL, "expected cgroup kill")
         self.boot()
         self.verify()
         self.export("baseline", b"M" * 65536)
+
+    def random_actions(self, steps):
+        actions = ["upload", "export", "restart", "bad-digest", "short-space", "inodes", "delete"]
+        for step in range(steps):
+            index = step % len(actions)
+            if index == 0:
+                self.rng.shuffle(actions)
+                # With only one image we need to export or upload before deleting.
+                i, j = actions.index("delete"), actions.index("upload")
+                if len(self.images) == 1 and i < min(j, actions.index("export")):
+                    actions[i], actions[j] = actions[j], actions[i]
+            yield actions[index]
 
     def random_walk(self, steps):
         rng = self.rng
@@ -371,11 +388,7 @@ class Suite:
         self.replace("start", b"S" * 512)
         self.remove_image(next(k for k, (name, _) in self.images.items() if name == "start"))
         self.verify()
-        for step in range(steps):
-            action = rng.choice(["upload", "upload", "export", "restart", "bad-digest",
-                                 "short-space", "inodes", "delete"])
-            if not self.images:
-                action = "upload"
+        for step, action in enumerate(self.random_actions(steps)):
             name = rng.choice(["a", "base", "c" * 63])
             size = rng.choice([512, 4096, 65024, 65536, 66048, 131072])
             data = rng.randbytes(size) if rng.randrange(3) else bytes(size)
@@ -400,7 +413,10 @@ class Suite:
                 src.write_bytes(b"x" * size)
                 with self.full_catalog(action):
                     r = self.cli("import", name, src, "--raw")
-                    require(r.returncode != 0, "faulted import succeeded")
+                    require(r.returncode == 1 and any(error in r.stderr for error in (
+                        "os error 28", "database or disk is full", "unable to open database file",
+                        "disk I/O error")), f"unexpected pressure failure: {r}")
+                    require(self.proc.poll() is None, "broker died under storage pressure")
                 self.boot()
             self.verify()
 
@@ -583,7 +599,7 @@ def broker_case(name, args, suite):
 
 # Imports in every case launch VMs through the host systemd manager.
 BROKER_CASES = ("pressure", "limits", "random")
-CASES = ("storage", "vm", *BROKER_CASES)
+CASES = ("storage", "vm", *BROKER_CASES, "lifecycle", "chaos")
 
 
 def validate(parser, args, cases):
@@ -617,14 +633,29 @@ def validate(parser, args, cases):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("binary", type=Path, help="pasiv CLI alongside pasivd (fault build for all and storage)")
+    parser.add_argument("binary", type=Path, help="pasiv CLI alongside pasivd (fault build for all, storage and lifecycle)")
     parser.add_argument("--seed", type=int, default=secrets.randbits(64))
     parser.add_argument("--steps", type=int, default=30)
     parser.add_argument("--case", choices=("all", *CASES), default="all",
-                        help="run all five cases by default or select one")
+                        help="run all cases by default or select one")
     parser.add_argument("--fixture", type=Path, help="OCI archive for all, storage and vm")
     parser.add_argument("--store", type=Path, help="reflink directory for all cases except storage")
+    backends = ("firecracker", "cloud-hypervisor")
+    parser.add_argument("--backend", choices=backends, help="restrict lifecycle or chaos to one VMM")
+    parser.add_argument("--operation", choices=lifecycle.REQUIRED,
+                        help="restrict lifecycle to one operation")
+    parser.add_argument("--quick", action="store_true", help="one representative lifecycle crash per operation")
+    parser.add_argument("--point", help="restrict lifecycle to one traced phase or phase#occurrence")
     args = parser.parse_args()
+    args.backends = (args.backend,) if args.backend else backends
+    if args.backend and args.case not in ("lifecycle", "chaos"):
+        parser.error("--backend requires --case lifecycle or chaos")
+    if (args.operation or args.point) and args.case != "lifecycle":
+        parser.error("--operation and --point require --case lifecycle")
+    if args.quick and (args.point or args.case not in ("all", "lifecycle")):
+        parser.error("--quick requires all or lifecycle without --point")
+    if args.point and not args.operation:
+        parser.error("--point requires --operation")
     cases = CASES if args.case == "all" else (args.case,)
     validate(parser, args, cases)
     print(f"seed={args.seed} steps={args.steps} case={args.case}", flush=True)
@@ -636,7 +667,11 @@ def main():
             base.chmod(0o755)
             suite = Suite(args.binary, base, args.seed)
             try:
-                if name == "storage":
+                if name == "lifecycle":
+                    lifecycle.run(suite, args)
+                elif name == "chaos":
+                    chaos.run(suite, args)
+                elif name == "storage":
                     storage_case(args, suite)
                 elif name == "vm":
                     vm_case(args, suite)

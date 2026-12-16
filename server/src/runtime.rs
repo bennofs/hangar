@@ -18,6 +18,7 @@ pub fn clone_file(src: &Path, dst: &Path, mode: u32) -> Result<()> {
         .context("cloning disk or snapshot (store requires reflink support)")?;
     output.set_permissions(fs::Permissions::from_mode(mode))?;
     output.sync_all()?;
+    checkpoint!("disk.cloned");
     Ok(())
 }
 pub(super) fn pid(v: &Vm) -> Result<u32> {
@@ -137,6 +138,11 @@ fn vmm_request(v: &Vm, method: &str, path: &str, data: Value) -> Result<Value> {
         "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
         body.len()
     )?;
+    // Interrupt a mutation while its acknowledgement is outstanding.
+    #[cfg(feature = "fault-injection")]
+    if method != "GET" {
+        checkpoint!("vmm.sent");
+    }
     let mut r = BufReader::new(s);
     let mut line = String::new();
     ensure!(
@@ -184,6 +190,13 @@ pub fn stream(v: &Vm, msg: &Guest) -> Result<UnixStream> {
         .with_context(|| format!("VM {} waiting for vsock CONNECT 1024", v.id))?;
     ensure!(line.starts_with("OK "), "vsock not ready");
     send(&s, msg)?;
+    #[cfg(feature = "fault-injection")]
+    if matches!(
+        msg,
+        Guest::Launch(_) | Guest::Foreground(_) | Guest::Systemd
+    ) {
+        checkpoint!("guest.sent");
+    }
     Ok(s)
 }
 pub fn guest(v: &Vm, msg: Guest) -> Result<String> {
@@ -348,10 +361,12 @@ pub(super) fn release_transient_units(units: &[String]) -> Result<()> {
             if state == "failed" {
                 eprintln!("pasivd: clearing failed transient unit {unit}");
             }
+            checkpoint!("unit.stop");
             let output = Command::new("systemctl")
                 .args([action, unit])
                 .output()
                 .context("releasing VM systemd unit")?;
+            checkpoint!("unit.stopped");
             // BindsTo and --collect can remove a worker between show and stop.
             if !output.status.success()
                 && run(Command::new("systemctl").args([
@@ -374,6 +389,7 @@ pub(super) fn release_transient_units(units: &[String]) -> Result<()> {
 
 pub fn stop(v: &Vm) -> Result<()> {
     release_units(v)?;
+    checkpoint!("runtime.units.released");
     network::remove(v)
 }
 // The caller holds the VM lease. Keep the catalog stopped throughout, so
@@ -522,6 +538,7 @@ pub fn boot(
         v.backend.exe(),
         v.unit()
     );
+    checkpoint!("vm.vmm.ready");
     v.uid = fs::metadata(format!("/proc/{main_pid}"))?.uid();
     watch(v, main_pid)?;
     verify(v)?;
@@ -532,6 +549,7 @@ pub fn boot(
         tpm::verify(v)?;
     }
     attach(v)?;
+    checkpoint!("vm.network.ready");
     if state.is_some() {
         let mounts = fs::read_to_string(format!("/proc/{}/mountinfo", pid(v)?))?;
         ensure!(

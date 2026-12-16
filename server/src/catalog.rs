@@ -13,6 +13,7 @@ impl Publication {
 
     pub fn remove(self, path: PathBuf) -> Result<()> {
         fs::remove_dir_all(path)?;
+        checkpoint!("disk.removed");
         self.finish()
     }
 }
@@ -399,7 +400,7 @@ impl Store {
     }
 }
 
-#[cfg(all(test, not(feature = "fault-injection")))]
+#[cfg(test)]
 mod tests {
     use super::*;
 

@@ -53,7 +53,7 @@ sudo bash tests/lifecycle.sh "$package/bin/pasiv" "$fixture" /mnt/reflinks "$sys
 
 Use [the reliability harness](../tests/reliability.py) on a dedicated Linux test host with KVM, Python 3.12+, util-linux, systemd and cgroup v2 with memory and PID accounting. Run it separately from the timed functional suite. It starts its own broker and runs the CLI as UID 65534. Run one VM suite at a time on a host without another pasiv instance.
 
-The default run includes all five cases, starting with `storage` and `vm`, followed by `pressure`, `limits` and `random`. It requires the [fault-injection build and storage prerequisites](#storage-faults-and-crash-recovery), a local OCI fixture and a writable reflink directory visible to systemd. The harness checks the arguments before starting tests.
+The default run includes `storage`, `vm`, `pressure`, `limits`, `random`, `lifecycle` and `chaos`. It requires the [fault-injection build and storage prerequisites](#storage-faults-and-crash-recovery), a local OCI fixture and a writable reflink directory visible to systemd. The harness checks the arguments before starting tests.
 
 ```sh
 faults=$(./build .#fault-injection)
@@ -62,7 +62,7 @@ sudo python3 -B tests/reliability.py "$faults/bin/pasiv" \
   --fixture "$fixture" --store /mnt/reflinks --seed 42 --steps 7
 ```
 
-Omitting `--case` is equivalent to `--case all`. To run a single case, pass its name. Only `storage` requires the instrumented build when selected individually. Every case except `storage` needs a host-visible reflink directory passed with `--store` because imports launch VMs. The `storage` and `vm` cases require `--fixture`.
+Omitting `--case` is equivalent to `--case all`. To run a single case, pass its name. The `storage` and `lifecycle` cases require the instrumented build. Every case except `storage` needs a host-visible reflink directory passed with `--store` for VM disks. The `storage` and `vm` cases require `--fixture`.
 
 Omit `--seed` for a new sequence. Save stdout and stderr together with the package path, Python version, kernel, seed, case and step count. Repeat the same command with the printed seed to replay the operation choices. Each failed check makes the command exit nonzero. A broken prerequisite or a model mismatch stops the run immediately.
 
@@ -71,8 +71,8 @@ Concurrent clients run automatically. The harness logs batches, releases workers
 Each case starts with fresh state and the same seed. A recorded check failure makes the final status nonzero while allowing later cases to run.
 
 - `pressure` fills blocks and inodes independently on a private 16 MiB tmpfs. It races reads against scope creation and image deletion, checks rollback and restart, then exercises failed VM creation during import, a full client export volume and parallel requests at the broker's file descriptor limit.
-- `limits` places only the test broker in disposable systemd scopes. It sends simultaneous requests at the task limit and checks recovery after lifting it, then forces a cgroup memory kill and verifies catalog and image contents after an explicit restart.
-- `random` starts with a same-name import race and a deletion race, then generates up to 100 more steps. Two imports must retain both immutable IDs and publish exactly one name while another scope sees neither. Two deletes compete with an export of the same image. Exactly one delete must succeed. The export must return the original bytes or a clean lookup failure. After restart the harness compares IDs, names, backing bytes and staged directories against a model. Other steps exercise sparse content, sizes around 512-byte and 64 KiB boundaries, bad digests, storage pressure and broker kills.
+- `limits` places only the test broker in disposable systemd scopes. It sends simultaneous requests at the task limit and checks recovery after lifting it, then forces a cgroup memory kill, checks that the kernel incremented `oom_kill` and verifies catalog and image contents after an explicit restart.
+- `random` starts with a same-name import race and a deletion race, then generates up to 100 more steps. Each complete group of seven shuffles one of each action, keeping an image available for export. Two imports must retain both immutable IDs and publish exactly one name while another scope sees neither. Two deletes compete with an export of the same image. Exactly one delete must succeed. The export must return the original bytes or a clean lookup failure. After restart the harness compares IDs, names, backing bytes and staged directories against a model. Other steps exercise sparse content, sizes around 512-byte and 64 KiB boundaries, bad digests, storage pressure and broker kills.
 
 The `vm` case needs a writable, reflink-capable directory visible to systemd and room for three guests at once. It deletes the source image while the guest writes, then shuffles groups of seven operations per backend. Use a multiple of seven for full groups. It checks persistence and Relai mode after each step, including discard and resizing. A resize check deliberately blocks catalog publication and verifies rollback before retrying and repeating a successful request. It never fills the supplied filesystem. If VM cleanup fails, the harness prints the retained store path.
 
@@ -81,6 +81,30 @@ Each group kills the broker with two exec sessions active, races two starts agai
 The storage tests require an existing, consistent catalog to stay readable across broker restarts with no free blocks or inodes. Creating a home scope or persisting recovery changes still requires writable storage. The client must preserve existing export destinations and clean up failed transfers. Exports use a temporary file in the destination directory and publish it with a no-replace rename after syncing the data.
 
 The memory test expects the broker to die and checks recovery after an explicit restart. It does not test service-manager restart policy. The tmpfs probes do not simulate guest disk exhaustion, reflink metadata exhaustion, power loss or a crash during a specific commit phase.
+
+### Lifecycle failures and process death
+
+Use a dedicated host with `nft` and `systemctl` in the test process's PATH. Both cases use blank initrd guests and need no fixture. Allow room for two concurrent 512 MiB guests, their disks and a memory snapshot. Run the following separately. The first command selects one broker crash per operation per backend and an additional VMM failure during startup. Omit `--quick` for the full sweep, which boots guests repeatedly and takes much longer. In an all-case run `--quick` only shortens the lifecycle sweep.
+
+```sh
+faults=$(./build .#fault-injection)
+package=$(./build)
+sudo python3 -B tests/reliability.py "$faults/bin/pasiv" --store /mnt/reflinks --case lifecycle --quick
+sudo python3 -B tests/reliability.py "$package/bin/pasiv" --store /mnt/reflinks --case chaos --steps 2 --seed 42
+```
+
+[Lifecycle](../tests/lifecycle.py) traces a successful create, existing VM start, graceful stop, deletion, memory restore and recovery from an interrupted boot. For each operation it repeats the setup and kills the broker at every observed checkpoint occurrence. A second crash during recovery must still leave a usable store. Repeating recovery must preserve its durable catalog. Startup also pauses between network setup and guest launch, kills the VMM and releases the broker. The controller checks the requested hit and process death. It fails on missing mandatory boundaries or a requested occurrence that never fires. The trace and progress lines identify the backend, operation and occurrence. Lines prefixed with `verified` carry those fields in JSON after all checks for that broker crash finish. For example, replay the second unit launch on an existing VM with
+
+```sh
+sudo python3 -B tests/reliability.py "$faults/bin/pasiv" --store /mnt/reflinks \
+  --case lifecycle --backend firecracker --operation start --point 'unit.started#2'
+```
+
+Omit the occurrence suffix to repeat every hit of that phase. `unit.submitted` means the broker has spawned systemd-run and has yet to wait for its result. The manager might still have work outstanding. Likewise `vmm.sent` and `guest.sent` precede reading the response. A trace describes the path taken on that run. It cannot cover uninstrumented changes or promise a particular interleaving. When adding a mutation, instrument the shared primitive and add critical boundaries to `REQUIRED`. The sweep picks up new occurrences automatically. Run `python3 -B tests/test_reliability.py` for unprivileged planner checks. The [bounded model](lifecycle-model.md) separately explores alternative completion orders and documents its assumptions.
+
+[Chaos](../tests/chaos.py) works with the release binary. It kills the actual Relai child and VMM separately and forces OOM kills in their individual service cgroups. It checks group membership before changing limits and reads the kernel's kill counter. The kernel chooses the victim in the Relai service, which also contains the packet bridge. The suite checks worker replacement, a guest HTTP tunnel, guest continuity, VMM exit and restart, and VMM loss while the broker is down. These cases run even with `--steps 0`. Additional steps interrupt the broker after observing namespace creation or VMM exit. Delays sample different parts of the measured startup and shutdown intervals. A completed request is retried earlier and never credited as an interruption. Either case accepts `--backend firecracker` or `--backend cloud-hypervisor`.
+
+[Witness checks](../tests/witness.py) keep an unrelated guest running and a stopped VM with a second disk attached. After each lifecycle interruption and each backend's chaos sequence the harness starts the stopped VM with `--no-create`, verifies its identity and both synced disk markers, then stops it again. The live guest must retain its volatile marker. Catalog checks and host inventories detect leaks of units, links, namespaces, firewall tables and Relai runtime directories. A cleanup failure retains the store and prints its path.
 
 ### Storage faults and crash recovery
 

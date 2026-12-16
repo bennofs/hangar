@@ -64,16 +64,21 @@ pub fn remove(v: &Vm) -> Result<()> {
     // broker's. Query the namespace where ip created the veth instead.
     let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, None)?;
     match rustix::net::netdevice::name_to_index(&socket, h.as_str()) {
-        Ok(_) => ip(&["link", "del", &h])?,
+        Ok(_) => {
+            ip(&["link", "del", &h])?;
+            checkpoint!("network.unlinked");
+        }
         Err(rustix::io::Errno::NODEV) => (),
         Err(e) => return Err(e).context("looking up VM network interface"),
     }
     if Path::new("/run/netns").join(&h).try_exists()? {
-        ip(&["netns", "del", &h])?
+        ip(&["netns", "del", &h])?;
+        checkpoint!("network.namespace.removed");
     }
     // destroy is idempotent when the table has already gone away.
     run(Command::new("nft").args(["destroy", "table", "inet", &h]))
         .with_context(|| format!("removing VM firewall table {h}"))?;
+    checkpoint!("network.removed");
     Ok(())
 }
 pub fn prepare(v: &Vm) -> Result<()> {
@@ -81,9 +86,11 @@ pub fn prepare(v: &Vm) -> Result<()> {
     let [guest, ..] = addresses(v);
     let prefix = prefix(v.slot);
     ip(&["netns", "add", &h])?;
+    checkpoint!("network.namespace");
     ip(&[
         "link", "add", &h, "type", "veth", "peer", "name", "uplink", "netns", &h,
     ])?;
+    checkpoint!("network.veth");
     // Link-local next hops work for both families (RFC 5549). The host
     // routes the same guest addresses regardless of which side owns them.
     ip(&["-6", "addr", "add", "fe80::1/64", "dev", &h, "nodad"])?;
@@ -113,6 +120,7 @@ pub fn prepare(v: &Vm) -> Result<()> {
  "#
     );
     apply(None, &rules)?;
+    checkpoint!("network.firewall");
     ip(&["link", "set", &h, "up"])?;
     setup(&h)?;
     ip(&[

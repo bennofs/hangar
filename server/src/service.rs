@@ -777,6 +777,7 @@ impl Server {
                 {
                     bail!("cannot request shutdown: {e:#}. Use pasiv kill for immediate poweroff");
                 }
+                checkpoint!("stop.requested");
                 // Do not block kill, inspect, or the exit monitor during shutdown.
                 drop(guard);
                 ensure!(
@@ -1186,6 +1187,7 @@ impl Server {
                     io = Some(runtime::stream(v, &Guest::Foreground(v.job.clone()))?)
                 }
             }
+            checkpoint!("vm.workload.started");
             v.resume = false;
             v.pending = false;
             self.transaction(|c| {
@@ -1339,16 +1341,21 @@ pub fn serve(addresses: Vec<std::net::SocketAddr>) -> Result<()> {
     let ca_cert = network::prepare_ca().context("preparing Relai CA")?.into();
     let mut store = Store::open(&root()).context("opening Pasiv catalog")?;
     let mut db = store.current.clone();
+    checkpoint!("recovery.loaded");
     let mut changed = false;
     let mut identities = BTreeSet::new();
     for v in db.instances.values_mut().filter(|v| !v.frozen) {
         if v.running && (v.detached || v.job.tty) && !v.pending {
             match runtime::recover(v) {
-                Ok(()) if identities.insert(v.uid) => continue,
+                Ok(()) if identities.insert(v.uid) => {
+                    checkpoint!("recovery.reconnected");
+                    continue;
+                }
                 Ok(()) => eprintln!("pasiv: duplicate VMM identity for {}", v.id),
                 Err(e) => eprintln!("pasivd: cannot recover {}: {}", v.id, diagnostic(&e)),
             }
         }
+        checkpoint!("recovery.cleanup");
         if let Err(e) = runtime::stop(v) {
             // A broken resource belonging to a stopped VM must not prevent
             // recovery of unrelated sessions. Keep its disk and slot reserved.
@@ -1378,6 +1385,7 @@ pub fn serve(addresses: Vec<std::net::SocketAddr>) -> Result<()> {
         network::configure(v, db.scopes[&v.scope].relai)?;
         networks.insert(v.id.clone(), v.clone());
     }
+    checkpoint!("recovery.reconciled");
     // Make recovered removals durable before collecting abandoned disks.
     if changed {
         store.commit(db)?.finish()?;
@@ -1392,6 +1400,7 @@ pub fn serve(addresses: Vec<std::net::SocketAddr>) -> Result<()> {
             fs::remove_dir_all(e.path())?;
         }
     }
+    checkpoint!("recovery.finished");
     let server = Arc::new(Server {
         ca_cert,
         networks: Mutex::new(networks),
