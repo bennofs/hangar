@@ -112,7 +112,30 @@ impl Link {
         Ok(true)
     }
 }
+// Managed workers inherit the host journal. A parser error can quote
+// credentials from a policy. Keep full diagnostics for the check command.
+fn failure(stage: &'static str, error: anyhow::Error) -> anyhow::Error {
+    if env::var_os("PASIV_MANAGED_RELAI").is_none() {
+        return error.context(stage);
+    }
+    if let Some(code) = error
+        .downcast_ref::<std::io::Error>()
+        .and_then(|e| e.raw_os_error())
+    {
+        return anyhow::Error::new(std::io::Error::from_raw_os_error(code)).context(stage);
+    }
+    let cause = error
+        .downcast_ref::<&'static str>()
+        .copied()
+        .unwrap_or("operation failed");
+    anyhow::anyhow!("{stage}: {cause}")
+}
+
 fn main() -> Result<()> {
+    run().map_err(|e| failure("Relai", e))
+}
+
+fn run() -> Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
     let value = |key: &str| args.windows(2).find(|a| a[0] == key).map(|p| p[1].as_str());
     let flag = |key: &str| args.iter().any(|a| a == key);
@@ -181,8 +204,8 @@ fn main() -> Result<()> {
         ensure!(b == [1], "daemon not ready");
         return Ok(());
     }
-    let mut sources = Sources::read(&path)?;
-    let c = sources.compile()?;
+    let mut sources = Sources::read(&path).context("reading configuration")?;
+    let c = sources.compile().context("compiling policy")?;
     if passt {
         ensure!(
             c.prefix().is_none() && c.inbound.is_empty(),
@@ -305,10 +328,10 @@ fn main() -> Result<()> {
                                 // A pending refresh will pick up the latest config.
                                 let _ = refresh.try_send(());
                             }
-                            Err(err) => eprintln!("reload rejected: {err:#}"),
+                            Err(err) => eprintln!("{:#}", failure("reload rejected", err)),
                         }
                     }
-                    Err(err) => eprintln!("reload failed: {err}"),
+                    Err(err) => eprintln!("{:#}", failure("reload failed", err)),
                     _ => (),
                 }
                 audit.lock().unwrap().tick()?;
