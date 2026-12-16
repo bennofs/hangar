@@ -59,7 +59,8 @@ fn dhcp(packet: &[u8], guest: Ipv4Addr, gateway: Ipv4Addr) -> Option<Vec<u8>> {
         out[16..20].copy_from_slice(&guest.octets());
         out.extend([51, 4]);
         out.extend(LEASE.to_be_bytes());
-        out.extend([1, 4, 255, 255, 255, 252]); // /30
+        out.extend([1, 4]);
+        out.extend((u32::MAX << (32 - IPV4_PREFIX_LEN)).to_be_bytes());
         out.extend([3, 4]);
         out.extend(gateway.octets());
         out.extend([6, 4, 1, 1, 1, 1]);
@@ -156,7 +157,18 @@ pub fn serve(slot: u32) -> Result<()> {
 mod tests {
     use super::*;
     const GUEST: Ipv4Addr = Ipv4Addr::new(10, 192, 0, 6);
-    const GATEWAY: Ipv4Addr = Ipv4Addr::new(10, 192, 0, 5);
+    const GATEWAY: Ipv4Addr = Ipv4Addr::new(10, 192, 0, 1);
+
+    #[test]
+    fn isolated_links_share_gateways_across_the_guest_pool() {
+        let [first, gw, first6, gw6] = slot_addresses(0);
+        let [last, other_gw, last6, other_gw6] = slot_addresses((1 << 20) - 1);
+        assert_eq!(first, "10.192.0.2");
+        assert_eq!(last, "10.255.255.254");
+        assert_ne!(first6, last6);
+        assert_eq!(gw, other_gw);
+        assert_eq!(gw6, other_gw6);
+    }
 
     fn request(options: &[u8]) -> Vec<u8> {
         let mut packet = vec![0; 236];
@@ -167,14 +179,15 @@ mod tests {
     }
 
     #[test]
-    fn renewal_keeps_address_and_updates_gateway() {
+    fn renewal_keeps_address_and_shared_gateway() {
         let mut req = request(&[53, 1, 3, 255]);
         req[12..16].copy_from_slice(&GUEST.octets());
         let ack = dhcp(&req, GUEST, GATEWAY).unwrap();
         assert_eq!(ack[242], 5);
         assert_eq!(ack[16..20], GUEST.octets());
         assert!(ack.windows(6).any(|w| w == [51, 4, 0, 0, 0, 120]));
-        assert!(ack.windows(6).any(|w| w == [3, 4, 10, 192, 0, 5]));
+        assert!(ack.windows(6).any(|w| w == [1, 4, 255, 192, 0, 0]));
+        assert!(ack.windows(6).any(|w| w == [3, 4, 10, 192, 0, 1]));
     }
 
     #[test]

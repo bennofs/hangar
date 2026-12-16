@@ -214,7 +214,7 @@ fn run() -> Result<()> {
         for (key, expected) in [
             ("--address", c.v4().to_string()),
             ("--gateway", c.gw().to_string()),
-            ("--netmask", "24".into()),
+            ("--netmask", c.prefix_len_v4().to_string()),
             ("--mac-addr", "02:02:02:02:02:03".into()),
             ("--tcp-ports", "none".into()),
             ("--udp-ports", "none".into()),

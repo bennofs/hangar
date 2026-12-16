@@ -263,10 +263,10 @@ start_firmware() {
   prefix=$(jq -r .ipv6_prefix <<<"$info")
   # Bind to the injection socket because the uplink also owns the guest IP.
   eventually ip netns exec "$ns" curl --interface inject0 --noproxy '*' -fs --max-time 1 "http://$addr/" -o "$tmp/routes"
-  grep -F "$addr/24" "$tmp/routes"
+  grep -F "$addr/10" "$tmp/routes"
   grep -F "${prefix%::/64}:" "$tmp/routes" | grep '/64 scope global'
-  grep '^default via 10\.' "$tmp/routes"
-  grep '^default via fe80:' "$tmp/routes"
+  grep -F 'default via 10.192.0.1 ' "$tmp/routes"
+  grep -F 'default via fe80::1 ' "$tmp/routes"
   deny grep -Fx prior-boot "$tmp/routes"
   check_firmware_devices "$id"
   if [[ $(uname -m) == x86_64 ]]; then
@@ -301,7 +301,7 @@ recover_firmware() {
     jq -e '.uefi and .running' <<<"$info" >/dev/null
     copy_id=$(jq -er .id <<<"$info")
     addr=$(jq -er '.addresses[0]' <<<"$info")
-    eventually ip netns exec "pv${copy_id:0:12}" curl --noproxy '*' -fs --max-time 1 "http://$addr/" -o "$tmp/routes"
+    eventually ip netns exec "pv${copy_id:0:12}" curl --interface inject0 --noproxy '*' -fs --max-time 1 "http://$addr/" -o "$tmp/routes"
     check_firmware_devices "$copy_id"
     if [[ $(uname -m) == x86_64 ]]; then
       test ! "$PASIV_ROOT/$id/tpm-state" -ef "$PASIV_ROOT/$copy_id/tpm-state"
@@ -311,7 +311,7 @@ recover_firmware() {
     p rm "$copy"
   done
   p rm live-efi
-  printf 'GET / HTTP/1.0\r\n\r\n' | p tunnel firmware 80 --stdio | grep '/24 scope global'
+  printf 'GET / HTTP/1.0\r\n\r\n' | p tunnel firmware 80 --stdio | grep '/10 scope global'
   p stop firmware --timeout 10
   vm_stopped firmware
   local tpm="$PASIV_ROOT/$id/tpm-state"
@@ -335,9 +335,9 @@ restart_firmware() {
   p inspect firmware | jq -e --arg prefix "$prefix" '.uefi and .effective_online and .ipv6_prefix == $prefix' >/dev/null
   addr=$(p inspect firmware | jq -r '.addresses[0]')
   eventually ip netns exec "pv${id:0:12}" curl --noproxy '*' -fs --max-time 1 "http://$addr/" -o "$tmp/routes"
-  grep -F "$addr/30" "$tmp/routes"
-  grep '^default via 10\.' "$tmp/routes"
-  grep '^default via fe80:' "$tmp/routes"
+  grep -F "$addr/10" "$tmp/routes"
+  grep -F 'default via 10.192.0.1 ' "$tmp/routes"
+  grep -F 'default via fe80::1 ' "$tmp/routes"
   check_firmware_devices "$id"
   if [[ $(uname -m) == x86_64 ]]; then
     deny grep -Fx -f "$PASIV_RUN/tpm-resets" "$tmp/routes"
@@ -624,21 +624,19 @@ with socket.create_connection((sys.argv[1], 1094), timeout=2) as s:
 )
 
 check_relai() {
-  local backend=$1 original=original-$1 status routes family
+  local backend=$1 original=original-$1 status
   section "$backend – network policy, exec and broker recovery"
   p network "$original" online
   p inspect "$original" | jq -e '.effective_online==false' >/dev/null
-  for family in -4 -6; do
-    routes=$(p exec "$original" busybox ip "$family" route show)
-    grep '^default' <<<"$routes"
-  done
+  p exec "$original" busybox ip -4 route show | grep -F 'default via 10.192.0.1 '
+  p exec "$original" busybox ip -6 route show | grep -F 'default via fe80::1 '
   if [[ $backend == firecracker ]]; then
     printf 'GET / HTTP/1.0\r\n\r\n' | p tunnel "$original" 8080 --stdio | grep tunnel-ok
   fi
   # Relai answers neighbor discovery, but an empty scope denies ICMP echo.
   local gw6
   gw6=$(p inspect "$original" | jq -r '.addresses[3]')
-  deny p exec "$original" busybox ping -6 -c 1 -W 1 "$gw6"
+  deny p exec "$original" busybox ping -6 -I eth0 -c 1 -W 1 "$gw6"
   p exec "$original" busybox ip -6 neigh show | grep -F "$gw6 " | grep 'lladdr'
   printf 'stream' | p exec "$original" cat | grep -qx stream
   status=0
@@ -861,7 +859,7 @@ check_relai_settings
 check_relai_policy
 section "TCP and UDP tunnels"
 deny p --scope team tunnel original-firecracker 5353 --udp --stdio </dev/null
-printf 'GET / HTTP/1.0\r\n\r\n' | p tunnel firmware 80 --stdio | grep '/24 scope global'
+printf 'GET / HTTP/1.0\r\n\r\n' | p tunnel firmware 80 --stdio | grep '/10 scope global'
 p inspect firmware | jq -e '.effective_online == false' >/dev/null
 setpriv --reuid "$PASIV_LOCAL_UID" --regid "$PASIV_LOCAL_UID" --clear-groups \
   timeout 30 python3 - "$bin" original-firecracker <"$(dirname "$0")/tunnel.py"

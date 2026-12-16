@@ -156,13 +156,13 @@ fn identity(host: String, net: [String; 4]) -> Result<()> {
         "link set eth0 down".into(),
         "link set eth0 up".into(),
         "addr flush dev eth0".into(),
-        format!("addr add {ip}/30 dev eth0"),
+        format!("addr add {ip}/{IPV4_PREFIX_LEN} dev eth0"),
         format!("-6 addr add {ip6}/64 dev eth0"),
     ] {
         ip_command(&args)?;
     }
     ip_command(&format!("-4 route replace default via {gw}"))?;
-    ip_command(&format!("-6 route replace default via {gw6}"))?;
+    ip_command(&format!("-6 route replace default via {gw6} dev eth0"))?;
     let _ = fs::create_dir_all("/etc");
     if !std::path::Path::new("/etc/resolv.conf").exists() {
         let _ = fs::write("/etc/resolv.conf", "nameserver 1.1.1.1\n");

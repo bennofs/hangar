@@ -9,7 +9,8 @@ The caller supplies open descriptors, starts one instance per guest and
 owns host routing, certificate distribution and supervision.
 
 The gateway MAC is `02:02:02:02:02:03`. Before the first client packet,
-inbound delivery assumes guest MAC `02:02:02:02:02:02`. IPv4 uses a /24.
+inbound delivery assumes guest MAC `02:02:02:02:02:02`. IPv4 defaults to a /24.
+Set `ipv4_prefix_len` to change the subnet shared by the client and gateway.
 IPv6 uses SLAAC, with the first address above the network address as DNS.
 The vhost-user backend listens for one connection, with one RX/TX queue
 pair and shared, writable file-backed guest memory. Configure the VMM

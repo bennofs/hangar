@@ -46,12 +46,13 @@ pub fn prefix(slot: u32) -> String {
     format!("{}/64", std::net::Ipv6Addr::from(subnet(slot)))
 }
 fn slot_addresses(slot: u32) -> [String; 4] {
-    let base = 0x0ac00000;
-    let network = subnet(slot);
-    let n = slot * 4;
-    let a = |i: u32| std::net::Ipv4Addr::from(base + n + i).to_string();
-    let b = |i: u128| std::net::Ipv6Addr::from(network + i).to_string();
-    [a(2), a(1), b(2), b(1)]
+    // Only the guest addresses cross the namespace boundary.
+    [
+        std::net::Ipv4Addr::from(0x0ac00002 + slot * 4).to_string(),
+        "10.192.0.1".into(),
+        std::net::Ipv6Addr::from(subnet(slot) + 2).to_string(),
+        "fe80::1".into(),
+    ]
 }
 pub fn remove(v: &Vm) -> Result<()> {
     let h = v.iface();
@@ -384,7 +385,7 @@ pub fn configure(v: &Vm, scope_relai: bool) -> Result<()> {
         replace(&dir, "settings.toml", &v.relai_settings)?;
         let prefix = prefix(v.slot);
         let config = format!(
-            "ca_cert = \"/run/credentials/{unit}/ca.crt\"\nca_key = \"/run/credentials/{unit}/ca.key\"\npolicies = {policies:?}\nipv4 = \"{guest}\"\ngateway = \"{gateway}\"\nipv6 = \"{prefix}\"\ninbound = [1]\naudit_socket = \"audit.sock\"\nsettings = \"settings.toml\"\n{OUTPUTS}"
+            "ca_cert = \"/run/credentials/{unit}/ca.crt\"\nca_key = \"/run/credentials/{unit}/ca.key\"\npolicies = {policies:?}\nipv4 = \"{guest}\"\nipv4_prefix_len = {IPV4_PREFIX_LEN}\ngateway = \"{gateway}\"\nipv6 = \"{prefix}\"\ninbound = [1]\naudit_socket = \"audit.sock\"\nsettings = \"settings.toml\"\n{OUTPUTS}"
         );
         replace(&dir, "network.toml", &config)?;
         if running {
@@ -480,14 +481,26 @@ pub fn configure(v: &Vm, scope_relai: bool) -> Result<()> {
             "-qw",
             "net.ipv4.ip_forward=1",
             "net.ipv6.conf.all.forwarding=1",
+            // Send router advertisements from fe80::1, never a MAC-derived address.
+            "net.ipv6.conf.tap0.addr_gen_mode=1",
             "net.ipv6.conf.tap0.disable_ipv6=0",
         ])?;
-        local(&["addr", "replace", &format!("{gateway}/30"), "dev", "tap0"])?;
+        local(&[
+            "addr",
+            "replace",
+            &gateway,
+            "peer",
+            &format!("{guest}/32"),
+            "dev",
+            "tap0",
+        ])?;
+        // Keep Relai's advertised DNS address reachable for retained RDNSS leases.
+        let dns6 = std::net::Ipv6Addr::from(subnet(v.slot) + 1);
         local(&[
             "-6",
             "addr",
             "replace",
-            &format!("{gateway6}/64"),
+            &format!("{dns6}/64"),
             "dev",
             "tap0",
             "nodad",
@@ -496,7 +509,7 @@ pub fn configure(v: &Vm, scope_relai: bool) -> Result<()> {
             "-6",
             "addr",
             "replace",
-            "fe80::1/64",
+            &format!("{gateway6}/64"),
             "dev",
             "tap0",
             "nodad",
