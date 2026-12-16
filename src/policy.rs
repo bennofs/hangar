@@ -215,7 +215,7 @@ impl Config {
         self.rules().any(|r| r.mode.hook_token().is_some())
     }
     pub fn provider_port(&self) -> u16 {
-        self.provider_port.unwrap_or(7443)
+        self.provider_port.unwrap_or(1094)
     }
     pub fn gateway6(&self) -> Option<Ipv6Addr> {
         self.prefix().map(|p| Ipv6Addr::from_bits(p.to_bits() + 1))

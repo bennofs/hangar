@@ -191,6 +191,29 @@ impl Engine {
     fn outputs(&mut self, outputs: Vec<Output>) {
         for output in outputs {
             match output {
+                Output::Guest(k, b) => {
+                    // A shared listener must never take over an existing return path.
+                    if self.tcp.contains_key(&k)
+                        || self.data.contains_key(&k)
+                        || self.inbound.contains_key(&k)
+                    {
+                        self.providers.discard_forward(k);
+                        continue;
+                    }
+                    if let Some(new) = self.providers.mark_forward(k) {
+                        let mut e = Event::new(k, true);
+                        e.route = "provider-port".into();
+                        if self
+                            .audit
+                            .lock()
+                            .unwrap()
+                            .record(&e, new, false, b.len())
+                            .is_ok()
+                        {
+                            self.reply(&b);
+                        }
+                    }
+                }
                 Output::Link(fd, b) => {
                     let _ = packet_send(fd, &b);
                 }
@@ -276,6 +299,17 @@ impl Engine {
             return Ok(());
         }
         self.mac = mac;
+        if self.providers.forwarding(k) {
+            let mut e = Event::new(k, true);
+            e.route = "provider-port".into();
+            self.audit
+                .lock()
+                .unwrap()
+                .record(&e, false, true, p.raw.len())?;
+            let out = self.providers.guest_reply(&p)?;
+            self.outputs(out);
+            return Ok(());
+        }
         if let Some(f) = self.inbound.get_mut(&k) {
             if k.2 == 17
                 || k.2 == 6 && p.body[13] & 0x12 != 2
@@ -509,6 +543,7 @@ impl Engine {
             // Return-path bookkeeping never gates delivery to the guest.
             if (!new || self.capacity())
                 && !self.tcp.contains_key(&k)
+                && !self.providers.forwarding(k)
                 && !self.data.contains_key(&k)
             {
                 self.inbound.insert(

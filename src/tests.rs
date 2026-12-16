@@ -1,6 +1,7 @@
 //! Exercise the same Ethernet boundary as the descriptor backends. All
 //! upstreams and packet sockets belong to the test process.
 use super::*;
+use provider::MAGIC;
 use std::{
     io::{Read, Write},
     net::*,
@@ -10,6 +11,9 @@ use std::{
     },
 };
 use wire::*;
+fn claim_bytes(line: &[u8]) -> Vec<u8> {
+    [MAGIC.as_slice(), line].concat()
+}
 const CLIENT: &str = "10.0.2.15:3456";
 struct Lab {
     e: Engine,
@@ -154,7 +158,7 @@ fn inbound_udp_provider_and_capture() {
     l.e.audit = audit::Journal::open(l.e.cfg.log.clone(), &pcap).unwrap();
     let api = Key(
         "192.0.2.99:4567".parse().unwrap(),
-        "10.0.2.2:7443".parse().unwrap(),
+        "10.0.2.2:1094".parse().unwrap(),
         17,
     );
     let mut buf = [0; 512];
@@ -167,10 +171,11 @@ fn inbound_udp_provider_and_capture() {
     l.tick();
     let n = b.recv(&mut buf).unwrap();
     assert!(buf[..n].ends_with(&[10, 0, 2, 2]));
-    b.send(&udp(api, b"CLAIM bad")).unwrap();
+    b.send(&udp(api, &claim_bytes(b"CLAIM bad"))).unwrap();
     l.tick();
     assert!(b.recv(&mut buf).is_err());
-    b.send(&udp(api, b"CLAIM private-test-token")).unwrap();
+    b.send(&udp(api, &claim_bytes(b"CLAIM private-test-token")))
+        .unwrap();
     l.tick();
     let n = b.recv(&mut buf).unwrap();
     assert_eq!(buf[..n], udp(api.reverse(), b"OK"));
@@ -183,12 +188,18 @@ fn inbound_udp_provider_and_capture() {
     let n = b.recv(&mut buf).unwrap();
     assert_eq!(buf[..n], udp(api.reverse(), &udp(k, b"ping")));
     let other = Key("192.0.2.100:4567".parse().unwrap(), api.1, 17);
-    b.send(&udp(other, b"CLAIM private-test-token")).unwrap();
-    b.send(&udp(other, &udp(k.reverse(), b"wrong provider")))
+    b.send(&udp(other, &claim_bytes(b"CLAIM private-test-token")))
         .unwrap();
+
     l.tick();
     assert!(b.recv(&mut buf).is_err());
     assert!(l.e.out.is_empty());
+    // An unclaimed peer can only reach the shared guest port. Its bytes
+    // must never be treated as an inner packet on the claimed flow.
+    let wrong = udp(k.reverse(), b"wrong provider");
+    b.send(&udp(other, &wrong)).unwrap();
+    let shared = Key(other.0, "10.0.2.15:1094".parse().unwrap(), 17);
+    assert_eq!(l.pop(), udp(shared, &wrong));
     b.send(&udp(api, &udp(k.reverse(), b"pong"))).unwrap();
     assert_eq!(l.pop(), udp(k.reverse(), b"pong"));
     l.e.audit.lock().unwrap().tick().unwrap();
@@ -241,7 +252,7 @@ fn inbound_tcp_claim_and_revocation() {
     let (socket, mut provider) = UnixStream::pair().unwrap();
     let mut client = stack::Endpoint::new(
         "192.0.2.77:9999".parse().unwrap(),
-        Some("10.0.2.2:7443".parse().unwrap()),
+        Some("10.0.2.2:1094".parse().unwrap()),
         1500,
         65536,
         64,
@@ -249,7 +260,7 @@ fn inbound_tcp_claim_and_revocation() {
     )
     .unwrap();
     provider.set_nonblocking(true).unwrap();
-    provider.write_all(b"CLAIM secret\n").unwrap();
+    provider.write_all(&claim_bytes(b"CLAIM secret\n")).unwrap();
     let mut buf = [0; 1600];
     let mut reply = vec![];
     for _ in 0..500 {
@@ -287,11 +298,11 @@ fn provider_tokens_are_protocol_specific() {
     b.set_nonblocking(true).unwrap();
     let api = Key(
         CLIENT.parse().unwrap(),
-        "10.0.2.2:7443".parse().unwrap(),
+        "10.0.2.2:1094".parse().unwrap(),
         17,
     );
-    b.send(&udp(api, b"CLAIM secret")).unwrap();
-    l.push(&udp(api, b"CLAIM other"));
+    b.send(&udp(api, &claim_bytes(b"CLAIM secret"))).unwrap();
+    l.push(&udp(api, &claim_bytes(b"CLAIM other")));
     l.tick();
     assert!(l.e.providers.claim("secret", true).is_none());
     assert!(l.e.providers.claim("other", true).is_none());
@@ -564,6 +575,10 @@ fn claim_tcp(l: &mut Lab, dst: SocketAddr) -> (UnixStream, thread::JoinHandle<()
     let mut b = TcpStream::connect(("127.0.0.1", port)).unwrap();
     b.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
     b.set_nodelay(true).unwrap();
+    b.write_all(&MAGIC[..7]).unwrap();
+    l.tick();
+    assert!(l.e.out.is_empty());
+    b.write_all(&MAGIC[7..]).unwrap();
     b.write_all(b"CLAIM v").unwrap();
     l.tick();
     assert!(l.e.providers.claim("vpn", false).is_none());
@@ -717,7 +732,16 @@ fn host_udp_provider_echo_and_mtu() {
     let b = UdpSocket::bind("[::1]:0").unwrap();
     b.connect((Ipv6Addr::LOCALHOST, port)).unwrap();
     b.set_nonblocking(true).unwrap();
-    b.send(b"CLAIM vpn").unwrap();
+    b.send(b"ordinary").unwrap();
+    let packet = l.pop();
+    let p = parse(&packet).unwrap();
+    assert_eq!(p.key.1, SocketAddr::new(l.e.cfg.v4().into(), port));
+    assert_eq!(&p.body[8..], b"ordinary");
+    l.push(&udp(p.key.reverse(), b"reply"));
+    let mut response = [0; 5];
+    assert_eq!(b.recv(&mut response).unwrap(), 5);
+    assert_eq!(&response, b"reply");
+    b.send(&claim_bytes(b"CLAIM vpn")).unwrap();
     l.tick();
     assert_eq!(b.recv(&mut [0; 5]).unwrap(), 2);
     let src = "fd00::2".parse().unwrap();
@@ -912,4 +936,150 @@ fn failed_upstreams_and_recovery() {
         upstream.join().unwrap();
         fetch_filters_and_streams()
     }
+}
+
+#[test]
+fn shared_port_udp_forwards_short_and_mismatched_datagrams() {
+    let (a, b) = UnixDatagram::pair().unwrap();
+    b.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+    let mut l = Lab::new(&format!(
+        "inbound=[{}]\n[[rules]]\nmode='hook'\nprotocol='udp'\nhost='*'\nport=443\nhook_token='secret'",
+        a.as_raw_fd()
+    ));
+    let api = Key(
+        "192.0.2.77:9999".parse().unwrap(),
+        "10.0.2.2:1094".parse().unwrap(),
+        17,
+    );
+    let guest = Key(api.0, "10.0.2.15:1094".parse().unwrap(), 17);
+    let mut almost = *MAGIC;
+    almost[15] ^= 1;
+    for payload in [&MAGIC[..0], &MAGIC[..15], &almost, b"hello"] {
+        b.send(&udp(api, payload)).unwrap();
+        assert_eq!(l.pop(), udp(guest, payload));
+        l.push(&udp(guest.reverse(), b"world"));
+        let mut buf = [0; 128];
+        let n = b.recv(&mut buf).unwrap();
+        assert_eq!(buf[..n], udp(api.reverse(), b"world"));
+    }
+}
+
+#[test]
+fn shared_port_tcp_forwards_on_first_difference() {
+    for split in [0, 7, 15] {
+        let port = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let mut l = Lab::new(&format!(
+            "provider_port={port}\n[[rules]]\nmode='hook'\nprotocol='tcp'\nhost='*'\nport=443\nhook_token='secret'"
+        ));
+        l.e.providers.listen(&l.e.cfg).unwrap();
+        let mut remote = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        remote.set_nodelay(true).unwrap();
+        remote.set_nonblocking(true).unwrap();
+        remote.write_all(&MAGIC[..split]).unwrap();
+        l.tick();
+        assert!(l.e.out.is_empty());
+        remote.write_all(&[MAGIC[split] ^ 1]).unwrap();
+        let syn = l.pop();
+        let dst = parse(&syn).unwrap().key.1;
+        assert_eq!(dst, SocketAddr::new(l.e.cfg.v4().into(), port));
+        let (socket, mut app) = UnixStream::pair().unwrap();
+        app.set_nonblocking(true).unwrap();
+        let mut guest = stack::Endpoint::new(dst, None, 1500, 65536, 64, socket).unwrap();
+        let mut input = Some(syn);
+        let mut received = vec![];
+        let mut response = vec![];
+        for _ in 0..500 {
+            for packet in guest.step(input.take()).unwrap() {
+                l.push(&packet);
+            }
+            let mut buf = [0; 64];
+            if let Ok(n) = app.read(&mut buf) {
+                received.extend_from_slice(&buf[..n]);
+                if received.len() == split + 1 {
+                    app.write_all(b"reply").unwrap();
+                }
+            }
+            l.tick();
+            if let Ok(n) = remote.read(&mut buf) {
+                response.extend_from_slice(&buf[..n]);
+            }
+            if response.len() >= 5 {
+                break;
+            }
+            input = l.e.out.pop_front().map(|b| b[14..].to_vec());
+        }
+        let mut expected = MAGIC[..=split].to_vec();
+        expected[split] ^= 1;
+        assert_eq!(received, expected);
+        assert_eq!(response, b"reply");
+    }
+}
+
+#[test]
+fn shared_gateway_tcp_bridges_both_directions() {
+    let (a, b) = UnixDatagram::pair().unwrap();
+    b.set_nonblocking(true).unwrap();
+    let mut l = Lab::new(&format!(
+        "inbound=[{}]\n[[rules]]\nmode='hook'\nprotocol='tcp'\nhost='*'\nport=443\nhook_token='secret'",
+        a.as_raw_fd()
+    ));
+    let (front, mut peer) = UnixStream::pair().unwrap();
+    let (back, mut app) = UnixStream::pair().unwrap();
+    peer.set_nonblocking(true).unwrap();
+    app.set_nonblocking(true).unwrap();
+    let mut sender = stack::Endpoint::new(
+        "192.0.2.77:9999".parse().unwrap(),
+        Some("10.0.2.2:1094".parse().unwrap()),
+        1500,
+        65536,
+        64,
+        front,
+    )
+    .unwrap();
+    let mut guest = stack::Endpoint::new(
+        "10.0.2.15:1094".parse().unwrap(),
+        None,
+        1500,
+        65536,
+        64,
+        back,
+    )
+    .unwrap();
+    peer.write_all(b"hello").unwrap();
+    peer.shutdown(Shutdown::Write).unwrap();
+    let mut buf = [0; 1600];
+    let mut received = vec![];
+    let mut response = vec![];
+    let mut replied = false;
+    for _ in 0..500 {
+        let input = b.recv(&mut buf).ok().map(|n| buf[..n].to_vec());
+        for packet in sender.step(input).unwrap() {
+            b.send(&packet).unwrap();
+        }
+        let input = l.e.out.pop_front().map(|b| b[14..].to_vec());
+        for packet in guest.step(input).unwrap() {
+            l.push(&packet);
+        }
+        if !replied && let Ok(n) = app.read(&mut buf) {
+            received.extend_from_slice(&buf[..n]);
+            if n == 0 && received.len() == 5 {
+                app.write_all(b"world").unwrap();
+                app.shutdown(Shutdown::Write).unwrap();
+                replied = true;
+            }
+        }
+        l.tick();
+        if let Ok(n) = peer.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            response.extend_from_slice(&buf[..n]);
+        }
+    }
+    assert_eq!(received, b"hello");
+    assert_eq!(response, b"world");
 }

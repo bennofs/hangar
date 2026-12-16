@@ -100,18 +100,36 @@ sends the bearer token in cleartext and assumes a protected overlay or
 equivalent isolation. Protect both TCP and UDP with the host firewall.
 
 While any hook rule is configured, Relai listens on all host IPv4 and IPv6
-addresses on `provider_port` (default 7443). Give each instance its own
+addresses on `provider_port` (default 1094). Give each instance its own
 port. Point `relai.internal` in the overlay DNS at the reachable host
 address. On inbound packet sockets, query the gateway on UDP port 53 for
 `relai.internal` or use the gateway address directly. The guest Ethernet
 interface has no claim handler. Guest connections still follow the ordinary
 outbound rules. Account for locally generated traffic in host firewall rules.
 
-* For TCP, TLS and FETCH, connect over TCP, send `CLAIM <token>\n` with
+Prefix each claim with these 16 binary bytes (shown in hex) immediately
+before the ASCII `CLAIM` command, with no separator.
+
+```
+08 67 52 65 c1 70 82 53 86 98 39 ee 67 54 d9 2f
+```
+
+Both host and gateway listeners forward other traffic to the same port on
+the guest's configured IPv4 address. This exposes that guest service to
+anyone who can reach the listener. TCP waits for client data and forwards
+the entire stream on the first differing byte. A silent client or partial
+matching prefix waits up to the handshake timeout. For unclaimed UDP peers,
+each datagram shorter than the prefix or with a mismatch goes to the guest.
+A complete prefix reserves the request for Relai even if the claim fails.
+Loopback and IPv6 peers appear to the guest at the IPv4 gateway address.
+The prefix applies only to claims and renewals. Replies and tunnel packets
+keep their existing framing.
+
+* For TCP, TLS and FETCH, connect over TCP, send the prefix and `CLAIM <token>\n` with
   one LF, then wait for `OK\n`. Exchange raw IP packets in both directions,
   each prefixed by its four-byte unsigned big-endian byte length. Multiple
   flows share the connection. An invalid or duplicate claim closes it.
-* For UDP and ICMP echo, send one UDP datagram containing `CLAIM <token>`
+* For UDP and ICMP echo, send one UDP datagram containing the prefix and `CLAIM <token>`
   without a newline. Wait for an `OK` datagram. Send and receive one raw
   IP packet per datagram using the same address and port. Invalid claims
   get no response. Repeat the claim to renew the lease.

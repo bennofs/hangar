@@ -24,7 +24,9 @@ gateway = "10.0.2.2"
 # Inbound descriptors are connected Unix datagram sockets carrying raw IP.
 # Hook rules enable TCP and UDP listeners on all host interfaces
 # and on the gateway via inbound descriptors. Use a protected network.
-# provider_port = 7443
+# Non-provider traffic reaches the guest on the same port.
+# See OPERATIONS.md for the binary claim prefix.
+# provider_port = 1094
 
 [limits]
 flows = 512
