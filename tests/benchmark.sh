@@ -1,7 +1,7 @@
 #!/bin/sh
 # One process per row so each peak RSS is independent.
 set -eu
-binary=$(cargo test --release --no-run --message-format=json-render-diagnostics | python3 -c '
+binary=$(cargo test --locked -p relai --release --no-run --message-format=json-render-diagnostics | python3 -c '
 import json,sys
 for line in sys.stdin:
     obj=json.loads(line)
