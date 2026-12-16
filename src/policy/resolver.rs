@@ -115,6 +115,9 @@ fn mac_servers(text: &str, name: &str) -> Vec<SocketAddr> {
     best.map(|(_, v)| v).unwrap_or_default()
 }
 
+// Alias traversal is independent of the number of verified addresses we can store.
+const MAX_CNAME_HOPS: usize = 16;
+
 pub fn lookup(cfg: &super::Config, servers: &Servers, name: &str, kind: TYPE) -> Answers {
     if !matches!(kind, TYPE::A | TYPE::AAAA) {
         return Ok(vec![]);
@@ -176,7 +179,7 @@ pub fn lookup(cfg: &super::Config, servers: &Servers, name: &str, kind: TYPE) ->
             }
             if let Some(next) = alias {
                 if !answers.is_empty()
-                    || seen.len() >= cfg.limits.dns
+                    || seen.len() >= MAX_CNAME_HOPS
                     || !seen.insert(current)
                     || seen.contains(&next)
                 {

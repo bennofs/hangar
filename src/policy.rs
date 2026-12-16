@@ -472,12 +472,37 @@ enum Need {
     Denied,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct VerifiedPair {
+    fresh_until: Instant,
+    trusted_until: Instant,
+}
+
+impl VerifiedPair {
+    fn new(now: Instant, ttl: u32) -> Self {
+        let fresh_until = now + Duration::from_secs(u64::from(ttl));
+        Self {
+            fresh_until,
+            trusted_until: fresh_until.max(now + Duration::from_secs(3600)),
+        }
+    }
+
+    #[cfg(test)]
+    fn expired() -> Self {
+        let now = Instant::now();
+        Self {
+            fresh_until: now,
+            trusted_until: now,
+        }
+    }
+}
+
 pub type Shared = Arc<Mutex<Policy>>;
 pub struct Policy {
     pub cfg: Arc<Config>,
     pub generation: u64,
     // Only host answers expire. Static grants live in their defining layer.
-    pairs: HashMap<(String, IpAddr), Instant>,
+    pairs: HashMap<(String, IpAddr), VerifiedPair>,
     servers: Servers,
     pub bodies: usize,
 }
@@ -532,8 +557,8 @@ impl Policy {
         Ok(())
     }
     pub fn resolve(shared: &Shared, n: &str, kind: TYPE) -> Answers {
+        let p = shared.lock().unwrap();
         if n == "relai.internal" {
-            let p = shared.lock().unwrap();
             let ip = match kind {
                 TYPE::A => Some(IpAddr::V4(p.cfg.gw())),
                 TYPE::AAAA => p.cfg.gateway6().map(IpAddr::V6),
@@ -541,10 +566,7 @@ impl Policy {
             };
             return Ok(ip.into_iter().map(|ip| Answer { ip, ttl: 60 }).collect());
         }
-        let (c, servers) = {
-            let p = shared.lock().unwrap();
-            (p.cfg.clone(), p.servers.clone())
-        };
+        let c = &p.cfg;
         let depth = c.layers.len().checked_sub(1).ok_or(RCODE::Refused)?;
         if !c.layers[depth].permitted(n) {
             return Err(RCODE::Refused);
@@ -557,6 +579,22 @@ impl Policy {
                 .map(|ip| Answer { ip, ttl: 3600 })
                 .collect());
         }
+        // Authorization can outlast the DNS answer that established it.
+        let now = Instant::now();
+        let mut answers = Vec::new();
+        for ((host, ip), pair) in &p.pairs {
+            if host == n && family(*ip) == kind && pair.fresh_until > now {
+                answers.push(Answer {
+                    ip: *ip,
+                    ttl: (pair.fresh_until - now).as_secs() as u32,
+                });
+            }
+        }
+        if !answers.is_empty() {
+            return Ok(answers);
+        }
+        let (c, servers) = (c.clone(), p.servers.clone());
+        drop(p);
         Self::query_and_cache(shared, &c, &servers, n, kind)
     }
     pub fn inspect(&self, dst: SocketAddr) -> bool {
@@ -640,12 +678,14 @@ impl Policy {
         }
         let now = Instant::now();
         for answer in &answers {
-            let until = deadline(now, answer);
-            // DNS rotation and shorter follow-up TTLs cannot revoke an earlier grant.
+            let pair = VerifiedPair::new(now, answer.ttl);
             p.pairs
                 .entry((n.to_owned(), answer.ip))
-                .and_modify(|old| *old = (*old).max(until))
-                .or_insert(until);
+                .and_modify(|old| {
+                    old.fresh_until = pair.fresh_until;
+                    old.trusted_until = old.trusted_until.max(pair.trusted_until);
+                })
+                .or_insert(pair);
         }
         Ok(answers)
     }
@@ -654,11 +694,11 @@ impl Policy {
         let mut due = HashMap::new();
         let (cfg, servers) = {
             let p = shared.lock().unwrap();
-            for ((n, ip), t) in &p.pairs {
-                if *t <= now {
+            for ((n, ip), pair) in &p.pairs {
+                if pair.trusted_until <= now {
                     due.entry((n.clone(), family(*ip)))
                         .or_insert_with(Vec::new)
-                        .push((*ip, *t))
+                        .push((*ip, *pair))
                 }
             }
             (p.cfg.clone(), p.servers.clone())
@@ -668,24 +708,23 @@ impl Policy {
             let now = Instant::now();
             let mut renewed = HashMap::new();
             for answer in answers {
-                let until = deadline(now, &answer);
                 renewed
                     .entry(answer.ip)
-                    .and_modify(|t: &mut Instant| *t = (*t).max(until))
-                    .or_insert(until);
+                    .and_modify(|ttl: &mut u32| *ttl = (*ttl).max(answer.ttl))
+                    .or_insert(answer.ttl);
             }
             let mut p = shared.lock().unwrap();
             if !Arc::ptr_eq(&p.cfg, &cfg) {
                 return;
             }
-            for (ip, t) in expired {
+            for (ip, pair) in expired {
                 let key = (n.clone(), ip);
                 // A concurrent DNS request may already have renewed this pair.
-                if p.pairs.get(&key) != Some(&t) {
+                if p.pairs.get(&key) != Some(&pair) {
                     continue;
                 }
-                if let Some(&until) = renewed.get(&ip) {
-                    p.pairs.insert(key, until);
+                if let Some(&ttl) = renewed.get(&ip) {
+                    p.pairs.insert(key, VerifiedPair::new(now, ttl));
                 } else {
                     p.pairs.remove(&key);
                     p.generation += 1;
@@ -787,9 +826,6 @@ impl Policy {
         }
         public(dst.ip()).then(|| r.clone())
     }
-}
-fn deadline(now: Instant, answer: &Answer) -> Instant {
-    now + Duration::from_secs(u64::from(answer.ttl.max(3600)))
 }
 fn public(ip: IpAddr) -> bool {
     let global = match ip {
@@ -926,8 +962,10 @@ mod tests {
         let shared = Policy::new(Config::parse(config).unwrap());
         let mut s = shared.lock().unwrap();
         for ip in ["192.0.2.1", "192.0.2.2"] {
-            s.pairs
-                .insert(("a.test".into(), ip.parse().unwrap()), Instant::now());
+            s.pairs.insert(
+                ("a.test".into(), ip.parse().unwrap()),
+                VerifiedPair::expired(),
+            );
         }
         let smaller = Config::parse(&format!("{config}\n[limits]\ndns=1")).unwrap();
         s.reload(smaller).unwrap();

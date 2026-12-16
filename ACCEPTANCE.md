@@ -57,8 +57,10 @@ sockets or an authenticated provider.
   grants access to the destination.
 - Use the host-selected resolver or return configured addresses locally.
 - Keep verified IP and name mappings in both directions. Trust Relai's
-  DNS answers, including static overrides. Keep each DNS pair for the
-  longer of its TTL and one hour, even as answers rotate. Remove superseded
+  DNS answers, including static overrides. Authorize each verified pair for
+  the longer of its TTL and one hour, even as answers rotate. Serve cached
+  addresses only during their actual DNS lifetime, with the remaining TTL.
+  Query upstream on a cache miss. Remove superseded
   overrides. Never learn mappings from passively observed traffic.
 - Match verified pairs first. On a miss, verify a permitted TLS SNI or
   HTTP authority through the host-selected resolver or static override.
