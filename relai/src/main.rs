@@ -49,15 +49,31 @@ fn nonblock(fd: i32) -> Result<()> {
     )?;
     Ok(())
 }
+enum Ingress {
+    Stream(Link),
+    Raw(Link),
+    #[cfg(target_os = "linux")]
+    Vhost(Box<vhost::Backend>),
+}
+impl Ingress {
+    fn pump(&mut self, e: &mut Engine, buf: &mut [u8]) -> Result<bool> {
+        match self {
+            Self::Stream(link) => link.pump(e, buf, true),
+            Self::Raw(link) => link.pump(e, buf, false),
+            #[cfg(target_os = "linux")]
+            Self::Vhost(v) => v.pump(e, buf),
+        }
+    }
+}
+#[derive(Default)]
 struct Link {
     fd: i32,
-    stream: bool,
     rx: Vec<u8>,
     tx: Vec<u8>,
     pos: usize,
 }
 impl Link {
-    fn pump(&mut self, e: &mut Engine, buf: &mut [u8]) -> Result<bool> {
+    fn pump(&mut self, e: &mut Engine, buf: &mut [u8], stream: bool) -> Result<bool> {
         for _ in 0..e.cfg.limits.queue {
             match unistd::read(self.fd, buf) {
                 Ok(0) => return Ok(false),
@@ -65,7 +81,7 @@ impl Link {
                 Err(Errno::ECONNRESET) => return Ok(false),
                 Err(x) => return Err(x.into()),
                 Ok(n) => {
-                    if self.stream {
+                    if stream {
                         self.rx.extend(&buf[..n]);
                         let mut off = 0;
                         while self.rx.len() - off >= 4 {
@@ -89,7 +105,7 @@ impl Link {
         for _ in 0..e.cfg.limits.queue {
             if self.tx.is_empty() {
                 let Some(b) = e.out.pop_front() else { break };
-                if self.stream {
+                if stream {
                     self.tx.extend((b.len() as u32).to_be_bytes())
                 }
                 self.tx.extend(b)
@@ -102,7 +118,7 @@ impl Link {
                         self.tx.clear();
                         self.pos = 0
                     } else {
-                        ensure!(self.stream, "short Ethernet write")
+                        ensure!(stream, "short Ethernet write")
                     }
                 }
                 Err(Errno::EAGAIN | Errno::EINTR) => break,
@@ -168,23 +184,6 @@ fn run() -> Result<()> {
         _ => (),
     }
     let passt = flag("--one-off") && flag("--ipv4-only");
-    let stream = flag("--fd");
-    let vhost = value("--vhost-user");
-    ensure!(
-        [stream, flag("--ethernet-fd"), vhost.is_some()]
-            .into_iter()
-            .filter(|v| *v)
-            .count()
-            == 1,
-        "select exactly one Ethernet ingress"
-    );
-    let fd: i32 = if vhost.is_some() {
-        -1
-    } else {
-        value(if stream { "--fd" } else { "--ethernet-fd" })
-            .context("missing Ethernet fd")?
-            .parse()?
-    };
     let path = value("--config")
         .map(PathBuf::from)
         .unwrap_or(env::current_exe()?.with_extension("toml"));
@@ -224,24 +223,9 @@ fn run() -> Result<()> {
             }
         }
     }
-    if stream {
-        ensure!(
-            socket::getsockopt(fd, socket::sockopt::SockType)? == SockType::Stream,
-            "expected stream"
-        );
-        socket::getpeername::<UnixAddr>(fd)?;
-    }
-    if fd >= 0 {
-        nonblock(fd)?
-    } else {
-        ensure!(
-            vhost.is_some() && cfg!(target_os = "linux"),
-            "invalid ingress"
-        )
-    }
     for &p in &c.inbound {
         ensure!(
-            p != fd && socket::getsockopt(p, socket::sockopt::SockType)? == SockType::Datagram,
+            socket::getsockopt(p, socket::sockopt::SockType)? == SockType::Datagram,
             "invalid packet fd"
         );
         socket::getpeername::<UnixAddr>(p)?;
@@ -254,16 +238,32 @@ fn run() -> Result<()> {
         .transpose()?;
     let mut e = Engine::new(c, audit.clone(), passt);
     e.providers.listen(&e.cfg)?;
-    #[cfg(target_os = "linux")]
-    let mut backend = vhost
-        .map(|p| vhost::Backend::open(p.as_ref()))
-        .transpose()?;
-    let mut link = Link {
-        fd,
-        stream,
-        rx: vec![],
-        tx: vec![],
-        pos: 0,
+    let link = |key| -> Result<Link> {
+        let fd = value(key).context("missing Ethernet fd")?.parse()?;
+        ensure!(fd >= 0, "invalid ingress");
+        ensure!(!e.cfg.inbound.contains(&fd), "invalid packet fd");
+        nonblock(fd)?;
+        Ok(Link {
+            fd,
+            ..Link::default()
+        })
+    };
+    let mut ingress = match (flag("--fd"), flag("--ethernet-fd"), value("--vhost-user")) {
+        (true, false, None) => {
+            let link = link("--fd")?;
+            ensure!(
+                socket::getsockopt(link.fd, socket::sockopt::SockType)? == SockType::Stream,
+                "expected stream"
+            );
+            socket::getpeername::<UnixAddr>(link.fd)?;
+            Ingress::Stream(link)
+        }
+        (false, true, None) => Ingress::Raw(link("--ethernet-fd")?),
+        #[cfg(target_os = "linux")]
+        (false, false, Some(path)) => {
+            Ingress::Vhost(Box::new(vhost::Backend::open(path.as_ref())?))
+        }
+        _ => anyhow::bail!("select exactly one Ethernet ingress"),
     };
     let stop = Arc::new(AtomicBool::new(false));
     for sig in [signal_hook::consts::SIGTERM, signal_hook::consts::SIGINT] {
@@ -302,15 +302,7 @@ fn run() -> Result<()> {
     let mut last = Instant::now();
     let result = (|| -> Result<()> {
         while !stop.load(Ordering::Relaxed) {
-            #[cfg(target_os = "linux")]
-            let connected = if let Some(v) = &mut backend {
-                v.pump(&mut e, &mut buf)?
-            } else {
-                link.pump(&mut e, &mut buf)?
-            };
-            #[cfg(not(target_os = "linux"))]
-            let connected = link.pump(&mut e, &mut buf)?;
-            if !connected {
+            if !ingress.pump(&mut e, &mut buf)? {
                 break;
             }
             if let Some(requests) = &usage

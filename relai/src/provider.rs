@@ -37,31 +37,53 @@ enum Disposition {
     Provider,
     Forward,
 }
-struct Tunnel {
-    socket: Socket,
-    endpoint: Option<Endpoint>,
-    rx: Vec<u8>,
-    tx: Vec<u8>,
-}
-struct Session {
+struct UdpClaim {
     path: pmtu::Path,
     peer: Peer,
-    tunnel: Option<Tunnel>,
-    token: Option<String>,
+    token: String,
     last: Instant,
 }
+enum Claim {
+    Pending,
+    Established(String),
+}
+enum Origin {
+    Host(SocketAddr),
+    Link(i32, Key, Box<Endpoint>),
+}
+impl Origin {
+    fn peer(&self) -> Peer {
+        match self {
+            Self::Host(addr) => Peer::Host(*addr),
+            Self::Link(fd, key, _) => Peer::Link(*fd, *key),
+        }
+    }
+}
+struct Tunnel {
+    origin: Origin,
+    socket: Socket,
+    claim: Claim,
+    rx: Vec<u8>,
+    tx: Vec<u8>,
+    last: Instant,
+}
+enum Forwarding {
+    Udp(Peer),
+    Tcp {
+        origin: Origin,
+        guest: Box<Endpoint>,
+    },
+}
 struct Forward {
-    peer: Peer,
-    // TCP on a packet link has independent peer and guest TCP stacks.
-    front: Option<Box<Endpoint>>,
-    guest: Option<Box<Endpoint>>,
+    mode: Forwarding,
     last: Instant,
     started: bool,
 }
 #[derive(Default)]
 pub struct Providers {
     listeners: Vec<(TcpListener, UdpSocket)>,
-    sessions: HashMap<u64, Session>,
+    udp: HashMap<u64, UdpClaim>,
+    tcp: HashMap<u64, Tunnel>,
     next: u64,
     forwards: HashMap<Key, Forward>,
 }
@@ -71,11 +93,20 @@ fn allowed(cfg: &Config, token: &str, udp: bool) -> bool {
         .any(|r| (r.protocol < Proto::Tcp) == udp && r.mode.hook_token() == Some(token))
 }
 impl Providers {
+    fn flows(&self) -> usize {
+        self.udp.len() + self.tcp.len() + self.forwards.len()
+    }
+    fn handshakes(&self) -> usize {
+        self.tcp
+            .values()
+            .filter(|t| matches!(t.claim, Claim::Pending))
+            .count()
+    }
     pub fn usage(&self) -> serde_json::Value {
         serde_json::json!({
-            "flows":self.sessions.len() + self.forwards.len(),
-            "handshakes":self.sessions.values().filter(|s| s.token.is_none()).count(),
-            "sessions":self.sessions.len(), "forwards":self.forwards.len()
+            "flows":self.flows(),
+            "handshakes":self.handshakes(),
+            "sessions":self.udp.len() + self.tcp.len(), "forwards":self.forwards.len()
         })
     }
     pub fn listen(&mut self, cfg: &Config) -> Result<()> {
@@ -112,54 +143,48 @@ impl Providers {
     pub fn refresh(&mut self, cfg: &Config) {
         if !cfg.providers_enabled() {
             self.listeners.clear();
-            self.sessions.clear();
+            self.udp.clear();
+            self.tcp.clear();
             self.forwards.clear();
         }
-        self.sessions.retain(|_, s| {
-            s.token
-                .as_ref()
-                .is_none_or(|t| allowed(cfg, t, s.tunnel.is_none()))
+        self.udp.retain(|_, s| allowed(cfg, &s.token, true));
+        self.tcp.retain(|_, t| match &t.claim {
+            Claim::Pending => true,
+            Claim::Established(token) => allowed(cfg, token, false),
         });
     }
-    pub fn claim(&self, token: &str, udp: bool) -> Option<u64> {
-        self.sessions.iter().find_map(|(&id, s)| {
-            (s.tunnel.is_none() == udp && s.token.as_deref() == Some(token)).then_some(id)
+    pub fn udp_claim(&self, token: &str) -> Option<u64> {
+        self.udp
+            .iter()
+            .find_map(|(&id, s)| (s.token == token).then_some(id))
+    }
+    pub fn tcp_claim(&self, token: &str) -> Option<u64> {
+        self.tcp.iter().find_map(|(&id, t)| {
+            matches!(&t.claim, Claim::Established(name) if name == token).then_some(id)
         })
     }
     pub fn active(&self, id: u64) -> bool {
-        self.sessions.contains_key(&id)
+        self.udp.contains_key(&id) || self.tcp.contains_key(&id)
     }
-    fn admit(
-        &mut self,
-        cfg: &Config,
-        peer: Peer,
-        socket: Socket,
-        endpoint: Option<Endpoint>,
-    ) -> Result<u64> {
+    fn admit(&mut self, cfg: &Config, origin: Origin, socket: Socket) -> Result<()> {
         ensure!(
-            self.sessions.len() + self.forwards.len() < cfg.limits.flows
-                && self.sessions.values().filter(|s| s.token.is_none()).count()
-                    < cfg.limits.handshakes,
+            self.flows() < cfg.limits.flows && self.handshakes() < cfg.limits.handshakes,
             "provider limit"
         );
         socket.set_nonblocking(true)?;
         self.next += 1;
-        self.sessions.insert(
+        self.tcp.insert(
             self.next,
-            Session {
-                path: Default::default(),
-                peer,
-                tunnel: Some(Tunnel {
-                    socket,
-                    endpoint,
-                    rx: vec![],
-                    tx: vec![],
-                }),
-                token: None,
+            Tunnel {
+                origin,
+                socket,
+                claim: Claim::Pending,
+                rx: vec![],
+                tx: vec![],
                 last: Instant::now(),
             },
         );
-        Ok(self.next)
+        Ok(())
     }
     fn guest_key(&self, cfg: &Config, peer: Peer, proto: u8) -> Result<Key> {
         let remote = match peer {
@@ -195,85 +220,85 @@ impl Providers {
     pub fn guest_reply(&mut self, p: &Packet) -> Result<Vec<Output>> {
         let f = self.forwards.get_mut(&p.key).context("missing forward")?;
         f.last = Instant::now();
-        if let Some(ep) = &mut f.guest {
-            return Ok(ep
+        match &mut f.mode {
+            Forwarding::Tcp { guest, .. } => Ok(guest
                 .step(Some(p.raw.to_vec()))?
                 .into_iter()
                 .map(|b| Output::Guest(p.key, b))
-                .collect());
+                .collect()),
+            Forwarding::Udp(peer) => {
+                let peer = *peer;
+                self.send_udp(peer, &p.body[8..])
+            }
         }
-        let peer = f.peer;
-        self.send_udp(peer, &p.body[8..])
     }
     pub fn link(&mut self, cfg: &Config, fd: i32, p: &Packet) -> Result<Vec<Output>> {
         let peer = Peer::Link(fd, p.key);
         if p.key.2 == 17 {
             return self.datagram(cfg, peer, &p.body[8..]);
         }
-        if let Some(f) = self.forwards.values_mut().find(|f| f.peer == peer) {
-            f.last = Instant::now();
-            let ep = f.front.as_mut().unwrap();
-            return Ok(ep
+        let receive = |ep: &mut Endpoint| -> Result<Vec<Output>> {
+            Ok(ep
                 .step(Some(p.raw.to_vec()))?
                 .into_iter()
                 .map(|b| Output::Link(fd, b))
-                .collect());
-        }
-        let id = if let Some((&id, _)) = self.sessions.iter().find(|(_, s)| s.peer == peer) {
-            id
-        } else {
-            ensure!(p.body[13] & 0x17 == 2, "expected SYN");
-            let (a, b) = UnixStream::pair()?;
-            let endpoint =
-                Endpoint::new(p.key.1, None, 1500, cfg.limits.buffer, cfg.limits.queue, a)?;
-            self.admit(cfg, peer, b.into(), Some(endpoint))?
+                .collect())
         };
-        let s = self.sessions.get_mut(&id).unwrap();
-        let ep = s.tunnel.as_mut().unwrap().endpoint.as_mut().unwrap();
-        Ok(ep
-            .step(Some(p.raw.to_vec()))?
-            .into_iter()
-            .map(|b| Output::Link(fd, b))
-            .collect())
+        for f in self.forwards.values_mut() {
+            if let Forwarding::Tcp {
+                origin: Origin::Link(link, key, ep),
+                ..
+            } = &mut f.mode
+                && (*link, *key) == (fd, p.key)
+            {
+                f.last = Instant::now();
+                return receive(ep);
+            }
+        }
+        for t in self.tcp.values_mut() {
+            if let Origin::Link(link, key, ep) = &mut t.origin
+                && (*link, *key) == (fd, p.key)
+            {
+                return receive(ep);
+            }
+        }
+        ensure!(p.body[13] & 0x17 == 2, "expected SYN");
+        let (a, b) = UnixStream::pair()?;
+        let mut ep = Endpoint::new(p.key.1, None, 1500, cfg.limits.buffer, cfg.limits.queue, a)?;
+        let packets = receive(&mut ep)?;
+        self.admit(cfg, Origin::Link(fd, p.key, Box::new(ep)), b.into())?;
+        Ok(packets)
     }
     fn datagram(&mut self, cfg: &Config, peer: Peer, b: &[u8]) -> Result<Vec<Output>> {
         if let Some(payload) = b.strip_prefix(MAGIC) {
             let line = payload.strip_prefix(b"CLAIM ").context("expected claim")?;
             let token = std::str::from_utf8(line)?;
             ensure!(allowed(cfg, token, true), "invalid claim");
-            if let Some(id) = self.claim(token, true) {
-                let s = self.sessions.get_mut(&id).unwrap();
+            if let Some(id) = self.udp_claim(token) {
+                let s = self.udp.get_mut(&id).unwrap();
                 ensure!(s.peer == peer, "already claimed");
                 s.last = Instant::now();
             } else {
                 ensure!(
-                    self.sessions.len() + self.forwards.len() < cfg.limits.flows
-                        && !self
-                            .sessions
-                            .values()
-                            .any(|s| s.tunnel.is_none() && s.peer == peer),
+                    self.flows() < cfg.limits.flows && !self.udp.values().any(|s| s.peer == peer),
                     "provider limit"
                 );
                 self.next += 1;
-                self.sessions.insert(
+                self.udp.insert(
                     self.next,
-                    Session {
+                    UdpClaim {
                         path: Default::default(),
                         peer,
-                        tunnel: None,
-                        token: Some(token.into()),
+                        token: token.into(),
                         last: Instant::now(),
                     },
                 );
             }
-            self.forwards.retain(|k, f| k.2 != 17 || f.peer != peer);
+            self.forwards
+                .retain(|_, f| !matches!(f.mode, Forwarding::Udp(remote) if remote == peer));
             return self.send_udp(peer, b"OK");
         }
-        if let Some((&id, session)) = self
-            .sessions
-            .iter_mut()
-            .find(|(_, s)| s.peer == peer && s.tunnel.is_none())
-        {
+        if let Some((&id, session)) = self.udp.iter_mut().find(|(_, s)| s.peer == peer) {
             session.last = Instant::now();
             return Ok(vec![Output::Packet(id, b.to_vec())]);
         }
@@ -281,22 +306,17 @@ impl Providers {
         let key = if let Some((&k, f)) = self
             .forwards
             .iter_mut()
-            .find(|(k, f)| k.2 == 17 && f.peer == peer)
+            .find(|(_, f)| matches!(f.mode, Forwarding::Udp(remote) if remote == peer))
         {
             f.last = Instant::now();
             k
         } else {
-            ensure!(
-                self.sessions.len() + self.forwards.len() < cfg.limits.flows,
-                "forward limit"
-            );
+            ensure!(self.flows() < cfg.limits.flows, "forward limit");
             let k = self.guest_key(cfg, peer, 17)?;
             self.forwards.insert(
                 k,
                 Forward {
-                    peer,
-                    front: None,
-                    guest: None,
+                    mode: Forwarding::Udp(peer),
                     started: false,
                     last: Instant::now(),
                 },
@@ -327,14 +347,10 @@ impl Providers {
         }
     }
     pub fn send(&mut self, id: u64, b: &[u8], cfg: &Config) -> Result<Vec<Output>> {
-        let s = self.sessions.get_mut(&id).context("missing provider")?;
-        // Sending to a vanished UDP peer must not renew its lease.
-        ensure!(
-            s.last.elapsed().as_secs() < cfg.limits.idle_secs,
-            "provider expired"
-        );
-        if let Some(t) = &mut s.tunnel {
-            s.last = Instant::now();
+        let idle = cfg.limits.idle_secs;
+        if let Some(t) = self.tcp.get_mut(&id) {
+            ensure!(t.last.elapsed().as_secs() < idle, "provider expired");
+            t.last = Instant::now();
             // Drop whole inner packets under congestion. The inner TCP
             // stack retransmits them without corrupting the outer framing.
             if t.tx.len() + 4 + b.len() > cfg.limits.buffer.max(1504) {
@@ -342,29 +358,32 @@ impl Providers {
             }
             t.tx.extend((b.len() as u32).to_be_bytes());
             t.tx.extend(b);
-            Ok(vec![])
-        } else {
-            if let Some(error) = s.size_error(id, b) {
-                return Ok(vec![error]);
-            }
-            let peer = s.peer;
-            #[cfg(target_os = "linux")]
-            if let Peer::Host(addr) = peer {
-                return self.send_host(id, addr, b, cfg.limits.queue);
-            }
-            s.remember(b);
-            self.send_udp(peer, b)
+            return Ok(vec![]);
         }
+        // Sending to a vanished UDP peer must not renew its lease.
+        let s = self.udp.get_mut(&id).context("missing provider")?;
+        ensure!(s.last.elapsed().as_secs() < idle, "provider expired");
+        if let Some(error) = s.size_error(id, b) {
+            return Ok(vec![error]);
+        }
+        let peer = s.peer;
+        #[cfg(target_os = "linux")]
+        if let Peer::Host(addr) = peer {
+            return self.send_host(id, addr, b, cfg.limits.queue);
+        }
+        s.remember(b);
+        self.send_udp(peer, b)
     }
     pub fn poll(&mut self, cfg: &Config, buf: &mut [u8]) -> Vec<Output> {
         let l = &cfg.limits;
         let mut out = vec![];
-        self.sessions.retain(|_, s| {
-            s.last.elapsed().as_secs()
-                < if s.token.is_none() {
-                    l.handshake_secs
-                } else {
-                    l.idle_secs
+        self.udp
+            .retain(|_, s| s.last.elapsed().as_secs() < l.idle_secs);
+        self.tcp.retain(|_, t| {
+            t.last.elapsed().as_secs()
+                < match t.claim {
+                    Claim::Pending => l.handshake_secs,
+                    Claim::Established(_) => l.idle_secs,
                 }
         });
         for i in 0..self.listeners.len() {
@@ -375,7 +394,7 @@ impl Providers {
                     break;
                 };
                 let _ = socket.set_nodelay(true);
-                let _ = self.admit(cfg, Peer::Host(addr), socket.into(), None);
+                let _ = self.admit(cfg, Origin::Host(addr), socket.into());
             }
             for _ in 0..l.queue {
                 let Ok((n, peer)) = self.listeners[i].1.recv_from(buf) else {
@@ -386,14 +405,11 @@ impl Providers {
                 }
             }
         }
-        for id in self.sessions.keys().copied().collect::<Vec<_>>() {
-            if self.sessions[&id].tunnel.is_none() {
-                continue;
-            }
-            let mut s = self.sessions.remove(&id).unwrap();
+        for id in self.tcp.keys().copied().collect::<Vec<_>>() {
+            let mut s = self.tcp.remove(&id).unwrap();
             match self.step(id, &mut s, cfg, buf, &mut out) {
                 Ok(Disposition::Provider) => {
-                    self.sessions.insert(id, s);
+                    self.tcp.insert(id, s);
                 }
                 Ok(Disposition::Forward) => {
                     let _ = self.forward_tcp(cfg, s);
@@ -405,28 +421,25 @@ impl Providers {
             if f.last.elapsed().as_secs() >= l.idle_secs {
                 return false;
             }
-            if let (Peer::Link(fd, _), Some(ep)) = (f.peer, &mut f.front) {
+            let Forwarding::Tcp { origin, guest } = &mut f.mode else {
+                return true;
+            };
+            if let Origin::Link(fd, _, ep) = origin {
                 let Ok(packets) = ep.step(None) else {
                     return false;
                 };
-                out.extend(packets.into_iter().map(|b| Output::Link(fd, b)));
+                out.extend(packets.into_iter().map(|b| Output::Link(*fd, b)));
             }
-            if let Some(ep) = &mut f.guest {
-                let Ok(packets) = ep.step(None) else {
-                    return false;
-                };
-                out.extend(packets.into_iter().map(|b| Output::Guest(key, b)));
-                if ep.state() == smoltcp::socket::tcp::State::Closed {
-                    return false;
-                }
-            }
-            true
+            let Ok(packets) = guest.step(None) else {
+                return false;
+            };
+            out.extend(packets.into_iter().map(|b| Output::Guest(key, b)));
+            guest.state() != smoltcp::socket::tcp::State::Closed
         });
         out
     }
-    fn forward_tcp(&mut self, cfg: &Config, s: Session) -> Result<()> {
-        let key = self.guest_key(cfg, s.peer, 6)?;
-        let t = s.tunnel.unwrap();
+    fn forward_tcp(&mut self, cfg: &Config, t: Tunnel) -> Result<()> {
+        let key = self.guest_key(cfg, t.origin.peer(), 6)?;
         let guest = Endpoint::new(
             key.1,
             Some(key.0),
@@ -438,9 +451,10 @@ impl Providers {
         self.forwards.insert(
             key,
             Forward {
-                peer: s.peer,
-                front: t.endpoint.map(Box::new),
-                guest: Some(Box::new(guest)),
+                mode: Forwarding::Tcp {
+                    origin: t.origin,
+                    guest: Box::new(guest),
+                },
                 started: false,
                 last: Instant::now(),
             },
@@ -450,20 +464,19 @@ impl Providers {
     fn step(
         &self,
         id: u64,
-        s: &mut Session,
+        t: &mut Tunnel,
         cfg: &Config,
         buf: &mut [u8],
         out: &mut Vec<Output>,
     ) -> Result<Disposition> {
-        let t = s.tunnel.as_mut().unwrap();
-        if let (Peer::Link(fd, _), Some(ep)) = (s.peer, &mut t.endpoint) {
+        if let Origin::Link(fd, _, ep) = &mut t.origin {
             for b in ep.step(None)? {
-                out.push(Output::Link(fd, b))
+                out.push(Output::Link(*fd, b))
             }
             ensure!(ep.state() != smoltcp::socket::tcp::State::Closed, "closed");
         }
         // Peek so the guest receives every byte, including any matching prefix.
-        if s.token.is_none() && t.rx.is_empty() {
+        if matches!(t.claim, Claim::Pending) && t.rx.is_empty() {
             use nix::sys::socket::{MsgFlags, recv};
             let mut prefix = [0; MAGIC.len()];
             let n = match recv(t.socket.as_raw_fd(), &mut prefix, MsgFlags::MSG_PEEK) {
@@ -489,7 +502,7 @@ impl Providers {
                 Err(e) => return Err(e.into()),
             }
         }
-        if s.token.is_none() {
+        if matches!(t.claim, Claim::Pending) {
             ensure!(t.rx.len() <= MAGIC.len() + 263, "claim too large");
             if t.rx.len() <= MAGIC.len() || t.rx.last() != Some(&b'\n') {
                 return Ok(Disposition::Provider);
@@ -497,11 +510,11 @@ impl Providers {
             let line = std::str::from_utf8(&t.rx[MAGIC.len()..t.rx.len() - 1])?;
             let token = line.strip_prefix("CLAIM ").context("expected claim")?;
             ensure!(
-                allowed(cfg, token, false) && self.claim(token, false).is_none(),
+                allowed(cfg, token, false) && self.tcp_claim(token).is_none(),
                 "invalid claim"
             );
-            s.token = Some(token.into());
-            s.last = Instant::now();
+            t.claim = Claim::Established(token.into());
+            t.last = Instant::now();
 
             t.rx.clear();
             t.tx.extend(b"OK\n");
@@ -519,7 +532,7 @@ impl Providers {
             }
             out.push(Output::Packet(id, t.rx[used + 4..used + 4 + n].to_vec()));
             used += 4 + n;
-            s.last = Instant::now();
+            t.last = Instant::now();
         }
         t.rx.drain(..used);
         if !t.tx.is_empty() {
@@ -559,8 +572,8 @@ mod tests {
         providers
             .datagram(&cfg, peer, &[MAGIC.as_slice(), b"CLAIM test"].concat())
             .unwrap();
-        let old = providers.claim("test", true).unwrap();
-        providers.sessions.get_mut(&old).unwrap().last -= Duration::from_secs(cfg.limits.idle_secs);
+        let old = providers.udp_claim("test").unwrap();
+        providers.udp.get_mut(&old).unwrap().last -= Duration::from_secs(cfg.limits.idle_secs);
         assert!(providers.send(old, b"late", &cfg).is_err());
         providers.poll(&cfg, &mut [0; 1500]);
         assert!(!providers.active(old));
@@ -571,6 +584,6 @@ mod tests {
         providers
             .datagram(&cfg, peer, &[MAGIC.as_slice(), b"CLAIM test"].concat())
             .unwrap();
-        assert_ne!(providers.claim("test", true), Some(old));
+        assert_ne!(providers.udp_claim("test"), Some(old));
     }
 }

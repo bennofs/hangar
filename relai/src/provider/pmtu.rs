@@ -1,5 +1,5 @@
 //! Outer path limits belong to a UDP claim, independently of the inner flow.
-use super::{Output, Peer, Providers, Session};
+use super::{Output, Peer, Providers, UdpClaim};
 use crate::wire::{Packet, related, udp, word};
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -25,7 +25,7 @@ impl Peer {
     }
 }
 
-impl Session {
+impl UdpClaim {
     fn inner_mtu(&self) -> usize {
         let ceiling = match self.peer {
             Peer::Link(..) => MAX_INNER - self.peer.overhead(),
@@ -76,7 +76,7 @@ impl Providers {
             return None;
         }
         let peer = Peer::Link(fd, k.reverse());
-        let (&id, s) = self.sessions.iter_mut().find(|(_, s)| s.peer == peer)?;
+        let (&id, s) = self.udp.iter_mut().find(|(_, s)| s.peer == peer)?;
         let h = peer.overhead() - 8;
         let quote = &p.body[8..];
         let len = word(&quote[h + 4..]) as usize;
@@ -163,12 +163,12 @@ mod linux {
             // another peer. Drain it and allow one retry of a failed send.
             for attempt in 0..2 {
                 let Err(err) = send(&self.listeners[i].1, addr, packet) else {
-                    self.sessions.get_mut(&id).unwrap().remember(packet);
+                    self.udp.get_mut(&id).unwrap().remember(packet);
                     break;
                 };
                 let too_big = err.raw_os_error() == Some(libc::EMSGSIZE);
                 self.drain_errors(i, limit, too_big.then_some(addr), &mut out);
-                if let Some(error) = self.sessions[&id].size_error(id, packet) {
+                if let Some(error) = self.udp[&id].size_error(id, packet) {
                     out.push(error);
                     break;
                 }
@@ -253,9 +253,9 @@ mod linux {
             local: bool,
         ) -> Option<Output> {
             let (&id, s) = self
-                .sessions
+                .udp
                 .iter_mut()
-                .find(|(_, s)| s.tunnel.is_none() && s.peer == Peer::Host(peer))?;
+                .find(|(_, s)| s.peer == Peer::Host(peer))?;
             if local {
                 // The caller has the complete packet for synchronous errors.
                 s.learn(outer);
@@ -291,24 +291,23 @@ mod linux {
             let b = "127.0.0.1:1235".parse().unwrap();
             let (one, two) = (1, 2);
             for (id, addr) in [(one, a), (two, b)] {
-                let mut s = Session {
+                let mut s = UdpClaim {
                     path: Path::default(),
                     peer: Peer::Host(addr),
-                    tunnel: None,
-                    token: Some(id.to_string()),
+                    token: id.to_string(),
                     last: Instant::now(),
                 };
                 s.remember(&[0x45; 1450]);
                 s.remember(&[0x60; 1400]);
-                providers.sessions.insert(id, s);
+                providers.udp.insert(id, s);
             }
             assert!(providers.host_mtu(a, 1300, &[1; 8], false).is_none());
             assert!(
                 matches!(providers.host_mtu(a, 1400, &[0x45; 28], false), Some(Output::Mtu(id, packet, 1372)) if id == one && packet.len() == 1450)
             );
-            assert_eq!(providers.sessions[&two].inner_mtu(), MAX_INNER);
+            assert_eq!(providers.udp[&two].inner_mtu(), MAX_INNER);
             assert!(providers.host_mtu(a, 1300, &[], false).is_none());
-            let session = providers.sessions.get_mut(&one).unwrap();
+            let session = providers.udp.get_mut(&one).unwrap();
             assert_eq!(session.inner_mtu(), 1272);
             assert!(!session.learn(1400));
             session.path.learned.as_mut().unwrap().1 -= LIFETIME;

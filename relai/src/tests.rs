@@ -278,14 +278,14 @@ fn inbound_tcp_claim_and_revocation() {
     }
     assert_eq!(reply, b"OK\n");
     assert!(l.e.out.is_empty());
-    assert!(l.e.providers.claim("secret", false).is_some());
+    assert!(l.e.providers.tcp_claim("secret").is_some());
     let update = Config::parse(&format!(
         "{base}\nmode='pass'\n[log]\ndirectory='{}'",
         l.dir.display()
     ))
     .unwrap();
     l.e.reload(update).unwrap();
-    assert!(l.e.providers.claim("secret", false).is_none());
+    assert!(l.e.providers.tcp_claim("secret").is_none());
 }
 
 #[test]
@@ -304,8 +304,8 @@ fn provider_tokens_are_protocol_specific() {
     b.send(&udp(api, &claim_bytes(b"CLAIM secret"))).unwrap();
     l.push(&udp(api, &claim_bytes(b"CLAIM other")));
     l.tick();
-    assert!(l.e.providers.claim("secret", true).is_none());
-    assert!(l.e.providers.claim("other", true).is_none());
+    assert!(l.e.providers.udp_claim("secret").is_none());
+    assert!(l.e.providers.udp_claim("other").is_none());
     assert!(b.recv(&mut [0; 64]).is_err());
     assert!(l.e.out.is_empty());
     for token in ["", "two words", "line\nbreak"] {
@@ -396,11 +396,11 @@ fn tls_mitm_and_passthrough() {
                 socket
                     .set_read_timeout(Some(Duration::from_secs(2)))
                     .unwrap();
-                (app::Transport::Local(socket), Some(task))
+                (app::Transport::Plain(socket.into()), Some(task))
             } else {
                 let (sock, _) = listener.accept().unwrap();
                 sock.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-                (app::Transport::Host(sock), None)
+                (app::Transport::Plain(sock.into()), None)
             };
             let mut s = rustls::StreamOwned::new(server, sock);
             let mut b = [0; 5];
@@ -581,7 +581,7 @@ fn claim_tcp(l: &mut Lab, dst: SocketAddr) -> (UnixStream, thread::JoinHandle<()
     b.write_all(&MAGIC[7..]).unwrap();
     b.write_all(b"CLAIM v").unwrap();
     l.tick();
-    assert!(l.e.providers.claim("vpn", false).is_none());
+    assert!(l.e.providers.tcp_claim("vpn").is_none());
     b.write_all(b"pn\n").unwrap();
     l.tick();
     let mut ok = [0; 3];
@@ -1200,7 +1200,7 @@ fn linux_udp_path_mtu() {
         l.tick();
         let mut buf = [0; 1500];
         assert_eq!(b.recv(&mut buf).unwrap(), 2);
-        let id = l.e.providers.claim("vpn", true).unwrap();
+        let id = l.e.providers.udp_claim("vpn").unwrap();
         let k = Key(
             CLIENT.parse().unwrap(),
             "192.0.2.1:1000".parse().unwrap(),
@@ -1219,7 +1219,7 @@ fn linux_udp_path_mtu() {
         l.push(&packet);
         let n = b.recv(&mut buf).unwrap();
         assert_eq!(buf[..n], packet);
-        assert_eq!(l.e.providers.claim("vpn", true), Some(id));
+        assert_eq!(l.e.providers.udp_claim("vpn"), Some(id));
         b.send(&udp(k.reverse(), b"pong")).unwrap();
         assert_eq!(l.pop(), udp(k.reverse(), b"pong"));
     }

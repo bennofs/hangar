@@ -76,11 +76,11 @@ impl Worker {
             self.dial
                 .try_send(Dial(self.key, r.to_owned(), b))
                 .map_err(|_| anyhow::anyhow!("provider unavailable"))?;
-            Transport::Local(a)
+            Transport::Plain(a.into())
         } else {
             let t = TcpStream::connect_timeout(&self.key.1, timeout)?;
             t.set_nodelay(true)?;
-            Transport::Host(t)
+            Transport::Plain(t.into())
         };
         s.timeout(timeout)?;
         Ok(s)
@@ -187,7 +187,7 @@ impl Worker {
         let mut p = self.authorize(&client)?;
         *self.active.lock().unwrap() = Some(p.clone());
         let c = self.policy.lock().unwrap().cfg.clone();
-        let mut front = Transport::Local(client);
+        let mut front = Transport::Plain(client.into());
         if p.decision.protocol() == Proto::Fetch {
             let mut b = [0; 1];
             let https = recv(front.as_raw_fd(), &mut b, MsgFlags::MSG_PEEK)? == 1 && b[0] == 22;
@@ -259,8 +259,7 @@ impl Worker {
 }
 
 pub enum Transport {
-    Local(UnixStream),
-    Host(TcpStream),
+    Plain(socket2::Socket),
     Secure(Box<rustls::Connection>, Box<Transport>),
 }
 impl Transport {
@@ -269,11 +268,7 @@ impl Transport {
     }
     fn timeout(&self, d: Duration) -> io::Result<()> {
         match self {
-            Self::Local(s) => {
-                s.set_write_timeout(Some(d))?;
-                s.set_read_timeout(Some(d))
-            }
-            Self::Host(s) => {
+            Self::Plain(s) => {
                 s.set_write_timeout(Some(d))?;
                 s.set_read_timeout(Some(d))
             }
@@ -282,15 +277,13 @@ impl Transport {
     }
     fn nonblocking(&self) -> io::Result<()> {
         match self {
-            Self::Local(s) => s.set_nonblocking(true),
-            Self::Host(s) => s.set_nonblocking(true),
+            Self::Plain(s) => s.set_nonblocking(true),
             Self::Secure(_, s) => s.nonblocking(),
         }
     }
     pub fn finish(&mut self) -> io::Result<()> {
         match self {
-            Self::Local(s) => s.shutdown(Shutdown::Write),
-            Self::Host(s) => s.shutdown(Shutdown::Write),
+            Self::Plain(s) => s.shutdown(Shutdown::Write),
             Self::Secure(c, s) => {
                 c.send_close_notify();
                 while c.wants_write() {
@@ -304,8 +297,7 @@ impl Transport {
 impl AsRawFd for Transport {
     fn as_raw_fd(&self) -> i32 {
         match self {
-            Self::Local(s) => s.as_raw_fd(),
-            Self::Host(s) => s.as_raw_fd(),
+            Self::Plain(s) => s.as_raw_fd(),
             Self::Secure(_, s) => s.as_raw_fd(),
         }
     }
@@ -313,8 +305,7 @@ impl AsRawFd for Transport {
 impl Read for Transport {
     fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
         match self {
-            Self::Local(s) => s.read(b),
-            Self::Host(s) => s.read(b),
+            Self::Plain(s) => s.read(b),
             Self::Secure(c, s) => loop {
                 match c.reader().read(b) {
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
@@ -329,8 +320,7 @@ impl Read for Transport {
 impl Write for Transport {
     fn write(&mut self, b: &[u8]) -> io::Result<usize> {
         match self {
-            Self::Local(s) => s.write(b),
-            Self::Host(s) => s.write(b),
+            Self::Plain(s) => s.write(b),
             Self::Secure(c, s) => {
                 while c.is_handshaking() || c.wants_write() {
                     c.complete_io(s)?;
@@ -345,8 +335,7 @@ impl Write for Transport {
     }
     fn flush(&mut self) -> io::Result<()> {
         match self {
-            Self::Local(s) => s.flush(),
-            Self::Host(s) => s.flush(),
+            Self::Plain(s) => s.flush(),
             Self::Secure(c, s) => {
                 while c.wants_write() {
                     c.write_tls(s)?;

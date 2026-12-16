@@ -7,7 +7,7 @@ use nix::sys::time::TimeValLike;
 use std::os::fd::OwnedFd;
 
 enum Device {
-    Descriptor(Link, OwnedFd, OwnedFd),
+    Descriptor(Ingress, OwnedFd, OwnedFd),
     Virtio(Box<vhost::fixture::Guest>),
 }
 impl Device {
@@ -26,13 +26,15 @@ impl Device {
             (a.into(), b.into())
         };
         nonblock(host.as_raw_fd()).unwrap();
+        let link = Link {
+            fd: host.as_raw_fd(),
+            ..Link::default()
+        };
         Self::Descriptor(
-            Link {
-                fd: host.as_raw_fd(),
-                stream,
-                rx: vec![],
-                tx: vec![],
-                pos: 0,
+            if stream {
+                Ingress::Stream(link)
+            } else {
+                Ingress::Raw(link)
             },
             guest,
             host,
@@ -60,14 +62,14 @@ impl Device {
                 use nix::sys::socket::{MsgFlags, recv};
                 let fd = guest.as_raw_fd();
                 if let Some(b) = frame {
-                    if link.stream {
+                    if matches!(link, Ingress::Stream(_)) {
                         unistd::write(fd, &(b.len() as u32).to_be_bytes()).unwrap();
                     }
                     assert_eq!(unistd::write(fd, &b).unwrap(), b.len());
                 }
                 assert!(link.pump(&mut l.e, &mut buf).unwrap());
                 loop {
-                    let n = if link.stream {
+                    let n = if matches!(link, Ingress::Stream(_)) {
                         if recv(fd, &mut buf[..4], MsgFlags::MSG_DONTWAIT).is_err() {
                             break;
                         }
@@ -169,7 +171,7 @@ fn transfer(proto: &str, mode: &str, capture: bool, size: usize) -> Duration {
     let expected = response.clone();
     let server = secure.then(|| tls::server(&l.e.cfg, "local.test", &l.e.audit).unwrap());
     let remote = thread::spawn(move || {
-        let mut s = Transport::Host(listener.accept().unwrap().0);
+        let mut s = Transport::Plain(listener.accept().unwrap().0.into());
         if let Some(c) = server {
             s = s.tls(c.into())
         }
@@ -189,9 +191,9 @@ fn transfer(proto: &str, mode: &str, capture: bool, size: usize) -> Duration {
         endpoint = Some(
             stack::Endpoint::new(CLIENT.parse().unwrap(), Some(dst), 1500, 65536, 64, a).unwrap(),
         );
-        Transport::Local(b)
+        Transport::Plain(b.into())
     } else {
-        Transport::Host(TcpStream::connect(dst).unwrap())
+        Transport::Plain(TcpStream::connect(dst).unwrap().into())
     };
     if secure {
         let mut roots = rustls::RootCertStore::empty();
