@@ -1,6 +1,6 @@
 //! Compile anonymous FETCH patterns once and validate complete requests
 //! before constructing an independent, origin-form upstream message.
-use super::{Proto, Rule, name};
+use super::{Proto, Rule, RuleMode, name};
 use anyhow::{Context, Result, bail, ensure};
 use regex::Regex;
 pub struct Target {
@@ -116,7 +116,7 @@ fn compile(s: &str) -> Result<Regex> {
     Ok(Regex::new(&pat)?)
 }
 impl Target {
-    pub fn parse(line: &str, route: Option<String>) -> Result<Vec<Self>> {
+    pub fn parse(line: &str, mode: RuleMode) -> Result<Vec<Self>> {
         let fields: Vec<_> = line.split_whitespace().collect();
         let (url, filter) = match fields.as_slice() {
             ["GET", u] => (*u, None),
@@ -138,11 +138,11 @@ impl Target {
                 };
                 let mut t = Self::parse(
                     &format!("GET {base}/info/refs?service=git-upload-pack"),
-                    route.clone(),
+                    mode.clone(),
                 )?;
                 t.extend(Self::parse(
                     &format!("POST {base}/git-upload-pack? git-upload-pack"),
-                    route,
+                    mode,
                 )?);
                 return Ok(t);
             }
@@ -183,8 +183,8 @@ impl Target {
                         protocol: Proto::Fetch,
                         host,
                         port,
-                        route: route.clone(),
-                        intercept: false,
+                        mode: mode.clone(),
+                        tls_mitm: false,
                     },
                     pattern: pattern.clone(),
                     filter: filter.clone(),

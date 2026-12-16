@@ -11,7 +11,6 @@ use smoltcp::{
 use std::{
     io::{self, Read, Write},
     net::{Shutdown, SocketAddr},
-    os::unix::net::UnixStream,
 };
 struct Link {
     rx: Option<Vec<u8>>,
@@ -55,7 +54,7 @@ pub struct Endpoint {
     link: Link,
     set: SocketSet<'static>,
     handle: SocketHandle,
-    pipe: UnixStream,
+    pipe: socket2::Socket,
     eof: bool,
     born: std::time::Instant,
 }
@@ -66,8 +65,9 @@ impl Endpoint {
         mtu: usize,
         cap: usize,
         limit: usize,
-        pipe: UnixStream,
+        pipe: impl Into<socket2::Socket>,
     ) -> Result<Self> {
+        let pipe = pipe.into();
         pipe.set_nonblocking(true)?;
         let mut link = Link {
             rx: None,

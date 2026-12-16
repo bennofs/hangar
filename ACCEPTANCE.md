@@ -1,12 +1,9 @@
 # relai
 
 Proxy IPv4 and IPv6 traffic for one Ethernet client. Assume the client is
-hostile. Packets from the inbound and outbound Unix datagram packet
-sockets are more trusted and may receive less stringent validation.
-Still enforce flow matching.
-
-Deny by default. Never forward client-initiated traffic directly. Relai
-originates every upstream connection, datagram and ping.
+hostile. Trust the host firewall for inbound filtering. Deny client-initiated
+traffic by default. Relai originates upstream traffic through direct host
+sockets or an authenticated provider.
 
 ## Operation
 
@@ -38,20 +35,18 @@ originates every upstream connection, datagram and ping.
 - Apply backpressure on slow links without stalling unrelated flows.
   Preserve TCP half-close and UDP datagram boundaries.
 
-## Packet sockets
+## Inbound sockets and providers
 
-- Accept optional connected Unix datagram sockets from the caller for
-  rootless inbound access and outbound routes. Use separate sockets for
-  each role. Carry one raw IPv4 or IPv6 packet per datagram in either
-  direction. Leave external transports and routing to the caller.
-- On inbound sockets deliver TCP and UDP to any client port and ICMP echo
-  to the client. Preserve source addresses. Return only matching replies
-  through the same socket while the flow is active. Apply outbound policy
-  to all other client traffic. Include inbound flows in logs and captures.
-- On outbound packet sockets Relai originates each flow from its own IP
-  stack using the client's validated source IP address. Accept only replies
-  and related errors for that flow. Provide a default MTU with an optional
-  per-route override.
+- Accept connected Unix datagram sockets for inbound access. Deliver raw
+  IP packets addressed to the guest without firewalling. Track return paths
+  for matching replies. Apply outbound policy to other client traffic.
+- Accept bearer-token claims on host interfaces and via the gateway on
+  inbound sockets. Use a protected network. Keep the guest Ethernet
+  capture independent of provider connections and never log claim tokens.
+- Carry raw IP packets over TCP for TCP, TLS and FETCH rules and over UDP
+  for UDP and ICMP. Preserve the client source IP and originate TCP with an
+  independent stack. Only accept replies and related errors for flows on
+  the matching claim. Expire claims and revoke flows on policy changes.
 
 ## Outbound DNS and policy
 
@@ -77,16 +72,18 @@ originates every upstream connection, datagram and ping.
 - Record the generation with each authorization. Before each transfer on
   an open flow, compare generations. If unchanged, skip reauthorization.
   Otherwise reauthorize before forwarding. Terminate flows denied or
-  assigned a different route and require a new connection or flow.
+  assigned a different token and require a new connection or flow.
   Record the new generation for continuing flows.
 - Allow TCP, UDP and TLS by host and port, with optional `*` fallback.
   Wildcards reach only public addresses outside the host. Specific rules
   take precedence over wildcards. Enforce FETCH before TLS rules
   and TLS before raw TCP. Never retry a denial under a broader rule.
-- Select direct host networking or a named outbound packet socket per
-  rule. Never fall back to direct access if the socket fails. UDP rules
+- Require `mode = "pass"` or `mode = "hook"` for
+  every rule, including FETCH. Only hook rules take a `hook_token`
+  and they require it. Never fall back to direct access when a proxy is
+  unavailable. UDP rules
   apply independently, including QUIC.
-- Pass TLS through unchanged by default. On TLS rules, `intercept = true`
+- Pass TLS through unchanged by default. On TLS rules, `tls_mitm = true`
   terminates client TLS with the supplied CA certificate and private key
   and opens a new TLS connection without upstream certificate validation,
   regardless of route.
@@ -116,21 +113,21 @@ originates every upstream connection, datagram and ping.
 - Log FETCH per request in place of transport records. Include method and
   canonical path without query, e.g.
   `FETCH cf.install.determinate.systems:443 POST /check-in`.
-- Lightweight mode stores metadata only. Merge by direction, protocol, peer,
+- Merge metadata by direction, protocol, peer,
   port, route, decision, outcome, reason and FETCH method and path.
   Flush after five minutes of inactivity, at the memory limit and on
   shutdown. Start a new record after each flush.
-- Full mode keeps each attempt separate and captures raw Ethernet traffic
-  as pcapng for storage and live streaming. Embed available TLS session
-  keys in Decryption Secrets Blocks. Restrict access to both outputs.
+- When packet capture is enabled, store raw Ethernet traffic in rotating
+  pcapng segments for storage and live streaming. Embed available TLS
+  session keys in Decryption Secrets Blocks. Restrict access to both outputs.
 - Before accepting a record into memory, preallocate enough disk space
   for its worst-case encoded size and all flush overhead. Flushing must
   succeed even if the disk fills afterward. Crashes may lose unflushed
   records. Compress logs and captures with Zstandard at low CPU cost.
   Provide CLI reading, filtering and export.
-- Apply one disk budget to logs and captures. Reclaim oldest first, keeping
-  every record newer than the configured minimum retention age, measured
-  from its last event. Stop forwarding, including on open flows, whenever
+- Apply separate budgets to logs and captures. Within each, reclaim the
+  oldest files first. Protect each file for the configured minimum
+  retention age from its last event. Stop forwarding, including on open flows, whenever
   space cannot be reserved. Resume when space becomes available.
 
 ## Documentation, review and testing
@@ -144,8 +141,8 @@ originates every upstream connection, datagram and ping.
   dependency contracts. Keep dependencies explicit and acyclic.
 - Run the parallel core functional suite in **under one minute** including
   setup and cleanup. Use local upstreams and real Ethernet ingress. Exercise
-  both IP families, inbound reply matching and expiry, outbound route
-  selection and failure, flow termination on route changes, DNS
+  both IP families, inbound reply matching and expiry, provider claim
+  selection and failure, flow termination on token changes, DNS
   rotation and expiry, resource limits, retention and full-disk flushes.
 - Test rootless `runsc` startup, allowed and denied IPv4 traffic and
   shutdown without privileged networking helpers.
@@ -154,4 +151,4 @@ originates every upstream connection, datagram and ping.
   midstream resets, stalled, truncated and malformed responses and recovery.
 - Benchmark TCP, UDP, TLS passthrough, intercepted TLS and FETCH against
   direct transfers per ingress. Measure throughput, latency, CPU and memory
-  under concurrent load with each logging mode.
+  under concurrent load with and without packet capture.

@@ -1,4 +1,4 @@
-//! TLS termination. Only explicit intercept rules can skip chain verification.
+//! TLS termination. Only explicit tls_mitm rules can skip chain verification.
 //! Even on those connections rustls verifies handshake signatures.
 use crate::{audit::Audit, policy::Config};
 use anyhow::{Context, Result, ensure};
@@ -21,8 +21,8 @@ pub fn provider() -> Arc<crypto::CryptoProvider> {
 }
 
 #[derive(Debug)]
-struct Intercept;
-impl ServerCertVerifier for Intercept {
+struct TlsMitm;
+impl ServerCertVerifier for TlsMitm {
     fn verify_server_cert(
         &self,
         _: &CertificateDer<'_>,
@@ -86,17 +86,17 @@ pub fn server(c: &Config, n: &str, a: &Audit) -> Result<ServerConnection> {
             vec![leaf.der().clone()],
             PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
         )?;
-    if c.log.full {
+    if c.pcap.enabled {
         cfg.key_log = Arc::new(Keys(a.clone()))
     }
     Ok(ServerConnection::new(Arc::new(cfg))?)
 }
-pub fn client(n: &str, intercept: bool, a: &Audit, full: bool) -> Result<ClientConnection> {
+pub fn client(n: &str, tls_mitm: bool, a: &Audit, capture: bool) -> Result<ClientConnection> {
     let b =
         ClientConfig::builder_with_provider(provider()).with_safe_default_protocol_versions()?;
-    let mut cfg = if intercept {
+    let mut cfg = if tls_mitm {
         b.dangerous()
-            .with_custom_certificate_verifier(Arc::new(Intercept))
+            .with_custom_certificate_verifier(Arc::new(TlsMitm))
             .with_no_client_auth()
     } else {
         let mut roots = RootCertStore::empty();
@@ -104,7 +104,7 @@ pub fn client(n: &str, intercept: bool, a: &Audit, full: bool) -> Result<ClientC
         ensure!(!roots.is_empty(), "no trust roots");
         b.with_root_certificates(roots).with_no_client_auth()
     };
-    if full {
+    if capture {
         cfg.key_log = Arc::new(Keys(a.clone()))
     }
     Ok(ClientConnection::new(

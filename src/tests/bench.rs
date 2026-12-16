@@ -85,7 +85,7 @@ impl Device {
     }
 }
 
-fn transfer(proto: &str, mode: &str, full: bool, size: usize) -> Duration {
+fn transfer(proto: &str, mode: &str, capture: bool, size: usize) -> Duration {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
     let dst = if proto == "udp" {
@@ -93,24 +93,25 @@ fn transfer(proto: &str, mode: &str, full: bool, size: usize) -> Duration {
     } else {
         listener.local_addr().unwrap()
     };
-    let secure = matches!(proto, "tls" | "intercept");
+    let secure = matches!(proto, "tls" | "tls_mitm");
     let rule = if proto == "fetch" {
         format!(
-            "[[fetch]]\nrule='GET http://local.test:{}/data'",
+            "[[fetch]]\nmode='pass'\nrule='GET http://local.test:{}/data'",
             dst.port()
         )
     } else {
         format!(
-            "[[rules]]\nhost='local.test'\nport={}\nprotocol='{}'\nintercept={}",
+            "[[rules]]\nmode='pass'\nhost='local.test'\nport={}\nprotocol='{}'\ntls_mitm={}",
             dst.port(),
             if secure { "tls" } else { proto },
-            proto == "intercept"
+            proto == "tls_mitm"
         )
     };
     let mut l = Lab::new("");
     let mut cfg = Config::parse(&format!(
-        "[dns]\n'local.test'=['127.0.0.1']\n{}\n[log]\ndirectory='{}'\nfull={full}",
-        rule.replace("intercept=true", "intercept=false"),
+        "[dns]\n'local.test'=['127.0.0.1']\n{}\n[log]\ndirectory='{}'\n[pcap]\nenabled={capture}\ndirectory='{}/pcap'",
+        rule.replace("tls_mitm=true", "tls_mitm=false"),
+        l.dir.display(),
         l.dir.display()
     ))
     .unwrap();
@@ -119,10 +120,10 @@ fn transfer(proto: &str, mode: &str, full: bool, size: usize) -> Duration {
     let key = rcgen::KeyPair::generate().unwrap();
     let cert = ca.self_signed(&key).unwrap();
     cfg.issuer = Some(rcgen::Issuer::new(ca, key));
-    if proto == "intercept" {
-        cfg.rules[0].intercept = true
+    if proto == "tls_mitm" {
+        cfg.layers[0].rules[0].tls_mitm = true
     }
-    let journal = audit::Journal::open(cfg.log.clone()).unwrap();
+    let journal = audit::Journal::open(cfg.log.clone(), &cfg.pcap).unwrap();
     l.e = Engine::new(cfg, journal, false);
     let mut device = (mode != "direct").then(|| Device::new(mode, &l.dir));
     let mut out = std::collections::VecDeque::new();
@@ -234,7 +235,7 @@ fn transfer(proto: &str, mode: &str, full: bool, size: usize) -> Duration {
 #[test]
 #[ignore = "run with tests/benchmark.sh"]
 fn benchmark() {
-    let case = env::var("RELAI_CASE").unwrap_or("tcp raw light".into());
+    let case = env::var("RELAI_CASE").unwrap_or("tcp raw off".into());
     let fields = case.split_whitespace().collect::<Vec<_>>();
     let size: usize = env::var("RELAI_BYTES").map_or(65536, |v| v.parse().unwrap());
     let count = env::var("RELAI_CONCURRENCY").map_or(4, |v| v.parse::<usize>().unwrap());
@@ -245,7 +246,7 @@ fn benchmark() {
     let start = Instant::now();
     let mut latency = thread::scope(|s| {
         (0..count)
-            .map(|_| s.spawn(|| transfer(fields[0], fields[1], fields[2] == "full", size)))
+            .map(|_| s.spawn(|| transfer(fields[0], fields[1], fields[2] == "on", size)))
             .collect::<Vec<_>>()
             .into_iter()
             .map(|t| t.join().unwrap().as_secs_f64() * 1000.)

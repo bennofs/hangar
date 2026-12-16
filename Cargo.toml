@@ -14,7 +14,7 @@ httparse = "1"
 nix = { version = "0.26", default-features = false, features = ["socket", "fs", "net", "uio"] }
 rcgen = { version = "0.14", features = ["x509-parser"] }
 regex = { package = "regex-lite", version = "0.1" }
-rustix = { version = "1", features = ["fs"] }
+rustix = { version = "1.1", features = ["fs"] }
 rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
 rustls-native-certs = "0.8"
 ruzstd = { version = "0.8", default-features = false, features = ["std"] }
@@ -23,7 +23,7 @@ serde_json = "1"
 signal-hook = "0.4"
 simple-dns = "0.13"
 smoltcp = { version = "0.13", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp"] }
-socket2 = "0.6"
+socket2 = { version = "0.6.7", features = ["all"] }
 toml = "0.5"
 x509-parser = "0.18"
 
