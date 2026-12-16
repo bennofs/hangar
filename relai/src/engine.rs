@@ -3,7 +3,8 @@
 use crate::{
     app::{Dial, Worker},
     audit::{Audit, Event},
-    policy::{Config, Policy, Proto, Rule, Shared},
+    policy::{Config, Decision, Policy, Proto, Shared},
+    provider::{Output, Providers},
     stack::Endpoint,
     wire::*,
 };
@@ -30,17 +31,18 @@ struct Inbound {
     sequence: u16,
 }
 struct Datagram {
-    rule: Rule,
+    decision: Decision,
     generation: u64,
     last: Instant,
     socket: Option<UdpSocket>,
     sequence: u16,
     original: Vec<u8>,
+    claim: Option<u64>,
 }
 struct Tcp {
     active: crate::app::Active,
     front: Endpoint,
-    back: Option<(String, Endpoint)>,
+    back: Option<(u64, Endpoint)>,
     last: Instant,
     born: Instant,
     started: bool,
@@ -71,6 +73,7 @@ impl Drop for Count {
     }
 }
 pub struct Engine {
+    pub providers: Providers,
     pub policy: Shared,
     pub audit: Audit,
     pub cfg: Arc<Config>,
@@ -148,6 +151,7 @@ impl Engine {
         let policy = Policy::new(cfg);
         let cfg = policy.lock().unwrap().cfg.clone();
         Self {
+            providers: Providers::default(),
             next_advertisement: cfg
                 .prefix()
                 .map(|_| Instant::now() + Duration::from_secs(10)),
@@ -165,6 +169,58 @@ impl Engine {
             data: HashMap::new(),
             tcp: HashMap::new(),
             workers: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+    pub fn reload(&mut self, c: Config) -> Result<()> {
+        let mut policy = self.policy.lock().unwrap();
+        self.providers.listen(&c)?;
+        if let Err(e) = policy.reload(c) {
+            self.providers.refresh(&self.cfg);
+            return Err(e);
+        }
+        self.cfg = policy.cfg.clone();
+        self.providers.refresh(&self.cfg);
+        Ok(())
+    }
+    fn api(&self, k: Key) -> bool {
+        self.cfg.providers_enabled()
+            && matches!(k.2, 6 | 17)
+            && self.cfg.internal(k.1.ip())
+            && k.1.port() == self.cfg.provider_port()
+    }
+    fn outputs(&mut self, outputs: Vec<Output>) {
+        for output in outputs {
+            match output {
+                Output::Guest(k, b) => {
+                    // A shared listener must never take over an existing return path.
+                    if self.tcp.contains_key(&k)
+                        || self.data.contains_key(&k)
+                        || self.inbound.contains_key(&k)
+                    {
+                        self.providers.discard_forward(k);
+                        continue;
+                    }
+                    if let Some(new) = self.providers.mark_forward(k) {
+                        let mut e = Event::new(k, true);
+                        e.route = "provider-port".into();
+                        if self
+                            .audit
+                            .lock()
+                            .unwrap()
+                            .record(&e, new, false, b.len())
+                            .is_ok()
+                        {
+                            self.reply(&b);
+                        }
+                    }
+                }
+                Output::Link(fd, b) => {
+                    let _ = packet_send(fd, &b);
+                }
+                Output::Packet(id, b) => {
+                    let _ = self.provider_packet(id, &b);
+                }
+            }
         }
     }
     pub fn shutdown(&mut self) -> Result<()> {
@@ -243,6 +299,17 @@ impl Engine {
             return Ok(());
         }
         self.mac = mac;
+        if self.providers.forwarding(k) {
+            let mut e = Event::new(k, true);
+            e.route = "provider-port".into();
+            self.audit
+                .lock()
+                .unwrap()
+                .record(&e, false, true, p.raw.len())?;
+            let out = self.providers.guest_reply(&p)?;
+            self.outputs(out);
+            return Ok(());
+        }
         if let Some(f) = self.inbound.get_mut(&k) {
             if k.2 == 17
                 || k.2 == 6 && p.body[13] & 0x12 != 2
@@ -374,25 +441,35 @@ impl Engine {
                 denied(&self.audit, k, "flow limit");
                 return Ok(());
             }
-            let Some(rule) = self.policy.lock().unwrap().choose(dst, proto, None) else {
+            let Some(decision) = self.policy.lock().unwrap().choose(dst, proto, None) else {
                 denied(&self.audit, k, "no matching rule");
                 return Ok(());
+            };
+            let claim = if let Some(token) = decision.terminal().mode.hook_token() {
+                let Some(id) = self.providers.claim(token, true) else {
+                    denied(&self.audit, k, "no UDP provider");
+                    return Ok(());
+                };
+                Some(id)
+            } else {
+                None
             };
             self.data.insert(
                 k,
                 Datagram {
-                    rule,
+                    decision,
                     generation,
                     last: Instant::now(),
                     socket: None,
                     sequence: 0,
                     original: vec![],
+                    claim,
                 },
             );
         }
         let d = self.data.get_mut(&k).unwrap();
         let mut e = Event::new(k, false);
-        e.route = d.rule.route.clone().unwrap_or("direct".into());
+        e.route = d.decision.terminal().route();
         self.audit
             .lock()
             .unwrap()
@@ -400,21 +477,18 @@ impl Engine {
         d.last = Instant::now();
         d.sequence = word(&p.body[6..]);
         d.original = p.raw[..p.raw.len().min(1232)].to_vec();
-        if let Some(name) = &d.rule.route {
-            let route = &self.cfg.routes[name];
-            if p.raw.len() > route.mtu {
-                self.reply(&error_packet(k, p.raw, Some(route.mtu)));
+        if let Some(id) = d.claim {
+            if p.raw.len() > 1500 {
+                self.reply(&error_packet(k, p.raw, Some(1500)));
                 return Ok(());
             }
-            let orig = if k.2 == 17 {
-                udp(k, &p.body[8..])
-            } else {
-                ip(k.0.ip(), k.1.ip(), k.2, p.body.to_vec())
-            };
-            if let Err(err) = packet_send(route.fd, &orig) {
-                self.data.remove(&k);
-                denied(&self.audit, k, "route unavailable");
-                return Err(err);
+            match self.providers.send(id, p.raw, &self.cfg) {
+                Ok(out) => self.outputs(out),
+                Err(err) => {
+                    self.data.remove(&k);
+                    denied(&self.audit, k, "provider unavailable");
+                    return Err(err);
+                }
             }
         } else {
             if d.socket.is_none() {
@@ -438,14 +512,63 @@ impl Engine {
             return;
         }
         let mut dst = k.1;
-        dst.set_port(d.rule.port);
-        if s.choose(dst, d.rule.protocol, None).as_ref() != Some(&d.rule) {
+        dst.set_port(d.decision.terminal().port);
+        if s.choose(dst, d.decision.protocol(), None).as_ref() != Some(&d.decision) {
             self.data.remove(&k);
         } else {
             d.generation = s.generation
         }
     }
-    pub fn packet(&mut self, fd: i32, b: &[u8]) -> Result<()> {
+    fn inbound_packet(&mut self, fd: i32, b: &[u8]) -> Result<()> {
+        if let Some(p) = parse(b) {
+            if p.key.2 == 17 && p.key.1.port() == 53 && self.cfg.internal(p.key.1.ip()) {
+                if let Some(answer) = internal_dns(&self.policy, &p.body[8..]) {
+                    packet_send(fd, &udp(p.key.reverse(), &answer))?;
+                }
+                return Ok(());
+            }
+            if self.api(p.key) {
+                let out = self.providers.link(&self.cfg, fd, &p)?;
+                self.outputs(out);
+                return Ok(());
+            }
+            let k = p.key.reverse();
+            if !self.cfg.client(k.0.ip()) {
+                return Ok(());
+            }
+            let new = !self.inbound.contains_key(&k);
+            let mut e = Event::new(k, true);
+            e.route = format!("fd-{fd}");
+            self.audit.lock().unwrap().record(&e, new, false, b.len())?;
+            // Return-path bookkeeping never gates delivery to the guest.
+            if (!new || self.capacity())
+                && !self.tcp.contains_key(&k)
+                && !self.providers.forwarding(k)
+                && !self.data.contains_key(&k)
+            {
+                self.inbound.insert(
+                    k,
+                    Inbound {
+                        fd,
+                        last: Instant::now(),
+                        sequence: word(&p.body[6..]),
+                    },
+                );
+            }
+        } else {
+            let dst = match b.first().map(|v| v >> 4) {
+                Some(4) if b.len() >= 20 => IpAddr::from(<[u8; 4]>::try_from(&b[16..20])?),
+                Some(6) if b.len() >= 40 => IpAddr::from(<[u8; 16]>::try_from(&b[24..40])?),
+                _ => return Ok(()),
+            };
+            if !self.cfg.client(dst) {
+                return Ok(());
+            }
+        }
+        self.reply(b);
+        Ok(())
+    }
+    fn provider_packet(&mut self, id: u64, b: &[u8]) -> Result<()> {
         let Some(p) = parse(b) else { return Ok(()) };
         let k = p.key.reverse();
         if p.raw.len() != b.len() || !self.cfg.client(k.0.ip()) || !valid_ip(k.1.ip()) {
@@ -454,69 +577,38 @@ impl Engine {
         if let Some(quoted) = related(&p) {
             self.revalidate(quoted);
             if quoted.0.ip() == k.0.ip()
-                && self
-                    .data
-                    .get(&quoted)
-                    .and_then(|d| d.rule.route.as_ref())
-                    .is_some_and(|n| self.cfg.routes[n].fd == fd)
+                && self.data.get(&quoted).is_some_and(|d| d.claim == Some(id))
             {
                 self.datagram_reply(quoted, b);
             } else if quoted.0.ip() == k.0.ip()
                 && self
                     .tcp
                     .get(&quoted)
+                    .filter(|t| t.authorized(&self.policy, quoted))
                     .and_then(|t| t.back.as_ref())
-                    .is_some_and(|(n, _)| self.cfg.routes[n].fd == fd)
+                    .is_some_and(|(n, _)| *n == id)
             {
                 self.reply(b);
                 self.tcp.remove(&quoted);
             }
             return Ok(());
         }
-        if self.cfg.inbound.contains(&fd) {
-            if self.tcp.contains_key(&k) || self.data.contains_key(&k) {
-                return Ok(());
-            }
-            let new = !self.inbound.contains_key(&k);
-            if new && (!self.capacity() || k.2 == 6 && p.body[13] & 0x17 != 2)
-                || self.inbound.get(&k).is_some_and(|e| e.fd != fd)
-                || !matches!(k.2, 6 | 17) && !echo(&p, false)
-            {
-                return Ok(());
-            }
-            let mut e = Event::new(k, true);
-            e.route = format!("fd-{fd}");
-            self.audit.lock().unwrap().record(&e, new, false, b.len())?;
-            self.inbound.insert(
-                k,
-                Inbound {
-                    fd,
-                    last: Instant::now(),
-                    sequence: word(&p.body[6..]),
-                },
-            );
-            self.reply(b);
-            if k.2 == 6 && p.body[13] & 4 != 0 {
-                self.inbound.remove(&k);
-            }
-        } else if k.2 == 6 {
+        if k.2 == 6 {
             if let Some(t) = self.tcp.get_mut(&k)
+                && t.last.elapsed().as_secs() < self.cfg.limits.idle_secs
                 && t.authorized(&self.policy, k)
-                && let Some((name, back)) = &mut t.back
-                && self.cfg.routes[name].fd == fd
+                && let Some((claim, back)) = &mut t.back
+                && *claim == id
             {
                 for b in back.step(Some(b.to_vec()))? {
-                    packet_send(fd, &b)?
+                    self.providers.send(id, &b, &self.cfg)?;
                 }
                 t.last = Instant::now();
             }
         } else {
             self.revalidate(k);
             if let Some(d) = self.data.get(&k)
-                && d.rule
-                    .route
-                    .as_ref()
-                    .is_some_and(|n| self.cfg.routes[n].fd == fd)
+                && d.claim == Some(id)
                 && (k.2 == 17 || echo(&p, true) && d.sequence == word(&p.body[6..]))
             {
                 self.datagram_reply(k, b);
@@ -527,7 +619,7 @@ impl Engine {
     fn datagram_reply(&mut self, k: Key, b: &[u8]) {
         let d = self.data.get_mut(&k).unwrap();
         let mut e = Event::new(k, false);
-        e.route = d.rule.route.clone().unwrap_or("direct".into());
+        e.route = d.decision.terminal().route();
         if self
             .audit
             .lock()
@@ -562,31 +654,31 @@ impl Engine {
         }
         let cfg = self.cfg.clone();
         let l = &cfg.limits;
+
         self.inbound
             .retain(|_, f| f.last.elapsed().as_secs() < l.idle_secs);
         self.data
             .retain(|_, f| f.last.elapsed().as_secs() < l.idle_secs);
+        let outputs = self.providers.poll(&cfg, buf);
+        self.outputs(outputs);
+        self.data
+            .retain(|_, f| f.claim.is_none_or(|id| self.providers.active(id)));
         while let Ok(b) = self.answers.try_recv() {
             self.reply(&b)
         }
-        while let Ok(Dial(k, name, pipe)) = self.dials.try_recv() {
+        while let Ok(Dial(k, token, pipe)) = self.dials.try_recv() {
             if let Some(t) = self.tcp.get_mut(&k)
-                && let Some(r) = cfg.routes.get(&name)
-                && let Ok(back) = Endpoint::new(k.0, Some(k.1), r.mtu, l.buffer, l.queue, pipe)
+                && let Some(id) = self.providers.claim(&token, false)
+                && let Ok(back) = Endpoint::new(k.0, Some(k.1), 1500, l.buffer, l.queue, pipe)
             {
-                t.back = Some((name, back))
+                t.back = Some((id, back))
             }
         }
-        for fd in cfg
-            .inbound
-            .iter()
-            .copied()
-            .chain(cfg.routes.values().map(|r| r.fd))
-        {
+        for &fd in &cfg.inbound {
             for _ in 0..l.queue {
                 match recv(fd, buf, MsgFlags::MSG_DONTWAIT) {
                     Ok(n) if n > 0 => {
-                        let _ = self.packet(fd, &buf[..n]);
+                        let _ = self.inbound_packet(fd, &buf[..n]);
                     }
                     _ => break,
                 }
@@ -652,12 +744,15 @@ impl Engine {
                 }
                 t.started = true;
             }
-            if let Some((name, back)) = &mut t.back {
+            if let Some((claim, back)) = &mut t.back {
                 let Ok(packets) = back.step(None) else {
                     continue;
                 };
-                let fd = cfg.routes[name].fd;
-                if packets.iter().any(|b| packet_send(fd, b).is_err()) {
+                if !self.providers.active(*claim)
+                    || packets
+                        .iter()
+                        .any(|b| self.providers.send(*claim, b, &cfg).is_err())
+                {
                     continue;
                 }
                 if back.state() == State::Closed {

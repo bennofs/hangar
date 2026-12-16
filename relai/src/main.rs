@@ -4,6 +4,7 @@ mod app;
 mod audit;
 mod engine;
 mod policy;
+mod provider;
 mod stack;
 mod tls;
 #[cfg(target_os = "linux")]
@@ -17,19 +18,22 @@ use nix::{
     sys::socket::{self, SockType, UnixAddr},
     unistd,
 };
-use policy::{Config, Policy};
+use policy::{Policy, Sources};
 use std::{
-    env, fs,
+    env,
     io::{Read, Write},
     path::PathBuf,
     process::{Command, Stdio},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
+        mpsc,
     },
     thread,
     time::{Duration, Instant},
 };
+#[cfg(test)]
+use {policy::Config, std::fs};
 
 fn random_u64() -> Result<u64> {
     let mut data = [0; 8];
@@ -118,7 +122,7 @@ fn main() -> Result<()> {
     }
     match args.first().map(String::as_str) {
         Some("check") => {
-            Config::parse(&fs::read_to_string(args.get(1).context("config path")?)?)?;
+            Sources::read(args.get(1).context("config path")?.as_ref())?.compile()?;
             return Ok(());
         }
         Some("logs" | "pcap") => {
@@ -174,12 +178,11 @@ fn main() -> Result<()> {
         ensure!(b == [1], "daemon not ready");
         return Ok(());
     }
-    let mut text =
-        fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
-    let c = Config::parse(&text)?;
+    let mut sources = Sources::read(&path)?;
+    let c = sources.compile()?;
     if passt {
         ensure!(
-            c.prefix().is_none() && c.inbound.is_empty() && c.routes.is_empty(),
+            c.prefix().is_none() && c.inbound.is_empty(),
             "passt is outbound IPv4 only"
         );
         for (key, expected) in [
@@ -210,20 +213,16 @@ fn main() -> Result<()> {
             "invalid ingress"
         )
     }
-    for p in c
-        .inbound
-        .iter()
-        .copied()
-        .chain(c.routes.values().map(|r| r.fd))
-    {
+    for &p in &c.inbound {
         ensure!(
             p != fd && socket::getsockopt(p, socket::sockopt::SockType)? == SockType::Datagram,
             "invalid packet fd"
         );
         socket::getpeername::<UnixAddr>(p)?;
     }
-    let audit = audit::Journal::open(c.log.clone())?;
+    let audit = audit::Journal::open(c.log.clone(), &c.pcap)?;
     let mut e = Engine::new(c, audit.clone(), passt);
+    e.providers.listen(&e.cfg)?;
     #[cfg(target_os = "linux")]
     let mut backend = vhost
         .map(|p| vhost::Backend::open(p.as_ref()))
@@ -245,6 +244,18 @@ fn main() -> Result<()> {
         while !s.load(Ordering::Relaxed) {
             Policy::expire(&policy);
             thread::sleep(Duration::from_millis(250))
+        }
+    })?;
+    // Populate the cache before signaling readiness. Reloads wake the worker
+    // so the packet loop never waits for a recursive server.
+    let policy = e.policy.clone();
+    Policy::refresh_rules(&policy);
+    let (refresh, reloads) = mpsc::sync_channel(1);
+    thread::Builder::new().spawn(move || {
+        while reloads.recv_timeout(Duration::from_secs(60))
+            != Err(mpsc::RecvTimeoutError::Disconnected)
+        {
+            Policy::refresh_rules(&policy);
         }
     })?;
     if let Some(f) = value("--ready-fd") {
@@ -273,21 +284,21 @@ fn main() -> Result<()> {
             }
             if last.elapsed() >= Duration::from_millis(200) {
                 last = Instant::now();
-                match fs::read_to_string(&path) {
-                    Ok(new) if new != text => {
-                        text = new;
-                        let mut s = e.policy.lock().unwrap();
-                        match Config::parse(&text).and_then(|c| s.reload(c)) {
-                            Ok(()) => e.cfg = s.cfg.clone(),
+                match Sources::read(&path) {
+                    Ok(new) if new != sources => {
+                        sources = new;
+                        match sources.compile().and_then(|c| e.reload(c)) {
+                            Ok(()) => {
+                                // A pending refresh will pick up the latest config.
+                                let _ = refresh.try_send(());
+                            }
                             Err(err) => eprintln!("reload rejected: {err:#}"),
                         }
                     }
                     Err(err) => eprintln!("reload failed: {err}"),
                     _ => (),
                 }
-                let mut journal = audit.lock().unwrap();
-                journal.flush(false)?;
-                journal.retry()?;
+                audit.lock().unwrap().tick()?;
             }
             thread::sleep(Duration::from_millis(1))
         }

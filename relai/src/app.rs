@@ -1,10 +1,10 @@
-//! TCP workers connect only to the checked numeric address. Named routes
+//! TCP workers connect only to the checked numeric address. Provider claims
 //! request an independent active TCP endpoint from the Ethernet event loop.
 mod fetch;
 use crate::{
     audit::{Audit, Event},
     policy::authority,
-    policy::{Policy, Proto, Rule, Shared},
+    policy::{Decision, Policy, Proto, Shared},
     tls,
     wire::{self, Key},
 };
@@ -36,7 +36,7 @@ pub struct Worker {
 }
 #[derive(Clone)]
 pub struct Permit {
-    pub rule: Rule,
+    pub decision: Decision,
     pub name: Option<String>,
     pub generation: u64,
     pub event: Event,
@@ -50,7 +50,7 @@ impl Permit {
         if policy
             .choose(key.1, Proto::Tcp, self.name.as_deref())
             .as_ref()
-            != Some(&self.rule)
+            != Some(&self.decision)
         {
             return false;
         }
@@ -72,11 +72,11 @@ impl Worker {
     pub fn connect(&self, p: &mut Permit) -> Result<Transport> {
         self.check(p)?;
         let timeout = Duration::from_secs(self.policy.lock().unwrap().cfg.limits.handshake_secs);
-        let s = if let Some(r) = &p.rule.route {
+        let s = if let Some(r) = p.decision.terminal().mode.hook_token() {
             let (a, b) = UnixStream::pair()?;
             self.dial
-                .try_send(Dial(self.key, r.clone(), b))
-                .map_err(|_| anyhow::anyhow!("route unavailable"))?;
+                .try_send(Dial(self.key, r.to_owned(), b))
+                .map_err(|_| anyhow::anyhow!("provider unavailable"))?;
             Transport::Local(a)
         } else {
             let t = TcpStream::connect_timeout(&self.key.1, timeout)?;
@@ -88,19 +88,11 @@ impl Worker {
     }
     fn authorize(&self, client: &UnixStream) -> Result<Permit> {
         let dst = self.key.1;
-        let (first, c) = {
+        let (inspect, c) = {
             let s = self.policy.lock().unwrap();
-            (s.choose(dst, Proto::Tcp, None), s.cfg.clone())
+            (s.inspect(dst), s.cfg.clone())
         };
         let mut host = None;
-        // A broad TCP rule must not hide a restricted authority on this port.
-        let inspect = first.as_ref().is_none_or(|r| {
-            r.protocol != Proto::Tcp
-                || r.host == "*"
-                    && c.rules
-                        .iter()
-                        .any(|s| s.host != "*" && s.port == dst.port() && s.protocol >= Proto::Tcp)
-        });
         if inspect {
             let mut buf = vec![0; c.limits.buffer];
             let start = Instant::now();
@@ -139,10 +131,10 @@ impl Worker {
             Policy::verify(&self.policy, h, dst)?;
         }
         let s = self.policy.lock().unwrap();
-        let rule = s
+        let decision = s
             .choose(dst, Proto::Tcp, host.as_deref())
             .context("no matching rule")?;
-        if rule.protocol == Proto::Tls {
+        if decision.requires_tls() {
             let mut b = [0; 1];
             ensure!(
                 recv(client.as_raw_fd(), &mut b, MsgFlags::MSG_PEEK)? == 1 && b[0] == 22,
@@ -151,16 +143,16 @@ impl Worker {
         }
         let mut event = Event::new(self.key, false);
         event.peer = host.clone().unwrap_or_else(|| {
-            if rule.host == "*" {
+            if decision.terminal().host == "*" {
                 dst.ip().to_string()
             } else {
-                rule.host.clone()
+                decision.terminal().host.clone()
             }
         });
-        event.route = rule.route.clone().unwrap_or("direct".into());
-        event.protocol = format!("{:?}", rule.protocol).to_uppercase();
+        event.route = decision.terminal().route();
+        event.protocol = format!("{:?}", decision.protocol()).to_uppercase();
         Ok(Permit {
-            rule,
+            decision,
             name: host,
             generation: s.generation,
             event,
@@ -197,7 +189,7 @@ impl Worker {
         *self.active.lock().unwrap() = Some(p.clone());
         let c = self.policy.lock().unwrap().cfg.clone();
         let mut front = Transport::Local(client);
-        if p.rule.protocol == Proto::Fetch {
+        if p.decision.protocol() == Proto::Fetch {
             let mut b = [0; 1];
             let https = recv(front.as_raw_fd(), &mut b, MsgFlags::MSG_PEEK)? == 1 && b[0] == 22;
             if https {
@@ -208,9 +200,9 @@ impl Worker {
         }
         self.record(&p.event, true, false, 0)?;
         let mut back = self.connect(&mut p)?;
-        if p.rule.intercept {
+        if p.decision.upstream_mitm() {
             front = front.tls(tls::server(&c, &p.event.peer, &self.audit)?.into());
-            back = back.tls(tls::client(&p.event.peer, true, &self.audit, c.log.full)?.into())
+            back = back.tls(tls::client(&p.event.peer, true, &self.audit, c.pcap.enabled)?.into())
         }
         front.nonblocking()?;
         back.nonblocking()?;
