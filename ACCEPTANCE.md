@@ -135,6 +135,8 @@ originates every upstream connection, datagram and ping.
 
 ## Documentation, review and testing
 
+- Implement Relai in Rust. Forbid unsafe code in every Relai target.
+  Prefer dependencies without unsafe code wherever practical.
 - Keep documentation alongside the code it describes. Briefly summarize
   the purpose and design constraints of each component or module.
   Document further details only when the code does not make them clear.
