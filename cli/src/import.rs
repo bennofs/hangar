@@ -112,6 +112,46 @@ fn local_pull(source: &str) -> Result<File> {
     fs::remove_dir_all(d)?;
     result
 }
+enum Source {
+    Archive(File),
+    Registry(String),
+    Raw(File, u64),
+    Https(String),
+}
+impl Source {
+    fn resolve(source: String, raw: bool, client_pull: bool) -> Result<Self> {
+        if source.starts_with("docker://") {
+            ensure!(!raw && source.len() > 9, "invalid registry import");
+            return if client_pull {
+                Ok(Self::Archive(local_pull(&source)?))
+            } else {
+                Ok(Self::Registry(source))
+            };
+        }
+        ensure!(!client_pull, "--client-pull requires docker://");
+        if source.starts_with("https://") {
+            ensure!(
+                raw && source.len() < 65536,
+                "HTTPS requires --raw and a URL shorter than 64 KiB"
+            );
+            return Ok(Self::Https(source));
+        }
+        ensure!(!source.starts_with("http://"), "disk URLs require HTTPS");
+        let file = File::open(&source).with_context(|| format!("opening import file {source}"))?;
+        let meta = file.metadata()?;
+        ensure!(meta.is_file(), "expected a local file");
+        if raw {
+            ensure!(
+                valid_size(meta.len()),
+                "raw disk size must be a positive multiple of 512 bytes"
+            );
+            Ok(Self::Raw(file, meta.len()))
+        } else {
+            Ok(Self::Archive(file))
+        }
+    }
+}
+
 pub fn run_import(q: Request) -> Result<()> {
     let Op::Import {
         name,
@@ -125,37 +165,12 @@ pub fn run_import(q: Request) -> Result<()> {
     else {
         unreachable!()
     };
-    let registry = source.starts_with("docker://");
-    let https = source.starts_with("https://");
-    ensure!(!client_pull || registry, "--client-pull requires docker://");
-    ensure!(
-        !registry || !raw && source.len() > 9,
-        "invalid registry import"
-    );
-    ensure!(
-        !https || raw && source.len() < 65536,
-        "HTTPS requires --raw and a URL shorter than 64 KiB"
-    );
-    ensure!(!source.starts_with("http://"), "disk URLs require HTTPS");
-    let online = https || registry && !client_pull;
-    let input = if online {
-        None
-    } else if client_pull {
-        Some(local_pull(&source)?)
-    } else {
-        let file = File::open(&source).with_context(|| format!("opening import file {source}"))?;
-        ensure!(file.metadata()?.is_file(), "expected a local file");
-        Some(file)
-    };
-    let size = if raw && !https {
-        let n = input.as_ref().unwrap().metadata()?.len();
-        ensure!(
-            valid_size(n),
-            "raw disk size must be a positive multiple of 512 bytes"
-        );
-        Some(n)
-    } else {
-        None
+    let source = Source::resolve(source, raw, client_pull)?;
+    let raw = matches!(source, Source::Raw(..) | Source::Https(_));
+    let online = matches!(source, Source::Https(_) | Source::Registry(_));
+    let size = match source {
+        Source::Raw(_, n) => Some(n),
+        _ => None,
     };
     let global = q.scope.as_deref() == Some("global");
     let public = public || global;
@@ -194,22 +209,22 @@ pub fn run_import(q: Request) -> Result<()> {
     let vm = builder.vm.clone();
     let result = (|| -> Result<Value> {
         let kind = fs.unwrap_or_default().to_possible_value().unwrap();
-        let data = if https {
-            builder.exec(&["https"], Cursor::new(source.as_bytes()))?
-        } else if raw {
-            builder.exec(&["raw"], input.unwrap())?
-        } else {
-            if let Some(file) = input {
+        let data = match source {
+            Source::Https(url) => builder.exec(&["https"], Cursor::new(url.as_bytes()))?,
+            Source::Raw(file, _) => builder.exec(&["raw"], file)?,
+            Source::Archive(file) => {
                 builder.exec(&["prepare", kind.get_name()], file)?;
-            } else {
-                builder.exec(&["prepare", kind.get_name(), &source], io::empty())?;
+                builder.exec(&["unpack"], io::empty())?
+            }
+            Source::Registry(reference) => {
+                builder.exec(&["prepare", kind.get_name(), &reference], io::empty())?;
                 builder.call(Op::Network {
                     vm: vm.clone(),
                     mode: Mode::Relai,
                     config: None,
                 })?;
+                builder.exec(&["unpack"], io::empty())?
             }
-            builder.exec(&["unpack"], io::empty())?
         };
         let report: Value =
             serde_json::from_slice(&data).context("decoding guest import report")?;

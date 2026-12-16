@@ -397,25 +397,33 @@ fn attach(
     result
 }
 
-fn launch(
-    job: Job,
-    defaults: &Defaults,
-    mut connection: Option<(BufReader<UnixStream>, UnixStream)>,
-    persistent: bool,
-    terminal: Option<String>,
-) -> Result<Frame> {
+type Connection = (BufReader<UnixStream>, UnixStream);
+enum Launch {
+    Exec(Connection),
+    Detached,
+    Foreground(Connection),
+    Terminal(Connection, String),
+}
+
+fn launch(job: Job, defaults: &Defaults, mode: Launch) -> Result<Frame> {
     let console = Arc::new(Console::default());
     let mut subscription = None;
-    let w = if persistent {
-        if let Some((r, s)) = connection.take() {
-            let s = Arc::new(s);
-            subscription = Some((r, s.clone(), console.subscribe(s)?));
+    let mut exec_input = None;
+    let terminal = match &mode {
+        Launch::Terminal(_, id) => Some(id.clone()),
+        _ => None,
+    };
+    let w = match mode {
+        Launch::Exec((r, s)) => {
+            exec_input = Some(r);
+            Output::Exec(Arc::new(Mutex::new(s)))
         }
-        Output::Main(console.clone())
-    } else {
-        Output::Exec(Arc::new(Mutex::new(
-            connection.as_ref().unwrap().1.try_clone()?,
-        )))
+        Launch::Detached => Output::Main(console.clone()),
+        Launch::Foreground((r, s)) | Launch::Terminal((r, s), _) => {
+            let socket = Arc::new(s);
+            subscription = Some((r, socket.clone(), console.subscribe(socket)?));
+            Output::Main(console.clone())
+        }
     };
     let args = if job.args.is_empty() {
         &defaults.args
@@ -476,8 +484,7 @@ fn launch(
             .code()
             .unwrap_or_else(|| 128 + status.signal().unwrap_or_default()))
     };
-    if !persistent {
-        let (r, _) = connection.unwrap();
+    if let Some(r) = exec_input {
         thread::spawn(move || {
             read_input(&job, r, false);
             let _ = process::kill_process_group(pid, Signal::HUP);
@@ -535,10 +542,10 @@ fn serve(s: UnixStream, defaults: &Defaults, systemd_error: &str) -> Result<()> 
             }
             Frame::Exit(0)
         }
-        Guest::Run(job) => launch(job, defaults, Some((r, s.try_clone()?)), false, None)?,
-        Guest::Foreground(job) => launch(job, defaults, Some((r, s.try_clone()?)), true, None)?,
+        Guest::Run(job) => launch(job, defaults, Launch::Exec((r, s.try_clone()?)))?,
+        Guest::Foreground(job) => launch(job, defaults, Launch::Foreground((r, s.try_clone()?)))?,
         Guest::Terminal(job, id) => {
-            launch(job, defaults, Some((r, s.try_clone()?)), true, Some(id))?
+            launch(job, defaults, Launch::Terminal((r, s.try_clone()?), id))?
         }
         request @ (Guest::Attach | Guest::Resume(_)) => {
             let socket = Arc::new(s.try_clone()?);
@@ -579,7 +586,7 @@ fn serve(s: UnixStream, defaults: &Defaults, systemd_error: &str) -> Result<()> 
             if job.args.is_empty() && defaults.args.is_empty() {
                 return send(&s, &Frame::Exit(0));
             }
-            launch(job, defaults, None, true, None)?
+            launch(job, defaults, Launch::Detached)?
         }
         Guest::Systemd => {
             ensure!(systemd_error.is_empty(), "{systemd_error}");
