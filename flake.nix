@@ -14,6 +14,7 @@
       in {
         default = pasiv;
         inherit pasiv;
+        inherit (pasiv) relai;
         fault-injection = pasiv.override { faultInjection = true; };
         fixture = import ./tests { inherit pkgs; };
         systemd = import ./tests/systemd.nix { inherit pkgs; };

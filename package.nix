@@ -10,7 +10,7 @@ let
         src = lib.fileset.toSource {
           root = ./.;
           fileset = lib.fileset.unions ([
-            ./Cargo.lock ./Cargo.toml ./cli/Cargo.toml ./server/Cargo.toml ./guest/Cargo.toml
+            ./Cargo.lock ./Cargo.toml ./cli/Cargo.toml ./server/Cargo.toml ./guest/Cargo.toml ./relai/Cargo.toml
           ] ++ sources);
         };
         cargoExtraArgs = "--locked --offline " + flags;
@@ -20,24 +20,20 @@ let
     in craneLib.buildPackage (args // {
       cargoArtifacts = craneLib.buildDepsOnly args;
     } // extra);
-  relai = (crane.mkLib pkgs).buildPackage {
-    src = (crane.mkLib pkgs).cleanCargoSource ./relai;
-    doCheck = false;
-  };
-  init = build pkgs.pkgsStatic "pasiv-init" [ ./guest/src ] "-p pasiv-guest --bins" {
-    # Cargo requires a target for every workspace member, including the unselected CLI.
-    postPatch = "mkdir -p cli/src && touch cli/src/main.rs";
-  };
+  # Explicit binary targets let Cargo load members whose sources are omitted.
+  relai = build pkgs "relai" [ ./relai/src ] "-p relai" {};
+  init = build pkgs.pkgsStatic "pasiv-init" [ ./guest/src ] "-p pasiv-guest --bins" {};
   guest = import ./guest { inherit pkgs init; };
   host = build pkgs "pasiv" [ ./cli/src ./server/src ./guest/src/lib.rs ] "-p pasiv -p pasiv-server" {
     cargoBuildExtraArgs = lib.optionalString faultInjection "--features pasiv-server/fault-injection";
   };
-  # Snapshot only the two Cargo binaries so each test run uses a matching pair.
+  # Snapshot all host executables together for development builds.
   bin = if devBin == null then "${host}/bin" else builtins.path {
     path = devBin;
     name = "pasiv-dev-bin";
-    filter = path: type: type == "regular" && builtins.elem (baseNameOf path) [ "pasiv" "pasivd" ];
+    filter = path: type: type == "regular" && builtins.elem (baseNameOf path) [ "pasiv" "pasivd" "relai" ];
   };
+  relaiBin = if devBin == null then "${relai}/bin" else bin;
   # Cloud Hypervisor uses a single read-only firmware image and emulated
   # variables. Secure Boot support does not enroll any keys.
   ovmf = pkgs.OVMF-cloud-hypervisor.override {
@@ -56,12 +52,12 @@ let
   });
   vmms = [ pkgs.firecracker cloudHypervisor ];
   closure = rootPaths: "${pkgs.closureInfo { inherit rootPaths; }}/store-paths";
-in pkgs.runCommand "pasiv" { nativeBuildInputs = [ pkgs.makeWrapper ]; passthru = { inherit guest host init; }; } ''
+in pkgs.runCommand "pasiv" { nativeBuildInputs = [ pkgs.makeWrapper ]; passthru = { inherit guest host init relai; }; } ''
   mkdir -p $out/bin
   makeWrapper ${bin}/pasiv $out/bin/pasiv --prefix PATH : ${lib.makeBinPath [ pkgs.skopeo pkgs.curl ]}
   makeWrapper ${bin}/pasivd $out/bin/pasivd \
     --prefix PATH : ${lib.makeBinPath (vmms ++ (with pkgs; [ iproute2 nftables systemd coreutils procps ]))} \
-    --set PASIV_RELAI ${relai}/bin/relai \
+    --set PASIV_RELAI ${relaiBin}/relai \
     --set PASIV_RELAI_LAUNCHER ${./server/relai.py} \
     --set PASIV_PYTHON ${pkgs.python3}/bin/python3 \
     --set PASIV_IP ${pkgs.iproute2}/bin/ip \

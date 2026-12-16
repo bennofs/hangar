@@ -13,7 +13,7 @@ futures-util.workspace = true
 percent-encoding.workspace = true
 tokio-util = { version = "0.7", features = ["io"] }
 anyhow.workspace = true
-toml = "0.5"
+toml.workspace = true
 libc.workspace = true
 nix.workspace = true
 serde.workspace = true
