@@ -5,7 +5,7 @@ mod resolver;
 use anyhow::{Context, Result, ensure};
 pub use pattern::{Target, authority, canonical};
 use resolver::{Answer, Answers, Servers, family, lookup};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use simple_dns::{RCODE, TYPE};
 use std::{
     collections::{HashMap, HashSet},
@@ -15,7 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Limits {
     pub flows: usize,
@@ -43,9 +43,10 @@ impl Default for Limits {
         }
     }
 }
-#[derive(Clone, Deserialize, PartialEq, Debug)]
+#[derive(Clone, Deserialize, Serialize, PartialEq, Debug)]
 #[serde(default, deny_unknown_fields)]
 pub struct Log {
+    #[serde(skip_serializing)]
     pub directory: String,
     pub budget: u64,
     pub retention_secs: u64,
@@ -61,10 +62,11 @@ impl Default for Log {
         }
     }
 }
-#[derive(Clone, Deserialize, PartialEq, Debug)]
+#[derive(Clone, Deserialize, Serialize, PartialEq, Debug)]
 #[serde(default, deny_unknown_fields)]
 pub struct Pcap {
     pub enabled: bool,
+    #[serde(skip_serializing)]
     pub directory: String,
     pub budget: u64,
     pub retention_secs: u64,
@@ -94,6 +96,8 @@ pub struct Config {
     pub limits: Limits,
     pub log: Log,
     pub pcap: Pcap,
+    settings: Option<PathBuf>,
+    pub audit_socket: Option<PathBuf>,
     policies: Vec<PathBuf>,
     #[serde(skip)]
     pub layers: Vec<Layer>,
@@ -178,6 +182,7 @@ impl Rule {
 #[derive(PartialEq)]
 pub struct Sources {
     config: String,
+    settings: String,
     policies: Vec<(PathBuf, String)>,
 }
 impl Sources {
@@ -187,19 +192,50 @@ impl Sources {
         };
         let config = read(path)?;
         let c: Config = toml::from_str(&config)?;
+        let dir = path.parent().context("missing config directory")?;
+        let settings = c
+            .settings
+            .map(|p| read(&dir.join(p)))
+            .transpose()?
+            .unwrap_or_default();
         let mut policies = Vec::new();
         for file in c.policies {
-            let file = path
-                .parent()
-                .context("missing config directory")?
-                .join(file);
+            let file = dir.join(file);
             let text = read(&file)?;
             policies.push((file, text));
         }
-        Ok(Self { config, policies })
+        Ok(Self {
+            config,
+            settings,
+            policies,
+        })
     }
     pub fn compile(&self) -> Result<Config> {
-        let mut c: Config = toml::from_str(&self.config)?;
+        // The integration supplies defaults and all paths. Only merge leaf
+        // settings into known sections, then run the normal strict decoder.
+        let mut config: toml::value::Table = toml::from_str(&self.config)?;
+        let settings: toml::value::Table = toml::from_str(&self.settings)?;
+        for (section, values) in settings {
+            ensure!(
+                matches!(section.as_str(), "limits" | "log" | "pcap"),
+                "unknown settings section {section}"
+            );
+            let toml::Value::Table(fields) = values else {
+                anyhow::bail!("expected settings table")
+            };
+            ensure!(
+                !fields.contains_key("directory"),
+                "directories belong to the integration"
+            );
+            let defaults = config
+                .entry(section)
+                .or_insert_with(|| toml::Value::Table(Default::default()));
+            defaults
+                .as_table_mut()
+                .context("expected settings table")?
+                .extend(fields);
+        }
+        let mut c: Config = toml::Value::Table(config).try_into()?;
         for (path, text) in &self.policies {
             c.layers
                 .push(Layer::parse(text).with_context(|| format!("policy {}", path.display()))?);
@@ -208,6 +244,9 @@ impl Sources {
     }
 }
 impl Config {
+    pub fn settings(&self) -> serde_json::Value {
+        serde_json::json!({"limits":self.limits, "log":self.log, "pcap":self.pcap})
+    }
     pub fn rules(&self) -> impl Iterator<Item = &Rule> {
         self.layers.iter().flat_map(|l| &l.rules)
     }
@@ -285,6 +324,8 @@ impl Config {
                 && l.idle_secs > 0
                 && l.handshake_secs > 0
                 && l.body_bytes > 0
+                && c.log.budget > 0
+                && c.pcap.budget > 0
                 && c.log.records > 0
                 && c.pcap.segment_bytes > 0
                 && c.pcap.segment_secs > 0,
@@ -441,6 +482,9 @@ pub struct Policy {
     pub bodies: usize,
 }
 impl Policy {
+    pub fn dns_usage(&self) -> usize {
+        self.pairs.len()
+    }
     pub fn new(c: Config) -> Shared {
         Arc::new(Mutex::new(Self {
             cfg: Arc::new(c),
@@ -450,7 +494,15 @@ impl Policy {
             bodies: 0,
         }))
     }
+    #[cfg(test)]
     pub fn reload(&mut self, c: Config) -> Result<()> {
+        self.reload_with(c, |_| Ok(()))
+    }
+    pub fn reload_with(
+        &mut self,
+        c: Config,
+        apply: impl FnOnce(&Config) -> Result<()>,
+    ) -> Result<()> {
         let old = &self.cfg;
         ensure!(
             old.ipv4 == c.ipv4
@@ -458,9 +510,10 @@ impl Policy {
                 && old.ipv6 == c.ipv6
                 && old.inbound == c.inbound
                 && old.provider_port == c.provider_port
-                && old.log == c.log
-                && old.pcap == c.pcap,
-            "network devices, addresses, logging and capture require restart"
+                && old.audit_socket == c.audit_socket
+                && old.log.directory == c.log.directory
+                && old.pcap.directory == c.pcap.directory,
+            "network devices, addresses and output paths require restart"
         );
         let keep = |(n, _): &(String, IpAddr)| {
             c.layers.first().is_some_and(|outer| {
@@ -472,10 +525,7 @@ impl Policy {
                             .any(|r| r.host == "*" && r.protocol >= Proto::Tcp))
             })
         };
-        ensure!(
-            self.pairs.keys().filter(|k| keep(k)).count() <= c.limits.dns,
-            "DNS limit below current use"
-        );
+        apply(&c)?;
         self.pairs.retain(|k, _| keep(k));
         self.cfg = Arc::new(c);
         self.generation += 1;
@@ -580,11 +630,12 @@ impl Policy {
             return Err(RCODE::ServerFailure);
         }
         let keys: HashSet<_> = answers.iter().map(|a| (n.to_owned(), a.ip)).collect();
-        if p.pairs.len() + keys.iter().filter(|k| !p.pairs.contains_key(k)).count() > c.limits.dns {
+        let added = keys.iter().filter(|k| !p.pairs.contains_key(k)).count();
+        if added > c.limits.dns.saturating_sub(p.pairs.len()) {
             return Err(RCODE::ServerFailure);
         }
         // A newly verified specific rule may supersede an open wildcard flow.
-        if keys.iter().any(|k| !p.pairs.contains_key(k)) && c.rules().any(|r| r.host == n) {
+        if added > 0 && c.rules().any(|r| r.host == n) {
             p.generation += 1;
         }
         let now = Instant::now();
@@ -870,7 +921,7 @@ mod tests {
         assert!(s.choose(dst, Proto::Tcp, Some("b.test")).is_none());
     }
     #[test]
-    fn lowering_global_dns_limit_is_atomic() {
+    fn lowering_global_dns_limit_preserves_entries() {
         let config = "[dns]\n'a.test'=[]";
         let shared = Policy::new(Config::parse(config).unwrap());
         let mut s = shared.lock().unwrap();
@@ -879,9 +930,10 @@ mod tests {
                 .insert(("a.test".into(), ip.parse().unwrap()), Instant::now());
         }
         let smaller = Config::parse(&format!("{config}\n[limits]\ndns=1")).unwrap();
-        assert!(s.reload(smaller).is_err());
+        s.reload(smaller).unwrap();
+        assert_eq!(s.cfg.limits.dns, 1);
         assert_eq!(s.pairs.len(), 2);
-        assert_eq!(s.generation, 0);
+        assert_eq!(s.generation, 1);
     }
     #[test]
     fn static_entries_never_enter_the_global_cache() {

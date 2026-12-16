@@ -32,6 +32,12 @@ impl Capture {
         })
     }
 
+    pub(super) fn configure(&mut self, cfg: &Pcap) {
+        self.limit = cfg.segment_bytes;
+        self.duration = Duration::from_secs(cfg.segment_secs);
+        self.store.configure(cfg.budget, cfg.retention_secs);
+    }
+
     fn flush(&mut self) -> Result<()> {
         if let Some(s) = &mut self.active
             && !s.batch.is_empty()

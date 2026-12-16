@@ -71,6 +71,13 @@ fn allowed(cfg: &Config, token: &str, udp: bool) -> bool {
         .any(|r| (r.protocol < Proto::Tcp) == udp && r.mode.hook_token() == Some(token))
 }
 impl Providers {
+    pub fn usage(&self) -> serde_json::Value {
+        serde_json::json!({
+            "flows":self.sessions.len() + self.forwards.len(),
+            "handshakes":self.sessions.values().filter(|s| s.token.is_none()).count(),
+            "sessions":self.sessions.len(), "forwards":self.forwards.len()
+        })
+    }
     pub fn listen(&mut self, cfg: &Config) -> Result<()> {
         if cfg.providers_enabled() && self.listeners.is_empty() {
             let mut listeners = vec![];

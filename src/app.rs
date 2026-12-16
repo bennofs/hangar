@@ -17,7 +17,6 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
-        mpsc::SyncSender,
     },
     time::{Duration, Instant},
 };
@@ -29,7 +28,7 @@ pub struct Worker {
     pub key: Key,
     pub policy: Shared,
     pub audit: Audit,
-    pub dial: SyncSender<Dial>,
+    pub dial: Arc<crate::engine::Queue<Dial>>,
     pub ready: Arc<AtomicBool>,
     pub active: Active,
     pub cancel: Arc<AtomicBool>,

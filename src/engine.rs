@@ -18,9 +18,8 @@ use std::{
     net::*,
     os::unix::net::UnixStream,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
-        mpsc::{self, Receiver, SyncSender},
     },
     time::{Duration, Instant},
 };
@@ -72,6 +71,29 @@ impl Drop for Count {
         self.0.fetch_sub(1, Ordering::Release);
     }
 }
+// Producers keep their handles across reloads. A smaller capacity lets
+// pending work drain before accepting another item.
+pub struct Queue<T>(Mutex<(usize, VecDeque<T>)>);
+impl<T> Queue<T> {
+    fn new(limit: usize) -> Arc<Self> {
+        Arc::new(Self(Mutex::new((limit, VecDeque::new()))))
+    }
+    fn resize(&self, limit: usize) {
+        self.0.lock().unwrap().0 = limit;
+    }
+    pub fn try_send(&self, item: T) -> Result<()> {
+        let mut q = self.0.lock().unwrap();
+        ensure!(q.1.len() < q.0, "queue full");
+        q.1.push_back(item);
+        Ok(())
+    }
+    fn len(&self) -> usize {
+        self.0.lock().unwrap().1.len()
+    }
+    fn pop(&self) -> Option<T> {
+        self.0.lock().unwrap().1.pop_front()
+    }
+}
 pub struct Engine {
     pub providers: Providers,
     pub policy: Shared,
@@ -83,10 +105,8 @@ pub struct Engine {
     inbound: HashMap<Key, Inbound>,
     data: HashMap<Key, Datagram>,
     tcp: HashMap<Key, Tcp>,
-    dial: SyncSender<Dial>,
-    dials: Receiver<Dial>,
-    answers: Receiver<Vec<u8>>,
-    answer: SyncSender<Vec<u8>>,
+    dials: Arc<Queue<Dial>>,
+    answers: Arc<Queue<Vec<u8>>>,
     workers: Arc<AtomicUsize>,
     pub passt: bool,
 }
@@ -150,8 +170,8 @@ fn error_packet(k: Key, b: &[u8], mtu: Option<usize>) -> Vec<u8> {
 }
 impl Engine {
     pub fn new(cfg: Config, audit: Audit, passt: bool) -> Self {
-        let (dial, dials) = mpsc::sync_channel(cfg.limits.queue);
-        let (answer, answers) = mpsc::sync_channel(cfg.limits.queue);
+        let dials = Queue::new(cfg.limits.queue);
+        let answers = Queue::new(cfg.limits.queue);
         let policy = Policy::new(cfg);
         let cfg = policy.lock().unwrap().cfg.clone();
         Self {
@@ -163,9 +183,7 @@ impl Engine {
             cfg,
             audit,
             passt,
-            dial,
             dials,
-            answer,
             answers,
             mac: [2; 6],
             out: VecDeque::new(),
@@ -178,11 +196,15 @@ impl Engine {
     pub fn reload(&mut self, c: Config) -> Result<()> {
         let mut policy = self.policy.lock().unwrap();
         self.providers.listen(&c)?;
-        if let Err(e) = policy.reload(c) {
+        if let Err(e) =
+            policy.reload_with(c, |next| self.audit.lock().unwrap().reload(&self.cfg, next))
+        {
             self.providers.refresh(&self.cfg);
             return Err(e);
         }
         self.cfg = policy.cfg.clone();
+        self.dials.resize(self.cfg.limits.queue);
+        self.answers.resize(self.cfg.limits.queue);
         self.providers.refresh(&self.cfg);
         Ok(())
     }
@@ -246,8 +268,31 @@ impl Engine {
         }
         self.audit.lock().unwrap().close()
     }
+    pub fn usage(&self) -> serde_json::Value {
+        let policy = self.policy.lock().unwrap();
+        let journal = self.audit.lock().unwrap();
+        serde_json::json!({
+            "settings": self.cfg.settings(),
+            "flows": self.flows(), "tcp": self.tcp.len(), "inbound": self.inbound.len(),
+            "datagrams": self.data.len(), "workers": self.workers.load(Ordering::Relaxed),
+            "handshakes": self.handshakes(), "dns": policy.dns_usage(), "bodies": policy.bodies,
+            "queues": {"output":self.out.len(),"dials":self.dials.len(),"answers":self.answers.len()},
+            "providers":self.providers.usage(),
+            "log":journal.log_usage(), "pcap":journal.capture_usage(&self.cfg.pcap),
+            "forwarding_paused": !journal.available()
+        })
+    }
+    fn flows(&self) -> usize {
+        self.tcp.len() + self.inbound.len() + self.data.len()
+    }
+    fn handshakes(&self) -> usize {
+        self.tcp
+            .values()
+            .filter(|t| !t.ready.load(Ordering::Relaxed))
+            .count()
+    }
     fn capacity(&self) -> bool {
-        self.tcp.len() + self.inbound.len() + self.data.len() < self.cfg.limits.flows
+        self.flows() < self.cfg.limits.flows
     }
     fn worker(&self) -> Result<Count> {
         ensure!(
@@ -352,14 +397,7 @@ impl Engine {
                 if p.body[13] & 0x17 != 2 {
                     return Ok(());
                 }
-                if !self.capacity()
-                    || self
-                        .tcp
-                        .values()
-                        .filter(|t| !t.ready.load(Ordering::Relaxed))
-                        .count()
-                        >= self.cfg.limits.handshakes
-                {
+                if !self.capacity() || self.handshakes() >= self.cfg.limits.handshakes {
                     denied(&self.audit, k, "connection limit");
                     return Ok(());
                 }
@@ -374,7 +412,7 @@ impl Engine {
                     key: k,
                     policy: self.policy.clone(),
                     audit: self.audit.clone(),
-                    dial: self.dial.clone(),
+                    dial: self.dials.clone(),
                     ready: ready.clone(),
                     cancel: cancel.clone(),
                 };
@@ -409,7 +447,7 @@ impl Engine {
             let token = self.worker()?;
             let data = p.body[8..].to_vec();
             let policy = self.policy.clone();
-            let answer = self.answer.clone();
+            let answer = self.answers.clone();
             let audit = self.audit.clone();
             std::thread::Builder::new().spawn(move || {
                 let _token = token;
@@ -678,10 +716,10 @@ impl Engine {
         self.outputs(outputs);
         self.data
             .retain(|_, f| f.claim.is_none_or(|id| self.providers.active(id)));
-        while let Ok(b) = self.answers.try_recv() {
+        while let Some(b) = self.answers.pop() {
             self.reply(&b)
         }
-        while let Ok(Dial(k, token, pipe)) = self.dials.try_recv() {
+        while let Some(Dial(k, token, pipe)) = self.dials.pop() {
             if let Some(t) = self.tcp.get_mut(&k)
                 && let Some(id) = self.providers.claim(&token, false)
                 && let Ok(back) = Endpoint::new(k.0, Some(k.1), 1500, l.buffer, l.queue, pipe)

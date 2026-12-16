@@ -19,7 +19,7 @@ ARP = (b'\xff'*6 + MAC + bytes.fromhex("0806 0001 0800 0604 0001") +
        MAC + bytes([10, 0, 2, 15]) + bytes(6) + bytes([10, 0, 2, 2]))
 
 
-def datagram(dst):
+def datagram(dst, src=2345):
     def checksum(b):
         total = sum(struct.unpack("!10H", b))
         while total >> 16:
@@ -28,7 +28,7 @@ def datagram(dst):
 
     ip = bytes.fromhex("45 00 0020 0000 4000 40 11 0000 0a00020f 7f000001")
     return (GATEWAY + MAC + b"\x08\x00" + ip[:10] + checksum(ip) + ip[12:] +
-            struct.pack("!HHHH", 2345, dst, 12, 0) + b"test")
+            struct.pack("!HHHH", src, dst, 12, 0) + b"test")
 
 
 @contextmanager
@@ -108,6 +108,50 @@ class Process(unittest.TestCase):
         with a, b:
             a.settimeout(2)
             yield a, b
+
+    def test_reload_below_usage(self):
+        with socket.socket(type=socket.SOCK_DGRAM) as upstream, self.stream(socket.SOCK_DGRAM) as (guest, link):
+            upstream.bind(("127.0.0.1", 0))
+            upstream.settimeout(.3)
+            port = upstream.getsockname()[1]
+            settings = self.root / "settings.toml"
+            settings.write_text("[limits]\nflows=2\n")
+            (self.root / "policy").write_text(
+                f"[[rules]]\nmode='pass'\nprotocol='udp'\nhost='127.0.0.1'\nport={port}\n")
+            self.config.write_text('settings="settings.toml"\npolicies=["policy"]\n' +
+                                   f'audit_socket="{self.root}/audit"\n' + self.base +
+                                   f'[pcap]\ndirectory="{self.pcap}"\n')
+            def flow(src):
+                guest.send(datagram(port, src))
+                return upstream.recvfrom(8)[1]
+
+            def wait_limit(limit):
+                for _ in range(100):
+                    with socket.socket(socket.AF_UNIX) as s:
+                        s.settimeout(2)
+                        s.connect(str(self.root / "audit"))
+                        s.sendall(bytes([2, 0]))
+                        with s.makefile() as reader:
+                            usage = json.load(reader)
+                    if usage["settings"]["limits"]["flows"] == limit:
+                        return usage
+                    time.sleep(.02)
+                self.fail(f"settings did not reload: {usage}")
+
+            with process(self.root, ["--ethernet-fd", str(link.fileno())], [link]) as (_, ready):
+                self.assertEqual(os.read(ready, 1), b"1")
+                peers = [flow(1234), flow(1235)]
+                settings.write_text("[limits]\nflows=1\n[pcap]\nenabled=true\n")
+                self.assertEqual(wait_limit(1)["flows"], 2)
+                self.assertEqual(peers, [flow(1234), flow(1235)])
+                with self.assertRaises(TimeoutError):
+                    flow(1236)
+                settings.write_text("[limits]\nflows=3\n")
+                usage = wait_limit(3)
+                self.assertFalse(usage["pcap"]["enabled"])
+                self.assertGreater(usage["pcap"]["used_bytes"], 0)
+                flow(1236)
+                self.assertEqual(wait_limit(3)["flows"], 3)
 
     def test_reload_and_raw(self):
         with socket.socket(type=socket.SOCK_DGRAM) as upstream, self.stream(socket.SOCK_DGRAM) as (guest, link):
