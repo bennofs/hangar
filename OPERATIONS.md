@@ -1,9 +1,8 @@
 # Operating Relai
 
-From the workspace root, build and validate the standalone package with
-`package=$(./build .#relai)` and
-`"$package/bin/relai" check relai/relai.example.toml`.
-For a local Cargo build, run `cargo build --release --locked -p relai`
+From the Relai repository root, build and validate the package on Linux with
+`nix build` and `./result/bin/relai check relai.example.toml`.
+For a local Cargo build, run `cargo build --release --locked`
 and use `target/release/relai`. The example lists the defaults, ingress
 options and policy syntax. Paths are relative to the working directory.
 The caller supplies open descriptors, starts one instance per guest and
@@ -80,14 +79,14 @@ The reader can follow the active segment. Shutdown flushes both outputs.
 
 ## Verification
 
-Run the local suite from the workspace root.
+Run the local suite from the Relai repository root.
 
 ```sh
-cargo build --locked -p relai
-cargo test --locked -p relai
-python3 relai/tests/process.py target/debug/relai
-sh relai/tests/full-disk.sh target/debug/relai
-python3 relai/tests/runsc.py /path/to/runsc /path/to/static/busybox target/debug/relai
+cargo build --locked
+cargo test --locked
+python3 tests/process.py target/debug/relai
+sh tests/full-disk.sh target/debug/relai
+python3 tests/runsc.py /path/to/runsc /path/to/static/busybox target/debug/relai
 ```
 
 The full-disk test mounts a disposable 1 MiB tmpfs in a private Linux user
@@ -95,8 +94,8 @@ and mount namespace. The sandbox test requires a runsc build with
 `--passt-binary` and uses an OCI bundle with only static BusyBox.
 The two tests require no host network configuration.
 
-Run `cargo test --locked -p relai -- --ignored --skip benchmark` separately. On Linux,
-`sh relai/tests/benchmark.sh` runs the release-mode loopback comparison.
+Run `cargo test --locked -- --ignored --skip benchmark` separately. On Linux,
+`sh tests/benchmark.sh` runs the release-mode loopback comparison.
 `RELAI_BYTES` selects the payload per session in multiples of 1024 and
 `RELAI_CONCURRENCY` selects the session count. Defaults are 65536 and 4.
 Each row runs in its own process. CPU time and peak resident memory cover
