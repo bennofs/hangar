@@ -167,6 +167,17 @@ pub fn arp(c: &Config, b: &[u8]) -> Option<Vec<u8>> {
     v.extend(&b[22..32]);
     Some(v)
 }
+pub const ALL_NODES: Ipv6Addr = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 1);
+pub fn advertisement(prefix: Ipv6Addr, dst: Ipv6Addr) -> Vec<u8> {
+    let gw = Ipv6Addr::from_bits(prefix.to_bits() + 1);
+    let mut r = vec![134, 0, 0, 0, 64, 0, 7, 8, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1];
+    r.extend(MAC);
+    r.extend([3, 4, 64, 192, 0, 1, 81, 128, 0, 0, 14, 16, 0, 0, 0, 0]);
+    r.extend(prefix.octets());
+    r.extend([25, 3, 0, 0, 0, 0, 7, 8]);
+    r.extend(gw.octets());
+    ip(LINK.into(), dst.into(), 58, r)
+}
 pub fn ndp(c: &Config, p: &Packet) -> Option<Vec<u8>> {
     let prefix = c.prefix()?;
     let gw = Ipv6Addr::from_bits(prefix.to_bits() + 1);
@@ -179,21 +190,9 @@ pub fn ndp(c: &Config, p: &Packet) -> Option<Vec<u8>> {
     {
         return None;
     }
-    let dst = if a.is_unspecified() {
-        Ipv6Addr::from_bits(0xff02_0000_0000_0000_0000_0000_0000_0001)
-    } else {
-        a
-    };
+    let dst = if a.is_unspecified() { ALL_NODES } else { a };
     match p.body[0] {
-        133 => {
-            let mut r = vec![134, 0, 0, 0, 64, 0, 7, 8, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1];
-            r.extend(MAC);
-            r.extend([3, 4, 64, 192, 0, 1, 81, 128, 0, 0, 14, 16, 0, 0, 0, 0]);
-            r.extend(prefix.octets());
-            r.extend([25, 3, 0, 0, 0, 0, 7, 8]);
-            r.extend(gw.octets());
-            Some(ip(LINK.into(), dst.into(), 58, r))
-        }
+        133 => Some(advertisement(prefix, dst)),
         135 => {
             let target = Ipv6Addr::from(<[u8; 16]>::try_from(p.body.get(8..24)?).ok()?);
             if target != gw && target != LINK {
