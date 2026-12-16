@@ -260,17 +260,9 @@ pub fn dhcp(c: &Config, p: &Packet, mac: [u8; 6]) -> Option<Vec<u8>> {
         },
         1,
         4,
-        255,
-        255,
-        255,
-        0,
-        51,
-        4,
-        255,
-        255,
-        255,
-        255,
     ]);
+    v.extend(c.netmask().to_be_bytes());
+    v.extend([51, 4, 255, 255, 255, 255]);
     for t in [54, 3, 6] {
         v.extend([t, 4]);
         v.extend(c.gw().octets())

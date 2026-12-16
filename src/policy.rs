@@ -90,6 +90,7 @@ impl Default for Pcap {
 pub struct Config {
     pub ipv4: Option<Ipv4Addr>,
     pub gateway: Option<Ipv4Addr>,
+    ipv4_prefix_len: Option<u8>,
     pub ipv6: Option<String>,
     pub inbound: Vec<i32>,
     pub provider_port: Option<u16>,
@@ -265,6 +266,12 @@ impl Config {
     pub fn v4(&self) -> Ipv4Addr {
         self.ipv4.unwrap_or(Ipv4Addr::new(10, 0, 2, 15))
     }
+    pub fn prefix_len_v4(&self) -> u8 {
+        self.ipv4_prefix_len.unwrap_or(24)
+    }
+    pub fn netmask(&self) -> u32 {
+        u32::MAX << (32 - self.prefix_len_v4())
+    }
     pub fn gw(&self) -> Ipv4Addr {
         self.gateway.unwrap_or(Ipv4Addr::new(10, 0, 2, 2))
     }
@@ -297,12 +304,18 @@ impl Config {
     fn validate(mut self) -> Result<Self> {
         let c = &mut self;
         ensure!(
+            (1..=30).contains(&c.prefix_len_v4()),
+            "invalid IPv4 prefix length"
+        );
+        let mask = c.netmask();
+        ensure!(
             c.v4() != c.gw()
-                && c.v4().octets()[..3] == c.gw().octets()[..3]
+                && c.v4().to_bits() & mask == c.gw().to_bits() & mask
                 && [c.v4(), c.gw()].iter().all(|a| !a.is_multicast()
                     && !a.is_loopback()
-                    && !matches!(a.octets()[3], 0 | 255)),
-            "invalid IPv4 /24"
+                    && a.to_bits() & !mask != 0
+                    && a.to_bits() & !mask != !mask),
+            "invalid IPv4 subnet"
         );
         ensure!(
             c.ipv6.is_none()
@@ -532,6 +545,7 @@ impl Policy {
         ensure!(
             old.ipv4 == c.ipv4
                 && old.gateway == c.gateway
+                && old.prefix_len_v4() == c.prefix_len_v4()
                 && old.ipv6 == c.ipv6
                 && old.inbound == c.inbound
                 && old.provider_port == c.provider_port

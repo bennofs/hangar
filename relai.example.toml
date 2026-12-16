@@ -17,6 +17,7 @@ settings = "settings.example.toml"
 # audit_socket = "/private/relai/audit.sock"
 
 ipv4 = "10.0.2.15"
+ipv4_prefix_len = 24
 gateway = "10.0.2.2"
 # ipv6 = "fd42:feed::/64"
 # inbound = [4]

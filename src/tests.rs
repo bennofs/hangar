@@ -795,7 +795,9 @@ fn unsolicited_router_refresh() {
 
 #[test]
 fn address_configuration() {
-    let mut l = Lab::new("ipv6='fd00::/64'");
+    let config = "ipv4='10.255.255.254'\ngateway='10.192.0.1'\nipv6='fd00::/64'";
+    assert!(Config::parse(config).is_err());
+    let mut l = Lab::new(&format!("{config}\nipv4_prefix_len=10"));
     let mut discover = vec![0; 240];
     discover[..3].copy_from_slice(&[1, 1, 6]);
     discover[28..34].fill(2);
@@ -813,6 +815,8 @@ fn address_configuration() {
     let p = parse(&r).unwrap();
     assert_eq!(&p.body[24..28], &l.e.cfg.v4().octets());
     assert_eq!(p.body[250], 2);
+    assert_eq!(&p.body[251..257], &[1, 4, 255, 192, 0, 0]);
+    assert!(p.body.windows(6).any(|w| w == [3, 4, 10, 192, 0, 1]));
     let src = "fe80::2".parse().unwrap();
     let dst = "ff02::2".parse().unwrap();
     l.push(&ip(src, dst, 58, vec![133, 0, 0, 0, 0, 0, 0, 0]));
