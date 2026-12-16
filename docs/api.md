@@ -7,10 +7,10 @@ to select a scope. The optional owner-only `/run/pasiv/local` socket accepts
 requests without a token. Keep it private.
 
 ```sh
-curl --unix-socket /run/pasiv/local http://localhost/v1/vms
+curl --unix-socket /run/pasiv/local http://localhost/v1/instances
 curl -H "Authorization: Bearer $PASIV_TOKEN" -H 'X-Pasiv-Scope: team' \
-  https://vm.example.org/v1/vms
-curl -H "Authorization: Bearer $PASIV_TOKEN" --json '{"name":"builder","image":"base","command":["sleep","600"]}' \
+  https://vm.example.org/v1/instances
+curl -H "Authorization: Bearer $PASIV_TOKEN" --json '{"name":"builder","from":"base","command":["sleep","600"]}' \
   https://vm.example.org/v1/vms
 ```
 
@@ -31,21 +31,19 @@ MiB, disk sizes in bytes, commands as arrays of strings and network mode as
 | Method | Path | Purpose |
 | --- | --- | --- |
 | GET | /login | Discover or validate login |
-| GET, POST | /vms | List VMs or run detached (set `no_create` to require an existing VM) |
-| GET, DELETE | /vms/{vm} | Inspect or delete |
+| GET | /instances | List VMs and frozen images |
+| POST | /vms | Run detached with optional `from` and `fresh` (set `no_create` to require an existing VM) |
+| GET, DELETE | /instances/{name} | Inspect or delete a VM or image |
 | POST | /vms/{vm}/stop, /kill | Shut down with optional timeout in seconds, or force power off |
-| POST | /vms/{vm}/fork | Fork with a new name and optional disk_only |
 | PUT | /vms/{vm}/network | Set mode |
 | PUT | /vms/{vm}/memory | Set mib and optional balloon |
 | GET | /metrics, /vms/{vm}/metrics | Host or VM metrics |
 | PUT, DELETE | /vms/{vm}/disk | Attach a donor or detach |
 | POST | /vms/{vm}/trim | Trim disk |
-| GET, POST | /images | List or capture from vm with name |
-| GET, DELETE | /images/{image} | Inspect or delete |
+| POST | /images | Freeze VM `from` as `name` with optional `fresh` |
 | GET | /images/{image}/disk | Download sparse disk |
 | POST | /images/{image}/shares | Share with scope |
 | PUT | /images/{image}/default | Select default with optional global |
-| POST | /images/{image}/restore | Restore with new name |
 | GET, POST | /scopes | List or create by name |
 | POST | /scopes/join | Join with invite |
 | PUT | /scope/network | Set selected scope's mode |
@@ -66,7 +64,7 @@ message containing the JSON parameters. The first server text message is
 
 | Path | Example first message |
 | --- | --- |
-| /v1/runs | `{"name":"shell","image":"base","command":["sh"],"tty":true}` |
+| /v1/runs | `{"name":"shell","from":"base","command":["sh"],"tty":true}` |
 | /v1/vms/{vm}/attach | `{}` |
 | /v1/vms/{vm}/exec | `{"command":["cat"]}` |
 | /v1/vms/{vm}/tunnel | `{"port":8080,"udp":false,"stdio":true}` |

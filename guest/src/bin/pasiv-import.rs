@@ -215,7 +215,7 @@ fn unpack() -> Result<Value> {
     tool("sync", &[])?;
     let _ = tool("fstrim", &["/mnt"]);
     tool("umount", &["/mnt"])?;
-    Ok(json!({"digest":desc["digest"]}))
+    Ok(json!({"digest":desc["digest"],"command":defaults.args}))
 }
 fn main() -> Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();

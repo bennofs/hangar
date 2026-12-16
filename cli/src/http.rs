@@ -180,7 +180,7 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     let response = sender.send_request(req).await?;
     let status = response.status();
     let mut body = response.into_body();
-    if status.is_success() && matches!(q.op, Op::Image(ImageOp::Export { .. })) {
+    if status.is_success() && matches!(q.op, Op::Export { .. }) {
         let (stream, mut peer) = transport::pair()?;
         tokio::spawn(async move {
             while let Some(Ok(frame)) = body.frame().await {

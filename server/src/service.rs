@@ -9,7 +9,33 @@ use std::sync::{Arc, Condvar};
 
 enum Source {
     Blank(u64),
-    Clone(String),
+    Clone { id: String, _capture: Option<Stage> },
+}
+
+const MAX_MIB: u64 = 1 << 20;
+const SLOT_MIB: u64 = 128;
+
+fn default_max(memory: u64) -> Result<u64> {
+    let total = fs::read_to_string("/proc/meminfo")?
+        .lines()
+        .find_map(|line| line.strip_prefix("MemTotal:"))
+        .and_then(|value| value.split_whitespace().next())
+        .context("missing host MemTotal")?
+        .parse::<u64>()?
+        / 1024;
+    let growth = total.min(MAX_MIB).saturating_sub(memory);
+    Ok(memory + growth / SLOT_MIB * SLOT_MIB)
+}
+
+fn boot_defaults() -> Result<Vm> {
+    Ok(Vm {
+        cpus: 1,
+        memory: 512,
+        target: 512,
+        max: default_max(512)?,
+        online: true,
+        ..Vm::default()
+    })
 }
 
 // Stream allocated extents only. A mostly empty disk can span terabytes.
@@ -39,7 +65,7 @@ fn export_disk(mut socket: &UnixStream, mut file: File) -> Result<()> {
     send(socket, &(size, 0))
 }
 struct Server {
-    db: Mutex<Catalog>,
+    db: Mutex<Store>,
     busy: Mutex<BTreeSet<String>>,
     changed: Condvar,
 }
@@ -69,14 +95,16 @@ impl Server {
     }
     fn publish<T>(&self, f: impl FnOnce(&mut Catalog) -> Result<T>) -> Result<(T, Publication)> {
         let mut db = self.db.lock().unwrap();
-        let mut next = db.clone();
+        let mut next = db.current.clone();
         let value = f(&mut next)?;
-        let published = next.commit()?;
-        *db = next;
+        if next.vms.len() > db.current.vms.len() || next.images.len() > db.current.images.len() {
+            File::open(root())?.sync_all()?;
+        }
+        let published = db.commit(next)?;
         Ok((value, published))
     }
     fn read<T>(&self, f: impl FnOnce(&Catalog) -> Result<T>) -> Result<T> {
-        f(&self.db.lock().unwrap())
+        f(&self.db.lock().unwrap().current)
     }
 }
 struct Stage(PathBuf, bool);
@@ -142,18 +170,25 @@ fn relay(session: Session, mut guest: UnixStream, foreground: Option<bool>) -> R
     Ok(end)
 }
 // Only the owner can see or restore execution state. Other scopes see a disk.
-fn image_info(i: &Snapshot, a: &Access, c: &Catalog) -> Value {
+fn image_info(i: &Image, a: &Access, c: &Catalog) -> Value {
     let owned = i.scope == a.scope;
-    json!({
-        "id":i.id, "name":i.name, "digest":i.digest, "public":i.public,
+    let mut info = json!({
+        "kind":"image","state":"frozen", "id":i.id, "name":i.name, "digest":i.digest, "public":i.public,
         "raw":i.fs.is_none(), "fs":i.fs, "owned":owned,
         "memory_snapshot":owned && i.resume,
         "default":c.scopes[&a.scope].default.as_ref() == Some(&i.id),
         "global_default":c.public.as_ref() == Some(&i.id)
-    })
+    });
+    if owned {
+        info["memory"] = json!(i.memory);
+        info["cpus"] = json!(i.cpus);
+    }
+    info
 }
 fn inspect(v: &Vm, c: &Catalog) -> Result<Value> {
     let mut val = json!(v);
+    val["kind"] = json!("vm");
+    val["state"] = json!(if v.running { "running" } else { "stopped" });
     let mut addresses = json!(network::addresses(v));
     if v.uefi {
         // The guest chooses its own SLAAC interface identifier.
@@ -185,30 +220,26 @@ impl Server {
         let user = auth::user(&q, local)?;
         let a = self.db.lock().unwrap().access(&q, user)?;
         let sid = &a.scope;
+        let image_target = match &q.op {
+            Op::Inspect { vm } | Op::Delete { vm } => {
+                self.read(|c| a.resolve(c, vm))? == InstanceKind::Image
+            }
+            _ => false,
+        };
         let value = match &q.op {
             Op::Login | Op::Logout => bail!(DENIED),
-            Op::Image(ImageOp::Delete { image }) => {
+            Op::Delete { vm: image } if image_target => {
                 let (id, published) = self.publish(|c| a.delete_image(c, image))?;
                 let _guard = self.lock(vec![id.clone()]);
                 published.remove(root().join(id))?;
                 Value::Null
             }
-            Op::Image(ImageOp::Export { image, .. }) => {
+            Op::Export { image, .. } => {
                 let file =
                     self.read(|c| Ok(File::open(a.image(c, Some(image))?.dir().join("disk"))?))?;
                 return Ok(Reply::Disk(file));
             }
-            Op::Image(ImageOp::Create { .. }) => return self.vm_op(session, q, a),
-            Op::Image(ImageOp::List) => self.read(|c| {
-                Ok(Value::Array(
-                    c.snaps
-                        .values()
-                        .filter(|i| a.visible(i))
-                        .map(|i| image_info(i, &a, c))
-                        .collect(),
-                ))
-            })?,
-            Op::Image(ImageOp::Inspect { image }) => self.read(|c| {
+            Op::Inspect { vm: image } if image_target => self.read(|c| {
                 let i = a.image(c, Some(image))?;
                 let mut info = image_info(i, &a, c);
                 let disk = i.dir().join("disk").metadata()?;
@@ -219,7 +250,8 @@ impl Server {
                     info["restore"] = json!({
                         "backend":i.backend, "cpus":i.cpus, "memory":i.memory,
                         "max_memory":i.max, "initrd":i.initrd, "uefi":i.uefi,
-                        "online":i.online, "windows":i.windows, "systemd":i.job.init
+                        "online":i.online, "windows":i.windows, "systemd":i.job.init,
+                        "balloon":i.balloon, "tty":i.job.tty, "command":i.job.args
                     });
                 }
                 Ok(info)
@@ -229,18 +261,28 @@ impl Server {
                 self.connectivity(sid, None, *mode)?
             }
             Op::Key(KeyOp::List) | Op::Scope(ScopeOp::List) => self.read(|c| a.list(c, &q.op))?,
-            Op::Key(_) | Op::Scope(_) | Op::Image(_) => self.transaction(|c| a.manage(c, &q.op))?,
-            Op::List => self.read(|c| {
+            Op::Key(_) | Op::Scope(_) | Op::Share { .. } => {
+                self.transaction(|c| a.manage(c, &q.op))?
+            }
+            Op::List { .. } => self.read(|c| {
                 let items = c
                     .vms
                     .values()
                     .filter(|v| v.scope == *sid && !v.pending)
                     .map(|v| {
                         json!({
-                        "name":v.name, "id":v.id, "running":v.running, "trash":v.trash,
-                        "backend":v.backend, "memory_snapshot":v.resume
+                            "kind":"vm", "state":if v.running {"running"} else {"stopped"},
+                            "memory":v.memory, "cpus":v.cpus,
+                            "name":v.name, "id":v.id, "running":v.running, "trash":v.trash,
+                            "backend":v.backend, "memory_snapshot":v.resume
                         })
                     })
+                    .chain(
+                        c.images
+                            .values()
+                            .filter(|i| a.visible(i))
+                            .map(|i| image_info(i, &a, c)),
+                    )
                     .collect();
                 Ok(Value::Array(items))
             })?,
@@ -249,23 +291,13 @@ impl Server {
                 metrics::sample(None)?
             }
             Op::Run { .. } => return self.launch(session, &q.op, &a),
-            Op::Restore { image, name: n } => {
-                let mut v = self.read(|c| {
-                    let i = a.image(c, Some(image))?;
-                    ensure!(i.scope == a.scope, DENIED);
-                    Ok(i.vm.clone())
-                })?;
-                let src = v.id.clone();
-                v.name = n.clone();
-                return self.create(v, Source::Clone(src), true, session);
-            }
             _ => return self.vm_op(session, q, a),
         };
         Ok(Reply::Json(value))
     }
     fn connectivity(&self, scope: &str, id: Option<&str>, mode: Mode) -> Result<Value> {
         let mut current = self.db.lock().unwrap();
-        let mut next = current.clone();
+        let mut next = current.current.clone();
         let online = mode == Mode::Online;
         if let Some(id) = id {
             next.vms.get_mut(id).context(DENIED)?.online = online;
@@ -280,20 +312,20 @@ impl Server {
             network::gates(links.map(|v| (v, v.online && !c.scopes[scope].offline)))
         };
         apply(&next)?;
-        let published = match next.commit() {
+        let published = match current.commit(next) {
             Ok(published) => published,
             Err(e) => {
-                apply(&current)?;
+                apply(&current.current)?;
                 return Err(e);
             }
         };
-        let affected: Vec<_> = next
+        let affected: Vec<_> = current
+            .current
             .vms
             .values()
             .filter(|v| v.scope == scope && v.running && id.is_none_or(|id| id == v.id))
             .map(|v| v.id.clone())
             .collect();
-        *current = next;
         drop(current);
         // Enforce the policy even if a guest is unresponsive. Never wait for
         // guest I/O with the catalog locked. Re-read after concurrent toggles.
@@ -318,7 +350,8 @@ impl Server {
         let Op::Run {
             name: n,
             no_create,
-            image,
+            from,
+            fresh,
             blank,
             backend,
             uefi,
@@ -337,12 +370,26 @@ impl Server {
         else {
             unreachable!()
         };
+        let n = n.strip_prefix("vm/").unwrap_or(n);
+        ensure!(!(*fresh && blank.is_some()), "conflicting run options");
+        ensure!(
+            [*initrd, *systemd, *uefi || *windows]
+                .into_iter()
+                .filter(|x| *x)
+                .count()
+                <= 1,
+            "conflicting boot modes"
+        );
+        ensure!(
+            !n.starts_with("image/"),
+            "images cannot be started directly; use run NAME --from IMAGE"
+        );
         if let Some(id) = self.read(|c| Ok(a.vm(&c.vms, n).ok().map(|v| v.id)))? {
             let guard = self.lock(vec![id.clone()]);
             let mut v = self.read(|c| a.vm(&c.vms, &id))?;
             ensure!(!v.running, "already running");
             ensure!(
-                image.is_none() && blank.is_none(),
+                from.is_none() && blank.is_none() && !*fresh,
                 "cannot replace an existing VM's disk"
             );
             ensure!(
@@ -367,110 +414,166 @@ impl Server {
             return self.run_session(v, stream, session);
         }
         ensure!(!*no_create, "VM does not exist");
-        ensure!(
-            !*windows || cfg!(target_arch = "x86_64"),
-            "--windows requires an x86-64 host"
-        );
-        let uefi = *uefi || *windows;
-        let backend = backend.unwrap_or(if uefi {
-            Backend::CloudHypervisor
-        } else {
-            Backend::Firecracker
-        });
-        let cpus = cpus.unwrap_or(if *windows { 2 } else { 1 });
-        let memory = memory.unwrap_or(if *windows {
-            4096
-        } else if *initrd {
-            2048
-        } else {
-            512
-        });
-        const MAX_MIB: u64 = 1 << 20;
-        const SLOT_MIB: u64 = 128;
-        let max = match max_memory {
-            Some(mib) => *mib,
-            None if uefi => memory,
-            None => {
-                let total = fs::read_to_string("/proc/meminfo")?
-                    .lines()
-                    .find_map(|line| line.strip_prefix("MemTotal:"))
-                    .and_then(|value| value.split_whitespace().next())
-                    .context("missing host MemTotal")?
-                    .parse::<u64>()?
-                    / 1024;
-                let growth = total.min(MAX_MIB).saturating_sub(memory);
-                memory + growth / SLOT_MIB * SLOT_MIB
-            }
-        };
-        ensure!(
-            (128..=MAX_MIB).contains(&memory)
-                && (memory..=MAX_MIB).contains(&max)
-                && cpus > 0
-                && cpus <= 128,
-            "invalid machine size"
-        );
-        ensure!(
-            (max - memory).is_multiple_of(SLOT_MIB),
-            "max-memory minus memory must be a multiple of {SLOT_MIB} MiB"
-        );
-        let (source, digest, raw) = if let Some(size) = blank {
+        name(n)?;
+        self.read(|c| {
             ensure!(
-                *initrd && image.is_none() && valid_size(*size),
-                "blank disks require --initrd and a valid size without --image"
+                !c.images.values().any(|i| i.scope == a.scope && i.name == n),
+                "image exists; use run NAME --from IMAGE"
             );
-            (Source::Blank(*size), String::new(), true)
+            Ok(())
+        })?;
+        let (source, digest, raw, saved) = if let Some(size) = blank {
+            ensure!(
+                *initrd && from.is_none() && valid_size(*size),
+                "blank disks require --initrd and a valid size without --from"
+            );
+            (Source::Blank(*size), String::new(), true, None)
+        } else if let Some(reference) = from
+            && self.read(|c| a.resolve(c, reference))? == InstanceKind::Vm
+        {
+            let id = self.read(|c| Ok(a.vm(&c.vms, reference)?.id))?;
+            let guard = self.lock(vec![id.clone()]);
+            let v = self.read(|c| a.vm(&c.vms, &id))?;
+            let (capture, saved) = self.capture(v, n, *fresh)?;
+            drop(guard);
+            (
+                Source::Clone {
+                    id: capture.id(),
+                    _capture: Some(capture),
+                },
+                saved.digest.clone(),
+                true,
+                Some(saved),
+            )
         } else {
             self.read(|c| {
-                let i = a.image(c, image.as_deref())?;
+                let i = a.image(c, from.as_deref())?;
+                let saved = (i.scope == a.scope).then(|| i.vm.clone());
                 Ok((
-                    Source::Clone(i.id.clone()),
+                    Source::Clone {
+                        id: i.id.clone(),
+                        _capture: None,
+                    },
                     i.digest.clone(),
                     i.fs.is_none(),
+                    saved,
                 ))
             })?
         };
-        if uefi {
+        let mut v = match saved {
+            Some(v) => v,
+            None => boot_defaults()?,
+        };
+        v.name = n.into();
+        v.scope = a.scope.clone();
+        v.digest = digest;
+        v.resume &= !*fresh;
+        v.online &= !*offline;
+        let mode = *uefi || *windows || *initrd || *systemd;
+        if v.resume {
             ensure!(
-                raw && backend == Backend::CloudHypervisor,
+                !mode
+                    && backend.is_none()
+                    && cpus.is_none()
+                    && memory.is_none()
+                    && max_memory.is_none()
+                    && !*balloon
+                    && !*tty
+                    && command.is_empty(),
+                "use --fresh to change settings when resuming execution"
+            );
+            return self.create(v, source, true, session);
+        }
+        let firmware = *uefi || *windows;
+        let switching =
+            mode && (v.uefi != firmware || v.initrd != *initrd || v.windows != *windows);
+        if mode {
+            v.uefi = firmware;
+            v.windows = *windows;
+            v.initrd = *initrd;
+            v.job = Job {
+                init: *systemd,
+                ..Job::default()
+            };
+        }
+        if switching {
+            if v.uefi {
+                v.backend = Backend::CloudHypervisor;
+                v.balloon = None;
+            }
+            if v.windows {
+                v.cpus = 2;
+                v.memory = 4096;
+            }
+            if v.initrd {
+                v.memory = 2048;
+            }
+        }
+        if let Some(b) = backend {
+            v.backend = *b;
+        }
+        if let Some(c) = cpus {
+            v.cpus = *c;
+        }
+        if let Some(m) = memory {
+            v.memory = *m;
+        }
+        if memory.is_some() || switching {
+            v.target = v.memory;
+            v.max = if v.uefi {
+                v.memory
+            } else {
+                default_max(v.memory)?
+            };
+            if v.balloon.is_some() {
+                v.balloon = Some(0);
+            }
+        }
+        if let Some(m) = max_memory {
+            v.max = *m;
+            v.target = v.target.min(v.max);
+        }
+        if *balloon {
+            v.balloon = Some(0);
+        }
+        v.job.tty |= *tty;
+        if !command.is_empty() {
+            ensure!(!*systemd, "systemd does not accept a workload");
+            v.job.args = command.clone();
+            v.job.init = false;
+        } else if v.initrd && (!*detach || v.job.tty) && v.job.args.is_empty() {
+            v.job.args = vec!["/bin/sh".into()];
+        }
+        ensure!(
+            !v.windows || cfg!(target_arch = "x86_64"),
+            "--windows requires an x86-64 host"
+        );
+        ensure!(
+            (128..=MAX_MIB).contains(&v.memory)
+                && (v.memory..=MAX_MIB).contains(&v.max)
+                && (1..=128).contains(&v.cpus),
+            "invalid machine size"
+        );
+        ensure!(
+            (v.max - v.memory).is_multiple_of(SLOT_MIB),
+            "max-memory minus memory must be a multiple of {SLOT_MIB} MiB"
+        );
+        if v.uefi {
+            ensure!(
+                raw && v.backend == Backend::CloudHypervisor,
                 "UEFI requires a raw image and Cloud Hypervisor"
             );
             ensure!(
-                !*systemd && !*tty && command.is_empty(),
+                !v.job.init && !v.job.tty && v.job.args.is_empty(),
                 "UEFI does not support --systemd, a terminal or a workload"
             );
-            ensure!(!*balloon && max == memory, "UEFI requires fixed memory");
+            ensure!(
+                v.balloon.is_none() && v.max == v.memory,
+                "UEFI requires fixed memory"
+            );
         }
-        ensure!(
-            !*initrd || !uefi && !*systemd,
-            "--initrd conflicts with --uefi and --systemd"
-        );
-        let job = Job {
-            args: if *initrd && (!*detach || *tty) && command.is_empty() {
-                vec!["/bin/sh".into()]
-            } else {
-                command.clone()
-            },
-            tty: *tty,
-            init: *systemd,
-        };
-        let v = Vm {
-            scope: a.scope.clone(),
-            name: n.clone(),
-            digest,
-            backend,
-            uefi,
-            windows: *windows,
-            initrd: *initrd,
-            cpus,
-            memory,
-            target: memory,
-            max,
-            balloon: balloon.then_some(0),
-            online: !*offline,
-            job,
-            ..Vm::default()
-        };
-        self.create(v, source, *detach || *systemd || uefi, session)
+        let detached = *detach || v.job.init || v.uefi;
+        self.create(v, source, detached, session)
     }
     fn vm_op(&self, session: Session, q: Request, a: Access) -> Result<Reply> {
         let sid = &a.scope;
@@ -486,8 +589,7 @@ impl Server {
             | Op::Tunnel { vm, .. }
             | Op::Attach { vm }
             | Op::Exec { vm, .. }
-            | Op::Fork { vm, .. }
-            | Op::Image(ImageOp::Create { vm, .. })
+            | Op::Freeze { from: vm, .. }
             | Op::Metrics { vm: Some(vm) }
             | Op::Resize { vm, .. } => vm,
             _ => bail!(DENIED),
@@ -654,52 +756,24 @@ impl Server {
                 published.finish()?;
                 Value::Null
             }
-            Op::Fork { name: n, .. } | Op::Image(ImageOp::Create { name: n, .. }) => {
-                let memory = matches!(
-                    q.op,
-                    Op::Fork {
-                        disk_only: false,
-                        ..
-                    } | Op::Image(ImageOp::Create { memory: true, .. })
-                );
-                ensure!(!v.uefi || !memory, "UEFI guests support disk-only capture");
+            Op::Freeze {
+                name: n,
+                fresh,
+                public,
+                replace,
+                digest,
+                filesystem,
+                import_command,
+                size,
+                ..
+            } => {
+                let n = n.strip_prefix("image/").unwrap_or(n);
                 name(n)?;
                 let running = v.running;
-                let mut d = Stage::new()?;
-                if running {
-                    runtime::snapshot(&v, &d.0, memory)?;
-                } else {
-                    ensure!(
-                        !memory
-                            && matches!(q.op, Op::Image(ImageOp::Create { .. }))
-                            && v.attached.is_none(),
-                        "requires an unattached stopped disk"
-                    );
-                    self.read(|c| c.free(&id))?;
-                    runtime::clone_file(&v.dir().join("disk"), &d.0.join("disk"), 0o600)?;
-                }
-                v.id = d.id();
-                v.name = n.clone();
-                v.resume = memory;
-                v.mark_stopped();
-                if matches!(q.op, Op::Fork { .. }) {
-                    drop(guard);
-                    return self.create(v, Source::Clone(d.id()), true, session);
-                }
-                let Op::Image(ImageOp::Create {
-                    public,
-                    replace,
-                    digest,
-                    filesystem,
-                    size,
-                    ..
-                }) = &q.op
-                else {
-                    unreachable!()
-                };
+                let (mut d, mut v) = self.capture(v, n, *fresh)?;
                 ensure!(
-                    !memory || (digest.is_none() && filesystem.is_none() && size.is_none()),
-                    "disk size and labels conflict with --memory"
+                    !v.resume || (digest.is_none() && filesystem.is_none() && size.is_none()),
+                    "disk size and labels require --fresh"
                 );
                 if *public {
                     a.human()?;
@@ -721,11 +795,29 @@ impl Server {
                         "invalid source digest"
                     );
                 }
+                // Imported disks should never inherit the temporary builder's settings.
+                if let Some(args) = import_command {
+                    ensure!(!running && *fresh, "import requires a stopped disk");
+                    v = Vm {
+                        id: v.id,
+                        name: v.name,
+                        scope: v.scope,
+                        job: Job {
+                            args: args.clone(),
+                            ..Job::default()
+                        },
+                        ..boot_defaults()?
+                    };
+                }
                 v.digest = digest.clone().unwrap_or_default();
                 File::open(&d.0)?.sync_all()?;
                 let ((), published) = self.publish(|c| {
+                    ensure!(
+                        !c.vms.values().any(|x| x.scope == *sid && x.name == n),
+                        "VM exists"
+                    );
                     for old in c
-                        .snaps
+                        .images
                         .values_mut()
                         .filter(|x| x.name == *n && (x.scope == *sid || *public && x.public))
                     {
@@ -738,9 +830,9 @@ impl Server {
                     if *public && c.public.is_none() {
                         c.public = Some(v.id.clone());
                     }
-                    c.snaps.insert(
+                    c.images.insert(
                         v.id.clone(),
-                        Snapshot {
+                        Image {
                             vm: v.clone(),
                             public: *public,
                             shares: vec![],
@@ -757,6 +849,23 @@ impl Server {
         };
         Ok(Reply::Json(value))
     }
+    // Caller holds the source VM lease.
+    fn capture(&self, mut v: Vm, n: &str, fresh: bool) -> Result<(Stage, Vm)> {
+        let d = Stage::new()?;
+        let memory = v.running && !v.uefi && !fresh;
+        if v.running {
+            runtime::snapshot(&v, &d.0, memory)?;
+        } else {
+            ensure!(v.attached.is_none(), "detach secondary disk before capture");
+            self.read(|c| c.free(&v.id))?;
+            runtime::clone_file(&v.dir().join("disk"), &d.0.join("disk"), 0o600)?;
+        }
+        v.id = d.id();
+        v.name = n.into();
+        v.resume = memory;
+        v.mark_stopped();
+        Ok((d, v))
+    }
     fn create(&self, mut v: Vm, source: Source, detach: bool, session: Session) -> Result<Reply> {
         name(&v.name)?;
         let mut d = Stage::new()?;
@@ -765,26 +874,33 @@ impl Server {
         let guard = self.lock(vec![v.id.clone()]);
         let disk = d.0.join("disk");
         // Keep the source locked until its disk is cloned and any RAM restored.
-        let state_guard = match source {
+        let state_guard = match &source {
             Source::Blank(size) => {
                 let file = File::create_new(&disk)?;
-                file.set_len(size)?;
+                file.set_len(*size)?;
                 file.sync_all()?;
                 None
             }
-            Source::Clone(id) => {
-                let src = root().join(&id);
-                let lease = self.lock(vec![id]);
+            Source::Clone { id, .. } => {
+                let src = root().join(id);
+                let lease = self.lock(vec![id.clone()]);
                 runtime::clone_file(&src.join("disk"), &disk, 0o600)?;
                 v.resume.then(|| (lease, src.join("state")))
             }
         };
+        File::open(&d.0)?.sync_all()?;
         let ((), published) = self.publish(|c| {
             ensure!(
                 !c.vms
                     .values()
                     .any(|x| x.scope == v.scope && x.name == v.name),
                 "VM exists"
+            );
+            ensure!(
+                !c.images
+                    .values()
+                    .any(|i| i.scope == v.scope && i.name == v.name),
+                "image exists"
             );
             v.slot = c.free_slot()?;
             c.vms.insert(v.id.clone(), v.clone());
@@ -811,6 +927,8 @@ impl Server {
                 return Err(e);
             }
         };
+        drop(state_guard);
+        drop(source);
         drop(guard);
         self.run_session(v, stream, session)
     }
@@ -987,13 +1105,9 @@ pub fn serve(addresses: Vec<std::net::SocketAddr>) -> Result<()> {
     fs::set_permissions(root(), fs::Permissions::from_mode(0o700))?;
     let lock = File::create(root().join("lock"))?;
     lock.try_lock()?;
-    let path = root().join("catalog");
-    let mut changed = !path.try_exists()?;
-    let mut db: Catalog = if !changed {
-        serde_json::from_slice(&fs::read(path)?)?
-    } else {
-        Catalog::default()
-    };
+    let mut store = Store::open(&root())?;
+    let mut db = store.current.clone();
+    let mut changed = false;
     let mut identities = BTreeSet::new();
     for v in db.vms.values_mut() {
         if v.running && v.detached && !v.pending {
@@ -1022,23 +1136,20 @@ pub fn serve(addresses: Vec<std::net::SocketAddr>) -> Result<()> {
     }
     // Make recovered removals durable before collecting abandoned disks.
     if changed {
-        db.commit()?.finish()?;
+        store.commit(db)?.finish()?;
     } else {
-        File::open(root())?.sync_all()?;
+        store.current = db;
     }
+    let db = &store.current;
     for e in fs::read_dir(root())? {
         let e = e?;
         let id = e.file_name().to_string_lossy().to_string();
-        if id.len() == 24
-            && id.bytes().all(|b| b.is_ascii_hexdigit())
-            && !db.vms.contains_key(&id)
-            && !db.snaps.contains_key(&id)
-        {
+        if is_id(&id) && !db.vms.contains_key(&id) && !db.images.contains_key(&id) {
             fs::remove_dir_all(e.path())?;
         }
     }
     let server = Arc::new(Server {
-        db: Mutex::new(db),
+        db: Mutex::new(store),
         busy: Mutex::default(),
         changed: Condvar::new(),
     });

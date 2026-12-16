@@ -24,6 +24,12 @@ impl Backend {
     }
 }
 
+#[derive(Clone, Copy, ValueEnum, PartialEq)]
+pub enum InstanceKind {
+    Vm,
+    Image,
+}
+
 #[derive(Clone, Args)]
 pub struct Request {
     #[arg(long, env = "PASIV_SCOPE")]
@@ -40,26 +46,86 @@ pub enum Op {
     Login,
     /// Forget saved OAuth credentials for this broker
     Logout,
-    /// Manage disk images and saved VM state
-    #[command(subcommand)]
-    Image(ImageOp),
+    /// Create an immutable image from a VM
+    Freeze {
+        name: String,
+        #[arg(long)]
+        from: String,
+        /// Save only the disk and boot settings
+        #[arg(long)]
+        #[serde(default)]
+        fresh: bool,
+        /// Make this disk available to all scopes
+        #[arg(long)]
+        #[serde(default)]
+        public: bool,
+        /// Retain the previous image by ID and move its name to this image
+        #[arg(long)]
+        #[serde(default)]
+        replace: bool,
+        /// Keep only the first SIZE bytes of a stopped VM's disk
+        #[arg(long, value_parser = disk_size)]
+        size: Option<u64>,
+        // The importer supplies the disk's default command, including an
+        // empty command for raw disks. Regular freezes preserve the VM job.
+        #[arg(skip)]
+        import_command: Option<Vec<String>>,
+        /// Source digest supplied by the creator
+        #[arg(long, hide = true)]
+        digest: Option<String>,
+        /// Filesystem label for image listings
+        #[arg(long, hide = true)]
+        filesystem: Option<String>,
+    },
+    /// Build a disk in a temporary initrd VM from a file, registry or HTTPS URL
+    #[serde(skip)]
+    Import {
+        name: String,
+        source: String,
+        /// Root filesystem for OCI imports (default: ext4)
+        #[arg(long, value_enum, conflicts_with = "raw")]
+        fs: Option<RootFs>,
+        /// Import a local or HTTPS raw disk, including partitioned disks, at its original size
+        #[arg(long, conflicts_with = "client_pull")]
+        raw: bool,
+        /// Pull with local Skopeo credentials and upload the resulting archive
+        #[arg(long)]
+        client_pull: bool,
+        #[arg(long)]
+        public: bool,
+        #[arg(long)]
+        digest: Option<String>,
+    },
+    /// Save a sparse raw copy of the immutable disk
+    Export {
+        image: String,
+        #[serde(skip)]
+        path: PathBuf,
+    },
+    /// Share only the disk with another scope
+    Share { image: String, scope: String },
     /// Manage memberships and scope connectivity
     #[command(subcommand)]
     Scope(ScopeOp),
     /// Issue or revoke scope automation keys
     #[command(subcommand)]
     Key(KeyOp),
-    /// Boot an existing VM or create one from an image
+    /// Boot an existing VM or create one from a VM or image
     Run {
         name: String,
         /// Fail if the VM does not exist
         #[arg(long)]
         #[serde(default)]
         no_create: bool,
-        #[arg(short, long)]
-        image: Option<String>,
+        /// Copy a VM or image, resuming saved execution when available
+        #[arg(long)]
+        from: Option<String>,
+        /// Boot from disk without resuming execution
+        #[arg(long, conflicts_with = "blank")]
+        #[serde(default)]
+        fresh: bool,
         /// Start with a sparse zero-filled disk (bytes or KiB, MiB, GiB, TiB)
-        #[arg(long, requires = "initrd", conflicts_with = "image", value_parser = disk_size)]
+        #[arg(long, requires = "initrd", conflicts_with = "from", value_parser = disk_size)]
         blank: Option<u64>,
         /// Boot a raw disk with Cloud Hypervisor firmware, detached without a guest agent
         #[arg(long)]
@@ -106,9 +172,19 @@ pub enum Op {
         #[serde(default)]
         command: Vec<String>,
     },
+    /// List VMs and frozen images
     #[command(name = "ls")]
-    List,
+    List {
+        #[arg(value_enum)]
+        #[serde(skip)]
+        filter: Option<InstanceKind>,
+        #[arg(long)]
+        #[serde(skip)]
+        json: bool,
+    },
+    /// Show a VM or image by name or ID
     Inspect {
+        #[arg(value_name = "NAME")]
         vm: String,
     },
     /// Request a graceful shutdown and wait for the VM to exit
@@ -119,11 +195,11 @@ pub enum Op {
         timeout: std::num::NonZeroU16,
     },
     /// Immediately power off a VM without flushing guest writes
-    Kill {
-        vm: String,
-    },
+    Kill { vm: String },
+    /// Delete a stopped VM or an owned image
     #[command(name = "rm")]
     Delete {
+        #[arg(value_name = "NAME")]
         vm: String,
     },
     /// Forward a local socket or standard I/O to a VM port
@@ -145,9 +221,7 @@ pub enum Op {
         listen: Option<std::net::SocketAddr>,
     },
     /// Connect to the main workload (Ctrl-P Ctrl-Q to detach)
-    Attach {
-        vm: String,
-    },
+    Attach { vm: String },
     /// Execute a command over vsock
     Exec {
         vm: String,
@@ -158,31 +232,12 @@ pub enum Op {
         command: Vec<String>,
     },
     /// Set the VM network preference
-    Network {
-        vm: String,
-        mode: Mode,
-    },
+    Network { vm: String, mode: Mode },
     /// Attach, detach or trim VM disks
     #[command(subcommand)]
     Disk(DiskOp),
-    /// Resume a saved VM or boot a disk with its saved settings in the owning scope
-    Restore {
-        image: String,
-        name: String,
-    },
-    /// Clone a running VM, preserving its backend
-    Fork {
-        vm: String,
-        name: String,
-        /// Boot a copy of the disk without cloning memory (required for UEFI)
-        #[arg(long)]
-        #[serde(default)]
-        disk_only: bool,
-    },
     /// Read host or VM memory and pressure counters
-    Metrics {
-        vm: Option<String>,
-    },
+    Metrics { vm: Option<String> },
     /// Set total RAM or balloon inflation in MiB
     Resize {
         vm: String,
@@ -208,80 +263,15 @@ pub enum DiskOp {
 }
 #[derive(Clone, Subcommand, Serialize, Deserialize)]
 #[serde(tag = "action")]
-pub enum ImageOp {
-    /// Capture a VM disk and optionally its memory
-    Create {
-        vm: String,
-        name: String,
-        /// Also capture execution state for restore in this scope
-        #[arg(long)]
-        #[serde(default)]
-        memory: bool,
-        /// Make this disk available to all scopes
-        #[arg(long)]
-        #[serde(default)]
-        public: bool,
-        /// Retain the previous image by ID and move its name to this image
-        #[arg(long)]
-        #[serde(default)]
-        replace: bool,
-        /// Keep only the first SIZE bytes of a stopped VM's disk
-        #[arg(long, conflicts_with = "memory", value_parser = disk_size)]
-        size: Option<u64>,
-        /// Source digest supplied by the creator
-        #[arg(long, conflicts_with = "memory")]
-        digest: Option<String>,
-        /// Filesystem label for image listings
-        #[arg(long, conflicts_with = "memory")]
-        filesystem: Option<String>,
-    },
-    /// Show disk metadata and any restore settings available to this scope
-    Inspect { image: String },
-    /// Build a disk in a temporary initrd VM from a file, registry or HTTPS URL
-    #[serde(skip)]
-    Import {
-        name: String,
-        source: String,
-        /// Root filesystem for OCI imports (default: ext4)
-        #[arg(long, value_enum, conflicts_with = "raw")]
-        fs: Option<RootFs>,
-        /// Import a local or HTTPS raw disk, including partitioned disks, at its original size
-        #[arg(long, conflicts_with = "client_pull")]
-        raw: bool,
-        /// Pull with local Skopeo credentials and upload the resulting archive
-        #[arg(long)]
-        client_pull: bool,
-        #[arg(long)]
-        public: bool,
-        #[arg(long)]
-        digest: Option<String>,
-    },
-    /// Delete an image owned by this scope by name, ID or digest
-    #[command(name = "rm")]
-    Delete { image: String },
-    /// Save a sparse raw copy of the immutable disk
-    Export {
-        image: String,
-        #[serde(skip)]
-        path: PathBuf,
-    },
-    /// List visible images and their default and restore status
-    #[command(name = "ls")]
-    List,
-    /// Share only the disk with another scope
-    Share { image: String, scope: String },
+pub enum ScopeOp {
     /// Set the default image for the selected scope
-    Default {
+    DefaultImage {
         image: String,
         /// Set the broker-wide fallback (requires a public image)
         #[arg(long)]
         #[serde(default)]
         global: bool,
     },
-}
-#[derive(Clone, Subcommand, Serialize, Deserialize)]
-#[serde(tag = "action")]
-pub enum ScopeOp {
     #[command(name = "ls")]
     List,
     Create {

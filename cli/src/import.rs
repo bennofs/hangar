@@ -24,7 +24,7 @@ fn receive(mut r: BufReader<UnixStream>) -> Result<Vec<u8>> {
         match recv(&mut r)? {
             Frame::Data(bytes) => {
                 ensure!(
-                    output.len() + bytes.len() <= 4096,
+                    output.len() + bytes.len() <= api::LIMIT,
                     "unexpected importer output"
                 );
                 output.extend(bytes);
@@ -113,7 +113,7 @@ fn local_pull(source: &str) -> Result<File> {
     result
 }
 pub fn run_import(q: Request) -> Result<()> {
-    let Op::Image(ImageOp::Import {
+    let Op::Import {
         name,
         source,
         fs,
@@ -121,7 +121,7 @@ pub fn run_import(q: Request) -> Result<()> {
         client_pull,
         public,
         digest,
-    }) = q.op
+    } = q.op
     else {
         unreachable!()
     };
@@ -166,7 +166,8 @@ pub fn run_import(q: Request) -> Result<()> {
     }
     let id = builder.call(Op::Run {
         name: builder.vm.clone(),
-        image: None,
+        from: None,
+        fresh: false,
         blank: Some(size.unwrap_or(1 << 40)),
         initrd: true,
         uefi: false,
@@ -221,16 +222,21 @@ pub fn run_import(q: Request) -> Result<()> {
             timeout: 60.try_into().unwrap(),
         })?;
         ensure!(!INTERRUPTED.load(Ordering::Relaxed), "import interrupted");
-        let id = builder.call(Op::Image(ImageOp::Create {
-            vm: vm.clone(),
+        let id = builder.call(Op::Freeze {
+            from: vm.clone(),
             name,
-            memory: false,
+            fresh: true,
+            import_command: Some(if raw {
+                vec![]
+            } else {
+                serde_json::from_value(report["command"].clone()).context("invalid OCI command")?
+            }),
             public,
             replace: true,
             size: length,
             digest: Some(hash.into()),
             filesystem: (!raw).then(|| kind.get_name().into()),
-        }))?;
+        })?;
         Ok(serde_json::json!({"digest":hash,"id":id}))
     })();
     if result.is_err() {

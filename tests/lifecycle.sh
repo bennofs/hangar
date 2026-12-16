@@ -14,14 +14,14 @@ chmod 755 "$PASIV_RUN"
 p() { setpriv --reuid "$PASIV_LOCAL_UID" --regid "$PASIV_LOCAL_UID" --clear-groups "$bin" "$@"; }
 cleanup() {
   set +e
-  for vm in $(p ls | jq -r '.[].id'); do p stop "$vm"; done
+  for vm in $(p ls vm --json | jq -r '.[].id'); do p stop "$vm"; done
   kill "$broker"; wait "$broker"
   rm -rf "$PASIV_ROOT" "$PASIV_RUN"
 }
 "$(dirname "$bin")/pasivd" & broker=$!
 trap cleanup EXIT
 for _ in {1..100}; do if p ls >/dev/null 2>&1; then break; fi; sleep .02; done
-p image import base "$2" --public
+p import base "$2" --public
 setpriv --reuid "$PASIV_LOCAL_UID" --regid "$PASIV_LOCAL_UID" --clear-groups python3 "$(dirname "$0")/attach.py" "$bin"
 # Targets are absolute MiB. The plugged portion converges asynchronously.
 wait_ram() {
@@ -58,7 +58,7 @@ p resize a 8 --balloon
 p resize a 0 --balloon
 p exec a cat /run/ready | grep -qx ready
 p exec a sh -ec 'echo original >/persistent; echo original >/run/volatile'
-p fork a b
+p run b -d --from a
 wait_ram b 320
 test "$(p exec b cat /sys/block/vda/queue/discard_max_bytes)" -gt 0
 p disk trim b >/dev/null
@@ -66,14 +66,14 @@ p resize b 384
 wait_ram b 384
 wait_ram a 320
 p exec b sh -ec 'echo child >/run/volatile; echo child >/persistent'
-p fork b c
+p run c -d --from b
 wait_ram c 384
 p exec a cat /persistent | grep -qx original
 p stop b
 p rm b
 p exec c cat /run/volatile | grep -qx child
 p inspect c | jq -e '.online==false' >/dev/null
-p fork c d --disk-only
+p run d -d --from c --fresh
 wait_ram d 384
 p stop d
 p run -d --no-create d
@@ -101,6 +101,16 @@ test "$(p exec d cat /sys/block/vdb/queue/discard_max_bytes)" -gt 0
 p exec d sh -ec 'mount /dev/vdb /tmp; busybox fstrim /tmp; umount /tmp'
 p stop d
 p disk detach d
+p run vm/copied -d --from vm/foreground --offline --cpus 2 --balloon -- sleep 3600
+p inspect vm/copied | jq -e '.memory == 256 and .max == 1024 and .cpus == 2 and .online == false and .balloon == 0'
+p freeze image/frozen --from vm/copied --fresh
+p stop copied
+p rm vm/copied
+p run copied -d --from image/frozen --memory 384 --max-memory 512 -- sleep 600
+p inspect copied | jq -e '.memory == 384 and .max == 512 and .cpus == 2 and (.online | not) and .balloon == 0 and .job.args == ["sleep","600"]'
+p stop copied
+p rm copied
+p rm frozen
 p rm foreground
 host_mib=$(awk '/^MemTotal:/ {print int($2 / 1024)}' /proc/meminfo)
 if (( host_mib > 1048576 )); then host_mib=1048576; fi

@@ -131,11 +131,11 @@ pub fn request(mut q: Request) -> Result<()> {
     {
         *tty = true;
     }
-    if matches!(q.op, Op::Image(ImageOp::Import { .. })) {
+    if matches!(q.op, Op::Import { .. }) {
         return crate::import::run_import(q);
     }
     let response = exchange(&mut q)?;
-    if matches!(response, http::Reply::Stream(_)) && !matches!(q.op, Op::Image(_)) {
+    if matches!(response, http::Reply::Stream(_)) && !matches!(q.op, Op::Export { .. }) {
         let mut stream = response.stream()?;
         let tty = match q.op {
             Op::Run { .. } | Op::Attach { .. } => match recv(&mut stream)? {
@@ -150,7 +150,7 @@ pub fn request(mut q: Request) -> Result<()> {
             && (tty || io::stdin().is_terminal());
         std::process::exit(interactive(stream, tty, detachable)?);
     }
-    if let Op::Image(ImageOp::Export { path, .. }) = q.op {
+    if let Op::Export { path, .. } = q.op {
         let mut r = response.stream()?;
         let meta: Value = recv(&mut r)?;
         let n = meta["bytes"].as_u64().context("missing disk size")?;
@@ -187,10 +187,72 @@ pub fn request(mut q: Request) -> Result<()> {
         }
         return result;
     }
+    if let Op::List { filter, json } = q.op {
+        return list(response.json()?, filter, json);
+    }
     match &response.json()? {
         Value::Null => {}
         Value::String(s) => println!("{s}"),
         v => println!("{}", serde_json::to_string_pretty(v)?),
+    }
+    Ok(())
+}
+fn list(mut result: Value, filter: Option<InstanceKind>, json: bool) -> Result<()> {
+    let rows = result.as_array_mut().context("invalid instance list")?;
+    if let Some(kind) = filter {
+        let kind = match kind {
+            InstanceKind::Vm => "vm",
+            InstanceKind::Image => "image",
+        };
+        rows.retain(|r| r["kind"] == kind);
+    }
+    fn sort_key(row: &Value) -> (bool, &str, &str) {
+        (
+            row["kind"] == "image",
+            row["name"].as_str().unwrap_or_default(),
+            row["id"].as_str().unwrap_or_default(),
+        )
+    }
+    rows.sort_by(|a, b| sort_key(a).cmp(&sort_key(b)));
+    if json {
+        println!("{}", serde_json::to_string_pretty(rows)?);
+        return Ok(());
+    }
+    let names: Vec<_> = rows
+        .iter()
+        .map(|r| {
+            let name = r["name"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .or_else(|| r["id"].as_str())
+                .unwrap_or("-");
+            format!("{}/{name}", r["kind"].as_str().unwrap_or("-"))
+        })
+        .collect();
+    let width = names.iter().map(String::len).max().unwrap_or(0).max(4);
+    println!(
+        "{:<width$}  {:<8}  {:>10}  {:>4}  DEFAULT",
+        "NAME", "STATE", "MEMORY", "CPUS"
+    );
+    for (row, name) in rows.iter().zip(names) {
+        let memory = match row["memory"].as_u64() {
+            Some(m) if m % 1024 == 0 => format!("{} GiB", m / 1024),
+            Some(m) => format!("{m} MiB"),
+            None => "-".into(),
+        };
+        let cpus = row["cpus"]
+            .as_u64()
+            .map_or_else(|| "-".into(), |n| n.to_string());
+        let default = match (row["default"] == true, row["global_default"] == true) {
+            (true, true) => "scope,global",
+            (true, false) => "scope",
+            (false, true) => "global",
+            _ => "-",
+        };
+        println!(
+            "{name:<width$}  {:<8}  {memory:>10}  {cpus:>4}  {default}",
+            row["state"].as_str().unwrap_or("-")
+        );
     }
     Ok(())
 }

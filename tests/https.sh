@@ -56,7 +56,7 @@ if "$bin" --host "$host" ls >"$tmp/output" 2>&1; then exit 1; fi
 grep -q 'TLS handshake failed' "$tmp/output"
 export SSL_CERT_FILE=$tmp/ca.pem
 # The first HTTP request activates the service.
-test "$(curl --noproxy '*' --cacert "$SSL_CERT_FILE" -sS -o /dev/null -w '%{http_code}' "$host/v1/vms")" = 401
+test "$(curl --noproxy '*' --cacert "$SSL_CERT_FILE" -sS -o /dev/null -w '%{http_code}' "$host/v1/instances")" = 401
 "$bin" scope create team
 key=$("$bin" --scope team key create)
 remote() { PASIV_TOKEN=$key "$bin" --host "$host" "$@"; }
@@ -70,8 +70,8 @@ printf 'over wss\n' | remote exec test cat | grep -qx 'over wss'
 for _ in {1..10}; do remote exec test true </dev/null; done
 PASIV_TOKEN=$key PASIV_HOST=$host timeout 45 python3 "$(dirname "$0")/tunnel.py" "$bin" test
 remote kill test
-remote image create test sample
-remote image export sample "$tmp/disk"
+remote freeze sample --from test --fresh
+remote export sample "$tmp/disk"
 test "$(stat -c %s "$tmp/disk")" = 4194304
 remote rm test
 echo 'HTTPS, systemd activation and WebSocket checks passed'

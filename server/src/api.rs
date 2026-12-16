@@ -11,14 +11,13 @@ const SEGMENT: &percent_encoding::AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remo
 // Method, path, serde operation tag. WS is a GET with WebSocket upgrade.
 const ROUTES: &[(&str, &str, &str)] = &[
     ("GET", "/v1/login", "Login"),
-    ("GET", "/v1/vms", "List"),
+    ("GET", "/v1/instances", "List"),
     ("POST", "/v1/vms", "Run"),
     ("WS", "/v1/runs", "Run"),
-    ("GET", "/v1/vms/:vm", "Inspect"),
-    ("DELETE", "/v1/vms/:vm", "Delete"),
+    ("GET", "/v1/instances/:vm", "Inspect"),
+    ("DELETE", "/v1/instances/:vm", "Delete"),
     ("POST", "/v1/vms/:vm/stop", "Stop"),
     ("POST", "/v1/vms/:vm/kill", "Kill"),
-    ("POST", "/v1/vms/:vm/fork", "Fork"),
     ("PUT", "/v1/vms/:vm/network", "Network"),
     ("PUT", "/v1/vms/:vm/memory", "Resize"),
     ("GET", "/v1/vms/:vm/metrics", "Metrics"),
@@ -29,14 +28,10 @@ const ROUTES: &[(&str, &str, &str)] = &[
     ("PUT", "/v1/vms/:vm/disk", "Disk.Attach"),
     ("DELETE", "/v1/vms/:vm/disk", "Disk.Detach"),
     ("POST", "/v1/vms/:vm/trim", "Disk.Trim"),
-    ("GET", "/v1/images", "Image.List"),
-    ("POST", "/v1/images", "Image.Create"),
-    ("GET", "/v1/images/:image", "Image.Inspect"),
-    ("GET", "/v1/images/:image/disk", "Image.Export"),
-    ("DELETE", "/v1/images/:image", "Image.Delete"),
-    ("POST", "/v1/images/:image/shares", "Image.Share"),
-    ("PUT", "/v1/images/:image/default", "Image.Default"),
-    ("POST", "/v1/images/:image/restore", "Restore"),
+    ("POST", "/v1/images", "Freeze"),
+    ("GET", "/v1/images/:image/disk", "Export"),
+    ("POST", "/v1/images/:image/shares", "Share"),
+    ("PUT", "/v1/images/:image/default", "Scope.DefaultImage"),
     ("GET", "/v1/scopes", "Scope.List"),
     ("POST", "/v1/scopes", "Scope.Create"),
     ("POST", "/v1/scopes/join", "Scope.Join"),
@@ -160,8 +155,8 @@ mod tests {
                 "name":"demo", "command":["cat"], "port":22, "mib":512,
                 "mode":"Online", "donor":"disk", "invite":"test", "scope":"team",
             });
-            if tag == "Image.Create" {
-                fields["vm"] = json!("source");
+            if tag == "Freeze" {
+                fields["from"] = json!("source");
             }
             let op = decode(method, &path, fields).unwrap_or_else(|e| panic!("{tag}: {e}"));
             let (verb, url, params) = encode(&op).unwrap();
@@ -176,7 +171,7 @@ mod tests {
     fn path_and_method_control_operation_and_target() {
         let op = decode(
             "GET",
-            "/v1/vms/first",
+            "/v1/instances/first",
             json!({"kind":"Delete","vm":"second"}),
         )
         .unwrap();

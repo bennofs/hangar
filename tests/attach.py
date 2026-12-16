@@ -57,7 +57,7 @@ client = session("run", "term", "--memory", "256", "-t", "--", "sh")
 write(client, b"var=before; echo ready-$var\n")
 until(client, b"ready-before")
 cli("attach", "term", fail=True)
-cli("fork", "term", "copy")
+cli("run", "copy", "-d", "--from", "term")
 assert client.wait(timeout=10) == 0
 for name in ("term", "copy"):
     check_state(name, True, False)
@@ -68,7 +68,7 @@ for name in ("term", "copy"):
     cli("kill", name)
     check_state(name, False, False)
 cli("rm", "copy")
-for flags in (["--memory", "512"], ["--image", "base"], ["--", "cat"]):
+for flags in (["--memory", "512"], ["--from", "base"], ["--", "cat"]):
     cli("run", "term", *flags, fail=True)
 client = session("run", "term", "--no-create")
 write(client, b"test -t 0 && echo terminal-$((3+5))\n")
@@ -83,7 +83,7 @@ client = session("run", "term")
 write(client, b"exit 7\n")
 assert client.wait(timeout=10) == 7
 check_state("term", False, True)
-assert any(v["name"] == "term" and v["trash"] for v in json.loads(cli("ls")))
+assert any(v["name"] == "term" and v["trash"] for v in json.loads(cli("ls", "vm", "--json")))
 cli("run", "term", "-d", "--memory", "256")
 check_state("term", True, False)
 cli("stop", "term")

@@ -5,7 +5,7 @@ Cloud Hypervisor. Require KVM even in tests.
 
 Provide a clutter-free CLI for all core operations. Use sensible defaults,
 clear subcommand names and at most two subcommand levels after `pasiv`
-(e.g. `pasiv image import`). Other interfaces are open.
+(e.g. `pasiv import`). Other interfaces are open.
 
 Provide a self-contained NixOS module for x86-64 and AArch64 (ARM64).
 Build all binaries, runtimes, guest kernel and initrd reproducibly from

@@ -35,14 +35,14 @@ mod runtime;
 mod service;
 
 #[derive(Clone, Serialize, Deserialize, Default)]
-struct Snapshot {
+struct Image {
     #[serde(flatten)]
     vm: Vm,
     public: bool,
     shares: Vec<String>,
     fs: Option<String>,
 }
-impl std::ops::Deref for Snapshot {
+impl std::ops::Deref for Image {
     type Target = Vm;
     fn deref(&self) -> &Vm {
         &self.vm

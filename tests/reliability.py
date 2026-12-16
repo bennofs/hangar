@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import hashlib
 import json
+import sqlite3
 import os
 from pathlib import Path
 import random
@@ -139,7 +140,7 @@ class Suite:
     def upload(self, name, data):
         src = self.client / "input"
         src.write_bytes(data)
-        item = json.loads(self.run("image", "import", name, src, "--raw"))
+        item = json.loads(self.run("import", name, src, "--raw"))
         self.record(name, data, item)
 
     def record(self, name, data, item):
@@ -158,12 +159,12 @@ class Suite:
         paths = [self.client / f"input-{i}" for i in range(2)]
         for path, payload in zip(paths, inputs):
             path.write_bytes(payload)
-        results = self.batch(*[("image", "import", name, p, "--raw") for p in paths],
-                             ("--scope", "other", "image", "ls"))
+        results = self.batch(*[("import", name, p, "--raw") for p in paths],
+                             ("--scope", "other", "ls", "image", "--json"))
         self.success(*results)
         require(json.loads(results[-1].stdout) == [], "private image crossed scopes")
         items = [json.loads(r.stdout) for r in results[:2]]
-        rows = json.loads(self.run("image", "ls"))
+        rows = json.loads(self.run("ls", "image", "--json"))
         owners = [row["id"] for row in rows if row["name"] == name]
         require(len(owners) == 1 and owners[0] in [i["id"] for i in items],
                 "replacement did not publish exactly one new owner")
@@ -178,11 +179,11 @@ class Suite:
         # perturb the seed's subsequent operations. Fall back to the unique ID.
         unique = sum(payload == data for _, payload in self.images.values()) == 1
         ref = self.rng.choice([key, name or key, digest if unique else key])
-        self.run("scope", "default", key)
+        self.run("scope", "default-image", key)
         dest = self.client / "racing-export"
-        first, second, export = self.batch(("image", "rm", ref),
-                                           ("image", "rm", key),
-                                           ("image", "export", key, dest))
+        first, second, export = self.batch(("rm", ref),
+                                           ("rm", key),
+                                           ("export", key, dest))
         denied = "not found or access denied"
         self.winner([first, second], [denied, denied])
         if export.returncode == 0:
@@ -198,7 +199,7 @@ class Suite:
         require(all(s["default"] != key for s in scopes), "deleted default survived restart")
 
     def verify(self):
-        actual = json.loads(self.run("image", "ls"))
+        actual = json.loads(self.run("ls", "image", "--json"))
         require({i["id"]: i["name"] for i in actual} ==
                 {k: v[0] for k, v in self.images.items()}, "image model mismatch")
         for key, (name, data) in self.images.items():
@@ -206,12 +207,13 @@ class Suite:
             require(disk.read_bytes() == data, f"changed backing for {key}")
         dirs = {p.name for p in self.db.iterdir() if p.is_dir()}
         require(dirs == self.images.keys(), f"unexpected staged directories: {dirs}")
-        require(json.loads((self.db / "catalog").read_text())["snaps"].keys()
-                == self.images.keys(), "catalog disagrees with CLI")
+        with contextlib.closing(sqlite3.connect(self.db / "catalog.sqlite")) as conn:
+            ids = {row[0] for row in conn.execute("SELECT id FROM instances WHERE kind='image'")}
+            require(ids == self.images.keys(), "catalog disagrees with CLI")
 
     def export(self, ref, data):
         dest = self.client / "output"
-        self.run("image", "export", ref, dest)
+        self.run("export", ref, dest)
         require(dest.read_bytes() == data, "export mismatch")
         dest.unlink()
 
@@ -246,14 +248,17 @@ class Suite:
         self.run("scope", "create", "keep")
         for kind in ("blocks", "inodes"):
             print("broker pressure", kind, flush=True)
-            before = (self.db / "catalog").read_bytes()
+            before = (self.db / "catalog.sqlite").read_bytes()
             with self.full_catalog(kind):
-                commands = [("ls",), ("scope", "ls"), ("key", "ls"), ("image", "ls")]
+                commands = [("ls", "vm", "--json"), ("scope", "ls"), ("key", "ls"), ("ls", "image", "--json")]
                 r, delete, *reads = self.batch(("scope", "create", kind),
-                                               ("image", "rm", "base"), *commands)
-                require(r.returncode != 0 and "os error 28" in r.stderr, r.stderr)
-                require(delete.returncode != 0 and "os error 28" in delete.stderr, delete.stderr)
-                require((self.db / "catalog").read_bytes() == before, "lost catalog")
+                                               ("rm", "base"), *commands)
+                # SQLite may fail to allocate a journal inode or a journal page.
+                errors = ("database or disk is full", "unable to open database file", "disk I/O error")
+                for write in (r, delete):
+                    require(write.returncode != 0 and any(e in write.stderr for e in errors),
+                            write.stderr)
+                require((self.db / "catalog.sqlite").read_bytes() == before, "lost catalog")
                 for cmd, r in zip(commands, reads):
                     self.check(r.returncode == 0, f"{kind} {' '.join(cmd)}: {r.stderr.strip()}")
                 self.boot(under_pressure=True)
@@ -271,23 +276,24 @@ class Suite:
         src = self.client / "input"
         src.write_bytes(b"B" * len(original))
         with self.full_catalog("blocks"):
-            r = self.cli("image", "import", "base", src, "--raw")
+            r = self.cli("import", "base", src, "--raw")
             require(r.returncode != 0, "partial upload succeeded")
-            self.check("os error 28" in r.stderr, f"upload hid ENOSPC: {r.stderr.strip()}")
+            self.check("os error 28" in r.stderr or "database or disk is full" in r.stderr,
+                       f"upload hid ENOSPC: {r.stderr.strip()}")
         self.verify()
         self.boot()
         self.export("base", original)
         dest = self.client / "output"
         before = set(self.client.iterdir())
         with full(self.client, "blocks", 65536):
-            r = self.cli("image", "export", "base", dest)
+            r = self.cli("export", "base", dest)
             require(r.returncode != 0 and "os error 28" in r.stderr, r.stderr)
         self.check(not dest.exists(), "failed export left a partial destination")
         self.check(set(self.client.iterdir()) == before, "failed export leaked temporary files")
         dest.unlink(missing_ok=True)
         self.export("base", original)
         dest.write_bytes(b"existing")
-        r = self.cli("image", "export", "base", dest)
+        r = self.cli("export", "base", dest)
         require(r.returncode != 0 and dest.read_bytes() == b"existing", "export clobbered output")
         dest.unlink()
         require(set(self.client.iterdir()) == before, "export collision leaked temporary files")
@@ -300,7 +306,7 @@ class Suite:
         try:
             resource.prlimit(pid, resource.RLIMIT_NOFILE, (3, old[1]))
             try:
-                for r in self.batch(("ls",), ("image", "ls"), timeout=1):
+                for r in self.batch(("ls", "vm", "--json"), ("ls", "image", "--json"), timeout=1):
                     self.check(r.returncode == 0 or "os error 24" in r.stderr,
                                f"descriptor pressure: {r.stderr.strip()}")
             except sp.TimeoutExpired:
@@ -308,7 +314,7 @@ class Suite:
         finally:
             if self.proc.poll() is None:
                 resource.prlimit(pid, resource.RLIMIT_NOFILE, old)
-        self.run("ls")
+        self.run("ls", "vm", "--json")
         self.verify()
 
     def isolated_scope(self):
@@ -332,7 +338,7 @@ class Suite:
             time.sleep(.01)
         limit.write_text((group / "pids.current").read_text())
         try:
-            for r in self.batch(("ls",), ("image", "ls"), timeout=2):
+            for r in self.batch(("ls", "vm", "--json"), ("ls", "image", "--json"), timeout=2):
                 self.check(r.returncode == 0 or "os error 11" in r.stderr,
                            f"task pressure: {r.stderr.strip()}")
         except sp.TimeoutExpired:
@@ -389,13 +395,13 @@ class Suite:
             elif action == "bad-digest":
                 src = self.client / "input"
                 src.write_bytes(data)
-                r = self.cli("image", "import", name, src, "--raw", "--digest", "sha256:0000")
+                r = self.cli("import", name, src, "--raw", "--digest", "sha256:0000")
                 require(r.returncode != 0 and "digest mismatch" in r.stderr, r.stderr)
             else:
                 src = self.client / "input"
                 src.write_bytes(b"x" * size)
                 with self.full_catalog(action):
-                    r = self.cli("image", "import", name, src, "--raw")
+                    r = self.cli("import", name, src, "--raw")
                     require(r.returncode != 0, "faulted import succeeded")
                 self.boot()
             self.verify()
@@ -439,13 +445,13 @@ class Suite:
 
     def vm_walk(self, fixture, steps):
         for backend in ("firecracker", "cloud-hypervisor"):
-            self.run("image", "import", "base", fixture, "--public")
+            self.run("import", "base", fixture, "--public")
             self.run("run", "parent", "-d", "--offline", "--memory", "256",
                      "--max-memory", "384", "--backend", backend)
             value = "initial"
-            self.success(*self.batch(("image", "rm", "base"),
+            self.success(*self.batch(("rm", "base"),
                                      ("exec", "parent", "sh", "-ec", "echo initial >/state")))
-            require(json.loads(self.run("image", "ls")) == [], "base image still visible")
+            require(json.loads(self.run("ls", "image", "--json")) == [], "base image still visible")
             choices = ["write", "restart", "reboot", "trim", "resize", "fork", "snapshot"]
             for step in range(steps):
                 if step % len(choices) == 0:
@@ -475,11 +481,11 @@ class Suite:
                     old = json.loads(self.run("metrics", "parent"))["target_mib"]
                     # Obstruct just the test broker's catalog replacement after
                     # the VMM accepts a change. Never fill the VM filesystem.
-                    staging = Path(self.env["PASIV_ROOT"]) / "next"
+                    staging = Path(self.env["PASIV_ROOT"]) / "catalog.sqlite-journal"
                     staging.mkdir()
                     try:
                         r = self.cli("resize", "parent", "320" if old != 320 else "256")
-                        require(r.returncode != 0 and "os error 21" in r.stderr,
+                        require(r.returncode != 0 and "database" in r.stderr.lower(),
                                 f"expected catalog write failure: {r}")
                     finally:
                         staging.rmdir()
@@ -490,15 +496,15 @@ class Suite:
                     self.wait_memory(target)
                 else:
                     if op == "fork":
-                        self.run("fork", "parent", "child", "--disk-only")
+                        self.run("run", "child", "-d", "--from", "parent", "--fresh")
                     else:
                         self.run("exec", "parent", "sh", "-ec", "echo captured >/run/marker")
-                        self.success(*self.batch(("image", "create", "parent", "save", "--memory"),
-                                                 ("fork", "parent", "donor", "--disk-only")))
-                        restores = self.batch(("restore", "save", "child"),
-                                              ("restore", "save", "child"))
+                        self.success(*self.batch(("freeze", "save", "--from", "parent"),
+                                                 ("run", "donor", "-d", "--from", "parent", "--fresh")))
+                        restores = self.batch(("run", "child", "-d", "--from", "save"),
+                                              ("run", "child", "-d", "--from", "save"))
                         self.winner(restores, ["VM exists"] * 2)
-                        self.run("image", "rm", "save")
+                        self.run("rm", "save")
                         require(self.run("exec", "child", "cat", "/run/marker") == "captured",
                                 "memory restore lost tmpfs")
                     require(self.run("exec", "child", "cat", "/state") == value, "bad clone")
@@ -513,7 +519,7 @@ class Suite:
                             require(delete.returncode == 1 and "stop VM first" in delete.stderr,
                                     f"unexpected delete failure: {delete}")
                             self.run("rm", "child")
-                    require([v["name"] for v in json.loads(self.run("ls"))] == ["parent"],
+                    require([v["name"] for v in json.loads(self.run("ls", "vm", "--json"))] == ["parent"],
                             "unexpected VM after cleanup")
                 require(self.run("exec", "parent", "cat", "/state") == value, "lost parent data")
                 info = json.loads(self.run("inspect", "parent"))
@@ -533,7 +539,7 @@ def vm_case(args, suite):
     finally:
         try:
             suite.boot()
-            vms = json.loads(suite.run("ls"))
+            vms = json.loads(suite.run("ls", "vm", "--json"))
             for vm in vms:
                 suite.run("stop", vm["id"])
                 if json.loads(suite.run("inspect", vm["id"])).get("attached"):

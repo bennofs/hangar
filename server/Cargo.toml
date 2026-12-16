@@ -27,6 +27,7 @@ socket2.workspace = true
 kvm-ioctls = "0.25"
 rustix = { workspace = true, features = ["event", "fs", "net", "process", "thread"] }
 listenfd = "1.0.2"
+rusqlite = { version = "0.44.0", features = ["bundled"] }
 
 [[bin]]
 name = "pasivd"

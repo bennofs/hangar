@@ -16,7 +16,7 @@ fn http_destination_and_headers() {
         .unwrap();
     let (mut socket, _) = listener.accept().unwrap();
     let mut lines = BufReader::new(&socket).lines().map(Result::unwrap);
-    assert_eq!(lines.next().unwrap(), "GET /v1/vms/my-vm HTTP/1.1");
+    assert_eq!(lines.next().unwrap(), "GET /v1/instances/my-vm HTTP/1.1");
     let headers: Vec<_> = lines.take_while(|line| !line.is_empty()).collect();
     assert!(headers.contains(&"authorization: Bearer test-token".into()));
     assert!(headers.contains(&"x-pasiv-scope: team".into()));

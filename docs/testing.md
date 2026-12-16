@@ -42,8 +42,8 @@ The separate lifecycle checks exercise Firecracker memory growth and shrink, spa
 
 ```sh
 sudo bash tests/lifecycle.sh "$package/bin/pasiv" "$fixture" /mnt/reflinks
-pasiv image import init-test "$(./build .#systemd)"
-pasiv run manager --systemd --image init-test
+pasiv import init-test "$(./build .#systemd)"
+pasiv run manager --systemd --from init-test
 pasiv exec manager /bin/busybox cat /proc/1/comm
 pasiv exec manager /bin/busybox test -e /run/started
 pasiv stop manager
@@ -98,11 +98,11 @@ sudo python3 -B tests/reliability.py "$faults/bin/pasiv" \
 
 The storage harness creates its own preallocated 1.5 GiB loop filesystem. It takes no device path. The controller lives in a separate private directory under `/run`. A checkpoint consumes one request, records a hit and raises an error or kills the broker. Missing hits, unexpected exits and the wrong binary fail the test.
 
-- The fixed matrix replaces and deletes pinned images at six boundaries. These are before catalog creation, serialization, file sync, rename and directory sync, and immediately after successful directory sync. Every boundary gets a broker kill, simulated I/O error and simulated out-of-space error. An error after successful sync models a failure returning from a completed commit.
+- The fixed matrix replaces and deletes pinned images at four boundaries. These are before opening a SQLite transaction, before writes, before commit and immediately after a durable commit. Every boundary gets a broker kill, simulated I/O error and simulated out-of-space error. An error after successful sync models a failure returning from a completed commit.
 - The seed shuffles the matrix and snapshot failures. `--steps` sets the number of additional randomized imports, replacements and deletes against one persistent catalog. Use zero to run just the mandatory scenarios. After each restart, the harness compares catalog references, visible objects and on-disk files, checks raw data hashes and tests retries.
-- The power-loss simulation uses an inner Btrfs loop filesystem. After syncing a baseline, the harness kills the broker before rename, after rename or after directory sync. It reflinks the backing file before unmount, then mounts the copy to exercise filesystem recovery without the original mount's final writes. The middle case permits either complete version. This simulates losing the inner filesystem's volatile state. It cannot reproduce a physical drive losing cached writes or a torn sector.
+- The power-loss simulation uses an inner Btrfs loop filesystem. After syncing a baseline, the harness kills the broker before or after the SQLite commit. It reflinks the backing file before unmount, then mounts the copy to exercise filesystem recovery without the original mount's final writes. This simulates losing the inner filesystem's volatile state. It cannot reproduce a physical drive losing cached writes or a torn sector.
 - Both VMMs exercise interrupted creation before and after boot, disk attachment and detachment, paused snapshots, memory capture and failed resume. Retries restore disk and tmpfs markers after snapshot deletion. The test also fills the Btrfs backing store until allocation returns ENOSPC, first during a snapshot attempt and then during a guest write with fsync. It releases the filler and verifies earlier writes and successful retries. This exercises host storage exhaustion, distinct from exhausting a guest filesystem internally.
 
 Failure lines identify the operation and checkpoint. Several assertions can report the same underlying fault. Keep the seed and complete log.
 
-A sync error after rename is reported to the client even though the catalog change is already visible. Check the current state before retrying. The suite checks that published images and snapshots keep their backing files, deleted objects stay deleted, and failed VM creation leaves no pending record. After a failed resume request the broker queries the VMM and retries if it is still paused. The test verifies both guest markers before restarting the broker.
+An injected error after commit is reported to the client even though the catalog change is already visible. Check the current state before retrying. The suite checks that published images and snapshots keep their backing files, deleted objects stay deleted, and failed VM creation leaves no pending record. After a failed resume request the broker queries the VMM and retries if it is still paused. The test verifies both guest markers before restarting the broker.
