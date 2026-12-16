@@ -24,11 +24,13 @@ efi=$(./build .#uefi)
 time sudo bash tests/functional.sh "$package/bin/pasiv" "$fixture" /mnt/reflinks "$raw" "$efi"
 ```
 
-The suite checks OCI imports with ext4 and XFS, sparse raw exports, blank disks, initrd tools, image creation with and without memory, scope defaults, permissions, raw systemd boot, agentless UEFI networking, TCP and UDP tunnels over stdio and local listeners, VMM isolation, broker recovery, snapshots and disk attachment. The trim checks cover stopped ext4 and XFS guests, failed trim cleanup and a Linux data partition alongside the EFI system partition. The UEFI fixture checks Secure Boot variables, TPM 2.0 measurements on x86-64 and the persistent reset counter. The suite boots a restored live UEFI disk image and a disk fork, checks both for a marker written by the source, and probes the resumed source. On x86-64 the harness verifies Hyper-V enlightenments, TPM isolation and persistence across recovery and restart. It also checks that plain UEFI leaves the TPM off. The scope checks exercise membership, cross-scope copies, automation key restrictions, local and global defaults, and full memory exports on both backends. The Relai UEFI guest obtains an IPv4 lease and an IPv6 address with default routes. The suite probes it through the injection socket. Managed guests exercise TCP and UDP tunnels, IPv6 neighbor discovery and live policy changes. A temporary namespace on 192.0.2.8/30 tests outbound access through stacked Relai policies and the host firewall.
+### Reading the suite
 
-The shutdown checks verify that a SIGTERM handler persists a final write, systemd starts its poweroff target and an agentless guest responds to the ACPI power button. They also cover a timed-out stop, immediate poweroff during a pending stop and cross-scope denials.
+Read [functional.sh](../tests/functional.sh) from the top. The first example imports an image, starts a VM, writes a file, reads it after a restart and removes the VM. Later sections cover sharing, alternative boot modes, networking, failed operations, snapshot recovery and crashes. Host probes and scheduling are at the end.
 
-The harness runs OCI, systemd and UEFI checks concurrently against one broker. Each backend uses distinct VM and snapshot names. Workers finish before the parent changes scope policy or restarts the broker. The attachment test reboots the restored disks and verifies persistent writes and loss of tmpfs state on both backends. Run the timing check without other builds or VM suites competing for the host.
+Each `expect` line describes what the following commands demonstrate. `deny` expects a command to fail. `eventually` retries a check for up to 30 seconds.
+
+Independent checks run concurrently against one broker. The report follows the section order in the file. Run timing checks without other builds or VM suites competing for the host.
 
 ## Separate integration checks
 
