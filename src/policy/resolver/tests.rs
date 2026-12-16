@@ -254,3 +254,97 @@ fn late_expiry_failure_cannot_remove_a_fresh_pair() {
     assert_eq!(state.generation, 0);
     assert!(state.pairs[&key] > Instant::now() + Duration::from_secs(7100));
 }
+
+#[test]
+fn rule_refresh_tracks_rotation_and_static_overrides() {
+    let socket = socket();
+    let p = policy(vec![socket.local_addr().unwrap()]);
+    let config = |ips: &str| {
+        Config::parse(&format!(
+            r#"
+[dns]
+'origin.test' = [{ips}]
+'only-dns.test' = []
+[[rules]]
+mode='pass'
+protocol='udp'
+host='origin.test'
+port=123
+[[rules]]
+mode='pass'
+protocol='tcp'
+host='origin.test'
+port=80
+[[rules]]
+mode='pass'
+protocol='tcp'
+host='*'
+port=443
+[[rules]]
+mode='pass'
+protocol='tcp'
+host='192.0.2.1'
+port=22
+"#
+        ))
+        .unwrap()
+    };
+    let worker = thread::spawn(move || {
+        respond(&socket, TYPE::A, vec![address(HOST, IP, 30)]);
+        respond(&socket, TYPE::AAAA, vec![address(HOST, "2001:db8::1", 60)]);
+        respond(&socket, TYPE::A, vec![address(HOST, "192.0.2.11", 60)]);
+        respond(&socket, TYPE::AAAA, vec![]);
+    });
+    let old = IP.parse().unwrap();
+    let fixed = "192.0.2.99".parse().unwrap();
+    p.lock().unwrap().reload(config("")).unwrap();
+    Policy::refresh_rules(&p);
+    {
+        let state = p.lock().unwrap();
+        assert!(
+            state
+                .choose(SocketAddr::new(old, 123), crate::policy::Proto::Udp, None)
+                .is_some()
+        );
+        assert!(state.known(HOST, "2001:db8::1".parse().unwrap()));
+    }
+    Policy::refresh_rules(&p);
+    worker.join().unwrap();
+    {
+        let mut state = p.lock().unwrap();
+        assert!(state.known(HOST, old));
+        assert!(state.known(HOST, "192.0.2.11".parse().unwrap()));
+        state.reload(config("'192.0.2.99'")).unwrap();
+        state.servers = Arc::new(|_| panic!("unexpected upstream DNS request"));
+    }
+    Policy::refresh_rules(&p);
+    let mut state = p.lock().unwrap();
+    assert!(state.pairs.is_empty());
+    assert!(state.known(HOST, fixed));
+    assert!(!state.known(HOST, old));
+    state.reload(config("")).unwrap();
+    assert!(!state.known(HOST, fixed));
+}
+
+#[test]
+fn rule_refresh_discards_answers_after_reload() {
+    let socket = socket();
+    let p = policy(vec![socket.local_addr().unwrap()]);
+    let worker = p.clone();
+    let refresh = thread::spawn(move || Policy::refresh_rules(&worker));
+    let mut buf = [0; 512];
+    let (n, peer) = socket.recv_from(&mut buf).unwrap();
+    let config = Config::parse(
+        "[dns]\n'origin.test'=['192.0.2.99']\n[[rules]]\nmode='pass'\nprotocol='tls'\nhost='origin.test'\nport=443",
+    ).unwrap();
+    p.lock().unwrap().reload(config).unwrap();
+    let mut reply = Packet::parse(&buf[..n]).unwrap().into_reply();
+    reply.answers.push(address(HOST, IP, 3600));
+    socket
+        .send_to(&reply.build_bytes_vec().unwrap(), peer)
+        .unwrap();
+    refresh.join().unwrap();
+    let state = p.lock().unwrap();
+    assert!(!state.known(HOST, IP.parse().unwrap()));
+    assert!(state.known(HOST, "192.0.2.99".parse().unwrap()));
+}

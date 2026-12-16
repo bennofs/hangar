@@ -398,9 +398,44 @@ impl Policy {
         if !permitted {
             return Err(RCODE::Refused);
         }
-        let answers = lookup(&c, &servers, n, kind)?;
+        Self::query_and_cache(shared, &c, &servers, n, kind)
+    }
+    pub fn refresh_rules(shared: &Shared) {
+        let (c, servers) = {
+            let p = shared.lock().unwrap();
+            (p.cfg.clone(), p.servers.clone())
+        };
+        let mut seen = HashSet::new();
+        for rule in &c.rules {
+            let n = rule.host.as_str();
+            // Static addresses are already trusted directly by known().
+            if n == "*"
+                || n == "relai.internal"
+                || n.parse::<IpAddr>().is_ok()
+                || c.dns.get(n).is_some_and(|ips| !ips.is_empty())
+                || !seen.insert(n)
+            {
+                continue;
+            }
+            for kind in [TYPE::A, TYPE::AAAA] {
+                if !Arc::ptr_eq(&shared.lock().unwrap().cfg, &c) {
+                    return;
+                }
+                // Retry failures on the next pass without shortening existing grants.
+                let _ = Self::query_and_cache(shared, &c, &servers, n, kind);
+            }
+        }
+    }
+    fn query_and_cache(
+        shared: &Shared,
+        c: &Arc<Config>,
+        servers: &Servers,
+        n: &str,
+        kind: TYPE,
+    ) -> Answers {
+        let answers = lookup(c, servers, n, kind)?;
         let mut p = shared.lock().unwrap();
-        if !Arc::ptr_eq(&p.cfg, &c) {
+        if !Arc::ptr_eq(&p.cfg, c) {
             return Err(RCODE::ServerFailure);
         }
         let keys: HashSet<_> = answers.iter().map(|a| (n.to_owned(), a.ip)).collect();

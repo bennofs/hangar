@@ -36,6 +36,14 @@ stubs. On macOS Relai selects the most specific matching resolver from
 names without search suffixes. Truncated UDP replies are retried over TCP.
 Static overrides stay local and have a one-hour TTL.
 
+Before signaling readiness, Relai looks up A and AAAA records for each
+distinct hostname in outbound rules, including FETCH, and caches verified
+addresses. A background worker repeats the sweep 60 seconds after each
+pass and on successful config reload. Failed lookups are retried on the
+next pass. Nonempty `[dns]` entries supply trusted addresses directly and
+never trigger upstream queries. Empty arrays delegate to the host resolver.
+Names listed only in `[dns]` are resolved on demand.
+
 Clients receive the upstream address TTL, capped by the shortest CNAME TTL
 along the chain. For authorization, Relai keeps each verified name/IP pair
 for at least an hour or its TTL, whichever is longer. A shorter subsequent

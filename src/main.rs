@@ -27,6 +27,7 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
+        mpsc,
     },
     thread,
     time::{Duration, Instant},
@@ -244,6 +245,18 @@ fn main() -> Result<()> {
             thread::sleep(Duration::from_millis(250))
         }
     })?;
+    // Populate the cache before signaling readiness. Reloads wake the worker
+    // so the packet loop never waits for a recursive server.
+    let policy = e.policy.clone();
+    Policy::refresh_rules(&policy);
+    let (refresh, reloads) = mpsc::sync_channel(1);
+    thread::Builder::new().spawn(move || {
+        while reloads.recv_timeout(Duration::from_secs(60))
+            != Err(mpsc::RecvTimeoutError::Disconnected)
+        {
+            Policy::refresh_rules(&policy);
+        }
+    })?;
     if let Some(f) = value("--ready-fd") {
         ensure!(unistd::write(f.parse()?, b"1")? == 1, "readiness failed")
     }
@@ -274,7 +287,10 @@ fn main() -> Result<()> {
                     Ok(new) if new != text => {
                         text = new;
                         match Config::parse(&text).and_then(|c| e.reload(c)) {
-                            Ok(()) => (),
+                            Ok(()) => {
+                                // A pending refresh will pick up the latest config.
+                                let _ = refresh.try_send(());
+                            }
                             Err(err) => eprintln!("reload rejected: {err:#}"),
                         }
                     }
