@@ -1,5 +1,6 @@
-//! Single-use checkpoints in a separately built test broker. The controller
-//! directory is outside the store so a full filesystem cannot hide a hit.
+//! Test-only checkpoints enabled with the `fault-injection` feature.
+//! Each checkpoint fires once per request. The controller directory lives
+//! outside the store so a full filesystem cannot hide a hit.
 use super::*;
 
 pub fn ready() -> Result<()> {
