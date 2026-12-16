@@ -148,6 +148,8 @@ Both copies boot without the source’s RAM or TPM state. Windows-mode copies ea
 
 New VMs default to Relai with no outbound grants. A copy or restart inherits its saved VM preference and policy. Use `--online` for direct outbound access through the firewall, or `--relai` to select the saved Relai policy. Both modes block host and peer access. Exec uses vsock independently of IP connectivity.
 
+The host routes each VM’s IPv4 address and IPv6 /64 through its `pv` interface. Direct mode forwards guest packets. Relai opens upstream sockets with the VM’s IPv4 address and the fixed `::2` address in its IPv6 prefix. Direct mode preserves any SLAAC address the guest selects. Both modes use the same host masquerading rules for internet access.
+
 For example, save this policy as `web.toml` to allow DNS and TLS for one site.
 
 ```toml

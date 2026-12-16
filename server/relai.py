@@ -22,6 +22,10 @@ def start():
     for args in ("link set relai0 master br0 up", "link set inject0 up",
                  f"addr add {gateway} peer {guest}/32 dev inject0"):
         subprocess.run([ip, *args.split()], check=True)
+    # Replies to device-bound tunnel sockets arrive from the guest address,
+    # which is also local on uplink. Only trust this on the private TUN.
+    with open("/proc/sys/net/ipv4/conf/inject0/accept_local", "w") as f:
+        f.write("1")
     # Discard CAP_NET_ADMIN before reading any packets or running Relai.
     os.set_inheritable(tap, True)
     os.set_inheritable(tun, True)

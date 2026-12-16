@@ -261,8 +261,8 @@ start_firmware() {
   jq -e '.uefi and .running and .detached and (.effective_online | not) and .backend == "CloudHypervisor"' <<<"$info" >/dev/null
   addr=$(jq -r '.addresses[0]' <<<"$info")
   prefix=$(jq -r .ipv6_prefix <<<"$info")
-  # The namespace route uses the Relai injection socket.
-  eventually ip netns exec "$ns" curl --noproxy '*' -fs --max-time 1 "http://$addr/" -o "$tmp/routes"
+  # Bind to the injection socket because the uplink also owns the guest IP.
+  eventually ip netns exec "$ns" curl --interface inject0 --noproxy '*' -fs --max-time 1 "http://$addr/" -o "$tmp/routes"
   grep -F "$addr/24" "$tmp/routes"
   grep -F "${prefix%::/64}:" "$tmp/routes" | grep '/64 scope global'
   grep '^default via 10\.' "$tmp/routes"
@@ -551,7 +551,14 @@ check_relai_policy() (
   fetch() { p exec "$vm" busybox wget -T 2 -O - "http://$1:8091/"; }
   p inspect "$vm" | jq -e '(.online | not) and .relai_config == ""' >/dev/null
   deny fetch 192.0.2.10
+  local iface guest
+  iface=pv$(p inspect "$vm" | jq -r '.id[:12]')
+  guest=$(p inspect "$vm" | jq -r '.addresses[0]')
+  ip -4 route get "$guest" | grep -F "dev $iface "
+  ip -n "$iface" -4 route get 192.0.2.10 | grep -F "dev uplink src $guest "
   p network "$vm" online
+  test -z "$(ip -n "$iface" -4 addr show dev uplink)"
+  eventually fetch 192.0.2.10 | grep -qx allowed
   key=$(p key create)
   deny env PASIV_TOKEN="$key" "$bin" network scope relai --config "$tmp/allow"
   PASIV_TOKEN="$key" p network "$vm" relai --config "$tmp/allow"
@@ -571,8 +578,6 @@ check_relai_policy() (
   sed 's/mode="pass"/mode="hook"\nhook_token="test-provider"/' "$tmp/allow" >"$tmp/hook"
   p network "$vm" relai --config "$tmp/hook"
   sleep .3
-  local iface
-  iface=pv$(p inspect "$vm" | jq -r '.id[:12]')
   test ! -e "/run/netns/ps${iface:2}"
   eventually ip netns exec "$iface" python3 -c '
 import socket, sys

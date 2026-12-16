@@ -45,9 +45,8 @@ pub fn prefix(slot: u32) -> String {
     format!("{}/64", std::net::Ipv6Addr::from(subnet(slot)))
 }
 fn slot_addresses(slot: u32) -> [String; 4] {
-    link_addresses(slot, 0x0ac00000, subnet(slot))
-}
-fn link_addresses(slot: u32, base: u32, network: u128) -> [String; 4] {
+    let base = 0x0ac00000;
+    let network = subnet(slot);
     let n = slot * 4;
     let a = |i: u32| std::net::Ipv4Addr::from(base + n + i).to_string();
     let b = |i: u128| std::net::Ipv6Addr::from(network + i).to_string();
@@ -68,15 +67,15 @@ pub fn remove(v: &Vm) -> Result<()> {
 }
 pub fn prepare(v: &Vm) -> Result<()> {
     let h = v.iface();
-    // The uplink and guest routes share one namespace. Give the uplink
-    // its own /30 and /64 from the reserved router ranges.
-    let [a, g, b, l] = link_addresses(v.slot, 0x0aa00000, subnet(v.slot) - (1 << 84));
+    let [guest, ..] = addresses(v);
+    let prefix = prefix(v.slot);
     ip(&["netns", "add", &h])?;
     ip(&[
         "link", "add", &h, "type", "veth", "peer", "name", "uplink", "netns", &h,
     ])?;
-    ip(&["addr", "add", &format!("{g}/30"), "dev", &h])?;
-    ip(&["-6", "addr", "add", &format!("{l}/64"), "dev", &h, "nodad"])?;
+    // Link-local next hops work for both families (RFC 5549). The host
+    // routes the same guest addresses regardless of which side owns them.
+    ip(&["-6", "addr", "add", "fe80::1/64", "dev", &h, "nodad"])?;
     let rules = format!(
         r#"
  table inet {h} {{
@@ -87,8 +86,8 @@ pub fn prepare(v: &Vm) -> Result<()> {
  }}
  chain forward {{
  type filter hook forward priority -100; policy accept;
- iifname "{h}" ip saddr != {a} drop
- iifname "{h}" ip6 saddr != {b} drop
+ iifname "{h}" ip saddr != {guest} drop
+ iifname "{h}" ip6 saddr != {prefix} drop
  iifname "{h}" ip daddr {{ 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/3 }} drop
  iifname "{h}" ip6 daddr != 2000::/3 drop
  iifname "{h}" oifname "pv*" drop
@@ -104,33 +103,29 @@ pub fn prepare(v: &Vm) -> Result<()> {
     );
     apply(None, &rules)?;
     ip(&["link", "set", &h, "up"])?;
-    setup(&h, [&a, &g, &b, &l])
+    setup(&h)?;
+    ip(&[
+        "-4",
+        "route",
+        "add",
+        &format!("{guest}/32"),
+        "via",
+        "inet6",
+        "fe80::2",
+        "dev",
+        &h,
+    ])?;
+    ip(&["-6", "route", "add", &prefix, "via", "fe80::2", "dev", &h])
 }
 
-fn setup(ns: &str, [a, g, b, l]: [&str; 4]) -> Result<()> {
+fn setup(ns: &str) -> Result<()> {
     let local = |args: &[&str]| ip(&[&["-n", ns][..], args].concat());
     local(&["link", "set", "lo", "up"])?;
     local(&["link", "set", "uplink", "up"])?;
+    local(&["-6", "addr", "add", "fe80::2/64", "dev", "uplink", "nodad"])?;
     local(&[
-        "addr",
-        "add",
-        &format!("{a}/32"),
-        "peer",
-        &format!("{g}/32"),
-        "dev",
-        "uplink",
+        "-6", "route", "add", "default", "via", "fe80::1", "dev", "uplink",
     ])?;
-    local(&[
-        "-6",
-        "addr",
-        "add",
-        &format!("{b}/64"),
-        "dev",
-        "uplink",
-        "nodad",
-    ])?;
-    local(&["route", "add", "default", "via", g])?;
-    local(&["-6", "route", "add", "default", "via", l])?;
     local(&[
         "link",
         "add",
@@ -149,13 +144,11 @@ fn setup(ns: &str, [a, g, b, l]: [&str; 4]) -> Result<()> {
         "-qw",
         // Let systemd dynamic users implement ICMP grants with ping sockets.
         "net.ipv4.ping_group_range=61184 65519",
-        "net.ipv4.conf.all.arp_ignore=1",
         "net.ipv6.conf.br0.disable_ipv6=1",
         // Keep kernel solicitations on the proxy TAP from replacing Relai’s learned guest MAC.
         "net.ipv6.conf.default.disable_ipv6=1",
         "net.ipv6.conf.uplink.accept_ra=0",
     ])?;
-    // Direct routing rewrites guest sources to its own uplink.
     // Forward DNS from a retained Relai DHCP lease after switching online.
     apply(
         Some(ns),
@@ -165,10 +158,6 @@ fn setup(ns: &str, [a, g, b, l]: [&str; 4]) -> Result<()> {
                 type nat hook prerouting priority dstnat; policy accept;
                 iifname "tap0" fib daddr type local meta l4proto { tcp, udp } th dport 53 ip daddr 10.192.0.0/10 dnat ip to 1.1.1.1
                 iifname "tap0" fib daddr type local meta l4proto { tcp, udp } th dport 53 ip6 daddr fd84:7061:7370::/44 dnat ip6 to 2606:4700:4700::1111
-            }
-            chain post {
-                type nat hook postrouting priority srcnat; policy accept;
-                oifname "uplink" masquerade
             }
         }
     "#,
@@ -357,8 +346,15 @@ pub fn configure(v: &Vm, scope_relai: bool) -> Result<()> {
     let ns = v.iface();
     let unit = format!("pasiv-relai-{ns}.service");
     let dhcp = format!("pasiv-dhcp-{}.service", v.id);
-    let [guest, gateway, _, gateway6] = addresses(v);
+    let [guest, gateway, guest6, gateway6] = addresses(v);
     let local = |args: &[&str]| ip(&[&["-n", &ns][..], args].concat());
+    // Linux removes the IPv4 default when the last IPv4 address leaves
+    // uplink. Install it after assigning or releasing the guest address.
+    let default_v4 = || {
+        local(&[
+            "-4", "route", "replace", "default", "via", "inet6", "fe80::1", "dev", "uplink",
+        ])
+    };
     let dir = v.dir().join(&ns);
     let running = active(&unit)?;
     if scope_relai || !v.online {
@@ -406,6 +402,19 @@ pub fn configure(v: &Vm, scope_relai: bool) -> Result<()> {
             "br0",
             "up",
         ])?;
+        // Relai terminates guest flows and opens new sockets on the uplink.
+        // Use the VM's addresses directly so the host sees the original IPs.
+        local(&["addr", "replace", &format!("{guest}/32"), "dev", "uplink"])?;
+        local(&[
+            "-6",
+            "addr",
+            "replace",
+            &format!("{guest6}/128"),
+            "dev",
+            "uplink",
+            "nodad",
+        ])?;
+        default_v4()?;
         // Mount the directory even in VM-only mode. Relai can then follow
         // atomic replacements and later enable the layer without restarting.
         let scope = scope_dir(&v.scope);
@@ -449,6 +458,9 @@ pub fn configure(v: &Vm, scope_relai: bool) -> Result<()> {
         if running {
             run(Command::new("systemctl").args(["stop", &unit]))?;
         }
+        // Hand the addresses back to the guest before enabling forwarding.
+        local(&["addr", "flush", "dev", "uplink", "scope", "global"])?;
+        default_v4()?;
         local(&["link", "set", "tap0", "nomaster"])?;
         local(&["link", "set", "tap0", "address", "02:02:02:02:02:03", "up"])?;
         ip(&[
