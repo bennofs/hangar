@@ -1083,3 +1083,140 @@ fn shared_gateway_tcp_bridges_both_directions() {
     assert_eq!(received, b"hello");
     assert_eq!(response, b"world");
 }
+
+#[test]
+fn link_udp_path_mtu() {
+    for (provider, gateway, overhead) in [
+        ("192.0.2.99:4567", "10.0.2.2:1094", 28),
+        ("[2001:db8::99]:4567", "[fd00::1]:1094", 48),
+    ] {
+        let (a, b) = UnixDatagram::pair().unwrap();
+        let (other, wrong) = UnixDatagram::pair().unwrap();
+        b.set_nonblocking(true).unwrap();
+        let mut l = Lab::new(&format!(
+            "inbound=[{},{}]\nipv6='fd00::/64'\n[[rules]]\nmode='hook'\nprotocol='udp'\nhost='192.0.2.1'\nport=1000\nhook_token='vpn'\n[[rules]]\nmode='hook'\nprotocol='udp'\nhost='2001:db8::1'\nport=1000\nhook_token='vpn'",
+            a.as_raw_fd(),
+            other.as_raw_fd()
+        ));
+        let api = Key(provider.parse().unwrap(), gateway.parse().unwrap(), 17);
+        b.send(&udp(api, &claim_bytes(b"CLAIM vpn"))).unwrap();
+        l.tick();
+        let mut buf = [0; 1600];
+        let n = b.recv(&mut buf).unwrap();
+        assert_eq!(buf[..n], udp(api.reverse(), b"OK"));
+        for (src, dst, header) in [
+            (CLIENT, "192.0.2.1:1000", 28),
+            ("[fd00::2]:3456", "[2001:db8::1]:1000", 48),
+        ] {
+            let k = Key(src.parse().unwrap(), dst.parse().unwrap(), 17);
+            let packet = |size: usize| udp(k, &vec![7; size - header]);
+            let (limit, outer) = if header == 28 {
+                (1500, 1400)
+            } else {
+                (1400, 1280)
+            };
+            l.push(&packet(limit - overhead + 1));
+            let resp = l.pop();
+            let e = parse(&resp).unwrap();
+            assert_eq!(word(&e.body[6..]) as usize, limit - overhead);
+            assert!(b.recv(&mut buf).is_err());
+            let inner = packet(limit - overhead);
+            l.push(&inner);
+            let n = b.recv(&mut buf).unwrap();
+            assert_eq!(n, limit);
+            let mut icmp = if overhead == 28 {
+                vec![3, 4, 0, 0]
+            } else {
+                vec![2, 0, 0, 0]
+            };
+            icmp.extend((outer as u32).to_be_bytes());
+            icmp.extend(&buf[..overhead]);
+            let error = |body| {
+                ip(
+                    api.0.ip(),
+                    api.1.ip(),
+                    if overhead == 28 { 1 } else { 58 },
+                    body,
+                )
+            };
+            wrong.send(&error(icmp.clone())).unwrap();
+            let mut invalid = icmp.clone();
+            *invalid.last_mut().unwrap() ^= 1;
+            b.send(&error(invalid)).unwrap();
+            l.tick();
+            assert!(l.e.out.is_empty());
+            b.send(&error(icmp)).unwrap();
+            let resp = l.pop();
+            let e = parse(&resp).unwrap();
+            assert!(inner.starts_with(&e.body[8..]));
+            if header == 28 {
+                assert_eq!(&e.body[..2], &[3, 4]);
+                assert_eq!(word(&e.body[6..]) as usize, outer - overhead);
+                l.push(&inner);
+                assert_eq!(l.pop(), resp);
+                l.push(&packet(outer - overhead));
+                assert_eq!(b.recv(&mut buf).unwrap(), outer);
+            } else {
+                assert_eq!(&e.body[..2], &[1, 0]);
+                l.push(&packet(100));
+                assert_eq!(&parse(&l.pop()).unwrap().body[..2], &[1, 0]);
+                assert!(b.recv(&mut buf).is_err());
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires unshare with user and network namespaces and iproute2"]
+fn linux_udp_path_mtu() {
+    if std::env::var_os("RELAI_MTU_NETNS").is_none() {
+        let status = std::process::Command::new("unshare")
+            .args(["-Urn", "sh", "-ec", "ip link set lo mtu 1400 up; exec \"$1\" --ignored --exact tests::linux_udp_path_mtu", "sh"])
+            .arg(std::env::current_exe().unwrap())
+            .env("RELAI_MTU_NETNS", "1")
+            .status().unwrap();
+        assert!(status.success());
+        return;
+    }
+    for (host, overhead) in [("127.0.0.1:0", 28), ("[::1]:0", 48)] {
+        let port = TcpListener::bind(host)
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let mut l = Lab::new(&format!(
+            "provider_port={port}\n[[rules]]\nmode='hook'\nprotocol='udp'\nhost='192.0.2.1'\nport=1000\nhook_token='vpn'"
+        ));
+        l.e.providers.listen(&l.e.cfg).unwrap();
+        let b = UdpSocket::bind(host).unwrap();
+        b.connect((b.local_addr().unwrap().ip(), port)).unwrap();
+        b.set_nonblocking(true).unwrap();
+        b.send(&claim_bytes(b"CLAIM vpn")).unwrap();
+        l.tick();
+        let mut buf = [0; 1500];
+        assert_eq!(b.recv(&mut buf).unwrap(), 2);
+        let id = l.e.providers.claim("vpn", true).unwrap();
+        let k = Key(
+            CLIENT.parse().unwrap(),
+            "192.0.2.1:1000".parse().unwrap(),
+            17,
+        );
+        let mtu = 1400 - overhead;
+        for _ in 0..2 {
+            l.push(&udp(k, &vec![1; mtu - 28 + 1]));
+            let resp = l.pop();
+            let e = parse(&resp).unwrap();
+            assert_eq!(&e.body[..2], &[3, 4]);
+            assert_eq!(word(&e.body[6..]) as usize, mtu);
+            assert!(b.recv(&mut buf).is_err());
+        }
+        let packet = udp(k, &vec![1; mtu - 28]);
+        l.push(&packet);
+        let n = b.recv(&mut buf).unwrap();
+        assert_eq!(buf[..n], packet);
+        assert_eq!(l.e.providers.claim("vpn", true), Some(id));
+        b.send(&udp(k.reverse(), b"pong")).unwrap();
+        assert_eq!(l.pop(), udp(k.reverse(), b"pong"));
+    }
+}

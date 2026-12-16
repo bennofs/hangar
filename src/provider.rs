@@ -1,5 +1,6 @@
 //! Raw IP tunnels over a protected network. A claim belongs to one TCP
 //! connection or UDP peer. Flow state pins the claim ID, never just a token.
+mod pmtu;
 use crate::{
     policy::{Config, Proto},
     stack::Endpoint,
@@ -30,6 +31,7 @@ pub enum Output {
     Guest(Key, Vec<u8>),
     Link(i32, Vec<u8>),
     Packet(u64, Vec<u8>),
+    Mtu(u64, Vec<u8>, usize),
 }
 enum Disposition {
     Provider,
@@ -42,6 +44,7 @@ struct Tunnel {
     tx: Vec<u8>,
 }
 struct Session {
+    path: pmtu::Path,
     peer: Peer,
     tunnel: Option<Tunnel>,
     token: Option<String>,
@@ -90,7 +93,10 @@ impl Providers {
                 };
                 let tcp = bind(Type::STREAM)?;
                 tcp.listen(cfg.limits.queue.try_into().unwrap_or(i32::MAX))?;
-                listeners.push((tcp.into(), bind(Type::DGRAM)?.into()));
+                let udp = bind(Type::DGRAM)?.into();
+                #[cfg(target_os = "linux")]
+                pmtu::enable(&udp, ip.is_ipv6())?;
+                listeners.push((tcp.into(), udp));
             }
             self.listeners = listeners;
         }
@@ -134,6 +140,7 @@ impl Providers {
         self.sessions.insert(
             self.next,
             Session {
+                path: Default::default(),
                 peer,
                 tunnel: Some(Tunnel {
                     socket,
@@ -244,6 +251,7 @@ impl Providers {
                 self.sessions.insert(
                     self.next,
                     Session {
+                        path: Default::default(),
                         peer,
                         tunnel: None,
                         token: Some(token.into()),
@@ -290,13 +298,22 @@ impl Providers {
         };
         Ok(vec![Output::Guest(key, udp(key.reverse(), b))])
     }
-    fn send_udp(&self, peer: Peer, data: &[u8]) -> Result<Vec<Output>> {
+    fn send_udp(&mut self, peer: Peer, data: &[u8]) -> Result<Vec<Output>> {
         ensure!(data.len() <= 65507, "provider datagram too large");
         match peer {
             Peer::Host(addr) => {
-                self.listeners[addr.is_ipv6() as usize]
-                    .1
-                    .send_to(data, addr)?;
+                let i = addr.is_ipv6() as usize;
+                let result = self.listeners[i].1.send_to(data, addr);
+                #[cfg(target_os = "linux")]
+                if result.is_err() {
+                    // A queued error from a hook must not break ordinary
+                    // forwarding or the next peer's claim acknowledgement.
+                    let mut out = vec![];
+                    self.drain_errors(i, 1, None, &mut out);
+                    self.listeners[i].1.send_to(data, addr)?;
+                    return Ok(out);
+                }
+                result?;
                 Ok(vec![])
             }
             Peer::Link(fd, k) => Ok(vec![Output::Link(fd, udp(k.reverse(), data))]),
@@ -320,7 +337,15 @@ impl Providers {
             t.tx.extend(b);
             Ok(vec![])
         } else {
+            if let Some(error) = s.size_error(id, b) {
+                return Ok(vec![error]);
+            }
             let peer = s.peer;
+            #[cfg(target_os = "linux")]
+            if let Peer::Host(addr) = peer {
+                return self.send_host(id, addr, b, cfg.limits.queue);
+            }
+            s.remember(b);
             self.send_udp(peer, b)
         }
     }
@@ -336,6 +361,8 @@ impl Providers {
                 }
         });
         for i in 0..self.listeners.len() {
+            #[cfg(target_os = "linux")]
+            self.drain_errors(i, l.queue, None, &mut out);
             for _ in 0..l.queue {
                 let Ok((socket, addr)) = self.listeners[i].0.accept() else {
                     break;

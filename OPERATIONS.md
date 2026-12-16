@@ -139,9 +139,25 @@ keep their existing framing.
   a claim ends its flows. Hook rules never fall back to direct access.
   Replies must match a flow on that claim, including related ICMP errors.
 
-Packets use a 1500-byte inner MTU. The source address inside the tunnel
-is the VM address. Relai originates an independent TCP connection inside
-the tunnel, including a fresh TLS session for intercepted connections.
+The guest MTU and maximum inner packet size are 1500 bytes. For UDP and
+ICMP echo sent to a provider, Relai subtracts 28 bytes for outer IPv4 or
+48 bytes for outer IPv6 from the known path MTU. Packet links start at
+1500 bytes on the outside and accept ICMP errors quoting recent tunnel
+datagrams on that link. Linux host sockets use kernel path MTU discovery
+and the error queue. Other host platforms retain the 1500-byte inner cap
+and use the system's normal UDP behavior.
+
+Relai caches reductions per claim for ten minutes. Oversized packets get
+ICMP Fragmentation Needed or ICMPv6 Packet Too Big without closing the
+flow. Relai does not fragment inner packets. If the path cannot carry a
+1280-byte inner IPv6 packet, Relai returns ICMPv6 Destination Unreachable
+for IPv6 on that claim. Allow at least 1308 bytes over IPv4 or 1328 over
+IPv6. Discovery relies on ICMP feedback and does not probe silent paths.
+Providers must account for the return path independently.
+
+The source address inside the tunnel is the VM address. Relai originates
+an independent TCP connection inside the tunnel, including a fresh TLS
+session for intercepted connections.
 Direct sockets use normal host source address selection. Configure any
 required source translation on the host.
 
@@ -191,6 +207,8 @@ Run the local suite from the Relai repository root.
 ```sh
 cargo build --locked
 cargo test --locked
+# Linux with unprivileged user namespaces and iproute2
+cargo test --locked linux_udp_path_mtu -- --ignored
 python3 tests/process.py target/debug/relai
 sh tests/full-disk.sh target/debug/relai
 python3 tests/runsc.py /path/to/runsc /path/to/static/busybox target/debug/relai
