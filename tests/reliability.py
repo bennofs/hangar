@@ -444,7 +444,7 @@ class Suite:
     def vm_walk(self, fixture, steps):
         for backend in ("firecracker", "cloud-hypervisor"):
             self.run("import", "default", fixture)
-            self.run("run", "parent", "-d", "--offline", "--memory", "256",
+            self.run("run", "parent", "-d", "--relai", "--memory", "256",
                      "--max-memory", "384", "--backend", backend)
             value = "initial"
             self.success(*self.batch(("rm", "default"),
@@ -463,14 +463,14 @@ class Suite:
                     self.interrupt_sessions(step)
                 elif op == "reboot":
                     self.run("stop", "parent")
-                    a, b, offline = self.batch(("run", "-d", "--no-create", "parent"), ("run", "-d", "--no-create", "parent"),
-                                               ("network", "scope", "offline"))
+                    a, b, relai = self.batch(("run", "-d", "--no-create", "parent"), ("run", "-d", "--no-create", "parent"),
+                                               ("network", "scope", "relai"))
                     self.winner([a, b], ["already running"] * 2)
-                    self.success(offline)
+                    self.success(relai)
                     self.run("network", "parent", "online")
                     require(not json.loads(self.run("inspect", "parent"))["effective_online"],
                             "startup bypassed scope override")
-                    self.run("network", "parent", "offline")
+                    self.run("network", "parent", "relai")
                     self.run("network", "scope", "online")
                 elif op == "trim":
                     self.run("disk", "trim", "parent")

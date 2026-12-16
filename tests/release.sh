@@ -18,12 +18,12 @@ cleanup() {
 }
 trap cleanup EXIT
 for backend in firecracker cloud-hypervisor; do
-  pasiv run release-base --backend "$backend" -d --balloon
+  pasiv run release-base --online --backend "$backend" -d --balloon
   pasiv resize release-base 16 --balloon
   pasiv resize release-base 0 --balloon
   for target in "$PASIV_IPV4_URL" "$PASIV_IPV6_URL"; do
     pasiv exec release-base busybox wget -T 5 -O /dev/null "$target"
-    pasiv network scope offline
+    pasiv network scope relai
     if pasiv exec release-base busybox wget -T 2 -O /dev/null "$target"; then exit 1; fi
     pasiv network scope online
     pasiv exec release-base busybox wget -T 5 -O /dev/null "$target"

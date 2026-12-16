@@ -87,12 +87,12 @@ busybox dnsd -d -p 5353 -c /run/dns.conf
 ''')
 vm_id = json.loads(run('inspect', vm))['id']
 request = b'GET / HTTP/1.0\r\n\r\n'
-# An individual offline transition keeps on-link connectivity only.
-run('network', vm, 'offline')
+# Relai enforces policy outside the guest while retaining default routes.
+run('network', vm, 'relai')
 info = json.loads(run('inspect', vm))
 assert not info['effective_online']
 for family in ('-4', '-6'):
-    assert b'default' not in run('exec', vm, 'busybox', 'ip', family, 'route')
+    assert b'default' in run('exec', vm, 'busybox', 'ip', family, 'route')
 # The broker must still reject guest-initiated packets to a host socket.
 with socket.socket(type=socket.SOCK_DGRAM) as host:
     host.bind((info['addresses'][1], 0))

@@ -20,6 +20,10 @@ let
     in craneLib.buildPackage (args // {
       cargoArtifacts = craneLib.buildDepsOnly args;
     } // extra);
+  relai = (crane.mkLib pkgs).buildPackage {
+    src = (crane.mkLib pkgs).cleanCargoSource ./relai;
+    doCheck = false;
+  };
   init = build pkgs.pkgsStatic "pasiv-init" [ ./guest/src ] "-p pasiv-guest --bins" {
     # Cargo requires a target for every workspace member, including the unselected CLI.
     postPatch = "mkdir -p cli/src && touch cli/src/main.rs";
@@ -57,6 +61,11 @@ in pkgs.runCommand "pasiv" { nativeBuildInputs = [ pkgs.makeWrapper ]; passthru 
   makeWrapper ${bin}/pasiv $out/bin/pasiv --prefix PATH : ${lib.makeBinPath [ pkgs.skopeo pkgs.curl ]}
   makeWrapper ${bin}/pasivd $out/bin/pasivd \
     --prefix PATH : ${lib.makeBinPath (vmms ++ (with pkgs; [ iproute2 nftables systemd coreutils procps ]))} \
+    --set PASIV_RELAI ${relai}/bin/relai \
+    --set PASIV_RELAI_LAUNCHER ${./server/relai.py} \
+    --set PASIV_PYTHON ${pkgs.python3}/bin/python3 \
+    --set PASIV_IP ${pkgs.iproute2}/bin/ip \
+    --set PASIV_SETPRIV ${pkgs.util-linux}/bin/setpriv \
     --set PASIV_SWTPM ${pkgs.swtpm}/bin/swtpm \
     --set PASIV_SWTPM_CLOSURE ${closure [ pkgs.swtpm ]} \
     --set PASIV_FIRMWARE ${ovmf.fd}/FV/${firmware} \

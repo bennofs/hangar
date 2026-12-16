@@ -51,12 +51,12 @@ pasiv --scope team key create
 ```sh
 pasiv import default ./rootfs.oci.tar --public
 pasiv --scope team cp default --from global/image/default
-pasiv --scope team run builder -d --offline -- /bin/sleep 3600
+pasiv --scope team run builder -d --relai -- /bin/sleep 3600
 pasiv cp checkpoint --from team/vm/builder
 pasiv run branch --from team/builder
 pasiv --scope team cp prepared --from builder --fresh
 pasiv run fresh --from team/image/prepared
-pasiv network scope/team offline
+pasiv network scope/team relai
 pasiv network scope/team online
 ```
 
@@ -128,7 +128,7 @@ Each TPM runs in a separate sandbox. Its state lives outside the guest disk, sur
 
 `--uefi` selects Cloud Hypervisor and detached operation. The VM keeps this mode across restarts. Success means the hypervisor started, with no check that the guest OS booted. Use fixed RAM. Workload commands, `--systemd`, `-t`, exec, live disk trim, resize, ballooning, memory snapshots and live memory copies are unavailable. Host metrics remain available. Configure the guest OS to shut down when it receives an ACPI power button event for `pasiv stop` to work.
 
-Each VM has a private IPv6 /64 shown as `ipv6_prefix` in inspect. Managed Linux guests use the fixed address at `addresses[2]`. For each UEFI guest, a `pasivd` worker in its router namespace leases `addresses[0]` over DHCPv4 for two minutes and advertises the IPv6 prefix for SLAAC. Their `addresses[2]` is null because the OS chooses the interface identifier and may use privacy addresses. Pasiv permits outgoing IPv6 sources within that VM's prefix. DNS servers are 1.1.1.1 and 2606:4700:4700::1111. Address configuration stays local to the VM while offline. The host still blocks external traffic in offline mode.
+Each VM has a private IPv6 /64 shown as `ipv6_prefix` in inspect. Managed Linux guests use the fixed address at `addresses[2]`. UEFI guests obtain `addresses[0]` over DHCPv4 and choose their own IPv6 address via SLAAC, so their `addresses[2]` is null. Both network modes provide default routes.
 
 ### Copying a running UEFI guest
 
@@ -142,9 +142,36 @@ Both `cp` and `run --from VM --fresh` briefly pause the VM while copying its dis
 
 Both copies boot without the source’s RAM or TPM state. Windows-mode copies each get a fresh TPM. If disk encryption depends on the original TPM, you may need a recovery key.
 
+## Network policy
+
+New VMs default to Relai with no outbound grants. A copy or restart inherits its saved VM preference and policy. Use `--online` for direct outbound access through the firewall, or `--relai` to select the saved Relai policy. Both modes block host and peer access. Exec uses vsock independently of IP connectivity.
+
+For example, save this policy as `web.toml` to allow DNS and TLS for one site.
+
+```toml
+[[rules]]
+protocol = "tls"
+host = "example.org"
+port = 443
+```
+
+```sh
+pasiv run builder -d --relai-config web.toml
+pasiv network builder relai --config web.toml
+pasiv network scope/team relai --config team.toml
+pasiv network builder online
+pasiv network scope/team online
+```
+
+The CLI reads the local file. Each update replaces the full policy. Omit the file to reuse the saved policy, or supply an empty file to deny all outbound connections. VM policy edits reload within a polling interval of about 200 ms. Switching modes or replacing a scope policy can disconnect existing flows. Use `inspect VM` for the VM's `online`, `relai_config` and `scope_relai` settings and `ls scope --json` for scope policies. `effective_online` means a running VM has direct access at both stages.
+
+A human member can apply policy to `scope` (the selected scope) or `scope/NAME`. Automation keys can change their VMs' policies. Outbound traffic goes through the VM policy first and the scope policy second, then the host firewall. Each VM has its own instance of the scope policy. Both enabled policies must permit each outbound connection. Selecting online for a VM leaves the scope policy in force. Scope online removes only the scope restriction. Scopes start online.
+
+Use the `dns`, `rules` and `fetch` sections from [Relai's TOML example](../relai/relai.example.toml). Pasiv manages addresses, sockets, logs and limits. Custom routes, CA files, TLS interception and HTTPS FETCH are unavailable. Relai answers DNS locally and sends permitted upstream queries to 1.1.1.1 through the remaining stages. A static DNS answer grants no connection.
+
 ## Tunnels
 
-Use a running VM’s name or ID and a destination port. The broker connects to the VM’s assigned IPv4 address, so the service must listen on that address or all interfaces. Tunnels work when the VM or scope is offline, including for agentless UEFI guests. Opening a tunnel leaves the network policy unchanged.
+Use a running VM’s name or ID and a destination port. The broker connects to the VM’s assigned IPv4 address, so the service must listen on that address or all interfaces. Tunnels work with an empty policy, including for agentless UEFI guests. In Relai mode the broker uses a private packet injection socket in the VM’s namespace. Opening a tunnel leaves the network policy unchanged.
 
 ```sh
 ssh -o 'ProxyCommand=pasiv tunnel %h %p --stdio' user@builder
@@ -168,8 +195,8 @@ pasiv run build --from builder -t -- /bin/sh
 
 The CLI launches a temporary Firecracker VM with a blank disk and the tools initrd. It runs the importer with `exec`, stops the VM, creates a disk-only snapshot and deletes the temporary VM. If the client is killed or loses contact before cleanup, look for an `import-` VM in `pasiv ls`. Stop and delete it once you have confirmed it is unused.
 
-- Registry pulls run anonymously in the VM. For registries requiring local credentials or private connectivity, use `--client-pull` to fetch with the client's Skopeo. Local single-platform OCI archives and client pulls stream to an offline VM.
-- The CLI takes the VM offline before extraction. The helper checks the manifest, layers and configuration and writes the entrypoint, command, environment, user and working directory to `/.pasiv.json`. The core agent reads this file at boot. An explicit command replaces the entrypoint and command.
+- Registry pulls run anonymously in the VM. For registries requiring local credentials or private connectivity, use `--client-pull` to fetch with the client's Skopeo. Local single-platform OCI archives and client pulls stream to a VM with an empty Relai policy.
+- The CLI selects an empty Relai policy before extraction. The helper checks the manifest, layers and configuration and writes the entrypoint, command, environment, user and working directory to `/.pasiv.json`. The core agent reads this file at boot. An explicit command replaces the entrypoint and command.
 - Use `--digest sha256:…` to require an expected manifest or raw disk hash at import. The digest on a snapshot is a source label supplied by the creator. The broker does not authenticate it or hash the resulting filesystem. Use the immutable ID to select a specific snapshot.
 - Humans can delete an image by name, ID or digest with `pasiv rm IMAGE`. Use an ID if multiple images match the digest. Existing VMs and other images keep their disks.
 
@@ -239,11 +266,9 @@ Press **Ctrl-P then Ctrl-Q** during a terminal run or attachment to leave the wo
 
 Exiting the main shell during a foreground run stops the VM. Pasiv marks stopped interactive shells with `"trash": true` in `ls --json` and `inspect`. This flag leaves the disk intact and clears on the next boot. Explicit stops, detaches and exits from separate `exec` shells do not set it. Detached VMs remain running after their main workload ends. Use `pasiv rm NAME` to remove a stopped VM.
 
-- `network VM offline` and `network scope offline` have matching online modes. The scope override preserves individual preferences. Offline mode keeps IPv4 ARP, IPv6 neighbor discovery and broker tunnels available. The host blocks external traffic even if a guest adds its own routes. Managed guests remove both default routes while offline and restore them when online. Exec uses vsock independently of IP connectivity.
-- For UEFI guests, Pasiv omits the DHCPv4 router option and advertises a zero IPv6 router lifetime while offline. After a live change, the OS may keep an old route until DHCP renewal or the next router advertisement. Pasiv cannot remove static routes inside an agentless guest.
 - OCI imports get a sparse 1 TiB ext4 or XFS disk. Clones and restores inherit the source capacity. In `inspect`, `disk_capacity_bytes` is logical capacity and `disk_bytes` is the allocated block count in bytes, including shared blocks. Provision enough real space for concurrent writes.
 - `pasiv disk trim VM` reclaims unused blocks on the primary disk with Linux FITRIM. On a running managed VM it trims the mounted root filesystem. Stop a UEFI or initrd VM before trimming.
-- On a stopped VM, Pasiv boots the tools initrd offline with one CPU and 512 MiB of RAM. It mounts, trims and unmounts the primary disk inside the guest, then shuts down. The normal workload and firmware never start. Boot settings and power state stay unchanged. Detach a disk from its receiver before trimming the donor.
+- On a stopped VM, Pasiv boots the tools initrd with an empty Relai policy with one CPU and 512 MiB of RAM. It mounts, trims and unmounts the primary disk inside the guest, then shuts down. The normal workload and firmware never start. Boot settings and power state stay unchanged. Detach a disk from its receiver before trimming the donor.
 - Offline trim tries ext4, XFS and Btrfs on the whole disk or on each partition. It skips unmountable partitions such as swap and EFI system partitions and reports an error if none can be mounted. Mounting can replay filesystem journals. Pasiv does not unlock encrypted volumes or activate LVM.
 - Stop both VMs, then `disk attach RECEIVER DONOR`. Start the receiver to access /dev/vdb in the guest. Stop it and `disk detach RECEIVER` before starting or deleting the donor. Snapshotting with a secondary disk is disabled.
 

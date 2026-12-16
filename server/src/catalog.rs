@@ -22,7 +22,13 @@ type Map<T> = BTreeMap<String, T>;
 pub struct Scope {
     pub members: Vec<String>,
     pub shared: bool,
-    pub offline: bool,
+    pub relai: bool,
+    pub relai_config: String,
+}
+impl Scope {
+    pub fn policy(&self) -> Option<&str> {
+        self.relai.then_some(self.relai_config.as_str())
+    }
 }
 #[derive(Default, Clone)]
 pub struct Catalog {
@@ -101,8 +107,8 @@ impl Access {
             .iter()
             .filter(|(n, s)| *n == "global" || **n == self.scope || self.member(s))
             .map(|(n, s)| {
-                json!({"kind":"scope", "name":n, "shared":s.shared, "offline":s.offline,
-                "state":if s.offline {"offline"} else {"online"}, "selected":*n == self.scope})
+                json!({"kind":"scope", "name":n, "shared":s.shared, "relai":s.relai,"relai_config":s.relai_config,
+                "state":if s.relai {"relai"} else {"online"}, "selected":*n == self.scope})
             })
             .collect()
     }
@@ -257,7 +263,8 @@ impl Store {
         );
         let mut c = Catalog::default();
         {
-            let mut stmt = conn.prepare("SELECT name,members,shared,offline FROM scopes")?;
+            let mut stmt =
+                conn.prepare("SELECT name,members,shared,relai,relai_config FROM scopes")?;
             let mut rows = stmt.query([])?;
             while let Some(row) = rows.next()? {
                 c.scopes.insert(
@@ -265,7 +272,8 @@ impl Store {
                     Scope {
                         members: serde_json::from_str(&row.get::<_, String>(1)?)?,
                         shared: row.get(2)?,
-                        offline: row.get(3)?,
+                        relai: row.get(3)?,
+                        relai_config: row.get(4)?,
                     },
                 );
             }
@@ -295,9 +303,9 @@ impl Store {
         for (key, s) in &next.scopes {
             if old.scopes.get(key) != Some(s) {
                 tx.execute(
-                    "INSERT INTO scopes VALUES(?,?,?,?) ON CONFLICT(name) DO UPDATE SET
-                     members=excluded.members,offline=excluded.offline",
-                    (key, serde_json::to_string(&s.members)?, s.shared, s.offline),
+                    "INSERT INTO scopes VALUES(?,?,?,?,?) ON CONFLICT(name) DO UPDATE SET
+                     members=excluded.members,relai=excluded.relai,relai_config=excluded.relai_config",
+                    (key, serde_json::to_string(&s.members)?, s.shared, s.relai, &s.relai_config),
                 )?;
             }
         }

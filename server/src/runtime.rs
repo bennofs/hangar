@@ -294,12 +294,12 @@ pub fn trim_stopped(v: &Vm) -> Result<()> {
         ..Vm::default()
     };
     let result =
-        boot(&mut maintenance, None, false).and_then(|_| guest(&maintenance, Guest::TrimDisk));
+        boot(&mut maintenance, None, None).and_then(|_| guest(&maintenance, Guest::TrimDisk));
     // The guest unmounts before acknowledging. Always clean up on failure too.
     stop(&maintenance)?;
     result.map(|_| ())
 }
-pub fn boot(v: &mut Vm, state: Option<&Path>, online: bool) -> Result<()> {
+pub fn boot(v: &mut Vm, state: Option<&Path>, restricted: Option<&str>) -> Result<()> {
     ensure!(pid(v)? == 0, "already running");
     let jail = v.dir().join("jail");
     if jail.exists() {
@@ -424,7 +424,7 @@ pub fn boot(v: &mut Vm, state: Option<&Path>, online: bool) -> Result<()> {
     if v.windows {
         tpm::verify(v)?;
     }
-    network::tap(v, online)?;
+    network::tap(v, restricted)?;
     if state.is_some() {
         let mounts = fs::read_to_string(format!("/proc/{}/mountinfo", pid(v)?))?;
         ensure!(
@@ -460,7 +460,7 @@ pub fn boot(v: &mut Vm, state: Option<&Path>, online: bool) -> Result<()> {
         loop {
             match guest(
                 v,
-                Guest::Identity(format!("p-{}", &v.id[..12]), network::addresses(v), online),
+                Guest::Identity(format!("p-{}", &v.id[..12]), network::addresses(v)),
             ) {
                 Ok(_) => break,
                 Err(e) if start.elapsed() > Duration::from_secs(10) => {
@@ -521,7 +521,7 @@ fn configure(v: &Vm, count: usize) -> Result<()> {
         }
         put(
             "/network-interfaces/eth0",
-            json!({"iface_id":"eth0","host_dev_name":"tap0","guest_mac":"02:00:00:00:00:02"}),
+            json!({"iface_id":"eth0","host_dev_name":"tap0","guest_mac":"02:02:02:02:02:02"}),
         )?;
         put("/vsock", json!({"guest_cid":3,"uds_path":"/io/vsock"}))?;
         if let Some(target) = v.balloon {
@@ -543,7 +543,7 @@ fn configure(v: &Vm, count: usize) -> Result<()> {
             "memory":{"size":v.memory<<20},
             "disks":(0..count).map(|i|json!({"path":format!("/disk{i}"),"image_type":"Raw"})).collect::<Vec<_>>(),
             "serial":{"mode":"Tty"}, "console":{"mode":"Off"},
-            "net":[{"tap":"tap0","mac":"02:00:00:00:00:02"}]
+            "net":[{"tap":"tap0","mac":"02:02:02:02:02:02"}]
         });
         if v.uefi {
             config["payload"] = json!({"firmware":"/firmware"});

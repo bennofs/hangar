@@ -386,12 +386,12 @@ def vm_faults(s, root, fixture, backend):
     print("VM fault matrix", backend, flush=True)
     start(s, root / backend)
     s.run("import", "default", fixture)
-    inject(s, "catalog.durable", "enospc", "run", "donor", "-d", "--offline",
+    inject(s, "catalog.durable", "enospc", "run", "donor", "-d", "--relai",
            "--memory", "256", "--backend", backend)
     require(not audit(s, backend + " failed pending commit")["vms"],
             "failed creation left a pending VM")
     for phase, name in (("vm.pending", "donor"), ("vm.booted", "source")):
-        launch = ("run", name, "-d", "--offline", "--memory", "256", "--backend", backend)
+        launch = ("run", name, "-d", "--relai", "--memory", "256", "--backend", backend)
         label = inject(s, phase, "kill", *launch)
         pending = [k for k, v in catalog(s)["vms"].items() if v["pending"]]
         require(len(pending) == 1, "expected one interrupted create")

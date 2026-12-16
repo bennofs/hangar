@@ -56,6 +56,8 @@ struct Vm {
     target: u64,
     balloon: Option<u64>,
     online: bool,
+    #[serde(default)]
+    relai_config: String,
     slot: u32,
     uid: u32,
     pending: bool,
@@ -102,16 +104,12 @@ struct Daemon {
 #[derive(clap::Subcommand)]
 enum Worker {
     #[command(hide = true)]
-    Router {
-        slot: u32,
-        #[arg(long)]
-        online: bool,
-    },
+    Router { slot: u32 },
 }
 fn main() -> Result<()> {
     let daemon = Daemon::parse();
     match daemon.worker {
         None => service::serve(daemon.listen),
-        Some(Worker::Router { slot, online }) => network::advertisements::serve(slot, online),
+        Some(Worker::Router { slot }) => network::advertisements::serve(slot),
     }
 }

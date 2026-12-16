@@ -143,34 +143,12 @@ fn ip_command(args: &str) -> Result<String> {
     Ok(String::from_utf8(output.stdout)?)
 }
 
-fn routes(gateways: Option<[String; 2]>) -> Result<()> {
-    for (i, family) in ["-4", "-6"].iter().enumerate() {
-        if let Some(gw) = &gateways {
-            ip_command(&format!("{family} route replace default via {}", gw[i]))?;
-        } else if ip_command(&format!("{family} route show"))?
-            .lines()
-            .any(|r| r.starts_with("default "))
-        {
-            ip_command(&format!("{family} route del default"))?;
-        }
-    }
-    Ok(())
-}
-
-fn identity(host: String, net: [String; 4], online: bool) -> Result<()> {
+fn identity(host: String, net: [String; 4]) -> Result<()> {
     system::sethostname(host.as_bytes())?;
     let [ip, gw, ip6, gw6] = net;
-    let mac = host.as_bytes()[2..12]
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|p| std::str::from_utf8(p).unwrap())
-        .collect::<Vec<_>>()
-        .join(":");
     for args in [
         "link set lo up".to_string(),
         "link set eth0 down".into(),
-        format!("link set eth0 address 02:{mac}"),
         "link set eth0 up".into(),
         "addr flush dev eth0".into(),
         format!("addr add {ip}/30 dev eth0"),
@@ -178,7 +156,8 @@ fn identity(host: String, net: [String; 4], online: bool) -> Result<()> {
     ] {
         ip_command(&args)?;
     }
-    routes(online.then_some([gw, gw6]))?;
+    ip_command(&format!("-4 route replace default via {gw}"))?;
+    ip_command(&format!("-6 route replace default via {gw6}"))?;
     let _ = fs::create_dir_all("/etc");
     if !std::path::Path::new("/etc/resolv.conf").exists() {
         let _ = fs::write("/etc/resolv.conf", "nameserver 1.1.1.1\n");
@@ -493,12 +472,8 @@ fn launch(
 fn serve(s: UnixStream, defaults: &Defaults) -> Result<()> {
     let mut r = BufReader::new(s.try_clone()?);
     let response = match recv(&mut r)? {
-        Guest::Identity(h, n, online) => {
-            identity(h, n, online)?;
-            Frame::Exit(0)
-        }
-        Guest::Routes(gateways) => {
-            routes(gateways)?;
+        Guest::Identity(h, n) => {
+            identity(h, n)?;
             Frame::Exit(0)
         }
         Guest::Poweroff => {

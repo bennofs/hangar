@@ -27,13 +27,22 @@ fn default_max(memory: u64) -> Result<u64> {
     Ok(memory + growth / SLOT_MIB * SLOT_MIB)
 }
 
+fn select_network(v: &mut Vm, online: bool, relai: bool, config: &Option<String>) {
+    if online || relai || config.is_some() {
+        v.online = online;
+    }
+    if let Some(config) = config {
+        v.relai_config.clone_from(config);
+    }
+}
+
 fn boot_defaults() -> Result<Vm> {
     Ok(Vm {
         cpus: 1,
         memory: 512,
         target: 512,
         max: default_max(512)?,
-        online: true,
+        online: false,
         ..Vm::default()
     })
 }
@@ -230,7 +239,7 @@ fn inspect(v: &Vm, c: &Catalog) -> Result<Value> {
         info["restore"] = json!({
             "backend":v.backend, "cpus":v.cpus, "memory":v.memory,
             "max_memory":v.max, "initrd":v.initrd, "uefi":v.uefi,
-            "online":v.online, "windows":v.windows, "systemd":v.job.init,
+            "online":v.online, "relai_config":v.relai_config, "windows":v.windows, "systemd":v.job.init,
             "balloon":v.balloon, "tty":v.job.tty, "command":v.job.args
         });
         info
@@ -245,7 +254,8 @@ fn inspect(v: &Vm, c: &Catalog) -> Result<Value> {
         }
         info["addresses"] = addresses;
         info["ipv6_prefix"] = json!(network::prefix(v.slot));
-        info["effective_online"] = json!(v.running && v.online && !c.scopes[&v.scope].offline);
+        info["scope_relai"] = json!(c.scopes[&v.scope].relai);
+        info["effective_online"] = json!(v.running && v.online && !c.scopes[&v.scope].relai);
         info
     };
     let disk = v.dir().join("disk").metadata()?;
@@ -290,14 +300,14 @@ impl Server {
                     Ok(Reply::Export(Export::open(v)?))
                 });
             }
-            Op::Network { vm, mode } if vm == "scope" || vm.starts_with("scope/") => {
+            Op::Network { vm, mode, config } if vm == "scope" || vm.starts_with("scope/") => {
                 a.human()?;
                 let scope = vm.strip_prefix("scope/").unwrap_or(sid);
                 self.read(|c| {
                     ensure!(scope != "global" && a.can_read(c, scope), DENIED);
                     Ok(())
                 })?;
-                self.connectivity(scope, None, *mode)?
+                self.connectivity(scope, None, *mode, config.as_deref())?
             }
             Op::Key(KeyOp::List) => self.read(|c| a.keys(c))?,
             Op::Key(_) | Op::Scope { .. } => self.transaction(|c| a.manage(c, &q.op))?,
@@ -329,56 +339,50 @@ impl Server {
         };
         Ok(Reply::Json(value))
     }
-    fn connectivity(&self, scope: &str, id: Option<&str>, mode: Mode) -> Result<Value> {
+    fn connectivity(
+        &self,
+        scope: &str,
+        id: Option<&str>,
+        mode: Mode,
+        config: Option<&str>,
+    ) -> Result<Value> {
+        if let Some(policy) = config {
+            ensure!(mode == Mode::Relai, "config requires Relai");
+            network::validate(policy)?;
+        }
         let mut current = self.db.lock().unwrap();
         let mut next = current.current.clone();
         let online = mode == Mode::Online;
         if let Some(id) = id {
-            next.instances.get_mut(id).context(DENIED)?.online = online;
+            let v = next.instances.get_mut(id).context(DENIED)?;
+            v.online = online;
+            if let Some(policy) = config {
+                v.relai_config = policy.into();
+            }
         } else {
-            next.scopes.get_mut(scope).context(DENIED)?.offline = !online;
+            let s = next.scopes.get_mut(scope).context(DENIED)?;
+            s.relai = !online;
+            if let Some(policy) = config {
+                s.relai_config = policy.into();
+            }
         }
         let apply = |c: &Catalog| {
             let links = c
                 .instances
                 .values()
                 .filter(|v| v.scope == scope && v.running && id.is_none_or(|id| id == v.id));
-            network::gates(links.map(|v| (v, v.online && !c.scopes[scope].offline)))
+            network::configure(links.map(|v| (v, c.scopes[scope].policy())))
         };
-        apply(&next)?;
-        let published = match current.commit(next) {
-            Ok(published) => published,
+        // Mode changes touch only host devices. Serialize them with catalog
+        // publication so a scope override also covers boots racing this call.
+        match apply(&next).and_then(|_| current.commit(next)) {
+            Ok(published) => published.finish()?,
             Err(e) => {
                 apply(&current.current)?;
                 return Err(e);
             }
-        };
-        let affected: Vec<_> = current
-            .current
-            .instances
-            .values()
-            .filter(|v| v.scope == scope && v.running && id.is_none_or(|id| id == v.id))
-            .map(|v| v.id.clone())
-            .collect();
-        drop(current);
-        // Enforce the policy even if a guest is unresponsive. Never wait for
-        // guest I/O with the catalog locked. Re-read after concurrent toggles.
-        let mut result = Ok(());
-        for vm in affected {
-            // Single-VM operations already hold this lease in vm_op.
-            let _guard = id.is_none().then(|| self.lock(vec![vm.clone()]));
-            if let Some((v, up)) = self.read(|c| {
-                Ok(c.instances
-                    .get(&vm)
-                    .filter(|v| v.running)
-                    .map(|v| (v.clone(), v.online && !c.scopes[scope].offline)))
-            })? {
-                result = result.and(network::routes(&v, up));
-            }
         }
-        result.context("network policy applied but route update failed")?;
-        published.finish()?;
-        Ok(json!({"offline":!online}))
+        Ok(json!({"relai":!online}))
     }
     fn launch(&self, session: Session, op: &Op, a: &Access) -> Result<Reply> {
         ensure!(a.scope != "global", "global is reserved for images");
@@ -396,7 +400,9 @@ impl Server {
             memory,
             max_memory,
             balloon,
-            offline,
+            relai,
+            online,
+            relai_config,
             systemd,
             detach,
             tty,
@@ -405,6 +411,13 @@ impl Server {
         else {
             unreachable!()
         };
+        ensure!(
+            !*online || !(*relai || relai_config.is_some()),
+            "conflicting network modes"
+        );
+        if let Some(policy) = relai_config {
+            network::validate(policy)?;
+        }
         let n = n.strip_prefix("vm/").unwrap_or(n);
         ensure!(!(*fresh && blank.is_some()), "conflicting run options");
         ensure!(
@@ -439,12 +452,12 @@ impl Server {
                     && (!*windows || v.windows)
                     && (!*initrd || v.initrd)
                     && (!*systemd || v.job.init)
-                    && (!*offline || !v.online)
                     && (!*balloon || v.balloon.is_some())
                     && (!*tty || v.job.tty)
                     && (command.is_empty() || *command == v.job.args),
                 "run options conflict with saved VM settings"
             );
+            select_network(&mut v, *online, *relai, relai_config);
             self.read(|c| c.free(&id))?;
             let detached = *detach || v.uefi || v.job.init;
             let stream = self.start(&mut v, None, detached)?;
@@ -497,7 +510,7 @@ impl Server {
         v.frozen = false;
         v.fs = None;
         v.resume &= !*fresh;
-        v.online &= !*offline;
+        select_network(&mut v, *online, *relai, relai_config);
         let mode = *uefi || *windows || *initrd || *systemd;
         if v.resume {
             ensure!(
@@ -746,7 +759,9 @@ impl Server {
                 c.instances.get_mut(&id).unwrap().attached = None;
                 Ok(Value::Null)
             })?,
-            Op::Network { mode, .. } => self.connectivity(&v.scope, Some(&id), *mode)?,
+            Op::Network { mode, config, .. } => {
+                self.connectivity(&v.scope, Some(&id), *mode, config.as_deref())?
+            }
             Op::Resize { mib, balloon, .. } => {
                 ensure!(v.running, "VM stopped");
                 runtime::verify(&v)?;
@@ -994,8 +1009,8 @@ impl Server {
         let result = (|| {
             v.detached = detach;
             v.trash = false;
-            let online = self.read(|c| Ok(v.online && !c.scopes[&v.scope].offline))?;
-            runtime::boot(v, state, online)?;
+            let restricted = self.read(|c| Ok(c.scopes[&v.scope].policy().map(str::to_owned)))?;
+            runtime::boot(v, state, restricted.as_deref())?;
             checkpoint!("vm.booted");
             let mut io = None;
             if state.is_none() && !v.uefi {
@@ -1016,11 +1031,12 @@ impl Server {
                         .any(|x| x.id != v.id && x.running && x.uid == v.uid),
                     "duplicate VMM identity"
                 );
-                let up = v.online && !c.scopes[&v.scope].offline;
-                if up != online {
-                    network::routes(v, up)?;
+                let scope_relai = c.scopes[&v.scope].policy();
+                if scope_relai != restricted.as_deref() {
+                    network::configure([(&*v, scope_relai)])?;
+                } else {
+                    network::enable([&*v])?;
                 }
-                network::gates([(&*v, up)])?;
                 c.instances.insert(v.id.clone(), v.clone());
                 Ok(())
             })?;
@@ -1144,17 +1160,12 @@ pub fn serve(addresses: Vec<std::net::SocketAddr>) -> Result<()> {
     }
     db.instances.retain(|_, v| !v.pending);
     // A crash can separate a network change from its catalog commit.
-    network::gates(
+    network::configure(
         db.instances
             .values()
             .filter(|v| v.running)
-            .map(|v| (v, v.online && !db.scopes[&v.scope].offline)),
+            .map(|v| (v, db.scopes[&v.scope].policy())),
     )?;
-    for v in db.instances.values().filter(|v| v.running) {
-        if let Err(e) = network::routes(v, v.online && !db.scopes[&v.scope].offline) {
-            eprintln!("pasivd: restoring routes for {}: {e}", v.id);
-        }
-    }
     // Make recovered removals durable before collecting abandoned disks.
     if changed {
         store.commit(db)?.finish()?;

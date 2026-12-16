@@ -91,7 +91,7 @@ join_jobs() {
 check_oci() {
   section "OCI import, filesystem selection and export"
   p import base "$fixture"
-  p inspect image/base | jq -e '.restore | .online and (.initrd | not) and .memory == 512 and
+  p inspect image/base | jq -e '.restore | (.online | not) and (.initrd | not) and .memory == 512 and
       .cpus == 1 and .backend == "Firecracker" and .command == ["/bin/sleep","3600"]' >/dev/null
   deny p scope global
   deny p scope missing --join
@@ -99,8 +99,8 @@ check_oci() {
   deny p scope team
   p ls | grep '^scope/team '
   p ls scope --json | jq -e 'any(.[]; .name == "global") and all(.kind == "scope")' >/dev/null
-  p network scope/team offline
-  p ls scope --json | jq -e 'any(.[]; .name == "team" and .offline)' >/dev/null
+  p network scope/team relai
+  p ls scope --json | jq -e 'any(.[]; .name == "team" and .relai)' >/dev/null
   p --scope team network scope online
   p export base "$tmp/export"
   test "$(stat -c %s "$tmp/export")" = 1099511627776
@@ -121,7 +121,7 @@ check_policy() {
   deny env PASIV_TOKEN=invalid "$bin" ls
   key=$(p --scope team key create)
   deny env PASIV_TOKEN="$key" "$bin" key create
-  deny env PASIV_TOKEN="$key" "$bin" network scope offline
+  deny env PASIV_TOKEN="$key" "$bin" network scope relai
   deny env PASIV_TOKEN="$key" "$bin" import bad "$fixture" --public
   deny env PASIV_TOKEN="$key" "$bin" export "$private" "$tmp/denied"
   deny env PASIV_TOKEN="$key" "$bin" export secret "$tmp/denied"
@@ -238,37 +238,36 @@ start_firmware() {
   deny p run invalid --uefi --from efi -- /bin/sh
   deny p run invalid --windows --from efi --backend firecracker
   deny p run invalid --windows --from efi --initrd
-  id=$(p run plain --uefi --from efi --offline)
+  id=$(p run plain --uefi --from efi --relai)
   p inspect plain | jq -e '.running and (.windows | not)' >/dev/null
   test ! -e "$PASIV_ROOT/$id/tpm-state"
   deny systemctl is-active --quiet "pasiv-tpm-$id.service"
   p kill plain
   p rm plain
   if [[ $(uname -m) == x86_64 ]]; then
-    id=$(p run firmware --windows --from efi --offline --cpus 1 --memory 512MiB)
+    id=$(p run firmware --windows --from efi --relai --cpus 1 --memory 512MiB)
     p inspect firmware | jq -e '.windows and .cpus == 1 and .memory == 512' >/dev/null
   else
     deny p run invalid --windows --from efi
-    id=$(p run firmware --uefi --from efi --offline)
+    id=$(p run firmware --uefi --from efi --relai)
   fi
   ns=pv${id:0:12}
   info=$(p inspect firmware)
   jq -e '.uefi and .running and .detached and (.effective_online | not) and .backend == "CloudHypervisor"' <<<"$info" >/dev/null
   addr=$(jq -r '.addresses[0]' <<<"$info")
   prefix=$(jq -r .ipv6_prefix <<<"$info")
-  # The guest can reach its local router without a default route.
+  # The namespace route uses the Relai injection socket.
   eventually ip netns exec "$ns" curl --noproxy '*' -fs --max-time 1 "http://$addr/" -o "$tmp/routes"
-  grep -F "$addr/30" "$tmp/routes"
+  grep -F "$addr/24" "$tmp/routes"
   grep -F "${prefix%::/64}:" "$tmp/routes" | grep '/64 scope global'
-  deny grep '^default' "$tmp/routes"
+  grep '^default via 10\.' "$tmp/routes"
+  grep '^default via fe80:' "$tmp/routes"
   deny grep -Fx prior-boot "$tmp/routes"
   check_firmware_devices "$id"
   if [[ $(uname -m) == x86_64 ]]; then
     grep '^resets ' "$tmp/routes" >"$PASIV_RUN/tpm-resets"
     systemctl show -p MainPID --value "pasiv-tpm-$id.service" >"$PASIV_RUN/tpm-pid"
   fi
-  addr6=$(awk '/inet6 .*scope global/ {split($2,a,"/"); print a[1]; exit}' "$tmp/routes")
-  ip netns exec "$ns" ping -6 -c 1 -W 3 "$addr6"
   printf '%s\n' "$id" >"$PASIV_RUN/firmware-id"
   printf '%s\n' "$prefix" >"$PASIV_RUN/firmware-prefix"
 }
@@ -278,7 +277,7 @@ recover_firmware() {
   id=$(<"$PASIV_RUN/firmware-id")
   section "UEFI recovery and unsupported operations"
   p inspect firmware | jq -e '.running and (.effective_online | not)' >/dev/null
-  systemctl is-active --quiet "pasiv-dhcp-$id.service"
+  systemctl is-active --quiet "pasiv-relai-pv${id:0:12}.service"
   if [[ $(uname -m) == x86_64 ]]; then
     test "$(systemctl show -p MainPID --value "pasiv-tpm-$id.service")" = "$(<"$PASIV_RUN/tpm-pid")"
   fi
@@ -307,7 +306,7 @@ recover_firmware() {
     p rm "$copy"
   done
   p rm live-efi
-  printf 'GET / HTTP/1.0\r\n\r\n' | p tunnel firmware 80 --stdio | grep '/30 scope global'
+  printf 'GET / HTTP/1.0\r\n\r\n' | p tunnel firmware 80 --stdio | grep '/24 scope global'
   p stop firmware --timeout 10
   vm_stopped firmware
   local tpm="$PASIV_ROOT/$id/tpm-state"
@@ -460,19 +459,69 @@ start_backend() {
   printf '%s\n' "$pid" >"$PASIV_RUN/$backend-pid"
 }
 
-check_offline() {
+# A routed HTTP fixture and a host listener with matching Relai grants.
+# Only the routed fixture may be reached, and only through both policies.
+check_relai_policy() (
+  set -e
+  section "VM and scope Relai policy composition"
+  local vm=original-firecracker ns=relai-$$ link=rp$$ endpoint host key
+  ip netns add "$ns"
+  trap 'kill ${endpoint:-} ${host:-} 2>/dev/null || :; wait || :; ip netns del "$ns"' EXIT
+  ip link add "$link" type veth peer name eth0 netns "$ns"
+  ip addr add 192.0.2.9/30 dev "$link"
+  ip link set "$link" up
+  ip -n "$ns" addr add 192.0.2.10/30 dev eth0
+  ip -n "$ns" link set eth0 up
+  mkdir "$tmp/www"
+  echo allowed >"$tmp/www/index.html"
+  ip netns exec "$ns" python3 -m http.server 8091 --bind 192.0.2.10 --directory "$tmp/www" &
+  endpoint=$!
+  python3 -m http.server 8091 --bind 192.0.2.9 --directory "$tmp/www" &
+  host=$!
+  for address in 192.0.2.9 192.0.2.10; do
+    eventually curl --noproxy '*' -fs "http://$address:8091/" -o /dev/null
+    printf '[[rules]]\nprotocol="tcp"\nhost="%s"\nport=8091\n' "$address" >>"$tmp/allow"
+  done
+  fetch() { p exec "$vm" busybox wget -T 2 -O - "http://$1:8091/"; }
+  p inspect "$vm" | jq -e '(.online | not) and .relai_config == ""' >/dev/null
+  deny fetch 192.0.2.10
+  key=$(p key create)
+  deny env PASIV_TOKEN="$key" "$bin" network scope relai --config "$tmp/allow"
+  PASIV_TOKEN="$key" p network "$vm" relai --config "$tmp/allow"
+  eventually fetch 192.0.2.10 | grep -qx allowed
+  deny fetch 192.0.2.9
+  echo 'inbound = [42]' >"$tmp/bad"
+  deny p network "$vm" relai --config "$tmp/bad"
+  echo '[[rules]]' >"$tmp/bad"
+  deny p network scope relai --config "$tmp/bad"
+  p network scope relai
+  deny fetch 192.0.2.10
+  p network "$vm" online
+  deny fetch 192.0.2.10
+  p network scope relai --config "$tmp/allow"
+  p network "$vm" relai
+  fetch 192.0.2.10 | grep -qx allowed
+  p network "$vm" relai --config /dev/null
+  sleep .3
+  deny fetch 192.0.2.10
+  p network scope relai --config /dev/null
+  p network scope online
+  p key revoke "$(p key ls | jq -r '.[0]')"
+)
+
+check_relai() {
   local backend=$1 original=original-$1 status routes family
   section "$backend – network policy, exec and broker recovery"
   p network "$original" online
   p inspect "$original" | jq -e '.effective_online==false' >/dev/null
   for family in -4 -6; do
     routes=$(p exec "$original" busybox ip "$family" route show)
-    deny grep '^default' <<<"$routes"
+    grep '^default' <<<"$routes"
   done
-  # Neighbor discovery works even though echo and forwarding remain blocked.
+  # An online VM can reach its router under a scope policy.
   local gw6
   gw6=$(p inspect "$original" | jq -r '.addresses[3]')
-  deny p exec "$original" busybox ping -6 -c 1 -W 1 "$gw6"
+  p exec "$original" busybox ping -6 -c 1 -W 1 "$gw6"
   p exec "$original" busybox ip -6 neigh show | grep -F "$gw6 " | grep 'lladdr'
   printf 'stream' | p exec "$original" cat | grep -qx stream
   status=0
@@ -551,7 +600,7 @@ recover_backend() {
   test "$(stat -c %s "$out/disk")" = "$(stat -c %s "$PASIV_ROOT/$copied/disk")"
   diff -r "$PASIV_ROOT/$copied/state" "$out/state"
   deny p --scope team export "$save" "$out"
-  p --scope team run "$sibling" -d --from "$save" --offline
+  p --scope team run "$sibling" -d --from "$save" --relai
   p --scope team exec "$sibling" cat /run/volatile | grep -qx ram
   deny p inspect "$sibling"
   p --scope team stop "$sibling"
@@ -559,7 +608,7 @@ recover_backend() {
   p --scope team rm "$save"
   if [[ $backend == firecracker ]]; then
     p --scope team cp default --from "$home/vm/$original"
-    p --scope team run fresh --fresh --offline -- sh -ec 'test ! -e /run/volatile && cat /state' | grep -qx disk
+    p --scope team run fresh --fresh --relai -- sh -ec 'test ! -e /run/volatile && cat /state' | grep -qx disk
     p --scope team rm fresh
     p --scope team rm default
   fi
@@ -569,7 +618,7 @@ recover_backend() {
   deny p exec "$original" cat /run/volatile
   p inspect "$original" | jq -e --arg id "$id" '.id == $id and .effective_online == false' >/dev/null
   check_guest_exit "$original" busybox poweroff
-  p --scope team run "copy-$backend" --from "$home/$original" --offline -- cat /state | grep -qx disk
+  p --scope team run "copy-$backend" --from "$home/$original" --relai -- cat /state | grep -qx disk
   p --scope team rm "copy-$backend"
   p rm "$original"
   deny p run "$restored" -d --from "$save" --cpus 2
@@ -686,17 +735,18 @@ start_job systemd_checks
 start_job oci_checks
 join_jobs
 
+check_relai_policy
 section "TCP and UDP tunnels"
 deny p --scope team tunnel original-firecracker 5353 --udp --stdio </dev/null
-printf 'GET / HTTP/1.0\r\n\r\n' | p tunnel firmware 80 --stdio | grep '/30 scope global'
+printf 'GET / HTTP/1.0\r\n\r\n' | p tunnel firmware 80 --stdio | grep '/24 scope global'
 p inspect firmware | jq -e '.effective_online == false' >/dev/null
 setpriv --reuid "$PASIV_LOCAL_UID" --regid "$PASIV_LOCAL_UID" --clear-groups \
   timeout 30 python3 - "$bin" original-firecracker <"$(dirname "$0")/tunnel.py"
 
-p network scope offline
+p network scope relai
 printf 'GET / HTTP/1.0\r\n\r\n' | p tunnel original-firecracker 8080 --stdio | grep tunnel-ok
-start_job check_offline firecracker
-start_job check_offline cloud-hypervisor
+start_job check_relai firecracker
+start_job check_relai cloud-hypervisor
 join_jobs
 restart_broker
 

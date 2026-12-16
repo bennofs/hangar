@@ -40,7 +40,7 @@ if p run invalid -d --memory 256 --max-memory 320; then exit 1; fi
 for invalid in 1KiB 1.5GiB 256MB 18446744073709551615GiB; do
   if p run invalid -d --memory "$invalid"; then exit 1; fi
 done
-p run a -d --memory 262144KiB --max-memory 384MiB --offline --balloon -- sh -ec 'echo ready >/run/ready; sleep 3600'
+p run a -d --memory 262144KiB --max-memory 384MiB --relai --balloon -- sh -ec 'echo ready >/run/ready; sleep 3600'
 p inspect a | jq -e '.disk_capacity_bytes == 1099511627776 and .disk_bytes < 1073741824' >/dev/null
 test "$(p exec a cat /sys/block/vda/size)" = 2147483648
 test "$(p exec a cat /sys/block/vda/queue/discard_max_bytes)" -gt 0
@@ -101,7 +101,7 @@ test "$(p exec d cat /sys/block/vdb/queue/discard_max_bytes)" -gt 0
 p exec d sh -ec 'mount /dev/vdb /tmp; busybox fstrim /tmp; umount /tmp'
 p stop d
 p disk detach d
-p run vm/copied -d --from vm/foreground --offline --cpus 2 --balloon -- sleep 3600
+p run vm/copied -d --from vm/foreground --relai --cpus 2 --balloon -- sleep 3600
 p inspect vm/copied | jq -e '.memory == 256 and .max == 1024 and .cpus == 2 and .online == false and .balloon == 0'
 p cp image/frozen --from vm/copied --fresh
 p stop copied

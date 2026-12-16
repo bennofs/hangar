@@ -40,11 +40,12 @@ source with Nix. No prebuilt binaries.
   publish, replace or delete them. Private cross-scope copies require
   membership in both scopes. New VMs use the local image named `default`
   or fall back to `global/default` when no source is specified.
-- Online VMs get unique dual-stack addresses and outbound access without
-  host or peer access. VM network settings are reversible and survive
-  restarts and restores. Only human members may toggle scope-wide offline
-  mode. It immediately blocks all traffic for every VM in the scope,
-  including new and restored VMs, overriding individual settings.
+- VMs have dual-stack networking behind the host firewall. Relai is the
+  default and starts with no outbound grants. Online is opt-in. VM settings
+  survive restarts and restores. Only human members may set scope policy.
+  Traffic passes through the VM policy and then the scope policy. Neither
+  VM mode can bypass the scope policy. TCP and UDP tunnels work through
+  the private injection socket even when Relai denies all outbound traffic.
 
 ## Behavior
 

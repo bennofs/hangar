@@ -9,7 +9,7 @@ const COOKIE: [u8; 4] = [99, 130, 83, 99];
 const LEASE: u32 = 120;
 
 // RFC 2131/2132. Only direct Ethernet BOOTREQUESTs with DHCP options.
-fn dhcp(packet: &[u8], guest: Ipv4Addr, gateway: Ipv4Addr, online: bool) -> Option<Vec<u8>> {
+fn dhcp(packet: &[u8], guest: Ipv4Addr, gateway: Ipv4Addr) -> Option<Vec<u8>> {
     if packet.get(236..240)? != COOKIE || packet[..3] != [1, 1, 6] || packet[24..28] != [0; 4] {
         return None;
     }
@@ -60,10 +60,8 @@ fn dhcp(packet: &[u8], guest: Ipv4Addr, gateway: Ipv4Addr, online: bool) -> Opti
         out.extend([51, 4]);
         out.extend(LEASE.to_be_bytes());
         out.extend([1, 4, 255, 255, 255, 252]); // /30
-        if online {
-            out.extend([3, 4]);
-            out.extend(gateway.octets());
-        }
+        out.extend([3, 4]);
+        out.extend(gateway.octets());
         out.extend([6, 4, 1, 1, 1, 1]);
     }
     out.push(255);
@@ -72,8 +70,8 @@ fn dhcp(packet: &[u8], guest: Ipv4Addr, gateway: Ipv4Addr, online: bool) -> Opti
 }
 
 // Linux supplies the ICMPv6 checksum and selects tap0's link-local source.
-fn advertisement(slot: u32, online: bool) -> Vec<u8> {
-    let mut ra = vec![134, 0, 0, 0, 64, 0, 0, if online { 30 } else { 0 }];
+fn advertisement(slot: u32) -> Vec<u8> {
+    let mut ra = vec![134, 0, 0, 0, 64, 0, 0, 30];
     ra.extend([0; 8]); // unspecified reachability and retransmit timers
     ra.extend([3, 4, 64, 0xc0]); // prefix information, on-link and autonomous
     ra.extend(3600u32.to_be_bytes());
@@ -86,7 +84,7 @@ fn advertisement(slot: u32, online: bool) -> Vec<u8> {
     ra
 }
 
-pub fn serve(slot: u32, online: bool) -> Result<()> {
+pub fn serve(slot: u32) -> Result<()> {
     ensure!(slot < 1 << 20, "invalid network slot");
     let [a, g, ..] = slot_addresses(slot);
     let (guest, gateway) = (a.parse()?, g.parse()?);
@@ -103,7 +101,7 @@ pub fn serve(slot: u32, online: bool) -> Result<()> {
     v6.set_multicast_if_v6(index)?;
     let v6 = UdpSocket::from(v6);
     let all_nodes = SocketAddrV6::new("ff02::1".parse()?, 0, 0, index);
-    let ra = advertisement(slot, online);
+    let ra = advertisement(slot);
     let mut fds = [tunnel::readable(&v4), tunnel::readable(&v6)];
     let mut buf = [0; 2048];
     let mut next = Instant::now();
@@ -118,7 +116,7 @@ pub fn serve(slot: u32, online: bool) -> Result<()> {
             let (n, src) = v4.recv_from(&mut buf)?;
             if src.port() == 68
                 && n < buf.len()
-                && let Some(reply) = dhcp(&buf[..n], guest, gateway, online)
+                && let Some(reply) = dhcp(&buf[..n], guest, gateway)
             {
                 // Renewals already have an address. Initial replies and
                 // negative acknowledgments use the isolated link broadcast.
@@ -172,23 +170,21 @@ mod tests {
     fn renewal_keeps_address_and_updates_gateway() {
         let mut req = request(&[53, 1, 3, 255]);
         req[12..16].copy_from_slice(&GUEST.octets());
-        for online in [true, false] {
-            let ack = dhcp(&req, GUEST, GATEWAY, online).unwrap();
-            assert_eq!(ack[242], 5);
-            assert_eq!(ack[16..20], GUEST.octets());
-            assert!(ack.windows(6).any(|w| w == [51, 4, 0, 0, 0, 120]));
-            assert_eq!(ack.windows(6).any(|w| w == [3, 4, 10, 192, 0, 5]), online);
-        }
+        let ack = dhcp(&req, GUEST, GATEWAY).unwrap();
+        assert_eq!(ack[242], 5);
+        assert_eq!(ack[16..20], GUEST.octets());
+        assert!(ack.windows(6).any(|w| w == [51, 4, 0, 0, 0, 120]));
+        assert!(ack.windows(6).any(|w| w == [3, 4, 10, 192, 0, 5]));
     }
 
     #[test]
     fn stale_lease_gets_nak_but_other_servers_and_truncated_requests_are_ignored() {
         let req = request(&[53, 1, 3, 50, 4, 10, 192, 0, 10, 255]);
-        assert_eq!(dhcp(&req, GUEST, GATEWAY, true).unwrap()[242], 6);
+        assert_eq!(dhcp(&req, GUEST, GATEWAY).unwrap()[242], 6);
         for n in 0..req.len() {
-            assert!(dhcp(&req[..n], GUEST, GATEWAY, true).is_none());
+            assert!(dhcp(&req[..n], GUEST, GATEWAY).is_none());
         }
         let other = request(&[53, 1, 3, 54, 4, 10, 192, 0, 9, 255]);
-        assert!(dhcp(&other, GUEST, GATEWAY, true).is_none());
+        assert!(dhcp(&other, GUEST, GATEWAY).is_none());
     }
 }

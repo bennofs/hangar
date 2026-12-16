@@ -173,9 +173,17 @@ pub enum Op {
         #[arg(long)]
         #[serde(default)]
         balloon: bool,
+        /// Use direct firewalled networking instead of Relai
         #[arg(long)]
         #[serde(default)]
-        offline: bool,
+        online: bool,
+        /// Use Relai with the saved policy (default for new VMs)
+        #[arg(long, conflicts_with = "online")]
+        #[serde(default)]
+        relai: bool,
+        /// Replace the Relai policy with TOML from FILE
+        #[arg(long, value_name = "FILE", value_parser = read_policy, conflicts_with = "online")]
+        relai_config: Option<String>,
         #[arg(long)]
         #[serde(default)]
         systemd: bool,
@@ -255,6 +263,9 @@ pub enum Op {
         #[arg(value_name = "TARGET")]
         vm: String,
         mode: Mode,
+        /// Replace the Relai policy with TOML from FILE
+        #[arg(long, value_name = "FILE", value_parser = read_policy)]
+        config: Option<String>,
     },
     /// Attach, detach or trim VM disks
     #[command(subcommand)]
@@ -297,7 +308,11 @@ pub enum KeyOp {
 #[derive(Clone, Copy, Serialize, Deserialize, ValueEnum, PartialEq)]
 pub enum Mode {
     Online,
-    Offline,
+    Relai,
+}
+
+fn read_policy(path: &str) -> std::io::Result<String> {
+    std::fs::read_to_string(path)
 }
 
 #[derive(Clone, Copy, Default, Serialize, Deserialize, ValueEnum)]

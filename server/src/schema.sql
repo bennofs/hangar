@@ -3,9 +3,10 @@ CREATE TABLE scopes (
     name TEXT PRIMARY KEY,
     members TEXT NOT NULL CHECK(json_type(members) = 'array'),
     shared INTEGER NOT NULL,
-    offline INTEGER NOT NULL
+    relai INTEGER NOT NULL,
+    relai_config TEXT NOT NULL
 ) STRICT;
-INSERT INTO scopes VALUES ('global','[]',0,0);
+INSERT INTO scopes VALUES ('global','[]',0,0,'');
 CREATE TABLE instances (
     id TEXT PRIMARY KEY CHECK(length(id) = 24 AND id NOT GLOB '*[^0-9a-f]*'),
     kind TEXT NOT NULL CHECK(kind IN ('vm','image')),

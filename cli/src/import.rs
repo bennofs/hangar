@@ -180,7 +180,9 @@ pub fn run_import(q: Request) -> Result<()> {
         memory: Some(512),
         max_memory: Some(512),
         balloon: false,
-        offline: !online,
+        online,
+        relai: false,
+        relai_config: None,
         systemd: false,
         detach: true,
         tty: false,
@@ -201,7 +203,8 @@ pub fn run_import(q: Request) -> Result<()> {
                 builder.exec(&["prepare", kind.get_name(), &source], io::empty())?;
                 builder.call(Op::Network {
                     vm: vm.clone(),
-                    mode: Mode::Offline,
+                    mode: Mode::Relai,
+                    config: None,
                 })?;
             }
             builder.exec(&["unpack"], io::empty())?
