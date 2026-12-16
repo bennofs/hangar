@@ -347,7 +347,15 @@ enum SessionEnd {
     Exit,
     ShellExit,
 }
-fn relay(session: Session, mut guest: UnixStream, foreground: Option<bool>) -> Result<SessionEnd> {
+fn terminal(v: &Vm, exec: Option<String>) -> Frame {
+    Frame::Terminal(TerminalSession {
+        vm: v.id.clone(),
+        boot: v.boot_id.clone(),
+        exec,
+    })
+}
+
+fn relay(session: Session, mut guest: UnixStream, handshake: Option<Frame>) -> Result<SessionEnd> {
     let s = http::open(session)?;
     guest.set_read_timeout(None)?;
     guest.set_write_timeout(None)?;
@@ -360,8 +368,9 @@ fn relay(session: Session, mut guest: UnixStream, foreground: Option<bool>) -> R
     // A snapshot can reset vsock even though the foreground job is alive.
     // Only an explicit guest exit frame should end the VM.
     let mut end = SessionEnd::Disconnected;
-    if let Some(tty) = foreground {
-        send(&s, &Frame::Attached(tty))?;
+    if let Some(frame) = handshake {
+        let tty = matches!(frame, Frame::Terminal(_));
+        send(&s, &frame)?;
         let mut reader = BufReader::new(guest);
         while let Ok(frame) = recv::<Frame>(&mut reader) {
             end = match frame {
@@ -666,7 +675,7 @@ impl Server {
             | Op::Disk(DiskOp::Attach { vm, .. })
             | Op::Disk(DiskOp::Detach { vm })
             | Op::Tunnel { vm, .. }
-            | Op::Attach { vm }
+            | Op::Attach { vm, .. }
             | Op::Exec { vm, .. }
             | Op::Copy { from: vm, .. }
             | Op::Metrics { vm: Some(vm) }
@@ -761,13 +770,31 @@ impl Server {
                 }
                 return Ok(Reply::Done);
             }
-            Op::Attach { .. } => {
+            Op::Attach { resume, .. } => {
                 ensure!(v.running, "VM stopped");
+                if let Some(target) = resume {
+                    ensure!(
+                        target.vm == v.id && target.boot == v.boot_id,
+                        "original VM boot has ended"
+                    );
+                }
                 runtime::verify(&v)?;
-                let stream = runtime::stream(&v, &Guest::Attach)?;
+                let exec = resume.as_ref().and_then(|target| target.exec.clone());
+                let request = exec.clone().map_or(Guest::Attach, Guest::Resume);
+                // Consume only the acknowledgement. The next frame may already
+                // contain terminal output, which belongs to the relay.
+                let mut stream = BufReader::with_capacity(1, runtime::stream(&v, &request)?);
+                match recv(&mut stream)? {
+                    Frame::Attached(_) => (),
+                    Frame::Error(e) => bail!("{}", String::from_utf8_lossy(&e)),
+                    _ => bail!("expected workload attachment"),
+                }
                 drop(guard);
-                relay(session, stream, None)?;
-                return Ok(Reply::Done);
+                if exec.is_some() {
+                    relay(session, stream.into_inner(), Some(terminal(&v, exec)))?;
+                    return Ok(Reply::Done);
+                }
+                return self.run_session(v, Some(stream.into_inner()), session);
             }
             Op::Exec { command, tty, .. } => {
                 ensure!(v.running, "VM stopped");
@@ -777,9 +804,18 @@ impl Server {
                     tty: *tty,
                     init: false,
                 };
-                let stream = runtime::stream(&v, &Guest::Run(job))?;
+                let (request, handshake) = if *tty {
+                    let id = random(16)?;
+                    (
+                        Guest::Terminal(job, id.clone()),
+                        Some(terminal(&v, Some(id))),
+                    )
+                } else {
+                    (Guest::Run(job), None)
+                };
+                let stream = runtime::stream(&v, &request)?;
                 drop(guard);
-                relay(session, stream, None)?;
+                relay(session, stream, handshake)?;
                 return Ok(Reply::Done);
             }
             Op::Disk(DiskOp::Attach { donor, .. }) => self.transaction(|c| {
@@ -1028,7 +1064,12 @@ impl Server {
     }
     fn run_session(&self, v: Vm, stream: Option<UnixStream>, session: Session) -> Result<Reply> {
         if let Some(io) = stream {
-            let res = relay(session, io, Some(v.job.tty));
+            let frame = if v.job.tty {
+                terminal(&v, None)
+            } else {
+                Frame::Attached(false)
+            };
+            let res = relay(session, io, Some(frame));
             let _guard = self.lock(vec![v.id.clone()]);
             if let Some(mut live) = self.read(|c| Ok(c.instances.get(&v.id).cloned()))?
                 && live.running
@@ -1065,6 +1106,7 @@ impl Server {
     }
     fn start(&self, v: &mut Vm, state: Option<&Path>, detach: bool) -> Result<Option<UnixStream>> {
         let result = (|| {
+            v.boot_id = random(16)?;
             v.detached = detach;
             v.trash = false;
             runtime::boot(v, state, |v| {
@@ -1230,7 +1272,7 @@ pub fn serve(addresses: Vec<std::net::SocketAddr>) -> Result<()> {
     let mut changed = false;
     let mut identities = BTreeSet::new();
     for v in db.instances.values_mut().filter(|v| !v.frozen) {
-        if v.running && v.detached && !v.pending {
+        if v.running && (v.detached || v.job.tty) && !v.pending {
             match runtime::recover(v) {
                 Ok(()) if identities.insert(v.uid) => continue,
                 Ok(()) => eprintln!("pasiv: duplicate VMM identity for {}", v.id),

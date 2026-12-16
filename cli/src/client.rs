@@ -12,7 +12,60 @@ impl Drop for Terminal {
         let _ = termios::tcsetattr(io::stdin(), OptionalActions::Now, &self.0);
     }
 }
-fn interactive(mut r: BufReader<UnixStream>, tty: bool, detachable: bool) -> Result<i32> {
+fn reconnect(q: &Request, target: &TerminalSession) -> Result<BufReader<UnixStream>> {
+    let q = Request {
+        scope: q.scope.clone(),
+        token: q.token.clone(),
+        op: Op::Attach {
+            vm: target.vm.clone(),
+            resume: Some(target.clone()),
+        },
+    };
+    eprintln!("pasiv: terminal disconnected, reconnecting…\r");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let attempt = http::reconnect(&q, deadline).and_then(|mut stream| {
+            stream
+                .get_ref()
+                .set_read_timeout(Some(deadline.saturating_duration_since(Instant::now())))?;
+            ensure!(
+                matches!(recv(&mut stream)?, Frame::Terminal(session) if session == *target),
+                "unexpected terminal after reconnect"
+            );
+            stream.get_ref().set_read_timeout(None)?;
+            Ok(stream)
+        });
+        match attempt {
+            Ok(stream) => {
+                eprintln!("pasiv: terminal reconnected\r");
+                return Ok(stream);
+            }
+            Err(e)
+                if Instant::now() >= deadline
+                    || matches!(
+                        e.to_string().as_str(),
+                        "VM stopped"
+                            | "original VM boot has ended"
+                            | "exec terminal has ended"
+                            | "no running main workload"
+                            | "not found or access denied"
+                            | "invalid OIDC token"
+                    ) =>
+            {
+                return Err(e).context("could not reconnect to terminal");
+            }
+            Err(_) => thread::sleep(Duration::from_millis(250)),
+        }
+    }
+}
+
+fn interactive(
+    mut r: BufReader<UnixStream>,
+    tty: bool,
+    detachable: bool,
+    q: &Request,
+    target: Option<TerminalSession>,
+) -> Result<i32> {
     signal_hook::flag::register(libc::SIGINT, &INTERRUPT)?;
     signal_hook::flag::register(libc::SIGWINCH, &RESIZE)?;
     let _terminal = if (tty || detachable) && io::stdin().is_terminal() {
@@ -34,6 +87,7 @@ fn interactive(mut r: BufReader<UnixStream>, tty: bool, detachable: bool) -> Res
     };
     let w = ArcWriter::new(Mutex::new(r.get_ref().try_clone()?));
     let input = w.clone();
+    let resumable = target.is_some();
     thread::spawn(move || {
         let mut b = [0; 8192];
         let mut prefix = false;
@@ -62,7 +116,7 @@ fn interactive(mut r: BufReader<UnixStream>, tty: bool, detachable: bool) -> Res
                 data.push(16);
             }
             let w = input.lock().unwrap();
-            if !data.is_empty() && send(&*w, &Frame::Data(data)).is_err() {
+            if !data.is_empty() && send(&*w, &Frame::Data(data)).is_err() && !resumable {
                 break;
             }
             if detach || eof {
@@ -71,6 +125,7 @@ fn interactive(mut r: BufReader<UnixStream>, tty: bool, detachable: bool) -> Res
             }
         }
     });
+    let writer = w.clone();
     thread::spawn(move || {
         loop {
             if INTERRUPT.swap(false, Ordering::Relaxed) {
@@ -86,11 +141,22 @@ fn interactive(mut r: BufReader<UnixStream>, tty: bool, detachable: bool) -> Res
         }
     });
     loop {
-        ensure!(
-            !r.fill_buf()?.is_empty(),
-            "guest session ended before reporting an exit status"
-        );
-        match recv(&mut r)? {
+        let frame = match recv(&mut r) {
+            Ok(frame) => frame,
+            Err(e) => {
+                let Some(target) = &target else {
+                    return Err(e).context("guest session ended before reporting an exit status");
+                };
+                // Pause the single stdin reader while replacing the connection.
+                // Never replay previously sent input or repeat run/exec.
+                let mut socket = writer.lock().unwrap();
+                r = reconnect(q, target)?;
+                *socket = r.get_ref().try_clone()?;
+                RESIZE.store(true, Ordering::Relaxed);
+                continue;
+            }
+        };
+        match frame {
             Frame::Data(d) => {
                 io::stdout().write_all(&d)?;
                 io::stdout().flush()?
@@ -167,18 +233,25 @@ pub fn request(mut q: Request) -> Result<()> {
     }
     if matches!(response, http::Reply::Stream(_)) && !matches!(q.op, Op::Export { .. }) {
         let mut stream = response.stream()?;
+        let mut target = None;
         let tty = match q.op {
-            Op::Run { .. } | Op::Attach { .. } => match recv(&mut stream)? {
-                Frame::Attached(tty) => tty,
-                Frame::Error(e) => bail!("{}", String::from_utf8_lossy(&e)),
-                _ => bail!("expected workload attachment"),
-            },
+            Op::Run { .. } | Op::Attach { .. } | Op::Exec { tty: true, .. } => {
+                match recv(&mut stream)? {
+                    Frame::Terminal(session) => {
+                        target = Some(session);
+                        true
+                    }
+                    Frame::Attached(tty) => tty,
+                    Frame::Error(e) => bail!("{}", String::from_utf8_lossy(&e)),
+                    _ => bail!("expected workload attachment"),
+                }
+            }
             Op::Exec { tty, .. } => tty,
             _ => false,
         };
         let detachable = matches!(q.op, Op::Run { .. } | Op::Attach { .. })
             && (tty || io::stdin().is_terminal());
-        std::process::exit(interactive(stream, tty, detachable)?);
+        std::process::exit(interactive(stream, tty, detachable, &q, target)?);
     }
     if let Op::Export { path, .. } = q.op {
         return export(&mut response.stream()?, &path)

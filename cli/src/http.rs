@@ -82,51 +82,60 @@ fn headers(map: &mut HeaderMap, q: &Request) -> Result<()> {
 }
 
 pub fn call(q: &Request) -> Result<Reply> {
+    RUNTIME.block_on(connect(q))
+}
+
+pub fn reconnect(q: &Request, deadline: Instant) -> Result<BufReader<UnixStream>> {
     RUNTIME.block_on(async {
-        if let Some(address) = host() {
-            let uri: Uri = address.parse()?;
-            let tls = uri.scheme_str() == Some("https");
-            let name = uri.host().unwrap().trim_matches(['[', ']']);
-            let port = uri.port_u16().unwrap_or(if tls { 443 } else { 80 });
-            let socket = tokio::net::TcpStream::connect((name, port))
-                .await
-                .with_context(|| format!("cannot connect to pasiv service at {address}"))?;
-            socket.set_nodelay(true)?;
-            if tls {
-                let mut roots = RootCertStore::empty();
-                roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
-                ensure!(!roots.is_empty(), "no trusted TLS certificates found");
-                // Use the workspace's ring provider to keep the static dependency set small.
-                #[allow(deprecated)]
-                let config = ClientConfig::builder_with_provider(
-                    tokio_rustls::rustls::crypto::ring::default_provider().into(),
-                )
-                .with_safe_default_protocol_versions()?
-                .with_root_certificates(roots)
-                .with_no_client_auth();
-                let stream = TlsConnector::from(Arc::new(config))
-                    .connect(ServerName::try_from(name.to_owned())?, socket)
-                    .await
-                    .context("Pasiv TLS handshake failed")?;
-                exchange(stream, q, &uri).await
-            } else {
-                exchange(socket, q, &uri).await
-            }
-        } else {
-            let endpoint = if q.token.is_some() || matches!(q.op, Op::Login) {
-                "api"
-            } else {
-                "local"
-            };
-            let path = sockets().join(endpoint);
-            let socket = tokio::net::UnixStream::connect(&path)
-                .await
-                .with_context(|| {
-                    format!("cannot connect to pasiv service at {}", path.display())
-                })?;
-            exchange(socket, q, &Uri::from_static("http://localhost")).await
-        }
+        tokio::time::timeout_at(deadline.into(), connect(q))
+            .await
+            .context("broker did not respond before reconnect deadline")??
+            .stream()
     })
+}
+
+async fn connect(q: &Request) -> Result<Reply> {
+    if let Some(address) = host() {
+        let uri: Uri = address.parse()?;
+        let tls = uri.scheme_str() == Some("https");
+        let name = uri.host().unwrap().trim_matches(['[', ']']);
+        let port = uri.port_u16().unwrap_or(if tls { 443 } else { 80 });
+        let socket = tokio::net::TcpStream::connect((name, port))
+            .await
+            .with_context(|| format!("cannot connect to pasiv service at {address}"))?;
+        socket.set_nodelay(true)?;
+        if tls {
+            let mut roots = RootCertStore::empty();
+            roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
+            ensure!(!roots.is_empty(), "no trusted TLS certificates found");
+            // Use the workspace's ring provider to keep the static dependency set small.
+            #[allow(deprecated)]
+            let config = ClientConfig::builder_with_provider(
+                tokio_rustls::rustls::crypto::ring::default_provider().into(),
+            )
+            .with_safe_default_protocol_versions()?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+            let stream = TlsConnector::from(Arc::new(config))
+                .connect(ServerName::try_from(name.to_owned())?, socket)
+                .await
+                .context("Pasiv TLS handshake failed")?;
+            exchange(stream, q, &uri).await
+        } else {
+            exchange(socket, q, &uri).await
+        }
+    } else {
+        let endpoint = if q.token.is_some() || matches!(q.op, Op::Login) {
+            "api"
+        } else {
+            "local"
+        };
+        let path = sockets().join(endpoint);
+        let socket = tokio::net::UnixStream::connect(&path)
+            .await
+            .with_context(|| format!("cannot connect to pasiv service at {}", path.display()))?;
+        exchange(socket, q, &Uri::from_static("http://localhost")).await
+    }
 }
 
 async fn exchange<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(

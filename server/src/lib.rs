@@ -254,7 +254,12 @@ pub enum Op {
         listen: Option<std::net::SocketAddr>,
     },
     /// Connect to the main workload (Ctrl-P Ctrl-Q to detach)
-    Attach { vm: String },
+    Attach {
+        vm: String,
+        #[arg(skip)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resume: Option<TerminalSession>,
+    },
     /// Execute a command over vsock
     Exec {
         vm: String,

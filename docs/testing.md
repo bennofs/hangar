@@ -32,6 +32,8 @@ The harness runs OCI, systemd and UEFI checks concurrently against one broker. E
 
 ## Separate integration checks
 
+Run `sudo bash tests/restart.sh "$package/bin/pasiv" /mnt/reflinks` to check private error handling and attached TTY recovery after a broker crash and a normal restart. This uses a blank initrd VM without image fixtures.
+
 Run `sudo bash tests/oidc.sh "$package/bin/pasiv" /mnt/reflinks` with Python 3 and OpenSSL installed for the local OIDC tests. The harness checks Unix sockets, systemd-style TCP descriptor passing, direct TCP binding, host selection and per-destination logins.
 
 Run `sudo bash tests/https.sh "$package/bin/pasiv" /mnt/reflinks` with nginx, Python 3, OpenSSL and curl. This activates the broker through a transient systemd socket, terminates TLS in a temporary nginx instance, checks certificate verification, and exercises REST operations, exec, TCP and UDP tunnels, and sparse disk export through the proxy.

@@ -21,7 +21,10 @@ use std::{
         },
     },
     process::{Command, Stdio},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     thread,
     time::Duration,
 };
@@ -185,6 +188,7 @@ struct Client {
 }
 #[derive(Default)]
 struct Console {
+    generation: AtomicU64,
     client: Mutex<Option<Client>>,
 }
 impl Console {
@@ -192,6 +196,7 @@ impl Console {
         let mut slot = self.client.lock().unwrap();
         ensure!(slot.is_none(), "workload already attached");
         let (tx, rx) = std::sync::mpsc::sync_channel(64);
+        self.generation.fetch_add(1, Ordering::Relaxed);
         *slot = Some(Client { socket, tx });
         Ok(rx)
     }
@@ -281,11 +286,16 @@ fn command(args: &[String], tty: bool, defaults: &Defaults) -> Result<Command> {
     Ok(cmd)
 }
 struct Workload {
+    terminal: Option<String>,
     pid: Pid,
     tty: bool,
     input: Mutex<Option<File>>,
     console: Arc<Console>,
 }
+// A separate exec terminal can outlive its vsock connection briefly. Only
+// the original session can reclaim it, never an unrelated main attachment.
+static TERMINALS: Mutex<std::collections::BTreeMap<String, Arc<Workload>>> =
+    Mutex::new(std::collections::BTreeMap::new());
 static MAIN: Mutex<Option<Arc<Workload>>> = Mutex::new(None);
 
 fn read_input(job: &Workload, mut r: BufReader<UnixStream>, persistent: bool) -> bool {
@@ -344,12 +354,31 @@ fn attach(
 ) -> Result<Frame> {
     let console = job.console.clone();
     let peer = socket.clone();
+    let generation = console.generation.load(Ordering::Relaxed);
     thread::spawn(move || {
         let detach = read_input(&job, r, true);
         if let Some(client) = job.console.disconnect(&peer)
             && detach
         {
             let _ = client.tx.send(Frame::Detached);
+        }
+        // The output pump may already have removed the subscriber. Always
+        // expire unclaimed exec terminals, including after a stalled writer.
+        if let Some(id) = job.terminal.clone() {
+            drop(peer);
+            drop(job);
+            if !TERMINALS.lock().unwrap().contains_key(&id) {
+                return;
+            }
+            thread::sleep(Duration::from_secs(60));
+            let mut sessions = TERMINALS.lock().unwrap();
+            if let Some(job) = sessions.get(&id)
+                && job.console.generation.load(Ordering::Relaxed) == generation
+                && job.console.client.lock().unwrap().is_none()
+            {
+                let _ = process::kill_process_group(job.pid, Signal::HUP);
+                sessions.remove(&id);
+            }
         }
     });
     let result = (|| {
@@ -373,6 +402,7 @@ fn launch(
     defaults: &Defaults,
     mut connection: Option<(BufReader<UnixStream>, UnixStream)>,
     persistent: bool,
+    terminal: Option<String>,
 ) -> Result<Frame> {
     let console = Arc::new(Console::default());
     let mut subscription = None;
@@ -431,6 +461,7 @@ fn launch(
         File::from(std::os::fd::OwnedFd::from(child.stdin.take().unwrap()))
     });
     let job = Arc::new(Workload {
+        terminal: terminal.clone(),
         pid,
         tty,
         input: Mutex::new(input),
@@ -453,10 +484,18 @@ fn launch(
         });
         return Ok(Frame::Exit(wait()?));
     }
-    *MAIN.lock().unwrap() = Some(job.clone());
+    if let Some(id) = &terminal {
+        TERMINALS.lock().unwrap().insert(id.clone(), job.clone());
+    } else {
+        *MAIN.lock().unwrap() = Some(job.clone());
+    }
     thread::spawn(move || {
         let code = wait().unwrap_or(127);
-        MAIN.lock().unwrap().take();
+        if let Some(id) = terminal {
+            TERMINALS.lock().unwrap().remove(&id);
+        } else {
+            MAIN.lock().unwrap().take();
+        }
         let client = console.client.lock().unwrap().take();
         if let Some(client) = client {
             let _ = client.tx.send(if shell {
@@ -496,14 +535,32 @@ fn serve(s: UnixStream, defaults: &Defaults) -> Result<()> {
             }
             Frame::Exit(0)
         }
-        Guest::Run(job) => launch(job, defaults, Some((r, s.try_clone()?)), false)?,
-        Guest::Foreground(job) => launch(job, defaults, Some((r, s.try_clone()?)), true)?,
-        Guest::Attach => {
-            let main = MAIN.lock().unwrap();
-            let job = main.clone().context("no running main workload")?;
+        Guest::Run(job) => launch(job, defaults, Some((r, s.try_clone()?)), false, None)?,
+        Guest::Foreground(job) => launch(job, defaults, Some((r, s.try_clone()?)), true, None)?,
+        Guest::Terminal(job, id) => {
+            launch(job, defaults, Some((r, s.try_clone()?)), true, Some(id))?
+        }
+        request @ (Guest::Attach | Guest::Resume(_)) => {
             let socket = Arc::new(s.try_clone()?);
-            let rx = job.console.subscribe(socket.clone())?;
-            drop(main);
+            let subscribe = |job: &Arc<Workload>| -> Result<_> {
+                Ok((job.clone(), job.console.subscribe(socket.clone())?))
+            };
+            let (job, rx) = if let Guest::Resume(id) = request {
+                subscribe(
+                    TERMINALS
+                        .lock()
+                        .unwrap()
+                        .get(&id)
+                        .context("exec terminal has ended")?,
+                )?
+            } else {
+                subscribe(
+                    MAIN.lock()
+                        .unwrap()
+                        .as_ref()
+                        .context("no running main workload")?,
+                )?
+            };
             if let Err(e) = send(&s, &Frame::Attached(job.tty)) {
                 job.console.disconnect(&socket);
                 return Err(e);
@@ -522,7 +579,7 @@ fn serve(s: UnixStream, defaults: &Defaults) -> Result<()> {
             if job.args.is_empty() && defaults.args.is_empty() {
                 return send(&s, &Frame::Exit(0));
             }
-            launch(job, defaults, None, true)?
+            launch(job, defaults, None, true, None)?
         }
         Guest::Systemd => {
             ensure!(

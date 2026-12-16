@@ -110,6 +110,8 @@ struct Vm {
     pending: bool,
     detached: bool,
     #[serde(default)]
+    boot_id: String,
+    #[serde(default)]
     trash: bool,
     running: bool,
     #[serde(skip)]

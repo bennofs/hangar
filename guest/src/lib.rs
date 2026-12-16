@@ -23,6 +23,8 @@ pub const DEFAULT_PATH: &str = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/u
 #[derive(Serialize, Deserialize)]
 pub enum Guest {
     Run(Job),
+    Terminal(Job, String),
+    Resume(String),
     Launch(Job),
     Foreground(Job),
     Attach,
@@ -34,6 +36,13 @@ pub enum Guest {
     Metrics,
     Systemd,
 }
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
+pub struct TerminalSession {
+    pub vm: String,
+    pub boot: String,
+    pub exec: Option<String>,
+}
+
 #[derive(Serialize, Deserialize)]
 pub enum Frame {
     /// Exactly this many binary stdin bytes follow the frame header.
@@ -42,6 +51,7 @@ pub enum Frame {
     Error(Vec<u8>),
     Eof,
     Attached(bool),
+    Terminal(TerminalSession),
     Detach,
     Detached,
     Interrupt,
