@@ -1,0 +1,301 @@
+//! Process supervision and bounded nonblocking Ethernet framing. In passt
+//! mode a fresh child acknowledges initialization over a private pipe.
+mod app;
+mod audit;
+mod engine;
+mod policy;
+mod stack;
+mod tls;
+#[cfg(target_os = "linux")]
+mod vhost;
+mod wire;
+use anyhow::{Context, Result, ensure};
+use engine::Engine;
+use nix::{
+    errno::Errno,
+    fcntl::{FcntlArg, OFlag, fcntl},
+    sys::socket::{self, SockType, UnixAddr},
+    unistd,
+};
+use policy::{Config, Policy};
+use std::{
+    env, fs,
+    io::{Read, Write},
+    path::PathBuf,
+    process::{Command, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+fn random_u64() -> Result<u64> {
+    let mut data = [0; 8];
+    getrandom::getrandom(&mut data).map_err(|e| anyhow::anyhow!("{e}"))?;
+    Ok(u64::from_ne_bytes(data))
+}
+
+fn nonblock(fd: i32) -> Result<()> {
+    let flags = fcntl(fd, FcntlArg::F_GETFL)?;
+    fcntl(
+        fd,
+        FcntlArg::F_SETFL(OFlag::from_bits_truncate(flags) | OFlag::O_NONBLOCK),
+    )?;
+    Ok(())
+}
+struct Link {
+    fd: i32,
+    stream: bool,
+    rx: Vec<u8>,
+    tx: Vec<u8>,
+    pos: usize,
+}
+impl Link {
+    fn pump(&mut self, e: &mut Engine, buf: &mut [u8]) -> Result<bool> {
+        for _ in 0..e.cfg.limits.queue {
+            match unistd::read(self.fd, buf) {
+                Ok(0) => return Ok(false),
+                Err(Errno::EAGAIN | Errno::EINTR) => break,
+                Err(Errno::ECONNRESET) => return Ok(false),
+                Err(x) => return Err(x.into()),
+                Ok(n) => {
+                    if self.stream {
+                        self.rx.extend(&buf[..n]);
+                        let mut off = 0;
+                        while self.rx.len() - off >= 4 {
+                            let len =
+                                u32::from_be_bytes(self.rx[off..off + 4].try_into()?) as usize;
+                            ensure!((14..=65589).contains(&len), "invalid Ethernet frame length");
+                            if self.rx.len() - off < 4 + len {
+                                break;
+                            }
+                            let _ = e.frame(&self.rx[off + 4..off + 4 + len]);
+                            off += 4 + len;
+                        }
+                        self.rx.drain(..off);
+                    } else {
+                        let _ = e.frame(&buf[..n]);
+                    }
+                }
+            }
+        }
+        e.tick(buf);
+        for _ in 0..e.cfg.limits.queue {
+            if self.tx.is_empty() {
+                let Some(b) = e.out.pop_front() else { break };
+                if self.stream {
+                    self.tx.extend((b.len() as u32).to_be_bytes())
+                }
+                self.tx.extend(b)
+            }
+            match unistd::write(self.fd, &self.tx[self.pos..]) {
+                Ok(0) | Err(Errno::EPIPE | Errno::ECONNRESET) => return Ok(false),
+                Ok(n) => {
+                    self.pos += n;
+                    if self.pos == self.tx.len() {
+                        self.tx.clear();
+                        self.pos = 0
+                    } else {
+                        ensure!(self.stream, "short Ethernet write")
+                    }
+                }
+                Err(Errno::EAGAIN | Errno::EINTR) => break,
+                Err(x) => return Err(x.into()),
+            }
+        }
+        Ok(true)
+    }
+}
+fn main() -> Result<()> {
+    let args: Vec<_> = env::args().skip(1).collect();
+    let value = |key: &str| args.windows(2).find(|a| a[0] == key).map(|p| p[1].as_str());
+    let flag = |key: &str| args.iter().any(|a| a == key);
+    if flag("--version") {
+        println!("passt 2026_12_16 (relai {})", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+    match args.first().map(String::as_str) {
+        Some("check") => {
+            Config::parse(&fs::read_to_string(args.get(1).context("config path")?)?)?;
+            return Ok(());
+        }
+        Some("logs" | "pcap") => {
+            return audit::export(
+                args.get(1).context("log directory")?,
+                args[0] == "pcap",
+                value("--filter").unwrap_or(""),
+                flag("--follow"),
+            );
+        }
+        None | Some("--help" | "-h") => {
+            println!(
+                "relai check FILE\nrelai run --config FILE (--fd STREAM | --ethernet-fd RAW | --vhost-user PATH) [--ready-fd FD]\nrelai logs DIR [--filter TEXT] [--follow]\nrelai pcap DIR [--follow]"
+            );
+            return Ok(());
+        }
+        _ => (),
+    }
+    let passt = flag("--one-off") && flag("--ipv4-only");
+    let stream = flag("--fd");
+    let vhost = value("--vhost-user");
+    ensure!(
+        [stream, flag("--ethernet-fd"), vhost.is_some()]
+            .into_iter()
+            .filter(|v| *v)
+            .count()
+            == 1,
+        "select exactly one Ethernet ingress"
+    );
+    let fd: i32 = if vhost.is_some() {
+        -1
+    } else {
+        value(if stream { "--fd" } else { "--ethernet-fd" })
+            .context("missing Ethernet fd")?
+            .parse()?
+    };
+    let path = value("--config")
+        .map(PathBuf::from)
+        .unwrap_or(env::current_exe()?.with_extension("toml"));
+    if passt && !flag("--foreground") {
+        let mut child = Command::new(env::current_exe()?)
+            .args(&args)
+            .arg("--foreground")
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let mut b = [0];
+        child
+            .stdout
+            .take()
+            .unwrap()
+            .read_exact(&mut b)
+            .context("daemon failed before readiness")?;
+        ensure!(b == [1], "daemon not ready");
+        return Ok(());
+    }
+    let mut text =
+        fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+    let c = Config::parse(&text)?;
+    if passt {
+        ensure!(
+            c.prefix().is_none() && c.inbound.is_empty() && c.routes.is_empty(),
+            "passt is outbound IPv4 only"
+        );
+        for (key, expected) in [
+            ("--address", c.v4().to_string()),
+            ("--gateway", c.gw().to_string()),
+            ("--netmask", "24".into()),
+            ("--mac-addr", "02:02:02:02:02:03".into()),
+            ("--tcp-ports", "none".into()),
+            ("--udp-ports", "none".into()),
+        ] {
+            if let Some(v) = value(key) {
+                ensure!(v == expected, "unsupported {key} {v}")
+            }
+        }
+    }
+    if stream {
+        ensure!(
+            socket::getsockopt(fd, socket::sockopt::SockType)? == SockType::Stream,
+            "expected stream"
+        );
+        socket::getpeername::<UnixAddr>(fd)?;
+    }
+    if fd >= 0 {
+        nonblock(fd)?
+    } else {
+        ensure!(
+            vhost.is_some() && cfg!(target_os = "linux"),
+            "invalid ingress"
+        )
+    }
+    for p in c
+        .inbound
+        .iter()
+        .copied()
+        .chain(c.routes.values().map(|r| r.fd))
+    {
+        ensure!(
+            p != fd && socket::getsockopt(p, socket::sockopt::SockType)? == SockType::Datagram,
+            "invalid packet fd"
+        );
+        socket::getpeername::<UnixAddr>(p)?;
+    }
+    let audit = audit::Journal::open(c.log.clone())?;
+    let mut e = Engine::new(c, audit.clone(), passt);
+    #[cfg(target_os = "linux")]
+    let mut backend = vhost
+        .map(|p| vhost::Backend::open(p.as_ref()))
+        .transpose()?;
+    let mut link = Link {
+        fd,
+        stream,
+        rx: vec![],
+        tx: vec![],
+        pos: 0,
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    for sig in [signal_hook::consts::SIGTERM, signal_hook::consts::SIGINT] {
+        signal_hook::flag::register(sig, stop.clone())?;
+    }
+    let s = stop.clone();
+    let policy = e.policy.clone();
+    thread::Builder::new().spawn(move || {
+        while !s.load(Ordering::Relaxed) {
+            Policy::expire(&policy);
+            thread::sleep(Duration::from_millis(250))
+        }
+    })?;
+    if let Some(f) = value("--ready-fd") {
+        ensure!(unistd::write(f.parse()?, b"1")? == 1, "readiness failed")
+    }
+    if passt {
+        std::io::stdout().write_all(&[1])?;
+        std::io::stdout().flush()?
+    } else {
+        eprintln!("ready")
+    }
+    let mut buf = vec![0; 65590];
+    let mut last = Instant::now();
+    let result = (|| -> Result<()> {
+        while !stop.load(Ordering::Relaxed) {
+            #[cfg(target_os = "linux")]
+            let connected = if let Some(v) = &mut backend {
+                v.pump(&mut e, &mut buf)?
+            } else {
+                link.pump(&mut e, &mut buf)?
+            };
+            #[cfg(not(target_os = "linux"))]
+            let connected = link.pump(&mut e, &mut buf)?;
+            if !connected {
+                break;
+            }
+            if last.elapsed() >= Duration::from_millis(200) {
+                last = Instant::now();
+                match fs::read_to_string(&path) {
+                    Ok(new) if new != text => {
+                        text = new;
+                        let mut s = e.policy.lock().unwrap();
+                        match Config::parse(&text).and_then(|c| s.reload(c)) {
+                            Ok(()) => e.cfg = s.cfg.clone(),
+                            Err(err) => eprintln!("reload rejected: {err:#}"),
+                        }
+                    }
+                    Err(err) => eprintln!("reload failed: {err}"),
+                    _ => (),
+                }
+                let mut journal = audit.lock().unwrap();
+                journal.flush(false)?;
+                journal.retry()?;
+            }
+            thread::sleep(Duration::from_millis(1))
+        }
+        Ok(())
+    })();
+    stop.store(true, Ordering::Relaxed);
+    e.shutdown()?;
+    result
+}
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,79 @@
+# relai check relai.example.toml
+# relai run --config relai.example.toml --ethernet-fd 3
+# Supply exactly one connected Ethernet link. Use --fd 3 for a Unix stream
+# with a four-byte big-endian size before each frame, --ethernet-fd 3 for
+# TAP or raw frame datagrams, or --vhost-user PATH for a Linux backend.
+# --ready-fd N writes ASCII 1 on startup. SIGTERM and SIGINT request shutdown.
+#
+# For rootless runsc, install this configuration beside the executable with
+# the executable's extension replaced by .toml. Use an absolute log path,
+# omit inbound, routes and IPv6, and keep the default IPv4 settings.
+# runsc --rootless --network=sandbox --passt-binary=/absolute/path/relai run ID
+
+ipv4 = "10.0.2.15"
+gateway = "10.0.2.2"
+# ipv6 = "fd42:feed::/64"
+# inbound = [4]
+# ca_cert = "/private/relai/ca.pem"
+# ca_key = "/private/relai/ca-key.pem"
+
+# All packet descriptors must be separate, connected Unix datagram sockets.
+# To send a rule through this route, put route = "vpn" in that rule.
+# [routes.vpn]
+# fd = 5
+# mtu = 1500
+
+[limits]
+flows = 512
+queue = 128
+idle_secs = 120
+handshake_secs = 10
+handshakes = 64
+buffer = 65536
+dns = 4096
+bodies = 16
+body_bytes = 1048576
+
+[log]
+directory = "relai-logs"
+full = false
+budget = 1073741824
+retention_secs = 300
+records = 1024
+
+# Keys are lowercase names. An empty array delegates to the host resolver.
+# A nonempty array supplies local answers. Neither grants a connection.
+[dns]
+"mirror.test" = ["192.0.2.10", "2001:db8::10"]
+# "lookup.example" = []
+
+# No outbound rule is enabled in this example. Uncomment only what you need.
+# [[rules]]
+# protocol = "udp"
+# host = "192.0.2.10"
+# port = 123
+
+# [[rules]]
+# protocol = "icmp"
+# host = "192.0.2.10"
+
+# [[rules]]
+# protocol = "tls"
+# host = "mirror.test"
+# port = 443
+# intercept = false
+
+# [[rules]]
+# protocol = "tcp"
+# host = "mirror.test"
+# port = 9418
+
+# TLS interception and HTTPS FETCH both require the CA files above.
+# [[fetch]]
+# rule = "GET https://mirror.test/packages/:release/*"
+
+# [[fetch]]
+# rule = "POST https://mirror.test/lookup? json"
+
+# [[fetch]]
+# rule = "GITCLONE https://mirror.test/org/:repo"
