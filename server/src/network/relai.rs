@@ -49,6 +49,20 @@ pub fn serve(slot: u32, ip: PathBuf, relai: PathBuf) -> Result<()> {
         ]))?;
     }
 
+    // DynamicUser may assign a different UID on each start. The broker
+    // owns the mount points. Never follow links in worker-written stores.
+    let uid = rustix::process::getuid().as_raw();
+    for dir in ["relai-logs", "relai-pcap"] {
+        std::os::unix::fs::chown(dir, Some(uid), Some(uid))?;
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            ensure!(entry.file_type()?.is_file(), "invalid Relai segment");
+            if entry.metadata()?.uid() != uid {
+                std::os::unix::fs::lchown(entry.path(), Some(uid), Some(uid))?;
+            }
+        }
+    }
+
     // This worker is single-threaded. Clearing permitted and inheritable
     // capabilities also clears the ambient grant before spawning Relai.
     set_capabilities(

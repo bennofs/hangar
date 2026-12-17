@@ -391,12 +391,23 @@ check_relai_settings() (
   pasiv relai set "$vm" /dev/null >/dev/null
   reset_settings() { pasiv relai usage "$vm" | jq -e '(.pcap.enabled | not) and .pcap.used_bytes > 0 and .log.budget == 8388608' >/dev/null; }
   eventually reset_settings
+  pasiv relai pcap "$vm" > "$tmp/sealed.pcap"
+  test -s "$tmp/sealed.pcap"
   test "$pid" = "$(systemctl show -p MainPID --value "$service")"
   pasiv kill "$vm"
   wait "$logs" "$capture"
   pasiv relai get "$vm" | jq -e '.settings == ""' >/dev/null
   pasiv relai get "$vm" --raw | cmp - /dev/null
   deny pasiv relai usage "$vm"
+
+  expect "Relai retains logs and packets across a restart with capture disabled"
+  # Exercise a change of dynamic service UID even if systemd reuses it.
+  chown -R root:root "$PASIV_ROOT/$id"/relai-{logs,pcap}
+  pasiv run "$vm" -d --no-create
+  pasiv relai logs "$vm" | grep 192.0.2.123 >/dev/null
+  pasiv relai pcap "$vm" | cmp - "$tmp/sealed.pcap"
+  reset_settings
+  pasiv kill "$vm"
   pasiv relai set "$vm" "$tmp/settings" >/dev/null
   pasiv relai get "$vm" | jq -e '.effective.pcap.enabled' >/dev/null
   pasiv rm "$vm"

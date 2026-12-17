@@ -563,6 +563,17 @@ impl Link {
             // atomic replacements and later enable the layer without restarting.
             let scope = scope_dir(&v.scope);
             fs::create_dir_all(&scope)?;
+            // Bind only the audit stores writable. Policy and credentials stay
+            // read-only, and systemd still removes the socket on shutdown.
+            let logs = v.dir().join("relai-logs");
+            let captures = v.dir().join("relai-pcap");
+            for path in [&logs, &captures] {
+                use std::os::unix::fs::DirBuilderExt;
+                fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(path)?;
+            }
             fs::write(dir.join("resolv.conf"), "nameserver 1.1.1.1\n")?;
             start_unit(Command::new("systemd-run").args([
             "--collect",
@@ -579,14 +590,20 @@ impl Link {
             &format!("--property=LoadCredential=ca.crt:{}/ca/ca.crt", root().display()),
             &format!("--property=LoadCredential=ca.key:{}/ca/ca.key", root().display()),
             &format!("--setenv=SSL_CERT_FILE={}", env::var("PASIV_RELAI_ROOTS")?),
+            &format!(
+                "--property=BindPaths={0}:/run/pasiv-relai-{ns}/relai-logs {1}:/run/pasiv-relai-{ns}/relai-pcap",
+                logs.display(),
+                captures.display()
+            ),
             &format!("--property=RuntimeDirectory=pasiv-relai-{ns}"),
+            "--property=RuntimeDirectoryMode=0700",
             &format!("--property=WorkingDirectory=/run/pasiv-relai-{ns}"),
             "--property=DynamicUser=yes",
             "--property=NoNewPrivileges=yes",
             "--property=ProtectHome=yes",
             "--property=Restart=on-failure",
-            "--property=CapabilityBoundingSet=CAP_NET_ADMIN",
-            "--property=AmbientCapabilities=CAP_NET_ADMIN",
+            "--property=CapabilityBoundingSet=CAP_NET_ADMIN CAP_CHOWN",
+            "--property=AmbientCapabilities=CAP_NET_ADMIN CAP_CHOWN",
             "--property=TimeoutStartSec=10",
             env::current_exe()?.to_str().context("invalid pasivd path")?,
             "relai",

@@ -245,10 +245,12 @@ the next reservation. If retention prevents reclaiming enough space, Relai
 pauses forwarding until space is available. The default minimum retention
 is five minutes for each output.
 
-Logs and captures are local to the running Relai service. Disabling capture
-keeps earlier segments readable. Stopping the VM or switching both layers
-online removes the runtime directory. Export data before stopping the
-service. Following logs flushes pending records more often, which can
+Pasiv stores logs and captures with the VM. They survive restarts and
+switches to direct networking. Read them while Relai is running, even if
+capture is now disabled. Retained segments count toward the same storage
+budgets across restarts. Removing the VM deletes both outputs.
+
+Following logs flushes pending records more often, which can
 increase storage use. Capture files can include TLS secrets.
 
 
