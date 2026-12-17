@@ -1,0 +1,21 @@
+[package]
+name = "siev-authlet"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+serde = {version="1",features=["derive"]}
+serde_cbor = "0.11"
+serde_bytes = "0.11"
+
+[[example]]
+name = "namespace"
+crate-type = ["cdylib"]
+
+[[example]]
+name = "count"
+crate-type = ["cdylib"]
+
+[[example]]
+name = "proxy"
+crate-type = ["cdylib"]
