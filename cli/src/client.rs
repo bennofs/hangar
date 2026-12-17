@@ -274,9 +274,15 @@ fn list(mut result: Value, filter: Option<String>, json: bool) -> Result<()> {
         Some(_) => rows.retain(|r| r["kind"] != "scope"),
         None => {}
     }
-    fn sort_key(row: &Value) -> (bool, &str, &str) {
+    fn sort_key(row: &Value) -> (u8, &str, &str) {
+        let rank = match row["kind"].as_str() {
+            Some("scope") => 0,
+            Some("image") => 1,
+            Some("vm") => 2,
+            _ => 3,
+        };
         (
-            row["kind"] == "image",
+            rank,
             row["name"].as_str().unwrap_or_default(),
             row["id"].as_str().unwrap_or_default(),
         )

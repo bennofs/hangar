@@ -285,6 +285,7 @@ EOF
   deny pasiv cp stopped --from debug --memory
   pasiv cp image/blank --from vm/debug
   pasiv ls | grep -E '^image/blank +frozen'
+  test "$(pasiv ls | awk -F/ 'NR > 1 {print $1}' | uniq)" = $'scope\nimage\nvm'
   pasiv ls vm | grep -E '^vm/debug +stopped'
   pasiv ls --json | jq -e 'any(.[]; .name == "debug" and .kind == "vm") and
                        any(.[]; .name == "blank" and .state == "frozen")' >/dev/null
