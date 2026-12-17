@@ -426,6 +426,18 @@ pub fn create(c: &mut Connection, r: &Request, source: Option<&Pod>) -> Result<V
         }
         checkpoint!("storage.ready");
     }
+    // Capture every disk, TPM and VM before letting any source run again.
+    // The destination stays private until all RAM files have been synced.
+    if let Some(s) = source
+        && s.state == "running"
+    {
+        for from in &s.vms {
+            runtime::ensure_running(from)?;
+        }
+        for v in p.vms.iter().filter(|v| v.saved) {
+            runtime::finish_snapshot(&s.vms[v.index], &v.dir())?;
+        }
+    }
     // Allocate addresses only at publication. Failed copies consume none,
     // and slow snapshots never hold the catalog write lock.
     publish(c, &mut p, None)?;

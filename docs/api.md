@@ -173,6 +173,12 @@ transfer ownership to another pod. Omitting `owner` preserves it.
   capture or when the supervisor disconnects. Pasiv accepts partial
   reclamation after two seconds without progress or 30 seconds of waiting.
   Live sources and restored guests request their full allocation again.
+- Once every VM has been captured, live copies resume the source pod.
+  For both hypervisors Pasiv then scans staged RAM in 1 MiB chunks and
+  punches holes in zero-filled pages. The copy becomes visible only after
+  Pasiv syncs the saved files. Suspended pods stay paused during this work.
+  Allow space for the uncompressed snapshot while the VMM writes it.
+  Filesystems such as XFS may flush dirty pages before reclaiming the space.
   Backend snapshot limitations apply, including compatibility across upgrades.
   Applications must handle duplicated in-memory state and broken connections.
 

@@ -218,13 +218,17 @@ impl Pod {
             if suspend {
                 for v in &self.vms {
                     runtime::snapshot(v, &v.dir(), true)?;
+                    runtime::finish_snapshot(v, &v.dir())?;
                 }
                 Ok(Value::Null)
             } else {
                 create(&mut db()?, r, Some(self))
             }
         })();
-        if suspend && result.is_ok() {
+        if result.is_ok() {
+            if !suspend {
+                return result;
+            }
             self.state("suspending")?;
             self.cleanup()?;
             for v in &mut self.vms {

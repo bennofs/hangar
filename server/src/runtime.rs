@@ -1,6 +1,7 @@
 //! Operations on a single locked VM. All host paths are derived from broker IDs.
 use super::*;
 pub mod memory;
+mod sparse;
 mod tpm;
 use std::io::BufRead;
 use std::os::{
@@ -13,8 +14,11 @@ pub fn clone_file(src: &Path, dst: &Path, mode: u32) -> Result<()> {
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(src)?;
     ensure!(input.metadata()?.is_file(), "expected regular file");
+    clone_open(&input, dst, mode)
+}
+fn clone_open(input: &File, dst: &Path, mode: u32) -> Result<()> {
     let output = File::create_new(dst)?;
-    rustix::fs::ioctl_ficlone(&output, &input)
+    rustix::fs::ioctl_ficlone(&output, input)
         .context("cloning disk or snapshot (store requires reflink support)")?;
     output.set_permissions(fs::Permissions::from_mode(mode))?;
     output.sync_all()?;
@@ -706,7 +710,7 @@ pub fn snapshot(v: &Vm, dest: &Path, memory: bool) -> Result<()> {
                 v,
                 "PUT",
                 "/snapshot/create",
-                json!({"snapshot_type":"Full","snapshot_path":"/save/vm","mem_file_path":"/save/ram"}),
+                json!({"snapshot_type":"Full","sync_snapshot_files":false,"snapshot_path":"/save/vm","mem_file_path":"/save/ram"}),
             )?;
         } else {
             api(
@@ -717,17 +721,48 @@ pub fn snapshot(v: &Vm, dest: &Path, memory: bool) -> Result<()> {
             )?;
         }
         checkpoint!("snapshot.memory");
-        let state = dest.join("state");
-        if state.exists() {
-            fs::remove_dir_all(&state)?;
-        }
-        fs::create_dir(&state)?;
-        for p in fs::read_dir(&save)? {
-            let p = p?;
-            clone_file(&p.path(), &state.join(p.file_name()), 0o444)?;
-            fs::remove_file(p.path())?;
-        }
-        fs::set_permissions(state, fs::Permissions::from_mode(0o555))?;
     }
+    Ok(())
+}
+
+// The VMM has finished writing. Live copies can resume before this step.
+pub fn finish_snapshot(v: &Vm, dest: &Path) -> Result<()> {
+    let save = v.dir().join("jail/save");
+    let state = dest.join("state");
+    if state.exists() {
+        fs::remove_dir_all(&state)?;
+    }
+    fs::create_dir(&state)?;
+    let ram = match v.machine.backend {
+        Backend::Firecracker => "ram",
+        Backend::CloudHypervisor => "memory-ranges",
+    };
+    for entry in fs::read_dir(&save)? {
+        let entry = entry?;
+        let target = state.join(entry.file_name());
+        if entry.file_name() == ram {
+            // Pin and unlink the staging file before modifying it. Never punch
+            // another link or follow a replacement inside the writable jail.
+            let file = File::options()
+                .read(true)
+                .write(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(entry.path())?;
+            fs::remove_file(entry.path())?;
+            let meta = file.metadata()?;
+            ensure!(
+                meta.is_file() && meta.nlink() == 0 && meta.uid() == v.live.uid,
+                "invalid staged RAM file"
+            );
+            sparse::punch_zeros(&file, meta.len()).context("sparsifying guest RAM")?;
+            checkpoint!("snapshot.sparse");
+            clone_open(&file, &target, 0o444)?;
+        } else {
+            clone_file(&entry.path(), &target, 0o444)?;
+            fs::remove_file(entry.path())?;
+        }
+    }
+    ensure!(state.join(ram).is_file(), "missing snapshot RAM");
+    fs::set_permissions(state, fs::Permissions::from_mode(0o555))?;
     Ok(())
 }
