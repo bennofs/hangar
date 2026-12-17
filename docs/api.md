@@ -50,23 +50,25 @@ within the pod. Specify a VM with both `pod` and zero-based `vm`.
 
 | Operation | Target and arguments | Response |
 | --- | --- | --- |
-| `get` | Global, pod or VM | Global metadata (including host `cpus` and `memory_mib`) and pods, or the requested spec |
+| `get` | Global, metadata object, pod or VM | Global metadata (including host `cpus` and `memory_mib`), metadata objects and pods, or the requested spec |
 | `watch` | Same as get | Initial state followed by each matching change |
 | `create` | `vms` array of configs and optional `links`, `extensions`, `frozen` | New pod |
-| `update` | Global extensions, pod fields or VM config and extensions | Updated spec |
+| `create_metadata` | Optional `name`, `owner` and `extensions` | New metadata object |
+| `update` | Global extensions, metadata object, pod fields or VM config and extensions | Updated spec |
 | `start`, `stop`, `kill` | Pod | Pod after transition |
 | `kill` | VM | Pod after restarting just that VM |
-| `copy` | Pod, optional `fresh` and `frozen` | Independent stopped pod, unfrozen by default |
+| `copy` | Pod, optional `fresh`, `frozen` and `extensions` | Independent stopped pod, unfrozen by default |
 | `trim` | Pod | Pod after trimming the main VM disk |
 | `suspend`, `resume` | Pod | Suspended or running pod |
-| `delete` | Stopped or suspended pod | Map with `deleted` true |
+| `delete` | Metadata object or stopped or suspended pod | Map with `deleted` true |
 | `metrics` | Global or VM | Usage sample, including allocated and logical VM disk bytes |
 | `serial` | VM | `data` array of bytes from the last 64 KiB |
 | `exec` | VM, `args` array and optional `tty` | Process stream |
 | `attach` | VM | Main process stream |
 
 Set `fresh` on copy to skip saved memory on all VMs. Set `frozen` to
-publish the copy as an image.
+publish the copy as an image. Supplying `extensions` replaces the copied
+pod extensions. VM extensions are inherited.
 
 The optional positive `timeout` on stop gives the main VM that many seconds
 to power off. On timeout the request fails and the VM may still shut down.
@@ -89,6 +91,31 @@ Use the JSON-compatible subset of CBOR for extension values. A VM update
 uses `config` to replace the entire machine configuration. Configuration
 changes require a stopped VM without saved RAM. Pod updates can replace
 `links` live or set `frozen` while the pod is stopped or suspended.
+
+## Metadata objects
+
+The top-level `metadata` array in a global snapshot contains independently
+versioned objects. Each has a generated `metadata` ID and starts at generation
+1. A supplied `name` must be nonempty and unique across the catalog. Names
+are immutable and compared exactly. Concurrent creates for the same name
+have one winner. Multiple unnamed objects are allowed.
+
+```json
+{"version":1,"op":"create_metadata","name":"example.org/jobs/v1/build","extensions":{"example.org/job/v1":{"queued":true}}}
+{"version":1,"op":"get","name":"example.org/jobs/v1/build"}
+{"version":1,"op":"update","metadata":"0123456789abcdef01234567","generation":1,"extensions":{"example.org/job/v1":{"queued":false}}}
+{"version":1,"op":"delete","metadata":"0123456789abcdef01234567","generation":2}
+```
+
+Use either `name` or `metadata` for get and watch. Writes require the ID
+and generation so a stale writer cannot modify a new object reusing a name.
+Updates replace `extensions` and advance only this object's generation.
+Global watches include these changes. An object watch follows its initial
+ID and ends with a `deleted` event carrying that ID.
+
+An optional `owner` identifies an existing pod. Deleting the pod also deletes
+its objects and releases their names in the same transaction. An update can
+transfer ownership to another pod. Omitting `owner` preserves it.
 
 ## Machines
 

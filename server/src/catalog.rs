@@ -23,6 +23,10 @@ pub fn init(pool: network::Pool) -> Result<()> {
         "PRAGMA journal_mode=WAL;
     CREATE TABLE IF NOT EXISTS pods(id TEXT PRIMARY KEY, data BLOB NOT NULL);
     CREATE TABLE IF NOT EXISTS global(generation INTEGER, data BLOB);
+    CREATE TABLE IF NOT EXISTS metadata(
+        id TEXT PRIMARY KEY, name TEXT UNIQUE, owner TEXT, generation INTEGER NOT NULL, data BLOB NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS metadata_owner ON metadata(owner);
     CREATE TABLE IF NOT EXISTS pool(id INTEGER PRIMARY KEY, config BLOB);
     CREATE TABLE IF NOT EXISTS leases(pod TEXT PRIMARY KEY, guest TEXT UNIQUE, subnet TEXT UNIQUE);
     CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY AUTOINCREMENT, data BLOB NOT NULL);",
@@ -68,6 +72,13 @@ pub fn save(p: &Pod, vm: Option<usize>) -> Result<()> {
 pub fn delete(p: &Pod) -> Result<()> {
     let mut c = db()?;
     let t = c.transaction_with_behavior(Immediate)?;
+    let owned = t
+        .prepare("SELECT id FROM metadata WHERE owner=?")?
+        .query_map([&p.id], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for id in owned {
+        delete_metadata(&t, &id)?;
+    }
     t.execute("DELETE FROM pods WHERE id=?", [&p.id])?;
     t.execute("DELETE FROM leases WHERE pod=?", [&p.id])?;
     event(&t, &json!({"deleted":true,"pod":p.id}))?;
@@ -99,10 +110,98 @@ pub fn global(c: &mut Connection, r: &Request) -> Result<Value> {
     t.commit()?;
     Ok(v)
 }
+fn metadata_spec(row: &rusqlite::Row) -> Result<Value> {
+    let id: String = row.get(0)?;
+    let name: Option<String> = row.get(1)?;
+    let owner: Option<String> = row.get(2)?;
+    let generation: i64 = row.get(3)?;
+    let extensions: Extensions = unpack(row.get(4)?)?;
+    Ok(
+        json!({"metadata":id,"name":name,"owner":owner,"generation":generation,"extensions":extensions}),
+    )
+}
+
+fn metadata(c: &Connection, r: &Request) -> Result<Value> {
+    let (sql, key) = match (&r.metadata, &r.name) {
+        (Some(id), None) => (
+            "SELECT id,name,owner,generation,data FROM metadata WHERE id=?",
+            id,
+        ),
+        (None, Some(name)) => (
+            "SELECT id,name,owner,generation,data FROM metadata WHERE name=?",
+            name,
+        ),
+        _ => bail!("specify metadata ID or name"),
+    };
+    let mut stmt = c.prepare(sql)?;
+    metadata_spec(stmt.query([key])?.next()?.context("unknown metadata")?)
+}
+
+fn delete_metadata(c: &Connection, id: &str) -> Result<Value> {
+    c.execute("DELETE FROM metadata WHERE id=?", [id])?;
+    let v = json!({"metadata":id,"deleted":true});
+    event(c, &v)?;
+    Ok(v)
+}
+
+pub fn mutate_metadata(c: &mut Connection, r: &Request) -> Result<Value> {
+    let t = c.transaction_with_behavior(Immediate)?;
+    if let Some(owner) = &r.owner {
+        ensure!(
+            t.prepare("SELECT 1 FROM pods WHERE id=?")?
+                .exists([owner])?,
+            "unknown owner pod"
+        );
+    }
+    let id = if r.op == "create_metadata" {
+        ensure!(
+            r.metadata.is_none() && r.generation.is_none(),
+            "unexpected metadata ID or generation"
+        );
+        ensure!(r.name.as_deref() != Some(""), "empty metadata name");
+        let id = random(12)?;
+        let inserted = t.execute(
+            "INSERT INTO metadata(id,name,owner,generation,data) VALUES(?,?,?,1,?) ON CONFLICT(name) DO NOTHING",
+            params![id,r.name,r.owner,pack(r.extensions.as_ref().unwrap_or(&Extensions::new()))?],
+        )?;
+        ensure!(inserted == 1, "metadata name already exists");
+        id
+    } else {
+        let id = r.metadata.as_ref().context("missing metadata ID")?;
+        let current = metadata(&t, r)?;
+        r.check(current["generation"].as_u64().unwrap())?;
+        match r.op.as_str() {
+            "delete" => {
+                let v = delete_metadata(&t, id)?;
+                t.commit()?;
+                return Ok(v);
+            }
+            "update" => {
+                t.execute("UPDATE metadata SET generation=generation+1,owner=coalesce(?,owner),data=? WHERE id=?",
+                    params![r.owner,pack(r.extensions.as_ref().context("missing extensions")?)?,id])?;
+            }
+            _ => bail!("invalid metadata operation"),
+        }
+        id.clone()
+    };
+    let v = metadata(
+        &t,
+        &Request {
+            metadata: Some(id),
+            ..Default::default()
+        },
+    )?;
+    event(&t, &v)?;
+    t.commit()?;
+    Ok(v)
+}
+
 pub fn observe(c: &mut Connection, s: &UnixStream, r: &Request) -> Result<Value> {
     let t = c.transaction()?;
     let mut seq: i64 = t.query_row("SELECT coalesce(max(seq),0) FROM events", [], |r| r.get(0))?;
-    let initial = if let Some(id) = &r.pod {
+    let initial = if r.metadata.is_some() || r.name.is_some() {
+        metadata(&t, r)?
+    } else if let Some(id) = &r.pod {
         let p = load(&t, id)?;
         if let Some(i) = r.vm {
             p.vms.get(i).context("unknown VM")?.spec()
@@ -111,7 +210,12 @@ pub fn observe(c: &mut Connection, s: &UnixStream, r: &Request) -> Result<Value>
         }
     } else {
         ensure!(r.vm.is_none(), "missing pod");
-        json!({"global":current(&t)?,"pods":list(&t)?.iter().map(Pod::spec).collect::<Vec<_>>()})
+        let objects = t
+            .prepare("SELECT id,name,owner,generation,data FROM metadata ORDER BY id")?
+            .query([])?
+            .and_then(metadata_spec)
+            .collect::<Result<Vec<_>>>()?;
+        json!({"global":current(&t)?,"metadata":objects,"pods":list(&t)?.iter().map(Pod::spec).collect::<Vec<_>>()})
     };
     t.commit()?;
     if r.op == "get" {
@@ -135,6 +239,14 @@ pub fn observe(c: &mut Connection, s: &UnixStream, r: &Request) -> Result<Value>
             ensure!(next == seq + 1, "watch lagged, reconnect");
             seq = next;
             let v: Value = unpack(b)?;
+            if let Some(id) = initial.get("metadata").filter(|v| v.is_string()) {
+                if v["metadata"] != *id {
+                    continue;
+                }
+                if v["deleted"] == true {
+                    return Ok(v);
+                }
+            }
             if r.pod.as_ref().is_some_and(|id| v["pod"] != *id) {
                 continue;
             }
@@ -177,9 +289,10 @@ pub fn create(c: &mut Connection, r: &Request, source: Option<&Pod>) -> Result<V
             .or(r.links.clone())
             .unwrap_or_default(),
         frozen: r.frozen.unwrap_or(false),
-        extensions: source
-            .map(|p| p.extensions.clone())
-            .or(r.extensions.clone())
+        extensions: r
+            .extensions
+            .clone()
+            .or_else(|| source.map(|p| p.extensions.clone()))
             .unwrap_or_default(),
         ..Default::default()
     };

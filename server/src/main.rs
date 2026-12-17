@@ -234,6 +234,9 @@ struct Request {
     fresh: Option<bool>,
     timeout: Option<std::num::NonZeroU16>,
     op: String,
+    metadata: Option<String>,
+    name: Option<String>,
+    owner: Option<String>,
     pod: Option<String>,
     vm: Option<usize>,
     generation: Option<u64>,
@@ -310,6 +313,18 @@ fn dispatch(s: &UnixStream) -> Result<Value> {
     let r: Request = read(s, 4 << 20)?;
     ensure!(r.version == 1, "unsupported version");
     let mut c = db()?;
+    let metadata =
+        r.metadata.is_some() || r.name.is_some() || r.owner.is_some() || r.op == "create_metadata";
+    if metadata {
+        ensure!(
+            r.pod.is_none() && r.vm.is_none(),
+            "ambiguous metadata target"
+        );
+        if !matches!(r.op.as_str(), "get" | "watch") {
+            return mutate_metadata(&mut c, &r);
+        }
+        ensure!(r.owner.is_none(), "unexpected owner");
+    }
     match r.op.as_str() {
         "get" | "watch" => observe(&mut c, s, &r),
         "create" => create(&mut c, &r, None),

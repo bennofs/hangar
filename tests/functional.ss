@@ -34,6 +34,32 @@
       (for-each (lambda (id) (pod-op "kill" id) (pod-op "delete" id)) (list a b)))))
 (test "metadata, optimistic concurrency and watches")
 (define id (create '#(())))
+(let* ([global-generation (lambda () (field (field (api "get") 'global) 'generation))]
+       [before (global-generation)]
+       [name (list 'name (string-append "test/" id))]
+       [a (api "create_metadata" name)]
+       [key (list 'metadata (field a 'metadata))]
+       [b (api "create_metadata")]
+       [other (list 'metadata (field b 'metadata))]
+       [stream (request "watch" name)])
+  (assert (equal? a (receive stream)))
+  (assert (equal? a (api "get" name)))
+  (assert (not (equal? key other)))
+  (expect-error "create_metadata" name)
+  (api "update" other '(generation 1) '(extensions ((app/v1 8))))
+  (api "update" key '(generation 1) '(extensions ((app/v1 9))))
+  (assert (equal? (api "get" key) (receive stream)))
+  (assert (= 2 (field (api "get" name) 'generation)))
+  (expect-error "update" key '(generation 1) '(extensions ()))
+  (expect-error "delete" key '(generation 1))
+  (api "delete" key '(generation 2))
+  (assert (field (receive stream) 'deleted))
+  (close-port stream)
+  (expect-error "get" name)
+  (api "delete" other '(generation 2))
+  (let ([new (api "create_metadata" name (list 'owner id))])
+    (assert (not (equal? (field new 'metadata) (field a 'metadata)))))
+  (assert (= before (global-generation))))
 (define watch (request "watch" (list 'pod id)))
 (assert (equal? id (field (receive watch) 'pod)))
 (expect-error "update" (list 'pod id) '(frozen #t))
@@ -65,6 +91,7 @@
 (expect-error "start" (list 'pod id) '(generation 2))
 (define clone (field (api "copy" (list 'pod id) '(generation 2)) 'pod))
 (api "delete" (list 'pod id) '(generation 2))
+(expect-error "get" (list 'name (string-append "test/" id)))
 (assert (not (field (spec clone) 'frozen)))
 (pod-op "start" clone)
 (eventually (lambda () (equal? "stopped" (state clone))))
