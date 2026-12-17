@@ -206,6 +206,11 @@ impl Pod {
             }
         }
         let result = (|| -> Result<Value> {
+            runtime::memory::compact(
+                self.vms
+                    .iter()
+                    .filter(|v| suspend || (v.machine.copy_ram && !r.fresh.unwrap_or(false))),
+            )?;
             for v in &self.vms {
                 runtime::pause(v, true)?;
             }

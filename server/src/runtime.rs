@@ -1,5 +1,6 @@
 //! Operations on a single locked VM. All host paths are derived from broker IDs.
 use super::*;
+pub mod memory;
 mod tpm;
 use std::io::BufRead;
 use std::os::{
@@ -276,7 +277,8 @@ pub fn ensure_running(v: &Vm) -> Result<()> {
         Some("Running") => Ok(()),
         Some("Paused") => pause(v, false),
         _ => bail!("unexpected VMM state"),
-    }
+    }?;
+    memory::expand(v)
 }
 // Keep the agent stream open until exit. A guest may power off before
 // replying, so only the VMM pidfd establishes that shutdown completed.
@@ -525,11 +527,17 @@ pub fn boot(v: &mut Vm, start: &Start, attach: impl FnOnce(&Vm) -> Result<()>) -
                 json!({"snapshot_path":"/state/vm","mem_backend":{"backend_type":"File","backend_path":"/state/ram"},"resume_vm":true}),
             )?;
         } else {
+            // Cloud Hypervisor does not support COW mappings with virtio-mem.
+            let mode = if memory::boot_mib(&v.machine) < v.machine.memory {
+                "Copy"
+            } else {
+                "CopyOnWrite"
+            };
             api(
                 v,
                 "PUT",
                 "/api/v1/vm.restore",
-                json!({"source_url":"file:///state","memory_restore_mode":"CopyOnWrite","resume":true}),
+                json!({"source_url":"file:///state","memory_restore_mode":mode,"resume":true}),
             )?;
         }
     } else {
@@ -569,14 +577,20 @@ pub fn boot(v: &mut Vm, start: &Start, attach: impl FnOnce(&Vm) -> Result<()>) -
             }
         }
     }
+    // Firecracker accepts resize requests only after driver activation.
+    memory::expand(v)?;
     verify(v)?;
     v.live.running = true;
     Ok(())
 }
 fn configure(v: &Vm, count: usize) -> Result<()> {
     let machine = &v.machine;
+    let base = memory::boot_mib(machine);
+    let extra = (machine.memory - base).next_multiple_of(128);
+    // Allow some hotplugged blocks to hold kernel allocations (including
+    // page metadata) when boot memory is small relative to total RAM.
     let cmdline = format!(
-        "console=ttyS0 reboot=k panic=1 quiet random.trust_cpu=on memhp_default_state=online_movable{}",
+        "console=ttyS0 reboot=k panic=1 quiet random.trust_cpu=on memhp_default_state=online memory_hotplug.online_policy=auto-movable{}",
         if machine.mode == BootMode::Initrd {
             " pasiv.initrd=1"
         } else if machine.mode == BootMode::Systemd {
@@ -591,8 +605,11 @@ fn configure(v: &Vm, count: usize) -> Result<()> {
     if machine.backend == Backend::Firecracker {
         put(
             "/machine-config",
-            json!({"vcpu_count":machine.cpus,"mem_size_mib":machine.memory}),
+            json!({"vcpu_count":machine.cpus,"mem_size_mib":base}),
         )?;
+        if extra != 0 {
+            put("/hotplug/memory", json!({"total_size_mib":extra}))?;
+        }
         put(
             "/boot-source",
             json!({"kernel_image_path":"/kernel","initrd_path":"/initrd","boot_args":format!("{cmdline} pci=off")}),
@@ -626,11 +643,15 @@ fn configure(v: &Vm, count: usize) -> Result<()> {
     } else {
         let mut config = json!({
             "cpus":{"boot_vcpus":machine.cpus,"max_vcpus":machine.cpus},
-            "memory":{"size":machine.memory<<20},
+            "memory":{"size":base<<20},
             "disks":(0..count).map(|i|json!({"path":format!("/disk{i}"),"image_type":"Raw"})).collect::<Vec<_>>(),
             "serial":{"mode":"Tty"}, "console":{"mode":"Off"},
             "net":(0..machine.interfaces).map(|i|json!({"tap":format!("tap{i}"),"mac":v.mac(i)})).collect::<Vec<_>>()
         });
+        if extra != 0 {
+            config["memory"]["hotplug_method"] = json!("VirtioMem");
+            config["memory"]["hotplug_size"] = json!(extra << 20);
+        }
         if machine.mode.firmware() {
             config["payload"] = json!({"firmware":"/firmware"});
             if machine.mode == BootMode::Windows {

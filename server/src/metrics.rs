@@ -54,15 +54,7 @@ pub fn sample(vm: Option<&Vm>) -> Result<Value> {
                 Err(_) => missing.push("untrusted_guest".into()),
             }
         }
-        if machine.backend == Backend::CloudHypervisor {
-            let info = runtime::api(v, "GET", "/api/v1/vm.info", Value::Null)?;
-            data["actual_bytes"] = info["memory_actual_size"].clone();
-            if data["actual_bytes"].is_null() {
-                missing.push("actual_bytes".into())
-            }
-        } else {
-            data["actual_bytes"] = json!(machine.memory << 20);
-        }
+        data["actual_bytes"] = json!(runtime::memory::actual_mib(v)? << 20);
     } else {
         read(
             "memory_kib",

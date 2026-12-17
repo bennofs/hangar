@@ -1,4 +1,5 @@
 //! Guest-only init and independent vsock sessions.
+mod memory;
 use anyhow::{Context, Result, ensure};
 use pasiv_guest::*;
 use rustix::{
@@ -69,10 +70,6 @@ fn init() -> Result<bool> {
     if fs::create_dir("/tmp").is_ok() {
         fs::set_permissions("/tmp", fs::Permissions::from_mode(0o1777))?;
     }
-    let _ = fs::write(
-        "/sys/devices/system/memory/auto_online_blocks",
-        "online_movable",
-    );
     Ok(initrd)
 }
 // Keep filesystem probing inside the VM, including for raw uploads.
@@ -573,6 +570,10 @@ fn serve(s: UnixStream, defaults: &Defaults, systemd_error: &str) -> Result<()> 
                 &s,
                 &Frame::Data(serde_json::to_vec(&*EXIT.lock().unwrap())?),
             )?;
+            Frame::Exit(0)
+        }
+        Guest::OfflineMemory(mib) => {
+            memory::prepare(&s, &mut r, mib)?;
             Frame::Exit(0)
         }
         Guest::Metrics => {

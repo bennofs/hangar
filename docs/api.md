@@ -102,6 +102,11 @@ changes require a stopped VM without saved RAM. Pod updates can replace
 - `uefi` and `windows` require Cloud Hypervisor. Windows mode is x86-64 only
   and adds a software TPM and Secure Boot firmware without enrolled keys.
   Both modes are agentless and use DHCP and IPv6 router advertisements.
+- Managed Linux guests boot with 256 MiB (512 MiB for the tools initrd).
+  Once the guest agent is ready, Pasiv requests the rest of the host-sized
+  allocation through virtio-mem. Growth is asynchronous, so applications
+  may initially see less RAM. VM metrics report plugged RAM in `actual_bytes`.
+  Firmware guests boot with the full allocation.
 - In initrd and container modes, `args` selects the main process. Empty
   arguments use the image defaults or leave the agent available for exec.
   `tty` and `stop_on_exit` default to false. The agent reports the exit code.
@@ -113,9 +118,17 @@ changes require a stopped VM without saved RAM. Pod updates can replace
   inside the guests.
 - `copy_ram` defaults to false. Copies pause all running VMs, reflink disks
   and save selected memory. Starting the copy restores those VMs and
-  cold-boots the rest. Suspension always saves all memory. Backend snapshot
-  limitations apply, including compatibility across upgrades. Applications
-  must handle duplicated in-memory state and broken connections.
+  cold-boots the rest. Suspension saves RAM for every VM. Before saving RAM,
+  Pasiv tries to unplug available memory from managed guests. It keeps at
+  least the boot allocation and reserves the larger of 128 MiB or 25% of
+  used memory from Linux's `MemAvailable` estimate. The guest first takes
+  whole movable blocks offline within that budget. If the hypervisor leaves
+  any of those blocks plugged, the guest brings them back online before
+  capture or when the supervisor disconnects. Pasiv accepts partial
+  reclamation after two seconds without progress or 30 seconds of waiting.
+  Live sources and restored guests request their full allocation again.
+  Backend snapshot limitations apply, including compatibility across upgrades.
+  Applications must handle duplicated in-memory state and broken connections.
 
 Stopping the main VM ends the pod. An unexpected sidecar exit restarts that
 VM. Stop requests allow graceful shutdown before forcing poweroff. Killing

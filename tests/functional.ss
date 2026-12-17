@@ -12,6 +12,12 @@
   (let loop ([n 150])
     (unless (f) (assert (> n 0)) (sleep (make-time 'time-duration 200000000 0)) (loop (- n 1)))))
 
+(define host-mib (field (field (api "get") 'global) 'memory_mib))
+(define (await-memory id n)
+  (eventually (lambda ()
+    (= (* host-mib 1048576)
+       (field (api "metrics" (list 'pod id) (list 'vm n)) 'actual_bytes)))))
+
 (when (getenv "PASIV_TEST_SUBNETS")
   (test "custom IPv4 and IPv6 subnets, lease release and clone addresses")
   (let* ([a (create '#(()))]
@@ -67,6 +73,8 @@
 (expect-error "create" '(vms #(((uplink #t)) ((uplink #t)))))
 (define pair (create '#(((uplink #t)) ((backend "cloud-hypervisor")))))
 (pod-op "start" pair)
+(await-memory pair 0)
+(await-memory pair 1)
 (expect-error "stop" (list 'pod pair) '(vm 0) '(generation 1))
 (expect-error "update" (list 'pod pair) '(vm 0) '(generation 1) '(config ((interfaces 3))))
 (pod-op "update" pair '(links #(#(#(0 1) #(1 0)))))
@@ -91,15 +99,32 @@
 (await-restart 0 first-boot)
 (api "kill" (list 'pod pair) '(generation 2))
 (api "delete" (list 'pod pair) '(generation 2))
+
+;; A plugged block can still be offline in the guest after an interrupted resize.
+(define (await-online id n)
+  (await-memory id n)
+  (eventually (lambda ()
+    (equal? "" (exec id n "grep -l '^offline$' /sys/devices/system/memory/memory*/state || true")))))
+
 (when (getenv "PASIV_SNAPSHOTS")
   (test "suspend ignores copy preferences, restore preserves RAM")
   (let ([src (create '#(((uplink #t)) ((backend "cloud-hypervisor"))))])
     (pod-op "start" src)
     (exec src 0 "echo preserved > /tmp/marker")
     (exec src 1 "touch /tmp/sidecar")
+    (await-memory src 0)
+    (await-memory src 1)
     (pod-op "suspend" src)
     (assert (equal? "suspended" (state src)))
+    ;; Measure allocated blocks because Firecracker writes sparse files.
+    (when (>= host-mib 2048)
+      (for-each (lambda (n)
+        (let ([dir (format "/var/lib/pasiv/~a/state" (field (vm src n) 'id))])
+          (assert (zero? (system (format "test $(du -sk ~a | cut -f1) -lt ~a" dir (* host-mib 1024)))))))
+        '(0 1)))
     (pod-op "resume" src)
+    (await-online src 0)
+    (await-online src 1)
     (exec src 1 "test -e /tmp/sidecar")
     (assert (equal? "preserved\n" (exec src 0 "cat /tmp/marker")))
     (pod-op "kill" src)
@@ -111,7 +136,9 @@
     (let* ([dst (field (pod-op "copy" src) 'pod)]
            [addr (lambda (p) (vector-ref (field (status p 0) 'network) 0))])
       (assert (not (equal? (addr src) (addr dst))))
+      (await-online src 0)
       (pod-op "start" dst)
+      (await-online dst 0)
       (exec dst 0 (string-append "test -e /tmp/marker && ping -c1 -W5 " (addr src)))
       (for-each (lambda (p) (pod-op "kill" p) (pod-op "delete" p)) (list src dst)))))
 (when (getenv "PASIV_IMAGES")
@@ -178,6 +205,10 @@
        "network.firewall" "unit.start" "unit.started" "vm.vmm.ready" "vm.network.ready"
        "vmm.sent" "guest.sent"))
     (pod-op "start" source)
+    (when (>= host-mib 2048)
+      (await-online source 0)
+      (failure "copy" "snapshot.offline")
+      (await-online source 0))
     (for-each
      (lambda (point)
        (failure "copy" point)
