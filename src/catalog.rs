@@ -358,7 +358,7 @@ impl<'a> Catalog<'a> {
         if r.online || (new && self.index.scopes[&self.selected]) {
             cfg["uplink"] = json!(true);
         }
-        let foreground = managed && !r.detach && !restoring;
+        let foreground = managed && !r.detach;
         if !restoring {
             cfg["stop_on_exit"] = json!(foreground);
             cfg["copy_ram"] = json!(!firmware);
