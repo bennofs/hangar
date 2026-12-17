@@ -234,11 +234,7 @@ impl Import {
                 json!({"mode":"container","args":args,"copy_ram":true,"stop_on_exit":true});
             api.mutate("update", &pod["vms"][0], json!({"config":config}))?;
             let details = json!({"digest":hash,"fs":(!raw).then(||kind.get_name()),"size":length});
-            let p = api.mutate(
-                "update",
-                &pod,
-                json!({"frozen":true,"extensions":c.extensions(&pod,details.clone())}),
-            )?;
+            let p = api.mutate("update", &pod, json!({"frozen":true}))?;
             Ok((p, details))
         })();
         let (p, details) = match result {
@@ -252,7 +248,7 @@ impl Import {
             }
         };
         let report = json!({"id":p["pod"],"digest":details["digest"]});
-        c.publish(&p, name)?;
+        c.publish(&p, name, details)?;
         print_json(report)
     }
 }
