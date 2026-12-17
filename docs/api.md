@@ -35,8 +35,8 @@ is a map with a text `error`. The examples show decoded values in JSON.
 
 Every operation selects exactly one namespace. Names are case-sensitive,
 contain at least one non-whitespace character and take up to 255 UTF-8 bytes.
-There is no default. An unused name starts with no pods and empty global
-extensions at generation 1. No registration or authentication is required.
+The server requires an explicit namespace. An unused namespace starts with
+no pods or metadata objects. No registration or authentication is required.
 Anyone with socket access can select any namespace.
 
 Global metadata, generations, metrics, and watch history belong to the
@@ -49,7 +49,7 @@ traffic between pods only within a namespace. Host access, internet access
 and the host's physical capacity remain unchanged. Global `metrics` returns
 `pods`, `vms`, `running_vms` and allocated `disk_bytes` for this namespace.
 
-The current CLI does not send the required namespace field.
+The CLI sends `default` unless overridden with `--namespace` or `PASIV_NAMESPACE`.
 
 ## First boot
 
@@ -69,14 +69,14 @@ within the pod. Specify a VM with both `pod` and zero-based `vm`.
 
 | Operation | Target and arguments | Response |
 | --- | --- | --- |
-| `get` | Global, metadata object, pod or VM | Global metadata (including host `cpus` and `memory_mib`), metadata objects and pods, or the requested spec |
+| `get` | Global, metadata object, pod or VM | Read-only host capacity (`global.cpus` and `global.memory_mib`), metadata objects and pods, or the requested spec |
 | `watch` | Same as get | Initial state followed by each matching change |
-| `create` | `vms` array of configs and optional `links`, `extensions`, `frozen` | New pod |
-| `create_metadata` | Optional `name`, `owner` and `extensions` | New metadata object |
-| `update` | Global extensions, metadata object, pod fields or VM config and extensions | Updated spec |
+| `create` | `vms` array of configs and optional `links` and `frozen` | New pod |
+| `create_metadata` | `extension` and optional `name`, `owner` and `data` | New metadata object |
+| `update` | Metadata object, pod fields or VM config | Updated spec |
 | `start`, `stop`, `kill` | Pod | Pod after transition |
 | `kill` | VM | Pod after restarting just that VM |
-| `copy` | Pod, optional `fresh`, `frozen` and `extensions` | Independent stopped pod, unfrozen by default |
+| `copy` | Pod, optional `fresh` and `frozen` | Independent stopped pod, unfrozen by default |
 | `trim` | Pod | Pod after trimming the main VM disk |
 | `suspend`, `resume` | Pod | Suspended or running pod |
 | `delete` | Metadata object or stopped or suspended pod | Map with `deleted` true |
@@ -86,8 +86,7 @@ within the pod. Specify a VM with both `pod` and zero-based `vm`.
 | `attach` | VM | Main process stream |
 
 Set `fresh` on copy to skip saved memory on all VMs. Set `frozen` to
-publish the copy as an image. Supplying `extensions` replaces the copied
-pod extensions. VM extensions are inherited.
+publish the copy as an image. Copies start without any pod-owned or VM-owned metadata.
 
 The optional positive `timeout` on stop gives the main VM that many seconds
 to power off. On timeout the request fails and the VM may still shut down.
@@ -104,39 +103,45 @@ generation. Status changes also publish events. A watch that falls more than
 4096 events behind in its namespace can receive an error. Reconnect to get fresh state.
 Deletion events carry the pod ID and `deleted` set to true.
 
-Updates replace each supplied field in full. Put application metadata under
-versioned keys in `extensions`, for example `{"example.org/job/v1":{"name":"builder"}}`.
-Use the JSON-compatible subset of CBOR for extension values. A VM update
+Updates replace each supplied field in full. A VM update
 uses `config` to replace the entire machine configuration. Configuration
 changes require a stopped VM without saved RAM. Pod updates can replace
 `links` live or set `frozen` while the pod is stopped or suspended.
 
 ## Metadata objects
 
-The top-level `metadata` array in a global snapshot contains independently
-versioned objects. Each has a generated `metadata` ID and starts at generation
-1. A supplied `name` must be nonempty and unique within its namespace. Names
-are immutable and compared exactly. Concurrent creates for the same name
-have one winner. Multiple unnamed objects are allowed.
+The snapshot's `metadata` array contains independently versioned objects.
+Each has a generated `metadata` ID, a required nonempty `extension` string
+and an optional nonempty `name`. Both strings are immutable and compared
+exactly. Within a namespace each (`extension`, `name`) pair must be unique
+across all owners. Multiple unnamed objects are allowed per extension.
+The `data` payload accepts any JSON-compatible CBOR value and defaults to `{}`.
 
 ```json
-{"version":1,"namespace":"build","op":"create_metadata","name":"example.org/jobs/v1/build","extensions":{"example.org/job/v1":{"queued":true}}}
-{"version":1,"namespace":"build","op":"get","name":"example.org/jobs/v1/build"}
-{"version":1,"namespace":"build","op":"update","metadata":"0123456789abcdef01234567","generation":1,"extensions":{"example.org/job/v1":{"queued":false}}}
+{"version":1,"namespace":"build","op":"create_metadata","extension":"example.org/jobs/v1","name":"build","data":{"queued":true}}
+{"version":1,"namespace":"build","op":"get","extension":"example.org/jobs/v1","name":"build"}
+{"version":1,"namespace":"build","op":"update","metadata":"0123456789abcdef01234567","generation":1,"data":{"queued":false}}
 {"version":1,"namespace":"build","op":"delete","metadata":"0123456789abcdef01234567","generation":2}
 ```
 
-Use either `name` or `metadata` for get and watch. Writes require the ID
-and generation so a stale writer cannot modify a new object reusing a name.
-Updates replace `extensions` and advance only this object's generation.
+Get and watch accept either the ID or both `extension` and `name`.
+Update and delete require the ID and generation. Generations start at 1.
+An update replaces `data`, transfers `owner`, or does both. Omitted fields
+are preserved. Only the metadata object's generation advances.
 Global watches include these changes. An object watch follows its initial
 ID and ends with a `deleted` event carrying that ID.
 
-An optional `owner` identifies a pod in the same namespace. Deleting it also deletes
-its objects and releases their names in the same transaction. An update can
-transfer ownership to another pod. Omitting `owner` preserves it.
+The owner is `"global"` by default, `{"pod":"<id>"}` for a pod, or
+`{"pod":"<id>","vm":0}` for a VM. Owners must exist in the same namespace.
+Set `owner` to `"global"` to release a pod or VM association. Deleting a pod
+deletes all objects still owned by it or its VMs and releases their names
+in the same transaction.
 
 ## Machines
+
+The read-only `global` object reports the host's available CPU count and
+physical memory rounded down to an even number of MiB. Pasiv uses these
+values for each VM's configured capacity. They are shared across namespaces.
 
 - `backend` defaults to `firecracker`. The alternative is `cloud-hypervisor`.
 - `mode` defaults to `initrd`. A tools initrd with Nix boots alongside a
@@ -158,10 +163,12 @@ transfer ownership to another pod. Omitting `owner` preserves it.
   `tty` and `stop_on_exit` default to false. The agent reports the exit code.
   `status.exit` holds the code and Unix time in seconds, or null.
 - `interfaces` defaults to five. One VM may set `uplink` true, reserving
-  interface 0. Its `status.network` contains IPv4 address, IPv4 gateway,
-  IPv6 address and IPv6 gateway. Each point-to-point link pairs two
+  interface 0. Its `status.network` array contains IPv4 address, IPv4 gateway,
+  IPv6 address and IPv6 gateway in that order. Without a lease it is null. Each point-to-point link pairs two
   `[vm, interface]` endpoints in the same pod. Configure their addresses
   inside the guests.
+- `status.saved` means the next boot will restore a saved memory snapshot.
+  It clears after successful restore.
 - `copy_ram` defaults to false. Copies pause all running VMs, reflink disks
   and save selected memory. Starting the copy restores those VMs and
   cold-boots the rest. Suspension saves RAM for every VM. Before saving RAM,

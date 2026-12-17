@@ -35,7 +35,7 @@ Boot modes are initrd (boots into an initrd with disk available and tools + nix 
 In container/initrd modes, there is a main process to execute. VMs can choose whether main process exit stops the vm or not. Pasiv records when a vm was stopped due to main process exit, with what exit code, and at what time.
 VMs can set whether pod copies preserve RAM contents or not. Container/initrd boot modes can choose whether to run with TTY or not.
 
-**Metadata and watches**: Global, Pods and VMs can contain arbitrary additional metadata, scoped below namespace (which includes a version). Pasiv supports watching for changes globally, on pod or on vm level. Each object has a generation that is incremented on change. Pod and VM lifecycle events (started, starting, exited due to main process exit, etc) are part of vm metadata and trigger watches on change, but they are not generation-controlled and do not update the generation on change, they also cannot be modified via api. Keep these readonly attributes clearly separate from the generation-controlled modifiable attributes in the schema. Changes always include the full pod/vm spec.
+**Metadata and watches** — Each metadata object belongs to one extension and has a global, pod or VM owner. Named objects are unique by extension and name within a namespace. Pods, VMs and metadata objects have independent generations. Watches can follow a namespace or an individual object. Lifecycle events publish the full affected pod or VM spec without changing its generation. Status and host capacity are read-only.
 
 **Guest agent and metrics**: Pasiv has a guest agent to support exec functionality (also with tty) inside initrd, container and systemd guests.
 

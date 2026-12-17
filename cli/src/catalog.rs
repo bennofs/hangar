@@ -3,14 +3,15 @@ use std::collections::BTreeMap;
 
 const KEY: &str = "pasiv/cli/v1";
 
-const SCOPE: &str = "pasiv/cli/v1/scope/";
-const NAME: &str = "pasiv/cli/v1/name/";
+const SCOPE: &str = "scope/";
+const NAME: &str = "name/";
 
 pub struct Catalog<'a> {
     pub api: &'a Api,
     global: Value,
     pods: Vec<Value>,
     scopes: BTreeMap<String, Value>,
+    records: BTreeMap<String, Value>,
     names: BTreeMap<String, Value>,
     selected: String,
 }
@@ -45,16 +46,30 @@ impl<'a> Catalog<'a> {
             ("default".into(), Value::Null),
             ("global".into(), Value::Null),
         ]);
+        let mut records = BTreeMap::new();
         let mut names = BTreeMap::new();
         let objects: Vec<Value> = serde_json::from_value(state["metadata"].take())?;
         for object in objects {
+            if object["extension"] != KEY {
+                continue;
+            }
+            if object["name"].is_null() {
+                if let Some(pod) = object["owner"]["pod"].as_str()
+                    && object["owner"]["vm"].is_null()
+                {
+                    records.insert(pod.to_owned(), object["data"].clone());
+                }
+                continue;
+            }
             let Some(key) = object["name"].as_str() else {
                 continue;
             };
             if let Some(scope) = key.strip_prefix(SCOPE) {
                 scopes.insert(scope.into(), object);
             } else if key.starts_with(NAME) {
-                let owner = object["owner"].as_str().context("missing CLI name owner")?;
+                let owner = object["owner"]["pod"]
+                    .as_str()
+                    .context("missing CLI name owner")?;
                 names.insert(owner.into(), object);
             }
         }
@@ -64,16 +79,18 @@ impl<'a> Catalog<'a> {
             global,
             pods,
             scopes,
+            records,
             names,
             selected,
         })
     }
 
     fn save_scope(&self, name: &str, online: bool) -> Result<()> {
-        let mut fields = json!({"extensions":{KEY:{"online":online}}});
+        let mut fields = json!({"data":{"online":online}});
         if let Some(object) = self.scopes.get(name).filter(|v| !v.is_null()) {
             self.api.mutate("update", object, fields)?;
         } else {
+            fields["extension"] = json!(KEY);
             fields["name"] = json!(format!("{SCOPE}{name}"));
             self.api.call("create_metadata", fields)?;
         }
@@ -91,13 +108,11 @@ impl<'a> Catalog<'a> {
         ensure!(!join, "unknown scope {name}");
         self.save_scope(&name, false)
     }
-    pub fn extensions(&self, p: &Value, details: Value) -> Value {
-        let mut extensions = p["extensions"].clone();
-        extensions[KEY] = json!({"scope":self.selected,"details":details});
-        extensions
+    fn record(&self, p: &Value) -> &Value {
+        self.records.get(id(p)).unwrap_or(&Value::Null)
     }
-    fn scope_of<'p>(&self, p: &'p Value) -> &'p str {
-        p["extensions"][KEY]["scope"].as_str().unwrap_or("default")
+    fn scope_of(&self, p: &Value) -> &str {
+        self.record(p)["scope"].as_str().unwrap_or("default")
     }
     fn name(&self, p: &Value) -> Option<&str> {
         let key = self.names.get(id(p))?["name"].as_str()?;
@@ -159,7 +174,7 @@ impl<'a> Catalog<'a> {
                 v["restore"][mode] = json!(cfg["mode"] == mode);
             }
             for key in ["digest", "fs", "size"] {
-                v[key] = p["extensions"][KEY]["details"][key].clone();
+                v[key] = self.record(p)["details"][key].clone();
             }
             v["raw"] = json!(v["fs"].is_null());
         }
@@ -180,7 +195,7 @@ impl<'a> Catalog<'a> {
         };
         ensure!(self.scopes.contains_key(scope), "unknown scope {scope}");
         for (name, object) in &self.scopes {
-            let online = object["extensions"][KEY]["online"] == true;
+            let online = object["data"]["online"] == true;
             rows.push(
                 json!({"kind":"scope","name":name,"selected":*name==self.selected,"online":online}),
             );
@@ -204,15 +219,26 @@ impl<'a> Catalog<'a> {
         }
         Ok(name.into())
     }
-    pub fn publish(&self, p: &Value, name: String) -> Result<()> {
-        let mut fields = json!({"owner":id(p),"extensions":{}});
-        let result = if let Some(old) = self.lookup(&name)? {
-            self.api.mutate("update", &self.names[id(old)], fields)
+    fn bind_name(&self, p: &Value, name: &str, details: Value) -> Result<()> {
+        let owner = json!({"pod":id(p)});
+        // Keep details on the pod when a replacement takes over its name.
+        self.api.call(
+            "create_metadata",
+            json!({"extension":KEY,"owner":owner,"data":{"scope":self.selected,"details":details}}),
+        )?;
+        if let Some(old) = self.lookup(name)? {
+            self.api
+                .mutate("update", &self.names[id(old)], json!({"owner":owner}))?;
         } else {
-            fields["name"] = json!(format!("{NAME}{}/{name}", self.selected));
-            self.api.call("create_metadata", fields)
-        };
-        if let Err(e) = result {
+            self.api.call(
+                "create_metadata",
+                json!({"extension":KEY,"owner":owner,"name":format!("{NAME}{}/{name}", self.selected)}),
+            )?;
+        }
+        Ok(())
+    }
+    pub fn publish(&self, p: &Value, name: String, details: Value) -> Result<()> {
+        if let Err(e) = self.bind_name(p, &name, details) {
             if let Err(cleanup) = self.api.mutate("delete", p, json!({})) {
                 eprintln!("could not delete {}: {cleanup:#}", id(p));
             }
@@ -230,13 +256,11 @@ impl<'a> Catalog<'a> {
     ) -> Result<()> {
         let src = self.find(&from)?.clone();
         let name = self.destination(&name, public, replace)?;
-        let extensions = self.extensions(&src, src["extensions"][KEY]["details"].clone());
-        let p = self.api.mutate(
-            "copy",
-            &src,
-            json!({"fresh":fresh,"frozen":true,"extensions":extensions}),
-        )?;
-        self.publish(&p, name)?;
+        let details = self.record(&src)["details"].clone();
+        let p = self
+            .api
+            .mutate("copy", &src, json!({"fresh":fresh,"frozen":true}))?;
+        self.publish(&p, name, details)?;
         println!("{}", id(&p));
         Ok(())
     }
@@ -346,7 +370,7 @@ impl<'a> Catalog<'a> {
         {
             cfg["tty"] = json!(tty);
         }
-        if r.online || (new && self.scopes[&self.selected]["extensions"][KEY]["online"] == true) {
+        if r.online || (new && self.scopes[&self.selected]["data"]["online"] == true) {
             cfg["uplink"] = json!(true);
         }
         let foreground = managed && !r.detach;
@@ -355,15 +379,8 @@ impl<'a> Catalog<'a> {
             cfg["copy_ram"] = json!(!firmware);
         }
         let p = match source {
-            None => self.api.call(
-                "create",
-                json!({"vms":[cfg],"extensions":self.extensions(&Value::Null,json!({}))}),
-            )?,
-            Some(p) if new => self.api.mutate(
-                "copy",
-                p,
-                json!({"fresh":r.fresh,"extensions":self.extensions(p,json!({}))}),
-            )?,
+            None => self.api.call("create", json!({"vms":[cfg]}))?,
+            Some(p) if new => self.api.mutate("copy", p, json!({"fresh":r.fresh}))?,
             Some(p) => p.clone(),
         };
         let vm = &p["vms"][0];
@@ -376,7 +393,7 @@ impl<'a> Catalog<'a> {
             return Err(e);
         }
         if new {
-            self.publish(&p, name.into())?;
+            self.publish(&p, name.into(), json!({}))?;
         }
         let p = self.api.mutate("start", &p, json!({}))?;
         if foreground {

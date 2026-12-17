@@ -32,7 +32,7 @@ fn sparse(src: &Path, mut out: &File, size: Option<u64>) -> Result<()> {
 }
 pub fn export(api: &Api, p: &Value, path: &Path) -> Result<()> {
     ensure!(
-        api.0 == Path::new("/run/pasiv.sock"),
+        api.path == Path::new("/run/pasiv.sock"),
         "export requires the local system daemon"
     );
     ensure!(

@@ -26,14 +26,14 @@ pub fn init(pool: network::Pool) -> Result<()> {
 fn schema(c: &Connection) -> Result<()> {
     c.execute_batch(
         "PRAGMA journal_mode=WAL;
-    CREATE TABLE IF NOT EXISTS namespaces(id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL, generation INTEGER NOT NULL DEFAULT 1, data BLOB);
+    CREATE TABLE IF NOT EXISTS namespaces(id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL);
     CREATE TABLE IF NOT EXISTS namespace_pods(id TEXT PRIMARY KEY, namespace TEXT NOT NULL, data BLOB NOT NULL);
     CREATE INDEX IF NOT EXISTS by_namespace ON namespace_pods(namespace,id);
-    CREATE TABLE IF NOT EXISTS namespace_metadata(
-        id TEXT PRIMARY KEY, namespace TEXT NOT NULL, name TEXT, owner TEXT,
-        generation INTEGER NOT NULL, data BLOB NOT NULL, UNIQUE(namespace,name)
+    CREATE TABLE IF NOT EXISTS metadata_objects(
+        id TEXT PRIMARY KEY, namespace TEXT NOT NULL, extension TEXT NOT NULL, name TEXT, owner TEXT, vm INTEGER,
+        generation INTEGER NOT NULL, data BLOB NOT NULL, UNIQUE(namespace,extension,name)
     );
-    CREATE INDEX IF NOT EXISTS namespace_owner ON namespace_metadata(namespace,owner);
+    CREATE INDEX IF NOT EXISTS metadata_owner ON metadata_objects(namespace,owner);
     CREATE TABLE IF NOT EXISTS pool(id INTEGER PRIMARY KEY, config BLOB);
     CREATE TABLE IF NOT EXISTS leases(pod TEXT PRIMARY KEY, guest TEXT UNIQUE, subnet TEXT UNIQUE);
     CREATE TABLE IF NOT EXISTS namespace_events(namespace TEXT, seq INTEGER, data BLOB NOT NULL, PRIMARY KEY(namespace,seq)) WITHOUT ROWID;",
@@ -114,7 +114,7 @@ pub fn delete(p: &Pod) -> Result<()> {
     let mut c = db()?;
     let t = c.transaction_with_behavior(Immediate)?;
     let owned = t
-        .prepare("SELECT id FROM namespace_metadata WHERE namespace=? AND owner=?")?
+        .prepare("SELECT id FROM metadata_objects WHERE namespace=? AND owner=?")?
         .query_map([&p.namespace, &p.id], |row| row.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for id in owned {
@@ -135,71 +135,38 @@ pub fn delete(p: &Pod) -> Result<()> {
     }
     Ok(())
 }
-fn current(c: &Connection, ns: &str) -> Result<Value> {
-    use rusqlite::OptionalExtension;
-    let (generation, b): (i64, Option<Vec<u8>>) = c
-        .query_row(
-            "SELECT generation,data FROM namespaces WHERE name=?",
-            [ns],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?
-        .unwrap_or((1, None));
-    let extensions: Extensions = b.map(unpack).transpose()?.unwrap_or_default();
-    let (cpus, memory) = supervisor::host_capacity()?;
-    Ok(json!({"generation":generation,"extensions":extensions,"cpus":cpus,"memory_mib":memory}))
-}
-pub fn global(c: &mut Connection, r: &Request) -> Result<Value> {
-    let ns = &r.namespace;
-    let t = c.transaction_with_behavior(Immediate)?;
-    r.check(current(&t, ns)?["generation"].as_u64().unwrap())?;
-    t.execute(
-        "INSERT INTO namespaces(name,generation,data) VALUES(?,2,?)
-         ON CONFLICT(name) DO UPDATE SET generation=generation+1,data=excluded.data",
-        params![
-            ns,
-            pack(r.extensions.as_ref().context("missing extensions")?)?
-        ],
-    )?;
-    let v = current(&t, ns)?;
-    event(&t, ns, &v)?;
-    t.commit()?;
-    Ok(v)
-}
 fn metadata_spec(row: &rusqlite::Row) -> Result<Value> {
     let id: String = row.get(0)?;
-    let name: Option<String> = row.get(1)?;
-    let owner: Option<String> = row.get(2)?;
-    let generation: i64 = row.get(3)?;
-    let extensions: Extensions = unpack(row.get(4)?)?;
+    let extension: String = row.get(1)?;
+    let name: Option<String> = row.get(2)?;
+    let pod: Option<String> = row.get(3)?;
+    let vm: Option<u16> = row.get(4)?;
+    let owner = pod.map_or(Owner::Global, |pod| Owner::Resource { pod, vm });
+    let generation: i64 = row.get(5)?;
+    let data: Value = unpack(row.get(6)?)?;
     Ok(
-        json!({"metadata":id,"name":name,"owner":owner,"generation":generation,"extensions":extensions}),
+        json!({"metadata":id,"extension":extension,"name":name,"owner":owner,"generation":generation,"data":data}),
     )
 }
 
+const METADATA: &str =
+    "SELECT id,extension,name,owner,vm,generation,data FROM metadata_objects WHERE namespace=?";
+
 fn metadata(c: &Connection, r: &Request) -> Result<Value> {
-    let (sql, key) = match (&r.metadata, &r.name) {
-        (Some(id), None) => (
-            "SELECT id,name,owner,generation,data FROM namespace_metadata WHERE namespace=? AND id=?",
-            id,
-        ),
-        (None, Some(name)) => (
-            "SELECT id,name,owner,generation,data FROM namespace_metadata WHERE namespace=? AND name=?",
-            name,
-        ),
-        _ => bail!("specify metadata ID or name"),
+    let (filter, args): (_, &[&dyn rusqlite::ToSql]) = match (&r.metadata, &r.extension, &r.name) {
+        (Some(id), None, None) => ("id=?", &[&r.namespace, id]),
+        (None, Some(extension), Some(name)) => {
+            ("extension=? AND name=?", &[&r.namespace, extension, name])
+        }
+        _ => bail!("specify metadata ID or extension and name"),
     };
-    let mut stmt = c.prepare(sql)?;
-    metadata_spec(
-        stmt.query([&r.namespace, key])?
-            .next()?
-            .context("unknown metadata")?,
-    )
+    let mut stmt = c.prepare(&format!("{METADATA} AND {filter}"))?;
+    metadata_spec(stmt.query(args)?.next()?.context("unknown metadata")?)
 }
 
 fn delete_metadata(c: &Connection, ns: &str, id: &str) -> Result<Value> {
     c.execute(
-        "DELETE FROM namespace_metadata WHERE namespace=? AND id=?",
+        "DELETE FROM metadata_objects WHERE namespace=? AND id=?",
         [ns, id],
     )?;
     let v = json!({"metadata":id,"deleted":true});
@@ -209,23 +176,31 @@ fn delete_metadata(c: &Connection, ns: &str, id: &str) -> Result<Value> {
 
 pub fn mutate_metadata(c: &mut Connection, r: &Request) -> Result<Value> {
     let t = c.transaction_with_behavior(Immediate)?;
-    if let Some(owner) = &r.owner {
-        ensure!(
-            t.prepare("SELECT 1 FROM namespace_pods WHERE namespace=? AND id=?")?
-                .exists([&r.namespace, owner])?,
-            "unknown owner pod"
-        );
-    }
+    let (pod, vm) = match &r.owner {
+        Some(Owner::Resource { pod, vm }) => {
+            let p = load(&t, &r.namespace, pod)?;
+            if let Some(i) = vm {
+                ensure!(usize::from(*i) < p.vms.len(), "unknown owner VM");
+            }
+            (Some(pod), *vm)
+        }
+        _ => (None, None),
+    };
     let id = if r.op == "create_metadata" {
         ensure!(
             r.metadata.is_none() && r.generation.is_none(),
             "unexpected metadata ID or generation"
         );
+        let extension = r
+            .extension
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .context("missing extension")?;
         ensure!(r.name.as_deref() != Some(""), "empty metadata name");
         let id = random(12)?;
         let inserted = t.execute(
-            "INSERT INTO namespace_metadata(namespace,id,name,owner,generation,data) VALUES(?,?,?,?,1,?) ON CONFLICT(namespace,name) DO NOTHING",
-            params![r.namespace,id,r.name,r.owner,pack(r.extensions.as_ref().unwrap_or(&Extensions::new()))?],
+            "INSERT INTO metadata_objects(namespace,id,extension,name,owner,vm,generation,data) VALUES(?,?,?,?,?,?,1,?) ON CONFLICT(namespace,extension,name) DO NOTHING",
+            params![r.namespace,id,extension,r.name,pod,vm,pack(r.data.as_ref().unwrap_or(&json!({})))?],
         )?;
         ensure!(inserted == 1, "metadata name already exists");
         id
@@ -240,8 +215,24 @@ pub fn mutate_metadata(c: &mut Connection, r: &Request) -> Result<Value> {
                 return Ok(v);
             }
             "update" => {
-                t.execute("UPDATE namespace_metadata SET generation=generation+1,owner=coalesce(?,owner),data=? WHERE namespace=? AND id=?",
-                    params![r.owner,pack(r.extensions.as_ref().context("missing extensions")?)?,r.namespace,id])?;
+                ensure!(
+                    r.data.is_some() || r.owner.is_some(),
+                    "missing data or owner"
+                );
+                t.execute(
+                    "UPDATE metadata_objects SET generation=generation+1,
+                    owner=CASE WHEN ?1 THEN ?2 ELSE owner END,
+                    vm=CASE WHEN ?1 THEN ?3 ELSE vm END,
+                    data=coalesce(?4,data) WHERE namespace=?5 AND id=?6",
+                    params![
+                        r.owner.is_some(),
+                        pod,
+                        vm,
+                        r.data.as_ref().map(pack).transpose()?,
+                        r.namespace,
+                        id
+                    ],
+                )?;
             }
             _ => bail!("invalid metadata operation"),
         }
@@ -264,7 +255,7 @@ pub fn observe(c: &mut Connection, s: &UnixStream, r: &Request) -> Result<Value>
     let t = c.transaction()?;
     let ns = &r.namespace;
     let mut seq = sequence(&t, ns)?;
-    let initial = if r.metadata.is_some() || r.name.is_some() {
+    let initial = if r.metadata.is_some() || r.extension.is_some() || r.name.is_some() {
         metadata(&t, r)?
     } else if let Some(id) = &r.pod {
         let p = load(&t, ns, id)?;
@@ -276,11 +267,12 @@ pub fn observe(c: &mut Connection, s: &UnixStream, r: &Request) -> Result<Value>
     } else {
         ensure!(r.vm.is_none(), "missing pod");
         let objects = t
-            .prepare("SELECT id,name,owner,generation,data FROM namespace_metadata WHERE namespace=? ORDER BY id")?
+            .prepare(&format!("{METADATA} ORDER BY id"))?
             .query([ns])?
             .and_then(metadata_spec)
             .collect::<Result<Vec<_>>>()?;
-        json!({"global":current(&t,ns)?,"metadata":objects,"pods":list(&t,ns)?.iter().map(Pod::spec).collect::<Vec<_>>()})
+        let (cpus, memory_mib) = supervisor::host_capacity()?;
+        json!({"global":{"cpus":cpus,"memory_mib":memory_mib},"metadata":objects,"pods":list(&t,ns)?.iter().map(Pod::spec).collect::<Vec<_>>()})
     };
     t.commit()?;
     if r.op == "get" {
@@ -368,11 +360,6 @@ pub fn create(c: &mut Connection, r: &Request, source: Option<&Pod>) -> Result<V
             .or(r.links.clone())
             .unwrap_or_default(),
         frozen: r.frozen.unwrap_or(false),
-        extensions: r
-            .extensions
-            .clone()
-            .or_else(|| source.map(|p| p.extensions.clone()))
-            .unwrap_or_default(),
         ..Default::default()
     };
     for (index, machine) in configs.into_iter().enumerate() {
@@ -383,9 +370,6 @@ pub fn create(c: &mut Connection, r: &Request, source: Option<&Pod>) -> Result<V
             index,
             lease: None,
             generation: 1,
-            extensions: source
-                .map(|s| s.vms[index].extensions.clone())
-                .unwrap_or_default(),
             machine,
             live: Runtime::default(),
             saved: false,
@@ -485,6 +469,28 @@ pub fn publish(c: &mut Connection, p: &mut Pod, index: Option<usize>) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn metadata_payload_distinguishes_null_from_omission() -> Result<()> {
+        let mut c = Connection::open_in_memory()?;
+        schema(&c)?;
+        let mut request =
+            json!({"version":1,"namespace":"test","op":"create_metadata","extension":"app"});
+        let mut send = |v: &Value| {
+            let r: Request = serde_cbor::from_slice(&serde_cbor::to_vec(v)?)?;
+            mutate_metadata(&mut c, &r)
+        };
+        let object = send(&request)?;
+        assert_eq!(object["data"], json!({}));
+        request = json!({"version":1,"namespace":"test","op":"update",
+            "metadata":object["metadata"],"generation":1});
+        assert!(send(&request).is_err());
+        request["data"] = Value::Null;
+        let updated = send(&request)?;
+        assert_eq!(updated.get("data"), Some(&Value::Null));
+        assert_eq!(updated["generation"], 2);
+        Ok(())
+    }
 
     #[test]
     fn watch_retention_is_per_namespace() -> Result<()> {

@@ -108,7 +108,7 @@ enum Start {
     Restore(PathBuf),
 }
 type Link = [(usize, u8); 2];
-type Extensions = BTreeMap<String, Value>;
+
 #[derive(Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 struct Machine {
@@ -149,7 +149,6 @@ struct Vm {
     lease: Option<network::Lease>,
     generation: u64,
     machine: Machine,
-    extensions: Extensions,
     live: Runtime,
     saved: bool,
     index: usize,
@@ -172,7 +171,7 @@ impl Vm {
         )
     }
     fn spec(&self) -> Value {
-        json!({"pod":self.pod,"vm":self.index,"id":self.id,"generation":self.generation,"config":self.machine,"extensions":self.extensions,
+        json!({"pod":self.pod,"vm":self.index,"id":self.id,"generation":self.generation,"config":self.machine,
         "status":{"running":self.live.running,"exit":self.live.exit,"saved":self.saved,"network":self.lease.map(network::Lease::addresses)}})
     }
 }
@@ -183,13 +182,12 @@ struct Pod {
     generation: u64,
     frozen: bool,
     links: Vec<Link>,
-    extensions: Extensions,
     state: String,
     vms: Vec<Vm>,
 }
 impl Pod {
     fn spec(&self) -> Value {
-        json!({"pod":self.id,"generation":self.generation,"frozen":self.frozen,"links":self.links,"extensions":self.extensions,
+        json!({"pod":self.id,"generation":self.generation,"frozen":self.frozen,"links":self.links,
         "status":{"state":self.state},"vms":self.vms.iter().map(Vm::spec).collect::<Vec<_>>()})
     }
     fn validate(&self) -> Result<()> {
@@ -230,6 +228,24 @@ impl Pod {
     }
 }
 #[derive(Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase", deny_unknown_fields)]
+enum Owner {
+    #[default]
+    Global,
+    #[serde(untagged)]
+    Resource {
+        pod: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        vm: Option<u16>,
+    },
+}
+
+// Preserve the distinction between an omitted payload and explicit null.
+fn payload<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(d).map(Some)
+}
+
+#[derive(Serialize, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 struct Request {
     namespace: String,
@@ -239,13 +255,19 @@ struct Request {
     op: String,
     metadata: Option<String>,
     name: Option<String>,
-    owner: Option<String>,
+    owner: Option<Owner>,
+    extension: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "payload",
+        skip_serializing_if = "Option::is_none"
+    )]
+    data: Option<Value>,
     pod: Option<String>,
     vm: Option<usize>,
     generation: Option<u64>,
     vms: Option<Vec<Machine>>,
     config: Option<Machine>,
-    extensions: Option<Extensions>,
     links: Option<Vec<Link>>,
     frozen: Option<bool>,
     args: Option<Vec<String>>,
@@ -320,8 +342,12 @@ fn dispatch(s: &UnixStream) -> Result<Value> {
         "invalid namespace"
     );
     let mut c = db()?;
-    let metadata =
-        r.metadata.is_some() || r.name.is_some() || r.owner.is_some() || r.op == "create_metadata";
+    let metadata = r.metadata.is_some()
+        || r.extension.is_some()
+        || r.data.is_some()
+        || r.name.is_some()
+        || r.owner.is_some()
+        || r.op == "create_metadata";
     if metadata {
         ensure!(
             r.pod.is_none() && r.vm.is_none(),
@@ -330,12 +356,14 @@ fn dispatch(s: &UnixStream) -> Result<Value> {
         if !matches!(r.op.as_str(), "get" | "watch") {
             return mutate_metadata(&mut c, &r);
         }
-        ensure!(r.owner.is_none(), "unexpected owner");
+        ensure!(
+            r.owner.is_none() && r.data.is_none(),
+            "unexpected owner or data"
+        );
     }
     match r.op.as_str() {
         "get" | "watch" => observe(&mut c, s, &r),
         "create" => create(&mut c, &r, None),
-        "update" if r.pod.is_none() => global(&mut c, &r),
         "metrics" if r.pod.is_none() => metrics::namespace(&list(&c, &r.namespace)?),
         _ => {
             let id = r.pod.as_deref().context("missing pod")?;

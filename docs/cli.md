@@ -4,7 +4,8 @@ The default Nix package includes `pasiv` and `pasivd`. Enabling the NixOS
 module installs the CLI. Run it as root on the daemon host. It connects to
 `/run/pasiv.sock`. Use `--host unix` to select this socket or
 `--host unix:///absolute/path` for another local socket. The flag overrides
-`PASIV_HOST`.
+`PASIV_HOST`. Select a server namespace with `--namespace` or
+`PASIV_NAMESPACE`. The CLI defaults to `default`.
 
 ## Start a VM
 
@@ -56,15 +57,13 @@ pasiv import system ./root.raw --raw
 pasiv export system ./copy.raw
 ```
 
-Scopes are local namespaces. Everyone with socket access has full access to
-all scopes. Select one with `--scope` or `PASIV_SCOPE`. Names default to
-the `default` scope. The CLI stores each name and scope separately under
-`pasiv/cli/v1/name/<scope>/<name>` and `pasiv/cli/v1/scope/<scope>` in
-the metadata catalog. Different names can be published concurrently. VMs
-and images share a namespace within each scope. Deleting a pod releases
-its name. Preserve the `pasiv/cli/v1` pod extension when updating pod
-metadata through the API. It records the scope and image details.
-Pods without that extension appear in the default scope.
+Scopes group names within a server namespace. Select one with `--scope` or
+`PASIV_SCOPE`. Names default to the `default` scope. The CLI uses the
+`pasiv/cli/v1` extension for name bindings (`name/<scope>/<name>`) and
+scope settings (`scope/<scope>`). VMs and images share names within a scope.
+Deleting a pod releases its name. An unnamed metadata object owned by the
+pod stores its scope and image details independently of the name binding.
+Pods without such a record appear in the default scope.
 
 `cp NAME -f SOURCE` creates a frozen image. Use `--replace` to retain the
 previous image by ID and `--public` to put the new name in `global`.

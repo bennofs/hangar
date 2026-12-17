@@ -27,6 +27,8 @@ struct Cli {
     /// Local daemon (unix or unix:///path/to/socket)
     #[arg(long, env = "PASIV_HOST", default_value = "unix")]
     host: String,
+    #[arg(long, env = "PASIV_NAMESPACE", default_value = "default")]
+    namespace: String,
     #[arg(long, env = "PASIV_SCOPE", default_value = "default")]
     scope: String,
     #[command(subcommand)]
@@ -57,7 +59,7 @@ enum Op {
     Import(import::Import),
     /// Export a local frozen image as a sparse disk or snapshot directory
     Export { image: String, path: PathBuf },
-    /// Create a local namespace
+    /// Create a scope within the selected namespace
     Scope {
         name: String,
         /// Fail if the scope does not exist
@@ -166,7 +168,10 @@ struct Run {
     command: Vec<String>,
 }
 
-struct Api(PathBuf);
+struct Api {
+    path: PathBuf,
+    namespace: String,
+}
 fn send(mut s: &UnixStream, v: &impl Serialize) -> Result<()> {
     let data = serde_cbor::to_vec(v)?;
     ensure!(data.len() <= 4 << 20, "request too large");
@@ -195,9 +200,10 @@ fn recv<T: serde::de::DeserializeOwned>(mut s: &UnixStream) -> Result<T> {
 impl Api {
     fn open(&self, op: &str, mut req: Value) -> Result<UnixStream> {
         req["version"] = json!(1);
+        req["namespace"] = json!(self.namespace);
         req["op"] = json!(op);
-        let s = UnixStream::connect(&self.0)
-            .with_context(|| format!("connecting to {}", self.0.display()))?;
+        let s = UnixStream::connect(&self.path)
+            .with_context(|| format!("connecting to {}", self.path.display()))?;
         send(&s, &req)?;
         Ok(s)
     }
@@ -254,8 +260,13 @@ fn print_json(v: Value) -> Result<()> {
     Ok(())
 }
 fn main() -> Result<()> {
-    let Cli { host, scope, op } = Cli::parse();
-    let api = Api(if host == "unix" {
+    let Cli {
+        host,
+        namespace,
+        scope,
+        op,
+    } = Cli::parse();
+    let path = if host == "unix" {
         "/run/pasiv.sock".into()
     } else {
         let path = host
@@ -263,7 +274,8 @@ fn main() -> Result<()> {
             .context("Pasiv requires a local Unix socket")?;
         ensure!(path.starts_with('/'), "expected an absolute socket path");
         path.into()
-    });
+    };
+    let api = Api { path, namespace };
     if matches!(op, Op::Metrics { vm: None }) {
         return print_json(api.call("metrics", json!({}))?);
     }

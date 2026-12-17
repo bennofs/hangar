@@ -14,11 +14,11 @@ tests against a production catalog.
 
 ```sh
 tests/run.sh root@pasiv
+tests/run.sh root@pasiv cli
 tests/run.sh root@pasiv full
 ```
 
-The CLI suite is separate until the CLI sends the required namespace field.
-It requires jq and exercises names, execution, copies, offline trim and
+The CLI suite requires jq and exercises names, execution, copies, offline trim and
 raw and OCI transfers.
 
 The quick suite exercises namespace isolation, watches, initrd disk preparation, container

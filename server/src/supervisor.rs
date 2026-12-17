@@ -261,9 +261,6 @@ impl Pod {
                 v.machine = config;
                 capacity(v)?;
             }
-            if let Some(e) = r.extensions {
-                v.extensions = e;
-            }
             v.generation += 1;
         } else {
             if let Some(f) = r.frozen {
@@ -272,9 +269,6 @@ impl Pod {
             }
             if let Some(l) = r.links {
                 next.links = l;
-            }
-            if let Some(e) = r.extensions {
-                next.extensions = e;
             }
             next.generation += 1;
         }
