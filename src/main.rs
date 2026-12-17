@@ -260,7 +260,7 @@ fn main() -> Result<()> {
     } else {
         let path = host
             .strip_prefix("unix://")
-            .context("Pasiv2 requires a local Unix socket")?;
+            .context("Pasiv requires a local Unix socket")?;
         ensure!(path.starts_with('/'), "expected an absolute socket path");
         path.into()
     });
