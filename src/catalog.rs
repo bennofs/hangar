@@ -17,7 +17,11 @@ pub struct Catalog<'a> {
 }
 
 fn kind(p: &Value) -> &'static str {
-    if p["frozen"] == true { "image" } else { "vm" }
+    if p["spec"]["frozen"] == true {
+        "image"
+    } else {
+        "vm"
+    }
 }
 fn id(p: &Value) -> &str {
     p["pod"].as_str().unwrap()
@@ -54,10 +58,8 @@ impl<'a> Catalog<'a> {
                 continue;
             }
             if object["name"].is_null() {
-                if let Some(pod) = object["owner"]["pod"].as_str()
-                    && object["owner"]["vm"].is_null()
-                {
-                    records.insert(pod.to_owned(), object["data"].clone());
+                if let Some(pod) = object["spec"]["owner"]["pod"].as_str() {
+                    records.insert(pod.to_owned(), object["spec"]["data"].clone());
                 }
                 continue;
             }
@@ -67,7 +69,7 @@ impl<'a> Catalog<'a> {
             if let Some(scope) = key.strip_prefix(SCOPE) {
                 scopes.insert(scope.into(), object);
             } else if key.starts_with(NAME) {
-                let owner = object["owner"]["pod"]
+                let owner = object["spec"]["owner"]["pod"]
                     .as_str()
                     .context("missing CLI name owner")?;
                 names.insert(owner.into(), object);
@@ -86,7 +88,7 @@ impl<'a> Catalog<'a> {
     }
 
     fn save_scope(&self, name: &str, online: bool) -> Result<()> {
-        let mut fields = json!({"data":{"online":online}});
+        let mut fields = json!({"spec":{"owner":"global","data":{"online":online}}});
         if let Some(object) = self.scopes.get(name).filter(|v| !v.is_null()) {
             self.api.mutate("update", object, fields)?;
         } else {
@@ -120,7 +122,7 @@ impl<'a> Catalog<'a> {
             .strip_prefix(self.scope_of(p))?
             .strip_prefix('/')
     }
-    fn lookup(&self, target: &str) -> Result<Option<&Value>> {
+    fn resolve(&self, target: &str) -> Result<Option<(&Value, Option<&Value>)>> {
         let parts: Vec<_> = target.split('/').collect();
         let (scope, k, name) = match parts.as_slice() {
             [name] => (&*self.selected, None, *name),
@@ -130,11 +132,43 @@ impl<'a> Catalog<'a> {
             _ => bail!("invalid target {target}"),
         };
         ensure!(self.scopes.contains_key(scope), "unknown scope {scope}");
-        Ok(self.pods.iter().find(|p| {
-            self.scope_of(p) == scope
-                && k.is_none_or(|k| kind(p) == k)
-                && (id(p) == name || self.name(p) == Some(name) || p["vms"][0]["id"] == name)
-        }))
+        for p in &self.pods {
+            if self.scope_of(p) != scope || k.is_some_and(|k| kind(p) != k) {
+                continue;
+            }
+            if id(p) == name || self.name(p) == Some(name) {
+                return Ok(Some((p, None)));
+            }
+            if let Some(vm) = p["vms"]
+                .as_array()
+                .context("missing VMs")?
+                .iter()
+                .find(|v| v["vm"] == name)
+            {
+                return Ok(Some((p, Some(vm))));
+            }
+        }
+        Ok(None)
+    }
+    fn lookup(&self, target: &str) -> Result<Option<&Value>> {
+        match self.resolve(target)? {
+            Some((_, Some(_))) => bail!("expected a pod name or pod ID"),
+            Some((p, None)) => Ok(Some(p)),
+            None => Ok(None),
+        }
+    }
+    pub fn find_vm(&self, target: &str) -> Result<(&Value, &Value)> {
+        let (p, vm) = self
+            .resolve(target)?
+            .with_context(|| format!("{target} not found"))?;
+        Ok((p, vm.unwrap_or(&p["vms"][0])))
+    }
+    pub fn kill(&self, target: &str) -> Result<()> {
+        let (p, vm) = self
+            .resolve(target)?
+            .with_context(|| format!("{target} not found"))?;
+        self.api.mutate("kill", vm.unwrap_or(p), json!({}))?;
+        Ok(())
     }
     pub fn find(&self, target: &str) -> Result<&Value> {
         self.lookup(target)?
@@ -142,11 +176,12 @@ impl<'a> Catalog<'a> {
     }
     pub fn describe(&self, p: &Value) -> Value {
         let m = &p["vms"][0];
-        let cfg = &m["config"];
+        let cfg = &m["spec"];
         let status = &m["status"];
         let mut v = p.clone();
         let image = kind(p) == "image";
         v["id"] = p["pod"].clone();
+        v["frozen"] = p["spec"]["frozen"].clone();
         v["kind"] = json!(kind(p));
         v["name"] = json!(self.name(p));
         v["scope"] = json!(self.scope_of(p));
@@ -180,9 +215,13 @@ impl<'a> Catalog<'a> {
         }
         v
     }
-    pub fn inspect(&self, p: &Value) -> Result<()> {
-        let mut info = self.describe(p);
-        let sample = self.api.call("metrics", json!({"pod":id(p),"vm":0}))?;
+    pub fn inspect(&self, target: &str) -> Result<()> {
+        let (p, selected) = self
+            .resolve(target)?
+            .with_context(|| format!("{target} not found"))?;
+        let vm = selected.unwrap_or(&p["vms"][0]);
+        let mut info = selected.cloned().unwrap_or_else(|| self.describe(p));
+        let sample = self.api.call("metrics", json!({"vm":vm["vm"]}))?;
         info["disk_bytes"] = sample["disk_bytes"].clone();
         info["disk_capacity_bytes"] = sample["capacity_bytes"].clone();
         print_json(info)
@@ -195,7 +234,7 @@ impl<'a> Catalog<'a> {
         };
         ensure!(self.scopes.contains_key(scope), "unknown scope {scope}");
         for (name, object) in &self.scopes {
-            let online = object["data"]["online"] == true;
+            let online = object["spec"]["data"]["online"] == true;
             rows.push(
                 json!({"kind":"scope","name":name,"selected":*name==self.selected,"online":online}),
             );
@@ -224,21 +263,32 @@ impl<'a> Catalog<'a> {
         // Keep details on the pod when a replacement takes over its name.
         self.api.call(
             "create_metadata",
-            json!({"extension":KEY,"owner":owner,"data":{"scope":self.selected,"details":details}}),
+            json!({"extension":KEY,"spec":{"owner":owner,"data":{"scope":self.selected,"details":details}}}),
         )?;
         if let Some(old) = self.lookup(name)? {
-            self.api
-                .mutate("update", &self.names[id(old)], json!({"owner":owner}))?;
+            let binding = &self.names[id(old)];
+            let mut spec = binding["spec"].clone();
+            spec["owner"] = owner;
+            self.api.mutate("update", binding, json!({"spec":spec}))?;
         } else {
             self.api.call(
                 "create_metadata",
-                json!({"extension":KEY,"owner":owner,"name":format!("{NAME}{}/{name}", self.selected)}),
+                json!({"extension":KEY,"spec":{"owner":owner,"data":{}},"name":format!("{NAME}{}/{name}", self.selected)}),
             )?;
         }
         Ok(())
     }
-    pub fn publish(&self, p: &Value, name: String, details: Value) -> Result<()> {
-        if let Err(e) = self.bind_name(p, &name, details) {
+    pub fn publish_image(&self, p: &Value, name: String, details: Value) -> Result<()> {
+        let mut spec = p["spec"].clone();
+        spec["frozen"] = json!(true);
+        let result = self
+            .api
+            .mutate("update", p, json!({"spec":spec}))
+            .and_then(|image| self.bind_name(&image, &name, details));
+        self.finish_publication(p, result)
+    }
+    fn finish_publication(&self, p: &Value, result: Result<()>) -> Result<()> {
+        if let Err(e) = result {
             if let Err(cleanup) = self.api.mutate("delete", p, json!({})) {
                 eprintln!("could not delete {}: {cleanup:#}", id(p));
             }
@@ -257,10 +307,8 @@ impl<'a> Catalog<'a> {
         let src = self.find(&from)?.clone();
         let name = self.destination(&name, public, replace)?;
         let details = self.record(&src)["details"].clone();
-        let p = self
-            .api
-            .mutate("copy", &src, json!({"fresh":fresh,"frozen":true}))?;
-        self.publish(&p, name, details)?;
+        let p = self.api.mutate("copy", &src, json!({"fresh":fresh}))?;
+        self.publish_image(&p, name, details)?;
         println!("{}", id(&p));
         Ok(())
     }
@@ -270,12 +318,11 @@ impl<'a> Catalog<'a> {
             ensure!(self.scopes.contains_key(name), "unknown scope");
             return self.save_scope(name, online);
         }
-        let p = self.find(&target)?;
+        let (p, vm) = self.find_vm(&target)?;
         ensure!(kind(p) == "vm", "expected VM");
-        let vm = &p["vms"][0];
-        let mut config = vm["config"].clone();
+        let mut config = vm["spec"].clone();
         config["uplink"] = json!(online);
-        self.api.mutate("update", vm, json!({"config":config}))?;
+        self.api.mutate("update", vm, json!({"spec":config}))?;
         Ok(())
     }
     pub fn run(&mut self, r: Run) -> Result<()> {
@@ -313,13 +360,18 @@ impl<'a> Catalog<'a> {
                     "interfaces":5,"uplink":false,"copy_ram":true,"stop_on_exit":false
                 })
             },
-            |p| p["vms"][0]["config"].clone(),
+            |p| p["vms"][0]["spec"].clone(),
         );
         let restoring = source.is_some_and(|p| {
             let vm = &p["vms"][0];
-            !r.fresh
-                && (vm["status"]["saved"] == true
-                    || (new && vm["status"]["running"] == true && vm["config"]["copy_ram"] == true))
+            let saved = vm["status"]["saved"] == true;
+            if new {
+                !r.fresh
+                    && vm["spec"]["copy_ram"] == true
+                    && (saved || vm["status"]["running"] == true)
+            } else {
+                saved
+            }
         });
         let mode = if r.initrd {
             Some("initrd")
@@ -370,7 +422,7 @@ impl<'a> Catalog<'a> {
         {
             cfg["tty"] = json!(tty);
         }
-        if r.online || (new && self.scopes[&self.selected]["data"]["online"] == true) {
+        if r.online || (new && self.scopes[&self.selected]["spec"]["data"]["online"] == true) {
             cfg["uplink"] = json!(true);
         }
         let foreground = managed && !r.detach;
@@ -379,13 +431,13 @@ impl<'a> Catalog<'a> {
             cfg["copy_ram"] = json!(!firmware);
         }
         let p = match source {
-            None => self.api.call("create", json!({"vms":[cfg]}))?,
+            None => self.api.create(&cfg)?,
             Some(p) if new => self.api.mutate("copy", p, json!({"fresh":r.fresh}))?,
             Some(p) => p.clone(),
         };
         let vm = &p["vms"][0];
-        if cfg != vm["config"]
-            && let Err(e) = self.api.mutate("update", vm, json!({"config":cfg}))
+        if cfg != vm["spec"]
+            && let Err(e) = self.api.mutate("update", vm, json!({"spec":cfg}))
         {
             if new {
                 self.api.mutate("delete", &p, json!({}))?;
@@ -393,11 +445,11 @@ impl<'a> Catalog<'a> {
             return Err(e);
         }
         if new {
-            self.publish(&p, name.into(), json!({}))?;
+            self.finish_publication(&p, self.bind_name(&p, name, json!({})))?;
         }
         let p = self.api.mutate("start", &p, json!({}))?;
         if foreground {
-            self.api.process(&p, None, false)
+            self.api.process((&p, &p["vms"][0]), None, false)
         } else {
             println!("{}", id(&p));
             Ok(())
