@@ -19,48 +19,89 @@ fn unpack<T: serde::de::DeserializeOwned>(b: Vec<u8>) -> Result<T> {
 }
 pub fn init(pool: network::Pool) -> Result<()> {
     let c = db()?;
-    c.execute_batch(
-        "PRAGMA journal_mode=WAL;
-    CREATE TABLE IF NOT EXISTS pods(id TEXT PRIMARY KEY, data BLOB NOT NULL);
-    CREATE TABLE IF NOT EXISTS global(generation INTEGER, data BLOB);
-    CREATE TABLE IF NOT EXISTS metadata(
-        id TEXT PRIMARY KEY, name TEXT UNIQUE, owner TEXT, generation INTEGER NOT NULL, data BLOB NOT NULL
-    );
-    CREATE INDEX IF NOT EXISTS metadata_owner ON metadata(owner);
-    CREATE TABLE IF NOT EXISTS pool(id INTEGER PRIMARY KEY, config BLOB);
-    CREATE TABLE IF NOT EXISTS leases(pod TEXT PRIMARY KEY, guest TEXT UNIQUE, subnet TEXT UNIQUE);
-    CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY AUTOINCREMENT, data BLOB NOT NULL);",
-    )?;
-    c.execute(
-        "INSERT INTO global(generation,data) SELECT 1,? WHERE NOT EXISTS(SELECT 1 FROM global)",
-        [pack(&json!({}))?],
-    )?;
+    schema(&c)?;
     c.execute("INSERT OR REPLACE INTO pool VALUES(1,?)", [pack(&pool)?])?;
     Ok(())
 }
-pub fn list(c: &Connection) -> Result<Vec<Pod>> {
-    c.prepare("SELECT data FROM pods ORDER BY id")?
+fn schema(c: &Connection) -> Result<()> {
+    c.execute_batch(
+        "PRAGMA journal_mode=WAL;
+    CREATE TABLE IF NOT EXISTS namespaces(id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL, generation INTEGER NOT NULL DEFAULT 1, data BLOB);
+    CREATE TABLE IF NOT EXISTS namespace_pods(id TEXT PRIMARY KEY, namespace TEXT NOT NULL, data BLOB NOT NULL);
+    CREATE INDEX IF NOT EXISTS by_namespace ON namespace_pods(namespace,id);
+    CREATE TABLE IF NOT EXISTS namespace_metadata(
+        id TEXT PRIMARY KEY, namespace TEXT NOT NULL, name TEXT, owner TEXT,
+        generation INTEGER NOT NULL, data BLOB NOT NULL, UNIQUE(namespace,name)
+    );
+    CREATE INDEX IF NOT EXISTS namespace_owner ON namespace_metadata(namespace,owner);
+    CREATE TABLE IF NOT EXISTS pool(id INTEGER PRIMARY KEY, config BLOB);
+    CREATE TABLE IF NOT EXISTS leases(pod TEXT PRIMARY KEY, guest TEXT UNIQUE, subnet TEXT UNIQUE);
+    CREATE TABLE IF NOT EXISTS namespace_events(namespace TEXT, seq INTEGER, data BLOB NOT NULL, PRIMARY KEY(namespace,seq)) WITHOUT ROWID;",
+    )?;
+    Ok(())
+}
+pub fn list(c: &Connection, ns: &str) -> Result<Vec<Pod>> {
+    c.prepare("SELECT data FROM namespace_pods WHERE namespace=? ORDER BY id")?
+        .query_map([ns], |r| r.get(0))?
+        .map(|b| unpack(b?))
+        .collect()
+}
+pub fn load(c: &Connection, ns: &str, id: &str) -> Result<Pod> {
+    unpack(
+        c.query_row(
+            "SELECT data FROM namespace_pods WHERE namespace=? AND id=?",
+            [ns, id],
+            |r| r.get(0),
+        )
+        .context("unknown pod")?,
+    )
+}
+
+// Only daemon recovery and supervisor startup may look up pods across namespaces.
+pub fn all_pods(c: &Connection) -> Result<Vec<Pod>> {
+    c.prepare("SELECT data FROM namespace_pods")?
         .query_map([], |r| r.get(0))?
         .map(|b| unpack(b?))
         .collect()
 }
-pub fn load(c: &Connection, id: &str) -> Result<Pod> {
+pub fn supervisor_pod(c: &Connection, id: &str) -> Result<Pod> {
     unpack(
-        c.query_row("SELECT data FROM pods WHERE id=?", [id], |r| r.get(0))
-            .context("unknown pod")?,
+        c.query_row("SELECT data FROM namespace_pods WHERE id=?", [id], |r| {
+            r.get(0)
+        })?,
     )
 }
-fn event(c: &Connection, v: &Value) -> Result<()> {
-    c.execute("INSERT INTO events(data) VALUES(?)", [pack(v)?])?;
-    c.execute("DELETE FROM events WHERE seq<=last_insert_rowid()-4096", [])?;
+fn sequence(c: &Connection, ns: &str) -> Result<i64> {
+    Ok(c.query_row(
+        "SELECT coalesce(max(seq),0) FROM namespace_events WHERE namespace=?",
+        [ns],
+        |r| r.get(0),
+    )?)
+}
+fn event(c: &Connection, ns: &str, v: &Value) -> Result<()> {
+    let seq = sequence(c, ns)? + 1;
+    c.execute(
+        "INSERT INTO namespace_events VALUES(?,?,?)",
+        params![ns, seq, pack(v)?],
+    )?;
+    c.execute(
+        "DELETE FROM namespace_events WHERE namespace=? AND seq<=?",
+        params![ns, seq - 4096],
+    )?;
     Ok(())
 }
 fn store(c: &Connection, p: &Pod, vm: Option<usize>) -> Result<()> {
-    c.execute(
-        "INSERT OR REPLACE INTO pods VALUES(?,?)",
-        params![p.id, pack(p)?],
+    let written = c.execute(
+        "INSERT INTO namespace_pods VALUES(?,?,?)
+         ON CONFLICT(id) DO UPDATE SET data=excluded.data WHERE namespace=excluded.namespace",
+        params![p.id, p.namespace, pack(p)?],
     )?;
-    event(c, &vm.map_or_else(|| p.spec(), |i| p.vms[i].spec()))
+    ensure!(written == 1, "pod ID collision");
+    event(
+        c,
+        &p.namespace,
+        &vm.map_or_else(|| p.spec(), |i| p.vms[i].spec()),
+    )
 }
 pub fn save(p: &Pod, vm: Option<usize>) -> Result<()> {
     let mut c = db()?;
@@ -73,40 +114,55 @@ pub fn delete(p: &Pod) -> Result<()> {
     let mut c = db()?;
     let t = c.transaction_with_behavior(Immediate)?;
     let owned = t
-        .prepare("SELECT id FROM metadata WHERE owner=?")?
-        .query_map([&p.id], |row| row.get::<_, String>(0))?
+        .prepare("SELECT id FROM namespace_metadata WHERE namespace=? AND owner=?")?
+        .query_map([&p.namespace, &p.id], |row| row.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for id in owned {
-        delete_metadata(&t, &id)?;
+        delete_metadata(&t, &p.namespace, &id)?;
     }
-    t.execute("DELETE FROM pods WHERE id=?", [&p.id])?;
+    ensure!(
+        t.execute(
+            "DELETE FROM namespace_pods WHERE namespace=? AND id=?",
+            [&p.namespace, &p.id]
+        )? == 1,
+        "unknown pod"
+    );
     t.execute("DELETE FROM leases WHERE pod=?", [&p.id])?;
-    event(&t, &json!({"deleted":true,"pod":p.id}))?;
+    event(&t, &p.namespace, &json!({"deleted":true,"pod":p.id}))?;
     t.commit()?;
     for v in &p.vms {
         fs::remove_dir_all(v.dir())?;
     }
     Ok(())
 }
-fn current(c: &Connection) -> Result<Value> {
-    let (generation, b): (i64, Vec<u8>) =
-        c.query_row("SELECT generation,data FROM global", [], |r| {
-            Ok((r.get(0)?, r.get(1)?))
-        })?;
+fn current(c: &Connection, ns: &str) -> Result<Value> {
+    use rusqlite::OptionalExtension;
+    let (generation, b): (i64, Option<Vec<u8>>) = c
+        .query_row(
+            "SELECT generation,data FROM namespaces WHERE name=?",
+            [ns],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?
+        .unwrap_or((1, None));
+    let extensions: Extensions = b.map(unpack).transpose()?.unwrap_or_default();
     let (cpus, memory) = supervisor::host_capacity()?;
-    Ok(
-        json!({"generation":generation,"extensions":unpack::<Extensions>(b)?,"cpus":cpus,"memory_mib":memory}),
-    )
+    Ok(json!({"generation":generation,"extensions":extensions,"cpus":cpus,"memory_mib":memory}))
 }
 pub fn global(c: &mut Connection, r: &Request) -> Result<Value> {
+    let ns = &r.namespace;
     let t = c.transaction_with_behavior(Immediate)?;
-    r.check(current(&t)?["generation"].as_u64().unwrap())?;
+    r.check(current(&t, ns)?["generation"].as_u64().unwrap())?;
     t.execute(
-        "UPDATE global SET generation=generation+1,data=?",
-        [pack(r.extensions.as_ref().context("missing extensions")?)?],
+        "INSERT INTO namespaces(name,generation,data) VALUES(?,2,?)
+         ON CONFLICT(name) DO UPDATE SET generation=generation+1,data=excluded.data",
+        params![
+            ns,
+            pack(r.extensions.as_ref().context("missing extensions")?)?
+        ],
     )?;
-    let v = current(&t)?;
-    event(&t, &v)?;
+    let v = current(&t, ns)?;
+    event(&t, ns, &v)?;
     t.commit()?;
     Ok(v)
 }
@@ -124,23 +180,30 @@ fn metadata_spec(row: &rusqlite::Row) -> Result<Value> {
 fn metadata(c: &Connection, r: &Request) -> Result<Value> {
     let (sql, key) = match (&r.metadata, &r.name) {
         (Some(id), None) => (
-            "SELECT id,name,owner,generation,data FROM metadata WHERE id=?",
+            "SELECT id,name,owner,generation,data FROM namespace_metadata WHERE namespace=? AND id=?",
             id,
         ),
         (None, Some(name)) => (
-            "SELECT id,name,owner,generation,data FROM metadata WHERE name=?",
+            "SELECT id,name,owner,generation,data FROM namespace_metadata WHERE namespace=? AND name=?",
             name,
         ),
         _ => bail!("specify metadata ID or name"),
     };
     let mut stmt = c.prepare(sql)?;
-    metadata_spec(stmt.query([key])?.next()?.context("unknown metadata")?)
+    metadata_spec(
+        stmt.query([&r.namespace, key])?
+            .next()?
+            .context("unknown metadata")?,
+    )
 }
 
-fn delete_metadata(c: &Connection, id: &str) -> Result<Value> {
-    c.execute("DELETE FROM metadata WHERE id=?", [id])?;
+fn delete_metadata(c: &Connection, ns: &str, id: &str) -> Result<Value> {
+    c.execute(
+        "DELETE FROM namespace_metadata WHERE namespace=? AND id=?",
+        [ns, id],
+    )?;
     let v = json!({"metadata":id,"deleted":true});
-    event(c, &v)?;
+    event(c, ns, &v)?;
     Ok(v)
 }
 
@@ -148,8 +211,8 @@ pub fn mutate_metadata(c: &mut Connection, r: &Request) -> Result<Value> {
     let t = c.transaction_with_behavior(Immediate)?;
     if let Some(owner) = &r.owner {
         ensure!(
-            t.prepare("SELECT 1 FROM pods WHERE id=?")?
-                .exists([owner])?,
+            t.prepare("SELECT 1 FROM namespace_pods WHERE namespace=? AND id=?")?
+                .exists([&r.namespace, owner])?,
             "unknown owner pod"
         );
     }
@@ -161,8 +224,8 @@ pub fn mutate_metadata(c: &mut Connection, r: &Request) -> Result<Value> {
         ensure!(r.name.as_deref() != Some(""), "empty metadata name");
         let id = random(12)?;
         let inserted = t.execute(
-            "INSERT INTO metadata(id,name,owner,generation,data) VALUES(?,?,?,1,?) ON CONFLICT(name) DO NOTHING",
-            params![id,r.name,r.owner,pack(r.extensions.as_ref().unwrap_or(&Extensions::new()))?],
+            "INSERT INTO namespace_metadata(namespace,id,name,owner,generation,data) VALUES(?,?,?,?,1,?) ON CONFLICT(namespace,name) DO NOTHING",
+            params![r.namespace,id,r.name,r.owner,pack(r.extensions.as_ref().unwrap_or(&Extensions::new()))?],
         )?;
         ensure!(inserted == 1, "metadata name already exists");
         id
@@ -172,13 +235,13 @@ pub fn mutate_metadata(c: &mut Connection, r: &Request) -> Result<Value> {
         r.check(current["generation"].as_u64().unwrap())?;
         match r.op.as_str() {
             "delete" => {
-                let v = delete_metadata(&t, id)?;
+                let v = delete_metadata(&t, &r.namespace, id)?;
                 t.commit()?;
                 return Ok(v);
             }
             "update" => {
-                t.execute("UPDATE metadata SET generation=generation+1,owner=coalesce(?,owner),data=? WHERE id=?",
-                    params![r.owner,pack(r.extensions.as_ref().context("missing extensions")?)?,id])?;
+                t.execute("UPDATE namespace_metadata SET generation=generation+1,owner=coalesce(?,owner),data=? WHERE namespace=? AND id=?",
+                    params![r.owner,pack(r.extensions.as_ref().context("missing extensions")?)?,r.namespace,id])?;
             }
             _ => bail!("invalid metadata operation"),
         }
@@ -187,22 +250,24 @@ pub fn mutate_metadata(c: &mut Connection, r: &Request) -> Result<Value> {
     let v = metadata(
         &t,
         &Request {
+            namespace: r.namespace.clone(),
             metadata: Some(id),
             ..Default::default()
         },
     )?;
-    event(&t, &v)?;
+    event(&t, &r.namespace, &v)?;
     t.commit()?;
     Ok(v)
 }
 
 pub fn observe(c: &mut Connection, s: &UnixStream, r: &Request) -> Result<Value> {
     let t = c.transaction()?;
-    let mut seq: i64 = t.query_row("SELECT coalesce(max(seq),0) FROM events", [], |r| r.get(0))?;
+    let ns = &r.namespace;
+    let mut seq = sequence(&t, ns)?;
     let initial = if r.metadata.is_some() || r.name.is_some() {
         metadata(&t, r)?
     } else if let Some(id) = &r.pod {
-        let p = load(&t, id)?;
+        let p = load(&t, ns, id)?;
         if let Some(i) = r.vm {
             p.vms.get(i).context("unknown VM")?.spec()
         } else {
@@ -211,21 +276,23 @@ pub fn observe(c: &mut Connection, s: &UnixStream, r: &Request) -> Result<Value>
     } else {
         ensure!(r.vm.is_none(), "missing pod");
         let objects = t
-            .prepare("SELECT id,name,owner,generation,data FROM metadata ORDER BY id")?
-            .query([])?
+            .prepare("SELECT id,name,owner,generation,data FROM namespace_metadata WHERE namespace=? ORDER BY id")?
+            .query([ns])?
             .and_then(metadata_spec)
             .collect::<Result<Vec<_>>>()?;
-        json!({"global":current(&t)?,"metadata":objects,"pods":list(&t)?.iter().map(Pod::spec).collect::<Vec<_>>()})
+        json!({"global":current(&t,ns)?,"metadata":objects,"pods":list(&t,ns)?.iter().map(Pod::spec).collect::<Vec<_>>()})
     };
     t.commit()?;
     if r.op == "get" {
         return Ok(initial);
     }
     write(s, &initial)?;
-    let mut stmt = c.prepare("SELECT seq,data FROM events WHERE seq>? ORDER BY seq LIMIT 64")?;
+    let mut stmt = c.prepare(
+        "SELECT seq,data FROM namespace_events WHERE namespace=? AND seq>? ORDER BY seq LIMIT 64",
+    )?;
     loop {
         let events = stmt
-            .query_map([seq], |r| {
+            .query_map(params![ns, seq], |r| {
                 Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -280,7 +347,19 @@ pub fn create(c: &mut Connection, r: &Request, source: Option<&Pod>) -> Result<V
     } else {
         r.vms.clone().context("missing vms")?
     };
+    c.execute(
+        "INSERT OR IGNORE INTO namespaces(name) VALUES(?)",
+        [&r.namespace],
+    )?;
+    // Namespace rows are permanent. Their IDs double as stable Linux link
+    // groups across supervisor restarts, including when an uplink is added later.
+    let network_group = c.query_row(
+        "SELECT id FROM namespaces WHERE name=?",
+        [&r.namespace],
+        |row| row.get::<_, u32>(0),
+    )?;
     let mut p = Pod {
+        namespace: r.namespace.clone(),
         id: random(12)?,
         generation: 1,
         state: "stopped".into(),
@@ -298,6 +377,7 @@ pub fn create(c: &mut Connection, r: &Request, source: Option<&Pod>) -> Result<V
     };
     for (index, machine) in configs.into_iter().enumerate() {
         p.vms.push(Vm {
+            network_group,
             pod: p.id.clone(),
             id: random(12)?,
             index,
@@ -381,4 +461,28 @@ pub fn publish(c: &mut Connection, p: &mut Pod, index: Option<usize>) -> Result<
     store(&t, p, index)?;
     t.commit()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn watch_retention_is_per_namespace() -> Result<()> {
+        let c = Connection::open_in_memory()?;
+        schema(&c)?;
+        event(&c, "quiet", &json!(1))?;
+        for i in 1..=4097 {
+            event(&c, "busy", &json!(i))?;
+        }
+        assert_eq!(sequence(&c, "quiet")?, 1);
+        assert_eq!(sequence(&c, "busy")?, 4097);
+        let oldest: i64 = c.query_row(
+            "SELECT min(seq) FROM namespace_events WHERE namespace='busy'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(oldest, 2);
+        Ok(())
+    }
 }

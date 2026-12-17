@@ -50,7 +50,15 @@ pub fn prepare(v: &Vm) -> Result<()> {
     // Link-local next hops work for both families (RFC 5549). The host
     // routes the same guest addresses regardless of which side owns them.
     ip(&["-6", "addr", "add", "fe80::1/64", "dev", &h, "nodad"])?;
-    apply(None, &host_rules(&h, &guest, &prefix))?;
+    ip(&[
+        "link",
+        "set",
+        "dev",
+        &h,
+        "group",
+        &v.network_group.to_string(),
+    ])?;
+    apply(None, &host_rules(&h, &guest, &prefix, v.network_group))?;
     checkpoint!("network.firewall");
     ip(&["link", "set", &h, "up"])?;
     setup(&h)?;
@@ -98,7 +106,7 @@ fn remove_rules(h: &str) -> String {
 }
 
 // Host-originated packets never traverse this hook.
-fn host_rules(h: &str, guest: &str, prefix: &str) -> String {
+fn host_rules(h: &str, guest: &str, prefix: &str, group: u32) -> String {
     let remove = remove_rules(h);
     format!(
         r#"
@@ -120,6 +128,8 @@ fn host_rules(h: &str, guest: &str, prefix: &str) -> String {
  type filter hook forward priority -100; policy accept;
  iifname "{h}" ip saddr != {guest} drop
  iifname "{h}" ip6 saddr != {prefix} drop
+ iifname "{h}" oifname "pz*" meta oifgroup != {group} drop
+ iifname "pz*" oifname "{h}" meta iifgroup != {group} drop
  iifname "{h}" oifname "pz*" accept
  iifname "pz*" oifname "{h}" accept
  iifname "{h}" ct direction reply ct state established accept

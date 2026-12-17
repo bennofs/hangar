@@ -143,6 +143,7 @@ struct Runtime {
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct Vm {
+    network_group: u32,
     pod: String,
     id: String,
     lease: Option<network::Lease>,
@@ -177,6 +178,7 @@ impl Vm {
 }
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Pod {
+    namespace: String,
     id: String,
     generation: u64,
     frozen: bool,
@@ -230,6 +232,7 @@ impl Pod {
 #[derive(Serialize, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 struct Request {
+    namespace: String,
     version: u8,
     fresh: Option<bool>,
     timeout: Option<std::num::NonZeroU16>,
@@ -278,7 +281,8 @@ fn bind(path: &Path) -> Result<UnixListener> {
     fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
     Ok(l)
 }
-fn connect(id: &str) -> Result<UnixStream> {
+fn connect(p: &Pod) -> Result<UnixStream> {
+    let id = p.id.as_str();
     ensure!(
         id.len() == 24 && id.bytes().all(|c| c.is_ascii_hexdigit()),
         "invalid pod"
@@ -287,7 +291,6 @@ fn connect(id: &str) -> Result<UnixStream> {
     if let Ok(s) = UnixStream::connect(&path) {
         return Ok(s);
     }
-    load(&db()?, id)?;
     let unit = format!("pasiv-pod-{id}");
     let result = run(Command::new("systemd-run").args([
         "--collect",
@@ -312,6 +315,10 @@ fn dispatch(s: &UnixStream) -> Result<Value> {
     s.set_read_timeout(Some(Duration::from_secs(30)))?;
     let r: Request = read(s, 4 << 20)?;
     ensure!(r.version == 1, "unsupported version");
+    ensure!(
+        !r.namespace.trim().is_empty() && r.namespace.len() <= 255,
+        "invalid namespace"
+    );
     let mut c = db()?;
     let metadata =
         r.metadata.is_some() || r.name.is_some() || r.owner.is_some() || r.op == "create_metadata";
@@ -329,11 +336,11 @@ fn dispatch(s: &UnixStream) -> Result<Value> {
         "get" | "watch" => observe(&mut c, s, &r),
         "create" => create(&mut c, &r, None),
         "update" if r.pod.is_none() => global(&mut c, &r),
-        "metrics" if r.pod.is_none() => metrics::sample(None),
+        "metrics" if r.pod.is_none() => metrics::namespace(&list(&c, &r.namespace)?),
         _ => {
             let id = r.pod.as_deref().context("missing pod")?;
+            let p = load(&c, &r.namespace, id)?;
             if matches!(r.op.as_str(), "exec" | "attach") {
-                let p = load(&c, id)?;
                 let v = p
                     .vms
                     .get(r.vm.context("missing vm")?)
@@ -383,7 +390,7 @@ fn dispatch(s: &UnixStream) -> Result<Value> {
                     write(s, &f)?;
                 }
             }
-            let supervisor = connect(id)?;
+            let supervisor = connect(&p)?;
             write(&supervisor, &r)?;
             read(&supervisor, 64 << 20)
         }
@@ -413,9 +420,9 @@ fn main() -> Result<()> {
     lock.try_lock()?;
     init(pool)?;
     network::reload_firewall()?;
-    for p in list(&db()?)? {
+    for p in all_pods(&db()?)? {
         if !matches!(p.state.as_str(), "stopped" | "suspended") {
-            connect(&p.id)?;
+            connect(&p)?;
         }
     }
     for stream in bind(Path::new("/run/pasiv.sock"))?.incoming() {

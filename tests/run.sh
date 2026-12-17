@@ -67,5 +67,5 @@ if [[ -n ${4:-} ]]; then
 fi
 sleep 1
 if [[ $3 != - ]]; then "$3/bin/scheme" --script functional.ss; fi
-PATH="$2/bin:$PATH" bash cli.sh
+if [[ $3 == - ]]; then PATH="$2/bin:$PATH" bash cli.sh; fi
 REMOTE

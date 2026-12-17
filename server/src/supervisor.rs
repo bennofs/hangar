@@ -317,6 +317,10 @@ impl Pod {
         self.shutdown(false)
     }
     fn handle(&mut self, r: Request) -> Result<Value> {
+        ensure!(
+            r.namespace == self.namespace && r.pod.as_ref() == Some(&self.id),
+            "unknown pod"
+        );
         let vm =
             r.vm.map(|i| self.vms.get(i).context("unknown VM"))
                 .transpose()?;
@@ -329,7 +333,7 @@ impl Pod {
             "metrics" => {
                 let v = vm.context("missing vm")?;
                 let mut m = if v.live.running {
-                    metrics::sample(Some(v))?
+                    metrics::sample(v)?
                 } else {
                     json!({})
                 };
@@ -441,7 +445,7 @@ impl Pod {
     }
 }
 pub fn serve(id: &str) -> Result<()> {
-    let mut p = load(&db()?, id)?;
+    let mut p = supervisor_pod(&db()?, id)?;
     for v in &mut p.vms {
         capacity(v)?;
         serial(v)?;

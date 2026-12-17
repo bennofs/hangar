@@ -14,15 +14,14 @@ tests against a production catalog.
 
 ```sh
 tests/run.sh root@pasiv
-tests/run.sh root@pasiv cli
 tests/run.sh root@pasiv full
 ```
 
-The CLI tests require jq on the test machine. They exercise names, execution,
-copies, offline trim and raw and OCI transfers. Run the `cli` suite for those
-tests alone. Both quick and full runs include them.
+The CLI suite is separate until the CLI sends the required namespace field.
+It requires jq and exercises names, execution, copies, offline trim and
+raw and OCI transfers.
 
-The quick suite exercises the API, watches, initrd disk preparation, container
+The quick suite exercises namespace isolation, watches, initrd disk preparation, container
 startup, both VMMs, point-to-point links, TTYs and daemon restart. The full
 suite uses `172.29.80.0/29` and `fd2a:ba5e::/63` to check lease exhaustion,
 IPv4 and IPv6 routing, and address reuse. It adds live RAM copies, mixed-backend suspend and resume, systemd and

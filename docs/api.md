@@ -27,22 +27,41 @@ Connect to the root-only Unix stream socket `/run/pasiv.sock`. Each connection
 carries one operation. Use separate connections for concurrent operations,
 watches and terminals. Each frame has a four-byte unsigned big-endian byte
 count followed by a CBOR value. Client frames are limited to 4 MiB. Requests
-are maps with text keys, integer `version` equal to 1, and text `op`. A failure
+are maps with text keys, integer `version` equal to 1, and required text fields
+`namespace` and `op`. A failure
 is a map with a text `error`. The examples show decoded values in JSON.
 
-For local command examples see the [CLI guide](cli.md).
+## Namespaces
+
+Every operation selects exactly one namespace. Names are case-sensitive,
+contain at least one non-whitespace character and take up to 255 UTF-8 bytes.
+There is no default. An unused name starts with no pods and empty global
+extensions at generation 1. No registration or authentication is required.
+Anyone with socket access can select any namespace.
+
+Global metadata, generations, metrics, and watch history belong to the
+selected namespace. A foreign pod ID returns the same error as an unknown
+ID, including on copy and process requests. Copies stay in the source
+namespace. Follow-up frames on an open stream inherit its namespace.
+
+Uplinks use distinct addresses from the host pools. The host routes guest
+traffic between pods only within a namespace. Host access, internet access
+and the host's physical capacity remain unchanged. Global `metrics` returns
+`pods`, `vms`, `running_vms` and allocated `disk_bytes` for this namespace.
+
+The current CLI does not send the required namespace field.
 
 ## First boot
 
 ```json
-{"version":1,"op":"create","vms":[{"args":["sh"],"tty":true,"uplink":true},{}],"links":[[[0,1],[1,0]]]}
+{"version":1,"namespace":"build","op":"create","vms":[{"args":["sh"],"tty":true,"uplink":true},{}],"links":[[[0,1],[1,0]]]}
 ```
 
 The response is a stopped pod. Use its generated `pod` and current
 `generation` in the next request.
 
 ```json
-{"version":1,"op":"start","pod":"0123456789abcdef01234567","generation":1}
+{"version":1,"namespace":"build","op":"start","pod":"0123456789abcdef01234567","generation":1}
 ```
 
 VM 0 is the main VM. Other entries are sidecars. VM indices are stable
@@ -82,7 +101,7 @@ Include the target object's current `generation` on update, lifecycle, copy
 and delete requests. Only spec updates advance it. VM updates publish the
 full VM spec to global, pod and VM subscribers without changing the pod
 generation. Status changes also publish events. A watch that falls more than
-4096 events behind can receive an error. Reconnect to get fresh state.
+4096 events behind in its namespace can receive an error. Reconnect to get fresh state.
 Deletion events carry the pod ID and `deleted` set to true.
 
 Updates replace each supplied field in full. Put application metadata under
@@ -96,15 +115,15 @@ changes require a stopped VM without saved RAM. Pod updates can replace
 
 The top-level `metadata` array in a global snapshot contains independently
 versioned objects. Each has a generated `metadata` ID and starts at generation
-1. A supplied `name` must be nonempty and unique across the catalog. Names
+1. A supplied `name` must be nonempty and unique within its namespace. Names
 are immutable and compared exactly. Concurrent creates for the same name
 have one winner. Multiple unnamed objects are allowed.
 
 ```json
-{"version":1,"op":"create_metadata","name":"example.org/jobs/v1/build","extensions":{"example.org/job/v1":{"queued":true}}}
-{"version":1,"op":"get","name":"example.org/jobs/v1/build"}
-{"version":1,"op":"update","metadata":"0123456789abcdef01234567","generation":1,"extensions":{"example.org/job/v1":{"queued":false}}}
-{"version":1,"op":"delete","metadata":"0123456789abcdef01234567","generation":2}
+{"version":1,"namespace":"build","op":"create_metadata","name":"example.org/jobs/v1/build","extensions":{"example.org/job/v1":{"queued":true}}}
+{"version":1,"namespace":"build","op":"get","name":"example.org/jobs/v1/build"}
+{"version":1,"namespace":"build","op":"update","metadata":"0123456789abcdef01234567","generation":1,"extensions":{"example.org/job/v1":{"queued":false}}}
+{"version":1,"namespace":"build","op":"delete","metadata":"0123456789abcdef01234567","generation":2}
 ```
 
 Use either `name` or `metadata` for get and watch. Writes require the ID
@@ -113,7 +132,7 @@ Updates replace `extensions` and advance only this object's generation.
 Global watches include these changes. An object watch follows its initial
 ID and ends with a `deleted` event carrying that ID.
 
-An optional `owner` identifies an existing pod. Deleting the pod also deletes
+An optional `owner` identifies a pod in the same namespace. Deleting it also deletes
 its objects and releases their names in the same transaction. An update can
 transfer ownership to another pod. Omitting `owner` preserves it.
 
