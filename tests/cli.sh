@@ -16,6 +16,18 @@ cleanup() {
 trap cleanup EXIT
 echo 'CLI names, process streams, copy, lifecycle and raw image round trip'
 id=$(pasiv run "$vm" --initrd --blank -dt -- sh -c 'printf first; read line; printf second; exit 23')
+if [[ ${PASIV_SNAPSHOTS:-} == 1 ]]; then
+  pasiv cp "$image" -f "$vm"
+  printf 'go\n' | timeout 60 pasiv run "$copy" -tf "$image" >"$tmp/restored" && exit 1 || test "$?" = 23
+  grep -q second "$tmp/restored"
+  pasiv kill "$copy"
+  pasiv rm "$copy"
+  restored=$(timeout 60 pasiv run "$copy" -dtf "$image" </dev/null)
+  pasiv inspect "$copy" | jq -e --arg id "$restored" '.id == $id and .running' >/dev/null
+  pasiv kill "$copy"
+  pasiv rm "$copy"
+  pasiv rm "$image"
+fi
 test "$(printf '\020\021' | pasiv attach "$vm")" = first
 printf 'go\n' | pasiv attach "$vm" >"$tmp/reattach" && exit 1 || test "$?" = 23
 grep -q second "$tmp/reattach"

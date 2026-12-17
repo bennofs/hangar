@@ -32,14 +32,16 @@ Boot modes are `--initrd`, `--linux` (container), `--systemd`, `--uefi`
 and `--windows`. The two firmware modes require Cloud Hypervisor.
 Use `--backend cloud-hypervisor` to select it for Linux.
 
-Foreground runs return the process status and stop on main process exit.
+Foreground runs return the process status. New foreground workloads stop the
+VM on exit. When restoring memory, `run` attaches to the saved workload
+unless you pass `-d`. The saved stop-on-exit setting still applies.
 Use `-t` for a terminal, Ctrl-P Ctrl-Q to detach and `pasiv attach NAME` to
 connect again. Each attachment replays and clears the last 64 KiB of output
 produced while detached, then shows live output. If the workload has
 already exited and its VM is still running, attach once to retrieve the
-remaining output and exit status. A detached boot (`-d`) prints the pod ID and keeps the VM
-up after the process exits. Firmware, systemd and memory restores run
-detached. Use `stop --timeout SECONDS` for graceful shutdown, `kill` for
+remaining output and exit status. With `-d`, `run` prints the pod ID and
+keeps newly booted VMs up after the process exits. Firmware and systemd
+boots run detached. Use `stop --timeout SECONDS` for graceful shutdown, `kill` for
 immediate poweroff, or `suspend` and `resume` to preserve the entire pod.
 
 ## Images and scopes
