@@ -83,5 +83,5 @@ VMs can set whether pod copies preserve RAM contents or not. Container/initrd bo
 
 ## Testing
 
-- For testing, build a simple API client using chez scheme and structure the tests clearly: first "basic/normal" use cases, then edge cases. the high level test cases should be in a single file (scaffolding/api client can be in another file) which clearly shows which functionality is tested, from easy to complex
+- Write the functional tests in Nim. Keep the high-level cases in one file, starting with common uses and progressing to edge cases. Keep the API client and protocol helpers separate.
 - Inject faults throughout the code and verify at each fault point that running pods can still be stopped or killed, stopped pods started and suspended pods resumed.

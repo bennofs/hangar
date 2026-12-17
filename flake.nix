@@ -14,7 +14,16 @@
       in {
         default = pasiv;
         inherit pasiv; inherit (pasiv) guest;
-        scheme = pkgs.chez;
+        functional = pkgs.runCommand "pasiv-functional" {
+          nativeBuildInputs = [ pkgs.nim pkgs.stdenv.cc ];
+        } ''
+          mkdir -p $out/bin
+          cp ${./tests/client.nim} client.nim
+          cp ${./tests/functional.nim} functional.nim
+          # Keep compiler store paths out of assertions and stack traces.
+          nim c --filenames:canonical --excessiveStackTrace:off \
+            --nimcache:$TMPDIR/nimcache -o:$out/bin/functional functional.nim
+        '';
         systemd = import ./tests/systemd.nix { inherit pkgs; };
         uefi = import ./tests/uefi.nix { inherit pkgs; inherit (pasiv) guest; };
         fault-injection = pasiv.override { faultInjection = true; };

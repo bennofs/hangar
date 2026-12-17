@@ -9,8 +9,8 @@ case $mode in
   full) pkg=$(./build .#fault-injection);;
   *) exit 2;;
 esac
-scheme=$(./build .#scheme)
-paths=("$pkg" "$scheme")
+functional=$(./build .#functional)
+paths=("$pkg" "$functional")
 if [[ $mode == full ]]; then
   systemd=$(./build .#systemd)
   uefi=$(./build .#uefi)
@@ -18,8 +18,7 @@ if [[ $mode == full ]]; then
 fi
 nix copy --to "ssh://$host" "${paths[@]}"
 dir=$(ssh "$host" mktemp -d)
-scp -q tests/{client,functional}.ss "$host:$dir/"
-ssh "$host" bash -s -- "$dir" "$pkg" "$scheme" "${systemd:-}" "${uefi:-}" <<'REMOTE'
+ssh "$host" bash -s -- "$dir" "$pkg" "$functional" "${systemd:-}" "${uefi:-}" <<'REMOTE'
 set -euo pipefail
 cd "$1"
 args=()
@@ -39,7 +38,6 @@ cleanup() {
   elif [[ ${fault_daemon:-} == yes ]]; then
     systemctl stop pasiv
   fi
-  rm -f client.ss functional.ss
   rmdir "$1"
 }
 trap 'cleanup "$1"' EXIT
@@ -62,5 +60,5 @@ if [[ -n ${4:-} ]]; then
   export PASIV_FAULTS=1 PASIV_SNAPSHOTS=1
 fi
 sleep 1
-"$3/bin/scheme" --script functional.ss
+"$3/bin/functional"
 REMOTE

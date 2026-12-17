@@ -26,10 +26,12 @@ host-sized RAM snapshots. The Windows configuration uses a Linux EFI probe
 with a virtual TPM on x86-64. Actual Windows boot requires a separate
 compatible guest image.
 
-The high-level cases are in [functional.ss](../tests/functional.ss). The
-[Chez client](../tests/client.ss) implements CBOR sequences and Unix socket
-transport. Run the script from its directory with `scheme --script functional.ss`
-against an already running daemon to skip deployment and optional tests.
+The [functional cases](../tests/functional.nim) use a small [Nim client](../tests/client.nim)
+that reads and writes CBOR sequences over a Unix socket. The runner builds
+the executable locally and copies it with the daemon. The test host does
+not need a Nim compiler. To run against an existing test daemon without
+deployment or optional cases, run `"$(./build .#functional)/bin/functional"`
+as root on that host.
 
 Only the fault-injection build reads `/var/lib/pasiv/fault`. Each checkpoint
 consumes one matching name and returns an error. The suite verifies the
