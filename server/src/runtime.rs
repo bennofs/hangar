@@ -246,7 +246,7 @@ impl Watch {
         self.reboot.as_ref().is_some_and(|s| s.accept().is_ok())
     }
 }
-fn watch(v: &mut Vm, pid: u32) -> Result<()> {
+pub(super) fn watch(v: &mut Vm, pid: u32) -> Result<()> {
     use rustix::process::{Pid, PidfdFlags, pidfd_open};
     let pid = Pid::from_raw(pid.try_into()?).context("invalid VMM PID")?;
     let pidfd = File::from(pidfd_open(pid, PidfdFlags::empty())?);

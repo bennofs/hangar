@@ -21,10 +21,13 @@ pasiv run demo --from base -- sh -c 'echo hello'
 pasiv rm demo
 ```
 
-A VM name identifies a pod. Process, network, trim, serial and VM metrics
-commands use VM 0. Lifecycle operations apply to the entire pod. You can
-also use pod IDs and main VM IDs. Use `inspect` to see the full pod, including
-any sidecars created through the [API](api.md).
+A name identifies a pod. For process, network, serial and VM metrics commands,
+a name or pod ID selects the main VM. Supply a VM ID to target a specific
+VM, including a sidecar. Use `inspect NAME` to see the full pod and its
+VM IDs under `vms[].vm`, or `inspect VM_ID` for one VM.
+
+`kill NAME` and `kill POD_ID` power off the entire pod. `kill VM_ID` restarts
+only that VM. Other pod lifecycle commands take a name or pod ID.
 
 `run` starts a stopped VM, or creates one from `--from`, the selected scope's
 `default` image, or `global/default`, in that order. Use `--no-create` to
@@ -42,8 +45,9 @@ produced while detached, then shows live output. If the workload has
 already exited and its VM is still running, attach once to retrieve the
 remaining output and exit status. With `-d`, `run` prints the pod ID and
 keeps newly booted VMs up after the process exits. Firmware and systemd
-boots run detached. Use `stop --timeout SECONDS` for graceful shutdown, `kill` for
-immediate poweroff, or `suspend` and `resume` to preserve the entire pod.
+boots run detached. `stop` waits indefinitely for graceful shutdown.
+To force poweroff while it waits, run `kill` with the pod name or pod ID
+from another terminal. Use `suspend` and `resume` to preserve the entire pod.
 
 ## Images and scopes
 
@@ -68,7 +72,7 @@ Pods without such a record appear in the default scope.
 `cp NAME -f SOURCE` creates a frozen image. Use `--replace` to retain the
 previous image by ID and `--public` to put the new name in `global`.
 A live managed copy can include RAM. Use `--fresh` on `cp` or `run` for a
-disk-only copy, including when overriding a saved configuration.
+disk-only copy.
 
 `import` builds an image in a tools VM. Supply an OCI archive or a
 `docker://` reference and optionally `--fs xfs` (default ext4). Use
@@ -83,11 +87,7 @@ unmodified raw import preserves its original length.
 ## Resources and networking
 
 VMs use host CPU, memory and disk capacity. Each VM has one disk.
-Use `pasiv disk trim NAME` to trim a mounted root filesystem in a running
-container or systemd VM. On a stopped VM, Pasiv boots an isolated tools
-initrd to trim the disk without starting the installed workload.
 
 Networking defaults to isolated. Use `run --online`, `network NAME online`
 or `network scope online` to enable an uplink. Use `offline` to disable it.
 Changing a VM's uplink requires a stopped VM without saved RAM.
-TCP and UDP tunnels connect to the running VM's uplink from the host.

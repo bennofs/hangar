@@ -441,6 +441,7 @@ dependencies = [
  "rustix",
  "rustix-libc-wrappers",
  "serde",
+ "serde_cbor",
  "serde_json",
  "sha2",
  "signal-hook",

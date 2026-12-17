@@ -1,5 +1,5 @@
 //! Only shared contract between the client, broker and guest.
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, Read, Write};
 
@@ -27,8 +27,6 @@ pub enum Guest {
     Identity(String, [String; 4], u8),
     Sync,
     OfflineMemory(u64),
-    TrimRoot,
-    TrimDisk,
     Poweroff,
     Metrics,
     Status,
@@ -36,8 +34,6 @@ pub enum Guest {
 }
 #[derive(Serialize, Deserialize)]
 pub enum Frame {
-    /// Exactly this many binary stdin bytes follow the frame header.
-    Input(u32),
     Data(Vec<u8>),
     Error(Vec<u8>),
     Eof,
@@ -50,14 +46,38 @@ pub enum Frame {
     ShellExit(i32),
 }
 pub fn send(mut w: impl Write, msg: &impl Serialize) -> Result<()> {
-    let mut b = serde_json::to_vec(msg)?;
-    b.push(10);
-    w.write_all(&b)?;
+    w.write_all(&serde_cbor::to_vec(msg)?)?;
     Ok(())
 }
+
 pub fn recv<T: serde::de::DeserializeOwned>(r: &mut impl BufRead) -> Result<T> {
-    let mut buf = vec![];
-    r.take(4 << 20).read_until(10, &mut buf)?;
-    ensure!(buf.last() == Some(&10), "incomplete or oversized message");
-    Ok(serde_json::from_slice(&buf)?)
+    recv_limited(r, 4 << 20)
+}
+
+// Deserialize exactly one item. Keep the buffered reader across calls so
+// bytes from the next item survive read-ahead. Limit each item independently.
+pub fn recv_limited<T: serde::de::DeserializeOwned>(r: &mut impl BufRead, limit: u64) -> Result<T> {
+    let mut decoder = serde_cbor::Deserializer::from_reader(r.take(limit));
+    Ok(T::deserialize(&mut decoder)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::BufReader;
+
+    #[test]
+    fn sequence_items_have_independent_limits() -> Result<()> {
+        let mut bytes = vec![];
+        send(&mut bytes, &"abc")?;
+        send(&mut bytes, &42)?;
+        assert_eq!(bytes, b"\x63abc\x18\x2a");
+        for capacity in [1, 64] {
+            let mut r = BufReader::with_capacity(capacity, bytes.as_slice());
+            assert_eq!(recv_limited::<String>(&mut r, 4)?, "abc");
+            assert_eq!(recv_limited::<u8>(&mut r, 2)?, 42);
+        }
+        assert!(recv_limited::<String>(&mut bytes.as_slice(), 3).is_err());
+        Ok(())
+    }
 }

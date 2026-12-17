@@ -316,8 +316,10 @@ pub fn wire(vms: &[Vm], links: &[Link]) -> Result<()> {
             }
         }
     }
-    for &[(a, i), (b, j)] in links {
-        let (left, right) = (vms[a].iface(), vms[b].iface());
+    let by_id: BTreeMap<_, _> = vms.iter().map(|v| (&v.id, v)).collect();
+    for [(a, i), (b, j)] in links {
+        let left = by_id.get(a).context("unknown VM")?.iface();
+        let right = by_id.get(b).context("unknown VM")?.iface();
         let (x, y) = (format!("peer{i}"), format!("peer{j}"));
         ip(&[
             "-n", &left, "link", "add", &x, "type", "veth", "peer", "name", &y, "netns", &right,

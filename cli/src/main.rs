@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     fs::{self, File},
-    io::{self, IsTerminal, Read, Write},
+    io::{self, BufReader, IsTerminal, Read, Write},
     os::unix::net::UnixStream,
     path::{Path, PathBuf},
     process::Command,
@@ -18,7 +18,6 @@ mod catalog;
 mod export;
 mod import;
 mod terminal;
-mod tunnel;
 use catalog::Catalog;
 
 #[derive(Parser)]
@@ -45,7 +44,7 @@ enum Op {
         /// Copy a VM or image, including saved memory when available
         #[arg(short, long)]
         from: String,
-        /// Omit saved memory
+        /// Copy only disk and settings
         #[arg(long)]
         fresh: bool,
         /// Publish the image in the global scope
@@ -76,13 +75,8 @@ enum Op {
     /// Show a VM or image by name or ID
     Inspect { vm: String },
     /// Request graceful shutdown
-    Stop {
-        vm: String,
-        /// Seconds to wait for the main VM to shut down without forcing poweroff
-        #[arg(long, default_value = "60")]
-        timeout: std::num::NonZeroU16,
-    },
-    /// Immediately power off a pod
+    Stop { vm: String },
+    /// Power off a pod by name or pod ID, or restart a VM by VM ID
     Kill { vm: String },
     /// Delete a stopped VM or image
     Rm { vm: String },
@@ -111,15 +105,6 @@ enum Op {
         #[arg(value_parser=["online","offline"])]
         mode: String,
     },
-    /// Forward a local socket or standard I/O to an online VM
-    Tunnel(tunnel::Tunnel),
-    /// Trim unused disk blocks live or in an offline tools VM
-    #[command(subcommand)]
-    Disk(Disk),
-}
-#[derive(Subcommand)]
-enum Disk {
-    Trim { vm: String },
 }
 
 #[derive(Args)]
@@ -133,7 +118,7 @@ struct Run {
     #[arg(short, long)]
     from: Option<String>,
     /// Copy only disk and settings
-    #[arg(long)]
+    #[arg(long, conflicts_with = "no_create")]
     fresh: bool,
     /// Start with an empty host-sized disk
     #[arg(long,requires="initrd",conflicts_with_all=["from","no_create","fresh"])]
@@ -175,24 +160,17 @@ struct Api {
 fn send(mut s: &UnixStream, v: &impl Serialize) -> Result<()> {
     let data = serde_cbor::to_vec(v)?;
     ensure!(data.len() <= 4 << 20, "request too large");
-    s.write_all(&(data.len() as u32).to_be_bytes())?;
     s.write_all(&data)?;
     Ok(())
 }
-fn recv<T: serde::de::DeserializeOwned>(mut s: &UnixStream) -> Result<T> {
-    let mut size = [0; 4];
-    s.read_exact(&mut size).context("daemon disconnected")?;
-    let len = u32::from_be_bytes(size) as usize;
-    ensure!(len <= 64 << 20, "response too large");
-    let mut data = vec![0; len];
-    s.read_exact(&mut data)?;
+fn recv<T: serde::de::DeserializeOwned>(r: &mut BufReader<UnixStream>) -> Result<T> {
     #[derive(Deserialize)]
     #[serde(untagged)]
     enum Reply<T> {
         Error { error: String },
         Ok(T),
     }
-    match serde_cbor::from_slice(&data)? {
+    match pasiv_guest::recv_limited(r, 64 << 20)? {
         Reply::Error { error } => bail!("{error}"),
         Reply::Ok(v) => Ok(v),
     }
@@ -208,18 +186,33 @@ impl Api {
         Ok(s)
     }
     fn call(&self, op: &str, req: Value) -> Result<Value> {
-        recv(&self.open(op, req)?)
+        recv(&mut BufReader::new(self.open(op, req)?))
+    }
+    fn create(&self, spec: &Value) -> Result<Value> {
+        let vm = self.call("create", json!({"spec":spec}))?;
+        self.call("get", json!({"pod":vm["pod"]}))
     }
     fn mutate(&self, op: &str, target: &Value, mut fields: Value) -> Result<Value> {
-        for key in ["generation", "pod", "vm", "metadata"] {
-            if let Some(value) = target.get(key) {
-                fields[key] = value.clone();
-            }
+        if op == "update" {
+            fields["generation"] = target["generation"].clone();
         }
+        let key = if target.get("vm").is_some() {
+            "vm"
+        } else if target.get("metadata").is_some() {
+            "metadata"
+        } else {
+            "pod"
+        };
+        fields[key] = target[key].clone();
         self.call(op, fields)
     }
-    fn process(&self, p: &Value, command: Option<Vec<String>>, tty: bool) -> Result<()> {
-        let mut req = json!({"pod":p["pod"],"vm":0});
+    fn process(
+        &self,
+        (p, vm): (&Value, &Value),
+        command: Option<Vec<String>>,
+        tty: bool,
+    ) -> Result<()> {
+        let mut req = json!({"vm":vm["vm"]});
         let op = if let Some(args) = command {
             req["args"] = json!(args);
             req["tty"] = json!(tty);
@@ -227,9 +220,9 @@ impl Api {
         } else {
             "attach"
         };
-        let s = self.open(op, req)?;
+        let mut s = BufReader::new(self.open(op, req)?);
         let tty = if op == "attach" {
-            match recv(&s)? {
+            match recv(&mut s)? {
                 Frame::Attached(t) => t,
                 Frame::Error(e) => bail!("{}", String::from_utf8_lossy(&e)),
                 _ => bail!("expected workload attachment"),
@@ -239,13 +232,16 @@ impl Api {
         };
         let exit =
             terminal::interactive(s, tty, op == "attach" && (tty || io::stdin().is_terminal()))?;
-        if exit.is_some() && op == "attach" && p["vms"][0]["config"]["stop_on_exit"] == true {
+        if exit.is_some()
+            && op == "attach"
+            && vm["vm"] == p["vms"][0]["vm"]
+            && vm["spec"]["stop_on_exit"] == true
+        {
             // The supervisor records the exit and shuts down asynchronously.
             // Wait so a subsequent rm or run sees the completed transition.
-            let watch = self.open("watch", json!({"pod":p["pod"]}))?;
-            watch.set_read_timeout(Some(Duration::from_secs(60)))?;
+            let mut watch = BufReader::new(self.open("get", json!({"pod":p["pod"],"watch":true}))?);
             loop {
-                let event: Value = recv(&watch)?;
+                let event: Value = recv(&mut watch)?;
                 if event["status"]["state"] == "stopped" || event["deleted"] == true {
                     break;
                 }
@@ -283,7 +279,7 @@ fn main() -> Result<()> {
     match op {
         Op::Scope { name, join } => c.scope(name, join),
         Op::Ls { filter, json } => c.list(filter, json),
-        Op::Inspect { vm } => c.inspect(c.find(&vm)?),
+        Op::Inspect { vm } => c.inspect(&vm),
         Op::Run(run) => c.run(run),
         Op::Cp {
             name,
@@ -294,19 +290,16 @@ fn main() -> Result<()> {
         } => c.copy(name, from, fresh, public, replace),
         Op::Import(args) => args.run(&mut c),
         Op::Export { image, path } => export::export(&api, &c.describe(c.find(&image)?), &path),
-        Op::Attach { vm } => api.process(c.find(&vm)?, None, false),
-        Op::Exec { vm, tty, command } => api.process(c.find(&vm)?, Some(command), tty),
-        Op::Stop { vm, timeout } => {
-            api.mutate("stop", c.find(&vm)?, json!({"timeout":timeout}))?;
-            Ok(())
-        }
-        Op::Rm { ref vm }
-        | Op::Kill { ref vm }
+        Op::Attach { vm } => api.process(c.find_vm(&vm)?, None, false),
+        Op::Exec { vm, tty, command } => api.process(c.find_vm(&vm)?, Some(command), tty),
+        Op::Kill { vm } => c.kill(&vm),
+        Op::Stop { ref vm }
+        | Op::Rm { ref vm }
         | Op::Suspend { ref vm }
         | Op::Resume { ref vm } => {
             let action = match op {
+                Op::Stop { .. } => "stop",
                 Op::Rm { .. } => "delete",
-                Op::Kill { .. } => "kill",
                 Op::Suspend { .. } => "suspend",
                 _ => "resume",
             };
@@ -314,7 +307,7 @@ fn main() -> Result<()> {
             Ok(())
         }
         Op::Metrics { vm: Some(ref vm) } | Op::Serial { ref vm } => {
-            let req = json!({"pod":c.find(vm)?["pod"],"vm":0});
+            let req = json!({"vm":c.find_vm(vm)?.1["vm"]});
             if matches!(op, Op::Serial { .. }) {
                 let data = api.call("serial", req)?;
                 io::stdout()
@@ -326,10 +319,5 @@ fn main() -> Result<()> {
         }
         Op::Metrics { vm: None } => unreachable!(),
         Op::Network { vm, mode } => c.network(vm, mode == "online"),
-        Op::Tunnel(args) => args.run(&c),
-        Op::Disk(Disk::Trim { vm }) => {
-            api.mutate("trim", c.find(&vm)?, json!({}))?;
-            Ok(())
-        }
     }
 }

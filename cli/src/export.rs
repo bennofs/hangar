@@ -36,11 +36,11 @@ pub fn export(api: &Api, p: &Value, path: &Path) -> Result<()> {
         "export requires the local system daemon"
     );
     ensure!(
-        p["frozen"] == true && p["vms"].as_array().is_some_and(|v| v.len() == 1),
+        p["spec"]["frozen"] == true && p["vms"].as_array().is_some_and(|v| v.len() == 1),
         "expected a single-VM frozen image"
     );
     let vm = &p["vms"][0];
-    let id = vm["id"].as_str().context("missing VM ID")?;
+    let id = vm["vm"].as_str().context("missing VM ID")?;
     ensure!(
         id.len() == 24 && id.bytes().all(|c| c.is_ascii_hexdigit()),
         "invalid VM ID"

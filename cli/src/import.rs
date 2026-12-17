@@ -18,9 +18,10 @@ fn upload(w: &UnixStream, mut input: impl Read) -> Result<()> {
     }
 }
 fn receive(r: UnixStream) -> Result<Vec<u8>> {
+    let mut r = BufReader::new(r);
     let mut output = vec![];
     loop {
-        match recv(&r)? {
+        match recv(&mut r)? {
             Frame::Data(bytes) => {
                 ensure!(
                     output.len() + bytes.len() <= 4 << 20,
@@ -72,9 +73,10 @@ impl Builder<'_> {
     fn exec(&self, args: &[&str], input: impl Read + Send) -> Result<Vec<u8>> {
         let mut command = vec!["/bin/pasiv-import"];
         command.extend_from_slice(args);
-        let r = self
-            .api
-            .open("exec", json!({"pod":self.pod["pod"],"vm":0,"args":command}))?;
+        let r = self.api.open(
+            "exec",
+            json!({"vm":self.pod["vms"][0]["vm"],"args":command}),
+        )?;
         let socket = r.try_clone()?;
         thread::scope(|scope| {
             let sender = scope.spawn(|| {
@@ -190,9 +192,9 @@ impl Import {
             signal_hook::flag::register(signal, &INTERRUPTED)?;
         }
         let api = c.api;
-        let pod = api.call("create", json!({"vms":[{"uplink":online}]}))?;
+        let pod = api.create(&json!({"uplink":online}))?;
         let builder = Builder { api, pod: &pod };
-        let result = (|| -> Result<(Value, Value)> {
+        let result = (|| -> Result<Value> {
             api.mutate("start", &pod, json!({}))?;
             let kind = fs.unwrap_or_default().to_possible_value().unwrap();
             let data = match source {
@@ -232,13 +234,12 @@ impl Import {
             };
             let config =
                 json!({"mode":"container","args":args,"copy_ram":true,"stop_on_exit":true});
-            api.mutate("update", &pod["vms"][0], json!({"config":config}))?;
+            api.mutate("update", &pod["vms"][0], json!({"spec":config}))?;
             let details = json!({"digest":hash,"fs":(!raw).then(||kind.get_name()),"size":length});
-            let p = api.mutate("update", &pod, json!({"frozen":true}))?;
-            Ok((p, details))
+            Ok(details)
         })();
-        let (p, details) = match result {
-            Ok(pair) => pair,
+        let details = match result {
+            Ok(details) => details,
             Err(e) => {
                 let _ = api.mutate("kill", &pod, json!({}));
                 if let Err(cleanup) = api.mutate("delete", &pod, json!({})) {
@@ -247,8 +248,8 @@ impl Import {
                 return Err(e);
             }
         };
-        let report = json!({"id":p["pod"],"digest":details["digest"]});
-        c.publish(&p, name, details)?;
+        let report = json!({"id":pod["pod"],"digest":details["digest"]});
+        c.publish_image(&pod, name, details)?;
         print_json(report)
     }
 }

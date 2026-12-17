@@ -8,7 +8,7 @@ let
   espMiB = if arm then 96 else 48;
   kernel = if arm then "Image" else "bzImage";
 in pkgs.runCommand "pasiv-uefi.raw" {
-  nativeBuildInputs = with pkgs; [ grub2_efi gptfdisk mtools dosfstools e2fsprogs cpio gzip zstd xz kmod ];
+  nativeBuildInputs = with pkgs; [ grub2_efi gptfdisk mtools dosfstools cpio gzip zstd xz kmod ];
 } ''
   mkdir tree
   cd tree
@@ -88,11 +88,7 @@ in pkgs.runCommand "pasiv-uefi.raw" {
   mkfs.fat -F32 esp
   mmd -i esp ::EFI ::EFI/BOOT
   mcopy -i esp ${loader} ::EFI/BOOT/
-  # A separate Linux data partition exercises offline trim beside the ESP.
-  truncate -s 16M data
-  mkfs.ext4 -q -F data
-  truncate -s ${toString (espMiB + 20)}M "$out"
-  sgdisk -n 1:2048:+${toString espMiB}M -t 1:ef00 -n 2:0:+16M -t 2:8300 "$out"
+  truncate -s ${toString (espMiB + 4)}M "$out"
+  sgdisk -n 1:2048:+${toString espMiB}M -t 1:ef00 "$out"
   dd if=esp of="$out" bs=1M seek=1 conv=notrunc
-  dd if=data of="$out" bs=1M seek=${toString (espMiB + 1)} conv=notrunc
 ''

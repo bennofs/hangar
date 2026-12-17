@@ -18,7 +18,7 @@ tests/run.sh root@pasiv cli
 tests/run.sh root@pasiv full
 ```
 
-The CLI suite requires jq and exercises names, execution, copies, offline trim and
+The CLI suite requires jq and exercises names, execution, copies and
 raw and OCI transfers.
 
 The quick suite exercises namespace isolation, watches, initrd disk preparation, container
@@ -31,7 +31,7 @@ with a virtual TPM on x86-64. Actual Windows boot requires a separate
 compatible guest image.
 
 The high-level cases are in [functional.ss](../tests/functional.ss). The
-[Chez client](../tests/client.ss) implements CBOR framing and Unix socket
+[Chez client](../tests/client.ss) implements CBOR sequences and Unix socket
 transport. Run the script from its directory with `scheme --script functional.ss`
 against an already running daemon to skip deployment and optional tests.
 

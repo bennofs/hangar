@@ -1,16 +1,11 @@
 use serde_json::{Value, json};
 use std::{
-    io::{Read, Write},
     os::unix::net::{UnixListener, UnixStream},
     process::{Command, Stdio},
 };
 
-fn request(mut socket: &UnixStream) -> Value {
-    let mut len = [0; 4];
-    socket.read_exact(&mut len).unwrap();
-    let mut bytes = vec![0; u32::from_be_bytes(len) as usize];
-    socket.read_exact(&mut bytes).unwrap();
-    let mut req: Value = serde_cbor::from_slice(&bytes).unwrap();
+fn request(socket: &UnixStream) -> Value {
+    let mut req: Value = pasiv_guest::recv(&mut std::io::BufReader::new(socket)).unwrap();
     assert_eq!(req["version"], 1);
     assert_eq!(
         req.as_object_mut().unwrap().remove("namespace"),
@@ -18,12 +13,8 @@ fn request(mut socket: &UnixStream) -> Value {
     );
     req
 }
-fn reply(mut socket: &UnixStream, data: Value) {
-    let bytes = serde_cbor::to_vec(&data).unwrap();
-    socket
-        .write_all(&(bytes.len() as u32).to_be_bytes())
-        .unwrap();
-    socket.write_all(&bytes).unwrap();
+fn reply(socket: &UnixStream, data: Value) {
+    pasiv_guest::send(socket, &data).unwrap();
 }
 fn run(args: &[&str], serve: impl FnOnce(&UnixListener)) -> std::process::Output {
     let dir = tempfile::tempdir().unwrap();
@@ -66,25 +57,38 @@ fn state(listener: &UnixListener) {
             "global":{"cpus":2,"memory_mib":1024},
             "metadata":[
                 {"extension":"pasiv/cli/v1","metadata":"scope","name":"scope/team","generation":2},
-                {"extension":"pasiv/cli/v1","metadata":"binding","name":"name/team/base","owner":{"pod":"old"},"generation":4},
-                {"extension":"pasiv/cli/v1","metadata":"builder","name":"name/default/builder","owner":{"pod":"src"},"generation":1},
-                {"extension":"pasiv/cli/v1","owner":{"pod":"old"},"data":{"scope":"team","details":{}}},
-                {"extension":"pasiv/cli/v1","owner":{"pod":"src"},"data":{"scope":"default","details":{"size":32}}},
-                {"extension":"other","name":"name/team/base","owner":"global"}
+                {"extension":"pasiv/cli/v1","metadata":"binding","name":"name/team/base","spec":{"owner":{"pod":"old"},"data":{}},"generation":4},
+                {"extension":"pasiv/cli/v1","metadata":"builder","name":"name/default/builder","spec":{"owner":{"pod":"src"},"data":{}},"generation":1},
+                {"extension":"pasiv/cli/v1","spec":{"owner":{"pod":"old"},"data":{"scope":"team","details":{}}}},
+                {"extension":"pasiv/cli/v1","spec":{"owner":{"pod":"src"},"data":{"scope":"default","details":{"size":32}}}},
+                {"extension":"other","name":"name/team/base","spec":{"owner":"global","data":{}}}
             ],
             "pods":[
-                {"pod":"old","generation":2,"frozen":true,"vms":[{}]},
-                {"pod":"src","generation":3,"frozen":false,"vms":[{}]}
+                {"pod":"old","generation":2,"spec":{"frozen":true,"links":[]},"vms":[{}]},
+                {"pod":"src","generation":3,"spec":{"frozen":false,"links":[]},"vms":[{"pod":"src","vm":"main"},{"pod":"src","vm":"side"}]}
             ]
         }),
     );
+}
+fn freeze_copy(l: &UnixListener, s: &UnixStream) {
+    let links = json!([[["main2", 1], ["side2", 0]]]);
+    reply(
+        s,
+        json!({"pod":"new","generation":1,"spec":{"frozen":false,"links":links}}),
+    );
+    let s = accept(l);
+    assert_eq!(
+        request(&s),
+        json!({"op":"update","version":1,"pod":"new","generation":1,"spec":{"frozen":true,"links":links}})
+    );
+    reply(&s, json!({"pod":"new","generation":2}));
 }
 fn record(l: &UnixListener, details: Value) {
     let s = accept(l);
     assert_eq!(
         request(&s),
         json!({"op":"create_metadata","version":1,
-        "extension":"pasiv/cli/v1","owner":{"pod":"new"},"data":{"scope":"team","details":details}})
+        "extension":"pasiv/cli/v1","spec":{"owner":{"pod":"new"},"data":{"scope":"team","details":details}}})
     );
     reply(&s, json!({"generation":1}));
 }
@@ -105,15 +109,15 @@ fn replace_across_scopes_preserves_metadata_and_previous_id() {
             let s = accept(l);
             assert_eq!(
                 request(&s),
-                json!({"version":1,"op":"copy","pod":"src","generation":3,"fresh":true,"frozen":true})
+                json!({"version":1,"op":"copy","pod":"src","fresh":true})
             );
-            reply(&s, json!({"pod":"new","generation":1}));
+            freeze_copy(l, &s);
             record(l, json!({"size":32}));
             let s = accept(l);
             assert_eq!(
                 request(&s),
                 json!({"op":"update","version":1,"metadata":"binding",
-                "owner":{"pod":"new"},"generation":4})
+                "spec":{"owner":{"pod":"new"},"data":{}},"generation":4})
             );
             reply(&s, json!({"generation":5}));
         },
@@ -127,24 +131,51 @@ fn failed_publication_removes_only_the_new_copy() {
         state(l);
         let s = accept(l);
         assert_eq!(request(&s)["pod"], "old");
-        reply(&s, json!({"pod":"new","generation":1}));
+        freeze_copy(l, &s);
         record(l, json!({}));
         let s = accept(l);
         assert_eq!(
             request(&s),
             json!({"op":"create_metadata","version":1,
-            "extension":"pasiv/cli/v1","name":"name/team/other","owner":{"pod":"new"}})
+            "extension":"pasiv/cli/v1","name":"name/team/other","spec":{"owner":{"pod":"new"},"data":{}}})
         );
         reply(&s, json!({"error":"metadata name already exists"}));
         let s = accept(l);
-        assert_eq!(
-            request(&s),
-            json!({"version":1,"op":"delete","pod":"new","generation":1})
-        );
+        assert_eq!(request(&s), json!({"version":1,"op":"delete","pod":"new"}));
         reply(&s, json!({"deleted":true}));
     });
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("metadata name already exists"));
+}
+
+#[test]
+fn kill_selects_exactly_one_resource_by_id() {
+    for (target, key) in [("src", "pod"), ("main", "vm"), ("side", "vm")] {
+        let output = run(&["kill", &format!("default/{target}")], |listener| {
+            state(listener);
+            let socket = accept(listener);
+            assert_eq!(
+                request(&socket),
+                json!({"op":"kill","version":1,key:target})
+            );
+            reply(&socket, json!({}));
+        });
+        assert!(output.status.success());
+    }
+}
+
+#[test]
+fn lifecycle_commands_omit_generation() {
+    for op in ["stop", "kill", "suspend", "resume"] {
+        let output = run(&[op, "default/builder"], |listener| {
+            state(listener);
+            let socket = accept(listener);
+            let expected = json!({"op":op,"version":1,"pod":"src"});
+            assert_eq!(request(&socket), expected);
+            reply(&socket, json!({}));
+        });
+        assert!(output.status.success());
+    }
 }
 
 #[test]
@@ -155,38 +186,9 @@ fn scope_network_uses_its_own_generation() {
         assert_eq!(
             request(&s),
             json!({"op":"update","version":1,"metadata":"scope",
-            "generation":2,"data":{"online":true}})
+            "generation":2,"spec":{"owner":"global","data":{"online":true}}})
         );
         reply(&s, json!({"generation":3}));
     });
     assert!(output.status.success());
-}
-
-#[test]
-fn stdio_tunnel_half_closes_and_drains_tcp() {
-    use std::net::TcpListener;
-    let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = tcp.local_addr().unwrap().port().to_string();
-    let output = run(&["tunnel", "default/guest", &port, "--stdio"], |listener| {
-        let s = accept(listener);
-        assert_eq!(request(&s)["op"], "get");
-        reply(
-            &s,
-            json!({
-                "global":{"cpus":2,"memory_mib":1024},
-                "metadata":[{"metadata":"scope","extension":"pasiv/cli/v1","name":"scope/team","generation":1}],
-                "pods":[{"pod":"guest","status":{"state":"running"},"vms":[{"status":{"network":["127.0.0.1"]}}]}]
-            }),
-        );
-        let fd = rustix::event::PollFd::new(&tcp, rustix::event::PollFlags::IN);
-        let timeout = std::time::Duration::from_secs(5).try_into().unwrap();
-        assert_eq!(rustix::event::poll(&mut [fd], Some(&timeout)).unwrap(), 1);
-        let (mut peer, _) = tcp.accept().unwrap();
-        peer.set_read_timeout(Some(std::time::Duration::from_secs(5)))
-            .unwrap();
-        assert_eq!(peer.read(&mut [0]).unwrap(), 0);
-        peer.write_all(b"banner\r\n").unwrap();
-    });
-    assert!(output.status.success());
-    assert_eq!(output.stdout, b"banner\r\n");
 }

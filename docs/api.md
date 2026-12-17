@@ -25,8 +25,10 @@ chain without stopping VMs.
 
 Connect to the root-only Unix stream socket `/run/pasiv.sock`. Each connection
 carries one operation. Use separate connections for concurrent operations,
-watches and terminals. Each frame has a four-byte unsigned big-endian byte
-count followed by a CBOR value. Client frames are limited to 4 MiB. Requests
+watches and terminals. Each direction carries a CBOR sequence (RFC 8742).
+Write complete CBOR values back to back with no length prefix or delimiter.
+Decode one item at a time and retain buffered bytes for the next item.
+Each client item is limited to 4 MiB. Requests
 are maps with text keys, integer `version` equal to 1, and required text fields
 `namespace` and `op`. A failure
 is a map with a text `error`. The examples show decoded values in JSON.
@@ -40,9 +42,9 @@ no pods or metadata objects. No registration or authentication is required.
 Anyone with socket access can select any namespace.
 
 Global metadata, generations, metrics, and watch history belong to the
-selected namespace. A foreign pod ID returns the same error as an unknown
+selected namespace. A foreign pod or VM ID returns the same error as an unknown
 ID, including on copy and process requests. Copies stay in the source
-namespace. Follow-up frames on an open stream inherit its namespace.
+namespace. Follow-up items on an open stream inherit its namespace.
 
 Uplinks use distinct addresses from the host pools. The host routes guest
 traffic between pods only within a namespace. Host access, internet access
@@ -51,33 +53,60 @@ and the host's physical capacity remain unchanged. Global `metrics` returns
 
 The CLI sends `default` unless overridden with `--namespace` or `PASIV_NAMESPACE`.
 
-## First boot
+## Creating and connecting VMs
+
+Each `create` takes one VM `spec` and returns the new VM. Omit `pod` to
+create a stopped, unfrozen pod with no links. The first VM is its main VM.
 
 ```json
-{"version":1,"namespace":"build","op":"create","vms":[{"args":["sh"],"tty":true,"uplink":true},{}],"links":[[[0,1],[1,0]]]}
+{"version":1,"namespace":"build","op":"create","spec":{"args":["sh"],"tty":true,"uplink":true}}
 ```
 
-The response is a stopped pod. Use its generated `pod` and current
-`generation` in the next request.
+The response includes the VM ID in `vm` and its parent pod ID in `pod`.
+Supply the pod ID on another create request to append a sidecar.
 
 ```json
-{"version":1,"namespace":"build","op":"start","pod":"0123456789abcdef01234567","generation":1}
+{"version":1,"namespace":"build","op":"create","pod":"0123456789abcdef01234567","spec":{}}
 ```
 
-VM 0 is the main VM. Other entries are sidecars. VM indices are stable
-within the pod. Specify a VM with both `pod` and zero-based `vm`.
+The first VM remains the main VM. In a running pod the sidecar boots immediately
+without restarting existing VMs. In a stopped or suspended pod it boots on the
+next start or resume. Adding a VM publishes the updated pod to watchers and
+leaves the pod spec generation unchanged. Each new VM starts at generation 1.
+
+Read the pod to get its generation. For links, use the two returned VM IDs
+and interface numbers. Here the main VM has an uplink on interface 0, so
+the link uses its interface 1. The update returns the new pod generation.
+
+```json
+{"version":1,"namespace":"build","op":"get","pod":"0123456789abcdef01234567"}
+{"version":1,"namespace":"build","op":"update","pod":"0123456789abcdef01234567","generation":1,"spec":{"frozen":false,"links":[[["aaaaaaaaaaaaaaaaaaaaaaaa",1],["bbbbbbbbbbbbbbbbbbbbbbbb",0]]]}}
+{"version":1,"namespace":"build","op":"start","pod":"0123456789abcdef01234567"}
+```
+
+Target a VM with `vm` alone. Target a pod with `pod` alone. Requests that
+supply both are invalid. The same rule applies to metadata owners. Each ID
+is resolved within the request namespace.
+
+For example, the first kill below restarts one VM and leaves its peers running.
+The second powers off the whole pod.
+
+```json
+{"version":1,"namespace":"build","op":"kill","vm":"aaaaaaaaaaaaaaaaaaaaaaaa"}
+{"version":1,"namespace":"build","op":"kill","pod":"0123456789abcdef01234567"}
+```
+
+## Operations
 
 | Operation | Target and arguments | Response |
 | --- | --- | --- |
-| `get` | Global, metadata object, pod or VM | Read-only host capacity (`global.cpus` and `global.memory_mib`), metadata objects and pods, or the requested spec |
-| `watch` | Same as get | Initial state followed by each matching change |
-| `create` | `vms` array of configs and optional `links` and `frozen` | New pod |
-| `create_metadata` | `extension` and optional `name`, `owner` and `data` | New metadata object |
-| `update` | Metadata object, pod fields or VM config | Updated spec |
+| `get` | Global, metadata object, pod or VM, optional `watch` | Namespace snapshot or requested resource, followed by changes if watching |
+| `create` | VM `spec` and optional `pod` | New VM |
+| `create_metadata` | `extension`, metadata `spec` and optional `name` | New metadata object |
+| `update` | Complete metadata, pod or VM `spec` | Updated resource |
 | `start`, `stop`, `kill` | Pod | Pod after transition |
 | `kill` | VM | Pod after restarting just that VM |
-| `copy` | Pod, optional `fresh` and `frozen` | Independent stopped pod, unfrozen by default |
-| `trim` | Pod | Pod after trimming the main VM disk |
+| `copy` | Pod, optional `fresh` | Independent stopped, unfrozen pod |
 | `suspend`, `resume` | Pod | Suspended or running pod |
 | `delete` | Metadata object or stopped or suspended pod | Map with `deleted` true |
 | `metrics` | Global or VM | Usage sample, including allocated and logical VM disk bytes |
@@ -85,28 +114,47 @@ within the pod. Specify a VM with both `pod` and zero-based `vm`.
 | `exec` | VM, `args` array and optional `tty` | Process stream |
 | `attach` | VM | Main process stream |
 
-Set `fresh` on copy to skip saved memory on all VMs. Set `frozen` to
-publish the copy as an image. Copies start without any pod-owned or VM-owned metadata.
+Set `fresh` to true for a disk-only copy. Otherwise each VM’s `copy_ram` setting
+determines whether to include RAM. Copies start without
+pod-owned or VM-owned metadata. The server rewrites link endpoints to use
+the copied VMs’ new IDs. To freeze a copy, update its pod spec.
 
-The optional positive `timeout` on stop gives the main VM that many seconds
-to power off. On timeout the request fails and the VM may still shut down.
-Without this field the supervisor uses its normal ten-second grace period
-and then forces shutdown. Trim works on a running container or systemd root
-and on a cold stopped disk via a temporary isolated initrd boot.
+`stop` waits for every VM to shut down without a deadline. The pod remains in
+`stopping` until all VMs exit. A client can enforce its own deadline by sending
+`kill` with the pod ID on another connection. Disconnecting leaves shutdown in progress.
 
 ## Updates and watches
 
-Include the target object's current `generation` on update, lifecycle, copy
-and delete requests. Only spec updates advance it. VM updates publish the
-full VM spec to global, pod and VM subscribers without changing the pod
-generation. Status changes also publish events. A watch that falls more than
-4096 events behind in its namespace can receive an error. Reconnect to get fresh state.
-Deletion events carry the pod ID and `deleted` set to true.
+A plain `get` returns one value. Set `watch` to true on the same request to
+receive the initial value and each matching change on the open connection.
+For example, to follow a pod and its VMs, send this CBOR map.
 
-Updates replace each supplied field in full. A VM update
-uses `config` to replace the entire machine configuration. Configuration
-changes require a stopped VM without saved RAM. Pod updates can replace
-`links` live or set `frozen` while the pod is stopped or suspended.
+```json
+{"version":1,"namespace":"build","op":"get","pod":"0123456789abcdef01234567","watch":true}
+```
+
+Resource identity and `generation` are top-level fields. The writable fields
+are in `spec`. Read-only runtime state is in `status` for pods and VMs.
+A pod's `vms` array contains its full VM resources.
+
+To update a resource, take its `spec` from `get`, edit it and send it back
+with the target and current `generation`. An update replaces the entire spec.
+
+| Resource | Identity | Spec | Status |
+| --- | --- | --- | --- |
+| Pod | `pod` | `frozen`, `links` | `state` |
+| VM | `vm` and parent `pod` | Machine settings below | `running`, `exit`, `saved`, `network` |
+| Metadata | `metadata`, `extension`, `name` | `owner`, `data` | None |
+
+Pod and metadata specs require both fields. Omitted machine settings take
+their defaults. VM configuration changes require a stopped VM without saved
+RAM. Pod updates can replace links live or set `frozen` while stopped or suspended.
+
+Only `update` requires and advances the generation. VM updates publish the full VM to
+global, pod and VM subscribers without changing the pod generation.
+Status changes also publish events. A watch that falls more than 4096 events
+behind in its namespace can receive an error. Reconnect to get fresh state.
+Pod deletion events carry the pod ID and `deleted` set to true.
 
 ## Metadata objects
 
@@ -115,25 +163,24 @@ Each has a generated `metadata` ID, a required nonempty `extension` string
 and an optional nonempty `name`. Both strings are immutable and compared
 exactly. Within a namespace each (`extension`, `name`) pair must be unique
 across all owners. Multiple unnamed objects are allowed per extension.
-The `data` payload accepts any JSON-compatible CBOR value and defaults to `{}`.
+The `spec.data` payload accepts any JSON-compatible CBOR value.
 
 ```json
-{"version":1,"namespace":"build","op":"create_metadata","extension":"example.org/jobs/v1","name":"build","data":{"queued":true}}
+{"version":1,"namespace":"build","op":"create_metadata","extension":"example.org/jobs/v1","name":"build","spec":{"owner":"global","data":{"queued":true}}}
 {"version":1,"namespace":"build","op":"get","extension":"example.org/jobs/v1","name":"build"}
-{"version":1,"namespace":"build","op":"update","metadata":"0123456789abcdef01234567","generation":1,"data":{"queued":false}}
-{"version":1,"namespace":"build","op":"delete","metadata":"0123456789abcdef01234567","generation":2}
+{"version":1,"namespace":"build","op":"update","metadata":"0123456789abcdef01234567","generation":1,"spec":{"owner":"global","data":{"queued":false}}}
+{"version":1,"namespace":"build","op":"delete","metadata":"0123456789abcdef01234567"}
 ```
 
-Get and watch accept either the ID or both `extension` and `name`.
-Update and delete require the ID and generation. Generations start at 1.
-An update replaces `data`, transfers `owner`, or does both. Omitted fields
-are preserved. Only the metadata object's generation advances.
+A `get` with or without `watch` accepts either the ID or both `extension` and `name`.
+Update and delete require the ID. Updates also require the current generation, starting at 1.
+Only the metadata object's generation advances.
 Global watches include these changes. An object watch follows its initial
 ID and ends with a `deleted` event carrying that ID.
 
-The owner is `"global"` by default, `{"pod":"<id>"}` for a pod, or
-`{"pod":"<id>","vm":0}` for a VM. Owners must exist in the same namespace.
-Set `owner` to `"global"` to release a pod or VM association. Deleting a pod
+Set `spec.owner` to `"global"` for the namespace, `{"pod":"<id>"}` for a pod, or
+`{"vm":"<id>"}` for a VM. Owners must exist in the same namespace.
+Set `spec.owner` to `"global"` to release a pod or VM association. Deleting a pod
 deletes all objects still owned by it or its VMs and releases their names
 in the same transaction.
 
@@ -164,8 +211,9 @@ values for each VM's configured capacity. They are shared across namespaces.
   `status.exit` holds the code and Unix time in seconds, or null.
 - `interfaces` defaults to five. One VM may set `uplink` true, reserving
   interface 0. Its `status.network` array contains IPv4 address, IPv4 gateway,
-  IPv6 address and IPv6 gateway in that order. Without a lease it is null. Each point-to-point link pairs two
-  `[vm, interface]` endpoints in the same pod. Configure their addresses
+  IPv6 address and IPv6 gateway in that order. Without a lease it is null.
+  Each point-to-point link pairs two `[vm_id, interface]` endpoints on
+  different VMs in the same pod. An interface can be used only once. Configure their addresses
   inside the guests.
 - `status.saved` means the next boot will restore a saved memory snapshot.
   It clears after successful restore.
@@ -192,22 +240,21 @@ values for each VM's configured capacity. They are shared across namespaces.
   Applications must handle duplicated in-memory state and broken connections.
 
 Stopping the main VM ends the pod. An unexpected sidecar exit restarts that
-VM. Stop requests allow graceful shutdown before forcing poweroff. Killing
-the whole pod skips graceful shutdown. Supervisors and VMMs survive API
-daemon restarts. Host reboot orchestration is outside Pasiv.
+VM. Killing the whole pod skips graceful shutdown. Supervisors and VMMs
+survive API daemon restarts. Host reboot orchestration is outside Pasiv.
 
 ## Process streams
 
-Use the same framing in both directions. Send `{"Data":[97,10]}` for stdin,
+Continue the CBOR sequence in each direction. Send `{"Data":[97,10]}` for stdin,
 `{"Size":[24,80]}` for rows and columns, or a CBOR text value `Eof`,
 `Interrupt` or `Detach` (attach only). An attachment starts with
 `{"Attached":true}` for a TTY, false for pipes. The server sends `Data`
-and `Error` byte arrays for stdout and stderr. The final frame is
+and `Error` byte arrays for stdout and stderr. The final item is
 `{"Exit":0}`, `{"ShellExit":0}` or the text `Detached`. While detached, the guest drains the main
 workload continuously and keeps the newest 64 KiB of output across both
 streams. Each successful attachment takes and clears this buffer, then
 receives its contents after `Attached` and before live output. The guest
 preserves the distinction between stdout and stderr for pipes. If the
 workload exits while detached and the VM is still running, one final
-attachment can retrieve the remaining output and exit frame. The serial
+attachment can retrieve the remaining output and exit item. The serial
 log is independent of this buffer.

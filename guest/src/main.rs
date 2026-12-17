@@ -3,7 +3,7 @@ mod memory;
 use anyhow::{Context, Result, ensure};
 use pasiv_guest::*;
 use rustix::{
-    mount::{self, MountFlags, UnmountFlags},
+    mount::{self, MountFlags},
     process::{self, Pid, Signal},
     pty::{self, OpenptFlags},
     system::{self, RebootCommand},
@@ -83,49 +83,6 @@ fn mount_root() -> Result<()> {
     mount_disk("/dev/vda", "/root", MountFlags::empty())?;
     mount("tmpfs", "/root/run", "tmpfs", MountFlags::empty())?;
     fs::copy("/bin/busybox", "/root/run/busybox")?;
-    Ok(())
-}
-fn trim(path: &str) -> Result<()> {
-    let output = Command::new("/run/busybox")
-        .args(["fstrim", path])
-        .output()?;
-    ensure!(
-        output.status.success(),
-        "fstrim {path} failed ({}): {}",
-        output.status,
-        String::from_utf8_lossy(&output.stderr)
-    );
-    Ok(())
-}
-
-// The maintenance initrd has no mounted workload or secondary disks.
-fn trim_disk() -> Result<()> {
-    let mut devices = Vec::new();
-    for entry in fs::read_dir("/sys/block/vda")? {
-        let entry = entry?;
-        if entry.path().join("partition").is_file() {
-            devices.push(format!("/dev/{}", entry.file_name().to_string_lossy()));
-        }
-    }
-    if devices.is_empty() {
-        devices.push("/dev/vda".into());
-    }
-    let mut trimmed = false;
-    for device in devices {
-        let flags = MountFlags::NODEV | MountFlags::NOSUID | MountFlags::NOEXEC;
-        // A partitioned disk may also contain swap or an EFI system partition.
-        if mount_disk(&device, "/mnt", flags).is_err() {
-            continue;
-        }
-        let result = trim("/mnt");
-        mount::unmount("/mnt", UnmountFlags::empty()).context("unmount after trim")?;
-        result.with_context(|| format!("FITRIM failed on {device}"))?;
-        trimmed = true;
-    }
-    ensure!(
-        trimmed,
-        "no mountable ext4, XFS or Btrfs filesystem on /dev/vda"
-    );
     Ok(())
 }
 fn ip_command(args: &str) -> Result<String> {
@@ -356,13 +313,6 @@ fn read_input(job: &Workload, mut r: BufReader<UnixStream>, persistent: bool) ->
                     );
                 }
             }
-            Frame::Input(n) if !persistent => {
-                let mut input = job.input.lock().unwrap();
-                let Some(f) = input.as_mut() else { break };
-                if std::io::copy(&mut r.by_ref().take(n.into()), f).ok() != Some(n.into()) {
-                    break;
-                }
-            }
             Frame::Data(b) => {
                 if let Some(f) = job.input.lock().unwrap().as_mut() {
                     let _ = f.write_all(&b);
@@ -553,14 +503,6 @@ fn serve(s: UnixStream, defaults: &Defaults, systemd_error: &str) -> Result<()> 
             poweroff()?;
             Frame::Exit(0)
         }
-        Guest::TrimRoot => {
-            trim("/")?;
-            Frame::Exit(0)
-        }
-        Guest::TrimDisk => {
-            trim_disk()?;
-            Frame::Exit(0)
-        }
         Guest::Sync => {
             rustix::fs::sync();
             Frame::Exit(0)
@@ -628,11 +570,9 @@ fn poweroff() -> Result<()> {
     };
     let all = Target::from_raw(-1);
     let _ = kill(all, Sig::SIGTERM);
-    let start = std::time::Instant::now();
-    while start.elapsed() < Duration::from_secs(5) && user_tasks_running()? {
+    while user_tasks_running()? {
         thread::sleep(Duration::from_millis(25));
     }
-    let _ = kill(all, Sig::SIGKILL);
     rustix::fs::sync();
     system::reboot(RebootCommand::PowerOff)?;
     Ok(())

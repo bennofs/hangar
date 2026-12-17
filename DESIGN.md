@@ -26,7 +26,8 @@ The pasiv core (without tests or guest agent) should be kept to below 8k lines o
 ## Conceptual model
 
 **Pods**: made of 1 main vm and optional sidecar VMs whose lifetimes are bound to the main VM.
-Arbitrary point-to-point l2 links can be configured between VMs using preallocated interfaces, and at most one vm (main or a sidecar) gets an uplink interface.
+Create one VM at a time. The first VM establishes the pod. Sidecars can join a running pod without restarting its peers.
+Every VM has a unique ID. Use it alone to address that VM. Point-to-point L2 links use VM IDs and interface numbers. Links can be configured between VMs using preallocated interfaces, and at most one vm (main or a sidecar) gets an uplink interface.
 Pods can be freely copied, including RAM (subject to vm configuration).
 Pods support a "frozen" attribute, which means that they cannot be started, but can still be copied (the copy is not frozen).
 
@@ -35,7 +36,7 @@ Boot modes are initrd (boots into an initrd with disk available and tools + nix 
 In container/initrd modes, there is a main process to execute. VMs can choose whether main process exit stops the vm or not. Pasiv records when a vm was stopped due to main process exit, with what exit code, and at what time.
 VMs can set whether pod copies preserve RAM contents or not. Container/initrd boot modes can choose whether to run with TTY or not.
 
-**Metadata and watches** — Each metadata object belongs to one extension and has a global, pod or VM owner. Named objects are unique by extension and name within a namespace. Pods, VMs and metadata objects have independent generations. Watches can follow a namespace or an individual object. Lifecycle events publish the full affected pod or VM spec without changing its generation. Status and host capacity are read-only.
+**Metadata and watches** — Each metadata object belongs to one extension and has a global, pod or VM owner. Named objects are unique by extension and name within a namespace. Pods, VMs and metadata objects have independent generations. Watches can follow a namespace or an individual object. Lifecycle events publish the full affected pod or VM resource without changing its generation. Status and host capacity are read-only.
 
 **Guest agent and metrics**: Pasiv has a guest agent to support exec functionality (also with tty) inside initrd, container and systemd guests.
 
@@ -54,7 +55,7 @@ VMs can set whether pod copies preserve RAM contents or not. Container/initrd bo
 - Use sparse disks matching host disk capacity. The API offers no explicit sizing, resizing, import or export. Require a reflink-capable filesystem for copy-on-write clones.
 - Allocate uplink addresses automatically. Give each copy a new address and update it via the guest agent in initrd, container and systemd modes.
 - For agentless UEFI and Windows guests, provide a small Rust DHCP/RA daemon offering each guest its assigned address. Guests apply the configuration themselves.
-- Send initial state first on each watch, then deliver changes without a gap. VM changes send only the full VM spec to pod watchers and leave the pod generation unchanged.
+- Use CBOR sequences on Pasiv streams. With `watch` enabled on `get`, send initial state first, then deliver changes without a gap. VM changes send only the full VM resource to pod watchers and leave the pod generation unchanged.
 - Treat guest agent exit reports as authoritative for metadata only.
 - Initrd mode boots a fixed tools initrd. Clients use it to prepare the disk root filesystem. Container mode boots a separate initrd that launches the main process from disk. The entry point may be fixed.
 - Windows requires Cloud Hypervisor. ARM64 Windows support remains unverified.
@@ -70,7 +71,7 @@ VMs can set whether pod copies preserve RAM contents or not. Container/initrd bo
     + initrd and container VMs can stop or keep running on main process exit.
 - Use a simple versioned binary API over a Unix domain socket. Keep it easy to parse from WebAssembly and to extend compatibly.
 - Metadata is stored as CBOR, use sqlite as storage engine
-- Require the expected generation for every mutation of an existing object. Reject missing or mismatched generations.
+- Only update requires the expected generation. Reject missing or mismatched generations on update.
 - Where custom nft rules are needed, provide plug in points for deployment that support live reloading (e.g. named extension chains etc)
 - Extension metadata should be clearly separated from built-in fields in the schema
 - Enable free page reporting for guests where possible

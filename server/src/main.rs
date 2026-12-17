@@ -107,7 +107,14 @@ enum Start {
     Cold,
     Restore(PathBuf),
 }
-type Link = [(usize, u8); 2];
+type Link = [(String, u8); 2];
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PodSpec {
+    frozen: bool,
+    links: Vec<Link>,
+}
 
 #[derive(Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
@@ -140,6 +147,10 @@ struct Runtime {
     report: Arc<Mutex<Option<i32>>>,
     #[serde(skip)]
     log: Arc<Mutex<VecDeque<u8>>>,
+    #[serde(skip)]
+    serial_writer: Option<Arc<File>>,
+    #[serde(skip)]
+    poweroff: Option<Arc<UnixStream>>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct Vm {
@@ -170,8 +181,8 @@ impl Vm {
             self.index & 255
         )
     }
-    fn spec(&self) -> Value {
-        json!({"pod":self.pod,"vm":self.index,"id":self.id,"generation":self.generation,"config":self.machine,
+    fn resource(&self) -> Value {
+        json!({"pod":self.pod,"vm":self.id,"generation":self.generation,"spec":self.machine,
         "status":{"running":self.live.running,"exit":self.live.exit,"saved":self.saved,"network":self.lease.map(network::Lease::addresses)}})
     }
 }
@@ -180,15 +191,19 @@ struct Pod {
     namespace: String,
     id: String,
     generation: u64,
-    frozen: bool,
-    links: Vec<Link>,
+    spec: PodSpec,
     state: String,
+    #[serde(default)]
+    graceful: bool,
     vms: Vec<Vm>,
 }
 impl Pod {
-    fn spec(&self) -> Value {
-        json!({"pod":self.id,"generation":self.generation,"frozen":self.frozen,"links":self.links,
-        "status":{"state":self.state},"vms":self.vms.iter().map(Vm::spec).collect::<Vec<_>>()})
+    fn vm(&self, id: &str) -> Result<&Vm> {
+        self.vms.iter().find(|v| v.id == id).context("unknown VM")
+    }
+    fn resource(&self) -> Value {
+        json!({"pod":self.id,"generation":self.generation,"spec":self.spec,
+        "status":{"state":self.state},"vms":self.vms.iter().map(Vm::resource).collect::<Vec<_>>()})
     }
     fn validate(&self) -> Result<()> {
         ensure!(
@@ -211,15 +226,17 @@ impl Pod {
             );
             ensure!(m.interfaces > 0 || !m.uplink, "no uplink interface");
         }
+        let vms: BTreeMap<_, _> = self.vms.iter().map(|v| (&v.id, v)).collect();
         let mut used = BTreeSet::new();
-        for link in &self.links {
+        for link in &self.spec.links {
             ensure!(link[0].0 != link[1].0, "loopback link");
-            for &(n, i) in link {
-                let v = self.vms.get(n).context("unknown VM")?;
+            for (id, i) in link {
+                let i = *i;
+                let v = vms.get(id).context("unknown VM")?;
                 ensure!(
                     i < v.machine.interfaces
                         && !(i == 0 && v.machine.uplink)
-                        && used.insert((n, i)),
+                        && used.insert((id, i)),
                     "unavailable interface"
                 );
             }
@@ -232,17 +249,23 @@ impl Pod {
 enum Owner {
     #[default]
     Global,
-    #[serde(untagged)]
-    Resource {
-        pod: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        vm: Option<u16>,
-    },
+    Pod(String),
+    Vm(String),
 }
 
-// Preserve the distinction between an omitted payload and explicit null.
-fn payload<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
-    Value::deserialize(d).map(Some)
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MetadataSpec {
+    owner: Owner,
+    data: Value,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum Spec {
+    Pod(PodSpec),
+    Metadata(MetadataSpec),
+    Vm(Machine),
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -250,52 +273,35 @@ fn payload<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Value>, D::E
 struct Request {
     namespace: String,
     version: u8,
-    fresh: Option<bool>,
-    timeout: Option<std::num::NonZeroU16>,
     op: String,
+    #[serde(default)]
+    fresh: bool,
+    #[serde(default)]
+    watch: bool,
     metadata: Option<String>,
     name: Option<String>,
-    owner: Option<Owner>,
     extension: Option<String>,
-    #[serde(
-        default,
-        deserialize_with = "payload",
-        skip_serializing_if = "Option::is_none"
-    )]
-    data: Option<Value>,
+    spec: Option<Spec>,
     pod: Option<String>,
-    vm: Option<usize>,
+    vm: Option<String>,
     generation: Option<u64>,
-    vms: Option<Vec<Machine>>,
-    config: Option<Machine>,
-    links: Option<Vec<Link>>,
-    frozen: Option<bool>,
     args: Option<Vec<String>>,
     tty: Option<bool>,
 }
 impl Request {
+    fn machine(&self) -> Result<Machine> {
+        let Some(Spec::Vm(machine)) = &self.spec else {
+            bail!("expected VM spec")
+        };
+        Ok(machine.clone())
+    }
     fn check(&self, g: u64) -> Result<()> {
         ensure!(self.generation == Some(g), "expected generation {g}");
         Ok(())
     }
 }
-fn read<T: serde::de::DeserializeOwned>(mut s: &UnixStream, limit: usize) -> Result<T> {
-    let mut b = [0; 4];
-    s.read_exact(&mut b)?;
-    let len = u32::from_be_bytes(b) as usize;
-    ensure!(len <= limit, "frame too large");
-    let mut data = vec![0; len];
-    s.read_exact(&mut data)?;
-    Ok(serde_cbor::from_slice(&data)?)
-}
-fn write(mut s: &UnixStream, v: &impl Serialize) -> Result<()> {
-    let b = serde_cbor::to_vec(v)?;
-    s.write_all(&u32::try_from(b.len())?.to_be_bytes())?;
-    s.write_all(&b)?;
-    Ok(())
-}
 fn reply(s: &UnixStream, r: Result<Value>) -> Result<()> {
-    write(s, &r.unwrap_or_else(|e| json!({"error":format!("{e:#}")})))
+    send(s, &r.unwrap_or_else(|e| json!({"error":format!("{e:#}")})))
 }
 fn bind(path: &Path) -> Result<UnixListener> {
     let _ = fs::remove_file(path);
@@ -335,44 +341,50 @@ fn connect(p: &Pod) -> Result<UnixStream> {
 }
 fn dispatch(s: &UnixStream) -> Result<Value> {
     s.set_read_timeout(Some(Duration::from_secs(30)))?;
-    let r: Request = read(s, 4 << 20)?;
+    let mut input = BufReader::new(s.try_clone()?);
+    let r: Request = recv(&mut input)?;
+    ensure!(!r.fresh || r.op == "copy", "fresh requires copy");
+    ensure!(!r.watch || r.op == "get", "watch requires get");
     ensure!(r.version == 1, "unsupported version");
     ensure!(
         !r.namespace.trim().is_empty() && r.namespace.len() <= 255,
         "invalid namespace"
     );
+    ensure!(
+        r.spec.is_none() || matches!(r.op.as_str(), "create" | "create_metadata" | "update"),
+        "unexpected spec"
+    );
+    ensure!(r.vm.is_none() || r.pod.is_none(), "specify a pod or a VM");
+    if r.op == "create" {
+        ensure!(
+            r.vm.is_none() && r.generation.is_none(),
+            "unexpected VM ID or generation"
+        );
+    }
     let mut c = db()?;
     let metadata = r.metadata.is_some()
         || r.extension.is_some()
-        || r.data.is_some()
         || r.name.is_some()
-        || r.owner.is_some()
         || r.op == "create_metadata";
     if metadata {
         ensure!(
             r.pod.is_none() && r.vm.is_none(),
             "ambiguous metadata target"
         );
-        if !matches!(r.op.as_str(), "get" | "watch") {
+        if r.op != "get" {
             return mutate_metadata(&mut c, &r);
         }
-        ensure!(
-            r.owner.is_none() && r.data.is_none(),
-            "unexpected owner or data"
-        );
     }
     match r.op.as_str() {
-        "get" | "watch" => observe(&mut c, s, &r),
-        "create" => create(&mut c, &r, None),
-        "metrics" if r.pod.is_none() => metrics::namespace(&list(&c, &r.namespace)?),
+        "get" => observe(&mut c, s, &r),
+        "create" if r.pod.is_none() => create_pod(&mut c, &r, None),
+        "metrics" if r.pod.is_none() && r.vm.is_none() => {
+            metrics::namespace(&list(&c, &r.namespace)?)
+        }
         _ => {
-            let id = r.pod.as_deref().context("missing pod")?;
-            let p = load(&c, &r.namespace, id)?;
+            let p = target_pod(&c, &r)?;
             if matches!(r.op.as_str(), "exec" | "attach") {
-                let v = p
-                    .vms
-                    .get(r.vm.context("missing vm")?)
-                    .context("unknown VM")?;
+                let v = p.vm(r.vm.as_deref().context("missing VM")?)?;
                 ensure!(
                     p.state == "running" && !v.machine.mode.firmware(),
                     "agent unavailable"
@@ -386,24 +398,20 @@ fn dispatch(s: &UnixStream) -> Result<Value> {
                         tty: r.tty.unwrap_or(false),
                     })
                 };
-                let attach = matches!(msg, Guest::Attach);
                 let guest = runtime::stream(v, &msg)?;
                 guest.set_read_timeout(None)?;
                 s.set_read_timeout(None)?;
-                let input = s.try_clone()?;
                 let writer = guest.try_clone()?;
                 thread::spawn(move || {
-                    while let Ok(f) = read::<Frame>(&input, 4 << 20) {
-                        let result = match f {
-                            Frame::Data(bytes) if attach => send(&writer, &Frame::Data(bytes)),
-                            Frame::Data(bytes) => send(&writer, &Frame::Input(bytes.len() as u32))
-                                .and_then(|_| Ok((&writer).write_all(&bytes)?)),
-                            Frame::Size(..) | Frame::Interrupt | Frame::Detach | Frame::Eof => {
-                                send(&writer, &f)
-                            }
-                            _ => break,
-                        };
-                        if result.is_err() {
+                    while let Ok(
+                        f @ (Frame::Data(_)
+                        | Frame::Size(..)
+                        | Frame::Interrupt
+                        | Frame::Detach
+                        | Frame::Eof),
+                    ) = recv(&mut input)
+                    {
+                        if send(&writer, &f).is_err() {
                             break;
                         }
                     }
@@ -415,12 +423,12 @@ fn dispatch(s: &UnixStream) -> Result<Value> {
                     if matches!(f, Frame::Exit(_) | Frame::ShellExit(_) | Frame::Detached) {
                         return Ok(serde_json::to_value(f)?);
                     }
-                    write(s, &f)?;
+                    send(s, &f)?;
                 }
             }
             let supervisor = connect(&p)?;
-            write(&supervisor, &r)?;
-            read(&supervisor, 64 << 20)
+            send(&supervisor, &r)?;
+            recv_limited(&mut BufReader::new(supervisor), 64 << 20)
         }
     }
 }

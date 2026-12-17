@@ -23,6 +23,13 @@ wait "$a"
 wait "$b"
 test "$(pasiv inspect "$vm" | jq -r .id)" = "$(cat "$tmp/a")"
 test "$(pasiv inspect "$copy" | jq -r .id)" = "$(cat "$tmp/b")"
+main=$(pasiv inspect "$vm" | jq -er '.vms[0].vm')
+test "$(pasiv inspect "$main" | jq -r .vm)" = "$main"
+boot=$(pasiv exec "$main" cat /proc/sys/kernel/random/boot_id)
+pasiv kill "$main"
+rebooted=$(pasiv exec "$main" cat /proc/sys/kernel/random/boot_id)
+test -n "$rebooted"
+test "$rebooted" != "$boot"
 for name in "$vm" "$copy"; do
   pasiv kill "$name"
   pasiv rm "$name"
@@ -53,12 +60,10 @@ pasiv metrics "$vm" | jq -e '.capacity_bytes > 0' >/dev/null
 pasiv cp "$image" -f "$vm" --fresh
 pasiv inspect "image/$image" | jq -e '.frozen and (.memory_snapshot|not)' >/dev/null
 pasiv exec "$vm" cat /bin/busybox >"$tmp/busybox"
-pasiv exec "$vm" mkfs.ext4 -q -F /dev/vda 128M
-pasiv stop "$vm" --timeout 30
-pasiv disk trim "$vm"
+pasiv stop "$vm"
 pasiv inspect "$vm" | jq -e '.state == "stopped" and .mode == "initrd"' >/dev/null
 pasiv rm "$vm"
-test "$(pasiv run "$copy" -f "$image" --tty=false -- sh -c 'echo short')" = short
+test "$(pasiv run "$copy" -f "$image" --fresh --tty=false -- sh -c 'echo short')" = short
 pasiv rm "$copy"
 pasiv run "$copy" -d -f "$image" --tty=false -- sh -c 'printf out; printf err >&2; exit 17'
 for i in {1..100}; do

@@ -11,7 +11,11 @@ impl Drop for Terminal {
         let _ = termios::tcsetattr(io::stdin(), OptionalActions::Now, &self.0);
     }
 }
-pub fn interactive(r: UnixStream, tty: bool, detachable: bool) -> Result<Option<i32>> {
+pub fn interactive(
+    mut r: BufReader<UnixStream>,
+    tty: bool,
+    detachable: bool,
+) -> Result<Option<i32>> {
     signal_hook::flag::register(libc::SIGINT, &INTERRUPT)?;
     signal_hook::flag::register(libc::SIGWINCH, &RESIZE)?;
     let _terminal = if (tty || detachable) && io::stdin().is_terminal() {
@@ -31,7 +35,7 @@ pub fn interactive(r: UnixStream, tty: bool, detachable: bool) -> Result<Option<
     } else {
         None
     };
-    let w = ArcWriter::new(Mutex::new(r.try_clone()?));
+    let w = ArcWriter::new(Mutex::new(r.get_ref().try_clone()?));
     let input = w.clone();
 
     thread::spawn(move || {
@@ -86,7 +90,7 @@ pub fn interactive(r: UnixStream, tty: bool, detachable: bool) -> Result<Option<
         }
     });
     loop {
-        let frame = recv(&r)?;
+        let frame = recv(&mut r)?;
         match frame {
             Frame::Data(d) => {
                 io::stdout().write_all(&d)?;
