@@ -77,7 +77,7 @@ VMs can set whether pod copies preserve RAM contents or not. Container/initrd bo
 - Enable free page reporting for guests where possible
 - Metrics should give access to actual usage: actual disk usage on host, 
 - Pasiv can be restarted without any interruption to running VMs: VMs should keep running, reattaching to VM ttys should be possible, etc
-- VM tty should not buffer anything, but support attaching and detaching (but make sure to still drain it if no client is attached)
+- Continuously drain the main workload while detached. Replay and clear the latest 64 KiB of terminal or pipe output on attach.
 - API should provide access to VM serial logs, these do not need to be persistent and can be kept in a fixed size ringbuffer, containers/initrd should log stdout/stderr to serial
 - Stop a pod gracefully (shutdown or SIGTERM). Killing a pod powers it off without restarting its VMs.
 

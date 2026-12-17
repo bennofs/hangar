@@ -28,15 +28,19 @@ fn serial(v: &Vm) -> Result<()> {
     });
     Ok(())
 }
-fn capacity(v: &mut Vm) -> Result<()> {
-    v.machine.cpus = thread::available_parallelism()?.get().try_into()?;
-    v.machine.memory = fs::read_to_string("/proc/meminfo")?
+pub fn host_capacity() -> Result<(u16, u64)> {
+    let cpus = thread::available_parallelism()?.get().try_into()?;
+    let memory = fs::read_to_string("/proc/meminfo")?
         .split_whitespace()
         .nth(1)
         .context("MemTotal")?
         .parse::<u64>()?
         / 2048
         * 2;
+    Ok((cpus, memory))
+}
+fn capacity(v: &mut Vm) -> Result<()> {
+    (v.machine.cpus, v.machine.memory) = host_capacity()?;
     Ok(())
 }
 // Keep guest-controlled reads off the lifecycle command loop. A report
@@ -280,6 +284,33 @@ impl Pod {
         *self = next;
         Ok(r.vm.map_or_else(|| self.spec(), |i| self.vms[i].spec()))
     }
+    fn trim(&mut self) -> Result<()> {
+        ensure!(!self.frozen, "frozen pod");
+        let vm = &self.vms[0];
+        if self.state == "running" {
+            ensure!(
+                matches!(vm.machine.mode, BootMode::Container | BootMode::Systemd),
+                "stop the VM before trimming its disk"
+            );
+            runtime::verify(vm)?;
+            runtime::guest(vm, Guest::TrimRoot)?;
+            return Ok(());
+        }
+        ensure!(
+            self.state == "stopped" && !vm.saved,
+            "trim requires a cold disk"
+        );
+        // Use the ordinary start rollback path even if the supervisor crashes.
+        // Never publish the maintenance boot as the VM's configuration.
+        let mut tools = vm.clone();
+        tools.machine.mode = BootMode::Initrd;
+        tools.machine.uplink = false;
+        tools.lease = None;
+        self.state("starting")?;
+        runtime::boot(&mut tools, &Start::Cold, network::tap)?;
+        runtime::guest(&tools, Guest::TrimDisk)?;
+        self.shutdown(false)
+    }
     fn handle(&mut self, r: Request) -> Result<Value> {
         let vm =
             r.vm.map(|i| self.vms.get(i).context("unknown VM"))
@@ -316,10 +347,24 @@ impl Pod {
                 ensure!(self.state == "running", "not running");
                 if let Some(i) = r.vm {
                     self.restart(i)?
+                } else if r.op == "stop"
+                    && let Some(timeout) = r.timeout
+                {
+                    // A client-specified deadline must never force poweroff.
+                    // Leave the pod running on timeout. A later exit is handled by tick.
+                    let main = &self.vms[0];
+                    let _poweroff = runtime::request_poweroff(main)?;
+                    let watch = main.live.watch.as_ref().context("missing VMM watch")?;
+                    ensure!(
+                        watch.wait_exit(Duration::from_secs(timeout.get().into()))?,
+                        "shutdown timed out"
+                    );
+                    self.shutdown(true)?;
                 } else {
                     self.shutdown(r.op == "stop")?
                 }
             }
+            "trim" => self.trim()?,
             "copy" | "suspend" => return self.capture(&r),
             "delete" => {
                 ensure!(

@@ -82,7 +82,10 @@ fn current(c: &Connection) -> Result<Value> {
         c.query_row("SELECT generation,data FROM global", [], |r| {
             Ok((r.get(0)?, r.get(1)?))
         })?;
-    Ok(json!({"generation":generation,"extensions":unpack::<Extensions>(b)?}))
+    let (cpus, memory) = supervisor::host_capacity()?;
+    Ok(
+        json!({"generation":generation,"extensions":unpack::<Extensions>(b)?,"cpus":cpus,"memory_mib":memory}),
+    )
 }
 pub fn global(c: &mut Connection, r: &Request) -> Result<Value> {
     let t = c.transaction_with_behavior(Immediate)?;
@@ -173,7 +176,7 @@ pub fn create(c: &mut Connection, r: &Request, source: Option<&Pod>) -> Result<V
             .map(|p| p.links.clone())
             .or(r.links.clone())
             .unwrap_or_default(),
-        frozen: source.is_none() && r.frozen.unwrap_or(false),
+        frozen: r.frozen.unwrap_or(false),
         extensions: source
             .map(|p| p.extensions.clone())
             .or(r.extensions.clone())
@@ -205,7 +208,9 @@ pub fn create(c: &mut Connection, r: &Request, source: Option<&Pod>) -> Result<V
         let disk = dir.join("disk");
         if let Some(s) = source {
             let from = &s.vms[v.index];
-            v.saved = from.machine.copy_ram && (from.live.running || from.saved);
+            v.saved = !r.fresh.unwrap_or(false)
+                && from.machine.copy_ram
+                && (from.live.running || from.saved);
             if from.live.running {
                 runtime::snapshot(from, &dir, v.saved)?;
             } else {

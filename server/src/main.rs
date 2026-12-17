@@ -231,6 +231,8 @@ impl Pod {
 #[serde(deny_unknown_fields)]
 struct Request {
     version: u8,
+    fresh: Option<bool>,
+    timeout: Option<std::num::NonZeroU16>,
     op: String,
     pod: Option<String>,
     vm: Option<usize>,

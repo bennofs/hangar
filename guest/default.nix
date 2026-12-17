@@ -47,6 +47,7 @@ in pkgs.runCommand "pasiv-guest" {
     find . | sort | cpio --quiet --reproducible --owner 0:0 -o -H newc | zstd -q -1 -T1
   }
   archive > $out/initrd
+  cp ${init}/bin/pasiv-import bin/
   gzip -dc ${tools} | cpio -id --quiet
   archive > $out/tools-initrd
 ''

@@ -30,6 +30,8 @@ count followed by a CBOR value. Client frames are limited to 4 MiB. Requests
 are maps with text keys, integer `version` equal to 1, and text `op`. A failure
 is a map with a text `error`. The examples show decoded values in JSON.
 
+For local command examples see the [CLI guide](cli.md).
+
 ## First boot
 
 ```json
@@ -48,19 +50,29 @@ within the pod. Specify a VM with both `pod` and zero-based `vm`.
 
 | Operation | Target and arguments | Response |
 | --- | --- | --- |
-| `get` | Global, pod or VM | Global metadata and pods, or the requested spec |
+| `get` | Global, pod or VM | Global metadata (including host `cpus` and `memory_mib`) and pods, or the requested spec |
 | `watch` | Same as get | Initial state followed by each matching change |
 | `create` | `vms` array of configs and optional `links`, `extensions`, `frozen` | New pod |
 | `update` | Global extensions, pod fields or VM config and extensions | Updated spec |
 | `start`, `stop`, `kill` | Pod | Pod after transition |
 | `kill` | VM | Pod after restarting just that VM |
-| `copy` | Pod | Independent stopped, unfrozen pod |
+| `copy` | Pod, optional `fresh` and `frozen` | Independent stopped pod, unfrozen by default |
+| `trim` | Pod | Pod after trimming the main VM disk |
 | `suspend`, `resume` | Pod | Suspended or running pod |
 | `delete` | Stopped or suspended pod | Map with `deleted` true |
 | `metrics` | Global or VM | Usage sample, including allocated and logical VM disk bytes |
 | `serial` | VM | `data` array of bytes from the last 64 KiB |
 | `exec` | VM, `args` array and optional `tty` | Process stream |
 | `attach` | VM | Main process stream |
+
+Set `fresh` on copy to skip saved memory on all VMs. Set `frozen` to
+publish the copy as an image.
+
+The optional positive `timeout` on stop gives the main VM that many seconds
+to power off. On timeout the request fails and the VM may still shut down.
+Without this field the supervisor uses its normal ten-second grace period
+and then forces shutdown. Trim works on a running container or systemd root
+and on a cold stopped disk via a temporary isolated initrd boot.
 
 ## Updates and watches
 
@@ -117,5 +129,11 @@ Use the same framing in both directions. Send `{"Data":[97,10]}` for stdin,
 `Interrupt` or `Detach` (attach only). An attachment starts with
 `{"Attached":true}` for a TTY, false for pipes. The server sends `Data`
 and `Error` byte arrays for stdout and stderr. The final frame is
-`{"Exit":0}`, `{"ShellExit":0}` or the text `Detached`. Reattaching starts
-at current output. Use serial for recent history.
+`{"Exit":0}`, `{"ShellExit":0}` or the text `Detached`. While detached, the guest drains the main
+workload continuously and keeps the newest 64 KiB of output across both
+streams. Each successful attachment takes and clears this buffer, then
+receives its contents after `Attached` and before live output. The guest
+preserves the distinction between stdout and stderr for pipes. If the
+workload exits while detached and the VM is still running, one final
+attachment can retrieve the remaining output and exit frame. The serial
+log is independent of this buffer.

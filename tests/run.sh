@@ -2,15 +2,19 @@
 # Run from a checkout against a dedicated NixOS test machine.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-host=${1:?usage: tests/run.sh root@host [quick|full]}
+host=${1:?usage: tests/run.sh root@host [quick|cli|full]}
 mode=${2:-quick}
 case $mode in
-  quick) pkg=$(./build --dev);;
+  quick|cli) pkg=$(./build --dev);;
   full) pkg=$(./build .#fault-injection);;
   *) exit 2;;
 esac
-scheme=$(./build .#scheme)
-paths=("$pkg" "$scheme")
+paths=("$pkg")
+scheme=-
+if [[ $mode != cli ]]; then
+  scheme=$(./build .#scheme)
+  paths+=("$scheme")
+fi
 if [[ $mode == full ]]; then
   systemd=$(./build .#systemd)
   uefi=$(./build .#uefi)
@@ -18,12 +22,12 @@ if [[ $mode == full ]]; then
 fi
 nix copy --to "ssh://$host" "${paths[@]}"
 dir=$(ssh "$host" mktemp -d)
-scp -q tests/{client,functional}.ss "$host:$dir/"
+scp -q tests/{client,functional}.ss tests/cli.sh "$host:$dir/"
 ssh "$host" bash -s -- "$dir" "$pkg" "$scheme" "${systemd:-}" "${uefi:-}" <<'REMOTE'
 set -euo pipefail
 cd "$1"
 args=()
-if [[ -n $4 ]]; then
+if [[ -n ${4:-} ]]; then
   args=(--ipv4-subnet 172.29.80.0/29 --ipv6-subnet fd2a:ba5e::/63)
   export PASIV_TEST_SUBNETS=1
 fi
@@ -39,7 +43,7 @@ cleanup() {
   elif [[ ${fault_daemon:-} == yes ]]; then
     systemctl stop pasiv
   fi
-  rm -f client.ss functional.ss
+  rm -f client.ss functional.ss cli.sh
   rmdir "$1"
 }
 trap 'cleanup "$1"' EXIT
@@ -56,11 +60,12 @@ else
   systemd-run --collect --unit pasiv --service-type=exec "$2/bin/pasivd" "${args[@]}"
 fi
 export PASIV_RESTART=1
-if [[ -n $4 ]]; then
+if [[ -n ${4:-} ]]; then
   fault_daemon=yes
   export PASIV_IMAGES=1 SYSTEMD_IMAGE="$4" UEFI_IMAGE="$5"
   export PASIV_FAULTS=1 PASIV_SNAPSHOTS=1
 fi
 sleep 1
-"$3/bin/scheme" --script functional.ss
+if [[ $3 != - ]]; then "$3/bin/scheme" --script functional.ss; fi
+PATH="$2/bin:$PATH" bash cli.sh
 REMOTE

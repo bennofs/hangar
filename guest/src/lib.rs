@@ -26,6 +26,8 @@ pub enum Guest {
     Attach,
     Identity(String, [String; 4], u8),
     Sync,
+    TrimRoot,
+    TrimDisk,
     Poweroff,
     Metrics,
     Status,

@@ -2,7 +2,7 @@
 use anyhow::{Context, Result, ensure};
 use pasiv_guest::*;
 use rustix::{
-    mount::{self, MountFlags},
+    mount::{self, MountFlags, UnmountFlags},
     process::{self, Pid, Signal},
     pty::{self, OpenptFlags},
     system::{self, RebootCommand},
@@ -88,6 +88,49 @@ fn mount_root() -> Result<()> {
     fs::copy("/bin/busybox", "/root/run/busybox")?;
     Ok(())
 }
+fn trim(path: &str) -> Result<()> {
+    let output = Command::new("/run/busybox")
+        .args(["fstrim", path])
+        .output()?;
+    ensure!(
+        output.status.success(),
+        "fstrim {path} failed ({}): {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(())
+}
+
+// The maintenance initrd has no mounted workload or secondary disks.
+fn trim_disk() -> Result<()> {
+    let mut devices = Vec::new();
+    for entry in fs::read_dir("/sys/block/vda")? {
+        let entry = entry?;
+        if entry.path().join("partition").is_file() {
+            devices.push(format!("/dev/{}", entry.file_name().to_string_lossy()));
+        }
+    }
+    if devices.is_empty() {
+        devices.push("/dev/vda".into());
+    }
+    let mut trimmed = false;
+    for device in devices {
+        let flags = MountFlags::NODEV | MountFlags::NOSUID | MountFlags::NOEXEC;
+        // A partitioned disk may also contain swap or an EFI system partition.
+        if mount_disk(&device, "/mnt", flags).is_err() {
+            continue;
+        }
+        let result = trim("/mnt");
+        mount::unmount("/mnt", UnmountFlags::empty()).context("unmount after trim")?;
+        result.with_context(|| format!("FITRIM failed on {device}"))?;
+        trimmed = true;
+    }
+    ensure!(
+        trimmed,
+        "no mountable ext4, XFS or Btrfs filesystem on /dev/vda"
+    );
+    Ok(())
+}
 fn ip_command(args: &str) -> Result<String> {
     let output = Command::new("/run/busybox")
         .arg("ip")
@@ -140,37 +183,81 @@ fn ids(name: &str, file: &str) -> Result<(u32, u32)> {
     }
     Ok((name.parse()?, 0))
 }
-// The workload owns its streams. Only an attached client has an output queue.
+// Keep a single byte budget across both streams, even for alternating
+// one-byte writes. The tag preserves stderr without retaining frame allocations.
+const DRAIN_BYTES: usize = 64 * 1024;
+#[derive(Default)]
+struct Drain(std::collections::VecDeque<(bool, u8)>);
+impl Drain {
+    fn push(&mut self, err: bool, bytes: &[u8]) {
+        let bytes = &bytes[bytes.len().saturating_sub(DRAIN_BYTES)..];
+        let discard = (self.0.len() + bytes.len()).saturating_sub(DRAIN_BYTES);
+        self.0.drain(..discard);
+        self.0.extend(bytes.iter().map(|&b| (err, b)));
+    }
+    fn replay(mut self, socket: &UnixStream) -> Result<()> {
+        for run in self.0.make_contiguous().chunk_by(|a, b| a.0 == b.0) {
+            for chunk in run.chunks(8192) {
+                let bytes = chunk.iter().map(|&(_, b)| b).collect();
+                send(socket, &output_frame(chunk[0].0, bytes))?;
+            }
+        }
+        Ok(())
+    }
+}
+fn output_frame(err: bool, data: Vec<u8>) -> Frame {
+    if err {
+        Frame::Error(data)
+    } else {
+        Frame::Data(data)
+    }
+}
 struct Client {
     socket: Arc<UnixStream>,
     tx: std::sync::mpsc::SyncSender<Frame>,
 }
 #[derive(Default)]
-struct Console {
-    client: Mutex<Option<Client>>,
+struct ConsoleState {
+    drain: Drain,
+    client: Option<Client>,
 }
+#[derive(Default)]
+struct Console(Mutex<ConsoleState>);
 impl Console {
-    fn subscribe(&self, socket: Arc<UnixStream>) -> Result<std::sync::mpsc::Receiver<Frame>> {
-        let mut slot = self.client.lock().unwrap();
-        ensure!(slot.is_none(), "workload already attached");
+    fn subscribe(
+        &self,
+        socket: Arc<UnixStream>,
+    ) -> Result<(Drain, std::sync::mpsc::Receiver<Frame>)> {
+        let mut state = self.0.lock().unwrap();
+        ensure!(state.client.is_none(), "workload already attached");
         let (tx, rx) = std::sync::mpsc::sync_channel(64);
-        *slot = Some(Client { socket, tx });
-        Ok(rx)
+        state.client = Some(Client { socket, tx });
+        // Switch to the live queue atomically. Replay outside the lock.
+        Ok((std::mem::take(&mut state.drain), rx))
     }
-    fn output(&self, frame: impl FnOnce() -> Frame) {
-        let mut slot = self.client.lock().unwrap();
-        if let Some(client) = slot.as_ref()
-            && client.tx.try_send(frame()).is_err()
+    fn output(&self, err: bool, bytes: &[u8]) {
+        let mut state = self.0.lock().unwrap();
+        if let Some(client) = &state.client
+            && client
+                .tx
+                .try_send(output_frame(err, bytes.to_vec()))
+                .is_ok()
         {
+            return;
+        }
+        state.drain.push(err, bytes);
+        if let Some(client) = state.client.take() {
             // Never let a stalled vsock writer block the PTY reader.
-            let client = slot.take().unwrap();
-            drop(slot);
+            drop(state);
             let _ = client.socket.shutdown(std::net::Shutdown::Both);
         }
     }
     fn disconnect(&self, socket: &Arc<UnixStream>) -> Option<Client> {
-        let mut slot = self.client.lock().unwrap();
-        slot.take_if(|c| Arc::ptr_eq(&c.socket, socket))
+        self.0
+            .lock()
+            .unwrap()
+            .client
+            .take_if(|c| Arc::ptr_eq(&c.socket, socket))
     }
 }
 #[derive(Clone)]
@@ -185,23 +272,15 @@ fn pump(mut r: impl Read + Send + 'static, w: Output, err: bool) -> thread::Join
             if n == 0 {
                 break;
             }
-            let frame = || {
-                let data = b[..n].to_vec();
-                if err {
-                    Frame::Error(data)
-                } else {
-                    Frame::Data(data)
-                }
-            };
             match &w {
                 Output::Exec(s) => {
-                    if send(&*s.lock().unwrap(), &frame()).is_err() {
+                    if send(&*s.lock().unwrap(), &output_frame(err, b[..n].to_vec())).is_err() {
                         break;
                     }
                 }
                 Output::Main(console) => {
                     let _ = std::io::stdout().write_all(&b[..n]);
-                    console.output(frame)
+                    console.output(err, &b[..n])
                 }
             }
         }
@@ -251,7 +330,15 @@ struct Workload {
     input: Mutex<Option<File>>,
     console: Arc<Console>,
 }
-static MAIN: Mutex<Option<Arc<Workload>>> = Mutex::new(None);
+enum Main {
+    Running(Arc<Workload>),
+    Exited {
+        tty: bool,
+        drain: Drain,
+        exit: Frame,
+    },
+}
+static MAIN: Mutex<Option<Main>> = Mutex::new(None);
 
 fn read_input(job: &Workload, mut r: BufReader<UnixStream>, persistent: bool) -> bool {
     while let Ok(frame) = recv(&mut r) {
@@ -301,23 +388,38 @@ fn read_input(job: &Workload, mut r: BufReader<UnixStream>, persistent: bool) ->
     false
 }
 
-fn attach(
-    job: Arc<Workload>,
-    r: BufReader<UnixStream>,
-    socket: Arc<UnixStream>,
-    rx: std::sync::mpsc::Receiver<Frame>,
-) -> Result<Frame> {
-    let console = job.console.clone();
-    let peer = socket.clone();
-    thread::spawn(move || {
-        let detach = read_input(&job, r, true);
-        if let Some(client) = job.console.disconnect(&peer)
-            && detach
-        {
-            let _ = client.tx.send(Frame::Detached);
+fn attach(r: BufReader<UnixStream>, socket: Arc<UnixStream>) -> Result<Frame> {
+    let (job, drain, rx) = {
+        let mut main = MAIN.lock().unwrap();
+        match main.as_ref().context("no running main workload")? {
+            Main::Running(job) => {
+                let (drain, rx) = job.console.subscribe(socket.clone())?;
+                (job.clone(), drain, rx)
+            }
+            Main::Exited { .. } => {
+                let Some(Main::Exited { tty, drain, exit }) = main.take() else {
+                    unreachable!()
+                };
+                drop(main);
+                send(&*socket, &Frame::Attached(tty))?;
+                drain.replay(&socket)?;
+                return Ok(exit);
+            }
         }
-    });
+    };
+    let console = job.console.clone();
     let result = (|| {
+        send(&*socket, &Frame::Attached(job.tty))?;
+        drain.replay(&socket)?;
+        let peer = socket.clone();
+        thread::spawn(move || {
+            let detach = read_input(&job, r, true);
+            if let Some(client) = job.console.disconnect(&peer)
+                && detach
+            {
+                let _ = client.tx.send(Frame::Detached);
+            }
+        });
         for frame in rx {
             if matches!(
                 frame,
@@ -414,17 +516,29 @@ fn launch(job: Job, defaults: &Defaults, mode: Launch) -> Result<Frame> {
         });
         return Ok(Frame::Exit(wait()?));
     }
-    *MAIN.lock().unwrap() = Some(job);
+    *MAIN.lock().unwrap() = Some(Main::Running(job));
     thread::spawn(move || {
         let code = wait().unwrap_or(127);
-        MAIN.lock().unwrap().take();
+        let exit = if shell {
+            Frame::ShellExit(code)
+        } else {
+            Frame::Exit(code)
+        };
+        let mut main = MAIN.lock().unwrap();
+        let mut state = console.0.lock().unwrap();
         *EXIT.lock().unwrap() = Some(code);
-        let client = console.client.lock().unwrap().take();
-        if let Some(client) = client {
-            let _ = client.tx.send(if shell {
-                Frame::ShellExit(code)
-            } else {
-                Frame::Exit(code)
+        if let Some(client) = state.client.take() {
+            *main = None;
+            drop(state);
+            drop(main);
+            let _ = client.tx.send(exit);
+        } else {
+            // A short command can finish before the first attach. Keep only
+            // its output and final frame, never a handle to an exited PID.
+            *main = Some(Main::Exited {
+                tty,
+                drain: std::mem::take(&mut state.drain),
+                exit,
             });
         }
     });
@@ -440,6 +554,14 @@ fn serve(s: UnixStream, defaults: &Defaults, systemd_error: &str) -> Result<()> 
         }
         Guest::Poweroff => {
             poweroff()?;
+            Frame::Exit(0)
+        }
+        Guest::TrimRoot => {
+            trim("/")?;
+            Frame::Exit(0)
+        }
+        Guest::TrimDisk => {
+            trim_disk()?;
             Frame::Exit(0)
         }
         Guest::Sync => {
@@ -464,20 +586,7 @@ fn serve(s: UnixStream, defaults: &Defaults, systemd_error: &str) -> Result<()> 
             Frame::Exit(0)
         }
         Guest::Run(job) => launch(job, defaults, Launch::Exec((r, s.try_clone()?)))?,
-        Guest::Attach => {
-            let socket = Arc::new(s.try_clone()?);
-            let job = MAIN
-                .lock()
-                .unwrap()
-                .clone()
-                .context("no running main workload")?;
-            let rx = job.console.subscribe(socket.clone())?;
-            if let Err(e) = send(&s, &Frame::Attached(job.tty)) {
-                job.console.disconnect(&socket);
-                return Err(e);
-            }
-            attach(job, r, socket, rx)?
-        }
+        Guest::Attach => attach(r, Arc::new(s.try_clone()?))?,
         Guest::Launch(job) => {
             if job.args.is_empty() && defaults.args.is_empty() {
                 return send(&s, &Frame::Exit(0));
@@ -648,5 +757,58 @@ fn main() -> Result<()> {
             }
             let _ = s.shutdown(std::net::Shutdown::Both);
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drain_keeps_newest_bytes_across_streams() {
+        let mut drain = Drain::default();
+        drain.push(false, &vec![0; DRAIN_BYTES + 10]);
+        drain.push(true, b"err");
+        drain.push(false, b"out");
+        assert_eq!(drain.0.len(), DRAIN_BYTES);
+        assert!(
+            drain
+                .0
+                .iter()
+                .take(DRAIN_BYTES - 6)
+                .all(|x| *x == (false, 0))
+        );
+        assert!(drain.0.iter().skip(DRAIN_BYTES - 6).copied().eq([
+            (true, b'e'),
+            (true, b'r'),
+            (true, b'r'),
+            (false, b'o'),
+            (false, b'u'),
+            (false, b't')
+        ]));
+    }
+
+    #[test]
+    fn replay_precedes_live_output_and_consumes_only_detached_bytes() -> Result<()> {
+        let console = Console::default();
+        let (writer, reader) = UnixStream::pair()?;
+        let socket = Arc::new(writer);
+        let mut reader = BufReader::new(reader);
+        console.output(false, b"first");
+        console.output(true, b"second");
+        let (drain, rx) = console.subscribe(socket.clone())?;
+        console.output(false, b"live");
+        drain.replay(&socket)?;
+        assert!(matches!(recv(&mut reader)?, Frame::Data(d) if d==b"first"));
+        assert!(matches!(recv(&mut reader)?, Frame::Error(d) if d==b"second"));
+        assert!(matches!(rx.try_recv()?, Frame::Data(d) if d==b"live"));
+        console.disconnect(&socket);
+        console.output(false, b"next");
+        let (drain, _) = console.subscribe(socket.clone())?;
+        drain.replay(&socket)?;
+        assert!(matches!(recv(&mut reader)?, Frame::Data(d) if d==b"next"));
+        console.disconnect(&socket);
+        assert!(console.subscribe(socket)?.0.0.is_empty());
+        Ok(())
     }
 }
