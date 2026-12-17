@@ -37,6 +37,9 @@ Enable `nix-command` and `flakes` and run `nix build` from the checkout. [flake.
 
 ## Incoming connections to VMs
 
+The host can connect to guest IPv4 and IPv6 addresses in both direct and
+Relai mode. Guests can reply but cannot initiate connections to the host.
+
 By default Pasiv drops new connections forwarded to guests. To allow HTTPS
 from a VPN to directly networked guests, add this to the NixOS deployment.
 

@@ -147,15 +147,28 @@ pub fn install_firewall(v: &Vm) -> Result<()> {
     )
 }
 
+// Only direct mode participates in the administrator's forwarding policy.
+// Host-originated packets never traverse this hook.
+fn relai_guard(h: &str) -> String {
+    format!(r#"oifname "{h}" ct direction original drop"#)
+}
+
 fn host_rules(h: &str, guest: &str, prefix: &str) -> String {
     let remove = remove_rules(h);
+    let guard = relai_guard(h);
     format!(
         r#"
 {remove}table inet {h} {{
  chain input {{
  type filter hook input priority -100; policy accept;
  iifname "{h}" icmpv6 type {{ nd-neighbor-solicit, nd-neighbor-advert }} accept
+ iifname "{h}" ip saddr {guest} ct direction reply ct state established accept
+ iifname "{h}" ip6 saddr {prefix} ct direction reply ct state established accept
  iifname "{h}" drop
+ }}
+ chain relai {{
+ type filter hook forward priority -101; policy accept;
+ {guard}
  }}
  chain post {{
  type nat hook postrouting priority srcnat; policy accept;
@@ -211,11 +224,31 @@ fn setup(ns: &str) -> Result<()> {
         "net.ipv6.conf.default.disable_ipv6=1",
         "net.ipv6.conf.uplink.accept_ra=0",
     ])?;
+    // Relai owns the guest addresses on uplink. Look up new inbound flows
+    // before local delivery, leaving replies to Relai's sockets local.
+    // Table 50 is empty whenever the injection TUN is absent.
+    for family in ["-4", "-6"] {
+        local(&[family, "rule", "add", "pref", "100", "lookup", "local"])?;
+        local(&[
+            family, "rule", "add", "pref", "50", "iif", "uplink", "fwmark", "1", "lookup", "50",
+        ])?;
+        local(&[family, "rule", "del", "pref", "0", "lookup", "local"])?;
+    }
     // Forward DNS from a retained Relai DHCP lease after switching online.
     apply(
         Some(ns),
         r#"
         table inet pasiv {
+            chain inbound {
+                type filter hook prerouting priority mangle;
+                iifname "uplink" ct direction original meta mark set 1
+            }
+            chain forward {
+                type filter hook forward priority filter;
+                iifname "uplink" oifname "uplink" drop
+                iifname "inject0" ct direction reply ct state established accept
+                iifname "inject0" drop
+            }
             chain dns {
                 type nat hook prerouting priority dstnat; policy accept;
                 iifname "tap0" fib daddr type local meta l4proto { tcp, udp } th dport 53 ip daddr 10.192.0.0/10 dnat ip to 1.1.1.1
@@ -469,6 +502,13 @@ impl Link {
                 // Relai polls the integration, settings and policy files.
                 return Ok(());
             }
+            apply(
+                None,
+                &format!(
+                    "flush chain inet {ns} relai\nadd rule inet {ns} relai {}\n",
+                    relai_guard(&ns)
+                ),
+            )?;
             // Recovery and mode changes can reuse a worker name without a VM
             // reboot. Also cancel any outstanding automatic restart.
             if self.firmware {
@@ -496,6 +536,15 @@ impl Link {
                 "master",
                 "br0",
                 "up",
+            ])?;
+            ip(&[
+                "netns",
+                "exec",
+                &ns,
+                "sysctl",
+                "-qw",
+                "net.ipv4.ip_forward=1",
+                "net.ipv6.conf.all.forwarding=1",
             ])?;
             // Relai terminates guest flows and opens new sockets on the uplink.
             // Use the VM's addresses directly so the host sees the original IPs.
@@ -593,6 +642,7 @@ impl Link {
                 "tap0",
                 "nodad",
             ])?;
+            apply(None, &format!("flush chain inet {ns} relai\n"))?;
             if self.firmware && !active(&dhcp)? {
                 runtime::release_transient_units(&[dhcp])?;
                 advertise(v)?;

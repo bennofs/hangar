@@ -19,6 +19,8 @@ endpoint() {
 }
 endpoint guest pvtest 10.192.0
 endpoint client vpn 10.1.0
+ip -6 addr add fd84:7061:7370::1/64 dev pvtest nodad
+ip -n guest -6 addr add fd84:7061:7370::2/64 dev eth0 nodad
 ip -n client addr add 10.1.0.3/24 dev eth0
 
 probe() {
@@ -35,9 +37,17 @@ blocked() {
 
 nft -f - <<<"$DEFAULT_RULES"
 nft -f - <<<"$VM_RULES"
+# Host connections work even when Relai blocks forwarded clients.
+ping -q -c1 -W1 10.192.0.2
+ping -q -c1 -W1 fd84:7061:7370::2
+blocked guest 10.192.0.2 10.192.0.1
+blocked guest fd84:7061:7370::2 fd84:7061:7370::1
 blocked client 10.1.0.2 10.192.0.2
 # Change only the shared chain while the guest stays connected.
 nft -f - <<<"$CUSTOM_RULES"
+blocked client 10.1.0.2 10.192.0.2
+# Switching to direct mode enables the shared incoming policy.
+nft flush chain inet pvtest relai
 probe client 10.1.0.2 10.192.0.2
 blocked client 10.1.0.3 10.192.0.2
 blocked guest 10.192.0.2 10.1.0.2

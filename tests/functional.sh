@@ -221,7 +221,8 @@ boot_agentless_guest() {
   jq -e '.uefi and .running and .detached and (.effective_online | not) and .backend == "CloudHypervisor"' <<<"$info" >/dev/null
   addr=$(jq -r '.addresses[0]' <<<"$info")
   prefix=$(jq -r .ipv6_prefix <<<"$info")
-  # Bind to the injection socket because the uplink also owns the guest IP.
+  # The host reaches the guest even though Relai owns its uplink address.
+  eventually curl --noproxy '*' -fs --max-time 1 "http://$addr/" -o "$tmp/routes"
   eventually ip netns exec "$ns" curl --interface inject0 --noproxy '*' -fs --max-time 1 "http://$addr/" -o "$tmp/routes"
   grep -F "$addr/10" "$tmp/routes"
   grep -F "${prefix%::/64}:" "$tmp/routes" | grep '/64 scope global'

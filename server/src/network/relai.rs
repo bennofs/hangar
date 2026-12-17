@@ -35,6 +35,20 @@ pub fn serve(slot: u32, ip: PathBuf, relai: PathBuf) -> Result<()> {
     // that source only on the private TUN.
     fs::write("/proc/sys/net/ipv4/conf/inject0/accept_local", "1")?;
 
+    // These routes disappear with the TUN on worker exit or mode change.
+    fs::write("/proc/sys/net/ipv6/conf/inject0/disable_ipv6", "0")?;
+    for destination in [format!("{guest}/32"), prefix(slot)] {
+        run(Command::new(&ip).args([
+            "route",
+            "add",
+            &destination,
+            "dev",
+            "inject0",
+            "table",
+            "50",
+        ]))?;
+    }
+
     // This worker is single-threaded. Clearing permitted and inheritable
     // capabilities also clears the ambient grant before spawning Relai.
     set_capabilities(
