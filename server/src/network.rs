@@ -2,7 +2,6 @@
 //! The host firewall is installed before the uplink is brought up.
 use super::*;
 pub mod advertisements;
-pub mod relai;
 use std::process::Stdio;
 fn ip(args: &[&str]) -> Result<()> {
     // These arguments are broker-generated interface names, addresses and
@@ -12,52 +11,8 @@ fn ip(args: &[&str]) -> Result<()> {
         .with_context(|| format!("ip {}", args.join(" ")))?;
     Ok(())
 }
-// The namespace route points to tap0 for direct routing or to the private
-// injection TUN for Relai. Neither path crosses the scope's egress policy.
-pub fn tunnel(v: &Vm, scope_relai: bool, port: u16, udp: bool) -> Result<socket2::Socket> {
-    use rustix::thread::{LinkNameSpaceType, move_into_link_name_space};
-    use socket2::{Domain, Socket, Type};
-    use std::os::fd::AsFd;
-    let kind = if udp { Type::DGRAM } else { Type::STREAM };
-    let ns = File::open(Path::new("/run/netns").join(v.iface()))?;
-    let device = if v.machine.network.direct(scope_relai) {
-        "tap0"
-    } else {
-        "inject0"
-    };
-    let socket = thread::Builder::new()
-        .spawn(move || -> Result<Socket> {
-            move_into_link_name_space(ns.as_fd(), Some(LinkNameSpaceType::Network))?;
-            let socket = Socket::new(Domain::IPV4, kind, None)?;
-            socket.bind_device(Some(device.as_bytes()))?;
-            Ok(socket)
-        })?
-        .join()
-        .unwrap()?;
-    let address = std::net::SocketAddrV4::new(addresses(v)[0].parse()?, port);
-    socket.connect_timeout(&address.into(), Duration::from_secs(5))?;
-    Ok(socket)
-}
-
-pub fn addresses(v: &Vm) -> [String; 4] {
-    slot_addresses(v.slot)
-}
-// A /44 of private space reserves 20 bits for the catalog slot.
-fn subnet(slot: u32) -> u128 {
-    0xfd847061737000000000000000000000 | (u128::from(slot) << 64)
-}
-pub fn prefix(slot: u32) -> String {
-    format!("{}/64", std::net::Ipv6Addr::from(subnet(slot)))
-}
-fn slot_addresses(slot: u32) -> [String; 4] {
-    // Only the guest addresses cross the namespace boundary.
-    [
-        std::net::Ipv4Addr::from(0x0ac00002 + slot * 4).to_string(),
-        "10.192.0.1".into(),
-        std::net::Ipv6Addr::from(subnet(slot) + 2).to_string(),
-        "fe80::1".into(),
-    ]
-}
+mod pool;
+pub use pool::{Lease, Pool};
 pub fn remove(v: &Vm) -> Result<()> {
     let h = v.iface();
     // sysfs can be mounted for a different network namespace than the
@@ -82,10 +37,12 @@ pub fn remove(v: &Vm) -> Result<()> {
 }
 pub fn prepare(v: &Vm) -> Result<()> {
     let h = v.iface();
-    let [guest, ..] = addresses(v);
-    let prefix = prefix(v.slot);
+
     ip(&["netns", "add", &h])?;
     checkpoint!("network.namespace");
+    let Some(lease) = v.lease else { return Ok(()) };
+    let [guest, ..] = lease.addresses();
+    let prefix = lease.prefix();
     ip(&[
         "link", "add", &h, "type", "veth", "peer", "name", "uplink", "netns", &h,
     ])?;
@@ -93,7 +50,7 @@ pub fn prepare(v: &Vm) -> Result<()> {
     // Link-local next hops work for both families (RFC 5549). The host
     // routes the same guest addresses regardless of which side owns them.
     ip(&["-6", "addr", "add", "fe80::1/64", "dev", &h, "nodad"])?;
-    install_firewall(v)?;
+    apply(None, &host_rules(&h, &guest, &prefix))?;
     checkpoint!("network.firewall");
     ip(&["link", "set", &h, "up"])?;
     setup(&h)?;
@@ -140,22 +97,9 @@ fn remove_rules(h: &str) -> String {
     format!("destroy table inet {h}\nadd table inet pasiv\ndestroy chain inet pasiv {h}\n")
 }
 
-pub fn install_firewall(v: &Vm) -> Result<()> {
-    apply(
-        None,
-        &host_rules(&v.iface(), &addresses(v)[0], &prefix(v.slot)),
-    )
-}
-
-// Only direct mode participates in the administrator's forwarding policy.
 // Host-originated packets never traverse this hook.
-fn relai_guard(h: &str) -> String {
-    format!(r#"oifname "{h}" ct direction original drop"#)
-}
-
 fn host_rules(h: &str, guest: &str, prefix: &str) -> String {
     let remove = remove_rules(h);
-    let guard = relai_guard(h);
     format!(
         r#"
 {remove}table inet {h} {{
@@ -166,13 +110,9 @@ fn host_rules(h: &str, guest: &str, prefix: &str) -> String {
  iifname "{h}" ip6 saddr {prefix} ct direction reply ct state established accept
  iifname "{h}" drop
  }}
- chain relai {{
- type filter hook forward priority -101; policy accept;
- {guard}
- }}
  chain post {{
  type nat hook postrouting priority srcnat; policy accept;
- iifname "{h}" masquerade
+ iifname "{h}" oifname != "pz*" masquerade
  }}
  }}
  table inet pasiv {{
@@ -180,7 +120,8 @@ fn host_rules(h: &str, guest: &str, prefix: &str) -> String {
  type filter hook forward priority -100; policy accept;
  iifname "{h}" ip saddr != {guest} drop
  iifname "{h}" ip6 saddr != {prefix} drop
- iifname "{h}" oifname "pv*" drop
+ iifname "{h}" oifname "pz*" accept
+ iifname "pz*" oifname "{h}" accept
  iifname "{h}" ct direction reply ct state established accept
  iifname "{h}" ip daddr {{ 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/3 }} drop
  iifname "{h}" ip6 daddr != 2000::/3 drop
@@ -190,72 +131,6 @@ fn host_rules(h: &str, guest: &str, prefix: &str) -> String {
  }}
  }}
  "#
-    )
-}
-
-fn setup(ns: &str) -> Result<()> {
-    let local = |args: &[&str]| ip(&[&["-n", ns][..], args].concat());
-    local(&["link", "set", "lo", "up"])?;
-    local(&["link", "set", "uplink", "up"])?;
-    local(&["-6", "addr", "add", "fe80::2/64", "dev", "uplink", "nodad"])?;
-    local(&[
-        "-6", "route", "add", "default", "via", "fe80::1", "dev", "uplink",
-    ])?;
-    local(&[
-        "link",
-        "add",
-        "br0",
-        "type",
-        "bridge",
-        "mcast_snooping",
-        "0",
-    ])?;
-    local(&["link", "set", "br0", "up"])?;
-    ip(&[
-        "netns",
-        "exec",
-        ns,
-        "sysctl",
-        "-qw",
-        // Let systemd dynamic users implement ICMP grants with ping sockets.
-        "net.ipv4.ping_group_range=61184 65519",
-        "net.ipv6.conf.br0.disable_ipv6=1",
-        // Keep kernel solicitations on the proxy TAP from replacing Relai’s learned guest MAC.
-        "net.ipv6.conf.default.disable_ipv6=1",
-        "net.ipv6.conf.uplink.accept_ra=0",
-    ])?;
-    // Relai owns the guest addresses on uplink. Look up new inbound flows
-    // before local delivery, leaving replies to Relai's sockets local.
-    // Table 50 is empty whenever the injection TUN is absent.
-    for family in ["-4", "-6"] {
-        local(&[family, "rule", "add", "pref", "100", "lookup", "local"])?;
-        local(&[
-            family, "rule", "add", "pref", "50", "iif", "uplink", "fwmark", "1", "lookup", "50",
-        ])?;
-        local(&[family, "rule", "del", "pref", "0", "lookup", "local"])?;
-    }
-    // Forward DNS from a retained Relai DHCP lease after switching online.
-    apply(
-        Some(ns),
-        r#"
-        table inet pasiv {
-            chain inbound {
-                type filter hook prerouting priority mangle;
-                iifname "uplink" ct direction original meta mark set 1
-            }
-            chain forward {
-                type filter hook forward priority filter;
-                iifname "uplink" oifname "uplink" drop
-                iifname "inject0" ct direction reply ct state established accept
-                iifname "inject0" drop
-            }
-            chain dns {
-                type nat hook prerouting priority dstnat; policy accept;
-                iifname "tap0" fib daddr type local meta l4proto { tcp, udp } th dport 53 ip daddr 10.192.0.0/10 dnat ip to 1.1.1.1
-                iifname "tap0" fib daddr type local meta l4proto { tcp, udp } th dport 53 ip6 daddr fd84:7061:7370::/44 dnat ip6 to 2606:4700:4700::1111
-            }
-        }
-    "#,
     )
 }
 
@@ -277,24 +152,6 @@ fn apply(ns: Option<&str>, rules: &str) -> Result<()> {
     check_output("nft", &child.wait_with_output()?).context("applying network policy")?;
     write.context("writing nft rules")
 }
-pub fn tap(v: &Vm, scope_relai: bool) -> Result<Link> {
-    ip(&[
-        "-n",
-        &v.iface(),
-        "tuntap",
-        "add",
-        "dev",
-        "tap0",
-        "mode",
-        "tap",
-        "user",
-        &v.live.uid.to_string(),
-    ])?;
-    let link = Link::from(v);
-    link.configure(v, scope_relai)?;
-    Ok(link)
-}
-
 fn advertise(v: &Vm) -> Result<()> {
     let mut cmd = Command::new("systemd-run");
     cmd.args([
@@ -314,7 +171,7 @@ fn advertise(v: &Vm) -> Result<()> {
     ])
     .arg(env::current_exe()?)
     .arg("router")
-    .arg(v.slot.to_string());
+    .arg(serde_json::to_string(&v.lease.context("missing uplink")?)?);
     start_unit(
         &mut cmd,
         &format!("pasiv-dhcp-{}.service", v.id),
@@ -322,369 +179,151 @@ fn advertise(v: &Vm) -> Result<()> {
     )?;
     Ok(())
 }
+fn setup(ns: &str) -> Result<()> {
+    ip(&["-n", ns, "link", "set", "uplink", "up"])?;
+    ip(&[
+        "-n",
+        ns,
+        "-6",
+        "addr",
+        "add",
+        "fe80::2/64",
+        "dev",
+        "uplink",
+        "nodad",
+    ])?;
+    ip(&[
+        "-n", ns, "-6", "route", "add", "default", "via", "fe80::1", "dev", "uplink",
+    ])?;
+    ip(&[
+        "-n", ns, "-4", "route", "add", "default", "via", "inet6", "fe80::1", "dev", "uplink",
+    ])?;
+    apply(
+        Some(ns),
+        r#"table inet pasiv {
+ chain forward { type filter hook forward priority filter; policy drop;
+ iifname "tap0" oifname "uplink" accept
+ iifname "uplink" oifname "tap0" accept
+ }
+ chain input { type filter hook input priority filter; policy accept;
+ iifname "br*" drop
+ }
+}"#,
+    )
+}
 
-// The broker holds the store lock. Publish both files together so a failed
-// first start can be retried without replacing an established CA.
-pub fn prepare_ca() -> Result<String> {
-    let dir = root().join("ca");
-    if !dir.try_exists()? {
-        let stage = root().join("ca.new");
-        fs::create_dir_all(&stage)?;
-        run(Command::new("openssl").current_dir(&stage).args([
-            "req",
-            "-new",
-            "-x509",
-            "-newkey",
-            "ec",
-            "-pkeyopt",
-            "ec_paramgen_curve:P-256",
-            "-noenc",
-            "-days",
-            "3650",
-            "-subj",
-            "/CN=Pasiv Relai CA",
-            "-addext",
-            "basicConstraints=critical,CA:TRUE,pathlen:0",
-            "-addext",
-            "keyUsage=critical,keyCertSign,cRLSign",
-            "-keyout",
-            "ca.key",
-            "-out",
-            "ca.crt",
-        ]))?;
-        for file in ["ca.key", "ca.crt"] {
-            File::open(stage.join(file))?.sync_all()?;
+pub fn tap(v: &Vm) -> Result<()> {
+    let ns = v.iface();
+    let local = |args: &[&str]| ip(&[&["-n", &ns][..], args].concat());
+    ip(&[
+        "netns",
+        "exec",
+        &ns,
+        "sysctl",
+        "-qw",
+        "net.ipv6.conf.default.disable_ipv6=1",
+    ])?;
+    for i in 0..v.machine.interfaces {
+        let tap = format!("tap{i}");
+        local(&[
+            "tuntap",
+            "add",
+            "dev",
+            &tap,
+            "mode",
+            "tap",
+            "user",
+            &v.live.uid.to_string(),
+        ])?;
+        if i != 0 || !v.machine.uplink {
+            let br = format!("br{i}");
+            local(&["link", "add", &br, "type", "bridge", "mcast_snooping", "0"])?;
+            local(&["link", "set", &br, "up"])?;
+            local(&["link", "set", &tap, "master", &br, "up"])?;
         }
-        File::open(&stage)?.sync_all()?;
-        fs::rename(stage, &dir)?;
-        File::open(root())?.sync_all()?;
     }
-    fs::write(
-        dir.join("check.toml"),
-        "policies = [\"/dev/stdin\"]\nca_cert = \"ca.crt\"\nca_key = \"ca.key\"\n",
-    )?;
-    fs::write(
-        dir.join("settings.toml"),
-        format!("settings = \"/dev/stdin\"\n{OUTPUTS}"),
-    )?;
-    validate("").context("checking Relai CA")?;
-    // Export only the certificate, even if the PEM file contains other data.
-    let cert = run(Command::new("openssl")
-        .current_dir(dir)
-        .args(["x509", "-in", "ca.crt", "-outform", "PEM"]))?;
-    Ok(format!("{cert}\n"))
-}
-
-// Both validation and startup use the same broker-owned defaults.
-const OUTPUTS: &str = r#"[log]
-directory = "relai-logs"
-budget = 8388608
-[pcap]
-directory = "relai-pcap"
-"#;
-
-pub fn validate(policy: &str) -> Result<()> {
-    check("check.toml", policy).map(|_| ())
-}
-
-pub fn settings(text: &str) -> Result<Value> {
-    let effective = check("settings.toml", text)?;
-    Ok(json!({"settings":text, "effective":effective}))
-}
-
-fn check(file: &str, text: &str) -> Result<Value> {
-    let mut child = Command::new(env::var("PASIV_RELAI")?)
-        .arg("check")
-        .current_dir(root().join("ca"))
-        .args([file, "--settings"])
-        .stdout(Stdio::piped())
-        .stdin(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .context("starting Relai configuration check")?;
-    let write = child.stdin.take().unwrap().write_all(text.as_bytes());
-    let result = child.wait_with_output()?;
-    check_output("relai check", &result).context("invalid Relai configuration")?;
-    write.context("writing Relai configuration")?;
-    Ok(serde_json::from_slice(&result.stdout)?)
-}
-
-pub fn audit(v: &Vm, kind: u8, follow: bool) -> Result<UnixStream> {
-    ensure!(v.live.running, "VM stopped");
-    let mut stream = UnixStream::connect(format!("/run/pasiv-relai-{}/audit.sock", v.iface()))
-        .context("Relai is not running")?;
-    stream.write_all(&[kind, u8::from(follow)])?;
-    Ok(stream)
-}
-
-fn active(unit: &str) -> Result<bool> {
-    let output = Command::new("systemctl")
-        .args(["is-active", "--quiet", unit])
-        .output()
-        .context("checking systemd unit state")?;
-    // systemctl reports inactive and unknown units with codes 3 and 4.
-    if matches!(output.status.code(), Some(3 | 4)) {
-        return Ok(false);
+    if let Some(lease) = v.lease {
+        let [guest, gateway, _, gateway6] = lease.addresses();
+        local(&["link", "set", "tap0", "address", "02:02:02:02:02:03", "up"])?;
+        ip(&[
+            "netns",
+            "exec",
+            &ns,
+            "sysctl",
+            "-qw",
+            "net.ipv4.ip_forward=1",
+            "net.ipv4.conf.tap0.proxy_arp=1",
+            "net.ipv6.conf.all.forwarding=1",
+            // Send router advertisements from fe80::1, never a MAC-derived address.
+            "net.ipv6.conf.tap0.addr_gen_mode=1",
+            "net.ipv6.conf.tap0.disable_ipv6=0",
+        ])?;
+        local(&[
+            "addr",
+            "replace",
+            &gateway,
+            "peer",
+            &format!("{guest}/32"),
+            "dev",
+            "tap0",
+        ])?;
+        let dns6 = std::net::Ipv6Addr::from(u128::from(lease.subnet) + 1);
+        local(&[
+            "-6",
+            "addr",
+            "replace",
+            &format!("{dns6}/64"),
+            "dev",
+            "tap0",
+            "nodad",
+        ])?;
+        local(&[
+            "-6",
+            "addr",
+            "replace",
+            &format!("{gateway6}/64"),
+            "dev",
+            "tap0",
+            "nodad",
+        ])?;
+        if v.machine.mode.firmware() {
+            advertise(v)?;
+        }
     }
-    check_output("systemctl is-active", &output).with_context(|| format!("checking {unit}"))?;
-    Ok(true)
-}
-
-fn replace(dir: &Path, name: &str, contents: &str) -> Result<()> {
-    let file = dir.join(name);
-    if fs::read_to_string(&file).as_deref().ok() == Some(contents) {
-        return Ok(());
-    }
-    let tmp = dir.join("next");
-    fs::write(&tmp, contents)?;
-    fs::rename(tmp, file)?;
     Ok(())
 }
 
-fn scope_dir(scope: &str) -> PathBuf {
-    root().join("scopes").join(hash(scope))
-}
-
-pub fn publish_scope(scope: &str, policy: &str) -> Result<()> {
-    let dir = scope_dir(scope);
-    fs::create_dir_all(&dir)?;
-    replace(&dir, "policy.toml", policy)
-}
-
-// A start can change both policy and firmware before the catalog commits.
-// Identity, scope and slot are stable for the lifetime of the TAP.
-pub struct Link {
-    network: Network,
-    firmware: bool,
-}
-impl From<&Vm> for Link {
-    fn from(v: &Vm) -> Self {
-        Self {
-            network: v.machine.network.clone(),
-            firmware: v.machine.boot.mode.firmware(),
+// The two ends live exclusively inside the VMM namespaces. Deleting either
+// end removes the pair, including when a VM restarts.
+pub fn wire(vms: &[Vm], links: &[Link]) -> Result<()> {
+    for v in vms {
+        let ns = v.iface();
+        let devices: Value =
+            serde_json::from_str(&run(Command::new("ip").args(["-n", &ns, "-j", "link"]))?)?;
+        for d in devices.as_array().context("ip link")? {
+            if let Some(name) = d["ifname"].as_str().filter(|n| n.starts_with("peer")) {
+                ip(&["-n", &ns, "link", "del", name])?;
+            }
         }
     }
-}
-impl Link {
-    pub fn configure(&self, v: &Vm, scope_relai: bool) -> Result<()> {
-        let ns = v.iface();
-        let unit = format!("pasiv-relai-{ns}.service");
-        let dhcp = format!("pasiv-dhcp-{}.service", v.id);
-        let [guest, gateway, guest6, gateway6] = addresses(v);
-        let local = |args: &[&str]| ip(&[&["-n", &ns][..], args].concat());
-        // Linux removes the IPv4 default when the last IPv4 address leaves
-        // uplink. Install it after assigning or releasing the guest address.
-        let default_v4 = || {
-            local(&[
-                "-4", "route", "replace", "default", "via", "inet6", "fe80::1", "dev", "uplink",
-            ])
-        };
-        let dir = v.dir().join(&ns);
-        let running = active(&unit)?;
-        if !self.network.direct(scope_relai) {
-            fs::create_dir_all(&dir)?;
-            let mut policies = Vec::new();
-            // Relai lists the outermost layer first and evaluates from inside out.
-            if scope_relai {
-                policies.push("../scope/policy.toml");
-            }
-            if !self.network.online {
-                replace(&dir, "vm.toml", &self.network.relai_config)?;
-                policies.push("vm.toml");
-            }
-            replace(&dir, "settings.toml", &self.network.relai_settings)?;
-            let prefix = prefix(v.slot);
-            let config = format!(
-                "ca_cert = \"/run/credentials/{unit}/ca.crt\"\nca_key = \"/run/credentials/{unit}/ca.key\"\npolicies = {policies:?}\nipv4 = \"{guest}\"\nipv4_prefix_len = {IPV4_PREFIX_LEN}\ngateway = \"{gateway}\"\nipv6 = \"{prefix}\"\ninbound = [1]\naudit_socket = \"audit.sock\"\nsettings = \"settings.toml\"\n{OUTPUTS}"
-            );
-            replace(&dir, "network.toml", &config)?;
-            if running {
-                // Relai polls the integration, settings and policy files.
-                return Ok(());
-            }
-            apply(
-                None,
-                &format!(
-                    "flush chain inet {ns} relai\nadd rule inet {ns} relai {}\n",
-                    relai_guard(&ns)
-                ),
-            )?;
-            // Recovery and mode changes can reuse a worker name without a VM
-            // reboot. Also cancel any outstanding automatic restart.
-            if self.firmware {
-                runtime::release_transient_units(&[unit.clone(), dhcp])?;
-            } else {
-                runtime::release_transient_units(std::slice::from_ref(&unit))?;
-            }
+    for &[(a, i), (b, j)] in links {
+        let (left, right) = (vms[a].iface(), vms[b].iface());
+        let (x, y) = (format!("peer{i}"), format!("peer{j}"));
+        ip(&[
+            "-n", &left, "link", "add", &x, "type", "veth", "peer", "name", &y, "netns", &right,
+        ])?;
+        for (ns, dev, k) in [(&left, x, i), (&right, y, j)] {
             ip(&[
-                "netns",
-                "exec",
-                &ns,
-                "sysctl",
-                "-qw",
-                "net.ipv4.ip_forward=0",
-                "net.ipv6.conf.all.forwarding=0",
-                "net.ipv6.conf.tap0.disable_ipv6=1",
-            ])?;
-            local(&["addr", "flush", "dev", "tap0"])?;
-            local(&[
+                "-n",
+                ns,
                 "link",
                 "set",
-                "tap0",
-                "address",
-                "02:00:00:00:00:04",
+                &dev,
                 "master",
-                "br0",
+                &format!("br{k}"),
                 "up",
             ])?;
-            ip(&[
-                "netns",
-                "exec",
-                &ns,
-                "sysctl",
-                "-qw",
-                "net.ipv4.ip_forward=1",
-                "net.ipv6.conf.all.forwarding=1",
-            ])?;
-            // Relai terminates guest flows and opens new sockets on the uplink.
-            // Use the VM's addresses directly so the host sees the original IPs.
-            local(&["addr", "replace", &format!("{guest}/32"), "dev", "uplink"])?;
-            local(&[
-                "-6",
-                "addr",
-                "replace",
-                &format!("{guest6}/128"),
-                "dev",
-                "uplink",
-                "nodad",
-            ])?;
-            default_v4()?;
-            // Mount the directory even in VM-only mode. Relai can then follow
-            // atomic replacements and later enable the layer without restarting.
-            let scope = scope_dir(&v.scope);
-            fs::create_dir_all(&scope)?;
-            // Bind only the audit stores writable. Policy and credentials stay
-            // read-only, and systemd still removes the socket on shutdown.
-            let logs = v.dir().join("relai-logs");
-            let captures = v.dir().join("relai-pcap");
-            for path in [&logs, &captures] {
-                use std::os::unix::fs::DirBuilderExt;
-                fs::DirBuilder::new()
-                    .recursive(true)
-                    .mode(0o700)
-                    .create(path)?;
-            }
-            fs::write(dir.join("resolv.conf"), "nameserver 1.1.1.1\n")?;
-            start_unit(Command::new("systemd-run").args([
-            "--collect",
-            "--service-type=notify",
-            &format!("--unit={unit}"),
-            &format!("--property=BindsTo={}", v.unit()),
-            &format!("--property=After={}", v.unit()),
-            &format!("--property=NetworkNamespacePath=/run/netns/{ns}"),
-            &format!(
-                "--property=BindReadOnlyPaths={0}:/run/pasiv-relai-{ns}/policy {0}/resolv.conf:/etc/resolv.conf {1}:/run/pasiv-relai-{ns}/scope",
-                dir.display(),
-                scope.display()
-            ),
-            &format!("--property=LoadCredential=ca.crt:{}/ca/ca.crt", root().display()),
-            &format!("--property=LoadCredential=ca.key:{}/ca/ca.key", root().display()),
-            &format!("--setenv=SSL_CERT_FILE={}", env::var("PASIV_RELAI_ROOTS")?),
-            &format!(
-                "--property=BindPaths={0}:/run/pasiv-relai-{ns}/relai-logs {1}:/run/pasiv-relai-{ns}/relai-pcap",
-                logs.display(),
-                captures.display()
-            ),
-            &format!("--property=RuntimeDirectory=pasiv-relai-{ns}"),
-            "--property=RuntimeDirectoryMode=0700",
-            &format!("--property=WorkingDirectory=/run/pasiv-relai-{ns}"),
-            "--property=DynamicUser=yes",
-            "--property=NoNewPrivileges=yes",
-            "--property=ProtectHome=yes",
-            "--property=Restart=on-failure",
-            "--property=CapabilityBoundingSet=CAP_NET_ADMIN CAP_CHOWN",
-            "--property=AmbientCapabilities=CAP_NET_ADMIN CAP_CHOWN",
-            "--property=TimeoutStartSec=10",
-            env::current_exe()?.to_str().context("invalid pasivd path")?,
-            "relai",
-            &v.slot.to_string(),
-            &env::var("PASIV_IP")?,
-            &env::var("PASIV_RELAI")?,
-        ]), &unit, "starting Relai")?;
-        } else {
-            runtime::release_transient_units(&[unit])?;
-            // Hand the addresses back to the guest before enabling forwarding.
-            local(&["addr", "flush", "dev", "uplink", "scope", "global"])?;
-            default_v4()?;
-            local(&["link", "set", "tap0", "nomaster"])?;
-            local(&["link", "set", "tap0", "address", "02:02:02:02:02:03", "up"])?;
-            ip(&[
-                "netns",
-                "exec",
-                &ns,
-                "sysctl",
-                "-qw",
-                "net.ipv4.ip_forward=1",
-                "net.ipv6.conf.all.forwarding=1",
-                // Send router advertisements from fe80::1, never a MAC-derived address.
-                "net.ipv6.conf.tap0.addr_gen_mode=1",
-                "net.ipv6.conf.tap0.disable_ipv6=0",
-            ])?;
-            local(&[
-                "addr",
-                "replace",
-                &gateway,
-                "peer",
-                &format!("{guest}/32"),
-                "dev",
-                "tap0",
-            ])?;
-            // Keep Relai's advertised DNS address reachable for retained RDNSS leases.
-            let dns6 = std::net::Ipv6Addr::from(subnet(v.slot) + 1);
-            local(&[
-                "-6",
-                "addr",
-                "replace",
-                &format!("{dns6}/64"),
-                "dev",
-                "tap0",
-                "nodad",
-            ])?;
-            local(&[
-                "-6",
-                "addr",
-                "replace",
-                &format!("{gateway6}/64"),
-                "dev",
-                "tap0",
-                "nodad",
-            ])?;
-            apply(None, &format!("flush chain inet {ns} relai\n"))?;
-            if self.firmware && !active(&dhcp)? {
-                runtime::release_transient_units(&[dhcp])?;
-                advertise(v)?;
-            }
         }
-        Ok(())
     }
-}
-
-#[test]
-#[ignore = "requires unshare, nft, ip and ping with network namespace support"]
-fn incoming_firewall() {
-    let status = Command::new("bash")
-        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/incoming.sh"))
-        .env("DEFAULT_RULES", incoming_rules(""))
-        .env(
-            "VM_RULES",
-            host_rules("pvtest", "10.192.0.2", "fd84:7061:7370::/64"),
-        )
-        .env("REMOVE_RULES", remove_rules("pvtest"))
-        .env(
-            "CUSTOM_RULES",
-            incoming_rules(r#"iifname "vpn" ip saddr 10.1.0.2 icmp type echo-request accept"#),
-        )
-        .status()
-        .unwrap();
-    assert!(status.success());
+    Ok(())
 }

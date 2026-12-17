@@ -22,7 +22,7 @@ pub fn sample(vm: Option<&Vm>) -> Result<Value> {
         let group = Path::new("/sys/fs/cgroup").join(
             cg.trim()
                 .strip_prefix("0::/")
-                .context("cgroup v2 required")?,
+                .context("unified cgroup hierarchy required")?,
         );
         read(
             "smaps_kib",
@@ -48,7 +48,7 @@ pub fn sample(vm: Option<&Vm>) -> Result<Value> {
                 },
             );
         }
-        if !machine.boot.mode.firmware() {
+        if !machine.mode.firmware() {
             match runtime::guest(v, Guest::Metrics) {
                 Ok(s) => data["untrusted_guest"] = json!(s),
                 Err(_) => missing.push("untrusted_guest".into()),
@@ -61,30 +61,8 @@ pub fn sample(vm: Option<&Vm>) -> Result<Value> {
                 missing.push("actual_bytes".into())
             }
         } else {
-            if machine.max == machine.memory {
-                data["actual_bytes"] = json!(machine.memory << 20);
-            } else {
-                // Firecracker reports only the hotpluggable pool, in MiB.
-                let plugged = runtime::api(v, "GET", "/hotplug/memory", Value::Null)
-                    .ok()
-                    .and_then(|state| state["plugged_size_mib"].as_u64())
-                    .filter(|size| *size <= machine.max - machine.memory);
-                if let Some(size) = plugged {
-                    data["actual_bytes"] = json!((machine.memory + size) << 20);
-                } else {
-                    missing.push("actual_bytes".into());
-                }
-            }
-            if machine.balloon.is_some() {
-                match runtime::api(v, "GET", "/balloon/statistics", Value::Null) {
-                    Ok(stats) => data["balloon"] = stats,
-                    Err(_) => missing.push("balloon".into()),
-                }
-            }
+            data["actual_bytes"] = json!(machine.memory << 20);
         }
-        data["bounds_mib"] = json!([machine.memory, machine.max]);
-        data["target_mib"] = json!(machine.target);
-        data["balloon_target_mib"] = json!(machine.balloon);
     } else {
         read(
             "memory_kib",

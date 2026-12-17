@@ -1,0 +1,447 @@
+use super::*;
+use std::collections::BTreeMap;
+
+const KEY: &str = "pasiv/cli/v1";
+
+#[derive(Default, Serialize, Deserialize)]
+struct Index {
+    scopes: BTreeMap<String, bool>,
+    entries: BTreeMap<String, Entry>,
+}
+#[derive(Serialize, Deserialize)]
+struct Entry {
+    scope: String,
+    name: Option<String>,
+    details: Value,
+}
+pub struct Catalog<'a> {
+    pub api: &'a Api,
+    global: Value,
+    pods: Vec<Value>,
+    index: Index,
+    selected: String,
+}
+
+fn kind(p: &Value) -> &'static str {
+    if p["frozen"] == true { "image" } else { "vm" }
+}
+fn id(p: &Value) -> &str {
+    p["pod"].as_str().unwrap()
+}
+fn validate(name: &str) -> Result<()> {
+    ensure!(
+        !name.is_empty()
+            && name.len() <= 128
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)),
+        "invalid name {name:?}"
+    );
+    ensure!(
+        name.len() != 24 || !name.bytes().all(|b| b.is_ascii_hexdigit()),
+        "names cannot look like IDs"
+    );
+    Ok(())
+}
+impl<'a> Catalog<'a> {
+    pub fn load(api: &'a Api, selected: String) -> Result<Self> {
+        let mut state = api.call("get", json!({}))?;
+        let global = state["global"].take();
+        let pods: Vec<Value> = serde_json::from_value(state["pods"].take())?;
+        let mut index: Index = match global["extensions"].get(KEY) {
+            Some(v) => serde_json::from_value(v.clone())?,
+            None => Index::default(),
+        };
+        index.scopes.entry("default".into()).or_default();
+        index.scopes.entry("global".into()).or_default();
+        ensure!(
+            index.scopes.contains_key(&selected),
+            "unknown scope {selected}"
+        );
+        let ids: std::collections::BTreeSet<_> = pods.iter().map(id).collect();
+        index.entries.retain(|k, _| ids.contains(k.as_str()));
+        Ok(Self {
+            api,
+            global,
+            pods,
+            index,
+            selected,
+        })
+    }
+
+    // One generation-checked write publishes a name and retires its previous owner.
+    fn save(&mut self) -> Result<()> {
+        let mut extensions = self.global["extensions"].clone();
+        extensions[KEY] = json!(self.index);
+        self.api
+            .mutate("update", &self.global, json!({"extensions":extensions}))?;
+        Ok(())
+    }
+    pub fn scope(&mut self, name: String, join: bool) -> Result<()> {
+        validate(&name)?;
+        ensure!(
+            !matches!(name.as_str(), "vm" | "image" | "scope"),
+            "reserved scope"
+        );
+        if self.index.scopes.contains_key(&name) {
+            return Ok(());
+        }
+        ensure!(!join, "unknown scope {name}");
+        self.index.scopes.insert(name, false);
+        self.save()
+    }
+    fn scope_of(&self, p: &Value) -> &str {
+        self.index
+            .entries
+            .get(id(p))
+            .map_or("default", |e| &e.scope)
+    }
+    fn name(&self, p: &Value) -> Option<&str> {
+        self.index.entries.get(id(p))?.name.as_deref()
+    }
+    fn lookup(&self, target: &str) -> Result<Option<&Value>> {
+        let parts: Vec<_> = target.split('/').collect();
+        let (scope, k, name) = match parts.as_slice() {
+            [name] => (&*self.selected, None, *name),
+            [k @ ("vm" | "image"), name] => (&*self.selected, Some(*k), *name),
+            [scope, name] => (*scope, None, *name),
+            [scope, k @ ("vm" | "image"), name] => (*scope, Some(*k), *name),
+            _ => bail!("invalid target {target}"),
+        };
+        ensure!(
+            self.index.scopes.contains_key(scope),
+            "unknown scope {scope}"
+        );
+        Ok(self.pods.iter().find(|p| {
+            self.scope_of(p) == scope
+                && k.is_none_or(|k| kind(p) == k)
+                && (id(p) == name || self.name(p) == Some(name) || p["vms"][0]["id"] == name)
+        }))
+    }
+    pub fn find(&self, target: &str) -> Result<&Value> {
+        self.lookup(target)?
+            .with_context(|| format!("{target} not found"))
+    }
+    pub fn describe(&self, p: &Value) -> Value {
+        let m = &p["vms"][0];
+        let cfg = &m["config"];
+        let status = &m["status"];
+        let mut v = p.clone();
+        let image = kind(p) == "image";
+        v["id"] = p["pod"].clone();
+        v["kind"] = json!(kind(p));
+        v["name"] = json!(self.name(p));
+        v["scope"] = json!(self.scope_of(p));
+        v["state"] = if image {
+            json!("frozen")
+        } else {
+            p["status"]["state"].clone()
+        };
+        v["memory"] = self.global["memory_mib"].clone();
+        v["cpus"] = self.global["cpus"].clone();
+        v["backend"] = cfg["backend"].clone();
+        v["mode"] = cfg["mode"].clone();
+        v["command"] = cfg["args"].clone();
+        v["online"] = cfg["uplink"].clone();
+        v["addresses"] = status["network"].clone();
+        v["running"] = status["running"].clone();
+        v["exit"] = status["exit"].clone();
+        v["memory_snapshot"] = status["saved"].clone();
+        if image {
+            v["public"] = json!(self.scope_of(p) == "global");
+            v["restore"] = cfg.clone();
+            v["restore"]["command"] = cfg["args"].clone();
+            v["restore"]["online"] = cfg["uplink"].clone();
+            for mode in ["initrd", "systemd", "uefi", "windows"] {
+                v["restore"][mode] = json!(cfg["mode"] == mode);
+            }
+            if let Some(entry) = self.index.entries.get(id(p)) {
+                for key in ["digest", "fs", "size"] {
+                    v[key] = entry.details[key].clone();
+                }
+            }
+            v["raw"] = json!(v["fs"].is_null());
+        }
+        v
+    }
+    pub fn inspect(&self, p: &Value) -> Result<()> {
+        let mut info = self.describe(p);
+        let sample = self.api.call("metrics", json!({"pod":id(p),"vm":0}))?;
+        info["disk_bytes"] = sample["disk_bytes"].clone();
+        info["disk_capacity_bytes"] = sample["capacity_bytes"].clone();
+        print_json(info)
+    }
+    pub fn list(&self, filter: Option<String>, json: bool) -> Result<()> {
+        let mut rows = vec![];
+        let scope = match filter.as_deref() {
+            Some("vm" | "image" | "scope") | None => &self.selected,
+            Some(s) => s.strip_prefix("scope/").unwrap_or(s),
+        };
+        ensure!(
+            self.index.scopes.contains_key(scope),
+            "unknown scope {scope}"
+        );
+        for (name, online) in &self.index.scopes {
+            rows.push(
+                json!({"kind":"scope","name":name,"selected":*name==self.selected,"online":online}),
+            );
+        }
+        rows.extend(
+            self.pods
+                .iter()
+                .filter(|p| self.scope_of(p) == scope)
+                .map(|p| self.describe(p)),
+        );
+        list(rows, filter, json)
+    }
+    pub fn destination(&mut self, name: &str, public: bool, replace: bool) -> Result<String> {
+        if public {
+            self.selected = "global".into()
+        }
+        let name = name.strip_prefix("image/").unwrap_or(name);
+        validate(name)?;
+        if let Some(p) = self.lookup(name)? {
+            ensure!(replace && kind(p) == "image", "{name} already exists");
+        }
+        Ok(name.into())
+    }
+    pub fn publish(&mut self, p: &Value, name: String, details: Value) -> Result<()> {
+        for e in self.index.entries.values_mut() {
+            if e.scope == self.selected && e.name.as_ref() == Some(&name) {
+                e.name = None;
+            }
+        }
+        self.index.entries.insert(
+            id(p).into(),
+            Entry {
+                scope: self.selected.clone(),
+                name: Some(name),
+                details,
+            },
+        );
+        if let Err(e) = self.save() {
+            if let Err(cleanup) = self.api.mutate("delete", p, json!({})) {
+                eprintln!("could not delete {}: {cleanup:#}", id(p));
+            }
+            return Err(e);
+        }
+        Ok(())
+    }
+    pub fn copy(
+        &mut self,
+        name: String,
+        from: String,
+        fresh: bool,
+        public: bool,
+        replace: bool,
+    ) -> Result<()> {
+        let src = self.find(&from)?.clone();
+        let name = self.destination(&name, public, replace)?;
+        let p = self
+            .api
+            .mutate("copy", &src, json!({"fresh":fresh,"frozen":true}))?;
+        let details = self
+            .index
+            .entries
+            .get(id(&src))
+            .map_or(json!({}), |e| e.details.clone());
+        self.publish(&p, name, details)?;
+        println!("{}", id(&p));
+        Ok(())
+    }
+    pub fn network(&mut self, target: String, online: bool) -> Result<()> {
+        if target == "scope" || target.starts_with("scope/") {
+            let name = target.strip_prefix("scope/").unwrap_or(&self.selected);
+            *self.index.scopes.get_mut(name).context("unknown scope")? = online;
+            return self.save();
+        }
+        let p = self.find(&target)?;
+        ensure!(kind(p) == "vm", "expected VM");
+        let vm = &p["vms"][0];
+        let mut config = vm["config"].clone();
+        config["uplink"] = json!(online);
+        self.api.mutate("update", vm, json!({"config":config}))?;
+        Ok(())
+    }
+    pub fn run(&mut self, r: Run) -> Result<()> {
+        let name = r.name.strip_prefix("vm/").unwrap_or(&r.name);
+        let existing = self.lookup(name)?;
+        let new = existing.is_none();
+        let source = if let Some(p) = existing {
+            ensure!(kind(p) == "vm", "cannot start an image");
+            ensure!(
+                r.from.is_none() && !r.blank && !r.fresh,
+                "cannot replace an existing VM"
+            );
+            ensure!(p["status"]["state"] == "stopped", "VM must be stopped");
+            Some(p)
+        } else {
+            validate(name)?;
+            ensure!(!r.no_create, "VM not found");
+            ensure!(self.selected != "global", "global only contains images");
+            if r.blank {
+                None
+            } else if let Some(ref from) = r.from {
+                Some(self.find(from)?)
+            } else {
+                Some(
+                    self.lookup("image/default")?
+                        .or(self.lookup("global/image/default")?)
+                        .context("no default image, use --from or --initrd --blank")?,
+                )
+            }
+        };
+        let mut cfg = source.map_or_else(
+            || {
+                json!({
+                    "mode":"initrd","backend":"firecracker","args":[],"tty":false,
+                    "interfaces":5,"uplink":false,"copy_ram":true,"stop_on_exit":false
+                })
+            },
+            |p| p["vms"][0]["config"].clone(),
+        );
+        let restoring = source.is_some_and(|p| {
+            let vm = &p["vms"][0];
+            !r.fresh
+                && (vm["status"]["saved"] == true
+                    || (new && vm["status"]["running"] == true && vm["config"]["copy_ram"] == true))
+        });
+        let mode = if r.initrd {
+            Some("initrd")
+        } else if r.linux || (r.tty == Some(true) && cfg["mode"] == "systemd" && !r.systemd) {
+            Some("container")
+        } else if r.systemd {
+            Some("systemd")
+        } else if r.uefi {
+            Some("uefi")
+        } else if r.windows {
+            Some("windows")
+        } else {
+            None
+        };
+        if let Some(mode) = mode
+            && cfg["mode"] != mode
+        {
+            cfg["mode"] = json!(mode);
+            cfg["args"] = json!([]);
+            cfg["tty"] = json!(false);
+        }
+        let firmware = matches!(cfg["mode"].as_str(), Some("uefi" | "windows"));
+        let managed = !firmware && cfg["mode"] != "systemd";
+        if let Some(backend) = r.backend {
+            cfg["backend"] = json!(backend);
+        } else if firmware {
+            cfg["backend"] = json!("cloud-hypervisor");
+        }
+        ensure!(
+            !firmware || cfg["backend"] == "cloud-hypervisor",
+            "firmware requires cloud-hypervisor"
+        );
+        ensure!(
+            managed || (r.command.is_empty() && (!firmware || r.tty != Some(true))),
+            "this boot mode has no main process"
+        );
+        if !r.command.is_empty() {
+            cfg["args"] = json!(r.command);
+        }
+        let shell = !restoring && cfg["mode"] == "initrd" && cfg["args"] == json!([]) && !r.detach;
+        if shell {
+            cfg["args"] = json!(["/bin/sh"]);
+        }
+        if managed
+            && let Some(tty) = r
+                .tty
+                .or_else(|| (shell && io::stdin().is_terminal()).then_some(true))
+        {
+            cfg["tty"] = json!(tty);
+        }
+        if r.online || (new && self.index.scopes[&self.selected]) {
+            cfg["uplink"] = json!(true);
+        }
+        let foreground = managed && !r.detach && !restoring;
+        if !restoring {
+            cfg["stop_on_exit"] = json!(foreground);
+            cfg["copy_ram"] = json!(!firmware);
+        }
+        let p = match source {
+            None => self.api.call("create", json!({"vms":[cfg]}))?,
+            Some(p) if new => self.api.mutate("copy", p, json!({"fresh":r.fresh}))?,
+            Some(p) => p.clone(),
+        };
+        let vm = &p["vms"][0];
+        if cfg != vm["config"]
+            && let Err(e) = self.api.mutate("update", vm, json!({"config":cfg}))
+        {
+            if new {
+                self.api.mutate("delete", &p, json!({}))?;
+            }
+            return Err(e);
+        }
+        if new {
+            self.publish(&p, name.into(), json!({}))?;
+        }
+        let p = self.api.mutate("start", &p, json!({}))?;
+        if foreground {
+            self.api.process(&p, None, false)
+        } else {
+            println!("{}", id(&p));
+            Ok(())
+        }
+    }
+}
+fn list(mut rows: Vec<Value>, filter: Option<String>, json: bool) -> Result<()> {
+    match filter.as_deref() {
+        Some(kind @ ("vm" | "image" | "scope")) => rows.retain(|r| r["kind"] == kind),
+        Some(_) => rows.retain(|r| r["kind"] != "scope"),
+        None => {}
+    }
+    fn sort_key(row: &Value) -> (u8, &str, &str) {
+        let rank = match row["kind"].as_str() {
+            Some("scope") => 0,
+            Some("image") => 1,
+            Some("vm") => 2,
+            _ => 3,
+        };
+        (
+            rank,
+            row["name"].as_str().unwrap_or_default(),
+            row["id"].as_str().unwrap_or_default(),
+        )
+    }
+    rows.sort_by(|a, b| sort_key(a).cmp(&sort_key(b)));
+    if json {
+        println!("{}", serde_json::to_string_pretty(&rows)?);
+        return Ok(());
+    }
+    let names: Vec<_> = rows
+        .iter()
+        .map(|r| {
+            let name = r["name"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .or_else(|| r["id"].as_str())
+                .unwrap_or("-");
+            format!("{}/{name}", r["kind"].as_str().unwrap_or("-"))
+        })
+        .collect();
+    let width = names.iter().map(String::len).max().unwrap_or(0).max(4);
+    println!(
+        "{:<width$}  {:<8}  {:>10}  {:>4}",
+        "NAME", "STATE", "MEMORY", "CPUS"
+    );
+    for (row, name) in rows.iter().zip(names) {
+        let memory = match row["memory"].as_u64() {
+            Some(m) if m % 1024 == 0 => format!("{} GiB", m / 1024),
+            Some(m) => format!("{m} MiB"),
+            None => "-".into(),
+        };
+        let cpus = row["cpus"]
+            .as_u64()
+            .map_or_else(|| "-".into(), |n| n.to_string());
+        println!(
+            "{name:<width$}  {:<8}  {memory:>10}  {cpus:>4}",
+            row["state"].as_str().unwrap_or("-")
+        );
+    }
+    Ok(())
+}

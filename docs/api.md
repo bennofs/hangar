@@ -1,126 +1,139 @@
-# Pasiv HTTP API
+# Pasiv API v1
 
-Use the same HTTP/1.1 routes over TCP or Unix sockets. The TCP listener and
-`/run/pasiv/api` require `Authorization: Bearer <token>` for VM operations.
-Supply an OIDC access token or a scope automation key. Use `X-Pasiv-Scope`
-to select a scope. The optional owner-only `/run/pasiv/local` socket accepts
-requests without a token. Keep it private.
+Import the flake's `nixosModules.default` and enable `services.pasiv.enable`.
+The host needs KVM and a reflink-capable filesystem at `/var/lib/pasiv`.
+The module enables forwarding. The default routed guest networks are
+`10.192.0.0/10` and `fd84:7061:7370::/44`. Choose ranges that do not overlap
+other networks on the host. Set `services.pasiv.ipv4Subnet` and
+`services.pasiv.ipv6Subnet` in NixOS or pass CIDRs directly at startup.
 
 ```sh
-curl --unix-socket /run/pasiv/local http://localhost/v1/instances
-curl -H "Authorization: Bearer $PASIV_TOKEN" -H 'X-Pasiv-Scope: team' \
-  https://vm.example.org/v1/instances
-curl -H "Authorization: Bearer $PASIV_TOKEN" --json '{"name":"builder","from":"base","command":["sleep","600"]}' \
-  https://vm.example.org/v1/vms
+pasivd --ipv4-subnet 172.29.80.0/24 --ipv6-subnet fd2a:ba5e::/56
 ```
 
-Requests carry a JSON object up to 4 MiB. Omit the body for operations with
-no parameters. Encode each path parameter as one URL segment. Successful
-operations return JSON directly, including `null` for empty results. Errors
-include a non-success status and `{"error":"message"}`. The login endpoint
-returns OIDC discovery settings without a token or validates a supplied OIDC
-token. The CLI performs OAuth device authorization with the issuer.
+Use network addresses with prefix lengths 1–30 for IPv4 and 1–64 for IPv6.
+The first IPv4 host address is the gateway. Each uplink consumes one remaining
+IPv4 host address and one IPv6 /64. For example, a /63 allows two uplinks.
+VMs without an uplink consume neither. Changing the options affects new
+leases, including copies. Existing leases persist across daemon restarts.
+Remove and re-add the uplink on a stopped VM to assign a fresh lease.
 
-## Routes
+The optional
+`services.pasiv.incomingRules` adds nftables rules for new inbound traffic.
+Reloading the service replaces the contents of the `inet pasiv incoming`
+chain without stopping VMs.
 
-All paths below start with `/v1`. Parameter names in braces belong in the path.
-Other arguments use the CLI option names with underscores. Provide memory in
-MiB, disk sizes in bytes, commands as arrays of strings and network mode as
-`Online` or `Relai`. The backend names are `Firecracker` and `CloudHypervisor`.
+Connect to the root-only Unix stream socket `/run/pasiv.sock`. Each connection
+carries one operation. Use separate connections for concurrent operations,
+watches and terminals. Each frame has a four-byte unsigned big-endian byte
+count followed by a CBOR value. Client frames are limited to 4 MiB. Requests
+are maps with text keys, integer `version` equal to 1, and text `op`. A failure
+is a map with a text `error`. The examples show decoded values in JSON.
 
-| Method | Path | Purpose |
-| --- | --- | --- |
-| GET | /ca.crt | Download the broker’s public Relai CA certificate as PEM without authentication |
-| GET | /login | Discover or validate login |
-| GET | /instances | List accessible scopes and the selected scope’s VMs and images |
-| POST | /vms | Run detached with optional `from` and `fresh` (set `no_create` to require an existing VM) |
-| GET, DELETE | /instances/{name} | Inspect or delete a VM or image |
-| POST | /vms/{vm}/stop, /kill | Shut down with optional timeout in seconds, or force power off |
-| PUT | /instances/{target}/network | Set mode for a VM, `scope` or `scope/NAME` |
-| GET, PUT | /vms/{vm}/relai | Read or replace VM Relai settings |
-| GET | /vms/{vm}/relai/usage | Active settings and current resource use |
-| GET | /vms/{vm}/relai/logs | JSON Lines, optional `?follow=true` |
-| GET | /vms/{vm}/relai/pcap | pcapng, optional `?follow=true` |
-| PUT | /vms/{vm}/memory | Set mib and optional balloon |
-| GET | /metrics, /vms/{vm}/metrics | Host or VM metrics |
-| PUT, DELETE | /vms/{vm}/disk | Attach a donor or detach |
-| POST | /vms/{vm}/trim | Trim disk |
-| POST | /images | Copy VM or image `from` as image `name` with optional `fresh` |
-| GET | /images/{image}/disk | Export disk and any saved memory |
-| POST | /scopes | Create or join `name` with optional `key`. Set `join` to require an existing scope |
-| GET, POST | /keys | List or issue an automation key |
-| DELETE | /keys/{id} | Revoke a key |
+For local command examples see the [CLI guide](cli.md).
 
-`GET /v1/ca.crt` returns the same certificate for every scope as
-`application/x-pem-file`. Fetch it over a trusted connection before installing
-it in a guest. See [network policy](usage.md#network-policy) for an example.
-
-Run requests accept `online: true`, `relai: true` or a `relai_config` TOML string that selects Relai. Online conflicts with either Relai option. Without an override, runs inherit the saved setting or default to Relai with an empty policy.
-
-For network updates, send `{"mode":"Relai","config":"..."}` with the full TOML policy as a string. An empty string clears grants. Omitting `config` retains the saved policy. `{"mode":"Online"}` bypasses only the targeted policy. Only human members may change scope policy. See [network policy](usage.md#network-policy) for the supported fields and ordering.
-
-For runs and copies, `from` accepts `NAME`, `SCOPE/NAME` or `SCOPE/KIND/NAME`. The scope header selects the destination. Without a source, new VMs use the image named `default` in that scope or in `global`.
-
-Exports use `application/octet-stream`. The first line is a JSON object with the disk's logical size in `bytes`. For memory images it also contains `snapshot.settings` and `snapshot.state`, an ordered array of `[filename,size]` pairs. File streams follow in order, starting with the disk and continuing with each state file. Each newline-terminated JSON pair `[offset,length]` precedes exactly that many raw bytes. Holes read as zeros. Require a final `[size,0]` marker for each file before publishing the export. State filenames must be single path components.
-
-## Relai settings and usage
-
-Use `GET /v1/vms/{vm}/relai` to read the saved TOML string in `settings`
-and the resulting values with defaults in `effective`. To replace the
-overrides, send a JSON object to `PUT` at the same path.
+## First boot
 
 ```json
-{"settings":"[limits]\nflows = 64\n[log]\nbudget = 16777216\n[pcap]\nenabled = true\n"}
+{"version":1,"op":"create","vms":[{"args":["sh"],"tty":true,"uplink":true},{}],"links":[[[0,1],[1,0]]]}
 ```
 
-PUT returns the same shape as GET. An empty string restores Pasiv defaults.
-A run request can also supply `relai_settings` as a TOML string. Settings
-belong to the VM and leave its network mode and both policies unchanged.
-They can be edited while stopped. See [settings and capture](usage.md#relai-settings-and-capture)
-for the allowed fields and storage lifetime.
+The response is a stopped pod. Use its generated `pod` and current
+`generation` in the next request.
 
-`GET /v1/vms/{vm}/relai/usage` queries the running Relai instance. Compare
-its `settings` object with GET’s `effective` to check for a pending reload.
-The response includes the flow count and its `tcp`, `datagrams` and `inbound`
-breakdown, plus `handshakes`, `workers`, cached `dns` pairs, active FETCH
-`bodies`, queue depths in `queues` and separate `providers` counts.
-Both `log` and `pcap` report `used_bytes`, `budget` in bytes and `blocked`.
-The budget counts compressed file lengths and outstanding reservations.
-Each output also reports `disk_bytes` from the filesystem blocks allocated
-to its files. The two measurements can differ. `log.records` counts
-pending records. `pcap.enabled` and `forwarding_paused` report live state.
+```json
+{"version":1,"op":"start","pod":"0123456789abcdef01234567","generation":1}
+```
 
-Logs stream as `application/x-ndjson` and captures as `application/x-pcapng`.
-Both endpoints flush pending output and return retained data. Append
-`?follow=true` to keep reading until disconnect or Relai shutdown.
-A capture stream can wait for capture to be enabled. Protect captures as
-sensitive data because they can include TLS secrets.
+VM 0 is the main VM. Other entries are sidecars. VM indices are stable
+within the pod. Specify a VM with both `pod` and zero-based `vm`.
 
-## WebSockets
+| Operation | Target and arguments | Response |
+| --- | --- | --- |
+| `get` | Global, pod or VM | Global metadata (including host `cpus` and `memory_mib`) and pods, or the requested spec |
+| `watch` | Same as get | Initial state followed by each matching change |
+| `create` | `vms` array of configs and optional `links`, `extensions`, `frozen` | New pod |
+| `update` | Global extensions, pod fields or VM config and extensions | Updated spec |
+| `start`, `stop`, `kill` | Pod | Pod after transition |
+| `kill` | VM | Pod after restarting just that VM |
+| `copy` | Pod, optional `fresh` and `frozen` | Independent stopped pod, unfrozen by default |
+| `trim` | Pod | Pod after trimming the main VM disk |
+| `suspend`, `resume` | Pod | Suspended or running pod |
+| `delete` | Stopped or suspended pod | Map with `deleted` true |
+| `metrics` | Global or VM | Usage sample, including allocated and logical VM disk bytes |
+| `serial` | VM | `data` array of bytes from the last 64 KiB |
+| `exec` | VM, `args` array and optional `tty` | Process stream |
+| `attach` | VM | Main process stream |
 
-Upgrade a GET with the same authorization and scope headers. Send one text
-message containing the JSON parameters. The first server text message is
-`{"ready":true}` or `{"error":"message"}`.
+Set `fresh` on copy to skip saved memory on all VMs. Set `frozen` to
+publish the copy as an image.
 
-| Path | Example first message |
-| --- | --- |
-| /v1/runs | `{"name":"shell","from":"base","command":["sh"],"tty":true}` |
-| /v1/vms/{vm}/attach | `{}` |
-| /v1/vms/{vm}/exec | `{"command":["cat"]}` |
-| /v1/vms/{vm}/tunnel | `{"port":8080,"udp":false,"stdio":true}` |
+The optional positive `timeout` on stop gives the main VM that many seconds
+to power off. On timeout the request fails and the VM may still shut down.
+Without this field the supervisor uses its normal ten-second grace period
+and then forces shutdown. Trim works on a running container or systemd root
+and on a cold stopped disk via a temporary isolated initrd boot.
 
-After readiness, concatenate binary messages in each direction as a byte
-stream. TCP tunnels carry raw bytes. UDP tunnels prefix each datagram with
-its two-byte big-endian length. Run, attach and exec carry newline-delimited guest
-[frames](../guest/src/lib.rs) for input, output, terminal events and exit
-status. A text message containing the three characters `eof` ends one
-direction while allowing the other side to finish sending its response.
+## Updates and watches
 
-Run and attach begin with an `Attached` frame whose boolean indicates whether
-the workload uses a PTY. Send `"Detach"` to disconnect and wait for
-`"Detached"`. Output starts at attachment and is never replayed. An `Exit` or
-`ShellExit` frame carries the final status. Both run routes accept `no_create`
-and allow boot settings and the command to be changed on a stopped VM.
-Omit `tty` and `balloon` to inherit their saved values or send `false` to
-disable them. Set `linux` to `true` to return to direct Linux boot with the
-disk’s default command. A successful start saves the updated configuration.
+Include the target object's current `generation` on update, lifecycle, copy
+and delete requests. Only spec updates advance it. VM updates publish the
+full VM spec to global, pod and VM subscribers without changing the pod
+generation. Status changes also publish events. A watch that falls more than
+4096 events behind can receive an error. Reconnect to get fresh state.
+Deletion events carry the pod ID and `deleted` set to true.
+
+Updates replace each supplied field in full. Put application metadata under
+versioned keys in `extensions`, for example `{"example.org/job/v1":{"name":"builder"}}`.
+Use the JSON-compatible subset of CBOR for extension values. A VM update
+uses `config` to replace the entire machine configuration. Configuration
+changes require a stopped VM without saved RAM. Pod updates can replace
+`links` live or set `frozen` while the pod is stopped or suspended.
+
+## Machines
+
+- `backend` defaults to `firecracker`. The alternative is `cloud-hypervisor`.
+- `mode` defaults to `initrd`. A tools initrd with Nix boots alongside a
+  sparse host-sized disk at `/dev/vda`. Use exec to prepare that disk.
+  The host never mounts guest filesystems.
+- `container` mounts the disk as root. Provide a `/run` directory. The optional
+  guest file `/.pasiv.json` supplies default `args`, `env` (an array of
+  `NAME=value` strings), `dir` and `user`. `systemd` runs the disk's init as PID 1.
+- `uefi` and `windows` require Cloud Hypervisor. Windows mode is x86-64 only
+  and adds a software TPM and Secure Boot firmware without enrolled keys.
+  Both modes are agentless and use DHCP and IPv6 router advertisements.
+- In initrd and container modes, `args` selects the main process. Empty
+  arguments use the image defaults or leave the agent available for exec.
+  `tty` and `stop_on_exit` default to false. The agent reports the exit code.
+  `status.exit` holds the code and Unix time in seconds, or null.
+- `interfaces` defaults to five. One VM may set `uplink` true, reserving
+  interface 0. Its `status.network` contains IPv4 address, IPv4 gateway,
+  IPv6 address and IPv6 gateway. Each point-to-point link pairs two
+  `[vm, interface]` endpoints in the same pod. Configure their addresses
+  inside the guests.
+- `copy_ram` defaults to false. Copies pause all running VMs, reflink disks
+  and save selected memory. Starting the copy restores those VMs and
+  cold-boots the rest. Suspension always saves all memory. Backend snapshot
+  limitations apply, including compatibility across upgrades. Applications
+  must handle duplicated in-memory state and broken connections.
+
+Stopping the main VM ends the pod. An unexpected sidecar exit restarts that
+VM. Stop requests allow graceful shutdown before forcing poweroff. Killing
+the whole pod skips graceful shutdown. Supervisors and VMMs survive API
+daemon restarts. Host reboot orchestration is outside Pasiv.
+
+## Process streams
+
+Use the same framing in both directions. Send `{"Data":[97,10]}` for stdin,
+`{"Size":[24,80]}` for rows and columns, or a CBOR text value `Eof`,
+`Interrupt` or `Detach` (attach only). An attachment starts with
+`{"Attached":true}` for a TTY, false for pipes. The server sends `Data`
+and `Error` byte arrays for stdout and stderr. The final frame is
+`{"Exit":0}`, `{"ShellExit":0}` or the text `Detached`. While detached, the guest drains the main
+workload continuously and keeps the newest 64 KiB of output across both
+streams. Each successful attachment takes and clears this buffer, then
+receives its contents after `Attached` and before live output. The guest
+preserves the distinction between stdout and stderr for pipes. If the
+workload exits while detached and the VM is still running, one final
+attachment can retrieve the remaining output and exit frame. The serial
+log is independent of this buffer.

@@ -7,7 +7,6 @@ use std::io::{BufRead, Read, Write};
 pub struct Job {
     pub args: Vec<String>,
     pub tty: bool,
-    pub init: bool,
 }
 /// Workload settings live on the guest disk, outside the broker protocol.
 #[derive(Serialize, Deserialize, Default)]
@@ -18,32 +17,22 @@ pub struct Defaults {
     pub dir: String,
     pub user: String,
 }
-pub const IPV4_PREFIX_LEN: u8 = 10;
 pub const DEFAULT_PATH: &str = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
 #[derive(Serialize, Deserialize)]
 pub enum Guest {
     Run(Job),
-    Terminal(Job, String),
-    Resume(String),
     Launch(Job),
-    Foreground(Job),
     Attach,
-    Trim,
-    TrimDisk,
-    Identity(String, [String; 4]),
+    Identity(String, [String; 4], u8),
     Sync,
+    TrimRoot,
+    TrimDisk,
     Poweroff,
     Metrics,
+    Status,
     Systemd,
 }
-#[derive(Clone, Serialize, Deserialize, PartialEq)]
-pub struct TerminalSession {
-    pub vm: String,
-    pub boot: String,
-    pub exec: Option<String>,
-}
-
 #[derive(Serialize, Deserialize)]
 pub enum Frame {
     /// Exactly this many binary stdin bytes follow the frame header.
@@ -52,7 +41,6 @@ pub enum Frame {
     Error(Vec<u8>),
     Eof,
     Attached(bool),
-    Terminal(TerminalSession),
     Detach,
     Detached,
     Interrupt,

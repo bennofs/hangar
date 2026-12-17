@@ -11,8 +11,7 @@ args=(--no-link --print-out-paths --max-jobs 1)
 if [[ ${1:-} == --dev ]]; then
   shift
   if (( $# )); then echo "Usage: ./build --dev" >&2; exit 2; fi
-  cargo build --locked --target-dir target -p pasiv -p pasiv-server
-  cargo build --locked --target-dir target --manifest-path relai/Cargo.toml
+  cargo build --locked --target-dir target -p pasiv-server -p pasiv
   args+=(--impure --expr '
     let flake = builtins.getFlake (toString ./.);
     in flake.packages.${builtins.currentSystem}.default.override {

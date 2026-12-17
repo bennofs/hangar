@@ -13,14 +13,11 @@
         pasiv = pkgs.lib.makeOverridable (import ./package.nix) { inherit pkgs crane; };
       in {
         default = pasiv;
-        inherit pasiv;
-        inherit (pasiv) relai;
-        fault-injection = pasiv.override { faultInjection = true; };
-        fixture = import ./tests { inherit pkgs; };
+        inherit pasiv; inherit (pasiv) guest;
+        scheme = pkgs.chez;
         systemd = import ./tests/systemd.nix { inherit pkgs; };
-        systemd-raw = import ./tests/systemd.nix { inherit pkgs; raw = true; };
         uefi = import ./tests/uefi.nix { inherit pkgs; inherit (pasiv) guest; };
-        jq = pkgs.jq.bin;
+        fault-injection = pasiv.override { faultInjection = true; };
       });
 
     nixosModules.default = import ./module.nix self.packages;

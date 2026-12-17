@@ -6,7 +6,6 @@ use std::os::{
     fd::AsRawFd,
     unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt},
 };
-use std::sync::atomic::{AtomicBool, Ordering};
 pub fn clone_file(src: &Path, dst: &Path, mode: u32) -> Result<()> {
     let input = File::options()
         .read(true)
@@ -128,6 +127,9 @@ pub fn api(v: &Vm, method: &str, path: &str, data: Value) -> Result<Value> {
 
 fn vmm_request(v: &Vm, method: &str, path: &str, data: Value) -> Result<Value> {
     let mut s = socket(v, "api").context("connecting to VMM API")?;
+    if path.contains("snapshot") || path.ends_with("restore") {
+        s.set_read_timeout(Some(Duration::from_secs(900)))?;
+    }
     let body = if data.is_null() {
         String::new()
     } else {
@@ -191,25 +193,21 @@ pub fn stream(v: &Vm, msg: &Guest) -> Result<UnixStream> {
     ensure!(line.starts_with("OK "), "vsock not ready");
     send(&s, msg)?;
     #[cfg(feature = "fault-injection")]
-    if matches!(
-        msg,
-        Guest::Launch(_) | Guest::Foreground(_) | Guest::Systemd
-    ) {
+    if matches!(msg, Guest::Launch(_) | Guest::Systemd) {
         checkpoint!("guest.sent");
     }
     Ok(s)
 }
 pub fn guest(v: &Vm, msg: Guest) -> Result<String> {
     let stream = stream(v, &msg)?;
-    if matches!(msg, Guest::TrimDisk) {
-        // Large disks may take longer than a normal agent request to discard.
-        stream.set_read_timeout(Some(Duration::from_secs(300)))?;
-    }
     let mut r = BufReader::new(stream);
     let mut out = vec![];
     loop {
         match recv(&mut r).with_context(|| format!("VM {} reading guest reply", v.id))? {
-            Frame::Data(b) => out.extend(b),
+            Frame::Data(b) => {
+                ensure!(out.len() + b.len() <= 4 << 20, "guest response too large");
+                out.extend(b)
+            }
             Frame::Exit(0) => return Ok(String::from_utf8(out)?),
             Frame::Error(b) => bail!("guest: {}", String::from_utf8_lossy(&b)),
             Frame::Exit(code) => bail!("guest request exited with status {code}"),
@@ -219,13 +217,9 @@ pub fn guest(v: &Vm, msg: Guest) -> Result<String> {
 }
 pub struct Watch {
     pub pidfd: File,
-    powering_off: AtomicBool,
     reboot: Option<std::os::unix::net::UnixListener>,
 }
 impl Watch {
-    pub fn powering_off(&self) -> bool {
-        self.powering_off.load(Ordering::Relaxed)
-    }
     pub fn wait_exit(&self, timeout: Duration) -> Result<bool> {
         let mut fd = [tunnel::readable(&self.pidfd)];
         let n = tunnel::poll(&mut fd, Some(timeout))?;
@@ -243,7 +237,7 @@ fn watch(v: &mut Vm, pid: u32) -> Result<()> {
     use rustix::process::{Pid, PidfdFlags, pidfd_open};
     let pid = Pid::from_raw(pid.try_into()?).context("invalid VMM PID")?;
     let pidfd = File::from(pidfd_open(pid, PidfdFlags::empty())?);
-    let reboot = if v.machine.boot.mode.firmware() {
+    let reboot = if v.machine.mode.firmware() {
         None
     } else {
         // Stage outside the VMM-writable directory, then publish the host
@@ -260,25 +254,18 @@ fn watch(v: &mut Vm, pid: u32) -> Result<()> {
         fs::rename(path, v.dir().join("jail/io/vsock_1025"))?;
         Some(listener)
     };
-    v.live.watch = Some(
-        Watch {
-            pidfd,
-            reboot,
-            powering_off: AtomicBool::new(false),
-        }
-        .into(),
-    );
+    v.live.watch = Some(Watch { pidfd, reboot }.into());
     Ok(())
 }
 pub fn recover(v: &mut Vm) -> Result<()> {
     watch(v, pid(v)?)?;
     verify(v)?;
-    if v.machine.boot.mode == BootMode::Windows {
+    if v.machine.mode == BootMode::Windows {
         tpm::verify(v)?;
     }
     ensure_running(v)
 }
-fn ensure_running(v: &Vm) -> Result<()> {
+pub fn ensure_running(v: &Vm) -> Result<()> {
     // A broker crash during snapshot creation can leave the VMM paused.
     let path = match v.machine.backend {
         Backend::Firecracker => "/",
@@ -293,16 +280,13 @@ fn ensure_running(v: &Vm) -> Result<()> {
 }
 // Keep the agent stream open until exit. A guest may power off before
 // replying, so only the VMM pidfd establishes that shutdown completed.
-pub fn request_poweroff(v: &Vm, watch: &Watch) -> Result<Option<UnixStream>> {
+pub fn request_poweroff(v: &Vm) -> Result<Option<UnixStream>> {
     verify(v)?;
-    if v.machine.boot.mode.firmware() {
+    if v.machine.mode.firmware() {
         api(v, "PUT", "/api/v1/vm.power-button", Value::Null)?;
         Ok(None)
     } else {
         let stream = stream(v, &Guest::Poweroff)?;
-        // Foreground relay cleanup also holds the VM lease. Once the guest
-        // owns shutdown, the foreground process exiting must not cut it short.
-        watch.powering_off.store(true, Ordering::Relaxed);
         Ok(Some(stream))
     }
 }
@@ -313,7 +297,6 @@ pub fn request_poweroff(v: &Vm, watch: &Watch) -> Result<Option<UnixStream>> {
 fn release_units(v: &Vm) -> Result<()> {
     release_transient_units(&[
         v.unit(),
-        format!("pasiv-relai-{}.service", v.iface()),
         format!("pasiv-dhcp-{}.service", v.id),
         tpm::unit(v),
     ])
@@ -392,34 +375,6 @@ pub fn stop(v: &Vm) -> Result<()> {
     checkpoint!("runtime.units.released");
     network::remove(v)
 }
-// The caller holds the VM lease. Keep the catalog stopped throughout, so
-// recovery also tears down an interrupted maintenance boot. Never launch the
-// saved workload, firmware, TPM or any attached disk.
-pub fn trim_stopped(v: &Vm) -> Result<()> {
-    let mut maintenance = Vm {
-        id: v.id.clone(),
-        slot: v.slot,
-        machine: Machine {
-            backend: v.machine.backend,
-            boot: Boot {
-                mode: BootMode::Initrd,
-                ..Boot::default()
-            },
-            cpus: 1,
-            memory: 512,
-            target: 512,
-            max: 512,
-            ..Machine::default()
-        },
-        ..Vm::default()
-    };
-    // The caller handles teardown even if the maintenance boot fails.
-    boot(&mut maintenance, &Start::Cold { detach: true }, |v| {
-        network::tap(v, false).map(drop)
-    })?;
-    guest(&maintenance, Guest::TrimDisk)?;
-    Ok(())
-}
 pub fn boot(v: &mut Vm, start: &Start, attach: impl FnOnce(&Vm) -> Result<()>) -> Result<()> {
     ensure!(pid(v)? == 0, "already running");
     // An interrupted boot may have created the namespace, veth or firewall
@@ -439,7 +394,6 @@ pub fn boot(v: &mut Vm, start: &Start, attach: impl FnOnce(&Vm) -> Result<()>) -
     };
     for s in [
         // The guest controls the serial console.
-        "StandardOutput=null",
         "StandardError=journal",
         "MountAPIVFS=yes",
         "PrivateDevices=yes",
@@ -473,7 +427,7 @@ pub fn boot(v: &mut Vm, start: &Start, attach: impl FnOnce(&Vm) -> Result<()>) -
     ] {
         property(s)
     }
-    if v.machine.boot.mode == BootMode::Windows {
+    if v.machine.mode == BootMode::Windows {
         tpm::start(v)?;
         property(&format!("BindsTo={}", tpm::unit(v)));
         property(&format!("After={}", tpm::unit(v)));
@@ -487,14 +441,14 @@ pub fn boot(v: &mut Vm, start: &Start, attach: impl FnOnce(&Vm) -> Result<()>) -
     for p in fs::read_to_string(env::var("PASIV_CLOSURE")?)?.lines() {
         property(&format!("BindReadOnlyPaths={p}"))
     }
-    if v.machine.boot.mode.firmware() {
+    if v.machine.mode.firmware() {
         property(&format!(
             "BindReadOnlyPaths={}:/firmware",
             env::var("PASIV_FIRMWARE")?
         ));
     } else {
         for f in ["kernel", "initrd"] {
-            let src = if v.machine.boot.mode == BootMode::Initrd && f == "initrd" {
+            let src = if v.machine.mode == BootMode::Initrd && f == "initrd" {
                 "tools-initrd"
             } else {
                 f
@@ -505,13 +459,10 @@ pub fn boot(v: &mut Vm, start: &Start, attach: impl FnOnce(&Vm) -> Result<()>) -
             ))
         }
     }
-    let disks: Vec<_> = std::iter::once(&v.id)
-        .chain(v.attached.iter())
-        .map(|id| root().join(id).join("disk"))
-        .collect();
-    for (i, d) in disks.iter().enumerate() {
-        property(&format!("BindPaths={}:/disk{i}", d.display()))
-    }
+    let disk = v.dir().join("disk");
+    property(&format!("BindPaths={}:/disk0", disk.display()));
+    property(&format!("StandardOutput=file:{}/serial", v.dir().display()));
+    property(&format!("Slice=pasiv-{}.slice", v.pod));
     if let Start::Restore(p) = start {
         property(&format!("BindReadOnlyPaths={}:/state", p.display()))
     }
@@ -523,7 +474,7 @@ pub fn boot(v: &mut Vm, start: &Start, attach: impl FnOnce(&Vm) -> Result<()>) -
         cmd.args(["--seccomp", "true"]);
         // Managed guests need identity, network and workload setup after reset.
         // Firmware guests can reboot directly in Cloud Hypervisor.
-        if !v.machine.boot.mode.firmware() {
+        if !v.machine.mode.firmware() {
             cmd.args(["--guest-reset-action", "exit-vmm"]);
         }
     }
@@ -546,10 +497,10 @@ pub fn boot(v: &mut Vm, start: &Start, attach: impl FnOnce(&Vm) -> Result<()>) -
     v.live.uid = fs::metadata(format!("/proc/{main_pid}"))?.uid();
     watch(v, main_pid)?;
     verify(v)?;
-    for d in disks.iter().chain([&jail.join("save")]) {
+    for d in [&disk, &jail.join("save")] {
         std::os::unix::fs::chown(d, Some(v.live.uid), Some(v.live.uid))?;
     }
-    if v.machine.boot.mode == BootMode::Windows {
+    if v.machine.mode == BootMode::Windows {
         tpm::verify(v)?;
     }
     attach(v)?;
@@ -582,16 +533,20 @@ pub fn boot(v: &mut Vm, start: &Start, attach: impl FnOnce(&Vm) -> Result<()>) -
             )?;
         }
     } else {
-        configure(v, disks.len())?;
+        configure(v, 1)?;
     }
-    if !v.machine.boot.mode.firmware() {
+    if !v.machine.mode.firmware() {
         // A single vsock attempt can consume the whole 10s socket timeout
         // while a busy host is still booting the guest. Allow another try.
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             match guest(
                 v,
-                Guest::Identity(format!("p-{}", &v.id[..12]), network::addresses(v)),
+                Guest::Identity(
+                    format!("p-{}", &v.id[..12]),
+                    v.lease.map(network::Lease::addresses).unwrap_or_default(),
+                    v.lease.map_or(0, |l| l.bits),
+                ),
             ) {
                 Ok(_) => break,
                 Err(e) => {
@@ -615,11 +570,6 @@ pub fn boot(v: &mut Vm, start: &Start, attach: impl FnOnce(&Vm) -> Result<()>) -
         }
     }
     verify(v)?;
-    // Firecracker accepts resize requests only after the driver activates.
-    // Memory snapshots already contain both the request and device state.
-    if matches!(start, Start::Cold { .. }) && v.machine.target != v.machine.memory {
-        resize(v, v.machine.target, false)?;
-    }
     v.live.running = true;
     Ok(())
 }
@@ -627,9 +577,9 @@ fn configure(v: &Vm, count: usize) -> Result<()> {
     let machine = &v.machine;
     let cmdline = format!(
         "console=ttyS0 reboot=k panic=1 quiet random.trust_cpu=on memhp_default_state=online_movable{}",
-        if machine.boot.mode == BootMode::Initrd {
+        if machine.mode == BootMode::Initrd {
             " pasiv.initrd=1"
-        } else if machine.boot.mode == BootMode::Systemd {
+        } else if machine.mode == BootMode::Systemd {
             // Clients use vsock. A generated serial getty can block boot on
             // dev-ttyS0.device when a container image has no udev daemon.
             " pasiv.systemd=1 systemd.getty_auto=no"
@@ -660,23 +610,18 @@ fn configure(v: &Vm, count: usize) -> Result<()> {
                 }),
             )?;
         }
-        put(
-            "/network-interfaces/eth0",
-            json!({"iface_id":"eth0","host_dev_name":"tap0","guest_mac":"02:02:02:02:02:02"}),
-        )?;
+        for i in 0..machine.interfaces {
+            let name = format!("eth{i}");
+            put(
+                &format!("/network-interfaces/{name}"),
+                json!({"iface_id":name,"host_dev_name":format!("tap{i}"),"guest_mac":v.mac(i)}),
+            )?;
+        }
         put("/vsock", json!({"guest_cid":3,"uds_path":"/io/vsock"}))?;
-        if let Some(target) = machine.balloon {
-            put(
-                "/balloon",
-                json!({"amount_mib":target,"deflate_on_oom":true,"stats_polling_interval_s":1}),
-            )?;
-        }
-        if machine.max > machine.memory {
-            put(
-                "/hotplug/memory",
-                json!({"total_size_mib": machine.max - machine.memory}),
-            )?;
-        }
+        put(
+            "/balloon",
+            json!({"amount_mib":0,"deflate_on_oom":true,"free_page_reporting":true}),
+        )?;
         put("/actions", json!({"action_type":"InstanceStart"}))?;
     } else {
         let mut config = json!({
@@ -684,11 +629,11 @@ fn configure(v: &Vm, count: usize) -> Result<()> {
             "memory":{"size":machine.memory<<20},
             "disks":(0..count).map(|i|json!({"path":format!("/disk{i}"),"image_type":"Raw"})).collect::<Vec<_>>(),
             "serial":{"mode":"Tty"}, "console":{"mode":"Off"},
-            "net":[{"tap":"tap0","mac":"02:02:02:02:02:02"}]
+            "net":(0..machine.interfaces).map(|i|json!({"tap":format!("tap{i}"),"mac":v.mac(i)})).collect::<Vec<_>>()
         });
-        if machine.boot.mode.firmware() {
+        if machine.mode.firmware() {
             config["payload"] = json!({"firmware":"/firmware"});
-            if machine.boot.mode == BootMode::Windows {
+            if machine.mode == BootMode::Windows {
                 config["cpus"]["kvm_hyperv"] = json!(true);
                 config["tpm"] = json!({"socket":"/tpm/control"});
             }
@@ -696,73 +641,13 @@ fn configure(v: &Vm, count: usize) -> Result<()> {
             config["payload"] = json!({"kernel":"/kernel","initramfs":"/initrd","cmdline":cmdline});
             config["vsock"] = json!({"cid":3,"socket":"/io/vsock"});
         }
-        if let Some(t) = machine.balloon {
-            config["balloon"] = json!({"size":t<<20,"deflate_on_oom":true})
-        }
-        if machine.max > machine.memory {
-            config["memory"]["hotplug_method"] = json!("VirtioMem");
-            config["memory"]["hotplug_size"] = json!((machine.max - machine.memory) << 20);
-        }
+        config["balloon"] = json!({"size":0,"free_page_reporting":true});
         put("/api/v1/vm.create", config)?;
         put("/api/v1/vm.boot", Value::Null)?;
     }
     Ok(())
 }
-pub fn resize(v: &Vm, mib: u64, balloon: bool) -> Result<()> {
-    let machine = &v.machine;
-    if balloon {
-        ensure!(
-            machine.balloon.is_some() && mib < machine.target,
-            "balloon disabled or out of bounds"
-        );
-        if machine.backend == Backend::Firecracker {
-            api(v, "PATCH", "/balloon", json!({"amount_mib":mib}))?;
-        } else {
-            api(
-                v,
-                "PUT",
-                "/api/v1/vm.resize",
-                json!({"desired_balloon":mib<<20}),
-            )?;
-        }
-    } else {
-        ensure!(
-            machine.max > machine.memory,
-            "enable virtio-mem at launch with --max-memory"
-        );
-        ensure!(
-            (machine.memory..=machine.max).contains(&mib),
-            "target must be between {} and {} MiB",
-            machine.memory,
-            machine.max
-        );
-        ensure!(
-            (mib - machine.memory).is_multiple_of(2),
-            "resize in 2 MiB increments from boot RAM"
-        );
-        ensure!(
-            machine.balloon.is_none_or(|b| b < mib),
-            "target must exceed balloon inflation"
-        );
-        if machine.backend == Backend::Firecracker {
-            api(
-                v,
-                "PATCH",
-                "/hotplug/memory",
-                json!({"requested_size_mib":mib-machine.memory}),
-            )?;
-        } else {
-            api(
-                v,
-                "PUT",
-                "/api/v1/vm.resize",
-                json!({"desired_ram":mib<<20}),
-            )?;
-        }
-    }
-    Ok(())
-}
-fn pause(v: &Vm, yes: bool) -> Result<()> {
+pub fn pause(v: &Vm, yes: bool) -> Result<()> {
     if v.machine.backend == Backend::Firecracker {
         api(
             v,
@@ -785,62 +670,43 @@ fn pause(v: &Vm, yes: bool) -> Result<()> {
     Ok(())
 }
 pub fn snapshot(v: &Vm, dest: &Path, memory: bool) -> Result<()> {
-    ensure!(
-        v.attached.is_none(),
-        "detach secondary disk before snapshot"
-    );
     verify(v)?;
-    // Agentless UEFI guests get a crash-consistent disk. Cloud Hypervisor
-    // drains active block requests on pause, but cannot flush guest caches.
-    if !v.machine.boot.mode.firmware() {
-        guest(v, Guest::Sync)?;
-    }
     let save = v.dir().join("jail/save");
     for p in fs::read_dir(&save)? {
         fs::remove_file(p?.path())?;
     }
-    pause(v, true)?;
-    let result = (|| -> Result<()> {
-        checkpoint!("snapshot.paused");
+    if v.dir() != dest {
         clone_file(&v.dir().join("disk"), &dest.join("disk"), 0o600)?;
-        checkpoint!("snapshot.disk");
-        if memory {
-            if v.machine.backend == Backend::Firecracker {
-                api(
-                    v,
-                    "PUT",
-                    "/snapshot/create",
-                    json!({"snapshot_type":"Full","snapshot_path":"/save/vm","mem_file_path":"/save/ram"}),
-                )?;
-            } else {
-                api(
-                    v,
-                    "PUT",
-                    "/api/v1/vm.snapshot",
-                    json!({"destination_url":"file:///save"}),
-                )?;
-            }
-            checkpoint!("snapshot.memory");
-            let state = dest.join("state");
-            fs::create_dir(&state)?;
-            for p in fs::read_dir(&save)? {
-                let p = p?;
-                clone_file(&p.path(), &state.join(p.file_name()), 0o444)?;
-                fs::remove_file(p.path())?;
-            }
-            fs::set_permissions(state, fs::Permissions::from_mode(0o555))?;
-        }
-        Ok(())
-    })();
-    let resume = || {
-        checkpoint!("snapshot.resume");
-        pause(v, false)
-    };
-    if let Err(e) = resume() {
-        // A lost response can mean the VMM already resumed.
-        ensure_running(v)
-            .with_context(|| format!("snapshot resume recovery failed after {e:#}"))?;
-        return Err(e);
     }
-    result
+    checkpoint!("snapshot.disk");
+    if memory {
+        if v.machine.backend == Backend::Firecracker {
+            api(
+                v,
+                "PUT",
+                "/snapshot/create",
+                json!({"snapshot_type":"Full","snapshot_path":"/save/vm","mem_file_path":"/save/ram"}),
+            )?;
+        } else {
+            api(
+                v,
+                "PUT",
+                "/api/v1/vm.snapshot",
+                json!({"destination_url":"file:///save"}),
+            )?;
+        }
+        checkpoint!("snapshot.memory");
+        let state = dest.join("state");
+        if state.exists() {
+            fs::remove_dir_all(&state)?;
+        }
+        fs::create_dir(&state)?;
+        for p in fs::read_dir(&save)? {
+            let p = p?;
+            clone_file(&p.path(), &state.join(p.file_name()), 0o444)?;
+            fs::remove_file(p.path())?;
+        }
+        fs::set_permissions(state, fs::Permissions::from_mode(0o555))?;
+    }
+    Ok(())
 }

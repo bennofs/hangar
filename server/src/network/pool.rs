@@ -1,0 +1,127 @@
+//! Allocate a fixed IPv4 address and a routed SLAAC /64 per uplink.
+//! Keep the lease with the VM so daemon restarts never renumber live guests.
+use super::*;
+use std::net::{Ipv4Addr, Ipv6Addr};
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy)]
+pub struct Pool {
+    v4: Ipv4Addr,
+    bits4: u8,
+    v6: Ipv6Addr,
+    bits6: u8,
+}
+#[derive(Serialize, Deserialize, Debug, Clone, Copy)]
+pub struct Lease {
+    pub guest: Ipv4Addr,
+    pub gateway: Ipv4Addr,
+    pub bits: u8,
+    pub subnet: Ipv6Addr,
+}
+impl Lease {
+    pub fn addresses(self) -> [String; 4] {
+        [
+            self.guest.to_string(),
+            self.gateway.to_string(),
+            Ipv6Addr::from(u128::from(self.subnet) + 2).to_string(),
+            "fe80::1".into(),
+        ]
+    }
+    pub fn prefix(self) -> String {
+        format!("{}/64", self.subnet)
+    }
+}
+impl Pool {
+    pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Self> {
+        let mut ipv4 = "10.192.0.0/10".to_owned();
+        let mut ipv6 = "fd84:7061:7370::/44".to_owned();
+        let mut args = args.into_iter();
+        while let Some(opt) = args.next() {
+            let (flag, value) = match opt.split_once('=') {
+                Some((k, v)) => (k, v.to_owned()),
+                None => (opt.as_str(), args.next().context("expected subnet CIDR")?),
+            };
+            match flag {
+                "--ipv4-subnet" => ipv4 = value,
+                "--ipv6-subnet" => ipv6 = value,
+                _ => bail!("unknown option {flag}"),
+            }
+        }
+        let (a, b) = ipv4.split_once('/').context("expected IPv4 CIDR")?;
+        let (c, d) = ipv6.split_once('/').context("expected IPv6 CIDR")?;
+        let pool = Self {
+            v4: a.parse()?,
+            bits4: b.parse()?,
+            v6: c.parse()?,
+            bits6: d.parse()?,
+        };
+        ensure!(
+            (1..=30).contains(&pool.bits4) && u32::from(pool.v4) << (pool.bits4) == 0,
+            "expected aligned IPv4 subnet with prefix length 1..30"
+        );
+        ensure!(
+            (1..=64).contains(&pool.bits6) && u128::from(pool.v6) << (pool.bits6) == 0,
+            "expected aligned IPv6 subnet with prefix length 1..64"
+        );
+        Ok(pool)
+    }
+    pub fn allocate(self, used: &BTreeSet<String>) -> Result<Lease> {
+        let base = u32::from(self.v4);
+        let guest = (2..(1u32 << (32 - self.bits4)) - 1)
+            .map(|n| Ipv4Addr::from(base + n))
+            .find(|a| !used.contains(&a.to_string()))
+            .context("IPv4 subnet exhausted")?;
+        let subnet = (0..1u64 << (64 - self.bits6))
+            .map(|n| Ipv6Addr::from(u128::from(self.v6) + (u128::from(n) << 64)))
+            .find(|a| !used.contains(&a.to_string()))
+            .context("IPv6 subnet exhausted")?;
+        Ok(Lease {
+            guest,
+            gateway: Ipv4Addr::from(base + 1),
+            bits: self.bits4,
+            subnet,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn custom_subnets() {
+        let pool = Pool::parse(
+            [
+                "--ipv4-subnet",
+                "172.20.8.0/29",
+                "--ipv6-subnet=fd01:2::/63",
+            ]
+            .map(String::from),
+        )
+        .unwrap();
+        let mut used = BTreeSet::new();
+        let first = pool.allocate(&used).unwrap();
+        assert_eq!(
+            first.addresses(),
+            ["172.20.8.2", "172.20.8.1", "fd01:2::2", "fe80::1"]
+        );
+        used.extend([first.guest.to_string(), first.subnet.to_string()]);
+        let second = pool.allocate(&used).unwrap();
+        assert_eq!(
+            second.addresses(),
+            ["172.20.8.3", "172.20.8.1", "fd01:2:0:1::2", "fe80::1"]
+        );
+        used.insert(second.subnet.to_string());
+        assert!(pool.allocate(&used).is_err());
+    }
+    #[test]
+    fn invalid_subnets() {
+        for flag in [
+            "--ipv4-subnet=10.1.1.1/24",
+            "--ipv4-subnet=10.0.0.0/31",
+            "--ipv6-subnet=fd00::/65",
+            "--ipv6-subnet=fd00::1/48",
+            "--ipv6-subnet=10.0.0.0/8",
+        ] {
+            assert!(Pool::parse([flag.into()]).is_err());
+        }
+    }
+}

@@ -21,19 +21,22 @@ let
       cargoArtifacts = craneLib.buildDepsOnly args;
     } // extra);
   # Explicit binary targets let Cargo load members whose sources are omitted.
-  relai = import ./relai/package.nix { inherit pkgs crane; };
   init = build pkgs.pkgsStatic "pasiv-init" [ ./guest/src ] "-p pasiv-guest --bins" {};
   guest = import ./guest { inherit pkgs init; };
-  host = build pkgs "pasiv" [ ./cli/src ./server/src ./guest/src/lib.rs ] "-p pasiv -p pasiv-server" {
+  host = build pkgs "pasiv" [ ./cli/src ./server/src ./guest/src/lib.rs ] "-p pasiv-server -p pasiv" {
     cargoBuildExtraArgs = lib.optionalString faultInjection "--features pasiv-server/fault-injection";
   };
   # Snapshot all host executables together for development builds.
-  bin = if devBin == null then "${host}/bin" else builtins.path {
-    path = devBin;
-    name = "pasiv-dev-bin";
-    filter = path: type: type == "regular" && builtins.elem (baseNameOf path) [ "pasiv" "pasivd" "relai" ];
-  };
-  relaiBin = if devBin == null then "${relai}/bin" else bin;
+  bin = if devBin == null then "${host}/bin" else pkgs.runCommand "pasiv-dev" { nativeBuildInputs = [ pkgs.patchelf ]; buildInputs = [ pkgs.stdenv.cc.cc.lib ]; } ''
+    mkdir -p $out
+    cp ${builtins.path {
+      path = devBin;
+      name = "pasiv-dev-bin";
+      filter = path: type: type == "regular" && builtins.elem (baseNameOf path) [ "pasiv" "pasivd" ];
+    }}/* $out/
+    chmod +w $out/pasiv*
+    patchelf --set-interpreter ${pkgs.stdenv.cc.bintools.dynamicLinker} --set-rpath ${lib.makeLibraryPath [ pkgs.stdenv.cc.cc.lib pkgs.glibc ]} $out/pasiv*
+  '';
   # Cloud Hypervisor uses a single read-only firmware image and emulated
   # variables. Secure Boot support does not enroll any keys.
   ovmf = pkgs.OVMF-cloud-hypervisor.override {
@@ -61,15 +64,13 @@ let
 in pkgs.runCommand "pasiv" {
   nativeBuildInputs = [ pkgs.makeWrapper ];
   disallowedRequisites = [ pkgs.python3 ];
-  passthru = { inherit guest host init relai; };
+  passthru = { inherit guest host; };
 } ''
   mkdir -p $out/bin
-  makeWrapper ${bin}/pasiv $out/bin/pasiv --prefix PATH : ${lib.makeBinPath [ pkgs.skopeo pkgs.curl ]}
+  ln -s ${bin}/pasiv $out/bin/pasiv
   makeWrapper ${bin}/pasivd $out/bin/pasivd \
-    --prefix PATH : ${lib.makeBinPath (vmms ++ (with pkgs; [ iproute2 nftables systemd coreutils procps openssl ]))} \
-    --set PASIV_RELAI_ROOTS ${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt \
-    --set PASIV_RELAI ${relaiBin}/relai \
-    --set PASIV_IP ${pkgs.iproute2}/bin/ip \
+    --prefix PATH : ${lib.makeBinPath (vmms ++ (with pkgs; [ iproute2 nftables systemd coreutils procps ]))} \
+    --set PASIV_BIN $out/bin/pasivd \
     --set PASIV_SWTPM ${swtpm}/bin/swtpm \
     --set PASIV_SWTPM_CLOSURE ${closure [ swtpm ]} \
     --set PASIV_FIRMWARE ${ovmf.fd}/FV/${firmware} \

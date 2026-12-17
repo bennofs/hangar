@@ -8,11 +8,11 @@ let
   espMiB = if arm then 96 else 48;
   kernel = if arm then "Image" else "bzImage";
 in pkgs.runCommand "pasiv-uefi.raw" {
-  nativeBuildInputs = with pkgs; [ grub2_efi gptfdisk mtools dosfstools e2fsprogs cpio gzip xz kmod ];
+  nativeBuildInputs = with pkgs; [ grub2_efi gptfdisk mtools dosfstools e2fsprogs cpio gzip zstd xz kmod ];
 } ''
   mkdir tree
   cd tree
-  gzip -dc ${guest}/initrd | cpio -id
+  zstd -dc ${guest}/initrd | cpio -id
   rm init
   for mod in button evdev efivarfs; do
     modprobe -d ${pkgs.linux_6_18.modules} -S ${pkgs.linux_6_18.modDirVersion} --show-depends "$mod"

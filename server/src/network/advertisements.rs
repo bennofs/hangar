@@ -9,7 +9,7 @@ const COOKIE: [u8; 4] = [99, 130, 83, 99];
 const LEASE: u32 = 120;
 
 // RFC 2131/2132. Only direct Ethernet BOOTREQUESTs with DHCP options.
-fn dhcp(packet: &[u8], guest: Ipv4Addr, gateway: Ipv4Addr) -> Option<Vec<u8>> {
+fn dhcp(packet: &[u8], guest: Ipv4Addr, gateway: Ipv4Addr, bits: u8) -> Option<Vec<u8>> {
     if packet.get(236..240)? != COOKIE || packet[..3] != [1, 1, 6] || packet[24..28] != [0; 4] {
         return None;
     }
@@ -60,7 +60,7 @@ fn dhcp(packet: &[u8], guest: Ipv4Addr, gateway: Ipv4Addr) -> Option<Vec<u8>> {
         out.extend([51, 4]);
         out.extend(LEASE.to_be_bytes());
         out.extend([1, 4]);
-        out.extend((u32::MAX << (32 - IPV4_PREFIX_LEN)).to_be_bytes());
+        out.extend((u32::MAX << (32 - bits)).to_be_bytes());
         out.extend([3, 4]);
         out.extend(gateway.octets());
         out.extend([6, 4, 1, 1, 1, 1]);
@@ -71,24 +71,28 @@ fn dhcp(packet: &[u8], guest: Ipv4Addr, gateway: Ipv4Addr) -> Option<Vec<u8>> {
 }
 
 // Linux supplies the ICMPv6 checksum and selects tap0's link-local source.
-fn advertisement(slot: u32) -> Vec<u8> {
+fn advertisement(subnet: Ipv6Addr) -> Vec<u8> {
     let mut ra = vec![134, 0, 0, 0, 64, 0, 0, 30];
     ra.extend([0; 8]); // unspecified reachability and retransmit timers
     ra.extend([3, 4, 64, 0xc0]); // prefix information, on-link and autonomous
     ra.extend(3600u32.to_be_bytes());
     ra.extend(1800u32.to_be_bytes());
     ra.extend([0; 4]);
-    ra.extend(subnet(slot).to_be_bytes());
+    ra.extend(subnet.octets());
     ra.extend([25, 3, 0, 0]); // recursive DNS server (RFC 8106)
     ra.extend(60u32.to_be_bytes());
     ra.extend(Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111).octets());
     ra
 }
 
-pub fn serve(slot: u32) -> Result<()> {
-    ensure!(slot < 1 << 20, "invalid network slot");
-    let [a, g, ..] = slot_addresses(slot);
-    let (guest, gateway) = (a.parse()?, g.parse()?);
+pub fn serve(lease: Lease) -> Result<()> {
+    let Lease {
+        guest,
+        gateway,
+        bits,
+        subnet,
+    } = lease;
+    ensure!((1..=30).contains(&bits), "invalid DHCP mask");
     let v4 = Socket::new(Domain::IPV4, Type::DGRAM, None)?;
     v4.bind_device(Some(b"tap0"))?;
     v4.set_broadcast(true)?;
@@ -102,7 +106,7 @@ pub fn serve(slot: u32) -> Result<()> {
     v6.set_multicast_if_v6(index)?;
     let v6 = UdpSocket::from(v6);
     let all_nodes = SocketAddrV6::new("ff02::1".parse()?, 0, 0, index);
-    let ra = advertisement(slot);
+    let ra = advertisement(subnet);
     let mut fds = [tunnel::readable(&v4), tunnel::readable(&v6)];
     let mut buf = [0; 2048];
     let mut next = Instant::now();
@@ -117,7 +121,7 @@ pub fn serve(slot: u32) -> Result<()> {
             let (n, src) = v4.recv_from(&mut buf)?;
             if src.port() == 68
                 && n < buf.len()
-                && let Some(reply) = dhcp(&buf[..n], guest, gateway)
+                && let Some(reply) = dhcp(&buf[..n], guest, gateway, bits)
             {
                 // Renewals already have an address. Initial replies and
                 // negative acknowledgments use the isolated link broadcast.
@@ -160,16 +164,13 @@ mod tests {
     const GATEWAY: Ipv4Addr = Ipv4Addr::new(10, 192, 0, 1);
 
     #[test]
-    fn isolated_links_share_gateways_across_the_guest_pool() {
-        let [first, gw, first6, gw6] = slot_addresses(0);
-        let [last, other_gw, last6, other_gw6] = slot_addresses((1 << 20) - 1);
-        assert_eq!(first, "10.192.0.2");
-        assert_eq!(last, "10.255.255.254");
-        assert_ne!(first6, last6);
-        assert_eq!(gw, other_gw);
-        assert_eq!(gw6, other_gw6);
+    fn custom_mask_and_router_prefix() {
+        let req = request(&[53, 1, 1, 255]);
+        let offer = dhcp(&req, GUEST, GATEWAY, 27).unwrap();
+        assert!(offer.windows(6).any(|w| w == [1, 4, 255, 255, 255, 224]));
+        let net = "fd00:ac::".parse::<Ipv6Addr>().unwrap();
+        assert_eq!(advertisement(net)[32..48], net.octets());
     }
-
     fn request(options: &[u8]) -> Vec<u8> {
         let mut packet = vec![0; 236];
         packet[..3].copy_from_slice(&[1, 1, 6]);
@@ -182,7 +183,7 @@ mod tests {
     fn renewal_keeps_address_and_shared_gateway() {
         let mut req = request(&[53, 1, 3, 255]);
         req[12..16].copy_from_slice(&GUEST.octets());
-        let ack = dhcp(&req, GUEST, GATEWAY).unwrap();
+        let ack = dhcp(&req, GUEST, GATEWAY, 10).unwrap();
         assert_eq!(ack[242], 5);
         assert_eq!(ack[16..20], GUEST.octets());
         assert!(ack.windows(6).any(|w| w == [51, 4, 0, 0, 0, 120]));
@@ -193,11 +194,11 @@ mod tests {
     #[test]
     fn stale_lease_gets_nak_but_other_servers_and_truncated_requests_are_ignored() {
         let req = request(&[53, 1, 3, 50, 4, 10, 192, 0, 10, 255]);
-        assert_eq!(dhcp(&req, GUEST, GATEWAY).unwrap()[242], 6);
+        assert_eq!(dhcp(&req, GUEST, GATEWAY, 10).unwrap()[242], 6);
         for n in 0..req.len() {
-            assert!(dhcp(&req[..n], GUEST, GATEWAY).is_none());
+            assert!(dhcp(&req[..n], GUEST, GATEWAY, 10).is_none());
         }
         let other = request(&[53, 1, 3, 54, 4, 10, 192, 0, 9, 255]);
-        assert!(dhcp(&other, GUEST, GATEWAY).is_none());
+        assert!(dhcp(&other, GUEST, GATEWAY, 10).is_none());
     }
 }

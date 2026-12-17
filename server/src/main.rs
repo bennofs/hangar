@@ -1,6 +1,5 @@
 use anyhow::{Context, Result, bail, ensure};
-use clap::Parser;
-use pasiv_server::*;
+use pasiv_guest::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -11,259 +10,150 @@ use std::{
     os::unix::{fs::MetadataExt, net::UnixStream},
     path::{Path, PathBuf},
     process::Command,
-    sync::Mutex,
+    sync::{Arc, Mutex},
     thread,
     time::{Duration, Instant},
 };
+pub fn run(c: &mut Command) -> Result<String> {
+    let program = c.get_program().to_string_lossy().into_owned();
+    let o = c.output().with_context(|| format!("running {program}"))?;
+    check_output(&program, &o)?;
+    Ok(String::from_utf8_lossy(&o.stdout).trim().to_string())
+}
+// Never include argv, environment or stdout. They can contain credentials.
+pub fn check_output(program: &str, output: &std::process::Output) -> Result<()> {
+    if output.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let detail = stderr.trim();
+    let mut error = anyhow::Error::msg(output.status);
+    if !detail.is_empty() {
+        error = error.context(format!("{program} failed: {detail}"));
+    } else {
+        error = error.context(format!("{program} failed"));
+    }
+    Err(error)
+}
 
-#[cfg(feature = "fault-injection")]
-mod faults;
+pub fn random(n: usize) -> Result<String> {
+    let mut b = vec![0; n];
+    File::open("/dev/urandom")?.read_exact(&mut b)?;
+    Ok(hex::encode(b))
+}
+use rusqlite::{Connection, params};
+use std::collections::{BTreeSet, VecDeque};
+use std::os::unix::{fs::PermissionsExt, net::UnixListener};
 
-// The production broker has no fault control path.
 macro_rules! checkpoint {
     ($name:literal) => {
         #[cfg(feature = "fault-injection")]
-        crate::faults::hit($name)?;
+        if fs::read_to_string(root().join("fault")).is_ok_and(|s| s.trim() == $name) {
+            fs::remove_file(root().join("fault"))?;
+            bail!("injected {}", $name);
+        }
     };
 }
-
-// Only log static context and typed system diagnostics. Arbitrary error
-// messages can contain policy source, guest data or request parameters.
-fn diagnostic(error: &anyhow::Error) -> String {
-    let stage = error
-        .downcast_ref::<&'static str>()
-        .copied()
-        .unwrap_or("operation failed");
-    if let Some(status) = error.downcast_ref::<std::process::ExitStatus>() {
-        format!("{stage} ({status})")
-    } else if let Some(code) = error
-        .downcast_ref::<std::io::Error>()
-        .and_then(|e| e.raw_os_error())
-    {
-        format!("{stage} ({})", std::io::Error::from_raw_os_error(code))
-    } else if let Some(code) = error.downcast_ref::<hyper::StatusCode>() {
-        format!("{stage} (HTTP {code})")
-    } else if let Some(errno) = error.downcast_ref::<rustix::io::Errno>() {
-        format!("{stage} ({errno})")
-    } else if let Some(e) = error.downcast_ref::<rusqlite::Error>() {
-        format!("{stage} (SQLite {:?})", e.sqlite_error_code())
-    } else if let Some(e) = error.downcast_ref::<serde_json::Error>() {
-        format!("{stage} (JSON line {} column {})", e.line(), e.column())
-    } else {
-        stage.to_owned()
-    }
-}
-
-#[derive(Debug)]
-struct UnitFailure(String);
-
-impl std::fmt::Display for UnitFailure {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "unit {0} (see journalctl -b -u {0})", self.0)
-    }
-}
-
-// Units are derived exclusively from broker-generated instance IDs.
-fn start_unit(cmd: &mut Command, unit: &str, role: &'static str) -> Result<()> {
-    checkpoint!("unit.start");
-    #[cfg(feature = "fault-injection")]
-    let result = faults::start_unit(cmd);
-    #[cfg(not(feature = "fault-injection"))]
-    let result = run(cmd);
-    result.context(role).map_err(|e| {
-        eprintln!("pasivd: unit={unit} {}", diagnostic(&e));
-        e.context(UnitFailure(unit.to_owned()))
-    })?;
-    checkpoint!("unit.started");
-    Ok(())
-}
-
-mod auth;
 mod catalog;
 mod metrics;
 mod network;
 mod runtime;
-mod service;
-
-#[derive(Clone, Serialize, Deserialize, Default)]
-struct Vm {
-    // Catalog columns are separate from the saved machine settings.
-    #[serde(skip)]
-    frozen: bool,
-    #[serde(skip)]
-    fs: Option<String>,
-    id: String,
-    name: String,
-    scope: String,
-    digest: String,
-    #[serde(flatten)]
-    machine: Machine,
-    #[serde(flatten)]
-    live: Runtime,
-    slot: u32,
-    pending: bool,
-    detached: bool,
-    #[serde(default)]
-    boot_id: String,
-    #[serde(default)]
-    trash: bool,
-    attached: Option<String>,
-    resume: bool,
+mod supervisor;
+mod tunnel;
+use catalog::*;
+fn diagnostic(e: &anyhow::Error) -> String {
+    format!("{e:#}")
 }
-
-#[derive(Clone, Default, Serialize, Deserialize)]
-struct Runtime {
-    uid: u32,
-    running: bool,
-    #[serde(skip)]
-    watch: Option<std::sync::Arc<runtime::Watch>>,
-    // Recomputed during recovery. Reserve the disk until teardown succeeds.
-    #[serde(skip)]
-    cleanup_required: bool,
+fn start_unit(c: &mut Command, _unit: &str, role: &'static str) -> Result<()> {
+    checkpoint!("unit.start");
+    run(c).context(role)?;
+    checkpoint!("unit.started");
+    Ok(())
 }
-
-#[derive(Clone, Default, Serialize, Deserialize)]
-struct Machine {
-    #[serde(flatten)]
-    boot: Boot,
-    backend: Backend,
-    cpus: u16,
-    memory: u64,
-    max: u64,
-    target: u64,
-    balloon: Option<u64>,
-    #[serde(flatten)]
-    network: Network,
+fn root() -> PathBuf {
+    PathBuf::from("/var/lib/pasiv")
 }
-
-#[derive(Clone, Default, Serialize, Deserialize)]
-struct Network {
-    online: bool,
-    #[serde(default)]
-    relai_config: String,
-    #[serde(default)]
-    relai_settings: String,
+#[derive(Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum Backend {
+    #[default]
+    Firecracker,
+    CloudHypervisor,
 }
-
-impl Network {
-    fn direct(&self, scope_relai: bool) -> bool {
-        self.online && !scope_relai
+impl Backend {
+    fn exe(self) -> &'static str {
+        match self {
+            Self::Firecracker => "firecracker",
+            Self::CloudHypervisor => "cloud-hypervisor",
+        }
     }
 }
-
-#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 enum BootMode {
     #[default]
-    Linux,
-    Systemd,
     Initrd,
+    Container,
+    Systemd,
     Uefi,
     Windows,
 }
 impl BootMode {
-    fn requested(
-        linux: bool,
-        systemd: bool,
-        initrd: bool,
-        uefi: bool,
-        windows: bool,
-    ) -> Result<Option<Self>> {
-        let mut selected = [
-            linux.then_some(Self::Linux),
-            systemd.then_some(Self::Systemd),
-            initrd.then_some(Self::Initrd),
-            (uefi && !windows).then_some(Self::Uefi),
-            windows.then_some(Self::Windows),
-        ]
-        .into_iter()
-        .flatten();
-        let mode = selected.next();
-        ensure!(selected.next().is_none(), "conflicting boot modes");
-        Ok(mode)
-    }
-    // Linux and systemd use the same hardware defaults.
-    fn machine_defaults(self) -> Self {
-        match self {
-            Self::Systemd => Self::Linux,
-            other => other,
-        }
-    }
     fn firmware(self) -> bool {
         matches!(self, Self::Uefi | Self::Windows)
     }
 }
-
-#[derive(Clone, Default, Serialize, Deserialize)]
-#[serde(try_from = "SavedBoot", into = "SavedBoot")]
-struct Boot {
-    mode: BootMode,
-    tty: bool,
-    args: Vec<String>,
-}
-impl Boot {
-    fn job(&self) -> Job {
-        Job {
-            init: self.mode == BootMode::Systemd,
-            tty: self.tty,
-            args: self.args.clone(),
-        }
-    }
-}
-
-// Catalog and inspect retain the original flat flags and guest job shape.
-#[derive(Serialize, Deserialize)]
-struct SavedBoot {
-    job: Job,
-    uefi: bool,
-    windows: bool,
-    initrd: bool,
-}
-impl TryFrom<SavedBoot> for Boot {
-    type Error = anyhow::Error;
-    fn try_from(b: SavedBoot) -> Result<Self> {
-        Ok(Self {
-            mode: BootMode::requested(false, b.job.init, b.initrd, b.uefi, b.windows)?
-                .unwrap_or_default(),
-            args: b.job.args,
-            tty: b.job.tty,
-        })
-    }
-}
-impl From<Boot> for SavedBoot {
-    fn from(b: Boot) -> Self {
-        Self {
-            job: b.job(),
-            uefi: b.mode.firmware(),
-            windows: b.mode == BootMode::Windows,
-            initrd: b.mode == BootMode::Initrd,
-        }
-    }
-}
 enum Start {
-    Cold { detach: bool },
+    Cold,
     Restore(PathBuf),
 }
-
+type Link = [(usize, u8); 2];
+type Extensions = BTreeMap<String, Value>;
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+struct Machine {
+    backend: Backend,
+    mode: BootMode,
+    args: Vec<String>,
+    tty: bool,
+    stop_on_exit: bool,
+    copy_ram: bool,
+    uplink: bool,
+    #[serde(default = "five")]
+    interfaces: u8,
+    #[serde(skip)]
+    cpus: u16,
+    #[serde(skip)]
+    memory: u64,
+}
+fn five() -> u8 {
+    5
+}
+#[derive(Clone, Default, Serialize, Deserialize)]
+struct Runtime {
+    uid: u32,
+    running: bool,
+    exit: Option<(i32, u64)>,
+    #[serde(skip)]
+    watch: Option<Arc<runtime::Watch>>,
+    #[serde(skip)]
+    report: Arc<Mutex<Option<i32>>>,
+    #[serde(skip)]
+    log: Arc<Mutex<VecDeque<u8>>>,
+}
+#[derive(Clone, Serialize, Deserialize)]
+struct Vm {
+    pod: String,
+    id: String,
+    lease: Option<network::Lease>,
+    generation: u64,
+    machine: Machine,
+    extensions: Extensions,
+    live: Runtime,
+    saved: bool,
+    index: usize,
+}
 impl Vm {
-    fn state(&self) -> &'static str {
-        if self.live.cleanup_required {
-            "cleanup-required"
-        } else if self.live.running {
-            "running"
-        } else {
-            "stopped"
-        }
-    }
-
-    fn check_cleanup(&self) -> Result<()> {
-        ensure!(
-            !self.live.cleanup_required,
-            "VM cleanup incomplete. Retry pasiv kill {}",
-            self.id
-        );
-        Ok(())
-    }
-
     fn dir(&self) -> PathBuf {
         root().join(&self.id)
     }
@@ -271,78 +161,255 @@ impl Vm {
         format!("pasiv-{}.service", self.id)
     }
     fn iface(&self) -> String {
-        format!("pv{}", &self.id[..12])
+        format!("pz{}", &self.id[..12])
+    }
+    fn mac(&self, i: u8) -> String {
+        format!(
+            "02:50:00:{:02x}:{:02x}:{i:02x}",
+            self.index >> 8,
+            self.index & 255
+        )
+    }
+    fn spec(&self) -> Value {
+        json!({"pod":self.pod,"vm":self.index,"id":self.id,"generation":self.generation,"config":self.machine,"extensions":self.extensions,
+        "status":{"running":self.live.running,"exit":self.live.exit,"saved":self.saved,"network":self.lease.map(network::Lease::addresses)}})
     }
 }
-fn root() -> PathBuf {
-    env::var_os("PASIV_ROOT")
-        .map(PathBuf::from)
-        .unwrap_or("/var/lib/pasiv".into())
+#[derive(Clone, Default, Serialize, Deserialize)]
+struct Pod {
+    id: String,
+    generation: u64,
+    frozen: bool,
+    links: Vec<Link>,
+    extensions: Extensions,
+    state: String,
+    vms: Vec<Vm>,
 }
-#[derive(Parser)]
-#[command(version, about = "Pasiv VM broker")]
-struct Daemon {
-    /// Additional HTTP listen address (repeatable)
-    #[arg(long)]
-    listen: Vec<std::net::SocketAddr>,
-    #[command(subcommand)]
-    worker: Option<Worker>,
+impl Pod {
+    fn spec(&self) -> Value {
+        json!({"pod":self.id,"generation":self.generation,"frozen":self.frozen,"links":self.links,"extensions":self.extensions,
+        "status":{"state":self.state},"vms":self.vms.iter().map(Vm::spec).collect::<Vec<_>>()})
+    }
+    fn validate(&self) -> Result<()> {
+        ensure!(
+            !self.vms.is_empty() && self.vms.len() <= 65536,
+            "main VM required"
+        );
+        ensure!(
+            self.vms.iter().filter(|v| v.machine.uplink).count() <= 1,
+            "multiple uplinks"
+        );
+        for v in &self.vms {
+            let m = &v.machine;
+            ensure!(
+                !m.mode.firmware() || m.backend == Backend::CloudHypervisor,
+                "firmware requires cloud-hypervisor"
+            );
+            ensure!(
+                m.mode != BootMode::Windows || cfg!(target_arch = "x86_64"),
+                "Windows requires x86-64"
+            );
+            ensure!(m.interfaces > 0 || !m.uplink, "no uplink interface");
+        }
+        let mut used = BTreeSet::new();
+        for link in &self.links {
+            ensure!(link[0].0 != link[1].0, "loopback link");
+            for &(n, i) in link {
+                let v = self.vms.get(n).context("unknown VM")?;
+                ensure!(
+                    i < v.machine.interfaces
+                        && !(i == 0 && v.machine.uplink)
+                        && used.insert((n, i)),
+                    "unavailable interface"
+                );
+            }
+        }
+        Ok(())
+    }
 }
-#[derive(clap::Subcommand)]
-enum Worker {
-    /// Atomically reload incoming rules for all VMs
-    ReloadFirewall,
-    #[command(hide = true)]
-    Router { slot: u32 },
-    #[command(hide = true)]
-    Relai {
-        slot: u32,
-        ip: PathBuf,
-        relai: PathBuf,
-    },
+#[derive(Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct Request {
+    version: u8,
+    fresh: Option<bool>,
+    timeout: Option<std::num::NonZeroU16>,
+    op: String,
+    pod: Option<String>,
+    vm: Option<usize>,
+    generation: Option<u64>,
+    vms: Option<Vec<Machine>>,
+    config: Option<Machine>,
+    extensions: Option<Extensions>,
+    links: Option<Vec<Link>>,
+    frozen: Option<bool>,
+    args: Option<Vec<String>>,
+    tty: Option<bool>,
+}
+impl Request {
+    fn check(&self, g: u64) -> Result<()> {
+        ensure!(self.generation == Some(g), "expected generation {g}");
+        Ok(())
+    }
+}
+fn read<T: serde::de::DeserializeOwned>(mut s: &UnixStream, limit: usize) -> Result<T> {
+    let mut b = [0; 4];
+    s.read_exact(&mut b)?;
+    let len = u32::from_be_bytes(b) as usize;
+    ensure!(len <= limit, "frame too large");
+    let mut data = vec![0; len];
+    s.read_exact(&mut data)?;
+    Ok(serde_cbor::from_slice(&data)?)
+}
+fn write(mut s: &UnixStream, v: &impl Serialize) -> Result<()> {
+    let b = serde_cbor::to_vec(v)?;
+    s.write_all(&u32::try_from(b.len())?.to_be_bytes())?;
+    s.write_all(&b)?;
+    Ok(())
+}
+fn reply(s: &UnixStream, r: Result<Value>) -> Result<()> {
+    write(s, &r.unwrap_or_else(|e| json!({"error":format!("{e:#}")})))
+}
+fn bind(path: &Path) -> Result<UnixListener> {
+    let _ = fs::remove_file(path);
+    let l = UnixListener::bind(path)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    Ok(l)
+}
+fn connect(id: &str) -> Result<UnixStream> {
+    ensure!(
+        id.len() == 24 && id.bytes().all(|c| c.is_ascii_hexdigit()),
+        "invalid pod"
+    );
+    let path = root().join(format!("{id}.sock"));
+    if let Ok(s) = UnixStream::connect(&path) {
+        return Ok(s);
+    }
+    load(&db()?, id)?;
+    let unit = format!("pasiv-pod-{id}");
+    let result = run(Command::new("systemd-run").args([
+        "--collect",
+        "--service-type=exec",
+        "--property=Restart=on-failure",
+        "--unit",
+        &unit,
+        &env::var("PASIV_BIN")?,
+        "supervise",
+        id,
+    ]));
+    for _ in 0..200 {
+        if let Ok(s) = UnixStream::connect(&path) {
+            return Ok(s);
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    result?;
+    bail!("supervisor unavailable")
+}
+fn dispatch(s: &UnixStream) -> Result<Value> {
+    s.set_read_timeout(Some(Duration::from_secs(30)))?;
+    let r: Request = read(s, 4 << 20)?;
+    ensure!(r.version == 1, "unsupported version");
+    let mut c = db()?;
+    match r.op.as_str() {
+        "get" | "watch" => observe(&mut c, s, &r),
+        "create" => create(&mut c, &r, None),
+        "update" if r.pod.is_none() => global(&mut c, &r),
+        "metrics" if r.pod.is_none() => metrics::sample(None),
+        _ => {
+            let id = r.pod.as_deref().context("missing pod")?;
+            if matches!(r.op.as_str(), "exec" | "attach") {
+                let p = load(&c, id)?;
+                let v = p
+                    .vms
+                    .get(r.vm.context("missing vm")?)
+                    .context("unknown VM")?;
+                ensure!(
+                    p.state == "running" && !v.machine.mode.firmware(),
+                    "agent unavailable"
+                );
+                runtime::verify(v)?;
+                let msg = if r.op == "attach" {
+                    Guest::Attach
+                } else {
+                    Guest::Run(Job {
+                        args: r.args.context("missing args")?,
+                        tty: r.tty.unwrap_or(false),
+                    })
+                };
+                let attach = matches!(msg, Guest::Attach);
+                let guest = runtime::stream(v, &msg)?;
+                guest.set_read_timeout(None)?;
+                s.set_read_timeout(None)?;
+                let input = s.try_clone()?;
+                let writer = guest.try_clone()?;
+                thread::spawn(move || {
+                    while let Ok(f) = read::<Frame>(&input, 4 << 20) {
+                        let result = match f {
+                            Frame::Data(bytes) if attach => send(&writer, &Frame::Data(bytes)),
+                            Frame::Data(bytes) => send(&writer, &Frame::Input(bytes.len() as u32))
+                                .and_then(|_| Ok((&writer).write_all(&bytes)?)),
+                            Frame::Size(..) | Frame::Interrupt | Frame::Detach | Frame::Eof => {
+                                send(&writer, &f)
+                            }
+                            _ => break,
+                        };
+                        if result.is_err() {
+                            break;
+                        }
+                    }
+                    let _ = writer.shutdown(std::net::Shutdown::Write);
+                });
+                let mut reader = BufReader::new(guest);
+                loop {
+                    let f: Frame = recv(&mut reader)?;
+                    if matches!(f, Frame::Exit(_) | Frame::ShellExit(_) | Frame::Detached) {
+                        return Ok(serde_json::to_value(f)?);
+                    }
+                    write(s, &f)?;
+                }
+            }
+            let supervisor = connect(id)?;
+            write(&supervisor, &r)?;
+            read(&supervisor, 64 << 20)
+        }
+    }
 }
 fn main() -> Result<()> {
-    let daemon = Daemon::parse();
-    match daemon.worker {
-        None => service::serve(daemon.listen),
-        Some(Worker::ReloadFirewall) => network::reload_firewall(),
-        Some(Worker::Router { slot }) => network::advertisements::serve(slot),
-        Some(Worker::Relai { slot, ip, relai }) => network::relai::serve(slot, ip, relai),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn silent_unit_failure_identifies_the_unit_and_its_journal() {
-        let e = start_unit(
-            &mut Command::new("false"),
-            "pasiv-test.service",
-            "starting Relai",
-        )
-        .unwrap_err();
-        assert!(e.is::<UnitFailure>());
-        let message = format!("{e:#}");
-        assert!(message.contains("journalctl -b -u pasiv-test.service"));
-        assert!(message.contains("starting Relai: false failed: exit status: 1"));
-    }
-
-    #[test]
-    fn command_failure_keeps_status_and_separates_private_details() {
-        for script in ["exit 42", "echo private-policy >&2; exit 42"] {
-            let error = run(Command::new("sh").args(["-c", script, "private-argument"]))
-                .context("checking policy")
-                .unwrap_err();
-            let reply = format!("{error:#}");
-            assert!(reply.contains("sh failed") && reply.contains("exit status: 42"));
-            assert!(!reply.contains("private-argument"));
-            assert_eq!(reply.contains("private-policy"), script.contains("echo"));
-            assert_eq!(diagnostic(&error), "checking policy (exit status: 42)");
+    let mut args = env::args().skip(1);
+    let first = args.next();
+    match first.as_deref() {
+        Some("router") => {
+            return network::advertisements::serve(serde_json::from_str(
+                &args.next().context("lease")?,
+            )?);
         }
-        let error = run(&mut Command::new("/nonexistent/pasiv-helper")).unwrap_err();
-        assert!(format!("{error:#}").contains("/nonexistent/pasiv-helper"));
-        assert!(diagnostic(&error).contains("os error 2"));
+        Some("supervise") => return supervisor::serve(&args.next().context("pod")?),
+        Some("reload") => return network::reload_firewall(),
+        Some("--help") => {
+            println!("pasivd [--ipv4-subnet CIDR] [--ipv6-subnet CIDR]");
+            return Ok(());
+        }
+        _ => (),
     }
+    let pool = network::Pool::parse(first.into_iter().chain(args))?;
+    fs::create_dir_all(root())?;
+    fs::set_permissions(root(), fs::Permissions::from_mode(0o700))?;
+    let lock = File::create(root().join("lock"))?;
+    lock.try_lock()?;
+    init(pool)?;
+    network::reload_firewall()?;
+    for p in list(&db()?)? {
+        if !matches!(p.state.as_str(), "stopped" | "suspended") {
+            connect(&p.id)?;
+        }
+    }
+    for stream in bind(Path::new("/run/pasiv.sock"))?.incoming() {
+        let s = stream?;
+        thread::spawn(move || {
+            let result = dispatch(&s);
+            let _ = reply(&s, result);
+            let _ = s.shutdown(std::net::Shutdown::Both);
+        });
+    }
+    Ok(())
 }

@@ -44,10 +44,10 @@ in pkgs.runCommand "pasiv-guest" {
   test "$i" -gt 0
   archive() {
     find . -exec touch -h -d @1 {} +
-    find . | sort | cpio --quiet --reproducible --owner 0:0 -o -H newc | gzip -n -1
+    find . | sort | cpio --quiet --reproducible --owner 0:0 -o -H newc | zstd -q -1 -T1
   }
   archive > $out/initrd
-  gzip -dc ${tools} | cpio -id --quiet
   cp ${init}/bin/pasiv-import bin/
+  gzip -dc ${tools} | cpio -id --quiet
   archive > $out/tools-initrd
 ''

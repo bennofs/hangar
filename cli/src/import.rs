@@ -1,37 +1,35 @@
 //! Image import is a CLI workflow over ordinary VM and image operations.
 use super::*;
-use clap::ValueEnum;
-use std::io::{self, BufRead, Cursor};
+
+use std::io::Cursor;
 use std::net::Shutdown;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 
-fn upload(mut w: &UnixStream, mut input: impl Read) -> Result<()> {
+fn upload(w: &UnixStream, mut input: impl Read) -> Result<()> {
     let mut buf = vec![0; 256 << 10];
     loop {
         let n = input.read(&mut buf)?;
         if n == 0 {
             return send(w, &Frame::Eof);
         }
-        send(w, &Frame::Input(n as u32))?;
-        w.write_all(&buf[..n])?;
+        send(w, &Frame::Data(buf[..n].to_vec()))?;
     }
 }
-fn receive(mut r: BufReader<UnixStream>) -> Result<Vec<u8>> {
+fn receive(r: UnixStream) -> Result<Vec<u8>> {
     let mut output = vec![];
     loop {
-        match recv(&mut r)? {
+        match recv(&r)? {
             Frame::Data(bytes) => {
                 ensure!(
-                    output.len() + bytes.len() <= api::LIMIT,
+                    output.len() + bytes.len() <= 4 << 20,
                     "unexpected importer output"
                 );
                 output.extend(bytes);
             }
             Frame::Error(bytes) => io::stderr().write_all(&bytes)?,
             Frame::Exit(code) => {
-                let _ = r.fill_buf();
                 ensure!(code == 0, "import helper failed ({code})");
                 return Ok(output);
             }
@@ -40,31 +38,44 @@ fn receive(mut r: BufReader<UnixStream>) -> Result<Vec<u8>> {
     }
 }
 
-struct Builder {
-    scope: Option<String>,
-    vm: String,
+#[derive(Args)]
+pub struct Import {
+    name: String,
+    source: String,
+    /// Root filesystem for OCI images (default ext4)
+    #[arg(long, value_enum, conflicts_with = "raw")]
+    fs: Option<RootFs>,
+    /// Import a local or HTTPS raw disk
+    #[arg(long, conflicts_with = "client_pull")]
+    raw: bool,
+    /// Use local Skopeo to pull a registry image
+    #[arg(long)]
+    client_pull: bool,
+    /// Publish in the global scope
+    #[arg(long)]
+    public: bool,
+    /// Verify the SHA-256 digest before publishing
+    #[arg(long)]
+    digest: Option<String>,
 }
-impl Builder {
-    fn request(&self, op: Op) -> Request {
-        Request {
-            scope: self.scope.clone(),
-            token: None,
-            op,
-        }
-    }
-    fn call(&self, op: Op) -> Result<Value> {
-        client::exchange(&mut self.request(op))?.json()
-    }
+#[derive(Clone, Copy, Default, ValueEnum)]
+enum RootFs {
+    #[default]
+    Ext4,
+    Xfs,
+}
+struct Builder<'a> {
+    api: &'a Api,
+    pod: &'a Value,
+}
+impl Builder<'_> {
     fn exec(&self, args: &[&str], input: impl Read + Send) -> Result<Vec<u8>> {
-        let mut command = vec!["/bin/pasiv-import".into()];
-        command.extend(args.iter().map(|s| s.to_string()));
-        let r = client::exchange(&mut self.request(Op::Exec {
-            vm: self.vm.clone(),
-            tty: false,
-            command,
-        }))?
-        .stream()?;
-        let socket = r.get_ref().try_clone()?;
+        let mut command = vec!["/bin/pasiv-import"];
+        command.extend_from_slice(args);
+        let r = self
+            .api
+            .open("exec", json!({"pod":self.pod["pod"],"vm":0,"args":command}))?;
+        let socket = r.try_clone()?;
         thread::scope(|scope| {
             let sender = scope.spawn(|| {
                 let sent = upload(&socket, input);
@@ -99,18 +110,21 @@ impl Builder {
     }
 }
 fn local_pull(source: &str) -> Result<File> {
-    let d = env::temp_dir().join(random(16)?);
-    fs::create_dir(&d)?;
-    let path = d.join("archive");
-    let result = run(Command::new("skopeo").args([
-        "copy",
-        "--preserve-digests",
-        source,
-        &format!("oci-archive:{}", path.display()),
-    ]))
-    .and_then(|_| Ok(File::open(&path)?));
-    fs::remove_dir_all(d)?;
-    result
+    let d = tempfile::tempdir()?;
+    let path = d.path().join("archive");
+    ensure!(
+        Command::new("skopeo")
+            .args([
+                "copy",
+                "--preserve-digests",
+                source,
+                &format!("oci-archive:{}", path.display())
+            ])
+            .status()?
+            .success(),
+        "skopeo copy failed"
+    );
+    Ok(File::open(path)?)
 }
 enum Source {
     Archive(File),
@@ -142,7 +156,7 @@ impl Source {
         ensure!(meta.is_file(), "expected a local file");
         if raw {
             ensure!(
-                valid_size(meta.len()),
+                meta.len() > 0 && meta.len().is_multiple_of(512),
                 "raw disk size must be a positive multiple of 512 bytes"
             );
             Ok(Self::Raw(file, meta.len()))
@@ -152,122 +166,91 @@ impl Source {
     }
 }
 
-pub fn run_import(q: Request) -> Result<()> {
-    let Op::Import {
-        name,
-        source,
-        fs,
-        raw,
-        client_pull,
-        public,
-        digest,
-    } = q.op
-    else {
-        unreachable!()
-    };
-    let source = Source::resolve(source, raw, client_pull)?;
-    let raw = matches!(source, Source::Raw(..) | Source::Https(_));
-    let online = matches!(source, Source::Https(_) | Source::Registry(_));
-    let size = match source {
-        Source::Raw(_, n) => Some(n),
-        _ => None,
-    };
-    let global = q.scope.as_deref() == Some("global");
-    let public = public || global;
-    let mut builder = Builder {
-        scope: if global { None } else { q.scope },
-        vm: format!("import-{}", random(12)?),
-    };
-    for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
-        signal_hook::flag::register(signal, &INTERRUPTED)?;
-    }
-    let id = builder.call(Op::Run {
-        name: builder.vm.clone(),
-        from: None,
-        fresh: false,
-        blank: Some(size.unwrap_or(1 << 40)),
-        initrd: true,
-        linux: false,
-        uefi: false,
-        windows: false,
-        no_create: false,
-        backend: Some(Backend::Firecracker),
-        cpus: Some(1),
-        memory: Some(512),
-        max_memory: Some(512),
-        balloon: None,
-        online,
-        relai: false,
-        relai_config: None,
-        relai_settings: None,
-        systemd: false,
-        detach: true,
-        tty: None,
-        command: vec![],
-    })?;
-    builder.vm = id.as_str().context("missing VM ID")?.into();
-    let vm = builder.vm.clone();
-    let result = (|| -> Result<Value> {
-        let kind = fs.unwrap_or_default().to_possible_value().unwrap();
-        let data = match source {
-            Source::Https(url) => builder.exec(&["https"], Cursor::new(url.as_bytes()))?,
-            Source::Raw(file, _) => builder.exec(&["raw"], file)?,
-            Source::Archive(file) => {
-                builder.exec(&["prepare", kind.get_name()], file)?;
-                builder.exec(&["unpack"], io::empty())?
-            }
-            Source::Registry(reference) => {
-                builder.exec(&["prepare", kind.get_name(), &reference], io::empty())?;
-                builder.call(Op::Network {
-                    vm: vm.clone(),
-                    mode: Mode::Relai,
-                    config: None,
-                })?;
-                builder.exec(&["unpack"], io::empty())?
-            }
-        };
-        let report: Value =
-            serde_json::from_slice(&data).context("decoding guest import report")?;
-        let hash = report["digest"].as_str().context("missing digest")?;
-        ensure!(
-            digest.as_deref().is_none_or(|d| d == hash),
-            "digest mismatch"
-        );
-        let length = if raw {
-            let n = report["size"].as_u64().context("missing raw disk size")?;
-            ensure!(size.is_none_or(|s| s == n), "short raw disk");
-            Some(n)
-        } else {
-            None
-        };
-        builder.call(Op::Stop {
-            vm: vm.clone(),
-            timeout: 60.try_into().unwrap(),
-        })?;
-        ensure!(!INTERRUPTED.load(Ordering::Relaxed), "import interrupted");
-        let id = builder.call(Op::Copy {
-            from: vm.clone(),
+impl Import {
+    pub fn run(self, c: &mut Catalog) -> Result<()> {
+        let Self {
             name,
-            fresh: true,
-            import_command: Some(if raw {
+            source,
+            fs,
+            raw,
+            client_pull,
+            public,
+            digest,
+        } = self;
+        let name = c.destination(&name, public, true)?;
+        let source = Source::resolve(source, raw, client_pull)?;
+        let raw = matches!(source, Source::Raw(..) | Source::Https(_));
+        let online = matches!(source, Source::Https(_) | Source::Registry(_));
+        let size = match source {
+            Source::Raw(_, n) => Some(n),
+            _ => None,
+        };
+
+        for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+            signal_hook::flag::register(signal, &INTERRUPTED)?;
+        }
+        let api = c.api;
+        let pod = api.call("create", json!({"vms":[{"uplink":online}]}))?;
+        let builder = Builder { api, pod: &pod };
+        let result = (|| -> Result<(Value, Value)> {
+            api.mutate("start", &pod, json!({}))?;
+            let kind = fs.unwrap_or_default().to_possible_value().unwrap();
+            let data = match source {
+                Source::Https(url) => builder.exec(&["https"], Cursor::new(url.as_bytes()))?,
+                Source::Raw(file, _) => builder.exec(&["raw"], file)?,
+                Source::Archive(file) => {
+                    builder.exec(&["prepare", kind.get_name()], file)?;
+                    builder.exec(&["unpack"], io::empty())?
+                }
+                Source::Registry(reference) => {
+                    builder.exec(&["prepare", kind.get_name(), &reference], io::empty())?;
+
+                    builder.exec(&["unpack"], io::empty())?
+                }
+            };
+            let report: Value =
+                serde_json::from_slice(&data).context("decoding guest import report")?;
+            let hash = report["digest"].as_str().context("missing digest")?;
+            ensure!(
+                digest.as_deref().is_none_or(|d| d == hash),
+                "digest mismatch"
+            );
+            let length = if raw {
+                let n = report["size"].as_u64().context("missing raw disk size")?;
+                ensure!(size.is_none_or(|s| s == n), "short raw disk");
+                Some(n)
+            } else {
+                None
+            };
+
+            api.mutate("stop", &pod, json!({}))?;
+            ensure!(!INTERRUPTED.load(Ordering::Relaxed), "import interrupted");
+            let args = if raw {
                 vec![]
             } else {
-                serde_json::from_value(report["command"].clone()).context("invalid OCI command")?
-            }),
-            public,
-            replace: true,
-            size: length,
-            digest: Some(hash.into()),
-            filesystem: (!raw).then(|| kind.get_name().into()),
-        })?;
-        Ok(serde_json::json!({"digest":hash,"id":id}))
-    })();
-    if result.is_err() {
-        let _ = builder.call(Op::Kill { vm: vm.clone() });
+                serde_json::from_value::<Vec<String>>(report["command"].clone())?
+            };
+            let config =
+                json!({"mode":"container","args":args,"copy_ram":true,"stop_on_exit":true});
+            api.mutate("update", &pod["vms"][0], json!({"config":config}))?;
+            let p = api.mutate("update", &pod, json!({"frozen":true}))?;
+            Ok((
+                p,
+                json!({"digest":hash,"fs":(!raw).then(||kind.get_name()),"size":length}),
+            ))
+        })();
+        let (p, details) = match result {
+            Ok(pair) => pair,
+            Err(e) => {
+                let _ = api.mutate("kill", &pod, json!({}));
+                if let Err(cleanup) = api.mutate("delete", &pod, json!({})) {
+                    eprintln!("could not delete builder {}: {cleanup:#}", pod["pod"]);
+                }
+                return Err(e);
+            }
+        };
+        let report = json!({"id":p["pod"],"digest":details["digest"]});
+        c.publish(&p, name, details)?;
+        print_json(report)
     }
-    if let Err(e) = builder.call(Op::Delete { vm: vm.clone() }) {
-        eprintln!("could not delete import VM {vm}: {e:#}");
-    }
-    println!("{}", serde_json::to_string_pretty(&result?)?);
-    Ok(())
 }
