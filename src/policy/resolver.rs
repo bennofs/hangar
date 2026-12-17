@@ -6,9 +6,9 @@ use simple_dns::{
 };
 use std::{
     collections::HashSet,
-    io::{Read, Write},
+    io::{ErrorKind, Read, Write},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, UdpSocket},
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -118,7 +118,35 @@ fn mac_servers(text: &str, name: &str) -> Vec<SocketAddr> {
 // Alias traversal is independent of the number of verified addresses we can store.
 const MAX_CNAME_HOPS: usize = 16;
 
-pub fn lookup(cfg: &super::Config, servers: &Servers, name: &str, kind: TYPE) -> Answers {
+// Reserve one slot per background UDP transmission across workers, including
+// retries and alias lookups. Guest requests skip this queue.
+#[derive(Default)]
+pub struct Pacer(Mutex<Option<Instant>>);
+
+impl Pacer {
+    const INTERVAL: Duration = Duration::from_micros(1_000_000 / 80);
+
+    fn wait(&self, until: Instant) -> Result<()> {
+        let slot = {
+            let mut next = self.0.lock().unwrap();
+            let now = Instant::now();
+            let slot = next.unwrap_or(now).max(now);
+            ensure!(slot < until, "DNS timeout");
+            *next = Some(slot + Self::INTERVAL);
+            slot
+        };
+        std::thread::sleep(slot.saturating_duration_since(Instant::now()));
+        Ok(())
+    }
+}
+
+pub fn lookup(
+    cfg: &super::Config,
+    servers: &Servers,
+    name: &str,
+    kind: TYPE,
+    pace: Option<&Pacer>,
+) -> Answers {
     if !matches!(kind, TYPE::A | TYPE::AAAA) {
         return Ok(vec![]);
     }
@@ -141,7 +169,7 @@ pub fn lookup(cfg: &super::Config, servers: &Servers, name: &str, kind: TYPE) ->
                 break;
             }
             let timeout = remaining / (upstreams.len() - i) as u32;
-            if let Ok(result) = query(addr, &current, kind, now + timeout) {
+            if let Ok(result) = query(addr, &current, kind, now + timeout, pace) {
                 response = Some(result);
                 break;
             }
@@ -229,6 +257,7 @@ fn query(
     name: &str,
     kind: TYPE,
     until: Instant,
+    pace: Option<&Pacer>,
 ) -> Result<Option<Vec<simple_dns::ResourceRecord<'static>>>> {
     let id = crate::random_u64()? as u16;
     let mut req = Packet::new_query(id);
@@ -246,12 +275,31 @@ fn query(
         "[::]:0"
     })?;
     socket.connect(addr)?;
-    socket.set_write_timeout(Some(remaining(until)?))?;
-    socket.send(&bytes)?;
+    let send = || -> Result<()> {
+        if let Some(pace) = pace {
+            pace.wait(until)?;
+        }
+        socket.set_write_timeout(Some(remaining(until)?))?;
+        socket.send(&bytes)?;
+        Ok(())
+    };
+    send()?;
+    // Retransmit once on silence, keeping the original per-server deadline.
+    let mut wake = until.min(Instant::now() + Duration::from_millis(250));
     let mut buf = vec![0; 65535];
     loop {
-        socket.set_read_timeout(Some(remaining(until)?))?;
-        let n = socket.recv(&mut buf)?;
+        let wait = wake.saturating_duration_since(Instant::now());
+        if wait.is_zero() {
+            ensure!(wake < until, "DNS timeout");
+            send()?;
+            wake = until;
+            continue;
+        }
+        socket.set_read_timeout(Some(wait))?;
+        let n = match socket.recv(&mut buf) {
+            Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => continue,
+            result => result?,
+        };
         if n < 12 || buf[..2] != id.to_be_bytes() || buf[2] & 0xf8 != 0x80 {
             continue;
         }

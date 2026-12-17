@@ -4,7 +4,7 @@ mod pattern;
 mod resolver;
 use anyhow::{Context, Result, ensure};
 pub use pattern::{Target, authority, canonical};
-use resolver::{Answer, Answers, Servers, family, lookup};
+use resolver::{Answer, Answers, Pacer, Servers, family, lookup};
 use serde::{Deserialize, Serialize};
 use simple_dns::{RCODE, TYPE};
 use std::{
@@ -517,6 +517,7 @@ pub struct Policy {
     // Only host answers expire. Static grants live in their defining layer.
     pairs: HashMap<(String, IpAddr), VerifiedPair>,
     servers: Servers,
+    background_dns: Arc<Pacer>,
     pub bodies: usize,
 }
 impl Policy {
@@ -529,6 +530,7 @@ impl Policy {
             generation: 0,
             pairs: HashMap::new(),
             servers: Arc::new(resolver::system_servers),
+            background_dns: Arc::default(),
             bodies: 0,
         }))
     }
@@ -609,7 +611,7 @@ impl Policy {
         }
         let (c, servers) = (c.clone(), p.servers.clone());
         drop(p);
-        Self::query_and_cache(shared, &c, &servers, n, kind)
+        Self::query_and_cache(shared, &c, &servers, n, kind, None)
     }
     pub fn inspect(&self, dst: SocketAddr) -> bool {
         matches!(self.evaluate(dst, Proto::Tcp, None), Err(Need::Authority))
@@ -630,7 +632,7 @@ impl Policy {
                 && matches!(c.delegated(depth, n), Ok(None)),
             "DNS verification refused"
         );
-        let answers = Self::query_and_cache(shared, &c, &servers, n, family(dst.ip()))
+        let answers = Self::query_and_cache(shared, &c, &servers, n, family(dst.ip()), None)
             .map_err(|code| anyhow::anyhow!("DNS verification failed ({code:?})"))?;
         ensure!(
             answers.iter().any(|a| a.ip == dst.ip()),
@@ -639,11 +641,11 @@ impl Policy {
         Ok(())
     }
     pub fn refresh_rules(shared: &Shared) {
-        let (c, servers) = {
+        let (c, servers, pace) = {
             let p = shared.lock().unwrap();
-            (p.cfg.clone(), p.servers.clone())
+            (p.cfg.clone(), p.servers.clone(), p.background_dns.clone())
         };
-        let mut seen = HashSet::new();
+        let mut hosts = HashSet::new();
         for (depth, rule) in c
             .layers
             .iter()
@@ -652,22 +654,43 @@ impl Policy {
         {
             let n = rule.host.as_str();
             // Static addresses are already trusted directly by known().
-            if n == "*"
-                || n == "relai.internal"
-                || n.parse::<IpAddr>().is_ok()
-                || !matches!(c.delegated(depth, n), Ok(None))
-                || !seen.insert(n)
+            if n != "*"
+                && n != "relai.internal"
+                && n.parse::<IpAddr>().is_err()
+                && matches!(c.delegated(depth, n), Ok(None))
             {
-                continue;
+                hosts.insert(n);
             }
+        }
+
+        // Share the queue so one slow name only occupies one worker. The
+        // refresh thread also drains it, even if extra threads cannot start.
+        const WORKERS: usize = 8;
+        let workers = hosts.len().min(WORKERS);
+        let pending = Mutex::new(hosts.into_iter());
+        let drain = || loop {
+            let Some(n) = pending.lock().unwrap().next() else {
+                return;
+            };
             for kind in [TYPE::A, TYPE::AAAA] {
                 if !Arc::ptr_eq(&shared.lock().unwrap().cfg, &c) {
                     return;
                 }
                 // Retry failures on the next pass without shortening existing grants.
-                let _ = Self::query_and_cache(shared, &c, &servers, n, kind);
+                let _ = Self::query_and_cache(shared, &c, &servers, n, kind, Some(&pace));
             }
-        }
+        };
+        std::thread::scope(|scope| {
+            for _ in 1..workers {
+                if std::thread::Builder::new()
+                    .spawn_scoped(scope, drain)
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            drain();
+        });
     }
     fn query_and_cache(
         shared: &Shared,
@@ -675,8 +698,9 @@ impl Policy {
         servers: &Servers,
         n: &str,
         kind: TYPE,
+        pace: Option<&Pacer>,
     ) -> Answers {
-        let answers = lookup(c, servers, n, kind)?;
+        let answers = lookup(c, servers, n, kind, pace)?;
         let mut p = shared.lock().unwrap();
         if !Arc::ptr_eq(&p.cfg, c) {
             return Err(RCODE::ServerFailure);
@@ -706,7 +730,7 @@ impl Policy {
     pub fn expire(shared: &Shared) {
         let now = Instant::now();
         let mut due = HashMap::new();
-        let (cfg, servers) = {
+        let (cfg, servers, pace) = {
             let p = shared.lock().unwrap();
             for ((n, ip), pair) in &p.pairs {
                 if pair.trusted_until <= now {
@@ -715,10 +739,10 @@ impl Policy {
                         .push((*ip, *pair))
                 }
             }
-            (p.cfg.clone(), p.servers.clone())
+            (p.cfg.clone(), p.servers.clone(), p.background_dns.clone())
         };
         for ((n, kind), expired) in due {
-            let answers = lookup(&cfg, &servers, &n, kind).unwrap_or_default();
+            let answers = lookup(&cfg, &servers, &n, kind, Some(&pace)).unwrap_or_default();
             let now = Instant::now();
             let mut renewed = HashMap::new();
             for answer in answers {

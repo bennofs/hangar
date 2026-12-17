@@ -65,18 +65,24 @@ Relai queries the host’s configured DNS servers directly for A and AAAA
 records. Linux uses nameservers from `/etc/resolv.conf`, including local
 stubs. On macOS Relai selects the most specific matching resolver from
 `scutil --dns`, with `/etc/resolv.conf` as a fallback. Queries use exact
-names without search suffixes. Truncated UDP replies are retried over TCP.
+names without search suffixes. Relai retries an unanswered UDP query once
+after 250 ms if time remains in the original server deadline. Truncated
+UDP replies are retried over TCP.
 Relai follows up to 16 CNAMEs, querying missing targets itself. Clients
 see only final addresses under the original name. Explicit CNAME queries
 return no records. Following an alias grants no access to its target name.
 Static overrides stay local and have a one-hour TTL.
 
-Before signaling readiness, Relai looks up A and AAAA records for each
-eligible hostname in outbound rules, including FETCH, and caches verified
-addresses. A background worker repeats the sweep 60 seconds after each
-pass and on successful config reload. Failed lookups are retried on the
-next pass. Nonempty `[dns]` entries supply trusted addresses directly and
-never trigger upstream queries. Empty arrays delegate outward.
+At startup, Relai looks up A and AAAA records for up to eight eligible
+outbound rule hostnames at a time, including FETCH rules. This background
+sweep caches verified addresses without delaying readiness. Each Relai
+process paces background UDP DNS queries at 80 per second, including
+retries, alias lookups and expiry checks. On-demand guest lookups skip
+this queue. The sweep runs again 60 seconds after each pass and on successful
+config reload. Failed lookups are retried on the next pass. The cache
+lives in memory and starts empty on each restart.
+Nonempty `[dns]` entries supply trusted addresses directly
+and never trigger upstream queries. Empty arrays delegate outward.
 Names listed only in `[dns]` are resolved on demand.
 
 Relai answers client queries from unexpired verified addresses for the
