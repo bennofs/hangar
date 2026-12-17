@@ -41,6 +41,22 @@ fn random_u64() -> Result<u64> {
     Ok(u64::from_ne_bytes(data))
 }
 
+// Readiness and packet handling must never wait for upstream DNS.
+fn start_refresh(policy: policy::Shared) -> Result<mpsc::SyncSender<()>> {
+    let (refresh, reloads) = mpsc::sync_channel(1);
+    thread::Builder::new().spawn(move || {
+        loop {
+            Policy::refresh_rules(&policy);
+            if reloads.recv_timeout(Duration::from_secs(60))
+                == Err(mpsc::RecvTimeoutError::Disconnected)
+            {
+                break;
+            }
+        }
+    })?;
+    Ok(refresh)
+}
+
 fn nonblock(fd: i32) -> Result<()> {
     let flags = fcntl(fd, FcntlArg::F_GETFL)?;
     fcntl(
@@ -277,18 +293,7 @@ fn run() -> Result<()> {
             thread::sleep(Duration::from_millis(250))
         }
     })?;
-    // Populate the cache before signaling readiness. Reloads wake the worker
-    // so the packet loop never waits for a recursive server.
-    let policy = e.policy.clone();
-    Policy::refresh_rules(&policy);
-    let (refresh, reloads) = mpsc::sync_channel(1);
-    thread::Builder::new().spawn(move || {
-        while reloads.recv_timeout(Duration::from_secs(60))
-            != Err(mpsc::RecvTimeoutError::Disconnected)
-        {
-            Policy::refresh_rules(&policy);
-        }
-    })?;
+    let refresh = start_refresh(e.policy.clone())?;
     if let Some(f) = value("--ready-fd") {
         ensure!(unistd::write(f.parse()?, b"1")? == 1, "readiness failed")
     }

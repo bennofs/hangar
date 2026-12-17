@@ -406,6 +406,78 @@ port=22
 }
 
 #[test]
+fn lost_udp_query_is_retried_within_the_original_deadline() {
+    let socket = socket();
+    let addr = socket.local_addr().unwrap();
+    let worker = thread::spawn(move || {
+        let mut buf = [0; 512];
+        socket.recv_from(&mut buf).unwrap();
+        respond(&socket, TYPE::A, vec![address(HOST, IP, 60)]);
+    });
+    let start = Instant::now();
+    let records = query(addr, HOST, TYPE::A, start + Duration::from_secs(2), None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(records.len(), 1);
+    assert!(start.elapsed() >= Duration::from_millis(250));
+    worker.join().unwrap();
+}
+
+#[test]
+fn short_deadline_does_not_allow_a_late_retry() {
+    let socket = socket();
+    let addr = socket.local_addr().unwrap();
+    let until = Instant::now() + Duration::from_millis(50);
+    assert!(query(addr, HOST, TYPE::A, until, None).is_err());
+    socket.set_nonblocking(true).unwrap();
+    let mut buf = [0; 512];
+    socket.recv_from(&mut buf).unwrap();
+    assert_eq!(
+        socket.recv_from(&mut buf).unwrap_err().kind(),
+        ErrorKind::WouldBlock
+    );
+}
+
+#[test]
+fn startup_returns_and_refreshes_hosts_in_parallel_before_dns_replies() {
+    let socket = socket();
+    let p = policy(vec![socket.local_addr().unwrap()]);
+    let cfg = Config::parse(
+        "[[rules]]\nmode='pass'\nprotocol='tls'\nhost='origin.test'\nport=443\n\
+         [[rules]]\nmode='pass'\nprotocol='tls'\nhost='second.test'\nport=443",
+    )
+    .unwrap();
+    p.lock().unwrap().reload(cfg).unwrap();
+    let start = Instant::now();
+    let (started, ready) = std::sync::mpsc::channel();
+    thread::spawn(move || started.send(crate::start_refresh(p).unwrap()).unwrap());
+    let _refresh = ready.recv_timeout(Duration::from_secs(3)).unwrap();
+
+    // Hold both replies until both requests arrive. A serial sweep stalls here.
+    for kind in [TYPE::A, TYPE::AAAA] {
+        let mut names = HashSet::new();
+        let mut replies = Vec::new();
+        for _ in 0..2 {
+            let mut buf = [0; 512];
+            let (n, peer) = socket.recv_from(&mut buf).unwrap();
+            let q = Packet::parse(&buf[..n]).unwrap();
+            assert_eq!(q.questions[0].qtype, QTYPE::TYPE(kind));
+            names.insert(q.questions[0].qname.to_string());
+            replies.push((q.into_reply().build_bytes_vec().unwrap(), peer));
+        }
+        assert_eq!(
+            names,
+            HashSet::from([HOST.to_owned(), "second.test".into()])
+        );
+        for (reply, peer) in replies {
+            socket.send_to(&reply, peer).unwrap();
+        }
+    }
+    // Four transmissions from two workers share one pacing budget.
+    assert!(start.elapsed() >= 3 * Pacer::INTERVAL);
+}
+
+#[test]
 fn rule_refresh_discards_answers_after_reload() {
     let socket = socket();
     let p = policy(vec![socket.local_addr().unwrap()]);

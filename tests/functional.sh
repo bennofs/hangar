@@ -906,7 +906,7 @@ start_http_servers() {
     eventually curl --noproxy '*' -fs "http://$address:8091/" -o /dev/null
     printf '[[rules]]\nmode="pass"\nprotocol="tcp"\nhost="%s"\nport=8091\n' "$address" >>"$tmp/allow"
   done
-  # Relai resolves rule names before reporting readiness.
+  # Include a hostname to exercise background DNS refresh.
   printf '[[rules]]\nmode="pass"\nprotocol="tls"\nhost="example.org"\nport=443\n' >>"$tmp/allow"
 }
 
