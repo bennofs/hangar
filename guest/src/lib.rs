@@ -1,4 +1,4 @@
-//! Only shared contract between the client, broker and guest.
+//! Only shared contract between the broker and guest.
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, Read, Write};

@@ -2,19 +2,15 @@
 # Run from a checkout against a dedicated NixOS test machine.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-host=${1:?usage: tests/run.sh root@host [quick|cli|full]}
+host=${1:?usage: tests/run.sh root@host [quick|full]}
 mode=${2:-quick}
 case $mode in
-  quick|cli) pkg=$(./build --dev);;
+  quick) pkg=$(./build --dev);;
   full) pkg=$(./build .#fault-injection);;
   *) exit 2;;
 esac
-paths=("$pkg")
-scheme=-
-if [[ $mode != cli ]]; then
-  scheme=$(./build .#scheme)
-  paths+=("$scheme")
-fi
+scheme=$(./build .#scheme)
+paths=("$pkg" "$scheme")
 if [[ $mode == full ]]; then
   systemd=$(./build .#systemd)
   uefi=$(./build .#uefi)
@@ -22,7 +18,7 @@ if [[ $mode == full ]]; then
 fi
 nix copy --to "ssh://$host" "${paths[@]}"
 dir=$(ssh "$host" mktemp -d)
-scp -q tests/{client,functional}.ss tests/cli.sh "$host:$dir/"
+scp -q tests/{client,functional}.ss "$host:$dir/"
 ssh "$host" bash -s -- "$dir" "$pkg" "$scheme" "${systemd:-}" "${uefi:-}" <<'REMOTE'
 set -euo pipefail
 cd "$1"
@@ -43,7 +39,7 @@ cleanup() {
   elif [[ ${fault_daemon:-} == yes ]]; then
     systemctl stop pasiv
   fi
-  rm -f client.ss functional.ss cli.sh
+  rm -f client.ss functional.ss
   rmdir "$1"
 }
 trap 'cleanup "$1"' EXIT
@@ -66,6 +62,5 @@ if [[ -n ${4:-} ]]; then
   export PASIV_FAULTS=1 PASIV_SNAPSHOTS=1
 fi
 sleep 1
-if [[ $3 != - ]]; then "$3/bin/scheme" --script functional.ss; fi
-if [[ $3 == - ]]; then PATH="$2/bin:$PATH" bash cli.sh; fi
+"$3/bin/scheme" --script functional.ss
 REMOTE

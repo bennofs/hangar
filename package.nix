@@ -10,7 +10,7 @@ let
         src = lib.fileset.toSource {
           root = ./.;
           fileset = lib.fileset.unions ([
-            ./Cargo.lock ./Cargo.toml ./cli/Cargo.toml ./server/Cargo.toml ./guest/Cargo.toml
+            ./Cargo.lock ./Cargo.toml ./server/Cargo.toml ./guest/Cargo.toml
           ] ++ sources);
         };
         cargoExtraArgs = "--locked --offline " + flags;
@@ -23,19 +23,19 @@ let
   # Explicit binary targets let Cargo load members whose sources are omitted.
   init = build pkgs.pkgsStatic "pasiv-init" [ ./guest/src ] "-p pasiv-guest --bins" {};
   guest = import ./guest { inherit pkgs init; };
-  host = build pkgs "pasiv" [ ./cli/src ./server/src ./guest/src/lib.rs ] "-p pasiv-server -p pasiv" {
+  host = build pkgs "pasiv" [ ./server/src ./guest/src/lib.rs ] "-p pasiv-server" {
     cargoBuildExtraArgs = lib.optionalString faultInjection "--features pasiv-server/fault-injection";
   };
-  # Snapshot all host executables together for development builds.
+  # Snapshot the daemon for development builds.
   bin = if devBin == null then "${host}/bin" else pkgs.runCommand "pasiv-dev" { nativeBuildInputs = [ pkgs.patchelf ]; buildInputs = [ pkgs.stdenv.cc.cc.lib ]; } ''
     mkdir -p $out
     cp ${builtins.path {
       path = devBin;
       name = "pasiv-dev-bin";
-      filter = path: type: type == "regular" && builtins.elem (baseNameOf path) [ "pasiv" "pasivd" ];
+      filter = path: type: type == "regular" && baseNameOf path == "pasivd";
     }}/* $out/
-    chmod +w $out/pasiv*
-    patchelf --set-interpreter ${pkgs.stdenv.cc.bintools.dynamicLinker} --set-rpath ${lib.makeLibraryPath [ pkgs.stdenv.cc.cc.lib pkgs.glibc ]} $out/pasiv*
+    chmod +w $out/pasivd
+    patchelf --set-interpreter ${pkgs.stdenv.cc.bintools.dynamicLinker} --set-rpath ${lib.makeLibraryPath [ pkgs.stdenv.cc.cc.lib pkgs.glibc ]} $out/pasivd
   '';
   # Cloud Hypervisor uses a single read-only firmware image and emulated
   # variables. Secure Boot support does not enroll any keys.
@@ -67,7 +67,6 @@ in pkgs.runCommand "pasiv" {
   passthru = { inherit guest host; };
 } ''
   mkdir -p $out/bin
-  ln -s ${bin}/pasiv $out/bin/pasiv
   makeWrapper ${bin}/pasivd $out/bin/pasivd \
     --prefix PATH : ${lib.makeBinPath (vmms ++ (with pkgs; [ iproute2 nftables systemd coreutils procps ]))} \
     --set PASIV_BIN $out/bin/pasivd \

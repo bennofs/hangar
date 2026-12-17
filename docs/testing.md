@@ -1,7 +1,7 @@
 # Building and testing Pasiv
 
 Run `./build` for the default flake package or `./build --dev` for a native
-Cargo build of the CLI and host daemon with the same Nix guest and runtime closure.
+Cargo build of the host daemon with the same Nix guest and runtime closure.
 The wrapper serializes builds across worktrees. Run
 `cargo test --workspace --all-features` for local tests.
 
@@ -14,12 +14,8 @@ tests against a production catalog.
 
 ```sh
 tests/run.sh root@pasiv
-tests/run.sh root@pasiv cli
 tests/run.sh root@pasiv full
 ```
-
-The CLI suite requires jq and exercises names, execution, copies and
-raw and OCI transfers.
 
 The quick suite exercises namespace isolation, watches, initrd disk preparation, container
 startup, both VMMs, point-to-point links, TTYs and daemon restart. The full
