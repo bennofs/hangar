@@ -5,7 +5,9 @@ use std::{
 };
 
 fn request(socket: &UnixStream) -> Value {
-    let mut req: Value = pasiv_guest::recv(&mut std::io::BufReader::new(socket)).unwrap();
+    let mut req: Value =
+        serde::Deserialize::deserialize(&mut serde_cbor::Deserializer::from_reader(socket))
+            .unwrap();
     assert_eq!(req["version"], 1);
     assert_eq!(
         req.as_object_mut().unwrap().remove("namespace"),
@@ -14,7 +16,7 @@ fn request(socket: &UnixStream) -> Value {
     req
 }
 fn reply(socket: &UnixStream, data: Value) {
-    pasiv_guest::send(socket, &data).unwrap();
+    serde_cbor::to_writer(socket, &data).unwrap();
 }
 fn run(args: &[&str], serve: impl FnOnce(&UnixListener)) -> std::process::Output {
     let dir = tempfile::tempdir().unwrap();

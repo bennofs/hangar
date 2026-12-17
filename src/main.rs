@@ -1,6 +1,5 @@
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use pasiv_guest::Frame;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -153,6 +152,20 @@ struct Run {
     command: Vec<String>,
 }
 
+#[derive(Serialize, Deserialize)]
+enum Frame {
+    Data(Vec<u8>),
+    Error(Vec<u8>),
+    Eof,
+    Attached(bool),
+    Detach,
+    Detached,
+    Interrupt,
+    Size(u16, u16),
+    Exit(i32),
+    ShellExit(i32),
+}
+
 struct Api {
     path: PathBuf,
     namespace: String,
@@ -170,7 +183,8 @@ fn recv<T: serde::de::DeserializeOwned>(r: &mut BufReader<UnixStream>) -> Result
         Error { error: String },
         Ok(T),
     }
-    match pasiv_guest::recv_limited(r, 64 << 20)? {
+    let mut decoder = serde_cbor::Deserializer::from_reader(r.take(64 << 20));
+    match Reply::deserialize(&mut decoder)? {
         Reply::Error { error } => bail!("{error}"),
         Reply::Ok(v) => Ok(v),
     }
