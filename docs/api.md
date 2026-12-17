@@ -1,0 +1,121 @@
+# Pasiv API v1
+
+Import the flake's `nixosModules.default` and enable `services.pasiv.enable`.
+The host needs KVM and a reflink-capable filesystem at `/var/lib/pasiv`.
+The module enables forwarding. The default routed guest networks are
+`10.192.0.0/10` and `fd84:7061:7370::/44`. Choose ranges that do not overlap
+other networks on the host. Set `services.pasiv.ipv4Subnet` and
+`services.pasiv.ipv6Subnet` in NixOS or pass CIDRs directly at startup.
+
+```sh
+pasivd --ipv4-subnet 172.29.80.0/24 --ipv6-subnet fd2a:ba5e::/56
+```
+
+Use network addresses with prefix lengths 1–30 for IPv4 and 1–64 for IPv6.
+The first IPv4 host address is the gateway. Each uplink consumes one remaining
+IPv4 host address and one IPv6 /64. For example, a /63 allows two uplinks.
+VMs without an uplink consume neither. Changing the options affects new
+leases, including copies. Existing leases persist across daemon restarts.
+Remove and re-add the uplink on a stopped VM to assign a fresh lease.
+
+The optional
+`services.pasiv.incomingRules` adds nftables rules for new inbound traffic.
+Reloading the service replaces the contents of the `inet pasiv incoming`
+chain without stopping VMs.
+
+Connect to the root-only Unix stream socket `/run/pasiv.sock`. Each connection
+carries one operation. Use separate connections for concurrent operations,
+watches and terminals. Each frame has a four-byte unsigned big-endian byte
+count followed by a CBOR value. Client frames are limited to 4 MiB. Requests
+are maps with text keys, integer `version` equal to 1, and text `op`. A failure
+is a map with a text `error`. The examples show decoded values in JSON.
+
+## First boot
+
+```json
+{"version":1,"op":"create","vms":[{"args":["sh"],"tty":true,"uplink":true},{}],"links":[[[0,1],[1,0]]]}
+```
+
+The response is a stopped pod. Use its generated `pod` and current
+`generation` in the next request.
+
+```json
+{"version":1,"op":"start","pod":"0123456789abcdef01234567","generation":1}
+```
+
+VM 0 is the main VM. Other entries are sidecars. VM indices are stable
+within the pod. Specify a VM with both `pod` and zero-based `vm`.
+
+| Operation | Target and arguments | Response |
+| --- | --- | --- |
+| `get` | Global, pod or VM | Global metadata and pods, or the requested spec |
+| `watch` | Same as get | Initial state followed by each matching change |
+| `create` | `vms` array of configs and optional `links`, `extensions`, `frozen` | New pod |
+| `update` | Global extensions, pod fields or VM config and extensions | Updated spec |
+| `start`, `stop`, `kill` | Pod | Pod after transition |
+| `kill` | VM | Pod after restarting just that VM |
+| `copy` | Pod | Independent stopped, unfrozen pod |
+| `suspend`, `resume` | Pod | Suspended or running pod |
+| `delete` | Stopped or suspended pod | Map with `deleted` true |
+| `metrics` | Global or VM | Usage sample, including allocated and logical VM disk bytes |
+| `serial` | VM | `data` array of bytes from the last 64 KiB |
+| `exec` | VM, `args` array and optional `tty` | Process stream |
+| `attach` | VM | Main process stream |
+
+## Updates and watches
+
+Include the target object's current `generation` on update, lifecycle, copy
+and delete requests. Only spec updates advance it. VM updates publish the
+full VM spec to global, pod and VM subscribers without changing the pod
+generation. Status changes also publish events. A watch that falls more than
+4096 events behind can receive an error. Reconnect to get fresh state.
+Deletion events carry the pod ID and `deleted` set to true.
+
+Updates replace each supplied field in full. Put application metadata under
+versioned keys in `extensions`, for example `{"example.org/job/v1":{"name":"builder"}}`.
+Use the JSON-compatible subset of CBOR for extension values. A VM update
+uses `config` to replace the entire machine configuration. Configuration
+changes require a stopped VM without saved RAM. Pod updates can replace
+`links` live or set `frozen` while the pod is stopped or suspended.
+
+## Machines
+
+- `backend` defaults to `firecracker`. The alternative is `cloud-hypervisor`.
+- `mode` defaults to `initrd`. A tools initrd with Nix boots alongside a
+  sparse host-sized disk at `/dev/vda`. Use exec to prepare that disk.
+  The host never mounts guest filesystems.
+- `container` mounts the disk as root. Provide a `/run` directory. The optional
+  guest file `/.pasiv.json` supplies default `args`, `env` (an array of
+  `NAME=value` strings), `dir` and `user`. `systemd` runs the disk's init as PID 1.
+- `uefi` and `windows` require Cloud Hypervisor. Windows mode is x86-64 only
+  and adds a software TPM and Secure Boot firmware without enrolled keys.
+  Both modes are agentless and use DHCP and IPv6 router advertisements.
+- In initrd and container modes, `args` selects the main process. Empty
+  arguments use the image defaults or leave the agent available for exec.
+  `tty` and `stop_on_exit` default to false. The agent reports the exit code.
+  `status.exit` holds the code and Unix time in seconds, or null.
+- `interfaces` defaults to five. One VM may set `uplink` true, reserving
+  interface 0. Its `status.network` contains IPv4 address, IPv4 gateway,
+  IPv6 address and IPv6 gateway. Each point-to-point link pairs two
+  `[vm, interface]` endpoints in the same pod. Configure their addresses
+  inside the guests.
+- `copy_ram` defaults to false. Copies pause all running VMs, reflink disks
+  and save selected memory. Starting the copy restores those VMs and
+  cold-boots the rest. Suspension always saves all memory. Backend snapshot
+  limitations apply, including compatibility across upgrades. Applications
+  must handle duplicated in-memory state and broken connections.
+
+Stopping the main VM ends the pod. An unexpected sidecar exit restarts that
+VM. Stop requests allow graceful shutdown before forcing poweroff. Killing
+the whole pod skips graceful shutdown. Supervisors and VMMs survive API
+daemon restarts. Host reboot orchestration is outside Pasiv.
+
+## Process streams
+
+Use the same framing in both directions. Send `{"Data":[97,10]}` for stdin,
+`{"Size":[24,80]}` for rows and columns, or a CBOR text value `Eof`,
+`Interrupt` or `Detach` (attach only). An attachment starts with
+`{"Attached":true}` for a TTY, false for pipes. The server sends `Data`
+and `Error` byte arrays for stdout and stderr. The final frame is
+`{"Exit":0}`, `{"ShellExit":0}` or the text `Detached`. Reattaching starts
+at current output. Use serial for recent history.
