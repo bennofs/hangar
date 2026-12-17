@@ -58,15 +58,15 @@ fn state(listener: &UnixListener) {
     reply(
         &s,
         json!({
-            "global":{"generation":7,"extensions":{"other/v1":{"a":1},"pasiv/cli/v1":{
-                "scopes":{"team":false},"entries":{
-                    "old":{"scope":"team","name":"base","details":{}},
-                    "src":{"scope":"default","name":"builder","details":{}}
-                }
-            }}},
+            "global":{"generation":7,"extensions":{}},
+            "metadata":[
+                {"metadata":"scope","name":"pasiv/cli/v1/scope/team","generation":2},
+                {"metadata":"binding","name":"pasiv/cli/v1/name/team/base","owner":"old","generation":4},
+                {"metadata":"builder","name":"pasiv/cli/v1/name/default/builder","owner":"src","generation":1}
+            ],
             "pods":[
-                {"pod":"old","generation":2,"frozen":true,"vms":[{}]},
-                {"pod":"src","generation":3,"frozen":false,"vms":[{}]}
+                {"pod":"old","generation":2,"frozen":true,"vms":[{}],"extensions":{"pasiv/cli/v1":{"scope":"team"}}},
+                {"pod":"src","generation":3,"frozen":false,"vms":[{}],"extensions":{"other/v1":{"a":1},"pasiv/cli/v1":{"scope":"default","details":{}}}}
             ]
         }),
     );
@@ -87,20 +87,17 @@ fn replace_across_scopes_preserves_metadata_and_previous_id() {
             let s = accept(l);
             assert_eq!(
                 request(&s),
-                json!({"version":1,"op":"copy","pod":"src","generation":3,"fresh":true,"frozen":true})
+                json!({"version":1,"op":"copy","pod":"src","generation":3,"fresh":true,"frozen":true,
+                "extensions":{"other/v1":{"a":1},"pasiv/cli/v1":{"scope":"team","details":{}}}})
             );
             reply(&s, json!({"pod":"new","generation":1}));
             let s = accept(l);
-            let req = request(&s);
-            assert_eq!(req["op"], "update");
-            assert_eq!(req["generation"], 7);
-            assert_eq!(req["extensions"]["other/v1"]["a"], 1);
-            let entries = &req["extensions"]["pasiv/cli/v1"]["entries"];
-            assert_eq!(entries["old"]["scope"], "team");
-            assert!(entries["old"]["name"].is_null());
-            assert_eq!(entries["new"]["name"], "base");
-            assert_eq!(entries["new"]["scope"], "team");
-            reply(&s, json!({"generation":8}));
+            assert_eq!(
+                request(&s),
+                json!({"op":"update","version":1,"metadata":"binding",
+                "owner":"new","generation":4,"extensions":{}})
+            );
+            reply(&s, json!({"generation":5}));
         },
     );
     assert!(output.status.success());
@@ -114,8 +111,12 @@ fn failed_publication_removes_only_the_new_copy() {
         assert_eq!(request(&s)["pod"], "old");
         reply(&s, json!({"pod":"new","generation":1}));
         let s = accept(l);
-        assert_eq!(request(&s)["op"], "update");
-        reply(&s, json!({"error":"generation changed"}));
+        assert_eq!(
+            request(&s),
+            json!({"op":"create_metadata","version":1,
+            "name":"pasiv/cli/v1/name/team/other","owner":"new","extensions":{}})
+        );
+        reply(&s, json!({"error":"metadata name already exists"}));
         let s = accept(l);
         assert_eq!(
             request(&s),
@@ -124,7 +125,22 @@ fn failed_publication_removes_only_the_new_copy() {
         reply(&s, json!({"deleted":true}));
     });
     assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("generation changed"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("metadata name already exists"));
+}
+
+#[test]
+fn scope_network_uses_its_own_generation() {
+    let output = run(&["network", "scope", "online"], |l| {
+        state(l);
+        let s = accept(l);
+        assert_eq!(
+            request(&s),
+            json!({"op":"update","version":1,"metadata":"scope",
+            "generation":2,"extensions":{"pasiv/cli/v1":{"online":true}}})
+        );
+        reply(&s, json!({"generation":3}));
+    });
+    assert!(output.status.success());
 }
 
 #[test]
@@ -138,7 +154,8 @@ fn stdio_tunnel_half_closes_and_drains_tcp() {
         reply(
             &s,
             json!({
-                "global":{"generation":1,"extensions":{"pasiv/cli/v1":{"scopes":{"team":false},"entries":{}}}},
+                "global":{"generation":1,"extensions":{}},
+                "metadata":[{"metadata":"scope","name":"pasiv/cli/v1/scope/team","generation":1}],
                 "pods":[{"pod":"guest","status":{"state":"running"},"vms":[{"status":{"network":["127.0.0.1"]}}]}]
             }),
         );

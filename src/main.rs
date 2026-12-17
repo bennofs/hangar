@@ -205,7 +205,7 @@ impl Api {
         recv(&self.open(op, req)?)
     }
     fn mutate(&self, op: &str, target: &Value, mut fields: Value) -> Result<Value> {
-        for key in ["generation", "pod", "vm"] {
+        for key in ["generation", "pod", "vm", "metadata"] {
             if let Some(value) = target.get(key) {
                 fields[key] = value.clone();
             }
