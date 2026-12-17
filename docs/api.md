@@ -177,6 +177,8 @@ transfer ownership to another pod. Omitting `owner` preserves it.
   For both hypervisors Pasiv then scans staged RAM in 1 MiB chunks and
   punches holes in zero-filled pages. The copy becomes visible only after
   Pasiv syncs the saved files. Suspended pods stay paused during this work.
+  Copies of saved Firecracker VMs share the same read-only RAM file via
+  hard links. Each restore maps it privately, so guest writes use copy-on-write.
   Allow space for the uncompressed snapshot while the VMM writes it.
   Filesystems such as XFS may flush dirty pages before reclaiming the space.
   Backend snapshot limitations apply, including compatibility across upgrades.

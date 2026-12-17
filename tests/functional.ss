@@ -216,6 +216,30 @@
     (assert (equal? "preserved\n" (exec src 0 "cat /tmp/marker")))
     (pod-op "kill" src)
     (pod-op "delete" src))
+  (test "Firecracker restores share read-only RAM with private guest writes")
+  (let ([src (create '#(((copy_ram #t))))])
+    (define (ram pod) (format "/var/lib/pasiv/~a/state/ram" (field (vm pod 0) 'id)))
+    (pod-op "start" src)
+    (exec src 0 "echo original > /tmp/marker")
+    (pod-op "suspend" src)
+    (let ([dst (field (pod-op "copy" src) 'pod)])
+      (assert (zero? (system (format "test ~a -ef ~a && test $(stat -c %u:%a ~a) = 0:444"
+                                     (ram src) (ram dst) (ram src)))))
+      (pod-op "resume" src)
+      ;; Even root cannot open the backing for writing through the jail mount.
+      (assert (zero? (system (format
+        "pid=$(systemctl show -p MainPID --value pasiv-~a.service)
+         file=/proc/$pid/root/state/ram
+         test $file -ef ~a && ! (exec 3>>$file) 2>/dev/null &&
+         awk -v ino=$(stat -c %i $file) '$5 == ino && $2 == \"rw-p\" {found=1} END {exit !found}' /proc/$pid/maps"
+        (field (vm src 0) 'id) (ram dst)))))
+      (exec src 0 "echo changed > /tmp/marker")
+      (pod-op "kill" src)
+      (pod-op "delete" src)
+      (pod-op "start" dst)
+      (assert (equal? "original\n" (exec dst 0 "cat /tmp/marker")))
+      (pod-op "kill" dst)
+      (pod-op "delete" dst)))
   (test "mixed-backend live RAM copy and routed uplinks")
   (let ([src (create '#(((uplink #t) (copy_ram #t)) ((backend "cloud-hypervisor") (copy_ram #t))))])
     (pod-op "start" src)

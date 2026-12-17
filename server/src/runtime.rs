@@ -33,6 +33,14 @@ fn unit_pid(unit: &str) -> Result<u32> {
         .and_then(|pid| Ok(pid.parse()?))
         .with_context(|| format!("reading MainPID for {unit}"))
 }
+pub fn verify_ram(path: &Path) -> Result<()> {
+    let meta = path.symlink_metadata()?;
+    ensure!(
+        meta.is_file() && meta.uid() == 0 && meta.mode() & 0o222 == 0,
+        "invalid Firecracker RAM backing"
+    );
+    Ok(())
+}
 fn same(a: &Path, b: &Path) -> Result<bool> {
     let x = a.metadata()?;
     let y = b.metadata()?;
@@ -502,7 +510,7 @@ pub fn boot(v: &mut Vm, start: &Start, attach: impl FnOnce(&Vm) -> Result<()>) -
     checkpoint!("vm.vmm.ready");
     v.live.uid = fs::metadata(format!("/proc/{main_pid}"))?.uid();
     watch(v, main_pid)?;
-    verify(v)?;
+    let process = verify(v)?;
     for d in [&disk, &jail.join("save")] {
         std::os::unix::fs::chown(d, Some(v.live.uid), Some(v.live.uid))?;
     }
@@ -511,8 +519,8 @@ pub fn boot(v: &mut Vm, start: &Start, attach: impl FnOnce(&Vm) -> Result<()>) -
     }
     attach(v)?;
     checkpoint!("vm.network.ready");
-    if matches!(start, Start::Restore(_)) {
-        let mounts = fs::read_to_string(format!("/proc/{}/mountinfo", pid(v)?))?;
+    if let Start::Restore(state) = start {
+        let mounts = fs::read_to_string(process.join("mountinfo"))?;
         ensure!(
             mounts.lines().any(|line| {
                 let mut fields = line.split_whitespace();
@@ -524,6 +532,9 @@ pub fn boot(v: &mut Vm, start: &Start, attach: impl FnOnce(&Vm) -> Result<()>) -
             "snapshot backing is writable"
         );
         if fc {
+            let ram = process.join("root/state/ram");
+            verify_ram(&ram)?;
+            ensure!(same(&ram, &state.join("ram"))?, "unexpected RAM backing");
             api(
                 v,
                 "PUT",
@@ -756,6 +767,8 @@ pub fn finish_snapshot(v: &Vm, dest: &Path) -> Result<()> {
             );
             sparse::punch_zeros(&file, meta.len()).context("sparsifying guest RAM")?;
             checkpoint!("snapshot.sparse");
+            // A VMM could retain writable descriptors to staging. Only share
+            // the new, broker-owned read-only inode between saved VMs.
             clone_open(&file, &target, 0o444)?;
         } else {
             clone_file(&entry.path(), &target, 0o444)?;

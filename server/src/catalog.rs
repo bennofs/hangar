@@ -413,7 +413,14 @@ pub fn create(c: &mut Connection, r: &Request, source: Option<&Pod>) -> Result<V
                     fs::create_dir(&state)?;
                     for e in fs::read_dir(from.dir().join("state"))? {
                         let e = e?;
-                        runtime::clone_file(&e.path(), &state.join(e.file_name()), 0o444)?;
+                        let target = state.join(e.file_name());
+                        if from.machine.backend == Backend::Firecracker && e.file_name() == "ram" {
+                            // Firecracker maps the read-only backing privately on restore.
+                            runtime::verify_ram(&e.path())?;
+                            fs::hard_link(e.path(), target)?;
+                        } else {
+                            runtime::clone_file(&e.path(), &target, 0o444)?;
+                        }
                     }
                     fs::set_permissions(state, fs::Permissions::from_mode(0o555))?;
                 }
