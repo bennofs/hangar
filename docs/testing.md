@@ -34,6 +34,11 @@ Independent checks run concurrently against one broker. The report follows the s
 
 ## Separate integration checks
 
+Run `cargo test -p pasiv-server --bin pasivd incoming_firewall -- --ignored`
+to check forwarding before and after successful and failed live nftables reloads. This uses
+unprivileged user, mount and network namespaces and needs Bash, unshare,
+nft, ip, sysctl and ping.
+
 Run `sudo bash tests/restart.sh "$package/bin/pasiv" /mnt/reflinks` to check private error handling and attached TTY recovery after a broker crash and a normal restart. This uses a blank initrd VM without image fixtures.
 
 Run `sudo bash tests/oidc.sh "$package/bin/pasiv" /mnt/reflinks` with Python 3 and OpenSSL installed for the local OIDC tests. The harness checks Unix sockets, systemd-style TCP descriptor passing, direct TCP binding, host selection and per-destination logins.

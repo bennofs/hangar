@@ -1350,6 +1350,7 @@ pub fn serve(addresses: Vec<std::net::SocketAddr>) -> Result<()> {
     let ca_cert = network::prepare_ca().context("preparing Relai CA")?.into();
     let mut store = Store::open(&root()).context("opening Pasiv catalog")?;
     let mut db = store.current.clone();
+    network::reload_firewall()?;
     checkpoint!("recovery.loaded");
     let mut changed = false;
     let mut identities = BTreeSet::new();
@@ -1392,6 +1393,7 @@ pub fn serve(addresses: Vec<std::net::SocketAddr>) -> Result<()> {
     }
     let mut networks = BTreeMap::new();
     for v in db.instances.values().filter(|v| v.live.running) {
+        network::install_firewall(v)?;
         let link = network::Link::from(v);
         link.configure(v, db.scopes[&v.scope].relai)?;
         networks.insert(v.id.clone(), link);

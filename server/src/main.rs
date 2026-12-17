@@ -290,6 +290,8 @@ struct Daemon {
 }
 #[derive(clap::Subcommand)]
 enum Worker {
+    /// Atomically reload incoming rules for all VMs
+    ReloadFirewall,
     #[command(hide = true)]
     Router { slot: u32 },
     #[command(hide = true)]
@@ -303,6 +305,7 @@ fn main() -> Result<()> {
     let daemon = Daemon::parse();
     match daemon.worker {
         None => service::serve(daemon.listen),
+        Some(Worker::ReloadFirewall) => network::reload_firewall(),
         Some(Worker::Router { slot }) => network::advertisements::serve(slot),
         Some(Worker::Relai { slot, ip, relai }) => network::relai::serve(slot, ip, relai),
     }

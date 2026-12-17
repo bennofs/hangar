@@ -3,6 +3,7 @@ packages:
 let
   cfg = config.services.pasiv;
   package = packages.${pkgs.stdenv.hostPlatform.system}.default;
+  incoming = pkgs.writeText "pasiv-incoming.nft" cfg.incomingRules;
   inherit (lib) mkOption types;
 in {
   options.services.pasiv = {
@@ -12,6 +13,15 @@ in {
       default = [];
       example = [ "127.0.0.1:7400" "[::1]:7400" ];
       description = "HTTP API listeners in systemd ListenStream syntax. Use only on protected networks.";
+    };
+    incomingRules = mkOption {
+      type = types.lines;
+      default = "";
+      example = ''iifname "wg0" ip saddr 10.20.0.0/16 tcp dport 443 accept'';
+      description = ''
+        Trusted nftables rules for new traffic forwarded to each VM.
+        Unmatched traffic is dropped. Changes apply to running VMs on reload.
+      '';
     };
     localUid = mkOption {
       type = types.nullOr types.ints.unsigned;
@@ -45,6 +55,7 @@ in {
       assertion = builtins.elem pkgs.stdenv.hostPlatform.system [ "x86_64-linux" "aarch64-linux" ];
       message = "pasiv supports x86-64 and AArch64 Linux.";
     }];
+    environment.etc."pasiv/incoming.nft".source = incoming;
     environment.systemPackages = [ package ];
     boot.kernelModules = [ "kvm" "tun" "bridge" "nf_tables" "nft_masq" ];
     boot.kernelParams = [ "zswap.enabled=1" ];
@@ -65,7 +76,10 @@ in {
       description = "pasiv privileged broker";
       after = [ "network.target" "systemd-modules-load.service" ];
       wantedBy = [ "multi-user.target" ];
-      environment = lib.optionalAttrs (cfg.localUid != null) {
+      reloadTriggers = [ incoming ];
+      environment = {
+        PASIV_INCOMING_RULES_FILE = "/etc/pasiv/incoming.nft";
+      } // lib.optionalAttrs (cfg.localUid != null) {
         PASIV_LOCAL_UID = toString cfg.localUid;
       } // lib.optionalAttrs (cfg.oidc != null) {
         PASIV_ISSUER = cfg.oidc.issuer;
@@ -74,6 +88,7 @@ in {
         PASIV_CLIENT_ID = if cfg.oidc.clientId == null then cfg.oidc.audience else cfg.oidc.clientId;
       };
       serviceConfig = {
+        ExecReload = "${package}/bin/pasivd reload-firewall";
         ExecStart = "${package}/bin/pasivd";
         StateDirectory = "pasiv";
         StateDirectoryMode = "0700";

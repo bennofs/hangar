@@ -76,8 +76,7 @@ pub fn remove(v: &Vm) -> Result<()> {
         checkpoint!("network.namespace.removed");
     }
     // destroy is idempotent when the table has already gone away.
-    run(Command::new("nft").args(["destroy", "table", "inet", &h]))
-        .with_context(|| format!("removing VM firewall table {h}"))?;
+    apply(None, &remove_rules(&h)).with_context(|| format!("removing VM firewall for {h}"))?;
     checkpoint!("network.removed");
     Ok(())
 }
@@ -94,32 +93,7 @@ pub fn prepare(v: &Vm) -> Result<()> {
     // Link-local next hops work for both families (RFC 5549). The host
     // routes the same guest addresses regardless of which side owns them.
     ip(&["-6", "addr", "add", "fe80::1/64", "dev", &h, "nodad"])?;
-    let rules = format!(
-        r#"
- table inet {h} {{
- chain input {{
- type filter hook input priority -100; policy accept;
- iifname "{h}" icmpv6 type {{ nd-neighbor-solicit, nd-neighbor-advert }} accept
- iifname "{h}" drop
- }}
- chain forward {{
- type filter hook forward priority -100; policy accept;
- iifname "{h}" ip saddr != {guest} drop
- iifname "{h}" ip6 saddr != {prefix} drop
- iifname "{h}" ip daddr {{ 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/3 }} drop
- iifname "{h}" ip6 daddr != 2000::/3 drop
- iifname "{h}" oifname "pv*" drop
- oifname "{h}" ct state established,related accept
- oifname "{h}" drop
- }}
- chain post {{
- type nat hook postrouting priority srcnat; policy accept;
- iifname "{h}" masquerade
- }}
- }}
- "#
-    );
-    apply(None, &rules)?;
+    install_firewall(v)?;
     checkpoint!("network.firewall");
     ip(&["link", "set", &h, "up"])?;
     setup(&h)?;
@@ -135,6 +109,75 @@ pub fn prepare(v: &Vm) -> Result<()> {
         &h,
     ])?;
     ip(&["-6", "route", "add", &prefix, "via", "fe80::2", "dev", &h])
+}
+
+pub fn reload_firewall() -> Result<()> {
+    let incoming = match env::var_os("PASIV_INCOMING_RULES_FILE") {
+        Some(path) => fs::read_to_string(path).context("reading incoming firewall rules")?,
+        None => String::new(),
+    };
+    apply(None, &incoming_rules(&incoming))
+}
+
+// A jump can only target a chain in the same table. Replace its contents
+// in one transaction, leaving all VM forwarding chains attached.
+fn incoming_rules(incoming: &str) -> String {
+    format!(
+        r#"
+add table inet pasiv
+add chain inet pasiv incoming
+flush chain inet pasiv incoming
+table inet pasiv {{
+ chain incoming {{
+{incoming}
+ }}
+}}
+"#
+    )
+}
+
+fn remove_rules(h: &str) -> String {
+    format!("destroy table inet {h}\nadd table inet pasiv\ndestroy chain inet pasiv {h}\n")
+}
+
+pub fn install_firewall(v: &Vm) -> Result<()> {
+    apply(
+        None,
+        &host_rules(&v.iface(), &addresses(v)[0], &prefix(v.slot)),
+    )
+}
+
+fn host_rules(h: &str, guest: &str, prefix: &str) -> String {
+    let remove = remove_rules(h);
+    format!(
+        r#"
+{remove}table inet {h} {{
+ chain input {{
+ type filter hook input priority -100; policy accept;
+ iifname "{h}" icmpv6 type {{ nd-neighbor-solicit, nd-neighbor-advert }} accept
+ iifname "{h}" drop
+ }}
+ chain post {{
+ type nat hook postrouting priority srcnat; policy accept;
+ iifname "{h}" masquerade
+ }}
+ }}
+ table inet pasiv {{
+ chain {h} {{
+ type filter hook forward priority -100; policy accept;
+ iifname "{h}" ip saddr != {guest} drop
+ iifname "{h}" ip6 saddr != {prefix} drop
+ iifname "{h}" oifname "pv*" drop
+ iifname "{h}" ct direction reply ct state established accept
+ iifname "{h}" ip daddr {{ 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/3 }} drop
+ iifname "{h}" ip6 daddr != 2000::/3 drop
+ oifname "{h}" ct state established,related accept
+ oifname "{h}" jump incoming
+ oifname "{h}" drop
+ }}
+ }}
+ "#
+    )
 }
 
 fn setup(ns: &str) -> Result<()> {
@@ -557,4 +600,24 @@ impl Link {
         }
         Ok(())
     }
+}
+
+#[test]
+#[ignore = "requires unshare, nft, ip and ping with network namespace support"]
+fn incoming_firewall() {
+    let status = Command::new("bash")
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/incoming.sh"))
+        .env("DEFAULT_RULES", incoming_rules(""))
+        .env(
+            "VM_RULES",
+            host_rules("pvtest", "10.192.0.2", "fd84:7061:7370::/64"),
+        )
+        .env("REMOVE_RULES", remove_rules("pvtest"))
+        .env(
+            "CUSTOM_RULES",
+            incoming_rules(r#"iifname "vpn" ip saddr 10.1.0.2 icmp type echo-request accept"#),
+        )
+        .status()
+        .unwrap();
+    assert!(status.success());
 }

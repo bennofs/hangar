@@ -35,6 +35,41 @@ Each login method defaults to disabled. The module enables host overcommit, forw
 
 Enable `nix-command` and `flakes` and run `nix build` from the checkout. [flake.lock](../flake.lock) pins nixpkgs and Crane. Cargo.lock pins crates. The build uses the Nix kernel, selected modules, static BusyBox and a static Rust PID 1. Nix can substitute matching derivations from configured caches. Use `--option substitute false` for local source builds. The module targets x86-64 and AArch64 Linux.
 
+## Incoming connections to VMs
+
+By default Pasiv drops new connections forwarded to guests. To allow HTTPS
+from a VPN to directly networked guests, add this to the NixOS deployment.
+
+```nix
+services.pasiv.incomingRules = ''
+  iifname "wg0" ip saddr 10.20.0.0/16 tcp dport 443 accept
+'';
+```
+
+Each VM's forwarding chain jumps to the shared `incoming` chain in the
+host's `inet pasiv` table. Only packets forwarded toward a VM reach it,
+after established and related traffic is accepted. Unmatched packets drop.
+Replies to allowed connections can reach private clients. Guests still
+cannot initiate connections to private networks, the host or other VMs.
+
+The client needs a route to the guest or separate destination NAT, and the
+host firewall must also permit forwarding. These rules do not publish host
+ports, change broker listeners or provide a path through Relai. Use direct
+networking (`--online` without a scope Relai policy) for routed access.
+
+`nixos-rebuild switch` reloads the chain when `incomingRules` changes,
+including when you remove the option. New connections to running and future
+VMs use the updated rules. Established connections continue. A rules-only
+change requires no broker or VM restart. Inspect the active rules with
+`sudo nft list chain inet pasiv incoming`.
+
+Outside NixOS, set `PASIV_INCOMING_RULES_FILE` to an absolute path containing
+the chain body. Use the same environment for broker startup and for
+`pasivd reload-firewall` after edits. An empty file clears the rules.
+Only administrators should control this file. Pasiv submits its contents
+verbatim to privileged `nft`. Unreadable files or invalid rules fail startup
+or reload. A failed reload leaves the previous chain intact.
+
 ## HTTPS
 
 Terminate TLS at a reverse proxy and keep the HTTP listener on loopback.
