@@ -233,11 +233,13 @@ impl Import {
             let config =
                 json!({"mode":"container","args":args,"copy_ram":true,"stop_on_exit":true});
             api.mutate("update", &pod["vms"][0], json!({"config":config}))?;
-            let p = api.mutate("update", &pod, json!({"frozen":true}))?;
-            Ok((
-                p,
-                json!({"digest":hash,"fs":(!raw).then(||kind.get_name()),"size":length}),
-            ))
+            let details = json!({"digest":hash,"fs":(!raw).then(||kind.get_name()),"size":length});
+            let p = api.mutate(
+                "update",
+                &pod,
+                json!({"frozen":true,"extensions":c.extensions(&pod,details.clone())}),
+            )?;
+            Ok((p, details))
         })();
         let (p, details) = match result {
             Ok(pair) => pair,
@@ -250,7 +252,7 @@ impl Import {
             }
         };
         let report = json!({"id":p["pod"],"digest":details["digest"]});
-        c.publish(&p, name, details)?;
+        c.publish(&p, name)?;
         print_json(report)
     }
 }

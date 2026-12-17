@@ -14,6 +14,19 @@ cleanup() {
   rm -rf "$tmp"
 }
 trap cleanup EXIT
+echo 'Parallel CLI name registration'
+pasiv run "$vm" --initrd --blank -d >"$tmp/a" &
+a=$!
+pasiv run "$copy" --initrd --blank -d >"$tmp/b" &
+b=$!
+wait "$a"
+wait "$b"
+test "$(pasiv inspect "$vm" | jq -r .id)" = "$(cat "$tmp/a")"
+test "$(pasiv inspect "$copy" | jq -r .id)" = "$(cat "$tmp/b")"
+for name in "$vm" "$copy"; do
+  pasiv kill "$name"
+  pasiv rm "$name"
+done
 echo 'CLI names, process streams, copy, lifecycle and raw image round trip'
 id=$(pasiv run "$vm" --initrd --blank -dt -- sh -c 'printf first; read line; printf second; exit 23')
 if [[ ${PASIV_SNAPSHOTS:-} == 1 ]]; then
@@ -62,6 +75,10 @@ pasiv rm "$copy"
 pasiv rm "$image"
 dd if=/dev/urandom of="$tmp/raw" bs=512 count=32 status=none
 pasiv import "$image" "$tmp/raw" --raw --digest "sha256:$(sha256sum "$tmp/raw" | cut -d' ' -f1)"
+old=$(pasiv inspect "$image" | jq -r .id)
+pasiv cp "$image" -f "$old" --replace
+pasiv inspect "$old" | jq -e '.name == null and .size == 16384' >/dev/null
+pasiv rm "$old"
 pasiv export "$image" "$tmp/export"
 cmp "$tmp/raw" "$tmp/export"
 if pasiv export "$image" "$tmp/export" 2>/dev/null; then exit 1; fi
