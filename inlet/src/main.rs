@@ -86,12 +86,9 @@ impl Server {
                 && config.access_ttl_seconds > 0
                 && config.refresh_ttl_seconds > config.access_ttl_seconds
         );
-        oauth::validate_url(&config.public_url)?;
+        let public_url = oauth::validate_url(&config.public_url)?;
         ensure!(
-            reqwest::Url::parse(&config.public_url)?
-                .origin()
-                .ascii_serialization()
-                == config.public_url,
+            public_url.origin().ascii_serialization() == config.public_url,
             "public_url must be an origin without a trailing slash"
         );
         let client = client()?;

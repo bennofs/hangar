@@ -72,8 +72,17 @@ server per file. Use a fresh database for this schema. Each subject stores a
 digest of its issuer and client ID. Inlet refuses to open grants from another
 registration, including subjects whose credentials have been disabled.
 
-Run `target/debug/inlet serve inlet.json`. The listener speaks HTTP. For remote
-use put it behind HTTPS and forward HTTP/1.1 Upgrade and Connection headers.
+Run `target/debug/inlet serve inlet.json`. The listener speaks HTTP. For HTTP-only
+use, set `listen` to a reachable address and use the same origin, such as
+`http://inlet.lan:8080`, for `public_url`, `INLET_URL` and the bridge.
+Register `http://inlet.lan:8080/callback` with a provider that accepts HTTP
+redirects. If the provider also runs over HTTP, set `oidc.issuer` to its
+exact HTTP issuer URL.
+
+Plain HTTP exposes credentials and session traffic to anyone who can
+observe the connection. Use it only on a trusted, isolated network. For
+other deployments, put Inlet behind HTTPS and forward HTTP/1.1 Upgrade
+and Connection headers.
 Keep authorization headers, cookies, login and callback query strings, and
 bodies out of logs. Rate-limit session creation at the proxy.
 Limit connections and upload rates at the proxy. Set service resource limits

@@ -33,15 +33,35 @@ pub struct Provider {
     metadata: Metadata,
 }
 
-pub fn validate_url(value: &str) -> Result<()> {
+pub fn validate_url(value: &str) -> Result<Url> {
     let url = Url::parse(value)?;
     ensure!(
-        url.scheme() == "https"
-            || (url.scheme() == "http"
-                && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))),
-        "HTTPS required outside loopback"
+        matches!(url.scheme(), "http" | "https"),
+        "HTTP or HTTPS required"
+    );
+    Ok(url)
+}
+
+fn validate_endpoint(issuer: &Url, value: &str) -> Result<()> {
+    let url = validate_url(value)?;
+    ensure!(
+        issuer.scheme() == "http"
+            || url.scheme() == "https"
+            || matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")),
+        "HTTPS issuer requires HTTPS endpoints outside loopback"
     );
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn http_endpoints_require_http_issuer_outside_loopback() {
+    let issuer = validate_url("http://id.test:8080").unwrap();
+    assert!(validate_endpoint(&issuer, "http://id.test:8080/token").is_ok());
+    let secure = validate_url("https://id.test").unwrap();
+    assert!(validate_endpoint(&secure, "http://id.test/token").is_err());
+    assert!(validate_endpoint(&secure, "http://localhost/token").is_ok());
+    assert!(validate_url("ftp://inlet.test").is_err());
 }
 
 pub fn now() -> u64 {
@@ -93,8 +113,7 @@ impl AccessToken {
 
 impl Config {
     pub async fn discover(&self, client: &Client) -> Result<Provider> {
-        validate_url(&self.issuer)?;
-        let issuer = Url::parse(&self.issuer)?;
+        let issuer = validate_url(&self.issuer)?;
         ensure!(issuer.query().is_none() && issuer.fragment().is_none());
         ensure!(
             !self.client_id.is_empty() && self.client_secret.as_ref().is_none_or(|s| !s.is_empty())
@@ -121,7 +140,7 @@ impl Config {
             &metadata.userinfo_endpoint,
             &metadata.jwks_uri,
         ] {
-            validate_url(url)?;
+            validate_endpoint(&issuer, url)?;
         }
         Ok(Provider {
             config: self.clone(),
