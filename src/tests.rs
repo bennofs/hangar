@@ -791,3 +791,43 @@ async fn persisted_delegation() -> Result<()> {
     );
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "requires KVM and spikes/unison/build.sh output"]
+async fn unison_probe() -> Result<()> {
+    let dir = std::path::Path::new("target/unison");
+    if !dir.exists() {
+        eprintln!("Skipping Unison spike. Run spikes/unison/build.sh first.");
+        return Ok(());
+    }
+    let raw = std::fs::read(dir.join("warp.wasm"))?;
+    let error = policy::compile(&raw).expect_err("raw Warp imports must be rejected");
+    assert!(error.to_string().contains("imports.count()"), "{error:#}");
+    eprintln!("raw Warp rejected: {error:#}");
+
+    let env = Env::default();
+    for (name, expected) in [
+        ("identity", [0, 42, 127, 128, 254, 255]),
+        ("bump", [1, 43, 128, 129, 255, 0]),
+        ("clamp", [0, 42, 127, 127, 127, 127]),
+    ] {
+        let wasm = std::fs::read(dir.join(format!("{name}.wasm")))?;
+        let module = match policy::compile(&wasm) {
+            Err(error) if name == "clamp" => {
+                assert!(format!("{error:#}").contains("`gc` proposal"), "{error:#}");
+                eprintln!("clamp rejected: {error:#}");
+                continue;
+            }
+            result => result?,
+        };
+        let mut conn = policy::Instance::new(module, vec![], env.clone(), 0)
+            .await?
+            .connect();
+        for (byte, result) in [0, 42, 127, 128, 254, 255].into_iter().zip(expected) {
+            let actions = conn.invoke(&env, Event::Request(vec![byte])).await?;
+            assert_eq!(actions, [Action::Respond(vec![result])], "{name}({byte})");
+        }
+        eprintln!("{name} passed");
+    }
+    Ok(())
+}
