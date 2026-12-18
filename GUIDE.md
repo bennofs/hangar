@@ -211,7 +211,9 @@ so they can cross an await. Each `session.open(slot)` returns a distinct
 `Connection`. The first `connection.send(bytes)` starts the operation and
 later sends continue it. Use `connection.recv().await` for that stream's
 next response or `session.recv().await` for the next client request.
-Both leave unrelated events queued. To relay in both directions, wait on
+The session buffers client requests. Each connection buffers its own replies
+in arrival order. Dropping a connection discards its buffered replies and
+ignores later replies for that ID. To relay in both directions, wait on
 both receives with `futures_util::future::select`. Upstream responses carry
 data, end or error. See the proxy, namespace, count and combine
 examples in `authlet/examples/`.

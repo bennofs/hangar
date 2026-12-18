@@ -142,7 +142,7 @@ pub unsafe fn run<F: Future<Output = ()> + 'static>(
         de.end().unwrap();
         let task = match &mut (*state).task {
             Some(task) => {
-                session.events.borrow_mut().push_back(event);
+                session.dispatch(event);
                 task
             }
             slot @ None => {

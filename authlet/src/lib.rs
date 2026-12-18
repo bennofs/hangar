@@ -3,8 +3,9 @@ use serde::{Deserialize, Serialize};
 pub use serde_cbor::{Value, from_slice, to_vec};
 use std::{
     cell::{Cell, RefCell},
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     future::poll_fn,
+    rc::{Rc, Weak},
     task::Poll,
 };
 
@@ -71,11 +72,35 @@ pub enum Action {
     End,
 }
 
+struct Inbox<T>(RefCell<VecDeque<T>>);
+
+impl<T> Default for Inbox<T> {
+    fn default() -> Self {
+        Self(RefCell::default())
+    }
+}
+
+impl<T> Inbox<T> {
+    #[cfg(any(target_arch = "wasm32", test))]
+    fn push(&self, item: T) {
+        self.0.borrow_mut().push_back(item);
+    }
+
+    async fn recv(&self) -> T {
+        poll_fn(|_| match self.0.borrow_mut().pop_front() {
+            Some(item) => Poll::Ready(item),
+            None => Poll::Pending,
+        })
+        .await
+    }
+}
+
 #[derive(Default)]
 pub struct Session {
     env: RefCell<Env>,
     next_id: Cell<RequestId>,
-    events: RefCell<VecDeque<Event>>,
+    requests: Inbox<Bytes>,
+    connections: RefCell<BTreeMap<RequestId, Weak<Inbox<UpstreamResponse>>>>,
     actions: RefCell<Vec<Action>>,
 }
 
@@ -90,7 +115,12 @@ impl Session {
     pub fn open(&self, upstream: Upstream) -> Connection<'_> {
         let id = self.next_id.get();
         self.next_id.set(id.checked_add(1).unwrap());
+        let responses = Rc::new(Inbox::default());
+        self.connections
+            .borrow_mut()
+            .insert(id, Rc::downgrade(&responses));
         Connection {
+            responses,
             session: self,
             upstream,
             id,
@@ -101,28 +131,28 @@ impl Session {
         self.actions.borrow_mut().push(Action::Respond(data));
     }
 
-    async fn take(&self, matches: impl Fn(&Event) -> bool) -> Event {
-        poll_fn(|_| {
-            let mut queue = self.events.borrow_mut();
-            match queue.iter().position(&matches) {
-                Some(index) => Poll::Ready(queue.remove(index).unwrap()),
-                None => Poll::Pending,
+    #[cfg(any(target_arch = "wasm32", test))]
+    fn dispatch(&self, event: Event) {
+        match event {
+            Event::Request(bytes) => self.requests.push(bytes),
+            Event::Response { id, result } => {
+                // A reply may still be in flight after its connection is dropped.
+                if let Some(inbox) = self.connections.borrow().get(&id).and_then(Weak::upgrade) {
+                    inbox.push(result);
+                }
             }
-        })
-        .await
+        }
     }
 
-    /// Wait for a follow-up client request, leaving upstream responses queued.
+    /// Wait for a follow-up client request.
     pub async fn recv(&self) -> Bytes {
-        let Event::Request(bytes) = self.take(|e| matches!(e, Event::Request(_))).await else {
-            unreachable!()
-        };
-        bytes
+        self.requests.recv().await
     }
 }
 
 /// A handle to one upstream stream within a client session.
 pub struct Connection<'a> {
+    responses: Rc<Inbox<UpstreamResponse>>,
     session: &'a Session,
     upstream: Upstream,
     id: RequestId,
@@ -137,16 +167,15 @@ impl Connection<'_> {
         });
     }
 
-    /// Wait for the next item on this stream, leaving other events queued.
+    /// Wait for the next item on this stream.
     pub async fn recv(&self) -> UpstreamResponse {
-        let Event::Response { result, .. } = self
-            .session
-            .take(|e| matches!(e, Event::Response { id, .. } if *id == self.id))
-            .await
-        else {
-            unreachable!()
-        };
-        result
+        self.responses.recv().await
+    }
+}
+
+impl Drop for Connection<'_> {
+    fn drop(&mut self) {
+        self.session.connections.borrow_mut().remove(&self.id);
     }
 }
 
@@ -215,17 +244,19 @@ mod tests {
             );
         }
 
-        session.events.borrow_mut().extend([
-            Event::Response {
-                id: b.id,
-                result: UpstreamResponse::Data(vec![4]),
-            },
-            Event::Request(vec![5]),
-        ]);
+        session.dispatch(Event::Response {
+            id: b.id,
+            result: UpstreamResponse::Data(vec![4]),
+        });
+        session.dispatch(Event::Request(vec![5]));
+        session.dispatch(Event::Response {
+            id: b.id,
+            result: UpstreamResponse::End,
+        });
         let mut cx = Context::from_waker(Waker::noop());
         let mut reply = std::pin::pin!(a.recv());
         assert!(reply.as_mut().poll(&mut cx).is_pending());
-        session.events.borrow_mut().push_back(Event::Response {
+        session.dispatch(Event::Response {
             id: a.id,
             result: UpstreamResponse::End,
         });
@@ -238,9 +269,32 @@ mod tests {
             Poll::Ready(UpstreamResponse::Data(vec![4]))
         );
         assert_eq!(
+            std::pin::pin!(b.recv()).poll(&mut cx),
+            Poll::Ready(UpstreamResponse::End)
+        );
+        assert_eq!(
             std::pin::pin!(session.recv()).poll(&mut cx),
             Poll::Ready(vec![5])
         );
+    }
+
+    #[test]
+    fn dropping_connection_releases_buffer_and_ignores_late_replies() {
+        let session = Session::default();
+        let connection = session.open(0);
+        let id = connection.id;
+        let inbox = Rc::downgrade(&connection.responses);
+        session.dispatch(Event::Response {
+            id,
+            result: UpstreamResponse::Data(vec![1]),
+        });
+        drop(connection);
+        assert!(inbox.upgrade().is_none());
+        session.dispatch(Event::Response {
+            id,
+            result: UpstreamResponse::End,
+        });
+        assert!(session.connections.borrow().is_empty());
     }
 
     #[test]
