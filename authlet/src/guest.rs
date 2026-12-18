@@ -109,7 +109,7 @@ pub unsafe fn init(input: *const u8, asynchronous: bool) -> i32 {
 /// supplies zeroes on first use and the exact previous image thereafter.
 pub unsafe fn run<F: Future<Output = ()> + 'static>(
     input: *mut u8,
-    call: impl FnOnce(&'static Session) -> F,
+    handle: impl FnOnce(&'static Session, Bytes) -> F,
 ) -> *const u8 {
     unsafe {
         assert!(input == BASE);
@@ -136,12 +136,22 @@ pub unsafe fn run<F: Future<Output = ()> + 'static>(
         ));
         session.env.replace(Env::deserialize(&mut de).unwrap());
         ACTIVE = &raw const (*state).heap;
-        let task = (*state).task.get_or_insert_with(|| Box::pin(call(session)));
         // Decode into owned session allocations. No borrow of the transient
         // event buffer can reach the suspended future.
         let event = Event::deserialize(&mut de).unwrap();
         de.end().unwrap();
-        session.events.borrow_mut().push_back(event);
+        let task = match &mut (*state).task {
+            Some(task) => {
+                session.events.borrow_mut().push_back(event);
+                task
+            }
+            slot @ None => {
+                let Event::Request(first) = event else {
+                    unreachable!("a connection starts with a client request")
+                };
+                slot.insert(Box::pin(handle(session, first)))
+            }
+        };
         let signal = (*state)
             .signal
             .get_or_insert_with(|| Arc::new(Signal(AtomicBool::new(false))));

@@ -1,8 +1,9 @@
-use siev_authlet::{Session, UpstreamResponse, Value, from_slice, request, to_vec};
+use siev_authlet::{Bytes, Session, UpstreamResponse, Value, from_slice, request, to_vec};
 
-pub async fn call(session: &Session) {
-    session.recv().await;
-    if let UpstreamResponse::Data(bytes) = session.request(0, request("default", "metrics")).await
+pub async fn handle(session: &Session, _: Bytes) {
+    let connection = session.open(0);
+    connection.send(request("default", "metrics"));
+    if let UpstreamResponse::Data(bytes) = connection.recv().await
         && let Ok(Value::Map(fields)) = from_slice(&bytes)
         && let Some(Value::Integer(count)) = fields.get(&Value::Text("vms".into()))
     {
@@ -10,4 +11,4 @@ pub async fn call(session: &Session) {
     }
 }
 
-siev_authlet::export!(call);
+siev_authlet::export!(handle);

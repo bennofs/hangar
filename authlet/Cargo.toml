@@ -30,3 +30,6 @@ crate-type = ["cdylib"]
 [[example]]
 name = "sequence"
 crate-type = ["cdylib"]
+
+[dev-dependencies]
+futures-util = { version = "0.3", default-features = false }

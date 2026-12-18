@@ -86,18 +86,15 @@ impl Session {
         self.env.borrow().clone()
     }
 
-    /// Start a stream. Use send to continue it with the same ID.
-    pub fn open(&self, upstream: Upstream, data: Bytes) -> RequestId {
+    /// Reserve a stream on this slot. The first send starts the operation.
+    pub fn open(&self, upstream: Upstream) -> Connection<'_> {
         let id = self.next_id.get();
         self.next_id.set(id.checked_add(1).unwrap());
-        self.send(upstream, id, data);
-        id
-    }
-
-    pub fn send(&self, upstream: Upstream, id: RequestId, data: Bytes) {
-        self.actions
-            .borrow_mut()
-            .push(Action::Request { upstream, id, data });
+        Connection {
+            session: self,
+            upstream,
+            id,
+        }
     }
 
     pub fn respond(&self, data: Bytes) {
@@ -115,45 +112,41 @@ impl Session {
         .await
     }
 
-    pub async fn event(&self) -> Event {
-        self.take(|_| true).await
-    }
-
+    /// Wait for a follow-up client request, leaving upstream responses queued.
     pub async fn recv(&self) -> Bytes {
         let Event::Request(bytes) = self.take(|e| matches!(e, Event::Request(_))).await else {
             unreachable!()
         };
         bytes
     }
+}
 
-    pub async fn response(&self, id: RequestId) -> UpstreamResponse {
+/// A handle to one upstream stream within a client session.
+pub struct Connection<'a> {
+    session: &'a Session,
+    upstream: Upstream,
+    id: RequestId,
+}
+
+impl Connection<'_> {
+    pub fn send(&self, data: Bytes) {
+        self.session.actions.borrow_mut().push(Action::Request {
+            upstream: self.upstream,
+            id: self.id,
+            data,
+        });
+    }
+
+    /// Wait for the next item on this stream, leaving other events queued.
+    pub async fn recv(&self) -> UpstreamResponse {
         let Event::Response { result, .. } = self
-            .take(|e| matches!(e, Event::Response { id: i, .. } if *i == id))
+            .session
+            .take(|e| matches!(e, Event::Response { id, .. } if *id == self.id))
             .await
         else {
             unreachable!()
         };
         result
-    }
-
-    /// Wait for the first item. Returning from the authlet closes all streams.
-    pub async fn request(&self, upstream: Upstream, data: Bytes) -> UpstreamResponse {
-        self.response(self.open(upstream, data)).await
-    }
-
-    /// Relay one Pasiv operation, including subsequent client input.
-    pub async fn proxy(&self, upstream: Upstream, first: Bytes) {
-        let id = self.open(upstream, first);
-        loop {
-            match self.event().await {
-                Event::Request(data) => self.send(upstream, id, data),
-                Event::Response { id: i, result } if i == id => match result {
-                    UpstreamResponse::Data(data) => self.respond(data),
-                    _ => return,
-                },
-                _ => panic!("unexpected response"),
-            }
-        }
     }
 }
 
@@ -200,6 +193,55 @@ macro_rules! export {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn connections_on_one_slot_route_independently() {
+        use std::task::{Context, Waker};
+
+        let session = Session::default();
+        let a = session.open(2);
+        let b = session.open(2);
+        assert_ne!(a.id, b.id);
+        assert!(session.actions.borrow().is_empty());
+        for (connection, byte) in [(&a, 1), (&b, 2), (&a, 3)] {
+            connection.send(vec![byte]);
+            assert_eq!(
+                session.actions.take(),
+                [Action::Request {
+                    upstream: 2,
+                    id: connection.id,
+                    data: vec![byte],
+                }]
+            );
+        }
+
+        session.events.borrow_mut().extend([
+            Event::Response {
+                id: b.id,
+                result: UpstreamResponse::Data(vec![4]),
+            },
+            Event::Request(vec![5]),
+        ]);
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut reply = std::pin::pin!(a.recv());
+        assert!(reply.as_mut().poll(&mut cx).is_pending());
+        session.events.borrow_mut().push_back(Event::Response {
+            id: a.id,
+            result: UpstreamResponse::End,
+        });
+        assert_eq!(
+            reply.as_mut().poll(&mut cx),
+            Poll::Ready(UpstreamResponse::End)
+        );
+        assert_eq!(
+            std::pin::pin!(b.recv()).poll(&mut cx),
+            Poll::Ready(UpstreamResponse::Data(vec![4]))
+        );
+        assert_eq!(
+            std::pin::pin!(session.recv()).poll(&mut cx),
+            Poll::Ready(vec![5])
+        );
+    }
 
     #[test]
     fn new_environment_fields_are_ignored() {

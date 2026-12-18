@@ -1,6 +1,8 @@
-use siev_authlet::{Session, Value, from_slice, to_vec};
+mod relay;
 
-pub async fn call(session: &Session) {
+use siev_authlet::{Bytes, Session, Value, from_slice, to_vec};
+
+pub async fn handle(session: &Session, input: Bytes) {
     let Some(user) = session.env().user else {
         return;
     };
@@ -8,11 +10,11 @@ pub async fn call(session: &Session) {
     if namespace.len() > 255 {
         return;
     }
-    let Ok(Value::Map(mut fields)) = from_slice(&session.recv().await) else {
+    let Ok(Value::Map(mut fields)) = from_slice(&input) else {
         return;
     };
     fields.insert(Value::Text("namespace".into()), Value::Text(namespace));
-    session.proxy(0, to_vec(&fields).unwrap()).await;
+    relay::run(session, to_vec(&fields).unwrap()).await;
 }
 
-siev_authlet::export!(call);
+siev_authlet::export!(handle);

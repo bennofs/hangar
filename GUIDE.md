@@ -160,22 +160,28 @@ on `siev-authlet` in `authlet/`. Build for `wasm32-unknown-unknown` in release
 mode without imports or a start function.
 
 ```rust
-use siev_authlet::{Session, UpstreamResponse};
+use siev_authlet::{Bytes, Session, UpstreamResponse};
 
-async fn call(session: &Session) {
+async fn handle(session: &Session, input: Bytes) {
     if session.env().user.is_none() {
         return;
     }
-    let input = session.recv().await;
-    if let UpstreamResponse::Data(bytes) = session.request(0, input).await {
+    let connection = session.open(0);
+    connection.send(input);
+    if let UpstreamResponse::Data(bytes) = connection.recv().await {
         session.respond(bytes);
     }
 }
 
-siev_authlet::export!(call);
+siev_authlet::export!(handle);
 ```
 
-Each connection starts one future. The host supplies an environment with
+The SDK calls `handle` once per client connection with the first request.
+Rust compiles the async function into a future. The SDK polls the same
+future on each subsequent client message or upstream response. Returning
+from `handle` ends the connection and cancels outstanding work.
+
+The host supplies an environment with
 each event. `session.env()` returns an owned copy for the current invocation.
 You can modify that copy locally. Call it again after an await to see any
 updates from the host. A saved copy retains the values it had when read.
@@ -200,12 +206,14 @@ can be retried. After a permanent failure such as `invalid_grant` or a
 subject mismatch, client sessions are invalidated and delegated grants
 remain blocked until a new login for that subject.
 
-Unknown CBOR environment fields are ignored. The SDK owns queued payloads so they can cross an await. Use
-`open` to start multiple requests, `response(id)` to read a specific stream,
-or `event()` to receive the next request or response in arrival order.
-`send(slot, id, bytes)` continues an active stream on the same slot.
-Responses carry data, end or error. Returning ends the connection and
-cancels outstanding work. See the proxy, namespace, count and combine
+Unknown CBOR environment fields are ignored. The SDK owns queued payloads
+so they can cross an await. Each `session.open(slot)` returns a distinct
+`Connection`. The first `connection.send(bytes)` starts the operation and
+later sends continue it. Use `connection.recv().await` for that stream's
+next response or `session.recv().await` for the next client request.
+Both leave unrelated events queued. To relay in both directions, wait on
+both receives with `futures_util::future::select`. Upstream responses carry
+data, end or error. See the proxy, namespace, count and combine
 examples in `authlet/examples/`.
 
 For explicit state machines use `siev_authlet::export!(sync call)` with

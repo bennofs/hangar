@@ -1,7 +1,9 @@
-use siev_authlet::Session;
+mod relay;
 
-pub async fn call(session: &Session) {
-    session.proxy(0, session.recv().await).await;
+use siev_authlet::{Bytes, Session};
+
+pub async fn handle(session: &Session, input: Bytes) {
+    relay::run(session, input).await;
 }
 
-siev_authlet::export!(call);
+siev_authlet::export!(handle);
