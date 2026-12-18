@@ -1,6 +1,85 @@
 import std/[os, osproc, sets, strutils]
 import client
 
+if not existsEnv("PASIV_CRASHES_ONLY"):
+  echo "Create a VM, start its pod, and run a command"
+  let machine = api("create", %*{"kind": "vm", "spec": {}})
+  let vmId = machine["vm"]
+  let podId = machine["pod"]
+  doAssert machine["spec"]["pod"] == podId
+  doAssert machine["generation"] == %1
+  doAssert not machine["status"]["running"].bval
+
+  let pod = api("get", %*{"kind": "pod", "id": podId})
+  doAssert pod["vms"] == %*[machine]
+
+  api("start", %*{"pod": podId})
+  doAssert exec(vmId.str, "printf hello") == "hello"
+  api("stop", %*{"pod": podId})
+  api("delete", %*{"kind": "pod", "id": podId})
+
+if not existsEnv("PASIV_CRASHES_ONLY"):
+  echo "Watch a pod while updating its VM"
+  let machine = api("create", %*{"kind": "vm", "spec": {}})
+  let vmId = machine["vm"]
+  let podId = machine["pod"]
+  let watch = request("get", %*{"kind": "pod", "id": podId, "watch": true})
+  let snapshot = watch.receive()
+  doAssert snapshot["pod"] == podId
+  doAssert snapshot["vms"] == %*[machine]
+
+  let spec = machine["spec"].copy()
+  spec["interfaces"] = %4
+  let updated = api("update", %*{
+    "kind": "vm", "id": vmId, "generation": machine["generation"], "spec": spec
+  })
+  doAssert updated["vm"] == vmId
+  doAssert updated["generation"] == %2
+  doAssert updated["spec"]["interfaces"] == %4
+  doAssert watch.receive() == updated
+  watch.close()
+  let current = api("get", %*{"kind": "pod", "id": podId})
+  doAssert current["generation"] == snapshot["generation"]
+  doAssert current["vms"] == %*[updated]
+
+  api("delete", %*{"kind": "pod", "id": podId})
+
+if not existsEnv("PASIV_CRASHES_ONLY"):
+  echo "Add a second VM and link their interfaces"
+  let primary = api("create", %*{"kind": "vm", "spec": {}})
+  let podId = primary["pod"]
+  let sidecar = api("create", %*{"kind": "vm", "spec": {"pod": podId}})
+  let pod = api("get", %*{"kind": "pod", "id": podId})
+  doAssert pod["vms"] == %*[primary, sidecar]
+
+  let links = %*[[[primary["vm"], 1], [sidecar["vm"], 0]]]
+  let linked = api("update", %*{
+    "kind": "pod", "id": podId, "generation": pod["generation"],
+    "spec": {"frozen": false, "links": links}
+  })
+  doAssert linked["spec"]["links"] == links
+
+  echo "Copy a pod and check that links use the new VM IDs"
+  let clone = api("copy", %*{"pod": podId})
+  doAssert api("get", %*{"kind": "pod", "id": clone["pod"]}) == clone
+  let vms = clone["vms"]
+  doAssert clone["spec"]["links"] == %*[[[vms[0]["vm"], 1], [vms[1]["vm"], 0]]]
+  doAssert clone["spec"]["links"] != links
+  api("delete", %*{"kind": "pod", "id": clone["pod"]})
+  api("delete", %*{"kind": "pod", "id": podId})
+
+if not existsEnv("PASIV_CRASHES_ONLY"):
+  echo "Look up metadata by extension and name"
+  let record = api("create", %*{
+    "kind": "metadata",
+    "spec": {"extension": "app/v1", "name": "theme", "owner": "global", "data": "dark"}
+  })
+  let found = api("get_by_name", %*{"extension": "app/v1", "name": "theme"})
+  doAssert found == record
+  api("delete", %*{"kind": "metadata", "id": record["metadata"]})
+
+# Guest processes, disks, and terminals
+
 template eventually(condition: bool) =
   block:
     var retries = 150
@@ -9,19 +88,15 @@ template eventually(condition: bool) =
       sleep(200)
       dec retries
 
-proc createPod(spec = newJObject(), sidecar: JsonNode = nil): string =
-  let main = api("create", %*{"kind": "vm", "spec": spec})
-  doAssert main["vm"].kind == JString
-  result = main["pod"].str
-  if sidecar != nil:
-    let spec = sidecar.copy()
-    spec["pod"] = %result
-    api("create", %*{"kind": "vm", "spec": spec})
+proc createPod(spec = newJObject()): string =
+  let machine = api("create", %*{"kind": "vm", "spec": spec})
+  doAssert machine["vm"].kind == JString
+  machine["pod"].str
 
-proc podOp(op, pod: string): JsonNode {.discardable.} =
-  if op in ["get", "delete"]: api(op, %*{"kind": "pod", "id": pod})
-  else: api(op, %*{"pod": pod})
-proc pod(id: string): JsonNode = podOp("get", id)
+proc deletePod(id: string) =
+  api("delete", %*{"kind": "pod", "id": id})
+
+proc pod(id: string): JsonNode = api("get", %*{"kind": "pod", "id": id})
 proc state(id: string): string = pod(id)["status"]["state"].str
 proc vmIds(id: string): seq[string] =
   for v in pod(id)["vms"]: result.add v["vm"].str
@@ -36,8 +111,8 @@ proc updatePod(id: string, frozen: bool, links = newJArray()) =
 proc updateVm(id: string, generation: int, spec: JsonNode): JsonNode {.discardable.} =
   api("update", %*{"kind": "vm", "id": id, "generation": generation, "spec": spec})
 proc destroy(id: string) =
-  podOp("kill", id)
-  podOp("delete", id)
+  api("kill", %*{"pod": id})
+  deletePod(id)
 
 let hostMiB = api("get", %*{"kind": "namespace", "id": ""})["global"]["memory_mib"].getBiggestInt
 proc awaitMemory(id: string) =
@@ -169,7 +244,72 @@ if existsEnv("PASIV_CRASHES_ONLY"):
   crashTests()
   quit(0)
 
-echo "every operation requires an explicit namespace"
+echo "Read the main process exit code, serial output, and disk usage"
+block:
+  let id = createPod()
+  let main = mainVm(id)
+  updateVm(main, 1, %*{"args": ["sh", "-c", "echo started; exit 23"]})
+  api("start", %*{"pod": id})
+  eventually status(main)["exit"].kind == JArray
+  doAssert status(main)["exit"][0] == %23
+  doAssert "started" in bytes(api("serial", %*{"vm": main})["data"])
+  doAssert api("metrics", %*{"vm": main})["disk_bytes"] == %0
+
+  echo "Prepare a container root and stop the pod on exit"
+  exec(main, "set -e; mkfs.ext4 -q -F /dev/vda 128M; mount /dev/vda /mnt; mkdir /mnt/bin /mnt/run; cp /bin/busybox /mnt/bin/; ln -s busybox /mnt/bin/sh; umount /mnt")
+  api("stop", %*{"pod": id})
+  updateVm(main, 2, %*{"mode": "container", "args": ["/bin/sh", "-c", "echo container; exit 13"], "stop_on_exit": true})
+  api("start", %*{"pod": id})
+  eventually state(id) == "stopped"
+  doAssert status(main)["exit"][0] == %13
+
+  echo "Freeze a pod and start a writable copy"
+  updatePod(id, true)
+  let clone = api("copy", %*{"pod": id})["pod"].str
+  deletePod(id)
+  doAssert not pod(clone)["spec"]["frozen"].bval
+  api("start", %*{"pod": clone})
+  eventually state(clone) == "stopped"
+  deletePod(clone)
+
+echo "Stream an empty sparse disk"
+block:
+  let id = createPod()
+  let machine = vm(mainVm(id))
+  let stream = request("export", %*{"vm": machine["vm"]})
+  doAssert stream.receive() == %*{"type": "begin", "vm": machine}
+  let disk = stream.receive()
+  doAssert disk["type"].str == "file" and disk["path"].str == "disk"
+  doAssert disk["size"].getBiggestInt > 0
+  doAssert stream.receive() == %*{"type": "end_file"}
+  doAssert stream.receive() == %*{"type": "done"}
+  stream.close()
+  deletePod(id)
+
+echo "Attach to the main TTY, detach, and reattach"
+block:
+  let tty = createPod(%*{"args": ["sh"], "tty": true})
+  proc attach() =
+    let s = request("attach", %*{"vm": mainVm(tty)})
+    defer: s.close()
+    doAssert s.receive()["Attached"].bval
+    let data = newJArray()
+    for c in "echo tty-ok\n": data.add %ord(c)
+    s.send(%*{"Data": data})
+    while not s.receive().hasKey("Data"): discard
+    s.send(%"Detach")
+    while s.receive() != %"Detached": discard
+  api("start", %*{"pod": tty})
+  attach()
+  if existsEnv("PASIV_RESTART"):
+    doAssert execCmd("systemctl restart pasiv.service") == 0
+    sleep(1000)
+  attach()
+  destroy(tty)
+
+# Invalid requests and resource ownership
+
+echo "Reject missing namespaces and invalid resource selectors"
 block:
   let s = connect()
   s.send(%*{"version": 1, "op": "get", "kind": "namespace", "id": ""})
@@ -184,21 +324,125 @@ expectError("get", %*{"kind": "vm", "id": ""})
 expectError("create", %*{"kind": "pod", "spec": {}})
 expectError("create", %*{"kind": "vm", "watch": true, "spec": {}})
 
-echo "export of an empty sparse disk"
+echo "Updates require the current generation and cannot move a VM"
+block:
+  let machine = api("create", %*{"kind": "vm", "spec": {}})
+  let podId = machine["pod"]
+  let frozen = %*{"frozen": true, "links": []}
+  expectError("update", %*{"kind": "pod", "id": podId, "spec": frozen})
+  expectError("update", %*{"kind": "pod", "id": podId, "generation": 2, "spec": frozen})
+  let spec = machine["spec"]
+  spec["pod"] = %"other"
+  expectError("update", %*{"kind": "vm", "id": machine["vm"], "generation": 1, "spec": spec})
+  expectError("get", %*{"kind": "pod", "id": podId, "fresh": true})
+  expectError("copy", %*{"pod": podId, "frozen": true})
+  expectError("copy", %*{"pod": podId, "fresh": true})
+  api("update", %*{"kind": "pod", "id": podId, "generation": 1, "spec": frozen})
+  expectError("start", %*{"pod": podId})
+  api("delete", %*{"kind": "pod", "id": podId})
+  expectError("get", %*{"kind": "vm", "id": machine["vm"]})
+
+proc pairLinks(p: string): JsonNode = %*[[[mainVm(p), 1], [sideVm(p), 0]]]
+
+echo "Links require VM IDs from the same pod"
+block:
+  let p = createPod()
+  api("create", %*{"kind": "vm", "spec": {"pod": p}})
+  let links = pairLinks(p)
+  expectError("get", %*{"kind": "pod", "id": p, "vm": 0})
+  expectError("get", %*{"kind": "pod", "id": p, "vm": mainVm(p)})
+  expectError("get", %*{"kind": "vm", "id": 0})
+  doAssert vm(sideVm(p))["pod"] == %p
+  expectError("update", %*{"kind": "pod", "id": p, "generation": 1, "spec": {"links": []}})
+  expectError("update", %*{"kind": "pod", "id": p, "generation": 1, "spec": {"frozen": false, "links": [[[0, 1], [1, 0]]]}})
+  updatePod(p, false, links)
+  let copy = api("copy", %*{"pod": p})["pod"].str
+  expectError("update", %*{"kind": "pod", "id": copy, "generation": 1, "spec": {"frozen": false, "links": links}})
+  deletePod(copy)
+
+  echo "A VM watch filters sibling updates and ends on deletion"
+  let side = sideVm(p)
+  let w = request("get", %*{"watch": true, "kind": "vm", "id": side})
+  doAssert vm(side) == w.receive()
+  updateVm(mainVm(p), 1, %*{"interfaces": 3})
+  let updated = updateVm(side, 1, %*{"interfaces": 2})
+  doAssert updated == w.receive()
+  deletePod(p)
+  doAssert w.receive()["deleted"].bval
+  w.close()
+  expectError("get", %*{"kind": "vm", "id": side})
+
+echo "Watch metadata by name across ownership changes"
 block:
   let id = createPod()
-  let machine = vm(mainVm(id))
-  let stream = request("export", %*{"vm": machine["vm"]})
-  doAssert stream.receive() == %*{"type": "begin", "vm": machine}
-  let disk = stream.receive()
-  doAssert disk["type"].str == "file" and disk["path"].str == "disk"
-  doAssert disk["size"].getBiggestInt > 0
-  doAssert stream.receive() == %*{"type": "end_file"}
-  doAssert stream.receive() == %*{"type": "done"}
-  stream.close()
-  podOp("delete", id)
+  let
+    ext = "app/v1"
+    name = "test/" & id
+    p = createPod()
+    owner = %*{"pod": p}
+    vmOwner = %*{"vm": mainVm(p)}
+    global = %*{"extension": ext, "name": name, "owner": "global", "data": 0}
+    lookup = %*{"extension": ext, "name": name}
+    create = %*{"kind": "metadata", "spec": global}
+    a = api("create", create)
+    key = a["metadata"]
+    b = api("create", %*{"kind": "metadata", "spec": {"extension": "other", "name": name, "owner": owner, "data": 0}})
+    other = b["metadata"]
+    stream = request("get_by_name", %*{"watch": true, "extension": ext, "name": name})
+  doAssert a == stream.receive()
+  doAssert a["spec"]["owner"] == %"global"
+  doAssert a == api("get_by_name", lookup)
+  doAssert b == api("get_by_name", %*{"extension": "other", "name": name})
 
-echo "namespace metadata, watches, IDs, supervisor access and uplink isolation"
+  echo "Metadata names are unique within an extension and namespace"
+  expectError("get_by_name", %*{"name": name})
+  expectError("create", %*{"kind": "metadata", "spec": {"owner": "global", "data": 0}})
+  expectError("create", %*{"kind": "metadata", "spec": {"extension": "", "owner": "global", "data": 0}})
+  expectError("create", %*{"kind": "metadata", "spec": {"extension": ext, "name": name, "owner": vmOwner, "data": 0}})
+  expectError("create", %*{"kind": "metadata", "spec": {"extension": ext, "owner": {"vm": "missing"}, "data": 0}})
+  inNamespace "other-" & id:
+    expectError("get_by_name", lookup)
+    expectError("get", %*{"watch": true, "kind": "metadata", "id": key})
+    expectError("delete", %*{"kind": "metadata", "id": key})
+    expectError("update", %*{"kind": "metadata", "id": key, "generation": 1, "spec": global})
+    for target in [owner, vmOwner]:
+      expectError("create", %*{"kind": "metadata", "spec": {"extension": ext, "owner": target, "data": 0}})
+    doAssert api("get", %*{"kind": "namespace", "id": ""})["metadata"] == newJArray()
+    let local = api("create", create)
+    doAssert local == api("get_by_name", lookup)
+    api("delete", %*{"kind": "metadata", "id": local["metadata"]})
+
+  echo "Transfer ownership with the current generation"
+  api("update", %*{"kind": "metadata", "id": other, "generation": 1, "spec": {"extension": "other", "name": name, "owner": owner, "data": 8}})
+  api("update", %*{"kind": "metadata", "id": key, "generation": 1, "spec": {"extension": ext, "name": name, "owner": vmOwner, "data": 9}})
+  doAssert api("get", %*{"kind": "metadata", "id": key}) == stream.receive()
+  doAssert api("get_by_name", lookup)["spec"]["owner"] == vmOwner
+  expectError("update", %*{"kind": "metadata", "id": key, "generation": 1, "spec": global})
+  expectError("update", %*{"extension": ext, "name": name, "generation": 1, "spec": global})
+  expectError("update", %*{"generation": 1, "spec": global})
+  let updated = api("update", %*{"kind": "metadata", "id": other, "generation": 2, "spec": {"extension": "other", "name": name, "owner": "global", "data": 8}})
+  doAssert updated["spec"]["data"] == %8
+
+  echo "Deleting the owner releases the name"
+  let ownedSpec = %*{"kind": "metadata", "spec": {"extension": ext, "owner": owner, "data": 0}}
+  api("create", ownedSpec)
+  let owned = api("create", ownedSpec)
+  deletePod(p)
+  expectError("get", %*{"kind": "metadata", "id": owned["metadata"]})
+  doAssert stream.receive()["deleted"].bval
+  stream.close()
+  expectError("get_by_name", lookup)
+  doAssert api("get", %*{"kind": "metadata", "id": other})["spec"]["owner"] == %"global"
+  api("delete", %*{"kind": "metadata", "id": other})
+  expectError("delete", %*{"kind": "metadata", "id": other})
+  let fresh = api("create", %*{"kind": "metadata", "spec": {"extension": ext, "name": name, "owner": {"pod": id}, "data": 0}})
+  doAssert fresh["metadata"] != key
+  deletePod(id)
+  expectError("get_by_name", lookup)
+
+# Isolation, streaming, and recovery
+
+echo "Isolate resources, watches, and uplinks by namespace"
 block:
   let
     uplink = %*{"uplink": true}
@@ -208,7 +452,7 @@ block:
     other = "other-" & a
     addresses = network(a)
     global = api("get", %*{"kind": "namespace", "id": ""})["global"]
-  podOp("start", a)
+  api("start", %*{"pod": a})
   inNamespace other:
     let snapshot = api("get", %*{"kind": "namespace", "id": ""})
     doAssert snapshot["pods"] == newJArray()
@@ -238,116 +482,35 @@ block:
     let b = createPod(uplink)
     doAssert w.receive()["pod"] == %b
     w.close()
-    podOp("start", b)
+    api("start", %*{"pod": b})
     exec(mainVm(b), "! ping -c1 -W1 " & addresses[0].str & " && ! ping6 -c1 -W1 " & addresses[2].str)
     destroy(b)
   let peer = createPod(uplink)
-  podOp("start", peer)
+  api("start", %*{"pod": peer})
   exec(mainVm(peer), "ping -c1 -W5 " & addresses[0].str & " && ping6 -c3 -W2 " & addresses[2].str)
   destroy(peer)
   destroy(a)
 
 if existsEnv("PASIV_TEST_SUBNETS"):
-  echo "custom IPv4 and IPv6 subnets, lease release and clone addresses"
+  echo "Reuse IPv4 and IPv6 leases and reject subnet exhaustion"
   let a = createPod()
   updateVm(mainVm(a), 1, %*{"uplink": true})
   doAssert network(a) == %*["172.29.80.2", "172.29.80.1", "fd2a:ba5e::2", "fe80::1"]
-  let b = podOp("copy", a)["pod"].str
+  let b = api("copy", %*{"pod": a})["pod"].str
   doAssert network(b) == %*["172.29.80.3", "172.29.80.1", "fd2a:ba5e:0:1::2", "fe80::1"]
   expectError("create", %*{"kind": "vm", "spec": {"uplink": true}})
-  podOp("start", a)
-  podOp("start", b)
+  api("start", %*{"pod": a})
+  api("start", %*{"pod": b})
   exec(mainVm(a), "ip addr show eth0 | grep -q '172.29.80.2/29' && ip route | grep -q 'default via 172.29.80.1'")
   exec(mainVm(b), "ping -c1 -W5 172.29.80.2 && ping6 -c4 -W2 fd2a:ba5e::2")
   destroy(a)
   destroy(b)
 
-echo "metadata, optimistic concurrency and watches"
-let id = createPod()
+echo "Send an exec request, stdin, and EOF in one write"
 block:
-  let
-    ext = "app/v1"
-    name = "test/" & id
-    p = createPod()
-    owner = %*{"pod": p}
-    vmOwner = %*{"vm": mainVm(p)}
-    global = %*{"extension": ext, "name": name, "owner": "global", "data": 0}
-    lookup = %*{"extension": ext, "name": name}
-    create = %*{"kind": "metadata", "spec": global}
-    a = api("create", create)
-    key = a["metadata"]
-    b = api("create", %*{"kind": "metadata", "spec": {"extension": "other", "name": name, "owner": owner, "data": 0}})
-    other = b["metadata"]
-    stream = request("get_by_name", %*{"watch": true, "extension": ext, "name": name})
-  doAssert a == stream.receive()
-  doAssert a["spec"]["owner"] == %"global"
-  doAssert a == api("get_by_name", lookup)
-  doAssert b == api("get_by_name", %*{"extension": "other", "name": name})
-  expectError("get_by_name", %*{"name": name})
-  expectError("create", %*{"kind": "metadata", "spec": {"owner": "global", "data": 0}})
-  expectError("create", %*{"kind": "metadata", "spec": {"extension": "", "owner": "global", "data": 0}})
-  expectError("create", %*{"kind": "metadata", "spec": {"extension": ext, "name": name, "owner": vmOwner, "data": 0}})
-  expectError("create", %*{"kind": "metadata", "spec": {"extension": ext, "owner": {"vm": "missing"}, "data": 0}})
-  inNamespace "other-" & id:
-    expectError("get_by_name", lookup)
-    expectError("get", %*{"watch": true, "kind": "metadata", "id": key})
-    expectError("delete", %*{"kind": "metadata", "id": key})
-    expectError("update", %*{"kind": "metadata", "id": key, "generation": 1, "spec": global})
-    for target in [owner, vmOwner]:
-      expectError("create", %*{"kind": "metadata", "spec": {"extension": ext, "owner": target, "data": 0}})
-    doAssert api("get", %*{"kind": "namespace", "id": ""})["metadata"] == newJArray()
-    let local = api("create", create)
-    doAssert local == api("get_by_name", lookup)
-    api("delete", %*{"kind": "metadata", "id": local["metadata"]})
-  api("update", %*{"kind": "metadata", "id": other, "generation": 1, "spec": {"extension": "other", "name": name, "owner": owner, "data": 8}})
-  api("update", %*{"kind": "metadata", "id": key, "generation": 1, "spec": {"extension": ext, "name": name, "owner": vmOwner, "data": 9}})
-  doAssert api("get", %*{"kind": "metadata", "id": key}) == stream.receive()
-  doAssert api("get_by_name", lookup)["spec"]["owner"] == vmOwner
-  expectError("update", %*{"kind": "metadata", "id": key, "generation": 1, "spec": global})
-  expectError("update", %*{"extension": ext, "name": name, "generation": 1, "spec": global})
-  expectError("update", %*{"generation": 1, "spec": global})
-  let updated = api("update", %*{"kind": "metadata", "id": other, "generation": 2, "spec": {"extension": "other", "name": name, "owner": "global", "data": 8}})
-  doAssert updated["spec"]["data"] == %8
-  let ownedSpec = %*{"kind": "metadata", "spec": {"extension": ext, "owner": owner, "data": 0}}
-  api("create", ownedSpec)
-  let owned = api("create", ownedSpec)
-  podOp("delete", p)
-  expectError("get", %*{"kind": "metadata", "id": owned["metadata"]})
-  doAssert stream.receive()["deleted"].bval
-  stream.close()
-  expectError("get_by_name", lookup)
-  doAssert api("get", %*{"kind": "metadata", "id": other})["spec"]["owner"] == %"global"
-  api("delete", %*{"kind": "metadata", "id": other})
-  expectError("delete", %*{"kind": "metadata", "id": other})
-  let fresh = api("create", %*{"kind": "metadata", "spec": {"extension": ext, "name": name, "owner": {"pod": id}, "data": 0}})
-  doAssert fresh["metadata"] != key
-
-let main = mainVm(id)
-block:
-  let watch = request("get", %*{"watch": true, "kind": "pod", "id": id})
-  doAssert watch.receive()["pod"] == %id
-  let frozen = %*{"frozen": true, "links": []}
-  expectError("update", %*{"kind": "pod", "id": id, "spec": frozen})
-  expectError("update", %*{"kind": "pod", "id": id, "generation": 2, "spec": frozen})
-  let spec = vm(main)["spec"]
-  doAssert spec["pod"] == %id
-  spec["pod"] = %"other"
-  expectError("update", %*{"kind": "vm", "id": main, "generation": 1, "spec": spec})
-  spec["pod"] = %id
-  spec["interfaces"] = %4
-  updateVm(main, 1, spec)
-  let change = watch.receive()
-  doAssert change["vm"] == %main and change["generation"] == %2
-  doAssert pod(id)["generation"] == %1
-  watch.close()
-
-echo "initrd, sparse disk, exec, serial and main exit"
-updateVm(main, 2, %*{"args": ["sh", "-c", "echo started; exit 23"]})
-podOp("start", id)
-doAssert exec(main, "printf hello") == "hello"
-
-echo "consecutive CBOR request, stdin and EOF in one write"
-block:
+  let id = createPod()
+  let main = mainVm(id)
+  api("start", %*{"pod": id})
   let s = connect()
   var buf: string
   buf.encode(message("exec", %*{"vm": main, "args": ["cat"]}))
@@ -357,83 +520,29 @@ block:
   doAssert s.receive()["Data"] == %*[0, 10, 255]
   doAssert s.receive()["Exit"] == %0
   s.close()
-eventually status(main)["exit"].kind == JArray
-doAssert status(main)["exit"][0] == %23
-doAssert "started" in bytes(api("serial", %*{"vm": main})["data"])
-doAssert api("metrics", %*{"vm": main})["disk_bytes"] == %0
+  expectError("stop", %*{"pod": id, "timeout": 30})
+  api("stop", %*{"pod": id})
+  deletePod(id)
 
-echo "prepare a container root in the guest"
-exec(main, "set -e; mkfs.ext4 -q -F /dev/vda 128M; mount /dev/vda /mnt; mkdir /mnt/bin /mnt/run; cp /bin/busybox /mnt/bin/; ln -s busybox /mnt/bin/sh; umount /mnt")
-expectError("stop", %*{"pod": id, "timeout": 30})
-podOp("stop", id)
-updateVm(main, 3, %*{"mode": "container", "args": ["/bin/sh", "-c", "echo container; exit 13"], "stop_on_exit": true})
-podOp("start", id)
-eventually state(id) == "stopped"
-doAssert status(main)["exit"][0] == %13
-
-echo "client can kill a pod still stopping after eleven seconds"
+echo "Kill a pod that ignores graceful shutdown"
 block:
   let p = createPod(%*{"args": ["sh", "-c", "trap '' TERM; touch /tmp/ready; exec sleep 3600"]})
-  podOp("start", p)
+  api("start", %*{"pod": p})
   exec(mainVm(p), "while ! test -e /tmp/ready; do sleep .1; done")
   let pending = request("stop", %*{"pod": p})
   eventually state(p) == "stopping"
   sleep(11000)
   doAssert state(p) == "stopping"
   doAssert status(mainVm(p))["running"].bval
-  podOp("kill", p)
+  api("kill", %*{"pod": p})
   doAssert check(pending.receive())["status"]["state"] == %"stopped"
   pending.close()
-  podOp("delete", p)
+  deletePod(p)
 
-echo "frozen templates and independent reflink copies"
-updatePod(id, true)
-expectError("start", %*{"pod": id})
-expectError("get", %*{"kind": "pod", "id": id, "fresh": true})
-expectError("copy", %*{"pod": id, "frozen": true})
-expectError("copy", %*{"pod": id, "fresh": true})
-let clone = podOp("copy", id)["pod"].str
-podOp("delete", id)
-expectError("get_by_name", %*{"extension": "app/v1", "name": "test/" & id})
-doAssert not pod(clone)["spec"]["frozen"].bval
-podOp("start", clone)
-eventually state(clone) == "stopped"
-podOp("delete", clone)
-
-proc pairLinks(p: string): JsonNode = %*[[[mainVm(p), 1], [sideVm(p), 0]]]
-
-echo "append stopped VMs, validate ID links and remap them on copy"
-block:
-  let p = createPod(newJObject(), newJObject())
-  let links = pairLinks(p)
-  expectError("get", %*{"kind": "pod", "id": p, "vm": 0})
-  expectError("get", %*{"kind": "pod", "id": p, "vm": mainVm(p)})
-  expectError("get", %*{"kind": "vm", "id": 0})
-  doAssert vm(sideVm(p))["pod"] == %p
-  expectError("update", %*{"kind": "pod", "id": p, "generation": 1, "spec": {"links": []}})
-  expectError("update", %*{"kind": "pod", "id": p, "generation": 1, "spec": {"frozen": false, "links": [[[0, 1], [1, 0]]]}})
-  updatePod(p, false, links)
-  let copy = podOp("copy", p)["pod"].str
-  let copied = pod(copy)["spec"]["links"]
-  doAssert copied == pairLinks(copy)
-  doAssert copied != links
-  expectError("update", %*{"kind": "pod", "id": copy, "generation": 1, "spec": {"frozen": false, "links": links}})
-  podOp("delete", copy)
-  let side = sideVm(p)
-  let w = request("get", %*{"watch": true, "kind": "vm", "id": side})
-  doAssert vm(side) == w.receive()
-  updateVm(mainVm(p), 1, %*{"interfaces": 3})
-  let updated = updateVm(side, 1, %*{"interfaces": 2})
-  doAssert updated == w.receive()
-  podOp("delete", p)
-  doAssert w.receive()["deleted"].bval
-  w.close()
-  expectError("get", %*{"kind": "vm", "id": side})
-
-echo "live sidecar addition, two backends, live links and VM restart"
+echo "Add a live sidecar, link it, and restart only the primary VM"
 block:
   let pair = createPod(%*{"uplink": true})
-  podOp("start", pair)
+  api("start", %*{"pod": pair})
   let
     primary = mainVm(pair)
     w = request("get", %*{"watch": true, "kind": "pod", "id": pair})
@@ -461,7 +570,7 @@ block:
   api("kill", %*{"vm": primary})
   exec(side, "test -e /tmp/kept")
 
-  echo "sidecar crash and managed guest reboot"
+  echo "Recover from a sidecar crash and a guest reboot"
   proc restarted(n, prior: string): bool =
     try: result = state(pair) == "running" and prior != bootId(n)
     except IOError: return false
@@ -475,26 +584,49 @@ block:
   eventually restarted(primary, firstBoot)
   destroy(pair)
 
+if existsEnv("PASIV_IMAGES"):
+  for mode in ["systemd", "uefi", "windows"]:
+    when not defined(amd64):
+      if mode == "windows": continue
+    echo mode
+    let p = createPod(%*{"mode": mode, "backend": "cloud-hypervisor", "uplink": true})
+    let image = getEnv(if mode == "systemd": "SYSTEMD_IMAGE" else: "UEFI_IMAGE")
+    let disk = store / mainVm(p) / "disk"
+    # Test fixtures are trusted raw images. Never mount a VM disk here.
+    doAssert execCmd("dd if=" & quoteShell(image) & " of=" & disk & " conv=notrunc bs=1M status=none") == 0
+    api("start", %*{"pod": p})
+    if mode == "systemd":
+      exec(mainVm(p), "for i in 1 2 3 4 5; do test -e /run/started && exit 0; /bin/busybox sleep 1; done; exit 1")
+    else:
+      let ip = network(p)[0].str
+      let expected =
+        if mode == "windows": "TPM 2"
+        elif existsEnv("PASIV_TEST_SUBNETS"): "172.29.80.2/29"
+        else: ip
+      eventually execCmd("curl --max-time 1 -fs http://" & ip & "/ | grep -q " & quoteShell(expected)) == 0
+    api("stop", %*{"pod": p})
+    deletePod(p)
+
 if existsEnv("PASIV_SNAPSHOTS"):
-  echo "checkpoint and current disks diverge, restore repeats, discard is independent"
+  echo "Restore a checkpoint repeatedly and discard it independently"
   block:
     let src = createPod()
     let primary = mainVm(src)
     expectError("restore", %*{"pod": src})
     expectError("checkpoint", %*{"pod": src})
-    podOp("start", src)
+    api("start", %*{"pod": src})
     expectError("export", %*{"vm": primary})
-    let plain = podOp("copy", src)
+    let plain = api("copy", %*{"pod": src})
     doAssert not plain["status"]["checkpoint"].bval
-    podOp("delete", plain["pod"].str)
+    deletePod(plain["pod"].str)
     exec(primary, "echo first > /tmp/marker")
-    podOp("checkpoint", src)
+    api("checkpoint", %*{"pod": src})
     exec(primary, "echo second > /tmp/marker; printf old | dd of=/dev/vda conv=fsync")
-    podOp("checkpoint", src)
+    api("checkpoint", %*{"pod": src})
     exec(primary, "printf new | dd of=/dev/vda conv=fsync; rm /tmp/marker")
-    let dst = podOp("copy", src)["pod"].str
+    let dst = api("copy", %*{"pod": src})["pod"].str
     doAssert state(dst) == "stopped" and status(mainVm(dst))["checkpoint"].bval
-    podOp("discard", src)
+    api("discard", %*{"pod": src})
     doAssert not pod(src)["status"]["checkpoint"].bval
     exec(primary, "test ! -e /tmp/marker")
     destroy(src)
@@ -503,43 +635,44 @@ if existsEnv("PASIV_SNAPSHOTS"):
     let begin = stream.receive().check()
     doAssert begin["type"].str == "begin" and begin["vm"] == vm(copied)
     # Leave the checkpoint unread while starting the same pod.
-    podOp("start", dst)
+    api("start", %*{"pod": dst})
     stream.close()
     exec(copied, "test ! -e /tmp/marker && test $(head -c3 /dev/vda) = new")
-    podOp("stop", dst)
+    api("stop", %*{"pod": dst})
     for i in 1..2:
-      podOp("restore", dst)
+      api("restore", %*{"pod": dst})
       exec(copied, "test $(cat /tmp/marker) = second && test $(head -c3 /dev/vda) = old")
       exec(copied, "printf xxx | dd of=/dev/vda conv=fsync; rm /tmp/marker")
-      podOp("kill", dst)
-    podOp("discard", dst)
+      api("kill", %*{"pod": dst})
+    api("discard", %*{"pod": dst})
     expectError("restore", %*{"pod": dst})
-    podOp("delete", dst)
+    deletePod(dst)
 
-  echo "mixed-backend checkpoint keeps guests running and restores RAM"
+  echo "Checkpoint both backends while running and restore RAM"
   block:
-    let src = createPod(%*{"uplink": true}, %*{"backend": "cloud-hypervisor"})
+    let src = createPod(%*{"uplink": true})
+    api("create", %*{"kind": "vm", "spec": {"pod": src, "backend": "cloud-hypervisor"}})
     let primary = mainVm(src)
     let side = sideVm(src)
-    podOp("start", src)
+    api("start", %*{"pod": src})
     exec(primary, "echo preserved > /tmp/marker")
     exec(side, "touch /tmp/sidecar")
     awaitMemory(primary)
     awaitMemory(side)
-    podOp("checkpoint", src)
+    api("checkpoint", %*{"pod": src})
     doAssert state(src) == "running"
     exec(primary, "rm /tmp/marker")
     expectError("restore", %*{"pod": src})
     expectError("create", %*{"kind": "vm", "spec": {"pod": src}})
-    podOp("kill", src)
+    api("kill", %*{"pod": src})
     # Cloud Hypervisor packs plugged ranges into a shorter RAM file.
     if hostMiB >= 2048:
       for n in vmIds(src):
-        let dir = store / n & "/checkpoint-a/state"
+        let dir = store / n / "checkpoint-a/state"
         let file = dir / (if n == primary: "ram" else: "memory-ranges")
         doAssert execCmd("test $(du -sk " & dir & " | cut -f1) -lt " & $(hostMiB * 1024)) == 0
         doAssert execCmd("set -- $(stat -c '%b %s' " & file & "); test $(($1 * 512)) -lt $2") == 0
-    podOp("restore", src)
+    api("restore", %*{"pod": src})
     awaitOnline(primary)
     awaitOnline(side)
     exec(side, "test -e /tmp/sidecar")
@@ -550,15 +683,15 @@ if existsEnv("PASIV_SNAPSHOTS"):
   block:
     let src = createPod()
     let primary = mainVm(src)
-    podOp("start", src)
+    api("start", %*{"pod": src})
     exec(primary, "echo original > /tmp/marker")
-    podOp("checkpoint", src)
-    podOp("kill", src)
-    let dst = podOp("copy", src)["pod"].str
-    let ram = store / primary & "/checkpoint-a/state/ram"
-    let shared = store / mainVm(dst) & "/checkpoint-a/state/ram"
+    api("checkpoint", %*{"pod": src})
+    api("kill", %*{"pod": src})
+    let dst = api("copy", %*{"pod": src})["pod"].str
+    let ram = store / primary / "checkpoint-a/state/ram"
+    let shared = store / mainVm(dst) / "checkpoint-a/state/ram"
     doAssert execCmd("test " & ram & " -ef " & shared & " && test $(stat -c %u:%a " & ram & ") = 0:444") == 0
-    podOp("restore", src)
+    api("restore", %*{"pod": src})
     # Even root cannot write the backing through the jail mount.
     doAssert execCmd("pid=$(systemctl show -p MainPID --value pasiv-" & primary & ".service)\n" &
       "file=/proc/$pid/root/state/ram\n" &
@@ -566,74 +699,31 @@ if existsEnv("PASIV_SNAPSHOTS"):
       """awk -v ino=$(stat -c %i $file) '$5 == ino && $2 == "rw-p" {found=1} END {exit !found}' /proc/$pid/maps""") == 0
     exec(primary, "echo changed > /tmp/marker")
     destroy(src)
-    podOp("restore", dst)
+    api("restore", %*{"pod": dst})
     doAssert exec(mainVm(dst), "cat /tmp/marker") == "original\n"
     destroy(dst)
 
-  echo "mixed-backend live RAM copy and routed uplinks"
+  echo "Copy live RAM and route uplinks across both backends"
   block:
-    let src = createPod(%*{"uplink": true}, %*{"backend": "cloud-hypervisor"})
-    podOp("start", src)
+    let src = createPod(%*{"uplink": true})
+    api("create", %*{"kind": "vm", "spec": {"pod": src, "backend": "cloud-hypervisor"}})
+    api("start", %*{"pod": src})
     for n in vmIds(src):
       exec(n, "dd if=/dev/urandom of=/tmp/marker bs=1M count=2 && sha256sum /tmp/marker > /tmp/hash")
-    podOp("checkpoint", src)
-    let dst = podOp("copy", src)["pod"].str
+    api("checkpoint", %*{"pod": src})
+    let dst = api("copy", %*{"pod": src})["pod"].str
     let address = network(src)[0].str
     doAssert address != network(dst)[0].str
     for n in vmIds(src):
       awaitOnline(n)
       exec(n, "rm /tmp/marker")
-    podOp("restore", dst)
+    api("restore", %*{"pod": dst})
     for n in vmIds(dst):
       awaitOnline(n)
       exec(n, "sha256sum -c /tmp/hash")
     exec(mainVm(dst), "test -e /tmp/marker && ping -c1 -W5 " & address)
     destroy(src)
     destroy(dst)
-
-if existsEnv("PASIV_IMAGES"):
-  for mode in ["systemd", "uefi", "windows"]:
-    when not defined(amd64):
-      if mode == "windows": continue
-    echo mode
-    let p = createPod(%*{"mode": mode, "backend": "cloud-hypervisor", "uplink": true})
-    let image = getEnv(if mode == "systemd": "SYSTEMD_IMAGE" else: "UEFI_IMAGE")
-    let disk = store / mainVm(p) & "/disk"
-    # Test fixtures are trusted raw images. Never mount a VM disk here.
-    doAssert execCmd("dd if=" & quoteShell(image) & " of=" & disk & " conv=notrunc bs=1M status=none") == 0
-    podOp("start", p)
-    if mode == "systemd":
-      exec(mainVm(p), "for i in 1 2 3 4 5; do test -e /run/started && exit 0; /bin/busybox sleep 1; done; exit 1")
-    else:
-      let ip = network(p)[0].str
-      let expected =
-        if mode == "windows": "TPM 2"
-        elif existsEnv("PASIV_TEST_SUBNETS"): "172.29.80.2/29"
-        else: ip
-      eventually execCmd("curl --max-time 1 -fs http://" & ip & "/ | grep -q " & quoteShell(expected)) == 0
-    podOp("stop", p)
-    podOp("delete", p)
-
-echo "main TTY attach, detach and reattach"
-block:
-  let tty = createPod(%*{"args": ["sh"], "tty": true})
-  proc attach() =
-    let s = request("attach", %*{"vm": mainVm(tty)})
-    defer: s.close()
-    doAssert s.receive()["Attached"].bval
-    let data = newJArray()
-    for c in "echo tty-ok\n": data.add %ord(c)
-    s.send(%*{"Data": data})
-    while not s.receive().hasKey("Data"): discard
-    s.send(%"Detach")
-    while s.receive() != %"Detached": discard
-  podOp("start", tty)
-  attach()
-  if existsEnv("PASIV_RESTART"):
-    doAssert execCmd("systemctl restart pasiv.service") == 0
-    sleep(1000)
-  attach()
-  destroy(tty)
 
 if existsEnv("PASIV_FAULTS"):
   let config = %*{"uplink": true, "args": ["sleep", "3600"]}
@@ -647,7 +737,7 @@ if existsEnv("PASIV_FAULTS"):
   for point in startPoints:
     failure("start", point)
     doAssert state(source) == "stopped"
-  podOp("start", source)
+  api("start", %*{"pod": source})
   inject "unit.started":
     expectError("create", %*{"kind": "vm", "spec": {"pod": source}})
   doAssert pod(source)["vms"].len == 1
@@ -657,21 +747,21 @@ if existsEnv("PASIV_FAULTS"):
     failure("checkpoint", "snapshot.offline")
     awaitOnline(mainVm(source))
   exec(mainVm(source), "touch /tmp/original")
-  podOp("checkpoint", source)
+  api("checkpoint", %*{"pod": source})
   exec(mainVm(source), "rm /tmp/original")
   for point in ["snapshot.paused", "disk.cloned", "snapshot.disk", "snapshot.memory", "snapshot.sparse"]:
     failure("checkpoint", point)
     doAssert state(source) == "running"
     exec(mainVm(source), "true")
-  podOp("kill", source)
+  api("kill", %*{"pod": source})
   failure("restore", "unit.started")
   doAssert state(source) == "stopped"
-  podOp("restore", source)
+  api("restore", %*{"pod": source})
   exec(mainVm(source), "test -e /tmp/original")
   for point in stopPoints:
     failure("kill", point)
     doAssert state(source) == "stopped"
-    podOp("start", source)
+    api("start", %*{"pod": source})
   destroy(source)
   echo "fault points passed"
   crashTests()
