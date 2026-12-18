@@ -1,8 +1,8 @@
-# Siev
+# Inlet
 
-Siev runs on x86-64 Linux. The service account needs KVM and access to
+Inlet runs on x86-64 Linux. The service account needs KVM and access to
 Pasiv's Unix socket. Anyone who can reach that socket directly can bypass
-Siev. Keep it private.
+Inlet. Keep it private.
 
 ## Build and run
 
@@ -13,7 +13,7 @@ Hyperlight builds its embedded guest with a separate Rust toolchain.
 ```sh
 rustup toolchain install 1.94.1 --profile minimal --component rust-src,clippy
 rustup target add wasm32-unknown-unknown
-cargo build -p siev-authlet --examples --release --target wasm32-unknown-unknown
+cargo build -p inlet-weir --examples --release --target wasm32-unknown-unknown
 cargo build
 cargo test --workspace
 cargo test -- --ignored
@@ -22,34 +22,34 @@ cargo test -- --ignored
 The ignored delegation tests need KVM and the example modules. They use a
 local OIDC provider and never contact a live Pasiv daemon.
 
-Create a private JSON file, e.g. `siev.json`, with mode 0600. Paths are
-relative to the working directory. Register Siev with one OIDC provider
+Create a private JSON file, e.g. `inlet.json`, with mode 0600. Paths are
+relative to the working directory. Register Inlet with one OIDC provider
 that supports authorization code flow with S256 PKCE and refresh tokens.
-Set `public_url` to Siev's public origin, without a trailing slash. Register
+Set `public_url` to Inlet's public origin, without a trailing slash. Register
 `<public_url>/callback` as the redirect URI with the provider. Use the exact issuer
-(including any trailing slash). At startup Siev discovers the authorization, token,
+(including any trailing slash). At startup Inlet discovers the authorization, token,
 UserInfo and JWKS endpoints. The provider must issue RS256 or ES256 ID tokens
 and return JSON UserInfo with a stable, case-sensitive `sub` and any required
 claims such as `groups`. Include `openid` and request offline access using
 the provider's scopes. Omit `client_secret` for a public client. When set,
-Siev authenticates with HTTP Basic at the token endpoint.
+Inlet authenticates with HTTP Basic at the token endpoint.
 
 ```json
 {
   "listen": "127.0.0.1:8080",
-  "public_url": "https://siev.example",
+  "public_url": "https://inlet.example",
   "pasiv": "/run/pasiv.sock",
-  "authlet": "target/wasm32-unknown-unknown/release/examples/namespace.wasm",
+  "weir": "target/wasm32-unknown-unknown/release/examples/namespace.wasm",
   "session_size": 1048576,
-  "database": "/var/lib/siev/grants.sqlite",
-  "key_file": "/etc/siev/identity.key",
+  "database": "/var/lib/inlet/grants.sqlite",
+  "key_file": "/etc/inlet/identity.key",
   "claims_ttl_seconds": 60,
   "access_ttl_seconds": 300,
   "refresh_ttl_seconds": 2592000,
   "max_instances": 16,
   "oidc": {
     "issuer": "https://id.example",
-    "client_id": "siev",
+    "client_id": "inlet",
     "client_secret": "replace-me",
     "scopes": ["openid", "offline_access", "profile", "groups"]
   }
@@ -61,18 +61,18 @@ directory for SQLite. Both files must be owned by the service account
 and inaccessible to other users.
 
 ```sh
-(umask 077; set -C; openssl rand 32 > /etc/siev/identity.key)
+(umask 077; set -C; openssl rand 32 > /etc/inlet/identity.key)
 ```
 
-Back up the key separately. Siev encrypts provider credentials and cached
+Back up the key separately. Inlet encrypts provider credentials and cached
 claims with AES-256-GCM using the subject as associated data. It stores
-SHA-256 digests of Siev credentials. Subjects, policy links and Wasm are
+SHA-256 digests of Inlet credentials. Subjects, policy links and Wasm are
 visible in the database. Protect database integrity and allow only one
 server per file. Use a fresh database for this schema. Each subject stores a
-digest of its issuer and client ID. Siev refuses to open grants from another
+digest of its issuer and client ID. Inlet refuses to open grants from another
 registration, including subjects whose credentials have been disabled.
 
-Run `target/debug/siev serve siev.json`. The listener speaks HTTP. For remote
+Run `target/debug/inlet serve inlet.json`. The listener speaks HTTP. For remote
 use put it behind HTTPS and forward HTTP/1.1 Upgrade and Connection headers.
 Keep authorization headers, cookies, login and callback query strings, and
 bodies out of logs. Rate-limit session creation at the proxy.
@@ -82,7 +82,7 @@ resource limits appropriate for the instance count and workload.
 
 ## Authenticate and renew
 
-The CLI sends an empty `POST /session` to Siev and saves the returned token
+The CLI sends an empty `POST /session` to Inlet and saves the returned token
 pair privately. A typical response looks like this.
 
 ```json
@@ -90,15 +90,15 @@ pair privately. A typical response looks like this.
   "access_token": "access_…",
   "refresh_token": "refresh_…",
   "expires_in": 300,
-  "login_url": "https://siev.example/login?request=login_…"
+  "login_url": "https://inlet.example/login?request=login_…"
 }
 ```
 
 Open `login_url` in the user's browser or print it for the user to open on
 another device. Treat the link as private. It contains neither bearer token.
 Only approve links from your own terminal. The confirmation page redirects
-to the configured provider, which redirects the browser back to Siev.
-The browser must accept cookies. Siev checks the state and browser cookie,
+to the configured provider, which redirects the browser back to Inlet.
+The browser must accept cookies. Inlet checks the state and browser cookie,
 exchanges the code using PKCE, validates the ID token signature, issuer,
 audience, nonce and lifetime, and checks that UserInfo identifies the same
 subject. It stores the provider access and refresh tokens encrypted and
@@ -106,11 +106,11 @@ authorizes the existing session. The CLI keeps the original token pair.
 
 | Request | Input | Result |
 | --- | --- | --- |
-| `POST /session` | Empty | Pending Siev token pair and login URL |
-| `GET /session` | Siev access token as Bearer | 202 while pending, 200 with `{"sub":"…"}` once identified |
-| `POST /refresh` | Current Siev refresh token as Bearer | Replacement pair |
-| `DELETE /session` | Current Siev access or refresh token as Bearer | 204, invalidates the pair or cancels login |
-| `DELETE /authlets` | Delegated token as Bearer | 204, revokes that token |
+| `POST /session` | Empty | Pending Inlet token pair and login URL |
+| `GET /session` | Inlet access token as Bearer | 202 while pending, 200 with `{"sub":"…"}` once identified |
+| `POST /refresh` | Current Inlet refresh token as Bearer | Replacement pair |
+| `DELETE /session` | Current Inlet access or refresh token as Bearer | 204, invalidates the pair or cancels login |
+| `DELETE /weirs` | Delegated token as Bearer | 204, revokes that token |
 
 A pending session cannot access services, delegate or refresh. The access
 lifetime in `expires_in` seconds starts at creation. Complete login before
@@ -124,31 +124,31 @@ including its streams. Replaying a spent refresh token revokes the entire
 client session. After losing a refresh response, sign in again. Other
 client sessions and delegated tokens have independent lifetimes.
 
-The root authlet gets the provider subject in the environment supplied with
+The root weir gets the provider subject in the environment supplied with
 each event. The namespace example grants every signed-in user all Pasiv
 operations within `user-<sub>`. Reserve this prefix for the provider. The
 proxy example as a root grants full socket access.
 
 ## Use a token
 
-Set `SIEV_TOKEN` to a Siev access or delegated token in a private shell.
+Set `INLET_TOKEN` to an Inlet access or delegated token in a private shell.
 
 ```sh
-export SIEV_URL=https://siev.example
+export INLET_URL=https://inlet.example
 dir=$(mktemp -d)
-target/debug/siev bridge "$SIEV_URL" "$dir/pasiv.sock"
+target/debug/inlet bridge "$INLET_URL" "$dir/pasiv.sock"
 ```
 
 Point an existing Pasiv client at this socket. Use a fresh path in a
 private directory. The bridge opens one authenticated `GET /stream` with
 `Upgrade: pasiv/1` per connection. After HTTP 101, both directions carry raw
-Pasiv CBOR sequences. Each item passes through the authlet, including
+Pasiv CBOR sequences. Each item passes through the weir, including
 follow-up input and each upstream response. For one request and one
 response, send a single CBOR item to `POST /call`.
 
-## Register an authlet
+## Register a weir
 
-Post a CBOR `siev_authlet::RegisterAuthlet` to `/authlets`. The body contains
+Post a CBOR `inlet_weir::RegisterWeir` to `/weirs`. The body contains
 the Wasm byte string, an ordered array of 1–128 upstream bearer tokens,
 the session size in bytes and an optional `configuration` value. Supply
 configuration directly as CBOR (up to 256 KiB encoded). It defaults to
@@ -156,15 +156,15 @@ configuration directly as CBOR (up to 256 KiB encoded). It defaults to
 with Python's `cbor2` installed, this issues a count-only token.
 
 ```sh
-child=$(python3 - <<'PYTHON' | curl -fsS -H 'Content-Type: application/cbor' --data-binary @- "$SIEV_URL/authlets" | jq -er .token
+child=$(python3 - <<'PYTHON' | curl -fsS -H 'Content-Type: application/cbor' --data-binary @- "$INLET_URL/weirs" | jq -er .token
 import cbor2, os, pathlib, sys
 wasm = pathlib.Path("target/wasm32-unknown-unknown/release/examples/count.wasm")
-cbor2.dump(dict(wasm=wasm.read_bytes(), upstreams=[os.environ["SIEV_TOKEN"]],
+cbor2.dump(dict(wasm=wasm.read_bytes(), upstreams=[os.environ["INLET_TOKEN"]],
                 session_size=65536, configuration="default"), sys.stdout.buffer)
 PYTHON
 )
 printf '\366' | curl -fsS -H "Authorization: Bearer $child" \
-  --data-binary @- "$SIEV_URL/call" | od -tx1
+  --data-binary @- "$INLET_URL/call" | od -tx1
 ```
 
 The JSON result contains `token`. A delegation survives restart, client
@@ -174,7 +174,7 @@ Only the configured root can reach Pasiv directly, through slot zero.
 Changing the configured root policy affects all grants on restart.
 
 Revocation closes operations using that token. Revoke each descendant
-separately to remove its access. Siev reclaims a policy once no live
+separately to remove its access. Inlet reclaims a policy once no live
 grant needs it. At `max_instances` stored policies, issuance returns 503.
 Registrations with byte-for-byte identical Wasm share one stored assembly
 and runtime. Each registration still counts toward `max_instances` and
@@ -182,17 +182,17 @@ keeps its own configuration and upstreams. All connections use the largest
 session size requested for that assembly until its last grant is reclaimed.
 Open connections grow on their next invocation. The host zeroes the extra
 bytes and the SDK extends the async heap in place.
-Siev recompiles each assembly once on startup. Connections and their
+Inlet recompiles each assembly once on startup. Connections and their
 session memory are transient.
 
 ## Write a policy
 
 Create a Rust library with `crate-type = ["cdylib"]` and a path dependency
-on `siev-authlet` in `authlet/`. Build for `wasm32-unknown-unknown` in release
+on `inlet-weir` in `weir/`. Build for `wasm32-unknown-unknown` in release
 mode without imports or a start function.
 
 ```rust
-use siev_authlet::{Bytes, Session, UpstreamResponse};
+use inlet_weir::{Bytes, Session, UpstreamResponse};
 
 async fn handle(session: &Session, input: Bytes) {
     if session.env().user.is_none() {
@@ -205,7 +205,7 @@ async fn handle(session: &Session, input: Bytes) {
     }
 }
 
-siev_authlet::export!(handle);
+inlet_weir::export!(handle);
 ```
 
 The SDK calls `handle` once per client connection with the first request.
@@ -218,28 +218,28 @@ each event. `session.env()` returns an owned copy for the current invocation.
 You can modify that copy locally. Call it again after an await to see any
 updates from the host. A saved copy retains the values it had when read.
 
-Read `session.env().configuration` as a `siev_authlet::Value`. The count
+Read `session.env().configuration` as a `inlet_weir::Value`. The count
 example accepts a text namespace. The root receives `Value::Null`, and
 delegations never inherit their upstreams’ configuration.
 
 The environment contains a user only when all roots have the same
 subject. Read `user.sub` directly or decode `user.claims` with
-`siev_authlet::from_slice` to access the CBOR UserInfo response.
+`inlet_weir::from_slice` to access the CBOR UserInfo response.
 All grants for a subject use the latest verified identity record. A
-subsequent login for that subject replaces its provider grant. Authlets
+subsequent login for that subject replaces its provider grant. Weirs
 can read all claims, so expose only claims suitable for token holders.
 
-Siev checks each underlying identity on demand, including on stream events.
-After the claims TTL Siev fetches UserInfo again. It reuses the provider
+Inlet checks each underlying identity on demand, including on stream events.
+After the claims TTL Inlet fetches UserInfo again. It reuses the provider
 access token while its known lifetime allows. On expiry, unknown lifetime
-or a 401, Siev refreshes the grant before fetching UserInfo. A shorter
+or a 401, Inlet refreshes the grant before fetching UserInfo. A shorter
 access token lifetime also shortens the claims TTL.
 Concurrent requests for one subject share the refresh. Group freshness
 depends on provider behavior and claim mappings. A policy requiring group
 membership should deny missing or malformed groups and check the current
 environment before each privileged action.
 
-Siev denies access while fresh claims are unavailable. A transient failure
+Inlet denies access while fresh claims are unavailable. A transient failure
 can be retried. After a permanent failure such as `invalid_grant` or a
 subject mismatch, client sessions are invalidated and delegated grants
 remain blocked until a new login for that subject.
@@ -254,17 +254,17 @@ in arrival order. Dropping a connection discards its buffered replies and
 ignores later replies for that ID. To relay in both directions, wait on
 both receives with `futures_util::future::select`. Upstream responses carry
 data, end or error. See the proxy, namespace, count and combine
-examples in `authlet/examples/`.
+examples in `weir/examples/`.
 
-For explicit state machines use `siev_authlet::export!(sync call)` with
+For explicit state machines use `inlet_weir::export!(sync call)` with
 `fn call(env: Env, state: &mut [u8], event: Event<&[u8]>) -> Vec<Action>`.
 The state starts zeroed. Borrowed input lasts for one invocation. Actions
 run in order. An empty list waits for another event.
 
 ## Memory and limits
 
-The host calls `siev_init` with the initial session size as a Wasm i32,
-then snapshots the loaded sandbox. Before each `siev` invocation it restores
+The host calls `inlet_init` with the initial session size as a Wasm i32,
+then snapshots the loaded sandbox. Before each `inlet` invocation it restores
 that snapshot. Hyperlight passes three byte buffers in order, each at a
 fixed address in Wasm memory. They hold the current session image, the CBOR
 environment and the CBOR event. Only the active lengths cross the sandbox

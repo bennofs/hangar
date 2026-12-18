@@ -20,7 +20,7 @@ pub type RequestId = u32;
 pub type Upstream = u32;
 
 #[derive(Serialize, Deserialize)]
-pub struct RegisterAuthlet {
+pub struct RegisterWeir {
     #[serde(with = "serde_bytes")]
     pub wasm: Bytes,
     /// CBOR value supplied to this registration on every invocation.
@@ -221,7 +221,7 @@ macro_rules! export {
     (@init $async:literal) => {
         #[cfg(target_arch = "wasm32")]
         #[unsafe(no_mangle)]
-        unsafe extern "C" fn siev_init(size: u32) -> i32 {
+        unsafe extern "C" fn inlet_init(size: u32) -> i32 {
             unsafe { $crate::guest::init(size, $async) }
         }
     };
@@ -229,7 +229,7 @@ macro_rules! export {
         $crate::export!(@init false);
         #[cfg(target_arch = "wasm32")]
         #[unsafe(no_mangle)]
-        unsafe extern "C" fn siev(ptr: *mut u8, env: *const u8, event: *const u8) -> *const u8 {
+        unsafe extern "C" fn inlet(ptr: *mut u8, env: *const u8, event: *const u8) -> *const u8 {
             unsafe { $crate::guest::run_sync(ptr, env, event, $call) }
         }
     };
@@ -237,7 +237,7 @@ macro_rules! export {
         $crate::export!(@init true);
         #[cfg(target_arch = "wasm32")]
         #[unsafe(no_mangle)]
-        unsafe extern "C" fn siev(ptr: *mut u8, env: *const u8, event: *const u8) -> *const u8 {
+        unsafe extern "C" fn inlet(ptr: *mut u8, env: *const u8, event: *const u8) -> *const u8 {
             unsafe { $crate::guest::run(ptr, env, event, $call) }
         }
     };

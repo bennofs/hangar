@@ -17,10 +17,10 @@ use axum::{
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use hyper_util::rt::TokioIo;
+use inlet_weir::RegisterWeir;
 use policy::{Env, Instance, LIMIT, Module};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use siev_authlet::RegisterAuthlet;
 use std::{
     env, fs, net::SocketAddr, os::unix::fs::PermissionsExt, path::PathBuf, sync::Arc,
     time::Duration,
@@ -37,7 +37,7 @@ struct Config {
     listen: SocketAddr,
     public_url: String,
     pasiv: PathBuf,
-    authlet: PathBuf,
+    weir: PathBuf,
     session_size: usize,
     oidc: oauth::Config,
     database: PathBuf,
@@ -49,7 +49,7 @@ struct Config {
 }
 
 const MAX_CONFIGURATION: usize = 256 << 10;
-const PREFIX: &str = "siev_";
+const PREFIX: &str = "inlet_";
 
 struct Server {
     config: Config,
@@ -274,7 +274,7 @@ async fn logout(State(app): State<App>, headers: HeaderMap) -> Http<Status> {
 }
 
 async fn delegate(State(app): State<App>, body: Bytes) -> Http<impl IntoResponse> {
-    let mut registration: RegisterAuthlet =
+    let mut registration: RegisterWeir =
         serde_cbor::from_slice(&body).map_err(|_| Status::BAD_REQUEST)?;
     let size = registration.session_size as usize;
     if !(1..=128).contains(&registration.upstreams.len())
@@ -393,7 +393,7 @@ fn router(app: App) -> Router {
         .route("/callback", get(login::callback))
         .route("/refresh", post(refresh))
         .route(
-            "/authlets",
+            "/weirs",
             post(delegate)
                 .delete(revoke)
                 .layer(DefaultBodyLimit::max(LIMIT + MAX_CONFIGURATION + 16384)),
@@ -425,7 +425,7 @@ fn client() -> Result<reqwest::Client> {
 
 async fn serve(path: &str) -> Result<()> {
     let config: Config = serde_json::from_slice(&fs::read(path)?)?;
-    let root = policy::compile(&fs::read(&config.authlet)?)?;
+    let root = policy::compile(&fs::read(&config.weir)?)?;
     let listener = TcpListener::bind(config.listen).await?;
     let app = Server::open(config, root).await?;
     axum::serve(listener, router(app)).await?;
@@ -434,7 +434,7 @@ async fn serve(path: &str) -> Result<()> {
 
 async fn bridge(url: &str, path: &str) -> Result<()> {
     oauth::validate_url(url)?;
-    let token = env::var("SIEV_TOKEN")?;
+    let token = env::var("INLET_TOKEN")?;
     let directory = std::path::Path::new(path)
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -486,6 +486,6 @@ async fn main() -> Result<()> {
     match args.as_slice() {
         [cmd, path] if cmd == "serve" => serve(path).await,
         [cmd, url, path] if cmd == "bridge" => bridge(url, path).await,
-        _ => anyhow::bail!("usage: siev serve CONFIG | siev bridge URL SOCKET"),
+        _ => anyhow::bail!("usage: inlet serve CONFIG | inlet bridge URL SOCKET"),
     }
 }

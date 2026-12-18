@@ -1,4 +1,4 @@
-use siev_authlet::{Bytes, Session, UpstreamResponse, Value, from_slice, request, to_vec};
+use inlet_weir::{Bytes, Session, UpstreamResponse, Value, from_slice, request, to_vec};
 
 pub async fn handle(session: &Session, _: Bytes) {
     let connection = session.open(0);
@@ -16,4 +16,4 @@ pub async fn handle(session: &Session, _: Bytes) {
     }
 }
 
-siev_authlet::export!(handle);
+inlet_weir::export!(handle);

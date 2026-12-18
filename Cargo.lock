@@ -1888,6 +1888,44 @@ dependencies = [
 ]
 
 [[package]]
+name = "inlet"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "base64 0.22.1",
+ "hyper",
+ "hyper-util",
+ "hyperlight-wasm",
+ "inlet-weir",
+ "jsonwebtoken",
+ "rand 0.9.5",
+ "reqwest",
+ "ring",
+ "rusqlite",
+ "serde",
+ "serde_bytes",
+ "serde_cbor",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "wasmparser 0.236.1",
+ "wasmtime",
+]
+
+[[package]]
+name = "inlet-weir"
+version = "0.1.0"
+dependencies = [
+ "futures-util",
+ "serde",
+ "serde_bytes",
+ "serde_cbor",
+ "talc",
+]
+
+[[package]]
 name = "ipnet"
 version = "2.12.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3204,44 +3242,6 @@ name = "shlex"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
-
-[[package]]
-name = "siev"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "axum",
- "base64 0.22.1",
- "hyper",
- "hyper-util",
- "hyperlight-wasm",
- "jsonwebtoken",
- "rand 0.9.5",
- "reqwest",
- "ring",
- "rusqlite",
- "serde",
- "serde_bytes",
- "serde_cbor",
- "serde_json",
- "sha2 0.10.9",
- "siev-authlet",
- "tempfile",
- "tokio",
- "wasmparser 0.236.1",
- "wasmtime",
-]
-
-[[package]]
-name = "siev-authlet"
-version = "0.1.0"
-dependencies = [
- "futures-util",
- "serde",
- "serde_bytes",
- "serde_cbor",
- "talc",
-]
 
 [[package]]
 name = "signal-hook-registry"

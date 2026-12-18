@@ -1,5 +1,5 @@
 use futures_util::future::{Either, select};
-use siev_authlet::{Bytes, Session, UpstreamResponse};
+use inlet_weir::{Bytes, Session, UpstreamResponse};
 use std::pin::pin;
 
 // Both examples relay a single operation through slot zero.

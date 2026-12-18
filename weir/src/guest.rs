@@ -145,7 +145,7 @@ pub unsafe fn run<F: Future<Output = ()> + 'static>(
         }
         let session = &(*state).session;
         // Decode the environment in scratch memory. Only explicit copies
-        // made by the authlet may survive this invocation.
+        // made by the weir may survive this invocation.
         session
             .env
             .replace(from_slice(slice::from_raw_parts(env, ENV_LEN)).unwrap());

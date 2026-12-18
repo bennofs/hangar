@@ -1,4 +1,4 @@
-use siev_authlet::{Bytes, Session, UpstreamResponse::Data, to_vec};
+use inlet_weir::{Bytes, Session, UpstreamResponse::Data, to_vec};
 
 // Send the same item to both slots, then return their first replies in
 // slot order together with the original input and common subject.
@@ -15,4 +15,4 @@ pub async fn handle(session: &Session, input: Bytes) {
     }
 }
 
-siev_authlet::export!(handle);
+inlet_weir::export!(handle);

@@ -1,6 +1,6 @@
 mod relay;
 
-use siev_authlet::{Bytes, Session, Value, from_slice, to_vec};
+use inlet_weir::{Bytes, Session, Value, from_slice, to_vec};
 
 pub async fn handle(session: &Session, input: Bytes) {
     let Some(user) = session.env().user else {
@@ -17,4 +17,4 @@ pub async fn handle(session: &Session, input: Bytes) {
     relay::run(session, to_vec(&fields).unwrap()).await;
 }
 
-siev_authlet::export!(handle);
+inlet_weir::export!(handle);

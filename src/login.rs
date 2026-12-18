@@ -1,5 +1,5 @@
 //! Browser authorization upgrades an existing CLI session. Neither the browser
-//! nor the identity provider receives a Siev bearer token.
+//! nor the identity provider receives an Inlet bearer token.
 use super::{App, Http, Pair, Status, bearer, digest, secret};
 use axum::{
     Json,
@@ -45,7 +45,7 @@ pub async fn confirm(Query(_): Query<Link>) -> impl IntoResponse {
         ],
         Html(
             r#"<!doctype html><meta name="viewport" content="width=device-width">
-<title>Authorize Siev CLI</title><h1>Authorize Siev CLI</h1>
+<title>Authorize Inlet CLI</title><h1>Authorize Inlet CLI</h1>
 <p>Continue only if you started this sign-in in your own terminal.
 If someone sent you this link, close this page. Signing in gives their CLI access to your account.</p>
 <form method="post"><button>Continue to sign in</button></form>"#,
@@ -68,7 +68,7 @@ fn cookie_name(origin: &str, state: &str) -> String {
     } else {
         ""
     };
-    format!("{prefix}siev-{state}")
+    format!("{prefix}inlet-{state}")
 }
 
 pub async fn authorize(
@@ -181,7 +181,7 @@ pub async fn callback(
     };
     let clear = format!("{name}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{secure}");
     let (status, message) = match result {
-        Ok(()) => (Status::OK, "Siev CLI authorized. You can close this tab."),
+        Ok(()) => (Status::OK, "Inlet CLI authorized. You can close this tab."),
         Err(status) => (
             status,
             "Sign-in failed. Start a new session in your terminal.",

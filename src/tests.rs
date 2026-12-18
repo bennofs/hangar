@@ -1,7 +1,7 @@
 use super::*;
 use axum::Form;
+use inlet_weir::{Action, Event, UpstreamResponse, request};
 use serde_json::{Value, json};
-use siev_authlet::{Action, Event, UpstreamResponse, request};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::{collections::HashMap, sync::RwLock};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -31,8 +31,8 @@ fn login_env(value: Value) -> Env {
 
 fn claims(env: &Env) -> Result<Value> {
     let wire = serde_cbor::to_vec(env)?;
-    let env: siev_authlet::Env = serde_cbor::from_slice(&wire)?;
-    Ok(siev_authlet::from_slice(&env.user.unwrap().claims)?)
+    let env: inlet_weir::Env = serde_cbor::from_slice(&wire)?;
+    Ok(inlet_weir::from_slice(&env.user.unwrap().claims)?)
 }
 
 struct Provider {
@@ -181,8 +181,8 @@ async fn fixture() -> Result<(Config, Arc<Provider>, tempfile::TempDir)> {
     fs::write(&key, rand::random::<[u8; 32]>())?;
     fs::set_permissions(&key, fs::Permissions::from_mode(0o600))?;
     let config = serde_json::from_value(json!({
-        "listen":"127.0.0.1:0","public_url":"https://siev.test","pasiv":dir.path().join("pasiv.sock"),"authlet":"unused",
-        "database":dir.path().join("siev.db"), "key_file":key, "claims_ttl_seconds":60,
+        "listen":"127.0.0.1:0","public_url":"https://inlet.test","pasiv":dir.path().join("pasiv.sock"),"weir":"unused",
+        "database":dir.path().join("inlet.db"), "key_file":key, "claims_ttl_seconds":60,
         "access_ttl_seconds":300, "refresh_ttl_seconds":3600,
         "session_size":65536,"max_instances":8,
         "oidc":{"issuer":url,"client_id":"test","client_secret":"secret","scopes":["openid","offline_access"]}
@@ -218,7 +218,7 @@ async fn cancelled_login_cannot_save_a_grant() -> Result<()> {
     let (sub, credentials) = oidc
         .login(
             &client,
-            "https://siev.test/callback",
+            "https://inlet.test/callback",
             "test-code",
             &secret(""),
             60,
@@ -247,7 +247,7 @@ async fn bearer_validation_and_refresh() -> Result<()> {
     let login = || {
         oidc.login(
             &client,
-            "https://siev.test/callback",
+            "https://inlet.test/callback",
             "test-code",
             &verifier,
             60,
@@ -305,20 +305,20 @@ async fn bearer_validation_and_refresh() -> Result<()> {
 
 #[test]
 fn configuration_is_a_local_cbor_value() -> Result<()> {
-    use siev_authlet::Value::{Bytes, Integer, Map, Null};
+    use inlet_weir::Value::{Bytes, Integer, Map, Null};
     let configuration = Map([(Integer(7), Bytes(vec![0, 255]))].into());
-    let registration = RegisterAuthlet {
+    let registration = RegisterWeir {
         wasm: vec![],
         upstreams: vec![],
         session_size: 1,
         configuration: configuration.clone(),
     };
-    let decoded: RegisterAuthlet = serde_cbor::from_slice(&serde_cbor::to_vec(&registration)?)?;
+    let decoded: RegisterWeir = serde_cbor::from_slice(&serde_cbor::to_vec(&registration)?)?;
     let env = Env {
         user: None,
         configuration: Some(decoded.configuration),
     };
-    let guest = |env: &Env| -> Result<siev_authlet::Env> {
+    let guest = |env: &Env| -> Result<inlet_weir::Env> {
         Ok(serde_cbor::from_slice(&serde_cbor::to_vec(env)?)?)
     };
     assert_eq!(guest(&env)?.configuration, configuration);
@@ -495,11 +495,11 @@ async fn delegation() -> Result<()> {
     );
     let register = |name: &str, upstreams: Vec<String>, session_size| {
         app.client
-            .post(format!("{url}/authlets"))
+            .post(format!("{url}/weirs"))
             .body(
-                serde_cbor::to_vec(&RegisterAuthlet {
+                serde_cbor::to_vec(&RegisterWeir {
                     wasm: example(name).unwrap(),
-                    configuration: siev_authlet::Value::Null,
+                    configuration: inlet_weir::Value::Null,
                     upstreams,
                     session_size,
                 })
@@ -632,7 +632,7 @@ async fn delegation() -> Result<()> {
     let access = app.authenticate(&count).await.unwrap();
     assert_eq!(
         app.client
-            .delete(format!("{url}/authlets"))
+            .delete(format!("{url}/weirs"))
             .bearer_auth(&count)
             .send()
             .await?
@@ -795,10 +795,10 @@ async fn persisted_delegation() -> Result<()> {
         app: &App,
         name: &str,
         upstreams: Vec<String>,
-        configuration: siev_authlet::Value,
+        configuration: inlet_weir::Value,
         session_size: u32,
     ) -> Result<String> {
-        let registration = RegisterAuthlet {
+        let registration = RegisterWeir {
             wasm: example(name)?,
             configuration,
             upstreams,
@@ -827,7 +827,7 @@ async fn persisted_delegation() -> Result<()> {
             .provider
             .login(
                 &app.client,
-                "https://siev.test/callback",
+                "https://inlet.test/callback",
                 "test-code",
                 &secret(""),
                 60,
@@ -842,7 +842,7 @@ async fn persisted_delegation() -> Result<()> {
     };
     let pair = login(app.clone()).await;
     let root = pair.access_token;
-    use siev_authlet::Value::{Null, Text};
+    use inlet_weir::Value::{Null, Text};
     let count = issue(
         &app,
         "count",
@@ -992,8 +992,7 @@ async fn persisted_delegation() -> Result<()> {
         0
     );
     assert_eq!(
-        db.query_row("SELECT count(*) FROM authlets", [], |row| row
-            .get::<_, i64>(0))?,
+        db.query_row("SELECT count(*) FROM weirs", [], |row| row.get::<_, i64>(0))?,
         0
     );
     Ok(())

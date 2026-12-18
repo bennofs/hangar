@@ -1,7 +1,7 @@
 use crate::policy::{Instance, LIMIT};
 use anyhow::{Result, ensure};
+use inlet_weir::{Action, Event, RequestId, UpstreamResponse as Response};
 use serde::{Deserialize, de::IgnoredAny};
-use siev_authlet::{Action, Event, RequestId, UpstreamResponse as Response};
 use std::{
     collections::HashMap,
     future::Future,
@@ -114,7 +114,7 @@ impl Operation {
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
             .map_err(|_| anyhow::anyhow!("operation budget exceeded"))?;
         // Registration requires at least one parent. Only the configured
-        // root authlet can reach the Pasiv socket.
+        // root weir can reach the Pasiv socket.
         let parent = if node.upstreams.is_empty() {
             ensure!(upstream == 0);
             None

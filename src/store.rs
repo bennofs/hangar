@@ -1,4 +1,4 @@
-//! SQLite stores original WASM, ordered policy edges and hashed Siev
+//! SQLite stores original WASM, ordered policy edges and hashed Inlet
 //! credentials. Provider secrets and claims are encrypted once per subject.
 use super::{Config, Env, Http, Instance, Status, digest, oauth, policy};
 use anyhow::{Context, Result, ensure};
@@ -372,10 +372,7 @@ impl Store {
     }
 
     pub async fn restore(&mut self, root: &Arc<Instance>, limit: usize) -> Result<()> {
-        ensure!(
-            self.count()? <= limit,
-            "stored authlets exceed max_instances"
-        );
+        ensure!(self.count()? <= limit, "stored weirs exceed max_instances");
         let mut modules = HashMap::new();
         let mut query = self
             .db
@@ -394,7 +391,7 @@ impl Store {
         // IDs are topological: a grant can reference only earlier grants.
         let mut query = self
             .db
-            .prepare("SELECT id,token_hash,module,configuration FROM authlets ORDER BY id")?;
+            .prepare("SELECT id,token_hash,module,configuration FROM weirs ORDER BY id")?;
         let mut slots = self
             .db
             .prepare("SELECT parent,subject FROM slots WHERE child=? ORDER BY slot")?;
@@ -450,9 +447,8 @@ impl Store {
     fn count(&self) -> Result<usize> {
         Ok(self
             .db
-            .query_row("SELECT count(*) FROM authlets", [], |row| {
-                row.get::<_, u32>(0)
-            })? as usize)
+            .query_row("SELECT count(*) FROM weirs", [], |row| row.get::<_, u32>(0))?
+            as usize)
     }
 
     pub fn lookup(&self, hash: Hash) -> Http<Access> {
@@ -474,7 +470,7 @@ impl Store {
     pub fn insert(
         &mut self,
         hash: Hash,
-        registration: siev_authlet::RegisterAuthlet,
+        registration: inlet_weir::RegisterWeir,
         runtime: Arc<policy::Runtime>,
         parents: &[Access],
         limit: usize,
@@ -487,7 +483,7 @@ impl Store {
             return Ok(Status::SERVICE_UNAVAILABLE);
         }
         let tx = self.db.transaction()?;
-        let siev_authlet::RegisterAuthlet {
+        let inlet_weir::RegisterWeir {
             wasm,
             configuration,
             session_size,
@@ -508,7 +504,7 @@ impl Store {
             tx.last_insert_rowid()
         };
         tx.execute(
-            "INSERT INTO authlets(token_hash,module,configuration) VALUES (?,?,?)",
+            "INSERT INTO weirs(token_hash,module,configuration) VALUES (?,?,?)",
             params![hash, module, serde_cbor::to_vec(&configuration)?],
         )?;
         let id = tx.last_insert_rowid();
@@ -546,7 +542,7 @@ impl Store {
     pub fn revoke(&mut self, hash: Hash) -> Result<Status> {
         let tx = self.db.transaction()?;
         if tx.execute(
-            "UPDATE authlets SET token_hash=NULL WHERE token_hash=?",
+            "UPDATE weirs SET token_hash=NULL WHERE token_hash=?",
             [hash],
         )? == 0
         {
@@ -555,14 +551,12 @@ impl Store {
         // Keep all policies reachable from a live token, including revoked parents.
         tx.execute_batch(
             "WITH RECURSIVE live(id) AS (
-            SELECT id FROM authlets WHERE token_hash IS NOT NULL
+            SELECT id FROM weirs WHERE token_hash IS NOT NULL
             UNION SELECT parent FROM slots JOIN live ON child=live.id WHERE parent IS NOT NULL
-        ) DELETE FROM authlets WHERE id NOT IN (SELECT id FROM live);",
+        ) DELETE FROM weirs WHERE id NOT IN (SELECT id FROM live);",
         )?;
         let removed = tx
-            .prepare(
-                "DELETE FROM modules WHERE id NOT IN (SELECT module FROM authlets) RETURNING id",
-            )?
+            .prepare("DELETE FROM modules WHERE id NOT IN (SELECT module FROM weirs) RETURNING id")?
             .query_map([], |row| row.get::<_, i64>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         tx.commit()?;

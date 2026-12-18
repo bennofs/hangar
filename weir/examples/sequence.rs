@@ -1,4 +1,4 @@
-use siev_authlet::{Action, Env, Event, to_vec};
+use inlet_weir::{Action, Env, Event, to_vec};
 
 // Number the first 255 client items using a one-byte session.
 pub fn call(_: Env, state: &mut [u8], event: Event<&[u8]>) -> Vec<Action> {
@@ -19,4 +19,4 @@ pub fn call(_: Env, state: &mut [u8], event: Event<&[u8]>) -> Vec<Action> {
     )]
 }
 
-siev_authlet::export!(sync call);
+inlet_weir::export!(sync call);

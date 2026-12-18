@@ -23,16 +23,16 @@ CREATE TABLE IF NOT EXISTS modules (
     wasm BLOB NOT NULL,
     session_size INTEGER NOT NULL
 );
-CREATE TABLE IF NOT EXISTS authlets (
+CREATE TABLE IF NOT EXISTS weirs (
     id INTEGER PRIMARY KEY,
     token_hash BLOB UNIQUE,
     module INTEGER NOT NULL REFERENCES modules,
     configuration BLOB NOT NULL
 );
 CREATE TABLE IF NOT EXISTS slots (
-    child INTEGER NOT NULL REFERENCES authlets ON DELETE CASCADE,
+    child INTEGER NOT NULL REFERENCES weirs ON DELETE CASCADE,
     slot INTEGER NOT NULL,
-    parent INTEGER REFERENCES authlets,
+    parent INTEGER REFERENCES weirs,
     subject TEXT REFERENCES subjects,
     PRIMARY KEY(child,slot),
     CHECK ((parent IS NULL) != (subject IS NULL)),

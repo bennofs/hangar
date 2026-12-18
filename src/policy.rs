@@ -1,7 +1,7 @@
 use anyhow::{Result, bail, ensure};
 use hyperlight_wasm::{LoadedWasmSandbox, SandboxBuilder, Snapshot};
+use inlet_weir::{Action, Event, MAX_ACTIONS, MAX_ENV, MAX_EVENT};
 use serde::Serialize;
-use siev_authlet::{Action, Event, MAX_ACTIONS, MAX_ENV, MAX_EVENT};
 use std::{
     sync::{
         Arc,
@@ -35,7 +35,7 @@ pub fn compile(wasm: &[u8]) -> Result<Module> {
     Ok(Arc::new(bytes))
 }
 
-pub use siev_authlet::MAX_SESSION;
+pub use inlet_weir::MAX_SESSION;
 
 pub struct User {
     pub sub: String,
@@ -163,9 +163,9 @@ impl Runtime {
                 .load_runtime()?
                 .load_module_from_buffer(&module)?;
             let ok: i32 = timed(&mut guest, |g| {
-                g.call_guest_function("siev_init", (size as u32,))
+                g.call_guest_function("inlet_init", (size as u32,))
             })?;
-            ensure!(ok == 1, "invalid authlet configuration");
+            ensure!(ok == 1, "invalid weir configuration");
             let baseline = guest.snapshot()?;
             anyhow::Ok(Sandbox { guest, baseline })
         })
@@ -247,7 +247,7 @@ impl Connection {
             // Restore even after a trap or cancellation of the previous caller.
             guest.restore(baseline.clone())?;
             let mut output: Vec<u8> = timed(guest, |g| {
-                g.call_guest_function("siev", (input, env, event))
+                g.call_guest_function("inlet", (input, env, event))
             })?;
             ensure!((size..=size + MAX_ACTIONS).contains(&output.len()));
             let actions: Vec<Action> = serde_cbor::from_slice(&output[size..])?;
