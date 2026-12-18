@@ -327,7 +327,11 @@ impl Pod {
         *self = next;
         Ok(index.map_or_else(|| self.resource(), |i| self.vms[i].resource()))
     }
-    fn handle(&mut self, r: PodRequest) -> Result<Value> {
+    fn handle(
+        &mut self,
+        r: PodRequest,
+        export: impl FnOnce(export::Snapshot) -> Result<()>,
+    ) -> Result<Value> {
         use SupervisorOp::*;
         ensure!(
             r.namespace == self.namespace && r.pod == self.id,
@@ -353,6 +357,11 @@ impl Pod {
             }
         };
         match op {
+            Export { vm } => {
+                ensure!(self.state == "stopped", "stop first");
+                export(export::Snapshot::capture(self.vm(&vm)?)?)?;
+                return Ok(Value::Null);
+            }
             Serial { vm } => {
                 return Ok(
                     json!({"data":self.vm(&vm)?.live.log.lock().unwrap().iter().copied().collect::<Vec<_>>()}),
@@ -488,6 +497,7 @@ pub fn serve(id: &str) -> Result<()> {
     let listener = bind(&path)?;
     // Defer the stop reply while continuing to accept a client-directed kill.
     let mut stopping = None;
+    let mut exports: Vec<thread::JoinHandle<()>> = Vec::new();
     loop {
         let mut fd = [tunnel::readable(&listener)];
         if tunnel::poll(&mut fd, Some(Duration::from_millis(300)))? != 0 {
@@ -499,7 +509,19 @@ pub fn serve(id: &str) -> Result<()> {
             };
             let adding = matches!(r.command, PodCommand::Add(_));
             let stop = matches!(r.command, PodCommand::Control(SupervisorOp::Stop { .. }));
-            let result = p.handle(r);
+            exports.retain(|worker| !worker.is_finished());
+            let mut streaming = false;
+            let result = p.handle(r, |snapshot| {
+                let output = s.try_clone()?;
+                output.set_write_timeout(Some(Duration::from_secs(60)))?;
+                exports.push(thread::Builder::new().spawn(move || {
+                    if let Err(e) = snapshot.stream(&output) {
+                        let _ = reply(&output, Err(e));
+                    }
+                })?);
+                streaming = true;
+                Ok(())
+            });
             if adding && result.is_err() {
                 rollback_vm(&mut db()?, id)?;
             }
@@ -509,11 +531,15 @@ pub fn serve(id: &str) -> Result<()> {
             }
             if stop && result.is_ok() {
                 stopping = Some(s);
-            } else {
+            } else if !streaming {
                 let _ = reply(&s, result);
             }
             if p.state == "deleted" {
                 fs::remove_file(path)?;
+                // Deletion has already replied. Keep anonymous snapshots alive until EOF.
+                for worker in exports {
+                    let _ = worker.join();
+                }
                 return Ok(());
             }
         }

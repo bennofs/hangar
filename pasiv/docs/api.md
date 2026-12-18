@@ -152,6 +152,34 @@ the copied VMs’ new IDs. To freeze a copy, update its pod spec.
 `stopping` until all VMs exit. A client can enforce its own deadline by sending
 `kill` with the pod ID on another connection. Disconnecting leaves shutdown in progress.
 
+## Exporting a stopped VM
+
+Send `{"version":1,"namespace":"example","op":"export","vm":"<VM ID>"}`.
+The pod must be stopped. The supervisor captures the VM resource and anonymous
+reflinks of its files before sending the first item. The pod can then start,
+discard its checkpoint or be deleted while the client reads the export.
+
+Read the following CBOR maps in sequence.
+
+1. `{"type":"begin","vm":<VM resource>}` contains the same object as a VM
+   `get`. Clients can write settings from this object. No `settings.json` is sent.
+2. Each file starts with `{"type":"file","path":<text>,"size":<u64>}`.
+   Create a new sparse file with that logical length.
+3. Zero or more `{"type":"data","offset":<u64>,"data":<byte string>}` maps
+   carry at most 256 KiB each. Write the bytes at the absolute offset.
+   Ranges are ascending and nonoverlapping. Gaps, including trailing holes,
+   read as zeros.
+4. `{"type":"end_file"}` closes the file. Repeat steps 2–4 for each file.
+5. Only `{"type":"done"}` confirms success. Discard incomplete output on
+   `{"error":<text>}`, premature EOF or a malformed sequence.
+
+Paths are relative. Expect `disk` and optional `tpm-state`. Only the active
+checkpoint contributes `checkpoint/disk`, optional `checkpoint/tpm-state`
+and one `checkpoint/state/<filename>` per backend state file. Firecracker
+saves `vm` and `ram`. Cloud Hypervisor saves `memory-ranges` and its other
+snapshot files. File order is unspecified. Reject unexpected paths and
+symlinks when extracting. Treat disk, RAM and TPM contents as sensitive.
+
 ## Updates and watches
 
 A plain `get` returns one value. Set `watch` to true on the same request to

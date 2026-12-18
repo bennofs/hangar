@@ -58,6 +58,20 @@ expectError("get", %*{"kind": "vm", "id": ""})
 expectError("create", %*{"kind": "pod", "spec": {}})
 expectError("create", %*{"kind": "vm", "watch": true, "spec": {}})
 
+echo "export of an empty sparse disk"
+block:
+  let id = createPod()
+  let machine = vm(mainVm(id))
+  let stream = request("export", %*{"vm": machine["vm"]})
+  doAssert stream.receive() == %*{"type": "begin", "vm": machine}
+  let disk = stream.receive()
+  doAssert disk["type"].str == "file" and disk["path"].str == "disk"
+  doAssert disk["size"].getBiggestInt > 0
+  doAssert stream.receive() == %*{"type": "end_file"}
+  doAssert stream.receive() == %*{"type": "done"}
+  stream.close()
+  podOp("delete", id)
+
 echo "namespace metadata, watches, IDs, supervisor access and uplink isolation"
 block:
   let
@@ -74,7 +88,7 @@ block:
     doAssert snapshot["pods"] == newJArray()
     doAssert snapshot["global"] == global
     doAssert api("metrics")["vms"] == %0
-    for op in ["get", "metrics", "kill", "serial", "exec", "attach", "update"]:
+    for op in ["get", "metrics", "kill", "serial", "export", "exec", "attach", "update"]:
       let fields = if op in ["get", "update"]: %*{"kind": "vm", "id": aVm} else: %*{"vm": aVm}
       if op == "exec": fields["args"] = %*["true"]
       if op == "update":
@@ -348,6 +362,7 @@ if existsEnv("PASIV_SNAPSHOTS"):
     expectError("restore", %*{"pod": src})
     expectError("checkpoint", %*{"pod": src})
     podOp("start", src)
+    expectError("export", %*{"vm": primary})
     let plain = podOp("copy", src)
     doAssert not plain["status"]["checkpoint"].bval
     podOp("delete", plain["pod"].str)
@@ -363,7 +378,12 @@ if existsEnv("PASIV_SNAPSHOTS"):
     exec(primary, "test ! -e /tmp/marker")
     destroy(src)
     let copied = mainVm(dst)
+    let stream = request("export", %*{"vm": copied})
+    let begin = stream.receive().check()
+    doAssert begin["type"].str == "begin" and begin["vm"] == vm(copied)
+    # Leave the checkpoint unread while starting the same pod.
     podOp("start", dst)
+    stream.close()
     exec(copied, "test ! -e /tmp/marker && test $(head -c3 /dev/vda) = new")
     podOp("stop", dst)
     for i in 1..2:

@@ -55,6 +55,7 @@ macro_rules! checkpoint {
     };
 }
 mod catalog;
+mod export;
 mod metrics;
 mod network;
 mod runtime;
@@ -160,10 +161,13 @@ enum Slot {
 }
 impl Slot {
     fn dir(self, vm: &Vm) -> PathBuf {
-        vm.dir().join(match self {
+        vm.dir().join(self.name())
+    }
+    fn name(self) -> &'static str {
+        match self {
             Self::A => "checkpoint-a",
             Self::B => "checkpoint-b",
-        })
+        }
     }
 }
 #[derive(Clone, Serialize, Deserialize)]
@@ -305,7 +309,9 @@ impl SupervisorOp {
             | Checkpoint { pod }
             | Discard { pod }
             | Kill(KillTarget::Pod { pod }) => Resource::Pod(pod),
-            Metrics { vm } | Serial { vm } | Kill(KillTarget::Vm { vm }) => Resource::Vm(vm),
+            Export { vm } | Metrics { vm } | Serial { vm } | Kill(KillTarget::Vm { vm }) => {
+                Resource::Vm(vm)
+            }
         }
     }
 }
@@ -339,7 +345,7 @@ struct PodRequest {
     command: PodCommand,
 }
 
-fn submit(p: &Pod, command: PodCommand) -> Result<Value> {
+fn open_command(p: &Pod, command: PodCommand) -> Result<UnixStream> {
     let supervisor = connect(p)?;
     send(
         &supervisor,
@@ -349,7 +355,11 @@ fn submit(p: &Pod, command: PodCommand) -> Result<Value> {
             command,
         },
     )?;
-    recv_limited(&mut BufReader::new(supervisor), 64 << 20)
+    Ok(supervisor)
+}
+
+fn submit(p: &Pod, command: PodCommand) -> Result<Value> {
+    recv_limited(&mut BufReader::new(open_command(p, command)?), 64 << 20)
 }
 
 impl Pod {
@@ -501,7 +511,7 @@ fn connect(p: &Pod) -> Result<UnixStream> {
     result?;
     bail!("supervisor unavailable")
 }
-fn dispatch(s: &UnixStream) -> Result<Value> {
+fn dispatch(s: &UnixStream) -> Result<()> {
     s.set_read_timeout(Some(Duration::from_secs(30)))?;
     let mut input = BufReader::new(s.try_clone()?);
     let r: Request = recv(&mut input)?;
@@ -510,6 +520,18 @@ fn dispatch(s: &UnixStream) -> Result<Value> {
         !r.namespace.trim().is_empty() && r.namespace.len() <= 255,
         "invalid namespace"
     );
+    if let Operation::Supervisor(op @ SupervisorOp::Export { .. }) = r.op {
+        let p = target_pod(&db()?, &r.namespace, op.target())?;
+        let mut source = open_command(&p, PodCommand::Control(op))?;
+        // Forward the sequence verbatim. EOF before done signals an incomplete export.
+        s.set_write_timeout(Some(Duration::from_secs(30)))?;
+        std::io::copy(&mut source, &mut &*s)?;
+        return Ok(());
+    }
+    reply(s, dispatch_regular(s, input, r))
+}
+
+fn dispatch_regular(s: &UnixStream, mut input: BufReader<UnixStream>, r: Request) -> Result<Value> {
     let mut c = db()?;
     let ns = &r.namespace;
     let (vm, msg) = match r.op {
@@ -612,8 +634,9 @@ fn main() -> Result<()> {
     for stream in bind(Path::new("/run/pasiv.sock"))?.incoming() {
         let s = stream?;
         thread::spawn(move || {
-            let result = dispatch(&s);
-            let _ = reply(&s, result);
+            if let Err(e) = dispatch(&s) {
+                let _ = reply(&s, Err(e));
+            }
             let _ = s.shutdown(std::net::Shutdown::Both);
         });
     }
