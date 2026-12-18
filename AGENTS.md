@@ -1,0 +1,3 @@
+- for changes, first pick subprojects(s) that need to be modified
+- use one subagent per subproject, in a worktree created with ./workstart.sh SUBPROJECT WORKTREEE-NAME (worktree name must be unique). Subagent should merge back changes with ./workend.sh SUBPROJECT WORKTREE-NAME once done.
+- 
