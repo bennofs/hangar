@@ -1,4 +1,4 @@
-use anyhow::{Result, bail, ensure};
+use anyhow::{Result, ensure};
 use hyperlight_wasm::{LoadedWasmSandbox, SandboxBuilder, Snapshot};
 use inlet_weir::{Action, Event, MAX_ACTIONS, MAX_ENV, MAX_EVENT};
 use serde::Serialize;
@@ -10,31 +10,11 @@ use std::{
     time::Duration,
 };
 use tokio::{sync::Mutex, task::spawn_blocking};
-use wasmparser::{Parser, Payload};
 
 pub const LIMIT: usize = 4 << 20;
 pub type Module = Arc<Vec<u8>>;
 
-pub fn compile(wasm: &[u8]) -> Result<Module> {
-    ensure!(wasm.len() <= LIMIT && Parser::is_core_wasm(wasm));
-    // No guest code may execute until the interrupt handle is available.
-    for section in Parser::new(0).parse_all(wasm) {
-        match section? {
-            Payload::StartSection { .. } => bail!("start functions unsupported"),
-            Payload::ImportSection(imports) => ensure!(imports.count() == 0),
-            _ => {}
-        }
-    }
-    // Match hyperlight-wasm-aot's LTS target. Never deserialize user-supplied AOT.
-    let mut config = wasmtime::Config::new();
-    config.target(&format!("{}-unknown-hyperlight", std::env::consts::ARCH))?;
-    config.cranelift_opt_level(wasmtime::OptLevel::None);
-    let engine = wasmtime::Engine::new(&config)?;
-    let bytes = engine.precompile_module(wasm)?;
-    ensure!(bytes.len() <= 16 << 20);
-    Ok(Arc::new(bytes))
-}
-
+pub use crate::compiler::compile;
 pub use inlet_weir::MAX_SESSION;
 
 pub struct User {

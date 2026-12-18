@@ -76,9 +76,19 @@ Run `target/debug/inlet serve inlet.json`. The listener speaks HTTP. For remote
 use put it behind HTTPS and forward HTTP/1.1 Upgrade and Connection headers.
 Keep authorization headers, cookies, login and callback query strings, and
 bodies out of logs. Rate-limit session creation at the proxy.
-Limit connections and upload rates at the proxy. The in-process compiler
-handles untrusted bytecode before execution in Hyperlight. Set process
-resource limits appropriate for the instance count and workload.
+Limit connections and upload rates at the proxy. Set service resource limits
+appropriate for the instance count and workload.
+
+Inlet accepts and stores Wasm. Each compilation starts a fresh copy of
+Inlet via `/proc/self/exe`. Before reading the Wasm, the worker closes all
+descriptors except its private memory file and installs a seccomp allowlist.
+It cannot open files, create sockets, launch processes or map executable
+memory. The worker has a 1 GiB address-space limit, 10 CPU seconds and a
+15-second wall-clock deadline. Input is limited to 4 MiB and compiled output
+to 16 MiB. Only Hyperlight loads the compiled code.
+
+The service needs Linux with `memfd_create`, `close_range` and seccomp
+filter support. Compilation fails if the sandbox cannot be installed.
 
 ## Authenticate and renew
 

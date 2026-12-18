@@ -1899,10 +1899,12 @@ dependencies = [
  "hyperlight-wasm",
  "inlet-weir",
  "jsonwebtoken",
+ "libc",
  "rand 0.9.5",
  "reqwest",
  "ring",
  "rusqlite",
+ "seccompiler",
  "serde",
  "serde_bytes",
  "serde_cbor",
@@ -3089,6 +3091,15 @@ dependencies = [
  "hybrid-array",
  "subtle",
  "zeroize",
+]
+
+[[package]]
+name = "seccompiler"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a4ae55de56877481d112a559bbc12667635fdaf5e005712fd4e2b2fa50ffc884"
+dependencies = [
+ "libc",
 ]
 
 [[package]]

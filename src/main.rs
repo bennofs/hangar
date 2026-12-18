@@ -1,3 +1,4 @@
+mod compiler;
 mod login;
 mod oauth;
 mod policy;
@@ -480,8 +481,15 @@ async fn run_bridge(url: String, token: String, socket: UnixListener) -> Result<
     }
 }
 
+fn main() -> Result<()> {
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--compile-weir")) {
+        compiler::worker();
+    }
+    run()
+}
+
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn run() -> Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
     match args.as_slice() {
         [cmd, path] if cmd == "serve" => serve(path).await,

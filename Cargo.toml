@@ -28,6 +28,8 @@ inlet-weir = {path="weir"}
 tokio = {version="1",features=["full"]}
 wasmparser = "0.236"
 wasmtime = {version="=36.0.24",default-features=false,features=["cranelift","runtime","component-model"]}
+libc = "0.2"
+seccompiler = "0.5"
 
 [profile.dev]
 debug = 0
