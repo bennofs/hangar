@@ -842,6 +842,23 @@ async fn persisted_delegation() -> Result<()> {
     };
     let pair = login(app.clone()).await;
     let root = pair.access_token;
+    {
+        let policy = app.authenticate(&root).await.unwrap().instance;
+        let copy = serde_cbor::to_vec(&json!({
+            "version": 1, "op": "copy", "namespace": "foreign", "to_namespace": "other"
+        }))?;
+        let actions = policy
+            .connect()
+            .invoke(&policy.env, Event::Request(copy))
+            .await?;
+        let [Action::Request { data, .. }] = &actions[..] else {
+            anyhow::bail!("expected a single upstream copy request");
+        };
+        assert_eq!(
+            serde_cbor::from_slice::<Value>(data)?,
+            json!({"version": 1, "op": "copy", "namespace": "user-alice"})
+        );
+    }
     use inlet_weir::Value::{Null, Text};
     let count = issue(
         &app,

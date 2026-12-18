@@ -13,6 +13,8 @@ pub async fn handle(session: &Session, input: Bytes) {
     let Ok(Value::Map(mut fields)) = from_slice(&input) else {
         return;
     };
+    // Copy defaults to the enforced source namespace when the destination is omitted.
+    fields.remove(&Value::Text("to_namespace".into()));
     fields.insert(Value::Text("namespace".into()), Value::Text(namespace));
     relay::run(session, to_vec(&fields).unwrap()).await;
 }
