@@ -1,0 +1,191 @@
+//! Browser authorization upgrades an existing CLI session. Neither the browser
+//! nor the identity provider receives an Inlet bearer token.
+use super::{App, Http, Pair, Status, bearer, digest, secret};
+use axum::{
+    Json,
+    extract::{Query, State},
+    http::{HeaderMap, header},
+    response::{Html, IntoResponse, Redirect, Response},
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+pub async fn begin(State(app): State<App>) -> Http<Json<Value>> {
+    let pair = Pair::new(&app.config);
+    let link = secret("login_");
+    let url = format!("{}/login?request={link}", app.config.public_url);
+    app.database(move |store| {
+        store.begin(&pair, digest(&link))?;
+        let mut response = serde_json::to_value(pair)?;
+        response["login_url"] = Value::String(url);
+        Ok(Json(response))
+    })
+    .await
+}
+
+pub async fn identity(State(app): State<App>, headers: HeaderMap) -> Http<Response> {
+    let access = digest(bearer(&headers)?);
+    match app.database(move |store| store.identity(access)).await? {
+        None => Err(Status::UNAUTHORIZED),
+        Some(None) => Ok(Status::ACCEPTED.into_response()),
+        Some(Some(sub)) => Ok(Json(json!({"sub":sub})).into_response()),
+    }
+}
+
+// Require an intentional same-origin click before redirecting, even when the
+// provider already has an SSO session. Link previews cannot consume the login.
+pub async fn confirm(Query(_): Query<Link>) -> impl IntoResponse {
+    (
+        [
+            (
+                header::CONTENT_SECURITY_POLICY,
+                "default-src 'none'; frame-ancestors 'none'; base-uri 'none'",
+            ),
+            (header::REFERRER_POLICY, "same-origin"),
+        ],
+        Html(
+            r#"<!doctype html><meta name="viewport" content="width=device-width">
+<title>Authorize Inlet CLI</title><h1>Authorize Inlet CLI</h1>
+<p>Continue only if you started this sign-in in your own terminal.
+If someone sent you this link, close this page. Signing in gives their CLI access to your account.</p>
+<form method="post"><button>Continue to sign in</button></form>"#,
+        ),
+    )
+}
+
+#[derive(Deserialize)]
+pub struct Link {
+    request: String,
+}
+
+fn binding(state: &str, verifier: &str) -> [u8; 32] {
+    digest(&format!("callback:{state}:{verifier}"))
+}
+
+fn cookie_name(origin: &str, state: &str) -> String {
+    let prefix = if origin.starts_with("https://") {
+        "__Host-"
+    } else {
+        ""
+    };
+    format!("{prefix}inlet-{state}")
+}
+
+pub async fn authorize(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Query(link): Query<Link>,
+) -> Http<Response> {
+    let origin = &app.config.public_url;
+    if !link.request.starts_with("login_")
+        || headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) != Some(origin.as_str())
+    {
+        return Err(Status::FORBIDDEN);
+    }
+    let state = secret("");
+    let verifier = secret("");
+    let next = binding(&state, &verifier);
+    app.database(move |store| store.advance(digest(&link.request), Some(next)))
+        .await?
+        .ok_or(Status::GONE)?;
+    let url = app
+        .provider
+        .authorize(&format!("{origin}/callback"), &state, &verifier);
+    let secure = if origin.starts_with("https://") {
+        "; Secure"
+    } else {
+        ""
+    };
+    let cookie = format!(
+        "{}={verifier}; Path=/; HttpOnly; SameSite=Lax; Max-Age={}{}",
+        cookie_name(origin, &state),
+        app.config.access_ttl_seconds,
+        secure
+    );
+    Ok(([(header::SET_COOKIE, cookie)], Redirect::to(url.as_str())).into_response())
+}
+
+#[derive(Deserialize)]
+pub struct Callback {
+    state: String,
+    code: Option<String>,
+    error: Option<String>,
+    iss: Option<String>,
+}
+
+pub async fn callback(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Query(reply): Query<Callback>,
+) -> Http<Response> {
+    let origin = &app.config.public_url;
+    if reply.state.len() != 43
+        || !reply
+            .state
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+    {
+        return Err(Status::BAD_REQUEST);
+    }
+    let name = cookie_name(origin, &reply.state);
+    let verifier = headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .filter_map(|kv| kv.trim().split_once('='))
+        .find_map(|(k, v)| (k == name).then_some(v))
+        .ok_or(Status::FORBIDDEN)?;
+    let hash = binding(&reply.state, verifier);
+    let access = app
+        .database(move |store| store.advance(hash, None))
+        .await?
+        .ok_or(Status::GONE)?;
+    let result = async {
+        if reply.error.is_some() || reply.iss.is_some_and(|iss| iss != app.config.oidc.issuer) {
+            return Err(Status::FORBIDDEN);
+        }
+        let code = reply
+            .code
+            .filter(|s| !s.is_empty())
+            .ok_or(Status::BAD_REQUEST)?;
+        let (sub, credentials) = app
+            .provider
+            .login(
+                &app.client,
+                &format!("{origin}/callback"),
+                &code,
+                verifier,
+                app.config.claims_ttl_seconds,
+            )
+            .await?;
+        let subject = app.store.lock().await.user(sub);
+        let _guard = subject.refresh.lock().await;
+        let user = subject.clone();
+        if !app
+            .database(move |store| store.login(&user, credentials, access))
+            .await?
+        {
+            return Err(Status::GONE);
+        }
+        Ok(())
+    }
+    .await;
+    if result.is_err() {
+        app.database(move |store| store.logout(access)).await?;
+    }
+    let secure = if origin.starts_with("https://") {
+        "; Secure"
+    } else {
+        ""
+    };
+    let clear = format!("{name}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{secure}");
+    let (status, message) = match result {
+        Ok(()) => (Status::OK, "Inlet CLI authorized. You can close this tab."),
+        Err(status) => (
+            status,
+            "Sign-in failed. Start a new session in your terminal.",
+        ),
+    };
+    Ok((status, [(header::SET_COOKIE, clear)], message).into_response())
+}

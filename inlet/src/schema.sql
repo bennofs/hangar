@@ -1,0 +1,40 @@
+PRAGMA foreign_keys = ON;
+
+CREATE TABLE IF NOT EXISTS subjects (
+    sub TEXT PRIMARY KEY,
+    identity_scope BLOB NOT NULL,
+    credentials BLOB
+);
+CREATE TABLE IF NOT EXISTS sessions (
+    id INTEGER PRIMARY KEY,
+    sub TEXT REFERENCES subjects,
+    login_hash BLOB UNIQUE,
+    access_hash BLOB UNIQUE NOT NULL,
+    access_exp INTEGER NOT NULL,
+    refresh_hash BLOB UNIQUE NOT NULL,
+    refresh_exp INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS spent (
+    hash BLOB PRIMARY KEY,
+    session INTEGER NOT NULL REFERENCES sessions ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS modules (
+    id INTEGER PRIMARY KEY,
+    wasm BLOB NOT NULL,
+    session_size INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS weirs (
+    id INTEGER PRIMARY KEY,
+    token_hash BLOB UNIQUE,
+    module INTEGER NOT NULL REFERENCES modules,
+    configuration BLOB NOT NULL
+);
+CREATE TABLE IF NOT EXISTS slots (
+    child INTEGER NOT NULL REFERENCES weirs ON DELETE CASCADE,
+    slot INTEGER NOT NULL,
+    parent INTEGER REFERENCES weirs,
+    subject TEXT REFERENCES subjects,
+    PRIMARY KEY(child,slot),
+    CHECK ((parent IS NULL) != (subject IS NULL)),
+    CHECK (parent < child)
+);

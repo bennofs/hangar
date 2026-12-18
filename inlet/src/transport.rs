@@ -1,0 +1,301 @@
+use crate::policy::{Instance, LIMIT};
+use anyhow::{Result, ensure};
+use inlet_weir::{Action, Event, RequestId, UpstreamResponse as Response};
+use serde::{Deserialize, de::IgnoredAny};
+use std::{
+    collections::HashMap,
+    future::Future,
+    path::Path,
+    pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    net::UnixStream,
+    sync::mpsc,
+    task::JoinSet,
+    time::timeout,
+};
+
+fn check(bytes: &[u8]) -> Result<()> {
+    ensure!(bytes.len() <= LIMIT);
+    serde_cbor::from_slice::<IgnoredAny>(bytes)?;
+    Ok(())
+}
+
+// Keep unconsumed input across select! cancellation and pipelined items.
+#[derive(Default)]
+struct Items(Vec<u8>);
+
+impl Items {
+    async fn next(&mut self, stream: &mut (impl AsyncRead + Unpin)) -> Result<Option<Vec<u8>>> {
+        loop {
+            let mut de = serde_cbor::Deserializer::from_slice(&self.0);
+            match IgnoredAny::deserialize(&mut de) {
+                Ok(_) => {
+                    let end = de.byte_offset();
+                    ensure!(end <= LIMIT);
+                    let rest = self.0.split_off(end);
+                    return Ok(Some(std::mem::replace(&mut self.0, rest)));
+                }
+                Err(e) if e.is_eof() && self.0.len() < LIMIT => (),
+                Err(e) => return Err(e.into()),
+            }
+            let mut chunk = [0; 16384];
+            let n = stream.read(&mut chunk).await?;
+            if n == 0 {
+                ensure!(self.0.is_empty(), "truncated CBOR item");
+                return Ok(None);
+            }
+            self.0.extend_from_slice(&chunk[..n]);
+        }
+    }
+}
+
+type Replies = mpsc::Sender<(RequestId, Response)>;
+type Requests = mpsc::Receiver<Vec<u8>>;
+
+async fn pasiv(
+    socket: &Path,
+    mut requests: Requests,
+    replies: Replies,
+    id: RequestId,
+) -> Result<()> {
+    let (mut reader, mut writer) = UnixStream::connect(socket).await?.into_split();
+    let send = async {
+        while let Some(bytes) = requests.recv().await {
+            writer.write_all(&bytes).await?;
+        }
+        writer.shutdown().await?;
+        anyhow::Ok(())
+    };
+    let receive = async {
+        let mut items = Items::default();
+        while let Some(bytes) = items.next(&mut reader).await? {
+            replies.send((id, Response::Data(bytes))).await?;
+        }
+        anyhow::Ok(())
+    };
+    tokio::pin!(receive);
+    tokio::select! {
+        result = send => { result?; receive.await }
+        result = &mut receive => result,
+    }
+}
+
+#[derive(Clone)]
+struct Operation {
+    app: crate::App,
+    // Shared across the entire delegation tree, including sequential calls.
+    remaining: Arc<AtomicUsize>,
+}
+
+impl Operation {
+    fn new(app: crate::App) -> Self {
+        Self {
+            app,
+            remaining: Arc::new(AtomicUsize::new(128)),
+        }
+    }
+
+    fn open(
+        &self,
+        node: &Instance,
+        upstream: u32,
+        id: RequestId,
+        tx: Replies,
+        children: &mut JoinSet<()>,
+    ) -> Result<mpsc::Sender<Vec<u8>>> {
+        self.remaining
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+            .map_err(|_| anyhow::anyhow!("operation budget exceeded"))?;
+        // Registration requires at least one parent. Only the configured
+        // root weir can reach the Pasiv socket.
+        let parent = if node.upstreams.is_empty() {
+            ensure!(upstream == 0);
+            None
+        } else {
+            Some(
+                node.upstreams
+                    .get(upstream as usize)
+                    .ok_or_else(|| anyhow::anyhow!("unknown upstream"))?
+                    .clone(),
+            )
+        };
+        let (sender, receiver) = mpsc::channel(8);
+        let op = self.clone();
+        children.spawn(async move {
+            let result = match parent {
+                Some(parent) => op.run(parent, receiver, tx.clone(), id).await,
+                None => pasiv(&op.app.config.pasiv, receiver, tx.clone(), id).await,
+            };
+            let end = if result.is_ok() {
+                Response::End
+            } else {
+                Response::Error
+            };
+            let _ = tx.send((id, end)).await;
+        });
+        Ok(sender)
+    }
+
+    // Each active ID owns a child connection. Dropping this task aborts its
+    // JoinSet, recursively closing every upstream on end, timeout or failure.
+    fn run(
+        self,
+        node: Arc<Instance>,
+        mut requests: Requests,
+        replies: Replies,
+        id: RequestId,
+    ) -> Pin<Box<dyn Future<Output = Result<()>> + Send>> {
+        Box::pin(async move {
+            let mut connection = node.connect();
+            let (tx, mut rx) = mpsc::channel(8);
+            let mut children = JoinSet::new();
+            let mut streams = HashMap::new();
+            let mut open = true;
+            loop {
+                let event = tokio::select! {
+                    request = requests.recv(), if open => match request {
+                        Some(bytes) => Event::Request(bytes),
+                        None => { open = false; continue }
+                    },
+                    Some((id, result)) = rx.recv(), if !streams.is_empty() => {
+                        if !matches!(result, Response::Data(_)) { streams.remove(&id); }
+                        Event::Response { id, result }
+                    }
+                    Some(result) = children.join_next(), if !children.is_empty() => {
+                        result?;
+                        continue
+                    }
+                    else => return Ok(()),
+                };
+                self.app
+                    .ensure_current(&node)
+                    .await
+                    .map_err(|_| anyhow::anyhow!("identity unavailable"))?;
+                for action in connection.invoke(&node.env, event).await? {
+                    match action {
+                        Action::End => return Ok(()),
+                        Action::Respond(bytes) => {
+                            check(&bytes)?;
+                            replies.send((id, Response::Data(bytes))).await?;
+                        }
+                        Action::Request { upstream, id, data } => {
+                            check(&data)?;
+                            let stream = match streams.entry(id) {
+                                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                                std::collections::hash_map::Entry::Vacant(e) => {
+                                    let sender =
+                                        self.open(&node, upstream, id, tx.clone(), &mut children)?;
+                                    e.insert((upstream, sender))
+                                }
+                            };
+                            ensure!(upstream == stream.0, "ID bound to different upstream");
+                            // Apply backpressure to pipelined input. Bound the wait
+                            // in case the peer is also blocked sending replies.
+                            // A closed channel already has a terminal event in flight.
+                            let _ = timeout(Duration::from_secs(30), stream.1.send(data)).await?;
+                        }
+                    }
+                }
+            }
+        })
+    }
+}
+
+pub async fn single(app: crate::App, node: Arc<Instance>, bytes: Vec<u8>) -> Result<Vec<u8>> {
+    check(&bytes)?;
+    let (tx, requests) = mpsc::channel(1);
+    tx.send(bytes).await?;
+    drop(tx);
+    let (replies, mut rx) = mpsc::channel(1);
+    let run = Operation::new(app).run(node, requests, replies, 0);
+    let response = tokio::select! {
+        result = run => { result?; rx.recv().await }
+        item = rx.recv() => item,
+    };
+    let Some((_, Response::Data(bytes))) = response else {
+        anyhow::bail!("denied")
+    };
+    Ok(bytes)
+}
+
+pub async fn tunnel(
+    client: impl AsyncRead + AsyncWrite + Unpin,
+    app: crate::App,
+    node: Arc<Instance>,
+) -> Result<()> {
+    let (mut reader, mut writer) = tokio::io::split(client);
+    let (tx, requests) = mpsc::channel(8);
+    let (replies, mut rx) = mpsc::channel::<(RequestId, Response)>(8);
+    let mut items = Items::default();
+    let Some(first) = timeout(Duration::from_secs(30), items.next(&mut reader)).await?? else {
+        return Ok(());
+    };
+    tx.send(first).await?;
+    let read = async move {
+        while let Some(data) = items.next(&mut reader).await? {
+            tx.send(data).await?;
+        }
+        anyhow::Ok(())
+    };
+    let write = async {
+        while let Some((_, Response::Data(bytes))) = rx.recv().await {
+            writer.write_all(&bytes).await?;
+        }
+        anyhow::Ok(())
+    };
+    let run = Operation::new(app).run(node, requests, replies, 0);
+    let drive = async {
+        tokio::pin!(run);
+        tokio::select! {
+            result = &mut run => result,
+            result = read => { result?; run.await }
+        }
+    };
+    tokio::try_join!(drive, write)?;
+    Ok(())
+}
+
+// The server closes after one operation. Don't wait for the client to
+// close first. A client half-close still permits reading the response.
+pub async fn relay(
+    client: impl AsyncRead + AsyncWrite + Unpin,
+    server: impl AsyncRead + AsyncWrite + Unpin,
+) -> Result<()> {
+    let (mut cr, mut cw) = tokio::io::split(client);
+    let (mut sr, mut sw) = tokio::io::split(server);
+    let response = tokio::io::copy(&mut sr, &mut cw);
+    tokio::pin!(response);
+    tokio::select! {
+        result = &mut response => { result?; }
+        result = tokio::io::copy(&mut cr,&mut sw) => {
+            result?;
+            sw.shutdown().await?;
+            response.await?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn item_boundary() {
+        let data = b"\x82\x01\x02\x63Eof";
+        assert!(check(data).is_err());
+        assert!(check(&data[..2]).is_err());
+        let mut reader = data.as_slice();
+        let mut items = Items::default();
+        assert_eq!(items.next(&mut reader).await.unwrap().unwrap(), &data[..3]);
+        assert_eq!(items.next(&mut reader).await.unwrap().unwrap(), &data[3..]);
+        assert!(items.next(&mut reader).await.unwrap().is_none());
+        assert!(items.next(&mut &data[..2]).await.is_err());
+    }
+}

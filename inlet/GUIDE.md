@@ -1,0 +1,294 @@
+# Inlet
+
+Inlet runs on x86-64 and AArch64 Linux. The service account needs KVM and
+access to Pasiv's Unix socket. Anyone who can reach that socket directly
+can bypass Inlet. Keep it private.
+
+## Build and run
+
+Use stable Rust with rustup, Clang, libclang and LLVM tools on the build
+host. Set `LIBCLANG_PATH` if libclang is outside the normal library paths.
+Hyperlight builds its embedded guest with a separate Rust toolchain.
+
+```sh
+rustup toolchain install 1.94.1 --profile minimal --component rust-src,clippy
+rustup target add wasm32-unknown-unknown
+cargo build -p inlet-weir --examples --release --target wasm32-unknown-unknown
+cargo build
+cargo test --workspace
+cargo test -- --ignored
+```
+
+The ignored delegation tests need KVM and the example modules. They use a
+local OIDC provider and never contact a live Pasiv daemon.
+
+Create a private JSON file, e.g. `inlet.json`, with mode 0600. Paths are
+relative to the working directory. Register Inlet with one OIDC provider
+that supports authorization code flow with S256 PKCE and refresh tokens.
+Set `public_url` to Inlet's public origin, without a trailing slash. Register
+`<public_url>/callback` as the redirect URI with the provider. Use the exact issuer
+(including any trailing slash). At startup Inlet discovers the authorization, token,
+UserInfo and JWKS endpoints. The provider must issue RS256 or ES256 ID tokens
+and return JSON UserInfo with a stable, case-sensitive `sub` and any required
+claims such as `groups`. Include `openid` and request offline access using
+the provider's scopes. Omit `client_secret` for a public client. When set,
+Inlet authenticates with HTTP Basic at the token endpoint.
+
+```json
+{
+  "listen": "127.0.0.1:8080",
+  "public_url": "https://inlet.example",
+  "pasiv": "/run/pasiv.sock",
+  "weir": "target/wasm32-unknown-unknown/release/examples/namespace.wasm",
+  "session_size": 1048576,
+  "database": "/var/lib/inlet/grants.sqlite",
+  "key_file": "/etc/inlet/identity.key",
+  "claims_ttl_seconds": 60,
+  "access_ttl_seconds": 300,
+  "refresh_ttl_seconds": 2592000,
+  "max_instances": 16,
+  "oidc": {
+    "issuer": "https://id.example",
+    "client_id": "inlet",
+    "client_secret": "replace-me",
+    "scopes": ["openid", "offline_access", "profile", "groups"]
+  }
+}
+```
+
+Generate the key **once** in a private directory. Use a separate private
+directory for SQLite. Both files must be owned by the service account
+and inaccessible to other users.
+
+```sh
+(umask 077; set -C; openssl rand 32 > /etc/inlet/identity.key)
+```
+
+Back up the key separately. Inlet encrypts provider credentials and cached
+claims with AES-256-GCM using the subject as associated data. It stores
+SHA-256 digests of Inlet credentials. Subjects, policy links and Wasm are
+visible in the database. Protect database integrity and allow only one
+server per file. Use a fresh database for this schema. Each subject stores a
+digest of its issuer and client ID. Inlet refuses to open grants from another
+registration, including subjects whose credentials have been disabled.
+
+Run `target/debug/inlet serve inlet.json`. The listener speaks HTTP. For remote
+use put it behind HTTPS and forward HTTP/1.1 Upgrade and Connection headers.
+Keep authorization headers, cookies, login and callback query strings, and
+bodies out of logs. Rate-limit session creation at the proxy.
+Limit connections and upload rates at the proxy. Set service resource limits
+appropriate for the instance count and workload.
+
+Inlet accepts and stores Wasm. Each compilation starts a fresh copy of
+Inlet via `/proc/self/exe`. Before reading the Wasm, the worker closes all
+descriptors except its private memory file and installs a seccomp allowlist.
+It cannot open files, create sockets, launch processes or map executable
+memory. The worker has a 1 GiB address-space limit, 10 CPU seconds and a
+15-second wall-clock deadline. Input is limited to 4 MiB and compiled output
+to 16 MiB. Only Hyperlight loads the compiled code.
+
+The service needs Linux with `memfd_create`, `close_range` and seccomp
+filter support. Compilation fails if the sandbox cannot be installed.
+
+## Authenticate and renew
+
+The CLI sends an empty `POST /session` to Inlet and saves the returned token
+pair privately. A typical response looks like this.
+
+```json
+{
+  "access_token": "access_…",
+  "refresh_token": "refresh_…",
+  "expires_in": 300,
+  "login_url": "https://inlet.example/login?request=login_…"
+}
+```
+
+Open `login_url` in the user's browser or print it for the user to open on
+another device. Treat the link as private. It contains neither bearer token.
+Only approve links from your own terminal. The confirmation page redirects
+to the configured provider, which redirects the browser back to Inlet.
+The browser must accept cookies. Inlet checks the state and browser cookie,
+exchanges the code using PKCE, validates the ID token signature, issuer,
+audience, nonce and lifetime, and checks that UserInfo identifies the same
+subject. It stores the provider access and refresh tokens encrypted and
+authorizes the existing session. The CLI keeps the original token pair.
+
+| Request | Input | Result |
+| --- | --- | --- |
+| `POST /session` | Empty | Pending Inlet token pair and login URL |
+| `GET /session` | Inlet access token as Bearer | 202 while pending, 200 with `{"sub":"…"}` once identified |
+| `POST /refresh` | Current Inlet refresh token as Bearer | Replacement pair |
+| `DELETE /session` | Current Inlet access or refresh token as Bearer | 204, invalidates the pair or cancels login |
+| `DELETE /weirs` | Delegated token as Bearer | 204, revokes that token |
+
+A pending session cannot access services, delegate or refresh. The access
+lifetime in `expires_in` seconds starts at creation. Complete login before
+it expires. Pending sessions are discarded on restart. If the callback
+fails or `GET /session` returns 401, start a new session. Once authorized,
+use the same access token as `Authorization: Bearer …` for operations.
+
+Serialize client refreshes and replace both tokens together. Each rotation
+starts a new refresh lifetime and invalidates the previous access token,
+including its streams. Replaying a spent refresh token revokes the entire
+client session. After losing a refresh response, sign in again. Other
+client sessions and delegated tokens have independent lifetimes.
+
+The root weir gets the provider subject in the environment supplied with
+each event. The namespace example grants every signed-in user all Pasiv
+operations within `user-<sub>`. Reserve this prefix for the provider. The
+proxy example as a root grants full socket access.
+
+## Use a token
+
+Set `INLET_TOKEN` to an Inlet access or delegated token in a private shell.
+
+```sh
+export INLET_URL=https://inlet.example
+dir=$(mktemp -d)
+target/debug/inlet bridge "$INLET_URL" "$dir/pasiv.sock"
+```
+
+Point an existing Pasiv client at this socket. Use a fresh path in a
+private directory. The bridge opens one authenticated `GET /stream` with
+`Upgrade: pasiv/1` per connection. After HTTP 101, both directions carry raw
+Pasiv CBOR sequences. Each item passes through the weir, including
+follow-up input and each upstream response. For one request and one
+response, send a single CBOR item to `POST /call`.
+
+## Register a weir
+
+Post a CBOR `inlet_weir::RegisterWeir` to `/weirs`. The body contains
+the Wasm byte string, an ordered array of 1–128 upstream bearer tokens,
+the session size in bytes and an optional `configuration` value. Supply
+configuration directly as CBOR (up to 256 KiB encoded). It defaults to
+`null`. Treat the whole body as secret. For example,
+with Python's `cbor2` installed, this issues a count-only token.
+
+```sh
+child=$(python3 - <<'PYTHON' | curl -fsS -H 'Content-Type: application/cbor' --data-binary @- "$INLET_URL/weirs" | jq -er .token
+import cbor2, os, pathlib, sys
+wasm = pathlib.Path("target/wasm32-unknown-unknown/release/examples/count.wasm")
+cbor2.dump(dict(wasm=wasm.read_bytes(), upstreams=[os.environ["INLET_TOKEN"]],
+                session_size=65536, configuration="default"), sys.stdout.buffer)
+PYTHON
+)
+printf '\366' | curl -fsS -H "Authorization: Bearer $child" \
+  --data-binary @- "$INLET_URL/call" | od -tx1
+```
+
+The JSON result contains `token`. A delegation survives restart, client
+logout, access-token expiry and revocation of its upstream tokens. It
+keeps the original ordered policy chain. Slot numbers start at zero.
+Only the configured root can reach Pasiv directly, through slot zero.
+Changing the configured root policy affects all grants on restart.
+
+Revocation closes operations using that token. Revoke each descendant
+separately to remove its access. Inlet reclaims a policy once no live
+grant needs it. At `max_instances` stored policies, issuance returns 503.
+Registrations with byte-for-byte identical Wasm share one stored assembly
+and runtime. Each registration still counts toward `max_instances` and
+keeps its own configuration and upstreams. All connections use the largest
+session size requested for that assembly until its last grant is reclaimed.
+Open connections grow on their next invocation. The host zeroes the extra
+bytes and the SDK extends the async heap in place.
+Inlet recompiles each assembly once on startup. Connections and their
+session memory are transient.
+
+## Write a policy
+
+Create a Rust library with `crate-type = ["cdylib"]` and a path dependency
+on `inlet-weir` in `weir/`. Build for `wasm32-unknown-unknown` in release
+mode without imports or a start function.
+
+```rust
+use inlet_weir::{Bytes, Session, UpstreamResponse};
+
+async fn handle(session: &Session, input: Bytes) {
+    if session.env().user.is_none() {
+        return;
+    }
+    let connection = session.open(0);
+    connection.send(input);
+    if let UpstreamResponse::Data(bytes) = connection.recv().await {
+        session.respond(bytes);
+    }
+}
+
+inlet_weir::export!(handle);
+```
+
+The SDK calls `handle` once per client connection with the first request.
+Rust compiles the async function into a future. The SDK polls the same
+future on each subsequent client message or upstream response. Returning
+from `handle` ends the connection and cancels outstanding work.
+
+The host supplies an environment with
+each event. `session.env()` returns an owned copy for the current invocation.
+You can modify that copy locally. Call it again after an await to see any
+updates from the host. A saved copy retains the values it had when read.
+
+Read `session.env().configuration` as a `inlet_weir::Value`. The count
+example accepts a text namespace. The root receives `Value::Null`, and
+delegations never inherit their upstreams’ configuration.
+
+The environment contains a user only when all roots have the same
+subject. Read `user.sub` directly or decode `user.claims` with
+`inlet_weir::from_slice` to access the CBOR UserInfo response.
+All grants for a subject use the latest verified identity record. A
+subsequent login for that subject replaces its provider grant. Weirs
+can read all claims, so expose only claims suitable for token holders.
+
+Inlet checks each underlying identity on demand, including on stream events.
+After the claims TTL Inlet fetches UserInfo again. It reuses the provider
+access token while its known lifetime allows. On expiry, unknown lifetime
+or a 401, Inlet refreshes the grant before fetching UserInfo. A shorter
+access token lifetime also shortens the claims TTL.
+Concurrent requests for one subject share the refresh. Group freshness
+depends on provider behavior and claim mappings. A policy requiring group
+membership should deny missing or malformed groups and check the current
+environment before each privileged action.
+
+Inlet denies access while fresh claims are unavailable. A transient failure
+can be retried. After a permanent failure such as `invalid_grant` or a
+subject mismatch, client sessions are invalidated and delegated grants
+remain blocked until a new login for that subject.
+
+Unknown CBOR environment fields are ignored. The SDK owns queued payloads
+so they can cross an await. Each `session.open(slot)` returns a distinct
+`Connection`. The first `connection.send(bytes)` starts the operation and
+later sends continue it. Use `connection.recv().await` for that stream's
+next response or `session.recv().await` for the next client request.
+The session buffers client requests. Each connection buffers its own replies
+in arrival order. Dropping a connection discards its buffered replies and
+ignores later replies for that ID. To relay in both directions, wait on
+both receives with `futures_util::future::select`. Upstream responses carry
+data, end or error. See the proxy, namespace, count and combine
+examples in `weir/examples/`.
+
+For explicit state machines use `inlet_weir::export!(sync call)` with
+`fn call(env: Env, state: &mut [u8], event: Event<&[u8]>) -> Vec<Action>`.
+The state starts zeroed. Borrowed input lasts for one invocation. Actions
+run in order. An empty list waits for another event.
+
+## Memory and limits
+
+The host calls `inlet_init` with the initial session size as a Wasm i32,
+then snapshots the loaded sandbox. Before each `inlet` invocation it restores
+that snapshot. Hyperlight passes three byte buffers in order, each at a
+fixed address in Wasm memory. They hold the current session image, the CBOR
+environment and the CBOR event. Only the active lengths cross the sandbox
+boundary. Output is the updated image followed by a CBOR action array.
+Globals and scratch allocations reset. The async session includes its pinned
+future, queues, allocator metadata and heap. Size it for peak live allocations
+including incoming items. Exhaustion traps that connection. Never reuse
+images across modules or supply them from outside the host.
+
+Wasm and individual CBOR items are limited to 4 MiB each, compiled modules
+to 16 MiB and session state to 64 MiB. The encoded environment can occupy
+up to 1 MiB. The event has room for a 4 MiB payload plus 128 bytes of
+framing. The encoded action batch can occupy up to 5 MiB.
+Each invocation has two seconds and can return up to 128 actions. Each
+connection can open 128 upstream connections across the delegation tree.
+The first stream item and single calls have a 30-second timeout. Access-token streams
+end at expiry. Revocation closes streams using the revoked credential.

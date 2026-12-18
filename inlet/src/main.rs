@@ -1,0 +1,499 @@
+mod compiler;
+mod login;
+mod oauth;
+mod policy;
+mod store;
+#[cfg(test)]
+mod tests;
+mod transport;
+
+use anyhow::{Result, ensure};
+use axum::{
+    Json, Router,
+    body::Bytes,
+    extract::{DefaultBodyLimit, Request, State},
+    http::{HeaderMap, StatusCode as Status, header},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use hyper_util::rt::TokioIo;
+use inlet_weir::RegisterWeir;
+use policy::{Env, Instance, LIMIT, Module};
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use std::{
+    env, fs, net::SocketAddr, os::unix::fs::PermissionsExt, path::PathBuf, sync::Arc,
+    time::Duration,
+};
+use store::{Access, Store};
+use tokio::{
+    net::{TcpListener, UnixListener},
+    sync::{Mutex, Semaphore},
+};
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Config {
+    listen: SocketAddr,
+    public_url: String,
+    pasiv: PathBuf,
+    weir: PathBuf,
+    session_size: usize,
+    oidc: oauth::Config,
+    database: PathBuf,
+    key_file: PathBuf,
+    claims_ttl_seconds: u32,
+    access_ttl_seconds: u32,
+    refresh_ttl_seconds: u32,
+    max_instances: usize,
+}
+
+const MAX_CONFIGURATION: usize = 256 << 10;
+const PREFIX: &str = "inlet_";
+
+struct Server {
+    config: Config,
+    root: Arc<Instance>,
+    store: Arc<Mutex<Store>>,
+    client: reqwest::Client,
+    provider: oauth::Provider,
+    builds: Arc<Semaphore>,
+    building: Mutex<std::collections::HashMap<[u8; 32], Arc<Mutex<()>>>>,
+}
+type App = Arc<Server>;
+type Http<T> = Result<T, Status>;
+
+fn digest(token: &str) -> [u8; 32] {
+    Sha256::digest(token).into()
+}
+
+fn bearer(headers: &HeaderMap) -> Http<&str> {
+    headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split_once(' '))
+        .filter(|(scheme, token)| scheme.eq_ignore_ascii_case("Bearer") && !token.is_empty())
+        .map(|(_, token)| token)
+        .ok_or(Status::UNAUTHORIZED)
+}
+
+impl Server {
+    async fn open(config: Config, module: Module) -> Result<App> {
+        ensure!(
+            config.claims_ttl_seconds > 0
+                && config.max_instances > 0
+                && config.access_ttl_seconds > 0
+                && config.refresh_ttl_seconds > config.access_ttl_seconds
+        );
+        oauth::validate_url(&config.public_url)?;
+        ensure!(
+            reqwest::Url::parse(&config.public_url)?
+                .origin()
+                .ascii_serialization()
+                == config.public_url,
+            "public_url must be an origin without a trailing slash"
+        );
+        let client = client()?;
+        let provider = config.oidc.discover(&client).await?;
+        let mut store = Store::open(&config)?;
+        let root = Instance::new(module, vec![], Env::default(), config.session_size).await?;
+        store.restore(&root, config.max_instances).await?;
+        let app = Arc::new(Self {
+            config,
+            root,
+            store: Arc::new(Mutex::new(store)),
+            client,
+            provider,
+            builds: Arc::new(Semaphore::new(2)),
+            building: Mutex::default(),
+        });
+        Ok(app)
+    }
+
+    async fn database<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut Store) -> Result<T> + Send + 'static,
+    ) -> Http<T> {
+        let mut store = self.store.clone().lock_owned().await;
+        tokio::task::spawn_blocking(move || f(&mut store))
+            .await
+            .map_err(|_| Status::INTERNAL_SERVER_ERROR)?
+            .map_err(|e| {
+                eprintln!("store: {e}");
+                Status::INTERNAL_SERVER_ERROR
+            })
+    }
+
+    // Refresh all distinct roots before admitting work, including mixed-user
+    // policies whose own environment intentionally has no user.
+    async fn ensure_current(self: &App, node: &Instance) -> Http<()> {
+        for user in &node.subjects {
+            self.ensure_user(user.clone()).await?;
+        }
+        Ok(())
+    }
+
+    async fn ensure_user(self: &App, user: Arc<policy::User>) -> Http<()> {
+        if user.fresh() {
+            return Ok(());
+        }
+        // Once the provider could have rotated a token, finish the operation
+        // even if the request that triggered it is cancelled.
+        let app = self.clone();
+        tokio::spawn(async move {
+            let _guard = user.refresh.lock().await;
+            if user.fresh() {
+                return Ok(());
+            }
+            let result = app.refresh_provider(&user).await;
+            if matches!(result, Err(Status::UNAUTHORIZED)) {
+                let user = user.clone();
+                app.database(move |store| store.disable(&user)).await?;
+            }
+            result
+        })
+        .await
+        .map_err(|_| Status::INTERNAL_SERVER_ERROR)?
+    }
+
+    async fn refresh_provider(&self, user: &Arc<policy::User>) -> Http<()> {
+        let sub = user.sub.clone();
+        let mut credentials = self
+            .database(move |store| store.credentials(&sub))
+            .await?
+            .ok_or(Status::UNAUTHORIZED)?;
+        let provider = &self.provider;
+        let ttl = self.config.claims_ttl_seconds;
+        let mut info = None;
+        if credentials
+            .access
+            .expires
+            .map_or(credentials.claims.is_none(), |exp| exp > oauth::now())
+        {
+            match provider
+                .userinfo(&self.client, &credentials.access, ttl)
+                .await
+            {
+                Err(Status::UNAUTHORIZED) => (),
+                result => info = Some(result?),
+            }
+        }
+        let (sub, claims) = if let Some(info) = info {
+            info
+        } else {
+            let tokens = provider.refresh(&self.client, &credentials.refresh).await?;
+            if let Some(rotated) = tokens.refresh_token {
+                credentials.refresh = rotated;
+            }
+            credentials.access = oauth::AccessToken::new(tokens.access_token, tokens.expires_in);
+            credentials.claims = None;
+            let pending = credentials.clone();
+            let user = user.clone();
+            self.database(move |store| store.save(&user, pending))
+                .await?;
+            provider
+                .userinfo(&self.client, &credentials.access, ttl)
+                .await?
+        };
+        if sub != user.sub {
+            return Err(Status::UNAUTHORIZED);
+        }
+        credentials.claims = Some(claims);
+        let user = user.clone();
+        self.database(move |store| store.save(&user, credentials))
+            .await
+    }
+
+    async fn authenticate(self: &App, token: &str) -> Http<Access> {
+        let hash = digest(token);
+        let access = if token.starts_with(PREFIX) {
+            self.store.lock().await.lookup(hash)?
+        } else if token.starts_with("access_") {
+            let root = self.root.clone();
+            self.database(move |store| store.session(&root, hash))
+                .await?
+                .ok_or(Status::UNAUTHORIZED)?
+        } else {
+            return Err(Status::UNAUTHORIZED);
+        };
+        self.ensure_current(&access.instance).await?;
+        if !access.lifetime.valid() {
+            return Err(Status::UNAUTHORIZED);
+        }
+        Ok(access)
+    }
+}
+
+fn secret(prefix: &str) -> String {
+    format!(
+        "{prefix}{}",
+        URL_SAFE_NO_PAD.encode(rand::random::<[u8; 32]>())
+    )
+}
+
+#[derive(serde::Serialize)]
+struct Pair {
+    access_token: String,
+    refresh_token: String,
+    expires_in: u32,
+    #[serde(skip)]
+    access_exp: u64,
+    #[serde(skip)]
+    refresh_exp: u64,
+}
+
+impl Pair {
+    fn new(config: &Config) -> Self {
+        let now = oauth::now();
+        Self {
+            access_token: secret("access_"),
+            refresh_token: secret("refresh_"),
+            expires_in: config.access_ttl_seconds,
+            access_exp: now + u64::from(config.access_ttl_seconds),
+            refresh_exp: now + u64::from(config.refresh_ttl_seconds),
+        }
+    }
+}
+
+async fn refresh(State(app): State<App>, headers: HeaderMap) -> Http<Json<Pair>> {
+    let hash = digest(bearer(&headers)?);
+    let user = app
+        .database(move |store| store.refresh_user(hash))
+        .await?
+        .ok_or(Status::UNAUTHORIZED)?;
+    app.ensure_user(user).await?;
+    let pair = Pair::new(&app.config);
+    app.database(move |store| Ok(store.rotate(hash, &pair)?.then_some(Json(pair))))
+        .await?
+        .ok_or(Status::UNAUTHORIZED)
+}
+
+async fn logout(State(app): State<App>, headers: HeaderMap) -> Http<Status> {
+    let hash = digest(bearer(&headers)?);
+    app.database(move |store| store.logout(hash)).await
+}
+
+async fn delegate(State(app): State<App>, body: Bytes) -> Http<impl IntoResponse> {
+    let mut registration: RegisterWeir =
+        serde_cbor::from_slice(&body).map_err(|_| Status::BAD_REQUEST)?;
+    let size = registration.session_size as usize;
+    if !(1..=128).contains(&registration.upstreams.len())
+        || size > policy::MAX_SESSION
+        || registration.wasm.len() > LIMIT
+        || serde_cbor::to_vec(&registration.configuration)
+            .map_err(|_| Status::BAD_REQUEST)?
+            .len()
+            > MAX_CONFIGURATION
+    {
+        return Err(Status::BAD_REQUEST);
+    }
+    let mut parents = Vec::new();
+    for token in registration.upstreams.drain(..) {
+        parents.push(app.authenticate(&token).await?);
+    }
+
+    let permit = app
+        .builds
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| Status::TOO_MANY_REQUESTS)?;
+    // Wait for a simultaneous registration of these bytes to commit before lookup.
+    // The digest only coordinates builds. Store compares the complete assemblies.
+    let key: [u8; 32] = Sha256::digest(&registration.wasm).into();
+    let build = {
+        let mut building = app.building.lock().await;
+        building.retain(|_, lock| Arc::strong_count(lock) > 1);
+        building.entry(key).or_default().clone()
+    };
+    let _guard = build.lock_owned().await;
+    let cached = app.store.lock().await.runtime(&registration.wasm);
+    let (runtime, registration, _permit) = match cached {
+        Some(runtime) => (runtime, registration, permit),
+        None => {
+            let (result, registration, permit) = tokio::task::spawn_blocking(move || {
+                (policy::compile(&registration.wasm), registration, permit)
+            })
+            .await
+            .map_err(|_| Status::INTERNAL_SERVER_ERROR)?;
+            let module = result.map_err(|_| Status::BAD_REQUEST)?;
+            let runtime = policy::Runtime::new(module, size)
+                .await
+                .map_err(|_| Status::FORBIDDEN)?;
+            (runtime, registration, permit)
+        }
+    };
+    let token = secret(PREFIX);
+    let hash = digest(&token);
+    let limit = app.config.max_instances;
+    let status = app
+        .database(move |store| store.insert(hash, registration, runtime, &parents, limit))
+        .await?;
+    if status != Status::OK {
+        return Err(status);
+    }
+    Ok(Json(serde_json::json!({"token":token})))
+}
+
+async fn revoke(State(app): State<App>, headers: HeaderMap) -> Http<Status> {
+    let token = bearer(&headers)?;
+    if !token.starts_with(PREFIX) {
+        return Err(Status::UNAUTHORIZED);
+    }
+    let hash = digest(token);
+    app.database(move |store| store.revoke(hash)).await
+}
+
+async fn call(State(app): State<App>, headers: HeaderMap, body: Bytes) -> Http<impl IntoResponse> {
+    let access = app.authenticate(bearer(&headers)?).await?;
+    let bytes = tokio::select! {
+        biased;
+        _ = access.lifetime.ended() => return Err(Status::UNAUTHORIZED),
+        result = tokio::time::timeout(Duration::from_secs(30),
+            transport::single(app.clone(), access.instance, body.to_vec())) =>
+            result.map_err(|_| Status::GATEWAY_TIMEOUT)?.map_err(|_| Status::FORBIDDEN)?,
+    };
+    Ok(([(header::CONTENT_TYPE, "application/cbor")], bytes))
+}
+
+const PROTOCOL: &str = "pasiv/1";
+
+async fn stream(State(app): State<App>, mut req: Request) -> Http<Response> {
+    let access = app.authenticate(bearer(req.headers())?).await?;
+    if req
+        .headers()
+        .get(header::UPGRADE)
+        .is_none_or(|v| v != PROTOCOL)
+    {
+        return Err(Status::UPGRADE_REQUIRED);
+    }
+    let upgrade = hyper::upgrade::on(&mut req);
+    tokio::spawn(async move {
+        if let Ok(io) = upgrade.await {
+            tokio::select! {
+                biased;
+                _ = access.lifetime.ended() => (),
+                _ = transport::tunnel(TokioIo::new(io), app.clone(), access.instance) => (),
+            }
+        }
+    });
+    Ok((
+        Status::SWITCHING_PROTOCOLS,
+        [(header::CONNECTION, "upgrade"), (header::UPGRADE, PROTOCOL)],
+    )
+        .into_response())
+}
+
+fn router(app: App) -> Router {
+    Router::new()
+        .route(
+            "/session",
+            post(login::begin).get(login::identity).delete(logout),
+        )
+        .route("/login", get(login::confirm).post(login::authorize))
+        .route("/callback", get(login::callback))
+        .route("/refresh", post(refresh))
+        .route(
+            "/weirs",
+            post(delegate)
+                .delete(revoke)
+                .layer(DefaultBodyLimit::max(LIMIT + MAX_CONFIGURATION + 16384)),
+        )
+        .route("/call", post(call))
+        .route("/stream", get(stream))
+        .layer(DefaultBodyLimit::max(LIMIT))
+        .layer(axum::middleware::map_response(
+            |mut response: Response| async move {
+                response
+                    .headers_mut()
+                    .insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
+                response
+                    .headers_mut()
+                    .entry(header::REFERRER_POLICY)
+                    .or_insert("no-referrer".parse().unwrap());
+                response
+            },
+        ))
+        .with_state(app)
+}
+
+fn client() -> Result<reqwest::Client> {
+    Ok(reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(15))
+        .build()?)
+}
+
+async fn serve(path: &str) -> Result<()> {
+    let config: Config = serde_json::from_slice(&fs::read(path)?)?;
+    let root = policy::compile(&fs::read(&config.weir)?)?;
+    let listener = TcpListener::bind(config.listen).await?;
+    let app = Server::open(config, root).await?;
+    axum::serve(listener, router(app)).await?;
+    Ok(())
+}
+
+async fn bridge(url: &str, path: &str) -> Result<()> {
+    oauth::validate_url(url)?;
+    let token = env::var("INLET_TOKEN")?;
+    let directory = std::path::Path::new(path)
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(std::path::Path::new("."));
+    ensure!(
+        fs::metadata(directory)?.permissions().mode() & 0o077 == 0,
+        "bridge socket requires a private directory (mode 0700)"
+    );
+    let socket = UnixListener::bind(path)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    run_bridge(url.to_owned(), token, socket).await
+}
+
+async fn run_bridge(url: String, token: String, socket: UnixListener) -> Result<()> {
+    let client = client()?;
+    loop {
+        let (local, _) = socket.accept().await?;
+        let req = client
+            .get(format!("{url}/stream"))
+            .version(reqwest::Version::HTTP_11)
+            .bearer_auth(&token)
+            .header(header::CONNECTION, "upgrade")
+            .header(header::UPGRADE, PROTOCOL);
+        tokio::spawn(async move {
+            let result = async {
+                let response = req.send().await?;
+                ensure!(
+                    response.status() == Status::SWITCHING_PROTOCOLS
+                        && response
+                            .headers()
+                            .get(header::UPGRADE)
+                            .is_some_and(|v| v == PROTOCOL),
+                    "upgrade failed ({})",
+                    response.status()
+                );
+                transport::relay(local, response.upgrade().await?).await
+            }
+            .await;
+            if let Err(e) = result {
+                eprintln!("bridge: {e}");
+            }
+        });
+    }
+}
+
+fn main() -> Result<()> {
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--compile-weir")) {
+        compiler::worker();
+    }
+    run()
+}
+
+#[tokio::main]
+async fn run() -> Result<()> {
+    let args: Vec<_> = env::args().skip(1).collect();
+    match args.as_slice() {
+        [cmd, path] if cmd == "serve" => serve(path).await,
+        [cmd, url, path] if cmd == "bridge" => bridge(url, path).await,
+        _ => anyhow::bail!("usage: inlet serve CONFIG | inlet bridge URL SOCKET"),
+    }
+}

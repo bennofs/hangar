@@ -1,0 +1,243 @@
+use anyhow::{Result, ensure};
+use hyperlight_wasm::{LoadedWasmSandbox, SandboxBuilder, Snapshot};
+use inlet_weir::{Action, Event, MAX_ACTIONS, MAX_ENV, MAX_EVENT};
+use serde::Serialize;
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+use tokio::{sync::Mutex, task::spawn_blocking};
+
+pub const LIMIT: usize = 4 << 20;
+pub type Module = Arc<Vec<u8>>;
+
+pub use crate::compiler::compile;
+pub use inlet_weir::MAX_SESSION;
+
+pub struct User {
+    pub sub: String,
+    pub refresh: Mutex<()>,
+    claims: std::sync::RwLock<Option<crate::oauth::Claims>>,
+}
+
+impl User {
+    pub fn new(sub: String) -> Self {
+        Self {
+            sub,
+            refresh: Mutex::new(()),
+            claims: Default::default(),
+        }
+    }
+
+    pub fn update(&self, claims: Option<crate::oauth::Claims>) {
+        *self.claims.write().unwrap() = claims;
+    }
+
+    pub fn fresh(&self) -> bool {
+        self.claims
+            .read()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|c| c.until > crate::oauth::now())
+    }
+}
+
+impl Serialize for User {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct View<'a> {
+            sub: &'a str,
+            claims: &'a serde_bytes::ByteBuf,
+        }
+        let current = self.claims.read().unwrap();
+        let claims = current
+            .as_ref()
+            .filter(|c| c.until > crate::oauth::now())
+            .ok_or_else(|| serde::ser::Error::custom("claims unavailable"))?;
+        View {
+            sub: &self.sub,
+            claims: &claims.data,
+        }
+        .serialize(serializer)
+    }
+}
+
+#[derive(Serialize, Clone, Default)]
+pub struct Env {
+    pub user: Option<Arc<User>>,
+    pub configuration: Option<serde_cbor::Value>,
+}
+
+impl Env {
+    pub fn delegated<'a>(mut parents: impl Iterator<Item = &'a Self>) -> Self {
+        // Every root for a subject points to the same live claims record.
+        let user = parents
+            .next()
+            .and_then(|env| env.user.as_ref())
+            .filter(|first| {
+                parents.all(|env| env.user.as_ref().is_some_and(|user| user.sub == first.sub))
+            });
+        Self {
+            user: user.cloned(),
+            configuration: None,
+        }
+    }
+}
+
+struct Sandbox {
+    guest: LoadedWasmSandbox,
+    baseline: Snapshot<LoadedWasmSandbox>,
+}
+
+pub struct Runtime {
+    sandbox: Arc<Mutex<Sandbox>>,
+    size: AtomicUsize,
+}
+
+pub struct Instance {
+    pub runtime: Arc<Runtime>,
+    pub upstreams: Vec<Arc<Instance>>,
+    pub env: Env,
+    pub subjects: Vec<Arc<User>>,
+}
+
+// One image per connection at each level of delegation. Never expose it
+// to the client or pass it between instances.
+pub struct Connection {
+    runtime: Arc<Runtime>,
+    state: Vec<u8>,
+}
+
+fn timed<T>(
+    guest: &mut LoadedWasmSandbox,
+    call: impl FnOnce(&mut LoadedWasmSandbox) -> hyperlight_wasm::Result<T>,
+) -> Result<T> {
+    let interrupt = guest.interrupt_handle()?;
+    let timer = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        interrupt.kill();
+    });
+    let result = call(guest);
+    timer.abort();
+    Ok(result?)
+}
+
+impl Runtime {
+    pub async fn new(module: Module, size: usize) -> Result<Arc<Self>> {
+        ensure!(size <= MAX_SESSION);
+        let sandbox = spawn_blocking(move || {
+            // Allow a full session plus framed CBOR and transport overhead in either direction.
+            let pages = (MAX_SESSION + (6 << 20)) / 4096;
+            let mut guest = SandboxBuilder::new()
+                .with_h2g_buffer_size(256 << 10)
+                .with_h2g_queue_size(512)
+                .with_g2h_buffer_size(256 << 10)
+                .with_g2h_queue_size(512)
+                .with_h2g_pool_pages(pages)
+                .with_g2h_pool_pages(pages)
+                .with_guest_scratch_size(384 << 20)
+                .build()?
+                .load_runtime()?
+                .load_module_from_buffer(&module)?;
+            let ok: i32 = timed(&mut guest, |g| {
+                g.call_guest_function("inlet_init", (size as u32,))
+            })?;
+            ensure!(ok == 1, "invalid weir configuration");
+            let baseline = guest.snapshot()?;
+            anyhow::Ok(Sandbox { guest, baseline })
+        })
+        .await??;
+        Ok(Arc::new(Self {
+            sandbox: Arc::new(Mutex::new(sandbox)),
+            size: AtomicUsize::new(size),
+        }))
+    }
+
+    pub fn size(&self) -> usize {
+        self.size.load(Ordering::Relaxed)
+    }
+
+    pub fn grow(&self, size: usize) {
+        assert!(size <= MAX_SESSION);
+        self.size.fetch_max(size, Ordering::Relaxed);
+    }
+}
+
+impl Instance {
+    pub async fn new(
+        module: Module,
+        upstreams: Vec<Arc<Self>>,
+        env: Env,
+        size: usize,
+    ) -> Result<Arc<Self>> {
+        let runtime = Runtime::new(module, size).await?;
+        Ok(Self::bind(runtime, upstreams, env))
+    }
+
+    pub fn bind(runtime: Arc<Runtime>, upstreams: Vec<Arc<Self>>, env: Env) -> Arc<Self> {
+        let mut subjects = Vec::new();
+        for user in upstreams.iter().flat_map(|p| &p.subjects) {
+            if !subjects.iter().any(|u| Arc::ptr_eq(u, user)) {
+                subjects.push(user.clone());
+            }
+        }
+        Arc::new(Self {
+            subjects,
+            runtime,
+            upstreams,
+            env,
+        })
+    }
+
+    // A snapshot contains no identity or session data. All roots can
+    // share the configured sandbox while passing separate environments.
+    pub fn bind_root(&self, env: Env) -> Arc<Self> {
+        assert!(self.upstreams.is_empty());
+        Arc::new(Self {
+            runtime: self.runtime.clone(),
+            upstreams: vec![],
+            subjects: env.user.iter().cloned().collect(),
+            env,
+        })
+    }
+
+    pub fn connect(self: &Arc<Self>) -> Connection {
+        Connection {
+            state: Vec::new(),
+            runtime: self.runtime.clone(),
+        }
+    }
+}
+
+impl Connection {
+    pub async fn invoke(&mut self, env: &Env, event: Event) -> Result<Vec<Action>> {
+        let mut sandbox = self.runtime.sandbox.clone().lock_owned().await;
+        let mut input = std::mem::take(&mut self.state);
+        let size = self.runtime.size();
+        let env = serde_cbor::to_vec(env)?;
+        ensure!(env.len() <= MAX_ENV);
+        let (state, actions) = spawn_blocking(move || {
+            input.resize(size, 0);
+            let event = serde_cbor::to_vec(&event)?;
+            ensure!(event.len() <= MAX_EVENT);
+            let Sandbox { guest, baseline } = &mut *sandbox;
+            // Restore even after a trap or cancellation of the previous caller.
+            guest.restore(baseline.clone())?;
+            let mut output: Vec<u8> = timed(guest, |g| {
+                g.call_guest_function("inlet", (input, env, event))
+            })?;
+            ensure!((size..=size + MAX_ACTIONS).contains(&output.len()));
+            let actions: Vec<Action> = serde_cbor::from_slice(&output[size..])?;
+            ensure!(actions.len() <= 128);
+            output.truncate(size);
+            output.shrink_to_fit();
+            anyhow::Ok((output, actions))
+        })
+        .await??;
+        self.state = state;
+        Ok(actions)
+    }
+}

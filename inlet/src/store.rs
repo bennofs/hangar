@@ -1,0 +1,567 @@
+//! SQLite stores original WASM, ordered policy edges and hashed Inlet
+//! credentials. Provider secrets and claims are encrypted once per subject.
+use super::{Config, Env, Http, Instance, Status, digest, oauth, policy};
+use anyhow::{Context, Result, ensure};
+use ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
+use rusqlite::{Connection, OptionalExtension, params};
+use std::{
+    collections::HashMap,
+    fs::{self, File, OpenOptions},
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    sync::Arc,
+};
+use tokio::sync::watch;
+
+type Hash = [u8; 32];
+
+struct Entry {
+    id: i64,
+    instance: Arc<Instance>,
+    cancel: watch::Sender<()>,
+}
+
+pub struct Store {
+    users: HashMap<String, Arc<policy::User>>,
+    db: Connection,
+    key: LessSafeKey,
+    identity_scope: Hash,
+    active: HashMap<Hash, Entry>,
+    modules: HashMap<Vec<u8>, (i64, Arc<policy::Runtime>)>,
+    sessions: HashMap<i64, watch::Sender<()>>,
+    // A second server could otherwise retain a stale cache after revocation.
+    _lock: File,
+}
+
+pub struct Access {
+    pub instance: Arc<Instance>,
+    pub lifetime: Lifetime,
+}
+
+pub struct Lifetime {
+    parent: Option<i64>,
+    expires: Option<u64>,
+    revoked: watch::Receiver<()>,
+}
+
+impl Lifetime {
+    pub fn valid(&self) -> bool {
+        self.revoked.has_changed().is_ok() && self.expires.is_none_or(|t| t > oauth::now())
+    }
+
+    pub async fn ended(mut self) {
+        if let Some(exp) = self.expires {
+            let duration = std::time::Duration::from_secs(exp.saturating_sub(oauth::now()));
+            let _ = tokio::time::timeout(duration, self.revoked.changed()).await;
+        } else {
+            let _ = self.revoked.changed().await;
+        }
+    }
+}
+
+impl Store {
+    pub fn open(config: &Config) -> Result<Self> {
+        ensure!(
+            fs::metadata(&config.key_file)?.permissions().mode() & 0o077 == 0,
+            "key file must be private (mode 0600)"
+        );
+        let key = UnboundKey::new(&AES_256_GCM, &fs::read(&config.key_file)?)
+            .map_err(|_| anyhow::anyhow!("expected a 32-byte database key"))?;
+        let lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .mode(0o600)
+            .open(&config.database)?;
+        ensure!(
+            lock.metadata()?.permissions().mode() & 0o077 == 0,
+            "database must be private (mode 0600)"
+        );
+        lock.try_lock()?;
+        let db = Connection::open(&config.database)?;
+        db.execute_batch(include_str!("schema.sql"))?;
+        db.execute("DELETE FROM sessions WHERE sub IS NULL", [])?;
+        // A subject is only meaningful within its issuer and client registration.
+        let identity_scope = digest(&serde_json::to_string(&(
+            &config.oidc.issuer,
+            &config.oidc.client_id,
+        ))?);
+        let mut store = Self {
+            db,
+            identity_scope,
+            users: HashMap::new(),
+            key: LessSafeKey::new(key),
+            active: HashMap::new(),
+            modules: HashMap::new(),
+            sessions: HashMap::new(),
+            _lock: lock,
+        };
+        let subjects = store
+            .db
+            .prepare("SELECT sub,identity_scope FROM subjects")?
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, Hash>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (sub, scope) in subjects {
+            ensure!(
+                scope == identity_scope,
+                "subject belongs to another OIDC issuer or client"
+            );
+            let claims = store.credentials(&sub)?.and_then(|c| c.claims);
+            store.user(sub).update(claims);
+        }
+        Ok(store)
+    }
+
+    pub fn user(&mut self, sub: String) -> Arc<policy::User> {
+        self.users
+            .entry(sub.clone())
+            .or_insert_with(|| Arc::new(policy::User::new(sub)))
+            .clone()
+    }
+
+    fn seal(&self, sub: &str, credentials: &oauth::Credentials) -> Result<Vec<u8>> {
+        let nonce = rand::random::<[u8; 12]>();
+        let mut data = serde_cbor::to_vec(credentials)?;
+        self.key
+            .seal_in_place_append_tag(
+                Nonce::assume_unique_for_key(nonce),
+                Aad::from(sub.as_bytes()),
+                &mut data,
+            )
+            .map_err(|_| anyhow::anyhow!("could not encrypt credentials"))?;
+        data.extend(nonce);
+        Ok(data)
+    }
+
+    pub fn credentials(&self, sub: &str) -> Result<Option<oauth::Credentials>> {
+        let blob: Option<Vec<u8>> = self.db.query_row(
+            "SELECT credentials FROM subjects WHERE sub=?",
+            [sub],
+            |row| row.get(0),
+        )?;
+        let Some(mut blob) = blob else {
+            return Ok(None);
+        };
+        let n = blob
+            .len()
+            .checked_sub(12)
+            .context("invalid credential record")?;
+        let (data, nonce) = blob.split_at_mut(n);
+        let plaintext = self
+            .key
+            .open_in_place(
+                Nonce::assume_unique_for_key(nonce.try_into()?),
+                Aad::from(sub.as_bytes()),
+                data,
+            )
+            .map_err(|_| anyhow::anyhow!("credential authentication failed"))?;
+        Ok(Some(serde_cbor::from_slice(plaintext)?))
+    }
+
+    pub fn save(&mut self, user: &policy::User, credentials: oauth::Credentials) -> Result<()> {
+        let sealed = self.seal(&user.sub, &credentials)?;
+        ensure!(
+            self.db.execute(
+                "UPDATE subjects SET credentials=? WHERE sub=?",
+                params![sealed, user.sub]
+            )? == 1
+        );
+        user.update(credentials.claims);
+        Ok(())
+    }
+
+    pub fn disable(&mut self, user: &policy::User) -> Result<()> {
+        user.update(None);
+        let tx = self.db.transaction()?;
+        tx.execute(
+            "UPDATE subjects SET credentials=NULL WHERE sub=?",
+            [&user.sub],
+        )?;
+        let ids = tx
+            .prepare("DELETE FROM sessions WHERE sub=? RETURNING id")?
+            .query_map([&user.sub], |row| row.get::<_, i64>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        tx.commit()?;
+        for id in ids {
+            self.sessions.remove(&id);
+        }
+        Ok(())
+    }
+
+    pub fn begin(&mut self, pair: &super::Pair, link: Hash) -> Result<()> {
+        let tx = self.db.transaction()?;
+        let expired = tx
+            .prepare("DELETE FROM sessions WHERE refresh_exp<=?1 OR (sub IS NULL AND access_exp<=?1) RETURNING id")?
+            .query_map([oauth::now()], |row| row.get::<_, i64>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        tx.execute(
+            "INSERT INTO sessions(login_hash,access_hash,access_exp,refresh_hash,refresh_exp)
+             VALUES (?,?,?,?,?)",
+            params![
+                link,
+                digest(&pair.access_token),
+                pair.access_exp,
+                digest(&pair.refresh_token),
+                pair.refresh_exp
+            ],
+        )?;
+        tx.commit()?;
+        for id in expired {
+            self.sessions.remove(&id);
+        }
+        Ok(())
+    }
+
+    // Consume each browser step once. The second step also requires the browser cookie.
+    pub fn advance(&mut self, current: Hash, next: Option<Hash>) -> Result<Option<Hash>> {
+        Ok(self
+            .db
+            .query_row(
+                "UPDATE sessions SET login_hash=?
+             WHERE login_hash=? AND sub IS NULL AND access_exp>? RETURNING access_hash",
+                params![next, current, oauth::now()],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn identity(&self, access: Hash) -> Result<Option<Option<String>>> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT sub FROM sessions WHERE access_hash=? AND access_exp>?",
+                params![access, oauth::now()],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn login(
+        &mut self,
+        user: &policy::User,
+        credentials: oauth::Credentials,
+        access: Hash,
+    ) -> Result<bool> {
+        let sealed = self.seal(&user.sub, &credentials)?;
+        let tx = self.db.transaction()?;
+        tx.execute(
+            "INSERT INTO subjects(sub,credentials,identity_scope) VALUES (?,?,?)
+             ON CONFLICT(sub) DO UPDATE SET credentials=excluded.credentials",
+            params![user.sub, sealed, self.identity_scope],
+        )?;
+        // Logout or expiry during the upstream exchange must also roll back the grant.
+        if tx.execute(
+            "UPDATE sessions SET sub=? WHERE access_hash=? AND sub IS NULL
+             AND login_hash IS NULL AND access_exp>?",
+            params![user.sub, access, oauth::now()],
+        )? == 0
+        {
+            return Ok(false);
+        }
+        tx.commit()?;
+        user.update(credentials.claims);
+        Ok(true)
+    }
+
+    pub fn session(&mut self, root: &Instance, hash: Hash) -> Result<Option<Access>> {
+        let row = self
+            .db
+            .query_row(
+                "SELECT id,sub,access_exp FROM sessions WHERE sub IS NOT NULL AND access_hash=? AND access_exp>?",
+                params![hash, oauth::now()],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, u64>(2)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((id, sub, exp)) = row else {
+            return Ok(None);
+        };
+        let revoked = self
+            .sessions
+            .entry(id)
+            .or_insert_with(|| watch::channel(()).0)
+            .subscribe();
+        Ok(Some(Access {
+            instance: root.bind_root(Env {
+                user: Some(self.users[&sub].clone()),
+                configuration: None,
+            }),
+            lifetime: Lifetime {
+                parent: None,
+                expires: Some(exp),
+                revoked,
+            },
+        }))
+    }
+
+    fn remove_session(&mut self, id: i64) -> Result<()> {
+        self.db.execute("DELETE FROM sessions WHERE id=?", [id])?;
+        self.sessions.remove(&id);
+        Ok(())
+    }
+
+    pub fn logout(&mut self, hash: Hash) -> Result<Status> {
+        let id = self
+            .db
+            .query_row(
+                "SELECT id FROM sessions WHERE (refresh_hash=?1 AND refresh_exp>?2)
+             OR (access_hash=?1 AND access_exp>?2)",
+                params![hash, oauth::now()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(id) = id else {
+            return Ok(Status::UNAUTHORIZED);
+        };
+        self.remove_session(id)?;
+        Ok(Status::NO_CONTENT)
+    }
+
+    // Reuse of a spent refresh token invalidates that client session.
+    fn refresh_session(&mut self, hash: Hash) -> Result<Option<(i64, String)>> {
+        if let Some(id) = self
+            .db
+            .query_row("SELECT session FROM spent WHERE hash=?", [hash], |r| {
+                r.get(0)
+            })
+            .optional()?
+        {
+            self.remove_session(id)?;
+            return Ok(None);
+        }
+        Ok(self
+            .db
+            .query_row(
+                "SELECT id,sub FROM sessions WHERE sub IS NOT NULL AND refresh_hash=? AND refresh_exp>?",
+                params![hash, oauth::now()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
+    }
+
+    pub fn refresh_user(&mut self, hash: Hash) -> Result<Option<Arc<policy::User>>> {
+        Ok(self
+            .refresh_session(hash)?
+            .map(|(_, sub)| self.users[&sub].clone()))
+    }
+
+    pub fn rotate(&mut self, hash: Hash, pair: &super::Pair) -> Result<bool> {
+        // Recheck after any asynchronous provider refresh.
+        let Some((id, _)) = self.refresh_session(hash)? else {
+            return Ok(false);
+        };
+        let tx = self.db.transaction()?;
+        tx.execute(
+            "INSERT INTO spent(hash,session) VALUES (?,?)",
+            params![hash, id],
+        )?;
+        tx.execute(
+            "UPDATE sessions SET access_hash=?,access_exp=?,refresh_hash=?,refresh_exp=? WHERE id=?",
+            params![digest(&pair.access_token), pair.access_exp, digest(&pair.refresh_token),
+                    pair.refresh_exp, id])?;
+        tx.commit()?;
+        self.sessions.remove(&id);
+        Ok(true)
+    }
+
+    pub async fn restore(&mut self, root: &Arc<Instance>, limit: usize) -> Result<()> {
+        ensure!(self.count()? <= limit, "stored weirs exceed max_instances");
+        let mut modules = HashMap::new();
+        let mut query = self
+            .db
+            .prepare("SELECT id,wasm,session_size FROM modules")?;
+        let mut rows = query.query([])?;
+        while let Some(row) = rows.next()? {
+            let id: i64 = row.get(0)?;
+            let wasm: Vec<u8> = row.get(1)?;
+            let runtime =
+                policy::Runtime::new(policy::compile(&wasm)?, row.get::<_, u32>(2)? as usize)
+                    .await?;
+            modules.insert(id, runtime.clone());
+            self.modules.insert(wasm, (id, runtime));
+        }
+        let mut instances = HashMap::<i64, Arc<Instance>>::new();
+        // IDs are topological: a grant can reference only earlier grants.
+        let mut query = self
+            .db
+            .prepare("SELECT id,token_hash,module,configuration FROM weirs ORDER BY id")?;
+        let mut slots = self
+            .db
+            .prepare("SELECT parent,subject FROM slots WHERE child=? ORDER BY slot")?;
+        let mut rows = query.query([])?;
+        while let Some(row) = rows.next()? {
+            let id = row.get(0)?;
+            let mut parents = Vec::new();
+            let mut edges = slots.query([id])?;
+            while let Some(edge) = edges.next()? {
+                parents.push(match edge.get::<_, Option<i64>>(0)? {
+                    Some(parent) => instances
+                        .get(&parent)
+                        .ok_or_else(|| anyhow::anyhow!("missing upstream"))?
+                        .clone(),
+                    None => {
+                        let sub: String = edge.get(1)?;
+                        let subject = self
+                            .users
+                            .get(&sub)
+                            .ok_or_else(|| anyhow::anyhow!("unknown subject"))?;
+                        root.bind_root(Env {
+                            user: Some(subject.clone()),
+                            configuration: None,
+                        })
+                    }
+                });
+            }
+            ensure!(
+                (1..=128).contains(&parents.len()),
+                "invalid stored upstream count"
+            );
+            let mut env = Env::delegated(parents.iter().map(|p| &p.env));
+            env.configuration = serde_cbor::from_slice(row.get_ref(3)?.as_blob()?)?;
+            let runtime = modules
+                .get(&row.get::<_, i64>(2)?)
+                .context("missing module")?;
+            let instance = Instance::bind(runtime.clone(), parents, env);
+            instances.insert(id, instance.clone());
+            if let Some(hash) = row.get::<_, Option<Hash>>(1)? {
+                self.active.insert(
+                    hash,
+                    Entry {
+                        id,
+                        instance,
+                        cancel: watch::channel(()).0,
+                    },
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn count(&self) -> Result<usize> {
+        Ok(self
+            .db
+            .query_row("SELECT count(*) FROM weirs", [], |row| row.get::<_, u32>(0))?
+            as usize)
+    }
+
+    pub fn lookup(&self, hash: Hash) -> Http<Access> {
+        let entry = self.active.get(&hash).ok_or(Status::UNAUTHORIZED)?;
+        Ok(Access {
+            instance: entry.instance.clone(),
+            lifetime: Lifetime {
+                parent: Some(entry.id),
+                expires: None,
+                revoked: entry.cancel.subscribe(),
+            },
+        })
+    }
+
+    pub fn runtime(&self, wasm: &[u8]) -> Option<Arc<policy::Runtime>> {
+        self.modules.get(wasm).map(|(_, runtime)| runtime.clone())
+    }
+
+    pub fn insert(
+        &mut self,
+        hash: Hash,
+        registration: inlet_weir::RegisterWeir,
+        runtime: Arc<policy::Runtime>,
+        parents: &[Access],
+        limit: usize,
+    ) -> Result<Status> {
+        // Recheck inside the same critical section as revocation, after compilation.
+        if !parents.iter().all(|p| p.lifetime.valid()) {
+            return Ok(Status::UNAUTHORIZED);
+        }
+        if self.count()? >= limit {
+            return Ok(Status::SERVICE_UNAVAILABLE);
+        }
+        let tx = self.db.transaction()?;
+        let inlet_weir::RegisterWeir {
+            wasm,
+            configuration,
+            session_size,
+            ..
+        } = registration;
+        let size = session_size.max(runtime.size() as u32);
+        let module = if let Some((id, _)) = self.modules.get(&wasm) {
+            tx.execute(
+                "UPDATE modules SET session_size=max(session_size,?) WHERE id=?",
+                params![size, id],
+            )?;
+            *id
+        } else {
+            tx.execute(
+                "INSERT INTO modules(wasm,session_size) VALUES (?,?)",
+                params![wasm, size],
+            )?;
+            tx.last_insert_rowid()
+        };
+        tx.execute(
+            "INSERT INTO weirs(token_hash,module,configuration) VALUES (?,?,?)",
+            params![hash, module, serde_cbor::to_vec(&configuration)?],
+        )?;
+        let id = tx.last_insert_rowid();
+        for (slot, parent) in parents.iter().enumerate() {
+            let (upstream, subject) = match parent.lifetime.parent {
+                None => (None, Some(&parent.instance.env.user.as_ref().unwrap().sub)),
+                Some(id) => (Some(id), None),
+            };
+            tx.execute(
+                "INSERT INTO slots(child,slot,parent,subject) VALUES (?,?,?,?)",
+                params![id, slot as u32, upstream, subject],
+            )?;
+        }
+        tx.commit()?;
+        let (_, shared) = self.modules.entry(wasm).or_insert((module, runtime));
+        shared.grow(size as usize);
+        let mut env = Env::delegated(parents.iter().map(|p| &p.instance.env));
+        env.configuration = Some(configuration);
+        let instance = Instance::bind(
+            shared.clone(),
+            parents.iter().map(|p| p.instance.clone()).collect(),
+            env,
+        );
+        self.active.insert(
+            hash,
+            Entry {
+                id,
+                instance,
+                cancel: watch::channel(()).0,
+            },
+        );
+        Ok(Status::OK)
+    }
+
+    pub fn revoke(&mut self, hash: Hash) -> Result<Status> {
+        let tx = self.db.transaction()?;
+        if tx.execute(
+            "UPDATE weirs SET token_hash=NULL WHERE token_hash=?",
+            [hash],
+        )? == 0
+        {
+            return Ok(Status::UNAUTHORIZED);
+        }
+        // Keep all policies reachable from a live token, including revoked parents.
+        tx.execute_batch(
+            "WITH RECURSIVE live(id) AS (
+            SELECT id FROM weirs WHERE token_hash IS NOT NULL
+            UNION SELECT parent FROM slots JOIN live ON child=live.id WHERE parent IS NOT NULL
+        ) DELETE FROM weirs WHERE id NOT IN (SELECT id FROM live);",
+        )?;
+        let removed = tx
+            .prepare("DELETE FROM modules WHERE id NOT IN (SELECT module FROM weirs) RETURNING id")?
+            .query_map([], |row| row.get::<_, i64>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        tx.commit()?;
+        self.modules.retain(|_, (id, _)| !removed.contains(id));
+        self.active.remove(&hash);
+        Ok(Status::NO_CONTENT)
+    }
+}
