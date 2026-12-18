@@ -1,6 +1,11 @@
 //! One serialized command loop per pod, independent of the API listener.
 use super::*;
 
+enum Capture {
+    Suspend,
+    Copy { fresh: bool },
+}
+
 fn serial(v: &mut Vm) -> Result<()> {
     let path = v.dir().join("serial");
     if !path.try_exists()? {
@@ -202,14 +207,22 @@ impl Pod {
         network::wire(&self.vms, &self.spec.links)?;
         self.state("running")
     }
-    fn capture(&mut self, r: &Request) -> Result<Value> {
-        let suspend = r.op == "suspend";
+    fn capture(&mut self, mode: Capture) -> Result<Value> {
+        let suspend = matches!(mode, Capture::Suspend);
+        let fresh = matches!(mode, Capture::Copy { fresh: true });
         if self.state != "running" {
             ensure!(
                 !suspend && matches!(self.state.as_str(), "stopped" | "suspended"),
                 "not running"
             );
-            return create_pod(&mut db()?, r, Some(self));
+            return create_pod(
+                &mut db()?,
+                &self.namespace,
+                NewPod::Copy {
+                    source: self,
+                    fresh,
+                },
+            );
         }
         for v in &self.vms {
             runtime::verify(v)?;
@@ -221,7 +234,7 @@ impl Pod {
             runtime::memory::compact(
                 self.vms
                     .iter()
-                    .filter(|v| suspend || (!r.fresh && v.machine.copy_ram)),
+                    .filter(|v| suspend || (!fresh && v.machine.copy_ram)),
             )?;
             for v in &self.vms {
                 runtime::pause(v, true)?;
@@ -234,7 +247,14 @@ impl Pod {
                 }
                 Ok(Value::Null)
             } else {
-                create_pod(&mut db()?, r, Some(self))
+                create_pod(
+                    &mut db()?,
+                    &self.namespace,
+                    NewPod::Copy {
+                        source: self,
+                        fresh,
+                    },
+                )
             }
         })();
         if result.is_ok() {
@@ -262,10 +282,8 @@ impl Pod {
         result
     }
     fn add_vm(&mut self, machine: Machine) -> Result<Value> {
-        let mut next = self.clone();
-        let index = next.vms.len();
-        next.append_vm(self.vms[0].network_group, machine)?;
-        next.validate()?;
+        let mut next = self.addition(machine)?;
+        let index = self.vms.len();
         let mut c = db()?;
         let mut pending = Pending::default();
         let vm = &mut next.vms[index];
@@ -285,26 +303,17 @@ impl Pod {
         *self = next;
         Ok(self.vms[index].resource())
     }
-    fn update(&mut self, r: Request, index: Option<usize>) -> Result<Value> {
-        let mut next = self.clone();
+    fn update(&mut self, update: Replacement) -> Result<Value> {
+        let (mut next, index) = self.replacement(&update)?;
         if let Some(i) = index {
-            let v = &mut next.vms[i];
             ensure!(
-                self.state == "stopped" && !v.saved,
+                self.state == "stopped" && !next.vms[i].saved,
                 "configuration requires cold stopped VM"
             );
-            v.machine = r.machine()?;
-            capacity(v)?;
-            v.generation += 1;
+            capacity(&mut next.vms[i])?;
         } else {
-            let Some(Spec::Pod(spec)) = r.spec else {
-                bail!("expected pod spec")
-            };
-            ensure!(!spec.frozen || self.state != "running", "running pod");
-            next.spec = spec;
-            next.generation += 1;
+            ensure!(!next.spec.frozen || self.state != "running", "running pod");
         }
-        next.validate()?;
         if self.state == "running" && next.spec.links != self.spec.links {
             let update =
                 network::wire(&self.vms, &next.spec.links).and_then(|_| save(&next, index));
@@ -320,28 +329,42 @@ impl Pod {
         *self = next;
         Ok(index.map_or_else(|| self.resource(), |i| self.vms[i].resource()))
     }
-    fn handle(&mut self, r: Request) -> Result<Value> {
-        ensure!(r.namespace == self.namespace, "unknown pod");
-        let vm = match (&r.pod, &r.vm) {
-            (Some(id), None) if id == &self.id => None,
-            (None, Some(id)) => Some(self.vm(id)?),
-            _ => bail!("unknown pod"),
-        };
-        let index = vm.map(|v| v.index);
+    fn handle(&mut self, r: PodRequest) -> Result<Value> {
+        use SupervisorOp::*;
+        ensure!(
+            r.namespace == self.namespace && r.pod == self.id,
+            "unknown pod"
+        );
         if self.graceful {
-            ensure!(r.op == "kill" && vm.is_none(), "pod is stopping");
+            ensure!(
+                matches!(r.command, PodCommand::Control(Kill(KillTarget::Pod { .. }))),
+                "pod is stopping"
+            );
             self.shutdown()?;
             return Ok(self.resource());
         }
-        match r.op.as_str() {
-            "create" => return self.add_vm(r.machine()?),
-            "serial" => {
+        let op = match r.command {
+            PodCommand::Control(op) => op,
+            PodCommand::Add(spec) => return self.add_vm(spec),
+            PodCommand::Replace(update) => return self.update(update),
+            PodCommand::Remove => {
+                ensure!(
+                    matches!(self.state.as_str(), "stopped" | "suspended"),
+                    "stop first"
+                );
+                delete(self)?;
+                self.state = "deleted".into();
+                return Ok(json!({"deleted":true}));
+            }
+        };
+        match op {
+            Serial { vm } => {
                 return Ok(
-                    json!({"data":vm.context("missing vm")?.live.log.lock().unwrap().iter().copied().collect::<Vec<_>>()}),
+                    json!({"data":self.vm(&vm)?.live.log.lock().unwrap().iter().copied().collect::<Vec<_>>()}),
                 );
             }
-            "metrics" => {
-                let v = vm.context("missing vm")?;
+            Metrics { vm } => {
+                let v = self.vm(&vm)?;
                 let mut m = if v.live.running {
                     metrics::sample(v)?
                 } else {
@@ -352,39 +375,18 @@ impl Pod {
                 m["capacity_bytes"] = json!(meta.len());
                 return Ok(m);
             }
-            _ => (),
-        }
-        ensure!(
-            vm.is_none() || matches!(r.op.as_str(), "kill" | "update"),
-            "pod operation"
-        );
-        match r.op.as_str() {
-            "update" => {
-                r.check(vm.map_or(self.generation, |v| v.generation))?;
-                return self.update(r, index);
-            }
-            "start" | "resume" => self.start(r.op == "resume")?,
-            "stop" | "kill" => {
+            Start { .. } => self.start(false)?,
+            Resume { .. } => self.start(true)?,
+            Stop { .. } | Kill(_) => {
                 ensure!(self.state == "running", "not running");
-                if let Some(i) = index {
-                    self.restart(i)?
-                } else if r.op == "stop" {
-                    self.stop()?
-                } else {
-                    self.shutdown()?
+                match op {
+                    Kill(KillTarget::Vm { vm }) => self.restart(self.vm(&vm)?.index)?,
+                    Kill(KillTarget::Pod { .. }) => self.shutdown()?,
+                    _ => self.stop()?,
                 }
             }
-            "copy" | "suspend" => return self.capture(&r),
-            "delete" => {
-                ensure!(
-                    matches!(self.state.as_str(), "stopped" | "suspended"),
-                    "stop first"
-                );
-                delete(self)?;
-                self.state = "deleted".into();
-                return Ok(json!({"deleted":true}));
-            }
-            _ => bail!("unknown operation"),
+            Copy { fresh, .. } => return self.capture(Capture::Copy { fresh }),
+            Suspend { .. } => return self.capture(Capture::Suspend),
         }
         Ok(self.resource())
     }
@@ -499,11 +501,11 @@ pub fn serve(id: &str) -> Result<()> {
             let (s, _) = listener.accept()?;
             s.set_read_timeout(Some(Duration::from_secs(5)))?;
             s.set_write_timeout(Some(Duration::from_secs(5)))?;
-            let Ok(r) = recv_limited::<Request>(&mut BufReader::new(&s), 64 << 20) else {
+            let Ok(r) = recv_limited::<PodRequest>(&mut BufReader::new(&s), 64 << 20) else {
                 continue;
             };
-            let adding = r.op == "create";
-            let stop = r.op == "stop";
+            let adding = matches!(r.command, PodCommand::Add(_));
+            let stop = matches!(r.command, PodCommand::Control(SupervisorOp::Stop { .. }));
             let result = p.handle(r);
             if adding && result.is_err() {
                 rollback_vm(&mut db()?, id)?;

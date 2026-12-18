@@ -55,18 +55,18 @@ The CLI sends `default` unless overridden with `--namespace` or `PASIV_NAMESPACE
 
 ## Creating and connecting VMs
 
-Each `create` takes one VM `spec` and returns the new VM. Omit `pod` to
+Create a VM with `kind: "vm"`. Direct pod creation is invalid. Omit `spec.pod` to
 create a stopped, unfrozen pod with no links. The first VM is its main VM.
 
 ```json
-{"version":1,"namespace":"build","op":"create","spec":{"args":["sh"],"tty":true,"uplink":true}}
+{"version":1,"namespace":"build","op":"create","kind":"vm","spec":{"args":["sh"],"tty":true,"uplink":true}}
 ```
 
 The response includes the VM ID in `vm` and its parent pod ID in `pod`.
-Supply the pod ID on another create request to append a sidecar.
+Supply the pod ID in `spec.pod` on another VM create request to append a sidecar.
 
 ```json
-{"version":1,"namespace":"build","op":"create","pod":"0123456789abcdef01234567","spec":{}}
+{"version":1,"namespace":"build","op":"create","kind":"vm","spec":{"pod":"0123456789abcdef01234567"}}
 ```
 
 The first VM remains the main VM. In a running pod the sidecar boots immediately
@@ -79,12 +79,12 @@ and interface numbers. Here the main VM has an uplink on interface 0, so
 the link uses its interface 1. The update returns the new pod generation.
 
 ```json
-{"version":1,"namespace":"build","op":"get","pod":"0123456789abcdef01234567"}
-{"version":1,"namespace":"build","op":"update","pod":"0123456789abcdef01234567","generation":1,"spec":{"frozen":false,"links":[[["aaaaaaaaaaaaaaaaaaaaaaaa",1],["bbbbbbbbbbbbbbbbbbbbbbbb",0]]]}}
+{"version":1,"namespace":"build","op":"get","kind":"pod","id":"0123456789abcdef01234567"}
+{"version":1,"namespace":"build","op":"update","kind":"pod","id":"0123456789abcdef01234567","generation":1,"spec":{"frozen":false,"links":[[["aaaaaaaaaaaaaaaaaaaaaaaa",1],["bbbbbbbbbbbbbbbbbbbbbbbb",0]]]}}
 {"version":1,"namespace":"build","op":"start","pod":"0123456789abcdef01234567"}
 ```
 
-Target a VM with `vm` alone. Target a pod with `pod` alone. Requests that
+For control operations, target a VM with `vm` alone. Target a pod with `pod` alone. Requests that
 supply both are invalid. The same rule applies to metadata owners. Each ID
 is resolved within the request namespace.
 
@@ -100,19 +100,28 @@ The second powers off the whole pod.
 
 | Operation | Target and arguments | Response |
 | --- | --- | --- |
-| `get` | Global, metadata object, pod or VM, optional `watch` | Namespace snapshot or requested resource, followed by changes if watching |
-| `create` | VM `spec` and optional `pod` | New VM |
-| `create_metadata` | `extension`, metadata `spec` and optional `name` | New metadata object |
-| `update` | Complete metadata, pod or VM `spec` | Updated resource |
+| `get` | `kind`, `id`, optional `watch` | Namespace snapshot or requested resource, followed by changes if watching |
+| `get_by_name` | `extension`, `name`, optional `watch` | Metadata object, followed by changes if watching |
+| `create` | `kind` (`vm` or `metadata`), `spec` | New VM or metadata object |
+| `update` | `kind`, `id`, current `generation`, complete `spec` | Updated resource |
 | `start`, `stop`, `kill` | Pod | Pod after transition |
 | `kill` | VM | Pod after restarting just that VM |
 | `copy` | Pod, optional `fresh` | Independent stopped, unfrozen pod |
 | `suspend`, `resume` | Pod | Suspended or running pod |
-| `delete` | Metadata object or stopped or suspended pod | Map with `deleted` true |
+| `delete` | `kind` and `id` of a metadata object or stopped or suspended pod | Map with `deleted` true |
 | `metrics` | Global or VM | Usage sample, including allocated and logical VM disk bytes |
 | `serial` | VM | `data` array of bytes from the last 64 KiB |
 | `exec` | VM, `args` array and optional `tty` | Process stream |
 | `attach` | VM | Main process stream |
+
+The `kind` values are `namespace`, `pod`, `vm` and `metadata`. The namespace is
+read-only and requires an explicit empty ID. For example, send
+`{"version":1,"namespace":"build","op":"get","kind":"namespace","id":""}`.
+All other IDs must be nonempty strings. Both read operations default to
+`watch: false`. Deleting a pod removes its VMs together.
+
+Only the fields listed for the selected operation and target are accepted.
+Omit unrelated fields even when their value would be `false` or `null`.
 
 Set `fresh` to true for a disk-only copy. Otherwise each VM’s `copy_ram` setting
 determines whether to include RAM. Copies start without
@@ -130,7 +139,7 @@ receive the initial value and each matching change on the open connection.
 For example, to follow a pod and its VMs, send this CBOR map.
 
 ```json
-{"version":1,"namespace":"build","op":"get","pod":"0123456789abcdef01234567","watch":true}
+{"version":1,"namespace":"build","op":"get","kind":"pod","id":"0123456789abcdef01234567","watch":true}
 ```
 
 Resource identity and `generation` are top-level fields. The writable fields
@@ -138,15 +147,15 @@ are in `spec`. Read-only runtime state is in `status` for pods and VMs.
 A pod's `vms` array contains its full VM resources.
 
 To update a resource, take its `spec` from `get`, edit it and send it back
-with the target and current `generation`. An update replaces the entire spec.
+with the target and current `generation`. An update replaces the entire spec. The namespace itself cannot be updated.
 
 | Resource | Identity | Spec | Status |
 | --- | --- | --- | --- |
 | Pod | `pod` | `frozen`, `links` | `state` |
-| VM | `vm` and parent `pod` | Machine settings below | `running`, `exit`, `saved`, `network` |
-| Metadata | `metadata`, `extension`, `name` | `owner`, `data` | None |
+| VM | `vm` and parent `pod` | Immutable `pod` and flat machine settings below | `running`, `exit`, `saved`, `network` |
+| Metadata | `metadata`, `extension`, `name` | `extension`, optional `name`, `owner`, `data` | None |
 
-Pod and metadata specs require both fields. Omitted machine settings take
+Pod specs require both fields. VM updates may omit `pod` or repeat the current parent ID. Omitted machine settings take
 their defaults. VM configuration changes require a stopped VM without saved
 RAM. Pod updates can replace links live or set `frozen` while stopped or suspended.
 
@@ -166,14 +175,15 @@ across all owners. Multiple unnamed objects are allowed per extension.
 The `spec.data` payload accepts any JSON-compatible CBOR value.
 
 ```json
-{"version":1,"namespace":"build","op":"create_metadata","extension":"example.org/jobs/v1","name":"build","spec":{"owner":"global","data":{"queued":true}}}
-{"version":1,"namespace":"build","op":"get","extension":"example.org/jobs/v1","name":"build"}
-{"version":1,"namespace":"build","op":"update","metadata":"0123456789abcdef01234567","generation":1,"spec":{"owner":"global","data":{"queued":false}}}
-{"version":1,"namespace":"build","op":"delete","metadata":"0123456789abcdef01234567"}
+{"version":1,"namespace":"build","op":"create","kind":"metadata","spec":{"extension":"example.org/jobs/v1","name":"build","owner":"global","data":{"queued":true}}}
+{"version":1,"namespace":"build","op":"get_by_name","extension":"example.org/jobs/v1","name":"build"}
+{"version":1,"namespace":"build","op":"update","kind":"metadata","id":"0123456789abcdef01234567","generation":1,"spec":{"extension":"example.org/jobs/v1","name":"build","owner":"global","data":{"queued":false}}}
+{"version":1,"namespace":"build","op":"delete","kind":"metadata","id":"0123456789abcdef01234567"}
 ```
 
-A `get` with or without `watch` accepts either the ID or both `extension` and `name`.
-Update and delete require the ID. Updates also require the current generation, starting at 1.
+Use `get` by ID or `get_by_name` with both strings. Updates and deletes
+require the ID so that name reuse cannot redirect a write. Updates require
+the current generation, starting at 1, and the original extension and name.
 Only the metadata object's generation advances.
 Global watches include these changes. An object watch follows its initial
 ID and ends with a `deleted` event carrying that ID.

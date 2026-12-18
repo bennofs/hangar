@@ -182,7 +182,7 @@ impl Vm {
         )
     }
     fn resource(&self) -> Value {
-        json!({"pod":self.pod,"vm":self.id,"generation":self.generation,"spec":self.machine,
+        json!({"pod":self.pod,"vm":self.id,"generation":self.generation,"spec":VmSpec {pod:Some(self.pod.clone()),machine:self.machine.clone()},
         "status":{"running":self.live.running,"exit":self.live.exit,"saved":self.saved,"network":self.lease.map(network::Lease::addresses)}})
     }
 }
@@ -255,50 +255,171 @@ enum Owner {
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct VmSpec {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pod: Option<String>,
+    #[serde(flatten)]
+    machine: Machine,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct MetadataSpec {
+    extension: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
     owner: Owner,
     data: Value,
 }
 
-#[derive(Serialize, Deserialize)]
-#[serde(untagged)]
-enum Spec {
-    Pod(PodSpec),
-    Metadata(MetadataSpec),
-    Vm(Machine),
+mod request;
+use request::*;
+
+enum Resource<'a> {
+    Pod(&'a str),
+    Vm(&'a str),
 }
 
-#[derive(Serialize, Deserialize, Default)]
-#[serde(deny_unknown_fields)]
-struct Request {
-    namespace: String,
-    version: u8,
-    op: String,
-    #[serde(default)]
-    fresh: bool,
-    #[serde(default)]
-    watch: bool,
-    metadata: Option<String>,
-    name: Option<String>,
-    extension: Option<String>,
-    spec: Option<Spec>,
-    pod: Option<String>,
-    vm: Option<String>,
-    generation: Option<u64>,
-    args: Option<Vec<String>>,
-    tty: Option<bool>,
+impl SupervisorOp {
+    fn target(&self) -> Resource<'_> {
+        use SupervisorOp::*;
+        match self {
+            Start { pod }
+            | Resume { pod }
+            | Stop { pod }
+            | Copy { pod, .. }
+            | Suspend { pod }
+            | Kill(KillTarget::Pod { pod }) => Resource::Pod(pod),
+            Metrics { vm } | Serial { vm } | Kill(KillTarget::Vm { vm }) => Resource::Vm(vm),
+        }
+    }
 }
-impl Request {
-    fn machine(&self) -> Result<Machine> {
-        let Some(Spec::Vm(machine)) = &self.spec else {
-            bail!("expected VM spec")
+
+#[derive(Serialize, Deserialize)]
+struct PodRequest {
+    namespace: String,
+    pod: String,
+    command: PodCommand,
+}
+
+fn submit(p: &Pod, command: PodCommand) -> Result<Value> {
+    let supervisor = connect(p)?;
+    send(
+        &supervisor,
+        &PodRequest {
+            namespace: p.namespace.clone(),
+            pod: p.id.clone(),
+            command,
+        },
+    )?;
+    recv_limited(&mut BufReader::new(supervisor), 64 << 20)
+}
+
+impl Pod {
+    // The broker checks the catalog snapshot. Repeat against serialized live
+    // state because membership and other resources can change independently.
+    fn replacement(&self, update: &Replacement) -> Result<(Pod, Option<usize>)> {
+        let mut next = self.clone();
+        let index = match update {
+            Replacement::Vm {
+                vm,
+                generation,
+                spec,
+            } => {
+                let i = self.vm(vm)?.index;
+                check_generation(*generation, self.vms[i].generation)?;
+                next.vms[i].machine = spec.clone();
+                next.vms[i].generation += 1;
+                Some(i)
+            }
+            Replacement::Pod {
+                generation, spec, ..
+            } => {
+                check_generation(*generation, self.generation)?;
+                next.spec = spec.clone();
+                next.generation += 1;
+                None
+            }
         };
-        Ok(machine.clone())
+        next.validate()?;
+        Ok((next, index))
     }
-    fn check(&self, g: u64) -> Result<()> {
-        ensure!(self.generation == Some(g), "expected generation {g}");
-        Ok(())
+    fn addition(&self, machine: Machine) -> Result<Pod> {
+        let mut next = self.clone();
+        next.append_vm(self.vms[0].network_group, machine)?;
+        next.validate()?;
+        Ok(next)
     }
+}
+
+fn create(c: &mut Connection, ns: &str, kind: Kind, spec: serde_cbor::Value) -> Result<Value> {
+    use serde_cbor::value::from_value;
+    match kind {
+        Kind::Namespace => bail!("cannot create namespace"),
+        Kind::Pod => bail!("create a VM without a pod"),
+        Kind::Metadata => mutate_metadata(c, ns, MetadataOp::Create(from_value(spec)?)),
+        Kind::Vm => {
+            let VmSpec { pod, machine } = from_value(spec)?;
+            let Some(id) = pod else {
+                return create_pod(c, ns, NewPod::Blank(machine));
+            };
+            Kind::Pod.validate_id(&id)?;
+            let p = load(c, ns, &id)?;
+            p.addition(machine.clone())?;
+            submit(&p, PodCommand::Add(machine))
+        }
+    }
+}
+
+fn update(
+    c: &mut Connection,
+    ns: &str,
+    kind: Kind,
+    id: String,
+    generation: u64,
+    spec: serde_cbor::Value,
+) -> Result<Value> {
+    use serde_cbor::value::from_value;
+    kind.validate_id(&id)?;
+    let (p, change) = match kind {
+        Kind::Namespace => bail!("cannot update namespace"),
+        Kind::Metadata => {
+            return mutate_metadata(
+                c,
+                ns,
+                MetadataOp::Update {
+                    id,
+                    generation,
+                    spec: from_value(spec)?,
+                },
+            );
+        }
+        Kind::Vm => {
+            let VmSpec { pod, machine: spec } = from_value(spec)?;
+            let vm = id;
+            let p = target_pod(c, ns, Resource::Vm(&vm))?;
+            ensure!(pod.is_none_or(|id| id == p.id), "VM pod is immutable");
+            (
+                p,
+                Replacement::Vm {
+                    vm,
+                    generation,
+                    spec,
+                },
+            )
+        }
+        Kind::Pod => {
+            let spec = from_value(spec)?;
+            (load(c, ns, &id)?, Replacement::Pod { generation, spec })
+        }
+    };
+    p.replacement(&change)?;
+    submit(&p, PodCommand::Replace(change))
+}
+
+fn check_generation(generation: u64, current: u64) -> Result<()> {
+    ensure!(generation == current, "expected generation {current}");
+    Ok(())
 }
 fn reply(s: &UnixStream, r: Result<Value>) -> Result<()> {
     send(s, &r.unwrap_or_else(|e| json!({"error":format!("{e:#}")})))
@@ -343,93 +464,79 @@ fn dispatch(s: &UnixStream) -> Result<Value> {
     s.set_read_timeout(Some(Duration::from_secs(30)))?;
     let mut input = BufReader::new(s.try_clone()?);
     let r: Request = recv(&mut input)?;
-    ensure!(!r.fresh || r.op == "copy", "fresh requires copy");
-    ensure!(!r.watch || r.op == "get", "watch requires get");
     ensure!(r.version == 1, "unsupported version");
     ensure!(
         !r.namespace.trim().is_empty() && r.namespace.len() <= 255,
         "invalid namespace"
     );
-    ensure!(
-        r.spec.is_none() || matches!(r.op.as_str(), "create" | "create_metadata" | "update"),
-        "unexpected spec"
-    );
-    ensure!(r.vm.is_none() || r.pod.is_none(), "specify a pod or a VM");
-    if r.op == "create" {
-        ensure!(
-            r.vm.is_none() && r.generation.is_none(),
-            "unexpected VM ID or generation"
-        );
-    }
     let mut c = db()?;
-    let metadata = r.metadata.is_some()
-        || r.extension.is_some()
-        || r.name.is_some()
-        || r.op == "create_metadata";
-    if metadata {
-        ensure!(
-            r.pod.is_none() && r.vm.is_none(),
-            "ambiguous metadata target"
-        );
-        if r.op != "get" {
-            return mutate_metadata(&mut c, &r);
+    let ns = &r.namespace;
+    let (vm, msg) = match r.op {
+        Operation::Supervisor(op) => {
+            return submit(&target_pod(&c, ns, op.target())?, PodCommand::Control(op));
         }
-    }
-    match r.op.as_str() {
-        "get" => observe(&mut c, s, &r),
-        "create" if r.pod.is_none() => create_pod(&mut c, &r, None),
-        "metrics" if r.pod.is_none() && r.vm.is_none() => {
-            metrics::namespace(&list(&c, &r.namespace)?)
-        }
-        _ => {
-            let p = target_pod(&c, &r)?;
-            if matches!(r.op.as_str(), "exec" | "attach") {
-                let v = p.vm(r.vm.as_deref().context("missing VM")?)?;
-                ensure!(
-                    p.state == "running" && !v.machine.mode.firmware(),
-                    "agent unavailable"
-                );
-                runtime::verify(v)?;
-                let msg = if r.op == "attach" {
-                    Guest::Attach
-                } else {
-                    Guest::Run(Job {
-                        args: r.args.context("missing args")?,
-                        tty: r.tty.unwrap_or(false),
-                    })
-                };
-                let guest = runtime::stream(v, &msg)?;
-                guest.set_read_timeout(None)?;
-                s.set_read_timeout(None)?;
-                let writer = guest.try_clone()?;
-                thread::spawn(move || {
-                    while let Ok(
-                        f @ (Frame::Data(_)
-                        | Frame::Size(..)
-                        | Frame::Interrupt
-                        | Frame::Detach
-                        | Frame::Eof),
-                    ) = recv(&mut input)
-                    {
-                        if send(&writer, &f).is_err() {
-                            break;
-                        }
-                    }
-                    let _ = writer.shutdown(std::net::Shutdown::Write);
-                });
-                let mut reader = BufReader::new(guest);
-                loop {
-                    let f: Frame = recv(&mut reader)?;
-                    if matches!(f, Frame::Exit(_) | Frame::ShellExit(_) | Frame::Detached) {
-                        return Ok(serde_json::to_value(f)?);
-                    }
-                    send(s, &f)?;
-                }
+        Operation::Broker(op) => match op {
+            BrokerOp::Get { kind, id, watch } => {
+                kind.validate_id(&id)?;
+                return observe(&mut c, s, ns, Lookup::Id(kind, id), watch);
             }
-            let supervisor = connect(&p)?;
-            send(&supervisor, &r)?;
-            recv_limited(&mut BufReader::new(supervisor), 64 << 20)
+            BrokerOp::GetByName {
+                extension,
+                name,
+                watch,
+            } => return observe(&mut c, s, ns, Lookup::Named { extension, name }, watch),
+            BrokerOp::Update {
+                kind,
+                id,
+                generation,
+                spec,
+            } => return update(&mut c, ns, kind, id, generation, spec),
+            BrokerOp::Create { kind, spec } => return create(&mut c, ns, kind, spec),
+            BrokerOp::Delete { kind, id } => {
+                kind.validate_id(&id)?;
+                return match kind {
+                    Kind::Metadata => {
+                        mutate_metadata(&mut c, ns, MetadataOp::Delete { metadata: id })
+                    }
+                    Kind::Pod => submit(&load(&c, ns, &id)?, PodCommand::Remove),
+                    Kind::Vm => bail!("delete the parent pod"),
+                    Kind::Namespace => bail!("cannot delete namespace"),
+                };
+            }
+            BrokerOp::Metrics {} => return metrics::namespace(&list(&c, ns)?),
+            BrokerOp::Exec { vm, args, tty } => (vm, Guest::Run(Job { args, tty })),
+            BrokerOp::Attach { vm } => (vm, Guest::Attach),
+        },
+    };
+    let p = target_pod(&c, ns, Resource::Vm(&vm))?;
+    let v = p.vm(&vm)?;
+    ensure!(
+        p.state == "running" && !v.machine.mode.firmware(),
+        "agent unavailable"
+    );
+    runtime::verify(v)?;
+    let guest = runtime::stream(v, &msg)?;
+    guest.set_read_timeout(None)?;
+    s.set_read_timeout(None)?;
+    let writer = guest.try_clone()?;
+    thread::spawn(move || {
+        while let Ok(
+            f @ (Frame::Data(_) | Frame::Size(..) | Frame::Interrupt | Frame::Detach | Frame::Eof),
+        ) = recv(&mut input)
+        {
+            if send(&writer, &f).is_err() {
+                break;
+            }
         }
+        let _ = writer.shutdown(std::net::Shutdown::Write);
+    });
+    let mut reader = BufReader::new(guest);
+    loop {
+        let f: Frame = recv(&mut reader)?;
+        if matches!(f, Frame::Exit(_) | Frame::ShellExit(_) | Frame::Detached) {
+            return Ok(serde_json::to_value(f)?);
+        }
+        send(s, &f)?;
     }
 }
 fn main() -> Result<()> {

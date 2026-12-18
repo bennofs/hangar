@@ -65,15 +65,10 @@ fn vm_parent(c: &Connection, ns: &str, vm: &str) -> Result<String> {
         [ns,vm], |row| row.get(0)).context("unknown VM")
 }
 
-pub fn target_pod(c: &Connection, r: &Request) -> Result<Pod> {
-    if let Some(vm) = &r.vm {
-        load(c, &r.namespace, &vm_parent(c, &r.namespace, vm)?)
-    } else {
-        load(
-            c,
-            &r.namespace,
-            r.pod.as_deref().context("missing pod or VM")?,
-        )
+pub fn target_pod(c: &Connection, ns: &str, target: Resource<'_>) -> Result<Pod> {
+    match target {
+        Resource::Pod(id) => load(c, ns, id),
+        Resource::Vm(id) => load(c, ns, &vm_parent(c, ns, id)?),
     }
 }
 
@@ -170,21 +165,18 @@ fn metadata_resource(row: &rusqlite::Row) -> Result<Value> {
     let generation: i64 = row.get(5)?;
     let data: Value = unpack(row.get(6)?)?;
     Ok(
-        json!({"metadata":id,"extension":extension,"name":name,"generation":generation,"spec":MetadataSpec {owner, data}}),
+        json!({"metadata":id,"extension":extension,"name":name,"generation":generation,"spec":MetadataSpec {extension,name,owner, data}}),
     )
 }
 
 const METADATA: &str =
     "SELECT id,extension,name,owner,vm,generation,data FROM metadata_objects WHERE namespace=?";
 
-fn metadata(c: &Connection, r: &Request) -> Result<Value> {
-    let (filter, args): (_, &[&dyn rusqlite::ToSql]) = match (&r.metadata, &r.extension, &r.name) {
-        (Some(id), None, None) => ("id=?", &[&r.namespace, id]),
-        (None, Some(extension), Some(name)) => {
-            ("extension=? AND name=?", &[&r.namespace, extension, name])
-        }
-        _ => bail!("specify metadata ID or extension and name"),
-    };
+fn metadata(c: &Connection, ns: &str, id: &str) -> Result<Value> {
+    lookup_metadata(c, "id=?", &[&ns, &id])
+}
+
+fn lookup_metadata(c: &Connection, filter: &str, args: &[&dyn rusqlite::ToSql]) -> Result<Value> {
     let mut stmt = c.prepare(&format!("{METADATA} AND {filter}"))?;
     metadata_resource(stmt.query(args)?.next()?.context("unknown metadata")?)
 }
@@ -200,97 +192,91 @@ fn delete_metadata(c: &Connection, ns: &str, id: &str) -> Result<Value> {
     Ok(v)
 }
 
-pub fn mutate_metadata(c: &mut Connection, r: &Request) -> Result<Value> {
+pub fn mutate_metadata(c: &mut Connection, ns: &str, op: MetadataOp) -> Result<Value> {
     let t = c.transaction_with_behavior(Immediate)?;
-    if r.op == "delete" {
-        let id = r.metadata.as_ref().context("missing metadata ID")?;
-        ensure!(
-            r.extension.is_none() && r.name.is_none(),
-            "delete by metadata ID"
-        );
-        let v = delete_metadata(&t, &r.namespace, id)?;
-        t.commit()?;
-        return Ok(v);
-    }
-    ensure!(
-        matches!(r.op.as_str(), "create_metadata" | "update"),
-        "invalid metadata operation"
-    );
-    let Some(Spec::Metadata(spec)) = &r.spec else {
-        bail!("expected metadata spec")
+    let columns = |spec: &MetadataSpec| -> Result<_> {
+        // Keep the parent pod for cascading deletes, even for VM owners.
+        let (pod, vm) = match &spec.owner {
+            Owner::Pod(id) => (Some(load(&t, ns, id)?.id), None),
+            Owner::Vm(id) => (Some(vm_parent(&t, ns, id)?), Some(id.clone())),
+            Owner::Global => (None, None),
+        };
+        Ok((pod, vm, pack(&spec.data)?))
     };
-    // Keep the parent pod for cascading deletes, even for VM owners.
-    let (pod, vm) = match &spec.owner {
-        Owner::Pod(id) => (Some(load(&t, &r.namespace, id)?.id), None),
-        Owner::Vm(id) => (Some(vm_parent(&t, &r.namespace, id)?), Some(id)),
-        Owner::Global => (None, None),
+    let id = match op {
+        MetadataOp::Delete { metadata } => {
+            let v = delete_metadata(&t, ns, &metadata)?;
+            t.commit()?;
+            return Ok(v);
+        }
+        MetadataOp::Create(spec) => {
+            let MetadataSpec {
+                extension, name, ..
+            } = &spec;
+            let (pod, vm, data) = columns(&spec)?;
+            ensure!(!extension.is_empty(), "missing extension");
+            ensure!(name.as_deref() != Some(""), "empty metadata name");
+            let id = random(12)?;
+            let inserted = t.execute(
+                "INSERT INTO metadata_objects(namespace,id,extension,name,owner,vm,generation,data) VALUES(?,?,?,?,?,?,1,?) ON CONFLICT(namespace,extension,name) DO NOTHING",
+                params![ns,id,extension,name,pod,vm,data],
+            )?;
+            ensure!(inserted == 1, "metadata name already exists");
+            id
+        }
+        MetadataOp::Update {
+            id,
+            generation,
+            spec,
+        } => {
+            let (pod, vm, data) = columns(&spec)?;
+            let current = metadata(&t, ns, &id)?;
+            ensure!(
+                current["extension"] == spec.extension && current["name"] == json!(spec.name),
+                "metadata extension and name are immutable"
+            );
+            check_generation(generation, current["generation"].as_u64().unwrap())?;
+            t.execute(
+                "UPDATE metadata_objects SET generation=generation+1,owner=?,vm=?,data=? WHERE namespace=? AND id=?",
+                params![pod,vm,data,ns,id],
+            )?;
+            id
+        }
     };
-    let data = pack(&spec.data)?;
-    let id = if r.op == "create_metadata" {
-        ensure!(
-            r.metadata.is_none() && r.generation.is_none(),
-            "unexpected metadata ID or generation"
-        );
-        let extension = r
-            .extension
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .context("missing extension")?;
-        ensure!(r.name.as_deref() != Some(""), "empty metadata name");
-        let id = random(12)?;
-        let inserted = t.execute(
-            "INSERT INTO metadata_objects(namespace,id,extension,name,owner,vm,generation,data) VALUES(?,?,?,?,?,?,1,?) ON CONFLICT(namespace,extension,name) DO NOTHING",
-            params![r.namespace,id,extension,r.name,pod,vm,data],
-        )?;
-        ensure!(inserted == 1, "metadata name already exists");
-        id
-    } else {
-        let id = r.metadata.as_ref().context("missing metadata ID")?;
-        let current = metadata(&t, r)?;
-        r.check(current["generation"].as_u64().unwrap())?;
-        t.execute(
-            "UPDATE metadata_objects SET generation=generation+1,owner=?,vm=?,data=? WHERE namespace=? AND id=?",
-            params![pod,vm,data,r.namespace,id],
-        )?;
-        id.clone()
-    };
-    let v = metadata(
-        &t,
-        &Request {
-            namespace: r.namespace.clone(),
-            metadata: Some(id),
-            ..Default::default()
-        },
-    )?;
-    event(&t, &r.namespace, &v)?;
+    let v = metadata(&t, ns, &id)?;
+    event(&t, ns, &v)?;
     t.commit()?;
     Ok(v)
 }
 
-pub fn observe(c: &mut Connection, s: &UnixStream, r: &Request) -> Result<Value> {
+pub fn observe(
+    c: &mut Connection,
+    s: &UnixStream,
+    ns: &str,
+    target: Lookup,
+    watch: bool,
+) -> Result<Value> {
     let t = c.transaction()?;
-    let ns = &r.namespace;
     let mut seq = sequence(&t, ns)?;
-    let initial = if r.metadata.is_some() || r.extension.is_some() || r.name.is_some() {
-        metadata(&t, r)?
-    } else if r.pod.is_some() || r.vm.is_some() {
-        let p = target_pod(&t, r)?;
-        if let Some(id) = &r.vm {
-            p.vm(id)?.resource()
-        } else {
-            p.resource()
+    let initial = match &target {
+        Lookup::Id(Kind::Metadata, id) => metadata(&t, ns, id)?,
+        Lookup::Named { extension, name } => {
+            lookup_metadata(&t, "extension=? AND name=?", &[&ns, extension, name])?
         }
-    } else {
-        let objects = t
-            .prepare(&format!("{METADATA} ORDER BY id"))?
-            .query([ns])?
-            .and_then(metadata_resource)
-            .collect::<Result<Vec<_>>>()?;
-        let (cpus, memory_mib) = supervisor::host_capacity()?;
-        json!({"global":{"cpus":cpus,"memory_mib":memory_mib},"metadata":objects,"pods":list(&t,ns)?.iter().map(Pod::resource).collect::<Vec<_>>()})
+        Lookup::Id(Kind::Pod, pod) => load(&t, ns, pod)?.resource(),
+        Lookup::Id(Kind::Vm, vm) => target_pod(&t, ns, Resource::Vm(vm))?.vm(vm)?.resource(),
+        Lookup::Id(Kind::Namespace, _) => {
+            let objects = t
+                .prepare(&format!("{METADATA} ORDER BY id"))?
+                .query([ns])?
+                .and_then(metadata_resource)
+                .collect::<Result<Vec<_>>>()?;
+            let (cpus, memory_mib) = supervisor::host_capacity()?;
+            json!({"global":{"cpus":cpus,"memory_mib":memory_mib},"metadata":objects,"pods":list(&t,ns)?.iter().map(Pod::resource).collect::<Vec<_>>()})
+        }
     };
     t.commit()?;
-    if !r.watch {
+    if !watch {
         return Ok(initial);
     }
     send(s, &initial)?;
@@ -324,7 +310,7 @@ pub fn observe(c: &mut Connection, s: &UnixStream, r: &Request) -> Result<Value>
             if initial.get("pod").is_some_and(|id| v["pod"] != *id) {
                 continue;
             }
-            if let Some(id) = &r.vm {
+            if let Lookup::Id(Kind::Vm, id) = &target {
                 if v["deleted"] == true {
                     return Ok(v);
                 }
@@ -388,50 +374,55 @@ pub fn blank_disk(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn create_pod(c: &mut Connection, r: &Request, source: Option<&Pod>) -> Result<Value> {
-    c.execute(
-        "INSERT OR IGNORE INTO namespaces(name) VALUES(?)",
-        [&r.namespace],
-    )?;
+pub enum NewPod<'a> {
+    Blank(Machine),
+    Copy { source: &'a Pod, fresh: bool },
+}
+
+pub fn create_pod(c: &mut Connection, ns: &str, new: NewPod<'_>) -> Result<Value> {
+    c.execute("INSERT OR IGNORE INTO namespaces(name) VALUES(?)", [ns])?;
     // Namespace rows are permanent. Their IDs double as stable Linux link
     // groups across supervisor restarts, including when an uplink is added later.
-    let network_group = c.query_row(
-        "SELECT id FROM namespaces WHERE name=?",
-        [&r.namespace],
-        |row| row.get::<_, u32>(0),
-    )?;
+    let network_group = c.query_row("SELECT id FROM namespaces WHERE name=?", [ns], |row| {
+        row.get::<_, u32>(0)
+    })?;
     let mut p = Pod {
-        namespace: r.namespace.clone(),
+        namespace: ns.to_owned(),
         id: random(12)?,
         generation: 1,
         state: "stopped".into(),
         ..Default::default()
     };
-    if let Some(src) = source {
-        for vm in &src.vms {
-            p.append_vm(network_group, vm.machine.clone())?;
+    let source = match new {
+        NewPod::Copy { source: src, fresh } => {
+            for vm in &src.vms {
+                p.append_vm(network_group, vm.machine.clone())?;
+            }
+            let ids: BTreeMap<_, _> = src
+                .vms
+                .iter()
+                .zip(&p.vms)
+                .map(|(old, new)| (&old.id, &new.id))
+                .collect();
+            p.spec.links = src.spec.links.clone();
+            for (id, _) in p.spec.links.iter_mut().flatten() {
+                *id = (*ids.get(&*id).context("unknown VM")?).clone();
+            }
+            Some((src, fresh))
         }
-        let ids: BTreeMap<_, _> = src
-            .vms
-            .iter()
-            .zip(&p.vms)
-            .map(|(old, new)| (&old.id, &new.id))
-            .collect();
-        p.spec.links = src.spec.links.clone();
-        for (id, _) in p.spec.links.iter_mut().flatten() {
-            *id = (*ids.get(&*id).context("unknown VM")?).clone();
+        NewPod::Blank(spec) => {
+            p.append_vm(network_group, spec)?;
+            None
         }
-    } else {
-        p.append_vm(network_group, r.machine()?)?;
-    }
+    };
     p.validate()?;
     let mut pending = Pending::default();
     for v in &mut p.vms {
         let dir = pending.prepare(v)?;
         let disk = dir.join("disk");
-        if let Some(s) = source {
+        if let Some((s, fresh)) = source {
             let from = &s.vms[v.index];
-            v.saved = !r.fresh && from.machine.copy_ram && (from.live.running || from.saved);
+            v.saved = !fresh && from.machine.copy_ram && (from.live.running || from.saved);
             if from.live.running {
                 runtime::snapshot(from, &dir, v.saved)?;
             } else {
@@ -463,7 +454,7 @@ pub fn create_pod(c: &mut Connection, r: &Request, source: Option<&Pod>) -> Resu
     }
     // Capture every disk, TPM and VM before letting any source run again.
     // The destination stays private until all RAM files have been synced.
-    if let Some(s) = source
+    if let Some((s, _)) = source
         && s.state == "running"
     {
         for from in &s.vms {
@@ -581,20 +572,41 @@ mod tests {
     fn metadata_update_requires_a_complete_spec() -> Result<()> {
         let mut c = Connection::open_in_memory()?;
         schema(&c)?;
-        let mut request = json!({"version":1,"namespace":"test","op":"create_metadata","extension":"app","spec":{"owner":"global","data":{}}});
-        let mut send = |v: &Value| {
-            let r: Request = serde_cbor::from_slice(&serde_cbor::to_vec(v)?)?;
-            mutate_metadata(&mut c, &r)
+        let spec = json!({"extension":"app","name":"key","owner":"global","data":{}});
+        let object = create(
+            &mut c,
+            "test",
+            Kind::Metadata,
+            serde_cbor::value::to_value(&spec)?,
+        )?;
+        assert_eq!(object["spec"], spec);
+        let id = object["metadata"].as_str().unwrap();
+        let mut replace = |spec: Value| {
+            update(
+                &mut c,
+                "test",
+                Kind::Metadata,
+                id.into(),
+                1,
+                serde_cbor::value::to_value(spec)?,
+            )
         };
-        let object = send(&request)?;
-        assert_eq!(object["spec"]["data"], json!({}));
-        request = json!({"version":1,"namespace":"test","op":"update",
-            "metadata":object["metadata"],"generation":1});
-        assert!(send(&request).is_err());
-        request["spec"] = json!({"owner":"global","data":null});
-        let updated = send(&request)?;
-        assert_eq!(updated["spec"].get("data"), Some(&Value::Null));
+        for field in ["extension", "name", "owner", "data"] {
+            let mut invalid = spec.clone();
+            invalid.as_object_mut().unwrap().remove(field);
+            assert!(replace(invalid).is_err());
+        }
+        for field in ["extension", "name"] {
+            let mut invalid = spec.clone();
+            invalid[field] = json!("changed");
+            assert!(replace(invalid).is_err());
+        }
+        let mut next = object["spec"].clone();
+        next["data"] = Value::Null;
+        let updated = replace(next.clone())?;
+        assert_eq!(updated["spec"], next);
         assert_eq!(updated["generation"], 2);
+        assert!(replace(next).is_err());
         Ok(())
     }
 
