@@ -14,6 +14,7 @@
       in {
         default = relai;
         inherit relai;
+        static = import ./package.nix { pkgs = pkgs.pkgsStatic; inherit crane; };
       });
   };
 }

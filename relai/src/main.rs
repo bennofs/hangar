@@ -3,6 +3,8 @@
 mod app;
 mod audit;
 mod engine;
+#[cfg(target_os = "linux")]
+mod pod;
 mod policy;
 mod provider;
 mod stack;
@@ -69,6 +71,8 @@ enum Ingress {
     Stream(Link),
     Raw(Link),
     #[cfg(target_os = "linux")]
+    Pod(pod::Interface),
+    #[cfg(target_os = "linux")]
     Vhost(Box<vhost::Backend>),
 }
 impl Ingress {
@@ -76,6 +80,8 @@ impl Ingress {
         match self {
             Self::Stream(link) => link.pump(e, buf, true),
             Self::Raw(link) => link.pump(e, buf, false),
+            #[cfg(target_os = "linux")]
+            Self::Pod(interface) => interface.pump(e, buf),
             #[cfg(target_os = "linux")]
             Self::Vhost(v) => v.pump(e, buf),
         }
@@ -193,13 +199,14 @@ fn run() -> Result<()> {
         }
         None | Some("--help" | "-h") => {
             println!(
-                "relai check FILE [--settings]\nrelai run --config FILE (--fd STREAM | --ethernet-fd RAW | --vhost-user PATH) [--ready-fd FD]\nrelai logs DIR [--filter TEXT] [--follow]\nrelai pcap DIR [--follow]"
+                "relai check FILE [--settings]\nrelai run --config FILE (--fd STREAM | --ethernet-fd RAW | --vhost-user PATH) [--ready-fd FD]\nrelai pod eth1 FILE [eth2 FILE ...] [--ready-fd FD] (Linux)\nrelai logs DIR [--filter TEXT] [--follow]\nrelai pcap DIR [--follow]"
             );
             return Ok(());
         }
         _ => (),
     }
-    let passt = flag("--one-off") && flag("--ipv4-only");
+    let pod = args[0] == "pod";
+    let passt = !pod && flag("--one-off") && flag("--ipv4-only");
     let path = value("--config")
         .map(PathBuf::from)
         .unwrap_or(env::current_exe()?.with_extension("toml"));
@@ -219,81 +226,45 @@ fn run() -> Result<()> {
         ensure!(b == [1], "daemon not ready");
         return Ok(());
     }
-    let mut sources = Sources::read(&path).context("reading configuration")?;
-    let c = sources.compile().context("compiling policy")?;
-    if passt {
-        ensure!(
-            c.prefix().is_none() && c.inbound.is_empty(),
-            "passt is outbound IPv4 only"
-        );
-        for (key, expected) in [
-            ("--address", c.v4().to_string()),
-            ("--gateway", c.gw().to_string()),
-            ("--netmask", c.prefix_len_v4().to_string()),
-            ("--mac-addr", "02:02:02:02:02:03".into()),
-            ("--tcp-ports", "none".into()),
-            ("--udp-ports", "none".into()),
-        ] {
-            if let Some(v) = value(key) {
-                ensure!(v == expected, "unsupported {key} {v}")
-            }
-        }
-    }
-    for &p in &c.inbound {
-        ensure!(
-            socket::getsockopt(p, socket::sockopt::SockType)? == SockType::Datagram,
-            "invalid packet fd"
-        );
-        socket::getpeername::<UnixAddr>(p)?;
-    }
-    let audit = audit::Journal::open(c.log.clone(), &c.pcap)?;
-    let usage = c
-        .audit_socket
-        .as_ref()
-        .map(|path| audit::live::listen(path, audit.clone(), c.pcap.directory.clone()))
-        .transpose()?;
-    let mut e = Engine::new(c, audit.clone(), passt);
-    e.providers.listen(&e.cfg)?;
-    let link = |key| -> Result<Link> {
-        let fd = value(key).context("missing Ethernet fd")?.parse()?;
-        ensure!(fd >= 0, "invalid ingress");
-        ensure!(!e.cfg.inbound.contains(&fd), "invalid packet fd");
-        nonblock(fd)?;
-        Ok(Link {
-            fd,
-            ..Link::default()
-        })
-    };
-    let mut ingress = match (flag("--fd"), flag("--ethernet-fd"), value("--vhost-user")) {
-        (true, false, None) => {
-            let link = link("--fd")?;
-            ensure!(
-                socket::getsockopt(link.fd, socket::sockopt::SockType)? == SockType::Stream,
-                "expected stream"
-            );
-            socket::getpeername::<UnixAddr>(link.fd)?;
-            Ingress::Stream(link)
-        }
-        (false, true, None) => Ingress::Raw(link("--ethernet-fd")?),
-        #[cfg(target_os = "linux")]
-        (false, false, Some(path)) => {
-            Ingress::Vhost(Box::new(vhost::Backend::open(path.as_ref())?))
-        }
-        _ => anyhow::bail!("select exactly one Ethernet ingress"),
-    };
     let stop = Arc::new(AtomicBool::new(false));
     for sig in [signal_hook::consts::SIGTERM, signal_hook::consts::SIGINT] {
         signal_hook::flag::register(sig, stop.clone())?;
     }
-    let s = stop.clone();
-    let policy = e.policy.clone();
-    thread::Builder::new().spawn(move || {
-        while !s.load(Ordering::Relaxed) {
-            Policy::expire(&policy);
-            thread::sleep(Duration::from_millis(250))
+
+    let mut workers = Vec::new();
+    if pod {
+        let pairs = match &args[1..] {
+            [pairs @ .., key, _] if key == "--ready-fd" => pairs,
+            pairs => pairs,
+        };
+        ensure!(
+            !pairs.is_empty() && pairs.len() % 2 == 0,
+            "expected INTERFACE CONFIG pairs"
+        );
+        let mut names = std::collections::HashSet::new();
+        for pair in pairs.chunks_exact(2) {
+            let name = &pair[0];
+            let index = name
+                .strip_prefix("eth")
+                .and_then(|i| i.parse::<u32>().ok())
+                .context("expected ethN")?;
+            ensure!(
+                index > 0 && *name == format!("eth{index}") && names.insert(name),
+                "expected distinct pod interfaces, eth0 is reserved for the uplink"
+            );
         }
-    })?;
-    let refresh = start_refresh(e.policy.clone())?;
+        for pair in pairs.chunks_exact(2) {
+            workers.push(Worker::open(
+                (&pair[1]).into(),
+                Some(&pair[0]),
+                false,
+                &stop,
+                &args,
+            )?);
+        }
+    } else {
+        workers.push(Worker::open(path, None, passt, &stop, &args)?);
+    }
     if let Some(f) = value("--ready-fd") {
         ensure!(unistd::write(f.parse()?, b"1")? == 1, "readiness failed")
     }
@@ -307,39 +278,177 @@ fn run() -> Result<()> {
     let mut last = Instant::now();
     let result = (|| -> Result<()> {
         while !stop.load(Ordering::Relaxed) {
-            if !ingress.pump(&mut e, &mut buf)? {
-                break;
-            }
-            if let Some(requests) = &usage
-                && let Ok(reply) = requests.try_recv()
-            {
-                let _ = reply.send(e.usage());
+            for worker in &mut workers {
+                if !worker.ingress.pump(&mut worker.engine, &mut buf)? {
+                    return Ok(());
+                }
+                if let Some(requests) = &worker.usage
+                    && let Ok(reply) = requests.try_recv()
+                {
+                    let _ = reply.send(worker.engine.usage());
+                }
             }
             if last.elapsed() >= Duration::from_millis(200) {
                 last = Instant::now();
-                match Sources::read(&path) {
-                    Ok(new) if new != sources => {
-                        sources = new;
-                        match sources.compile().and_then(|c| e.reload(c)) {
-                            Ok(()) => {
-                                // A pending refresh will pick up the latest config.
-                                let _ = refresh.try_send(());
-                            }
-                            Err(err) => eprintln!("{:#}", failure("reload rejected", err)),
-                        }
-                    }
-                    Err(err) => eprintln!("{:#}", failure("reload failed", err)),
-                    _ => (),
+                for worker in &mut workers {
+                    worker.reload()?;
                 }
-                audit.lock().unwrap().tick()?;
             }
             thread::sleep(Duration::from_millis(1))
         }
         Ok(())
     })();
     stop.store(true, Ordering::Relaxed);
-    e.shutdown()?;
-    result
+    let mut shutdown = Ok(());
+    for worker in &mut workers {
+        shutdown = shutdown.and(worker.engine.shutdown());
+    }
+    result.and(shutdown)
+}
+
+fn compile(sources: &Sources, interface: Option<&str>) -> Result<policy::Config> {
+    let mut c = sources.compile()?;
+    if let Some(name) = interface {
+        ensure!(
+            c.inbound.is_empty(),
+            "pod mode does not take inherited packet descriptors"
+        );
+        // Even when all peers use the same policy, rotation and retention
+        // must never operate on another peer's files.
+        for dir in [&mut c.log.directory, &mut c.pcap.directory] {
+            *dir = format!("{dir}/{name}");
+        }
+    }
+    Ok(c)
+}
+
+struct Worker<'a> {
+    path: PathBuf,
+    interface: Option<&'a str>,
+    sources: Sources,
+    engine: Engine,
+    ingress: Ingress,
+    usage: Option<mpsc::Receiver<mpsc::Sender<serde_json::Value>>>,
+    refresh: mpsc::SyncSender<()>,
+}
+
+impl<'a> Worker<'a> {
+    fn open(
+        path: PathBuf,
+        interface: Option<&'a str>,
+        passt: bool,
+        stop: &Arc<AtomicBool>,
+        args: &[String],
+    ) -> Result<Self> {
+        let value = |key: &str| args.windows(2).find(|a| a[0] == key).map(|p| p[1].as_str());
+        let flag = |key: &str| args.iter().any(|a| a == key);
+        let sources = Sources::read(&path).context("reading configuration")?;
+        let c = compile(&sources, interface).context("compiling policy")?;
+        if passt {
+            ensure!(
+                c.prefix().is_none() && c.inbound.is_empty(),
+                "passt is outbound IPv4 only"
+            );
+            for (key, expected) in [
+                ("--address", c.v4().to_string()),
+                ("--gateway", c.gw().to_string()),
+                ("--netmask", c.prefix_len_v4().to_string()),
+                ("--mac-addr", "02:02:02:02:02:03".into()),
+                ("--tcp-ports", "none".into()),
+                ("--udp-ports", "none".into()),
+            ] {
+                if let Some(v) = value(key) {
+                    ensure!(v == expected, "unsupported {key} {v}")
+                }
+            }
+        }
+        for &p in &c.inbound {
+            ensure!(
+                socket::getsockopt(p, socket::sockopt::SockType)? == SockType::Datagram,
+                "invalid packet fd"
+            );
+            socket::getpeername::<UnixAddr>(p)?;
+        }
+        let audit = audit::Journal::open(c.log.clone(), &c.pcap)?;
+        let usage = c
+            .audit_socket
+            .as_ref()
+            .map(|path| audit::live::listen(path, audit.clone(), c.pcap.directory.clone()))
+            .transpose()?;
+        let mut e = Engine::new(c, audit.clone(), passt);
+        e.providers.listen(&e.cfg)?;
+        let link = |key| -> Result<Link> {
+            let fd = value(key).context("missing Ethernet fd")?.parse()?;
+            ensure!(fd >= 0, "invalid ingress");
+            ensure!(!e.cfg.inbound.contains(&fd), "invalid packet fd");
+            nonblock(fd)?;
+            Ok(Link {
+                fd,
+                ..Link::default()
+            })
+        };
+        let ingress = if let Some(name) = interface {
+            #[cfg(target_os = "linux")]
+            {
+                Ingress::Pod(pod::Interface::open(name).with_context(|| format!("opening {name}"))?)
+            }
+            #[cfg(not(target_os = "linux"))]
+            anyhow::bail!("pod networking requires Linux: {name}");
+        } else {
+            match (flag("--fd"), flag("--ethernet-fd"), value("--vhost-user")) {
+                (true, false, None) => {
+                    let link = link("--fd")?;
+                    ensure!(
+                        socket::getsockopt(link.fd, socket::sockopt::SockType)? == SockType::Stream,
+                        "expected stream"
+                    );
+                    socket::getpeername::<UnixAddr>(link.fd)?;
+                    Ingress::Stream(link)
+                }
+                (false, true, None) => Ingress::Raw(link("--ethernet-fd")?),
+                #[cfg(target_os = "linux")]
+                (false, false, Some(path)) => {
+                    Ingress::Vhost(Box::new(vhost::Backend::open(path.as_ref())?))
+                }
+                _ => anyhow::bail!("select exactly one Ethernet ingress"),
+            }
+        };
+        let s = stop.clone();
+        let policy = e.policy.clone();
+        thread::Builder::new().spawn(move || {
+            while !s.load(Ordering::Relaxed) {
+                Policy::expire(&policy);
+                thread::sleep(Duration::from_millis(250))
+            }
+        })?;
+        let refresh = start_refresh(e.policy.clone())?;
+        Ok(Self {
+            path,
+            interface,
+            sources,
+            engine: e,
+            ingress,
+            usage,
+            refresh,
+        })
+    }
+    fn reload(&mut self) -> Result<()> {
+        match Sources::read(&self.path) {
+            Ok(new) if new != self.sources => {
+                self.sources = new;
+                match compile(&self.sources, self.interface).and_then(|c| self.engine.reload(c)) {
+                    Ok(()) => {
+                        // A pending refresh will pick up the latest config.
+                        let _ = self.refresh.try_send(());
+                    }
+                    Err(err) => eprintln!("{:#}", failure("reload rejected", err)),
+                }
+            }
+            Err(err) => eprintln!("{:#}", failure("reload failed", err)),
+            _ => (),
+        }
+        self.engine.audit.lock().unwrap().tick()
+    }
 }
 #[cfg(test)]
 mod tests;

@@ -1,6 +1,6 @@
 # relai
 
-Proxy IPv4 and IPv6 traffic for one Ethernet client. Assume the client is
+Proxy IPv4 and IPv6 traffic for one client per Ethernet link. Assume the client is
 hostile. Trust the host firewall for inbound filtering. Deny client-initiated
 traffic by default. Relai originates upstream traffic through direct host
 sockets or an authenticated provider.
@@ -21,7 +21,12 @@ sockets or an authenticated provider.
 ## Networking
 
 - Support vhost-user for Cloud Hypervisor on Linux, a raw Ethernet socket
-  for vfkit on macOS and TAP for Pasiv.
+  for vfkit on macOS and raw Ethernet descriptors.
+- Run as a standalone Linux gateway inside a Pasiv container VM. Keep
+  the uplink separate and isolate peers on point-to-point interfaces,
+  even with identical client addresses and transport tuples. Exercise
+  the gateway with `sudo unshare -n python3 tests/pod.py target/debug/relai`
+  on a Linux host with iproute2, util-linux and BusyBox.
 - Support rootless gVisor on Linux as a `runsc --passt-binary` replacement
   for outbound IPv4 only. Handle the version probe and launch flags. Exchange
   framed Ethernet over the Unix stream socket passed via `--fd`. Return

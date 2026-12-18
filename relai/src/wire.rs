@@ -377,3 +377,35 @@ pub fn related(p: &Packet) -> Option<Key> {
     };
     Some(Key((a, src).into(), (d, dst).into(), proto))
 }
+
+// Virtio and veth can deliver CHECKSUM_PARTIAL frames to AF_PACKET.
+// Complete only the TCP/UDP pseudo-header seed, leaving other packets
+// (including malformed checksums) to the normal validation path.
+#[cfg(target_os = "linux")]
+pub fn complete_partial(frame: &mut [u8]) {
+    if frame.len() < 14 + 20 {
+        return;
+    }
+    let (eth, ip) = frame.split_at_mut(14);
+    let (start, end, proto, addresses) = match word(&eth[12..]) {
+        0x0800 if ip[0] == 0x45 => (20, word(&ip[2..]) as usize, ip[9], sum(&ip[12..20])),
+        0x86dd if ip.len() >= 40 => (40, 40 + word(&ip[4..]) as usize, ip[6], sum(&ip[8..40])),
+        _ => return,
+    };
+    let Some(body) = ip.get_mut(start..end) else {
+        return;
+    };
+    let offset = match proto {
+        6 if body.len() >= 20 => 16,
+        17 if body.len() >= 8 => 6,
+        _ => return,
+    };
+    let seed = !fold(addresses + proto as u32 + body.len() as u32);
+    if word(&body[offset..]) == seed {
+        let cs = fold(sum(body));
+        put(
+            &mut body[offset..],
+            if proto == 17 && cs == 0 { 65535 } else { cs },
+        );
+    }
+}

@@ -5,8 +5,60 @@ From the Relai repository root, build and validate the package on Linux with
 For a local Cargo build, run `cargo build --release --locked`
 and use `target/release/relai`. The example lists the defaults, ingress
 options and policy syntax. Paths are relative to the working directory.
-The caller supplies open descriptors, starts one instance per guest and
-owns host routing, certificate distribution and supervision.
+For descriptor-based operation, the caller supplies open descriptors and
+starts one instance per guest. The caller owns host routing, certificate
+distribution and supervision.
+
+## Pasiv container gateway
+
+Build a standalone Linux binary with `nix build .#static`. Copy
+`result/bin/relai` to `/relai` on a container disk with a `/run` directory.
+Copy the three example TOML files to `/etc/relai/`, keeping their filenames.
+The example allows a static DNS lookup for `mirror.test` and denies outbound
+connections until you add pass or hook rules. For TLS interception, also
+install the relevant trust roots and configure the CA files.
+
+Give this VM the pod's only uplink. Pasiv configures its `eth0` and default
+routes. For two clients, use this machine spec with the prepared disk:
+
+```json
+{
+  "mode": "container",
+  "uplink": true,
+  "interfaces": 3,
+  "args": ["/relai", "pod", "eth1", "/etc/relai/relai.example.toml",
+           "eth2", "/etc/relai/relai.example.toml"]
+}
+```
+
+Connect gateway interface 1 to the first client's interface 0 and gateway
+interface 2 to the second client's interface 0 using Pasiv pod links.
+Leave both clients' uplinks off. Supply one interface and config pair per
+link. Relai reserves `eth0`, brings up the named private links in promiscuous
+mode and disables kernel ARP and IPv6 on them. Run as root with Pasiv's
+`/run/busybox` available. Dedicate these links to Relai, with no kernel
+addresses, forwarding or bridge on them. No host descriptors are needed.
+
+On each managed Linux client with the default example addresses, run as root:
+
+```sh
+/run/busybox ip link set eth0 up
+/run/busybox ip addr add 10.0.2.15/24 dev eth0
+/run/busybox ip route replace default via 10.0.2.2
+/run/busybox mkdir -p /etc
+echo 'nameserver 10.0.2.2' > /etc/resolv.conf
+/run/busybox nslookup mirror.test 10.0.2.2
+```
+
+Clients can also use DHCPv4 and, with `ipv6` configured, SLAAC. Each link
+has its own addresses, flows, DNS state, limits and policy reloads. Reusing
+the same config is safe for ordinary pass rules. Logs and captures go under
+the interface name in their respective directories. Use distinct configs
+for different policies, audit socket paths or hook listener ports. Pod mode
+rejects inherited `inbound` descriptors. An optional trailing `--ready-fd N`
+signals readiness once all links are open. SIGTERM shuts down all links.
+
+## Ethernet and policy configuration
 
 The gateway MAC is `02:02:02:02:02:03`. Before the first client packet,
 inbound delivery assumes guest MAC `02:02:02:02:02:02`. IPv4 defaults to a /24.
