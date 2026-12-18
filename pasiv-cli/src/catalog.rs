@@ -13,12 +13,8 @@ pub struct Catalog<'a> {
     names: BTreeMap<String, Value>,
 }
 
-fn kind(p: &Value) -> &'static str {
-    if p["spec"]["frozen"] == true {
-        "image"
-    } else {
-        "vm"
-    }
+fn frozen(p: &Value) -> bool {
+    p["spec"]["frozen"] == true
 }
 fn id(p: &Value) -> &str {
     p["pod"].as_str().unwrap()
@@ -83,15 +79,9 @@ impl<'a> Catalog<'a> {
         key.strip_prefix(NAME)
     }
     fn resolve(&self, target: &str) -> Result<Option<(&Value, Option<&Value>)>> {
-        let (k, name) = match target.split_once('/') {
-            None => (None, target),
-            Some((k @ ("vm" | "image"), name)) if !name.contains('/') => (Some(k), name),
-            _ => bail!("invalid target {target}"),
-        };
+        ensure!(!target.contains('/'), "invalid target {target}");
+        let name = target;
         for p in &self.pods {
-            if k.is_some_and(|k| kind(p) != k) {
-                continue;
-            }
             if id(p) == name || self.name(p) == Some(name) {
                 return Ok(Some((p, None)));
             }
@@ -135,12 +125,12 @@ impl<'a> Catalog<'a> {
         let cfg = &m["spec"];
         let status = &m["status"];
         let mut v = p.clone();
-        let image = kind(p) == "image";
+        let frozen = frozen(p);
         v["id"] = p["pod"].clone();
-        v["frozen"] = p["spec"]["frozen"].clone();
-        v["kind"] = json!(kind(p));
+        v["frozen"] = json!(frozen);
+        v["kind"] = json!("pod");
         v["name"] = json!(self.name(p));
-        v["state"] = if image {
+        v["state"] = if frozen {
             json!("frozen")
         } else {
             p["status"]["state"].clone()
@@ -155,7 +145,7 @@ impl<'a> Catalog<'a> {
         v["running"] = status["running"].clone();
         v["exit"] = status["exit"].clone();
         v["checkpoint"] = p["status"]["checkpoint"].clone();
-        if image {
+        if frozen {
             v["restore"] = cfg.clone();
             v["restore"]["command"] = cfg["args"].clone();
             v["restore"]["online"] = cfg["uplink"].clone();
@@ -180,20 +170,13 @@ impl<'a> Catalog<'a> {
         info["disk_capacity_bytes"] = sample["capacity_bytes"].clone();
         print_json(info)
     }
-    pub fn list(&self, filter: Option<String>, json: bool) -> Result<()> {
-        let rows = self
-            .pods
-            .iter()
-            .filter(|p| filter.as_deref().is_none_or(|k| kind(p) == k))
-            .map(|p| self.describe(p))
-            .collect();
-        list(rows, json)
+    pub fn list(&self, json: bool) -> Result<()> {
+        list(self.pods.iter().map(|p| self.describe(p)).collect(), json)
     }
     pub fn destination(&self, name: &str) -> Result<String> {
-        let name = name.strip_prefix("image/").unwrap_or(name);
         validate(name)?;
         if let Some(p) = self.lookup(name)? {
-            ensure!(kind(p) == "image", "{name} already exists");
+            ensure!(frozen(p), "{name} already exists");
         }
         Ok(name.into())
     }
@@ -226,10 +209,10 @@ impl<'a> Catalog<'a> {
         self.freeze_pod(self.find(target)?)?;
         Ok(())
     }
-    pub fn publish_image(&self, p: &Value, name: String, details: Value) -> Result<()> {
+    pub fn finish_import(&self, p: &Value, name: String, details: Value) -> Result<()> {
         let result = self
             .freeze_pod(p)
-            .and_then(|image| self.bind_name(&image, &name, details));
+            .and_then(|pod| self.bind_name(&pod, &name, details));
         self.finish_publication(p, result)
     }
     fn finish_publication(&self, p: &Value, result: Result<()>) -> Result<()> {
@@ -246,7 +229,7 @@ impl<'a> Catalog<'a> {
         Ok(())
     }
     pub fn copy(&self, from: String, name: String, target: &Catalog) -> Result<()> {
-        let name = name.strip_prefix("vm/").unwrap_or(&name);
+        let name = name.as_str();
         validate(name)?;
         ensure!(target.lookup(name)?.is_none(), "{name} already exists");
         let mut args = json!({});
@@ -260,35 +243,36 @@ impl<'a> Catalog<'a> {
     }
     pub fn network(&self, target: String, online: bool) -> Result<()> {
         let (p, vm) = self.find_vm(&target)?;
-        ensure!(kind(p) == "vm", "expected VM");
+        ensure!(!frozen(p), "cannot change networking on a frozen pod");
         let mut config = vm["spec"].clone();
         config["uplink"] = json!(online);
         self.api.mutate("update", vm, json!({"spec":config}))?;
         Ok(())
     }
     pub fn run(&self, r: Run) -> Result<()> {
-        let name = r.name.strip_prefix("vm/").unwrap_or(&r.name);
+        let name = r.name.as_str();
         let existing = self.lookup(name)?;
         let new = existing.is_none();
         let source = if let Some(p) = existing {
-            ensure!(kind(p) == "vm", "cannot start an image");
+            ensure!(!frozen(p), "cannot start a frozen pod");
             ensure!(
                 r.from.is_none() && !r.blank,
-                "cannot replace an existing VM"
+                "cannot replace an existing pod"
             );
-            ensure!(p["status"]["state"] == "stopped", "VM must be stopped");
+            ensure!(p["status"]["state"] == "stopped", "pod must be stopped");
             Some(p)
         } else {
             validate(name)?;
-            ensure!(!r.no_create, "VM not found");
+            ensure!(!r.no_create, "pod not found");
             if r.blank {
                 None
             } else if let Some(ref from) = r.from {
                 Some(self.find(from)?)
             } else {
                 Some(
-                    self.lookup("image/default")?
-                        .context("no default image, use --from or --initrd --blank")?,
+                    self.lookup("default")?
+                        .filter(|p| frozen(p))
+                        .context("no frozen default pod, use --from or --initrd --blank")?,
                 )
             }
         };
@@ -388,9 +372,9 @@ impl<'a> Catalog<'a> {
     }
 }
 fn list(mut rows: Vec<Value>, json: bool) -> Result<()> {
-    fn sort_key(row: &Value) -> (u8, &str, &str) {
+    fn sort_key(row: &Value) -> (bool, &str, &str) {
         (
-            u8::from(row["kind"] == "vm"),
+            row["frozen"] != true,
             row["name"].as_str().unwrap_or_default(),
             row["id"].as_str().unwrap_or_default(),
         )
@@ -403,15 +387,19 @@ fn list(mut rows: Vec<Value>, json: bool) -> Result<()> {
     let names: Vec<_> = rows
         .iter()
         .map(|r| {
-            let name = r["name"]
+            r["name"]
                 .as_str()
                 .filter(|s| !s.is_empty())
                 .or_else(|| r["id"].as_str())
-                .unwrap_or("-");
-            format!("{}/{name}", r["kind"].as_str().unwrap_or("-"))
+                .unwrap_or("-")
         })
         .collect();
-    let width = names.iter().map(String::len).max().unwrap_or(0).max(4);
+    let width = names
+        .iter()
+        .map(|name| name.len())
+        .max()
+        .unwrap_or(0)
+        .max(4);
     println!(
         "{:<width$}  {:<8}  {:<10}  {:>10}  {:>4}",
         "NAME", "STATE", "CHECKPOINT", "MEMORY", "CPUS"

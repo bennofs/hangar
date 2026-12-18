@@ -1,4 +1,4 @@
-//! Image import is a CLI workflow over ordinary VM and image operations.
+//! Import builds a frozen pod using a temporary tools VM.
 use super::*;
 
 use std::io::Cursor;
@@ -52,7 +52,7 @@ pub struct Import {
     /// Use local Skopeo to pull a registry image
     #[arg(long)]
     client_pull: bool,
-    /// Verify the SHA-256 digest before publishing
+    /// Verify the SHA-256 digest before freezing
     #[arg(long)]
     digest: Option<String>,
 }
@@ -245,7 +245,7 @@ impl Import {
             }
         };
         let report = json!({"id":pod["pod"],"digest":details["digest"]});
-        c.publish_image(&pod, name, details)?;
+        c.finish_import(&pod, name, details)?;
         print_json(report)
     }
 }

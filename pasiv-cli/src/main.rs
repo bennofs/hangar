@@ -38,7 +38,7 @@ enum Op {
     Login,
     /// Revoke the current session
     Logout,
-    /// Boot an existing VM or create one from a VM or image
+    /// Boot an existing pod or create one from another pod
     Run(Run),
     /// Copy a pod and its existing checkpoint into a stopped pod
     #[command(visible_alias = "copy")]
@@ -51,26 +51,24 @@ enum Op {
     },
     /// Freeze a stopped pod in place
     Freeze { pod: String },
-    /// Build an image from an OCI archive, registry, raw file or HTTPS URL
+    /// Create a frozen pod from an OCI archive, registry, raw file or HTTPS URL
     Import(import::Import),
-    /// Export a stopped VM or frozen image as a sparse disk or state directory
+    /// Export a stopped or frozen pod as a sparse disk or state directory
     Export { vm: String, path: PathBuf },
-    /// List VMs and images
+    /// List pods, frozen first
     Ls {
-        #[arg(value_parser = ["vm", "image"])]
-        filter: Option<String>,
         #[arg(long)]
         json: bool,
     },
-    /// Show a VM or image by name or ID
+    /// Show a pod by name or ID, or an individual VM by ID
     Inspect { vm: String },
     /// Request graceful shutdown
     Stop { vm: String },
     /// Power off a pod by name or pod ID, or restart a VM by VM ID
     Kill { vm: String },
-    /// Delete a stopped VM or image
+    /// Delete a stopped or frozen pod
     Rm { vm: String },
-    /// Cold boot a stopped VM from its current disk
+    /// Cold boot a stopped pod from its current disk
     Start { vm: String },
     /// Save or replace the running pod's checkpoint and continue running
     Checkpoint { vm: String },
@@ -105,10 +103,10 @@ enum Op {
 #[group(multiple = true)]
 struct Run {
     name: String,
-    /// Fail if the VM does not exist
+    /// Fail if the pod does not exist
     #[arg(long, conflicts_with = "from")]
     no_create: bool,
-    /// Copy a VM or image, including any existing checkpoint
+    /// Copy a pod, including any existing checkpoint
     #[arg(short, long)]
     from: Option<String>,
     /// Start with an empty host-sized disk
@@ -318,7 +316,7 @@ fn main() -> Result<()> {
     }
     let c = Catalog::load(&api)?;
     match op {
-        Op::Ls { filter, json } => c.list(filter, json),
+        Op::Ls { json } => c.list(json),
         Op::Inspect { vm } => c.inspect(&vm),
         Op::Run(run) => c.run(run),
         Op::Freeze { pod } => c.freeze(&pod),

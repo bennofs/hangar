@@ -152,7 +152,7 @@ fn record(l: &TcpListener, details: Value) {
 #[test]
 fn copy_binds_a_stopped_vm_without_freezing_or_starting_it() {
     for op in ["copy", "cp"] {
-        let output = run(&[op, "builder", "vm/clone"], |l| {
+        let output = run(&[op, "builder", "clone"], |l| {
             state(l);
             let s = accept(l);
             assert_eq!(request(&s), json!({"version":1,"op":"copy","pod":"src"}));
@@ -298,13 +298,50 @@ fn lifecycle_commands_omit_generation() {
 }
 
 #[test]
-fn list_includes_all_named_pods_in_the_namespace() {
-    let output = run(&["ls", "--json"], state);
+fn list_shows_frozen_pods_first_without_type_prefixes() {
+    let catalog = |listener: &TcpListener| {
+        let s = accept(listener);
+        assert_eq!(request(&s)["kind"], "namespace");
+        reply(
+            &s,
+            json!({
+                "global":{}, "metadata":[],
+                "pods":[
+                    {"pod":"a","spec":{"frozen":false},"status":{"state":"stopped"},"vms":[{}]},
+                    {"pod":"z","spec":{"frozen":true},"vms":[{}]}
+                ]
+            }),
+        );
+    };
+    let output = run(&["ls"], catalog);
+    assert!(output.status.success());
+    let table = String::from_utf8(output.stdout).unwrap();
+    let mut lines = table.lines().skip(1);
+    assert_eq!(
+        lines
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .take(2)
+            .collect::<Vec<_>>(),
+        ["z", "frozen"]
+    );
+    assert_eq!(
+        lines
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .take(2)
+            .collect::<Vec<_>>(),
+        ["a", "stopped"]
+    );
+    let output = run(&["ls", "--json"], catalog);
     assert!(output.status.success());
     let rows: Vec<Value> = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(rows.len(), 2);
-    assert_eq!(rows[0]["name"], "base");
-    assert_eq!(rows[1]["name"], "builder");
+    assert_eq!(rows[0]["id"], "z");
+    assert_eq!(rows[1]["id"], "a");
+    assert!(rows.iter().all(|r| r["kind"] == "pod"));
     assert!(
         rows.iter()
             .all(|r| r.get("scope").is_none() && r.get("public").is_none())

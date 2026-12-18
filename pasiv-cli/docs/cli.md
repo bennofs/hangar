@@ -107,7 +107,7 @@ VM IDs under `vms[].vm`, or `inspect VM_ID` for one VM.
 only that VM. Other pod lifecycle commands take a name or pod ID.
 
 `run` starts a stopped VM. For a new VM, it uses the source supplied with
-`--from` or the namespace’s `default` image. Use `--no-create` to
+`--from` or the frozen pod named `default`. Use `--no-create` to
 require an existing VM. Use `--initrd --blank` for a new empty disk.
 Boot modes are `--initrd`, `--linux` (container), `--systemd`, `--uefi`
 and `--windows`. The two firmware modes require Cloud Hypervisor.
@@ -127,8 +127,8 @@ from another terminal.
 
 ## Copy and restore
 
-`cp [--to-namespace NAME] SOURCE DEST` (alias `copy`) creates a stopped VM from a running or
-stopped pod or a frozen image. It copies the current disk and any existing
+`cp [--to-namespace NAME] SOURCE DEST` (alias `copy`) creates a stopped pod
+from a running, stopped or frozen pod. It copies the current disk and any existing
 checkpoint independently. It never takes a new checkpoint. Use `start NAME`
 to cold boot the copy from its current disk, or `restore NAME` to roll it
 back to the checkpoint and run it. Both commands require a stopped pod
@@ -168,18 +168,19 @@ the current disk, running workload and other copies alone. Discard before
 changing VM settings, including changes made by `run`. To customize a copy
 of a checkpointed VM, use `copy`, then `discard` on the copy, then `run`.
 
-## Images
+## Listing, freezing and transferring pods
 
 ```sh
 pasiv import base docker://docker.io/library/busybox:latest
 pasiv run builder -f base -t -- /bin/sh
 pasiv ls
-pasiv ls vm --json
+pasiv ls --json
 pasiv import system ./root.raw --raw
 pasiv export system ./copy.raw
 ```
 
-VMs and images share names within a namespace. The CLI stores name bindings
+`pasiv ls` lists all pods in the namespace, frozen pods first. Both the table
+and JSON output use the same order. Pods share a single set of names. The CLI stores name bindings
 as `name/<name>` under the `pasiv/cli/v1` metadata extension.
 
 `freeze NAME` freezes a stopped pod in place, keeping its name, ID, disk
@@ -188,13 +189,13 @@ and any existing checkpoint. To keep the source writable, run
 sensitive data from memory and disk. To omit the checkpoint, run
 `pasiv discard DEST` before freezing the copy.
 
-`import` builds an image in a tools VM. Supply an OCI archive or a
+`import` creates a frozen pod using a tools VM. Supply an OCI archive or a
 `docker://` reference and optionally `--fs xfs` (default ext4). Use
 `--client-pull` for local Skopeo. With `--raw`, supply a file or HTTPS URL.
 Use `--digest sha256:…` to verify the result. Import replaces an existing
-image by name.
+frozen pod by name.
 
-`pasiv export TARGET PATH` streams a stopped VM or frozen image through the
+`pasiv export TARGET PATH` streams a stopped or frozen pod through the
 authenticated Inlet connection. A pod name or ID selects its first VM.
 Use a VM ID to select a sidecar. The supervisor captures the files before
 streaming, so the pod can restart once the transfer begins.

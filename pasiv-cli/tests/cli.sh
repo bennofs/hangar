@@ -60,14 +60,14 @@ test "$(printf '\020\021' | pasiv attach "$vm")" = first
 printf 'go\n' | pasiv attach "$vm" >"$tmp/reattach" && exit 1 || test "$?" = 23
 grep -q second "$tmp/reattach"
 if grep -q first "$tmp/reattach"; then exit 1; fi
-pasiv ls vm --json | jq -e --arg id "$id" --arg name "$vm" 'any(.[]; .id == $id and .name == $name)' >/dev/null
-test "$(printf hello | pasiv exec "vm/$vm" cat)" = hello
+pasiv ls --json | jq -e --arg id "$id" --arg name "$vm" 'any(.[]; .id == $id and .name == $name)' >/dev/null
+test "$(printf hello | pasiv exec "$vm" cat)" = hello
 pasiv exec "$id" sh -c 'echo err >&2; exit 42' 2>"$tmp/err" && exit 1 || test "$?" = 42
 grep -qx err "$tmp/err"
 pasiv metrics "$vm" | jq -e '.capacity_bytes > 0' >/dev/null
 pasiv cp "$vm" "$image"
 pasiv freeze "$image"
-pasiv inspect "image/$image" | jq -e '.frozen and (.checkpoint == false)' >/dev/null
+pasiv inspect "$image" | jq -e '.frozen and (.checkpoint == false)' >/dev/null
 pasiv exec "$vm" cat /bin/busybox >"$tmp/busybox"
 pasiv stop "$vm"
 pasiv inspect "$vm" | jq -e '.state == "stopped" and .mode == "initrd"' >/dev/null
