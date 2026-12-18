@@ -1,0 +1,34 @@
+{
+  description = "Pasiv Linux microVM service";
+
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    crane.url = "github:ipetkov/crane";
+  };
+
+  outputs = { self, nixpkgs, crane }: {
+    packages = nixpkgs.lib.genAttrs [ "x86_64-linux" "aarch64-linux" ] (system:
+      let
+        pkgs = nixpkgs.legacyPackages.${system};
+        pasiv = pkgs.lib.makeOverridable (import ./package.nix) { inherit pkgs crane; };
+      in {
+        default = pasiv;
+        inherit pasiv; inherit (pasiv) guest;
+        functional = pkgs.runCommand "pasiv-functional" {
+          nativeBuildInputs = [ pkgs.nim pkgs.stdenv.cc ];
+        } ''
+          mkdir -p $out/bin
+          cp ${./tests/client.nim} client.nim
+          cp ${./tests/functional.nim} functional.nim
+          # Keep compiler store paths out of assertions and stack traces.
+          nim c --filenames:canonical --excessiveStackTrace:off \
+            --nimcache:$TMPDIR/nimcache -o:$out/bin/functional functional.nim
+        '';
+        systemd = import ./tests/systemd.nix { inherit pkgs; };
+        uefi = import ./tests/uefi.nix { inherit pkgs; inherit (pasiv) guest; };
+        fault-injection = pasiv.override { faultInjection = true; };
+      });
+
+    nixosModules.default = import ./module.nix self.packages;
+  };
+}

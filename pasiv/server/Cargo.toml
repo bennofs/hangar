@@ -1,0 +1,28 @@
+[package]
+name = "pasiv-server"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+hyper.workspace = true
+anyhow.workspace = true
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_cbor = "0.11"
+zstd = "0.13"
+pasiv-guest = { path = "../guest" }
+hex = "0.4"
+socket2.workspace = true
+rustix = { workspace = true, features = ["event", "fs", "net", "process", "thread"] }
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+
+[[bin]]
+name = "pasivd"
+path = "src/main.rs"
+
+[features]
+fault-injection = []
+
+[lints]
+workspace = true
