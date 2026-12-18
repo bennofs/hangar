@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Share the Nix build queue with Pasiv and other worktrees.
+set -euo pipefail
+cd "$(dirname "$0")"
+cache=${XDG_CACHE_HOME:-$HOME/.cache}/pasiv
+mkdir -p "$cache"
+exec 9>"$cache/build.lock"
+flock 9
+
+exec nix build --no-link --print-out-paths --max-jobs 1 "$@"
