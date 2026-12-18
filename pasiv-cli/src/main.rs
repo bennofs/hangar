@@ -21,7 +21,11 @@ mod terminal;
 use catalog::Catalog;
 
 #[derive(Parser)]
-#[command(version, about = "Run isolated virtual machines")]
+#[command(
+    version,
+    about = "Run isolated virtual machines",
+    after_help = "Use POD/NAME to select a member for VM operations. POD alone selects the main VM."
+)]
 struct Cli {
     /// Inlet HTTP(S) origin
     #[arg(long, env = "INLET_URL", default_value = "http://127.0.0.1:8080")]
@@ -54,33 +58,33 @@ enum Op {
     /// Create a frozen pod from an OCI archive, registry, raw file or HTTPS URL
     Import(import::Import),
     /// Export a stopped or frozen pod as a sparse disk or state directory
-    Export { vm: String, path: PathBuf },
+    Export { pod: String, path: PathBuf },
     /// List pods, frozen first
     Ls {
         #[arg(long)]
         json: bool,
     },
-    /// Show a pod by name or ID, or an individual VM by ID
-    Inspect { vm: String },
+    /// Show a pod or a specific member (POD/NAME)
+    Inspect { pod: String },
     /// Request graceful shutdown
-    Stop { vm: String },
-    /// Power off a pod by name or pod ID, or restart a VM by VM ID
-    Kill { vm: String },
+    Stop { pod: String },
+    /// Power off a pod, or restart one member with POD/NAME
+    Kill { pod: String },
     /// Delete a stopped or frozen pod
-    Rm { vm: String },
+    Rm { pod: String },
     /// Cold boot a stopped pod from its current disk
-    Start { vm: String },
+    Start { pod: String },
     /// Save or replace the running pod's checkpoint and continue running
-    Checkpoint { vm: String },
+    Checkpoint { pod: String },
     /// Discard the checkpoint without changing the current disk or runtime
-    Discard { vm: String },
+    Discard { pod: String },
     /// Roll a stopped pod back to its checkpoint and run it
-    Restore { vm: String },
-    /// Connect to the main workload (Ctrl-P Ctrl-Q to detach)
-    Attach { vm: String },
+    Restore { pod: String },
+    /// Connect to the selected workload (Ctrl-P Ctrl-Q to detach)
+    Attach { pod: String },
     /// Execute a command over vsock
     Exec {
-        vm: String,
+        pod: String,
         /// Allocate a terminal
         #[arg(short, long)]
         tty: bool,
@@ -88,12 +92,12 @@ enum Op {
         command: Vec<String>,
     },
     /// Read host or VM usage
-    Metrics { vm: Option<String> },
+    Metrics { pod: Option<String> },
     /// Print the recent serial log
-    Serial { vm: String },
+    Serial { pod: String },
     /// Set direct networking on a stopped VM
     Network {
-        vm: String,
+        pod: String,
         #[arg(value_parser=["online","offline"])]
         mode: String,
     },
@@ -102,7 +106,10 @@ enum Op {
 #[derive(Args)]
 #[group(multiple = true)]
 struct Run {
-    name: String,
+    pod: String,
+    /// Append a named tools VM with a blank disk to an existing pod
+    #[arg(long, value_name="NAME", conflicts_with_all=["from","no_create","linux","systemd","uefi","windows"])]
+    sidecar: Option<String>,
     /// Fail if the pod does not exist
     #[arg(long, conflicts_with = "from")]
     no_create: bool,
@@ -291,7 +298,7 @@ fn main() -> Result<()> {
         inlet: inlet.into(),
         namespace,
     };
-    if matches!(op, Op::Metrics { vm: None }) {
+    if matches!(op, Op::Metrics { pod: None }) {
         return print_json(api.call("metrics", json!({}))?);
     }
     if let Op::Cp {
@@ -317,22 +324,22 @@ fn main() -> Result<()> {
     let c = Catalog::load(&api)?;
     match op {
         Op::Ls { json } => c.list(json),
-        Op::Inspect { vm } => c.inspect(&vm),
+        Op::Inspect { pod } => c.inspect(&pod),
         Op::Run(run) => c.run(run),
         Op::Freeze { pod } => c.freeze(&pod),
         Op::Import(args) => args.run(&c),
-        Op::Export { vm, path } => export::export(&c, &vm, &path),
-        Op::Attach { vm } => api.process(c.find_vm(&vm)?, None, false),
-        Op::Exec { vm, tty, command } => api.process(c.find_vm(&vm)?, Some(command), tty),
-        Op::Kill { vm } => c.kill(&vm),
-        Op::Start { vm } => c.lifecycle("start", &vm),
-        Op::Stop { vm } => c.lifecycle("stop", &vm),
-        Op::Rm { vm } => c.lifecycle("delete", &vm),
-        Op::Checkpoint { vm } => c.lifecycle("checkpoint", &vm),
-        Op::Discard { vm } => c.lifecycle("discard", &vm),
-        Op::Restore { vm } => c.lifecycle("restore", &vm),
-        Op::Metrics { vm: Some(ref vm) } | Op::Serial { ref vm } => {
-            let req = json!({"vm":c.find_vm(vm)?.1["vm"]});
+        Op::Export { pod, path } => export::export(&c, &pod, &path),
+        Op::Attach { pod } => api.process(c.find_vm(&pod)?, None, false),
+        Op::Exec { pod, tty, command } => api.process(c.find_vm(&pod)?, Some(command), tty),
+        Op::Kill { pod } => c.kill(&pod),
+        Op::Start { pod } => c.lifecycle("start", &pod),
+        Op::Stop { pod } => c.lifecycle("stop", &pod),
+        Op::Rm { pod } => c.lifecycle("delete", &pod),
+        Op::Checkpoint { pod } => c.lifecycle("checkpoint", &pod),
+        Op::Discard { pod } => c.lifecycle("discard", &pod),
+        Op::Restore { pod } => c.lifecycle("restore", &pod),
+        Op::Metrics { pod: Some(ref pod) } | Op::Serial { ref pod } => {
+            let req = json!({"vm":c.find_vm(pod)?.1["vm"]});
             if matches!(op, Op::Serial { .. }) {
                 let data = api.call("serial", req)?;
                 io::stdout()
@@ -342,9 +349,9 @@ fn main() -> Result<()> {
                 print_json(api.call("metrics", req)?)
             }
         }
-        Op::Login | Op::Logout | Op::Cp { .. } | Op::Metrics { vm: None } => {
+        Op::Login | Op::Logout | Op::Cp { .. } | Op::Metrics { pod: None } => {
             unreachable!()
         }
-        Op::Network { vm, mode } => c.network(vm, mode == "online"),
+        Op::Network { pod, mode } => c.network(pod, mode == "online"),
     }
 }

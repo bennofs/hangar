@@ -23,12 +23,15 @@ wait "$b"
 test "$(pasiv inspect "$vm" | jq -r .id)" = "$(cat "$tmp/a")"
 test "$(pasiv inspect "$copy" | jq -r .id)" = "$(cat "$tmp/b")"
 main=$(pasiv inspect "$vm" | jq -er '.vms[0].vm')
-test "$(pasiv inspect "$main" | jq -r .vm)" = "$main"
-boot=$(pasiv exec "$main" cat /proc/sys/kernel/random/boot_id)
-pasiv kill "$main"
-rebooted=$(pasiv exec "$main" cat /proc/sys/kernel/random/boot_id)
+test "$(pasiv inspect "$vm/main" | jq -r .vm)" = "$main"
+boot=$(pasiv exec "$vm/main" cat /proc/sys/kernel/random/boot_id)
+pasiv kill "$vm/main"
+rebooted=$(pasiv exec "$vm/main" cat /proc/sys/kernel/random/boot_id)
 test -n "$rebooted"
 test "$rebooted" != "$boot"
+pasiv run "$vm" --sidecar helper -d
+test "$(pasiv exec "$vm/helper" cat /proc/sys/kernel/random/boot_id)" != "$rebooted"
+test "$(pasiv exec "$vm" cat /proc/sys/kernel/random/boot_id)" = "$rebooted"
 for name in "$vm" "$copy"; do
   pasiv kill "$name"
   pasiv rm "$name"
@@ -122,6 +125,9 @@ EOF
 )
 pasiv import "$image" "$tmp/archive.tar"
 test "$(pasiv run "$vm" -f "$image")" = from-oci
+original=$(pasiv inspect "$vm" | jq -er .id)
+test "$(pasiv run "$vm" -f "$image")" = from-oci
+test "$(pasiv inspect "$vm" | jq -er .id)" = "$original"
 pasiv rm "$vm"
 pasiv rm "$image"
 echo 'CLI passed'

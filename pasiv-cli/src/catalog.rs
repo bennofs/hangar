@@ -38,7 +38,7 @@ impl<'a> Catalog<'a> {
     pub fn load(api: &'a Api) -> Result<Self> {
         let mut state = api.call("get", json!({"kind":"namespace","id":""}))?;
         let global = state["global"].take();
-        let pods: Vec<Value> = serde_json::from_value(state["pods"].take())?;
+        let mut pods: Vec<Value> = serde_json::from_value(state["pods"].take())?;
         let mut records = BTreeMap::new();
         let mut names = BTreeMap::new();
         let objects: Vec<Value> = serde_json::from_value(state["metadata"].take())?;
@@ -48,7 +48,7 @@ impl<'a> Catalog<'a> {
             }
             if object["name"].is_null() {
                 if let Some(pod) = object["spec"]["owner"]["pod"].as_str() {
-                    records.insert(pod.to_owned(), object["spec"]["data"].clone());
+                    records.insert(pod.to_owned(), object);
                 }
                 continue;
             }
@@ -62,6 +62,24 @@ impl<'a> Catalog<'a> {
                 names.insert(owner.into(), object);
             }
         }
+        // Copies preserve member order but receive new VM IDs.
+        for pod in &mut pods {
+            let names = records.get(id(pod)).map(|r| &r["spec"]["data"]["vm_names"]);
+            for (index, vm) in pod["vms"]
+                .as_array_mut()
+                .context("missing VMs")?
+                .iter_mut()
+                .enumerate()
+            {
+                vm["name"] = if index == 0 {
+                    json!("main")
+                } else {
+                    names
+                        .and_then(|m| m[index.to_string()].as_str())
+                        .map_or_else(|| json!(format!("sidecar-{index}")), |n| json!(n))
+                };
+            }
+        }
         Ok(Self {
             api,
             global,
@@ -72,35 +90,75 @@ impl<'a> Catalog<'a> {
     }
 
     fn record(&self, p: &Value) -> &Value {
-        self.records.get(id(p)).unwrap_or(&Value::Null)
+        self.records
+            .get(id(p))
+            .map(|r| &r["spec"]["data"])
+            .unwrap_or(&Value::Null)
     }
     fn name(&self, p: &Value) -> Option<&str> {
         let key = self.names.get(id(p))?["name"].as_str()?;
         key.strip_prefix(NAME)
     }
     fn resolve(&self, target: &str) -> Result<Option<(&Value, Option<&Value>)>> {
-        ensure!(!target.contains('/'), "invalid target {target}");
-        let name = target;
-        for p in &self.pods {
-            if id(p) == name || self.name(p) == Some(name) {
-                return Ok(Some((p, None)));
-            }
-            if let Some(vm) = p["vms"]
-                .as_array()
-                .context("missing VMs")?
-                .iter()
-                .find(|v| v["vm"] == name)
-            {
-                return Ok(Some((p, Some(vm))));
-            }
-        }
-        Ok(None)
+        let Some((pod, member)) = target.split_once('/') else {
+            return Ok(self.lookup(target)?.map(|p| (p, None)));
+        };
+        let p = self.find(pod)?;
+        let vm = p["vms"]
+            .as_array()
+            .context("missing VMs")?
+            .iter()
+            .find(|vm| vm["name"] == member)
+            .with_context(|| format!("{target} not found"))?;
+        Ok(Some((p, Some(vm))))
     }
     fn lookup(&self, target: &str) -> Result<Option<&Value>> {
-        match self.resolve(target)? {
-            Some((_, Some(_))) => bail!("expected a pod name or pod ID"),
-            Some((p, None)) => Ok(Some(p)),
-            None => Ok(None),
+        ensure!(!target.contains('/'), "expected a pod name or pod ID");
+        Ok(self
+            .pods
+            .iter()
+            .find(|p| id(p) == target || self.name(p) == Some(target)))
+    }
+    fn add_sidecar(&self, p: &Value, name: &str, mut cfg: Value, foreground: bool) -> Result<()> {
+        validate(name)?;
+        ensure!(!frozen(p), "cannot add a sidecar to a frozen pod");
+        ensure!(
+            p["status"]["checkpoint"] != true,
+            "discard the pod checkpoint before adding a sidecar"
+        );
+        let members = p["vms"].as_array().context("missing VMs")?;
+        ensure!(
+            !members.iter().any(|v| v["name"] == name),
+            "member {name} already exists"
+        );
+        cfg["pod"] = p["pod"].clone();
+        cfg["stop_on_exit"] = json!(false);
+        let vm = self.api.call("create", json!({"kind":"vm","spec":cfg}))?;
+        let pod = self.api.call("get", json!({"kind":"pod","id":id(p)}))?;
+        let index = pod["vms"]
+            .as_array()
+            .context("missing VMs")?
+            .iter()
+            .position(|v| v["vm"] == vm["vm"])
+            .context("new sidecar not found")?;
+        let mut data = self.record(p).clone();
+        data["vm_names"][index.to_string()] = json!(name);
+        let saved = if let Some(record) = self.records.get(id(p)) {
+            let mut spec = record["spec"].clone();
+            spec["data"] = data;
+            self.api
+                .mutate("update", record, json!({"spec":spec}))
+                .map(|_| ())
+        } else {
+            self.create_record(p, data)
+        };
+        saved
+            .with_context(|| format!("sidecar created as sidecar-{index}, could not save name"))?;
+        if pod["status"]["state"] == "running" && foreground {
+            self.api.process((&pod, &vm), None, false)
+        } else {
+            println!("{}", id(p));
+            Ok(())
         }
     }
     pub fn find_vm(&self, target: &str) -> Result<(&Value, &Value)> {
@@ -130,6 +188,7 @@ impl<'a> Catalog<'a> {
         v["frozen"] = json!(frozen);
         v["kind"] = json!("pod");
         v["name"] = json!(self.name(p));
+        v["source"] = self.record(p)["source"].clone();
         v["state"] = if frozen {
             json!("frozen")
         } else {
@@ -180,13 +239,23 @@ impl<'a> Catalog<'a> {
         }
         Ok(name.into())
     }
-    fn bind_name(&self, p: &Value, name: &str, details: Value) -> Result<()> {
-        let owner = json!({"pod":id(p)});
-        // Keep details on the pod when a replacement takes over its name.
+    fn create_record(&self, p: &Value, data: Value) -> Result<()> {
         self.api.call(
             "create",
-            json!({"kind":"metadata","spec":{"extension":KEY,"owner":owner,"data":{"details":details}}}),
+            json!({"kind":"metadata","spec":{"extension":KEY,"owner":{"pod":id(p)},"data":data}}),
         )?;
+        Ok(())
+    }
+    fn copy_record(&self, source: &Value, from: &str) -> Value {
+        let mut data = json!({"source":from});
+        if let Some(names) = self.record(source).get("vm_names") {
+            data["vm_names"] = names.clone();
+        }
+        data
+    }
+    fn bind_name(&self, p: &Value, name: &str, data: Value) -> Result<()> {
+        let owner = json!({"pod":id(p)});
+        self.create_record(p, data)?;
         if let Some(old) = self.lookup(name)? {
             let binding = &self.names[id(old)];
             let mut spec = binding["spec"].clone();
@@ -212,7 +281,7 @@ impl<'a> Catalog<'a> {
     pub fn finish_import(&self, p: &Value, name: String, details: Value) -> Result<()> {
         let result = self
             .freeze_pod(p)
-            .and_then(|pod| self.bind_name(&pod, &name, details));
+            .and_then(|pod| self.bind_name(&pod, &name, json!({"details":details})));
         self.finish_publication(p, result)
     }
     fn finish_publication(&self, p: &Value, result: Result<()>) -> Result<()> {
@@ -236,8 +305,12 @@ impl<'a> Catalog<'a> {
         if target.api.namespace != self.api.namespace {
             args["to_namespace"] = json!(target.api.namespace);
         }
-        let p = self.api.mutate("copy", self.find(&from)?, args)?;
-        target.finish_publication(&p, target.bind_name(&p, name, json!({})))?;
+        let source = self.find(&from)?;
+        let p = self.api.mutate("copy", source, args)?;
+        target.finish_publication(
+            &p,
+            target.bind_name(&p, name, self.copy_record(source, &from)),
+        )?;
         println!("{}", id(&p));
         Ok(())
     }
@@ -250,15 +323,37 @@ impl<'a> Catalog<'a> {
         Ok(())
     }
     pub fn run(&self, r: Run) -> Result<()> {
-        let name = r.name.as_str();
+        let name = r.pod.as_str();
         let existing = self.lookup(name)?;
         let new = existing.is_none();
-        let source = if let Some(p) = existing {
+        let source = if r.sidecar.is_some() {
+            ensure!(existing.is_some(), "pod not found");
+            None
+        } else if let Some(p) = existing {
             ensure!(!frozen(p), "cannot start a frozen pod");
-            ensure!(
-                r.from.is_none() && !r.blank,
-                "cannot replace an existing pod"
-            );
+            ensure!(!r.blank, "cannot replace an existing pod");
+            if let Some(from) = &r.from {
+                ensure!(
+                    self.record(p)["source"].as_str() == Some(from.as_str()),
+                    "existing pod has a different source"
+                );
+                if p["status"]["state"] == "running" {
+                    ensure!(
+                        r.command.is_empty()
+                            && !r.initrd
+                            && !r.linux
+                            && !r.systemd
+                            && !r.uefi
+                            && !r.windows
+                            && r.backend.is_none()
+                            && !r.online
+                            && r.tty.is_none(),
+                        "cannot reconfigure a running pod"
+                    );
+                    println!("{}", id(p));
+                    return Ok(());
+                }
+            }
             ensure!(p["status"]["state"] == "stopped", "pod must be stopped");
             Some(p)
         } else {
@@ -338,6 +433,9 @@ impl<'a> Catalog<'a> {
             cfg["uplink"] = json!(true);
         }
         let foreground = managed && !r.detach;
+        if let Some(sidecar) = &r.sidecar {
+            return self.add_sidecar(existing.context("pod not found")?, sidecar, cfg, foreground);
+        }
         cfg["stop_on_exit"] = json!(foreground);
         let p = match source {
             None => self.api.create(&cfg)?,
@@ -360,7 +458,11 @@ impl<'a> Catalog<'a> {
             return Err(e);
         }
         if new {
-            self.finish_publication(&p, self.bind_name(&p, name, json!({})))?;
+            let data = source.map_or_else(
+                || json!({}),
+                |src| self.copy_record(src, r.from.as_deref().unwrap_or("default")),
+            );
+            self.finish_publication(&p, self.bind_name(&p, name, data))?;
         }
         let p = self.api.mutate("start", &p, json!({}))?;
         if foreground {

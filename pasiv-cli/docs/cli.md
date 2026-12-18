@@ -98,17 +98,33 @@ pasiv run demo --from base -- sh -c 'echo hello'
 pasiv rm demo
 ```
 
-A name identifies a pod. For process, network, serial and VM metrics commands,
-a name or pod ID selects the main VM. Supply a VM ID to target a specific
-VM, including a sidecar. Use `inspect NAME` to see the full pod and its
-VM IDs under `vms[].vm`, or `inspect VM_ID` for one VM.
+Use a pod name or pod ID for all targets. For `exec`, `attach`, `serial`,
+`metrics`, `network` and `export`, a bare pod selects its main VM. Use
+`POD/NAME` to select a member explicitly. `inspect POD` shows the pod,
+its source and member names under `vms[].name`. `inspect POD/NAME` shows
+one VM. `kill POD` powers off the pod, while `kill POD/NAME` restarts just
+that member. Other lifecycle commands operate on the whole pod.
 
-`kill NAME` and `kill POD_ID` power off the entire pod. `kill VM_ID` restarts
-only that VM. Other pod lifecycle commands take a name or pod ID.
+```sh
+pasiv run test -f bar -d
+pasiv run test --sidecar cache -d
+pasiv exec test/cache sh -c 'uname -a'
+pasiv serial test/main
+```
 
-`run` starts a stopped VM. For a new VM, it uses the source supplied with
-`--from` or the frozen pod named `default`. Use `--no-create` to
-require an existing VM. Use `--initrd --blank` for a new empty disk.
+`--sidecar NAME` adds a tools VM with a blank disk to an existing pod.
+It boots immediately in a running pod or on the next start of a stopped pod.
+Discard checkpoints before adding members. The server only copies whole pods,
+so `--from` cannot be combined with `--sidecar`. Names are client metadata,
+preserved on copy. The first member is `main`. Unnamed sidecars appear as
+`sidecar-1`, `sidecar-2` and so on.
+
+`run` creates a pod from `--from` or the frozen pod named `default`.
+The CLI stores the source name or ID as supplied. Repeating the same
+`--from` starts a stopped pod from its own disk. If it is already running,
+the command prints its ID without restarting or reconfiguring it. A different
+source is an error. Use `--no-create` to require an existing pod or
+`--initrd --blank` for a new empty disk.
 Boot modes are `--initrd`, `--linux` (container), `--systemd`, `--uefi`
 and `--windows`. The two firmware modes require Cloud Hypervisor.
 Use `--backend cloud-hypervisor` to select it for Linux.
@@ -197,7 +213,7 @@ frozen pod by name.
 
 `pasiv export TARGET PATH` streams a stopped or frozen pod through the
 authenticated Inlet connection. A pod name or ID selects its first VM.
-Use a VM ID to select a sidecar. The supervisor captures the files before
+Use `POD/NAME` to select a sidecar. The supervisor captures the files before
 streaming, so the pod can restart once the transfer begins.
 
 Choose a new destination. The CLI preserves sparse holes and publishes the
