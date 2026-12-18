@@ -6,7 +6,7 @@ host=${1:?usage: tests/run.sh root@host [quick|full]}
 mode=${2:-quick}
 case $mode in
   quick) pkg=$(./build --dev);;
-  full) pkg=$(./build .#fault-injection);;
+  full|crashes) pkg=$(./build .#fault-injection);;
   *) exit 2;;
 esac
 functional=$(./build .#functional)
@@ -18,11 +18,11 @@ if [[ $mode == full ]]; then
 fi
 nix copy --to "ssh://$host" "${paths[@]}"
 dir=$(ssh "$host" mktemp -d)
-ssh "$host" bash -s -- "$dir" "$pkg" "$functional" "${systemd:-}" "${uefi:-}" <<'REMOTE'
+ssh "$host" bash -s -- "$dir" "$pkg" "$functional" "$mode" "${systemd:-}" "${uefi:-}" <<'REMOTE'
 set -euo pipefail
 cd "$1"
 args=()
-if [[ -n ${4:-} ]]; then
+if [[ $4 == full ]]; then
   args=(--ipv4-subnet 172.29.80.0/29 --ipv6-subnet fd2a:ba5e::/63)
   export PASIV_TEST_SUBNETS=1
 fi
@@ -38,12 +38,24 @@ cleanup() {
   elif [[ ${fault_daemon:-} == yes ]]; then
     systemctl stop pasiv
   fi
+  if [[ -n ${storage:-} ]]; then rm -rf -- "$storage"; fi
   rmdir "$1"
 }
 trap 'cleanup "$1"' EXIT
+storage=
+service_env=()
+if [[ $4 != quick ]]; then
+  # Use a fresh catalog on the host's reflink filesystem for each fault run.
+  storage=$(mktemp -d /var/lib/pasiv-test.XXXXXXXX)
+  export PASIV_TEST_ROOT=$storage
+  service_env=(--setenv=PASIV_TEST_ROOT --property=Restart=on-failure)
+fi
 if [[ -f $unit ]] && grep -qx 'Description=Pasiv test deployment' "$unit"; then
   cp "$unit" original
   sed -i "s|^ExecStart=.*|ExecStart=$2/bin/pasivd ${args[*]}|;s|^ExecReload=.*|ExecReload=$2/bin/pasivd reload|" "$unit"
+  if [[ -n ${storage:-} ]]; then
+    printf '\n[Service]\nEnvironment=PASIV_TEST_ROOT=%s\nRestart=on-failure\n' "$storage" >> "$unit"
+  fi
   systemctl daemon-reload
   systemctl restart pasiv
 else
@@ -51,13 +63,17 @@ else
     test "$(systemctl show -p Transient --value pasiv)" = yes
     systemctl stop pasiv
   fi
-  systemd-run --collect --unit pasiv --service-type=exec "$2/bin/pasivd" "${args[@]}"
+  systemd-run "${service_env[@]}" --collect --unit pasiv --service-type=exec "$2/bin/pasivd" "${args[@]}"
 fi
 export PASIV_RESTART=1
-if [[ -n ${4:-} ]]; then
+if [[ $4 == full ]]; then
   fault_daemon=yes
-  export PASIV_IMAGES=1 SYSTEMD_IMAGE="$4" UEFI_IMAGE="$5"
+  export PASIV_IMAGES=1 SYSTEMD_IMAGE="$5" UEFI_IMAGE="$6"
   export PASIV_FAULTS=1 PASIV_SNAPSHOTS=1
+fi
+if [[ $4 == crashes ]]; then
+  fault_daemon=yes
+  export PASIV_CRASHES_ONLY=1
 fi
 sleep 1
 "$3/bin/functional"

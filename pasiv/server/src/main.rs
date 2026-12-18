@@ -47,10 +47,20 @@ use std::os::unix::{fs::PermissionsExt, net::UnixListener};
 
 macro_rules! checkpoint {
     ($name:literal) => {
-        #[cfg(feature = "fault-injection")]
-        if fs::read_to_string(root().join("fault")).is_ok_and(|s| s.trim() == $name) {
-            fs::remove_file(root().join("fault"))?;
-            bail!("injected {}", $name);
+        #[cfg(any(test, feature = "fault-injection"))]
+        if (!cfg!(test) || env::var_os("PASIV_TEST_ROOT").is_some())
+            && let Ok(fault) = fs::read_to_string(root().join("fault"))
+        {
+            let fault = fault.trim();
+            let crash = fault == concat!("crash:", $name);
+            if crash || fault == $name {
+                fs::remove_file(root().join("fault"))?;
+                if crash {
+                    // Skip destructors, just as on unexpected process loss.
+                    std::process::exit(86);
+                }
+                bail!("injected {}", $name);
+            }
         }
     };
 }
@@ -72,6 +82,10 @@ fn start_unit(c: &mut Command, _unit: &str, role: &'static str) -> Result<()> {
     Ok(())
 }
 fn root() -> PathBuf {
+    #[cfg(any(test, feature = "fault-injection"))]
+    if let Some(path) = env::var_os("PASIV_TEST_ROOT") {
+        return path.into();
+    }
     PathBuf::from("/var/lib/pasiv")
 }
 #[derive(Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
@@ -492,7 +506,12 @@ fn connect(p: &Pod) -> Result<UnixStream> {
         return Ok(s);
     }
     let unit = format!("pasiv-pod-{id}");
-    let result = run(Command::new("systemd-run").args([
+    let mut command = Command::new("systemd-run");
+    #[cfg(feature = "fault-injection")]
+    if env::var_os("PASIV_TEST_ROOT").is_some() {
+        command.arg("--setenv=PASIV_TEST_ROOT");
+    }
+    let result = run(command.args([
         "--collect",
         "--service-type=exec",
         "--property=Restart=on-failure",

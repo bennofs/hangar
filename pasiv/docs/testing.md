@@ -15,6 +15,7 @@ tests against a production catalog.
 ```sh
 tests/run.sh root@pasiv
 tests/run.sh root@pasiv full
+tests/run.sh root@pasiv crashes
 ```
 
 The quick suite exercises namespace isolation, watches, initrd disk preparation, container
@@ -33,7 +34,16 @@ not need a Nim compiler. To run against an existing test daemon without
 deployment or optional cases, run `"$(./build .#functional)/bin/functional"`
 as root on that host.
 
-Only the fault-injection build reads `/var/lib/pasiv/fault`. Each checkpoint
-consumes one matching name and returns an error. The suite verifies the
-error, checks that the checkpoint was reached and exercises the recovered
-pod. These are operation failures. They do not simulate host power loss.
+The full suite includes the crash tests. Use `crashes` to run them alone.
+The runner gives fault tests a temporary data directory on the test host
+under `/var/lib`. The fault-injection daemon consumes one matching entry
+in `$PASIV_TEST_ROOT/fault` (default `/var/lib/pasiv/fault`). A checkpoint name
+such as `storage.ready` returns an error. A `crash:` prefix, as in
+`crash:storage.ready`, exits the process
+with status 86 before cleanup guards run. The crash suite waits for systemd
+to restart the affected process, then checks storage and VM recovery.
+The test service needs `Restart=on-failure`. These tests simulate process
+loss while the host stays up.
+
+Run `cargo test -p pasiv-server no_orphans` for the local storage regressions.
+They use the same fault format in temporary directories without KVM or systemd.

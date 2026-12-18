@@ -556,3 +556,110 @@ pub fn serve(id: &str) -> Result<()> {
         }
     }
 }
+
+#[cfg(test)]
+mod crash_tests {
+    use super::*;
+
+    #[test]
+    fn no_orphans_after_create() -> Result<()> {
+        check_recovery("create")
+    }
+
+    #[test]
+    fn no_orphans_after_copy() -> Result<()> {
+        check_recovery("copy")
+    }
+
+    #[test]
+    fn no_orphans_after_live_add() -> Result<()> {
+        check_recovery("add")
+    }
+
+    fn check_recovery(operation: &str) -> Result<()> {
+        let path = env::temp_dir().join(format!("pasiv-{}", random(12)?));
+        fs::create_dir(&path)?;
+        let run = |phase: &str| {
+            Command::new(env::current_exe()?)
+                .args(["--exact", "supervisor::crash_tests::worker", "--ignored"])
+                .env("PASIV_TEST_ROOT", &path)
+                .env("PASIV_TEST_OPERATION", operation)
+                .env("PASIV_TEST_PHASE", phase)
+                .status()
+        };
+        let result = (|| -> Result<()> {
+            ensure!(run("setup")?.success(), "setup failed");
+            let point = if operation == "copy" {
+                "clone.created"
+            } else {
+                "storage.ready"
+            };
+            let fault = path.join("fault");
+            fs::write(&fault, format!("crash:{point}"))?;
+            ensure!(
+                run("operate")?.code() == Some(86),
+                "did not crash at {point}"
+            );
+            ensure!(!fault.try_exists()?, "fault was not consumed");
+            ensure!(run("recover")?.success(), "recovery failed");
+            Ok(())
+        })();
+        fs::remove_dir_all(path)?;
+        result
+    }
+
+    #[test]
+    #[ignore = "subprocess for crash recovery tests"]
+    fn worker() -> Result<()> {
+        let operation = env::var("PASIV_TEST_OPERATION")?;
+        let phase = env::var("PASIV_TEST_PHASE")?;
+        ensure!(env::var_os("PASIV_TEST_ROOT").is_some());
+        if phase == "setup" || phase == "recover" {
+            init(network::Pool::parse([])?)?;
+        }
+        let mut c = db()?;
+        match phase.as_str() {
+            "setup" => {
+                if operation != "create" {
+                    create_pod(&mut c, "test", NewPod::Blank(Machine::default()))?;
+                }
+            }
+            "recover" => {
+                let pods = all_pods(&c)?;
+                assert_eq!(pods.len(), usize::from(operation != "create"));
+                let mut expected = BTreeSet::new();
+                for pod in pods {
+                    if operation == "add" {
+                        rollback_vm(&mut c, &pod.id)?;
+                    }
+                    assert_eq!(pod.vms.len(), 1);
+                    assert!(pod.vms[0].dir().join("disk").is_file());
+                    expected.insert(pod.vms[0].dir());
+                }
+                let mut actual = BTreeSet::new();
+                for entry in fs::read_dir(root())? {
+                    let entry = entry?;
+                    if entry.file_type()?.is_dir() {
+                        actual.insert(entry.path());
+                    }
+                }
+                assert_eq!(actual, expected, "orphaned VM storage after {operation}");
+            }
+            _ => {
+                if operation == "create" {
+                    create_pod(&mut c, "test", NewPod::Blank(Machine::default()))?;
+                } else {
+                    let mut pod = all_pods(&c)?.remove(0);
+                    if operation == "copy" {
+                        create_pod(&mut c, "test", NewPod::Copy(&pod))?;
+                    } else {
+                        pod.state = "running".into();
+                        pod.add_vm(Machine::default())?;
+                    }
+                }
+                bail!("operation completed without crashing");
+            }
+        }
+        Ok(())
+    }
+}

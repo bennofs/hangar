@@ -1,4 +1,4 @@
-import std/[os, osproc, strutils]
+import std/[os, osproc, sets, strutils]
 import client
 
 template eventually(condition: bool) =
@@ -42,6 +42,132 @@ proc destroy(id: string) =
 let hostMiB = api("get", %*{"kind": "namespace", "id": ""})["global"]["memory_mib"].getBiggestInt
 proc awaitMemory(id: string) =
   eventually api("metrics", %*{"vm": id})["actual_bytes"] == %(hostMiB * 1048576)
+
+# A plugged block can still be offline after an interrupted resize.
+proc awaitOnline(id: string) =
+  awaitMemory(id)
+  eventually exec(id, "grep -l '^offline$' /sys/devices/system/memory/memory*/state || true") == ""
+
+let store = getEnv("PASIV_TEST_ROOT", "/var/lib/pasiv")
+const
+  startPoints = ["runtime.units.released", "network.removed", "network.namespace", "network.veth",
+                 "network.firewall", "unit.start", "unit.started", "vm.vmm.ready", "vm.network.ready",
+                 "vmm.sent", "guest.sent"]
+  stopPoints = ["unit.stop", "unit.stopped", "network.unlinked", "network.namespace.removed"]
+
+template inject(point: string, body: untyped) =
+  block:
+    let fault = store / "fault"
+    echo point
+    writeFile(fault, point)
+    try:
+      body
+      doAssert not fileExists(fault), "checkpoint not reached: " & point
+    finally:
+      if fileExists(fault): removeFile(fault)
+
+proc listening(path: string): bool =
+  let s = newSocket(AF_UNIX, SOCK_STREAM, IPPROTO_IP)
+  defer: s.close()
+  try:
+    s.connectUnix(path)
+    return true
+  except OSError: discard
+
+proc restarts(unit: string): int =
+  let (count, code) = execCmdEx("systemctl show -p NRestarts --value " & quoteShell(unit))
+  doAssert code == 0, count
+  parseInt(count.strip())
+
+proc storageDirs(): HashSet[string] =
+  for kind, path in walkDir(store):
+    if kind == pcDir: result.incl path
+
+proc crashTests() =
+  var failures: seq[string]
+  let config = %*{"uplink": true, "args": ["sleep", "3600"]}
+  proc checkCrash(op, point: string) =
+    let label = op & "/" & point
+    echo "checking ", label
+    var source = ""
+    try:
+      var fields = %*{"kind": "vm", "spec": config}
+      var action = op
+      var socket = "/run/pasiv.sock"
+      var primary = ""
+      if op != "create":
+        source = createPod(config)
+        primary = mainVm(source)
+        socket = store / (source & ".sock")
+        fields = %*{"pod": source}
+        if op in ["add", "kill", "checkpoint", "restore"]:
+          api("start", %*{"pod": source})
+          if point == "snapshot.offline": awaitOnline(primary)
+        if op == "restore":
+          api("checkpoint", %*{"pod": source})
+          api("kill", %*{"pod": source})
+        if op == "add":
+          action = "create"
+          fields = %*{"kind": "vm", "spec": {"pod": source}}
+      let unit = if source == "": "pasiv.service" else: "pasiv-pod-" & source & ".service"
+      let previous = restarts(unit)
+      let before = storageDirs()
+      inject "crash:" & point:
+        try:
+          let reply = raw(action, fields)
+          doAssert reply.hasKey("error"), "operation unexpectedly succeeded"
+        except IOError, OSError:
+          discard # The broker itself can exit before sending a reply.
+      # The replacement listener binds only after startup recovery.
+      eventually restarts(unit) > previous and listening(socket)
+      if source != "":
+        doAssert vmIds(source) == @[primary]
+        if op in ["add", "checkpoint"]:
+          doAssert state(source) == "running"
+          exec(primary, "true")
+        else:
+          doAssert state(source) == "stopped"
+          if op == "restore":
+            doAssert not fileExists(store / primary / "disk.before")
+            api("restore", %*{"pod": source})
+          else:
+            api("start", %*{"pod": source})
+          exec(primary, "true")
+        if op == "checkpoint":
+          doAssert not status(primary)["checkpoint"].bval
+          for slot in ["checkpoint-a", "checkpoint-b"]:
+            doAssert not dirExists(store / primary / slot)
+          for path in walkPattern(store / primary / "jail/save/*"):
+            doAssert false, "orphaned snapshot file: " & path
+      let after = storageDirs()
+      doAssert after == before, "orphaned storage: " & $(after - before)
+    except CatchableError, AssertionDefect:
+      failures.add label & ": " & getCurrentExceptionMsg()
+      echo failures[^1]
+    finally:
+      if source != "":
+        try: destroy(source)
+        except CatchableError:
+          failures.add label & " cleanup: " & getCurrentExceptionMsg()
+
+  checkCrash("create", "storage.ready")
+  for point in ["clone.created", "disk.cloned", "storage.ready"]:
+    checkCrash("copy", point)
+  checkCrash("add", "storage.ready")
+  checkCrash("add", "unit.started")
+  checkCrash("restore", "unit.started")
+  for point in startPoints:
+    checkCrash("start", point)
+  for point in stopPoints:
+    checkCrash("kill", point)
+  for point in ["snapshot.offline", "snapshot.paused", "clone.created", "disk.cloned",
+                "snapshot.disk", "snapshot.memory", "snapshot.sparse"]:
+    checkCrash("checkpoint", point)
+  doAssert failures.len == 0, failures.join("\n")
+
+if existsEnv("PASIV_CRASHES_ONLY"):
+  crashTests()
+  quit(0)
 
 echo "every operation requires an explicit namespace"
 block:
@@ -349,11 +475,6 @@ block:
   eventually restarted(primary, firstBoot)
   destroy(pair)
 
-# A plugged block can still be offline after an interrupted resize.
-proc awaitOnline(id: string) =
-  awaitMemory(id)
-  eventually exec(id, "grep -l '^offline$' /sys/devices/system/memory/memory*/state || true") == ""
-
 if existsEnv("PASIV_SNAPSHOTS"):
   echo "checkpoint and current disks diverge, restore repeats, discard is independent"
   block:
@@ -414,7 +535,7 @@ if existsEnv("PASIV_SNAPSHOTS"):
     # Cloud Hypervisor packs plugged ranges into a shorter RAM file.
     if hostMiB >= 2048:
       for n in vmIds(src):
-        let dir = "/var/lib/pasiv/" & n & "/checkpoint-a/state"
+        let dir = store / n & "/checkpoint-a/state"
         let file = dir / (if n == primary: "ram" else: "memory-ranges")
         doAssert execCmd("test $(du -sk " & dir & " | cut -f1) -lt " & $(hostMiB * 1024)) == 0
         doAssert execCmd("set -- $(stat -c '%b %s' " & file & "); test $(($1 * 512)) -lt $2") == 0
@@ -434,8 +555,8 @@ if existsEnv("PASIV_SNAPSHOTS"):
     podOp("checkpoint", src)
     podOp("kill", src)
     let dst = podOp("copy", src)["pod"].str
-    let ram = "/var/lib/pasiv/" & primary & "/checkpoint-a/state/ram"
-    let shared = "/var/lib/pasiv/" & mainVm(dst) & "/checkpoint-a/state/ram"
+    let ram = store / primary & "/checkpoint-a/state/ram"
+    let shared = store / mainVm(dst) & "/checkpoint-a/state/ram"
     doAssert execCmd("test " & ram & " -ef " & shared & " && test $(stat -c %u:%a " & ram & ") = 0:444") == 0
     podOp("restore", src)
     # Even root cannot write the backing through the jail mount.
@@ -477,7 +598,7 @@ if existsEnv("PASIV_IMAGES"):
     echo mode
     let p = createPod(%*{"mode": mode, "backend": "cloud-hypervisor", "uplink": true})
     let image = getEnv(if mode == "systemd": "SYSTEMD_IMAGE" else: "UEFI_IMAGE")
-    let disk = "/var/lib/pasiv/" & mainVm(p) & "/disk"
+    let disk = store / mainVm(p) & "/disk"
     # Test fixtures are trusted raw images. Never mount a VM disk here.
     doAssert execCmd("dd if=" & quoteShell(image) & " of=" & disk & " conv=notrunc bs=1M status=none") == 0
     podOp("start", p)
@@ -515,14 +636,6 @@ block:
   destroy(tty)
 
 if existsEnv("PASIV_FAULTS"):
-  template inject(point: string, body: untyped) =
-    block:
-      const fault = "/var/lib/pasiv/fault"
-      echo point
-      writeFile(fault, point)
-      body
-      doAssert not fileExists(fault)
-
   let config = %*{"uplink": true, "args": ["sleep", "3600"]}
   inject "storage.ready":
     expectError("create", %*{"kind": "vm", "spec": config})
@@ -531,9 +644,7 @@ if existsEnv("PASIV_FAULTS"):
     inject point:
       expectError(op, %*{"pod": source})
 
-  for point in ["runtime.units.released", "network.removed", "network.namespace", "network.veth",
-                "network.firewall", "unit.start", "unit.started", "vm.vmm.ready", "vm.network.ready",
-                "vmm.sent", "guest.sent"]:
+  for point in startPoints:
     failure("start", point)
     doAssert state(source) == "stopped"
   podOp("start", source)
@@ -557,10 +668,11 @@ if existsEnv("PASIV_FAULTS"):
   doAssert state(source) == "stopped"
   podOp("restore", source)
   exec(mainVm(source), "test -e /tmp/original")
-  for point in ["unit.stop", "unit.stopped", "network.unlinked", "network.namespace.removed"]:
+  for point in stopPoints:
     failure("kill", point)
     doAssert state(source) == "stopped"
     podOp("start", source)
   destroy(source)
   echo "fault points passed"
+  crashTests()
 echo "passed"

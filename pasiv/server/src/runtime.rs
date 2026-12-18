@@ -18,6 +18,7 @@ pub fn clone_file(src: &Path, dst: &Path, mode: u32) -> Result<()> {
 }
 fn clone_open(input: &File, dst: &Path, mode: u32) -> Result<()> {
     let output = File::create_new(dst)?;
+    checkpoint!("clone.created");
     rustix::fs::ioctl_ficlone(&output, input)
         .context("cloning disk or snapshot (store requires reflink support)")?;
     output.set_permissions(fs::Permissions::from_mode(mode))?;
