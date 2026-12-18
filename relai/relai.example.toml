@@ -1,0 +1,38 @@
+# relai check relai.example.toml
+# relai run --config relai.example.toml --ethernet-fd 3
+# Supply exactly one connected Ethernet link. Use --fd 3 for a Unix stream
+# with a four-byte big-endian size before each frame, --ethernet-fd 3 for
+# TAP or raw frame datagrams, or --vhost-user PATH for a Linux backend.
+# --ready-fd N writes ASCII 1 on startup. SIGTERM and SIGINT request shutdown.
+#
+# For rootless runsc, install this configuration beside the executable with
+# the executable's extension replaced by .toml. Use an absolute log path,
+# omit inbound and IPv6, and keep the default IPv4 settings.
+# runsc --rootless --network=sandbox --passt-binary=/absolute/path/relai run ID
+
+# Paths are relative to this file, outermost policy first.
+# For example, policies = ["master.toml", "inner.toml"]
+policies = ["policy.example.toml"]
+settings = "settings.example.toml"
+# audit_socket = "/private/relai/audit.sock"
+
+ipv4 = "10.0.2.15"
+ipv4_prefix_len = 24
+gateway = "10.0.2.2"
+# ipv6 = "fd42:feed::/64"
+# inbound = [4]
+# ca_cert = "/private/relai/ca.pem"
+# ca_key = "/private/relai/ca-key.pem"
+
+# Inbound descriptors are connected Unix datagram sockets carrying raw IP.
+# Hook rules enable TCP and UDP listeners on all host interfaces
+# and on the gateway via inbound descriptors. Use a protected network.
+# Non-provider traffic reaches the guest on the same port.
+# See OPERATIONS.md for the binary claim prefix.
+# provider_port = 1094
+
+[log]
+directory = "relai-logs"
+
+[pcap]
+directory = "relai-pcap"

@@ -1,0 +1,23 @@
+[limits]
+flows = 512
+queue = 128
+idle_secs = 120
+handshake_secs = 10
+handshakes = 64
+buffer = 65536
+dns = 4096
+bodies = 16
+body_bytes = 1048576
+
+[log]
+budget = 1073741824
+retention_secs = 300
+records = 1024
+
+# Independent of metadata logging. Captures include traffic and TLS secrets.
+[pcap]
+enabled = false
+budget = 1073741824
+retention_secs = 300
+segment_bytes = 16777216
+segment_secs = 10
