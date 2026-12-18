@@ -532,15 +532,27 @@ fn connect(p: &Pod) -> Result<UnixStream> {
     result?;
     bail!("supervisor unavailable")
 }
+fn validate_namespace(ns: &str) -> Result<()> {
+    ensure!(
+        !ns.trim().is_empty() && ns.len() <= 255,
+        "invalid namespace"
+    );
+    Ok(())
+}
+
 fn dispatch(s: &UnixStream) -> Result<()> {
     s.set_read_timeout(Some(Duration::from_secs(30)))?;
     let mut input = BufReader::new(s.try_clone()?);
     let r: Request = recv(&mut input)?;
     ensure!(r.version == 1, "unsupported version");
-    ensure!(
-        !r.namespace.trim().is_empty() && r.namespace.len() <= 255,
-        "invalid namespace"
-    );
+    validate_namespace(&r.namespace)?;
+    if let Operation::Supervisor(SupervisorOp::Copy {
+        to_namespace: Some(ns),
+        ..
+    }) = &r.op
+    {
+        validate_namespace(ns)?;
+    }
     if let Operation::Supervisor(op @ SupervisorOp::Export { .. }) = r.op {
         let p = target_pod(&db()?, &r.namespace, op.target())?;
         let mut source = open_command(&p, PodCommand::Control(op))?;
@@ -732,7 +744,10 @@ mod tests {
     #[test]
     fn private_commands_round_trip() {
         for command in [
-            PodCommand::Control(SupervisorOp::Copy { pod: "p".into() }),
+            PodCommand::Control(SupervisorOp::Copy {
+                pod: "p".into(),
+                to_namespace: Some("other".into()),
+            }),
             PodCommand::Add(Machine::default()),
             PodCommand::Replace(Replacement::Pod {
                 generation: 1,

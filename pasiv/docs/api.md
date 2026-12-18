@@ -39,7 +39,7 @@ is a map with a text `error`. The examples show decoded values in JSON.
 
 ## Namespaces
 
-Every operation selects exactly one namespace. Names are case-sensitive,
+Every request specifies a namespace. Names are case-sensitive,
 contain at least one non-whitespace character and take up to 255 UTF-8 bytes.
 The server requires an explicit namespace. An unused namespace starts with
 no pods or metadata objects. No registration or authentication is required.
@@ -47,8 +47,12 @@ Anyone with socket access can select any namespace.
 
 Global metadata, generations, metrics, and watch history belong to the
 selected namespace. A foreign pod or VM ID returns the same error as an unknown
-ID, including on copy and process requests. Copies stay in the source
-namespace. Follow-up items on an open stream inherit its namespace.
+ID, including on copy and process requests. Follow-up items on an open stream
+inherit its namespace.
+
+On `copy`, the optional string `to_namespace` selects the destination
+and defaults to the request namespace. The same namespace validation rules
+apply. Only the destination catalog and watch stream receive the new pod.
 
 Uplinks use distinct addresses from the host pools. The host routes guest
 traffic between pods only within a namespace. Host access, internet access

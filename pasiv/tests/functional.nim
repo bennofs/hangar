@@ -477,9 +477,19 @@ block:
   inNamespace other:
     let w = request("get", %*{"kind": "namespace", "id": "", "watch": true})
     doAssert w.receive()["metadata"].len == 1
+    var b: string
     inNamespace local:
       updatePod(a, false)
-    let b = createPod(uplink)
+      for invalid in ["", "  ", repeat("x", 256)]:
+        expectError("copy", %*{"pod": a, "to_namespace": invalid})
+      b = api("copy", %*{"pod": a, "to_namespace": other})["pod"].str
+      expectError("get", %*{"kind": "pod", "id": b})
+    doAssert w.receive()["pod"] == %b
+    let back = api("copy", %*{"pod": b, "to_namespace": local})["pod"].str
+    expectError("get", %*{"kind": "pod", "id": back})
+    inNamespace local:
+      deletePod(back)
+    updatePod(b, false)
     doAssert w.receive()["pod"] == %b
     w.close()
     api("start", %*{"pod": b})

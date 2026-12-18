@@ -79,16 +79,40 @@ pub(crate) enum BrokerOp {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum SupervisorOp {
-    Metrics { vm: String },
-    Serial { vm: String },
-    Export { vm: String },
-    Start { pod: String },
-    Restore { pod: String },
-    Stop { pod: String },
+    Metrics {
+        vm: String,
+    },
+    Serial {
+        vm: String,
+    },
+    Export {
+        vm: String,
+    },
+    Start {
+        pod: String,
+    },
+    Restore {
+        pod: String,
+    },
+    Stop {
+        pod: String,
+    },
     Kill(KillTarget),
-    Copy { pod: String },
-    Checkpoint { pod: String },
-    Discard { pod: String },
+    Copy {
+        pod: String,
+        #[serde(
+            default,
+            deserialize_with = "destination",
+            skip_serializing_if = "Option::is_none"
+        )]
+        to_namespace: Option<String>,
+    },
+    Checkpoint {
+        pod: String,
+    },
+    Discard {
+        pod: String,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -96,6 +120,10 @@ pub(crate) enum SupervisorOp {
 pub(crate) enum KillTarget {
     Pod { pod: String },
     Vm { vm: String },
+}
+
+fn destination<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(d).map(Some)
 }
 
 #[cfg(test)]
@@ -127,6 +155,7 @@ mod tests {
             json!({"op":"metrics","vm":"v"}),
             json!({"op":"export","vm":"v"}),
             json!({"op":"copy","pod":"p"}),
+            json!({"op":"copy","pod":"p","to_namespace":"other"}),
             json!({"op":"checkpoint","pod":"p"}),
             json!({"op":"restore","pod":"p"}),
             json!({"op":"discard","pod":"p"}),
@@ -183,6 +212,8 @@ mod tests {
             json!({"op":"kill","vm":"v","pod":"p"}),
             json!({"op":"export","pod":"p"}),
             json!({"op":"copy","vm":"v"}),
+            json!({"op":"copy","pod":"p","to_namespace":null}),
+            json!({"op":"copy","pod":"p","to_namespace":1}),
             json!({"op":"export","vm":"v","path":"disk"}),
             json!({"op":"copy","pod":"p","fresh":true}),
             json!({"op":"suspend","pod":"p"}),

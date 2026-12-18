@@ -226,10 +226,11 @@ impl Pod {
         self.prune_checkpoints();
         Ok(())
     }
-    fn capture(&mut self, checkpoint: bool) -> Result<Value> {
+    fn capture(&mut self, copy_to: Option<String>) -> Result<Value> {
         if self.state != "running" {
-            ensure!(!checkpoint && self.state == "stopped", "not running");
-            return create_pod(&mut db()?, &self.namespace, NewPod::Copy(self));
+            ensure!(self.state == "stopped", "not running");
+            let ns = copy_to.context("not running")?;
+            return create_pod(&mut db()?, &ns, NewPod::Copy(self));
         }
         for v in &self.vms {
             runtime::verify(v)?;
@@ -242,15 +243,15 @@ impl Pod {
             _ => Slot::A,
         };
         let result = (|| -> Result<Value> {
-            if checkpoint {
+            if copy_to.is_none() {
                 runtime::memory::compact(self.vms.iter())?;
             }
             for v in &self.vms {
                 runtime::pause(v, true)?;
             }
             checkpoint!("snapshot.paused");
-            if !checkpoint {
-                return create_pod(&mut db()?, &self.namespace, NewPod::Copy(self));
+            if let Some(ns) = copy_to {
+                return create_pod(&mut db()?, &ns, NewPod::Copy(self));
             }
             for v in &self.vms {
                 let dir = slot.dir(v);
@@ -389,8 +390,10 @@ impl Pod {
                     _ => self.stop()?,
                 }
             }
-            Copy { .. } => return self.capture(false),
-            Checkpoint { .. } => return self.capture(true),
+            Copy { to_namespace, .. } => {
+                return self.capture(Some(to_namespace.unwrap_or_else(|| self.namespace.clone())));
+            }
+            Checkpoint { .. } => return self.capture(None),
             Discard { .. } => self.publish_checkpoint(None)?,
         }
         Ok(self.resource())
