@@ -9,6 +9,7 @@ crate-type = ["cdylib"]
 [dependencies]
 inlet-weir = { path = "../../inlet/weir" }
 serde = { version = "1", features = ["derive"] }
+futures-util = { version = "0.3", default-features = false }
 serde_json = "1"
 
 [profile.release]

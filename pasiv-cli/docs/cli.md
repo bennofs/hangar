@@ -55,18 +55,20 @@ cargo build --locked --manifest-path weir/Cargo.toml --release --target wasm32-u
 
 Set Inlet's root `weir` to the absolute path of
 `weir/target/wasm32-unknown-unknown/release/pasiv_weir.wasm` and set
-`session_size` to at least 256 bytes. Follow [Inlet setup](../../inlet/GUIDE.md)
+`session_size` to 1048576 bytes as in the Inlet example. Follow [Inlet setup](../../inlet/GUIDE.md)
 for OIDC and socket permissions. Keep the Pasiv socket private and reserve
 the qualified namespaces for this provider. Check existing namespace
 ownership before enabling the policy.
 
-The weir checks the authenticated subject and exact namespace on each new
-operation. It accepts known Pasiv v1 operations, validates targets and
-nested specs, and rejects duplicate or unexpected fields. Metadata data
-can contain arbitrary JSON values. Pasiv checks resource ownership within
-the namespace and validates current state and generations. Only `exec`
-and `attach` accept further input, using the CLI's named CBOR encoding
-for Data, Size, Interrupt, Detach and Eof. A denied request ends the stream.
+The weir decodes the first CBOR request using the Pasiv types copied into
+`weir/src/pasiv.rs` at revision `83cfe59324c165276cf920171c95b185f82f8a5d`.
+It requires a known v1 operation and a namespace owned by the authenticated
+subject. A denied request ends the stream before the weir opens a connection.
+
+Pasiv handles one operation per connection. The weir sends the original
+request unchanged and relays subsequent messages in both directions.
+Pasiv checks operation-specific fields and handles stream frames. Review
+the operation allowlist and this connection model when updating the types.
 
 ## Start a VM
 
