@@ -245,12 +245,16 @@ impl<'a> Catalog<'a> {
         self.api.mutate(op, self.find(target)?, json!({}))?;
         Ok(())
     }
-    pub fn copy(&self, from: String, name: String) -> Result<()> {
+    pub fn copy(&self, from: String, name: String, target: &Catalog) -> Result<()> {
         let name = name.strip_prefix("vm/").unwrap_or(&name);
         validate(name)?;
-        ensure!(self.lookup(name)?.is_none(), "{name} already exists");
-        let p = self.api.mutate("copy", self.find(&from)?, json!({}))?;
-        self.finish_publication(&p, self.bind_name(&p, name, json!({})))?;
+        ensure!(target.lookup(name)?.is_none(), "{name} already exists");
+        let mut args = json!({});
+        if target.api.namespace != self.api.namespace {
+            args["to_namespace"] = json!(target.api.namespace);
+        }
+        let p = self.api.mutate("copy", self.find(&from)?, args)?;
+        target.finish_publication(&p, target.bind_name(&p, name, json!({})))?;
         println!("{}", id(&p));
         Ok(())
     }

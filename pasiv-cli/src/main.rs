@@ -44,7 +44,13 @@ enum Op {
     Run(Run),
     /// Copy a pod and its existing checkpoint into a stopped pod
     #[command(visible_alias = "copy")]
-    Cp { source: String, dest: String },
+    Cp {
+        source: String,
+        dest: String,
+        /// Create the copy in this namespace (defaults to the source namespace)
+        #[arg(long, value_name = "NAME")]
+        to_namespace: Option<String>,
+    },
     /// Freeze a stopped pod in place
     Freeze { pod: String },
     /// Build an image from an OCI archive, registry, raw file or HTTPS URL
@@ -155,7 +161,7 @@ enum Frame {
 }
 
 struct Api {
-    inlet: inlet::Client,
+    inlet: std::sync::Arc<inlet::Client>,
     namespace: String,
 }
 fn send(mut s: &UnixStream, v: &impl Serialize) -> Result<()> {
@@ -265,6 +271,15 @@ fn print_json(v: Value) -> Result<()> {
     println!("{}", serde_json::to_string_pretty(&v)?);
     Ok(())
 }
+fn qualify(sub: &str, namespace: &str) -> Result<String> {
+    ensure!(!namespace.trim().is_empty(), "empty namespace suffix");
+    let namespace = format!("{sub}::{namespace}");
+    ensure!(
+        namespace.len() <= 255,
+        "qualified namespace exceeds 255 bytes"
+    );
+    Ok(namespace)
+}
 fn main() -> Result<()> {
     let Cli {
         inlet_url,
@@ -275,22 +290,39 @@ fn main() -> Result<()> {
     let Some(sub) = inlet.authenticate(&op)? else {
         return Ok(());
     };
-    ensure!(!namespace.trim().is_empty(), "empty namespace suffix");
-    let namespace = format!("{sub}::{namespace}");
-    ensure!(
-        namespace.len() <= 255,
-        "qualified namespace exceeds 255 bytes"
-    );
-    let api = Api { inlet, namespace };
+    let namespace = qualify(&sub, &namespace)?;
+    let api = Api {
+        inlet: inlet.into(),
+        namespace,
+    };
     if matches!(op, Op::Metrics { vm: None }) {
         return print_json(api.call("metrics", json!({}))?);
+    }
+    if let Op::Cp {
+        source,
+        dest,
+        to_namespace,
+    } = op
+    {
+        let target = to_namespace
+            .as_deref()
+            .map(|name| qualify(&sub, name))
+            .transpose()?;
+        let c = Catalog::load(&api)?;
+        let Some(namespace) = target.filter(|ns| ns != &api.namespace) else {
+            return c.copy(source, dest, &c);
+        };
+        let target = Api {
+            inlet: api.inlet.clone(),
+            namespace,
+        };
+        return c.copy(source, dest, &Catalog::load(&target)?);
     }
     let c = Catalog::load(&api)?;
     match op {
         Op::Ls { filter, json } => c.list(filter, json),
         Op::Inspect { vm } => c.inspect(&vm),
         Op::Run(run) => c.run(run),
-        Op::Cp { source, dest } => c.copy(source, dest),
         Op::Freeze { pod } => c.freeze(&pod),
         Op::Import(args) => args.run(&c),
         Op::Export { vm, path } => export::export(&c, &vm, &path),
@@ -314,7 +346,9 @@ fn main() -> Result<()> {
                 print_json(api.call("metrics", req)?)
             }
         }
-        Op::Login | Op::Session | Op::Logout | Op::Metrics { vm: None } => unreachable!(),
+        Op::Login | Op::Session | Op::Logout | Op::Cp { .. } | Op::Metrics { vm: None } => {
+            unreachable!()
+        }
         Op::Network { vm, mode } => c.network(vm, mode == "online"),
     }
 }

@@ -1,5 +1,5 @@
 //! Public wire types from pasiv/server/src/api.rs, Git blob
-//! cc22ddfe25ed101b72b61a4283178eca24321f0c.
+//! ff17faafe88fcc115e8bd50e5c782f1dee97dcd4.
 //! Use Inlet’s re-export of serde_cbor::Value.
 use serde::{Deserialize, Serialize};
 
@@ -72,16 +72,40 @@ pub(crate) enum BrokerOp {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum SupervisorOp {
-    Metrics { vm: String },
-    Serial { vm: String },
-    Export { vm: String },
-    Start { pod: String },
-    Restore { pod: String },
-    Stop { pod: String },
+    Metrics {
+        vm: String,
+    },
+    Serial {
+        vm: String,
+    },
+    Export {
+        vm: String,
+    },
+    Start {
+        pod: String,
+    },
+    Restore {
+        pod: String,
+    },
+    Stop {
+        pod: String,
+    },
     Kill(KillTarget),
-    Copy { pod: String },
-    Checkpoint { pod: String },
-    Discard { pod: String },
+    Copy {
+        pod: String,
+        #[serde(
+            default,
+            deserialize_with = "destination",
+            skip_serializing_if = "Option::is_none"
+        )]
+        to_namespace: Option<String>,
+    },
+    Checkpoint {
+        pod: String,
+    },
+    Discard {
+        pod: String,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -89,4 +113,8 @@ pub(crate) enum SupervisorOp {
 pub(crate) enum KillTarget {
     Pod { pod: String },
     Vm { vm: String },
+}
+
+fn destination<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(d).map(Some)
 }

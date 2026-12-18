@@ -6,13 +6,16 @@ use std::{
 };
 
 fn request(socket: &TcpStream) -> Value {
+    request_in(socket, "alice::test")
+}
+fn request_in(socket: &TcpStream, namespace: &str) -> Value {
     let mut req: Value =
         serde::Deserialize::deserialize(&mut serde_cbor::Deserializer::from_reader(socket))
             .unwrap();
     assert_eq!(req["version"], 1);
     assert_eq!(
         req.as_object_mut().unwrap().remove("namespace"),
-        Some(json!("alice::test"))
+        Some(json!(namespace))
     );
     req
 }
@@ -175,6 +178,47 @@ fn freeze_updates_the_existing_pod_in_place() {
     });
     assert!(output.status.success());
 }
+#[test]
+fn copy_across_namespaces_publishes_and_cleans_up_in_destination() {
+    for fail in [false, true] {
+        let output = run(&["cp", "--to-namespace", "archive", "base", "base"], |l| {
+            state(l);
+            let dest = "alice::archive";
+            let s = accept(l);
+            assert_eq!(
+                request_in(&s, dest),
+                json!({"version":1,"op":"get","kind":"namespace","id":""})
+            );
+            reply(&s, json!({"pods":[],"metadata":[]}));
+            let s = accept(l);
+            assert_eq!(
+                request(&s),
+                json!({"version":1,"op":"copy","pod":"old","to_namespace":dest})
+            );
+            reply(&s, json!({"pod":"new"}));
+            for name in [Value::Null, json!("name/base")] {
+                let s = accept(l);
+                let req = request_in(&s, dest);
+                assert_eq!(req["op"], "create");
+                assert_eq!(req["spec"]["owner"]["pod"], "new");
+                assert_eq!(req["spec"]["name"], name);
+                if fail && !name.is_null() {
+                    reply(&s, json!({"error":"name taken"}));
+                    let s = accept(l);
+                    assert_eq!(
+                        request_in(&s, dest),
+                        json!({"version":1,"op":"delete","kind":"pod","id":"new"})
+                    );
+                    reply(&s, json!({"deleted":true}));
+                } else {
+                    reply(&s, json!({"generation":1}));
+                }
+            }
+        });
+        assert_eq!(output.status.success(), !fail);
+    }
+}
+
 #[test]
 fn failed_copy_removes_only_the_new_copy() {
     let output = run(&["cp", "base", "other"], |l| {

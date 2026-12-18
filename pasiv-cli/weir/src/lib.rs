@@ -12,13 +12,21 @@ fn allowed(sub: &str, input: &[u8]) -> bool {
     let Ok(req) = from_slice::<Request>(input) else {
         return false;
     };
-    if req.version != 1 || req.namespace.len() > 255 {
-        return false;
-    }
-    let Some((owner, suffix)) = req.namespace.split_once("::") else {
-        return false;
+    let owned = |ns: &str| {
+        ns.len() <= 255
+            && ns
+                .split_once("::")
+                .is_some_and(|(owner, suffix)| owner == sub && !suffix.trim().is_empty())
     };
-    owner == sub && !suffix.trim().is_empty()
+    req.version == 1
+        && owned(&req.namespace)
+        && match req.op {
+            pasiv::Operation::Supervisor(pasiv::SupervisorOp::Copy {
+                to_namespace: Some(ns),
+                ..
+            }) => owned(&ns),
+            _ => true,
+        }
 }
 
 pub async fn handle(session: &Session, input: Bytes) {
@@ -48,6 +56,29 @@ mod tests {
     use super::*;
     use inlet_weir::to_vec;
     use serde_json::json;
+
+    #[test]
+    fn copy_requires_both_namespaces_to_belong_to_the_subject() {
+        let copy = |src: &str, dest: &str| {
+            allowed(
+                "alice",
+                &to_vec(
+                    &json!({"version":1,"namespace":src,"op":"copy","pod":"p","to_namespace":dest}),
+                )
+                .unwrap(),
+            )
+        };
+        assert!(copy("alice::src", "alice::dest"));
+        for invalid in [
+            "bob::dest",
+            "dest",
+            "alice:: ",
+            &format!("alice::{}", "x".repeat(249)),
+        ] {
+            assert!(!copy("alice::src", invalid));
+            assert!(!copy(invalid, "alice::dest"));
+        }
+    }
 
     #[test]
     fn exact_namespace() {
@@ -145,6 +176,7 @@ mod tests {
             json!({"op":"suspend","pod":"p"}),
             json!({"op":"resume","pod":"p"}),
             json!({"op":"copy","pod":"p","fresh":true}),
+            json!({"op":"copy","pod":"p","to_namespace":null}),
             json!({"op":"create","spec":{"copy_ram":true}}),
             json!({"op":"get","extra":false}),
             json!({"op":"create","spec":{"mode":"other"}}),

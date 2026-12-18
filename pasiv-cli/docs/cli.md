@@ -63,6 +63,8 @@ ownership before enabling the policy.
 The weir decodes the first CBOR request using a copy of Pasiv’s public
 request types. The source blob is pinned in `weir/src/pasiv.rs`.
 It requires version 1 and a namespace owned by the authenticated subject.
+For `copy`, the optional `to_namespace` must also belong to that subject.
+Omitting it selects the request namespace.
 It rejects unknown operations and malformed request bodies. Pasiv checks
 which resource kinds each operation supports and validates resource IDs.
 
@@ -124,12 +126,21 @@ from another terminal.
 
 ## Copy and restore
 
-`cp SOURCE DEST` (alias `copy`) creates a stopped VM from a running or
+`cp [--to-namespace NAME] SOURCE DEST` (alias `copy`) creates a stopped VM from a running or
 stopped pod or a frozen image. It copies the current disk and any existing
 checkpoint independently. It never takes a new checkpoint. Use `start NAME`
 to cold boot the copy from its current disk, or `restore NAME` to roll it
 back to the checkpoint and run it. Both commands require a stopped pod
 and run detached. Use `attach NAME` to connect to the workload.
+
+By default the copy stays in the source namespace. Use `--to-namespace`
+to select another namespace under the same account. The destination name
+must be available there, so you can keep the same name across namespaces.
+
+```sh
+pasiv --namespace dev cp --to-namespace staging tools tools
+pasiv --namespace staging start tools
+```
 
 ```sh
 pasiv start tools
