@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+set -euo pipefail
+pod=$1
+run() { ./python lab.py "$pod" "$@"; }
+if [[ ${2:-} == test ]]; then
+    endpoint() {
+        run "$1" sh -es <<EOF
+ip link set $2 up
+ip addr add 198.51.100.$1/30 dev $2
+ip link add wt0 type wireguard
+umask 077
+wg genkey >/run/private
+wg set wt0 listen-port 51820 private-key /run/private
+rm /run/private
+ip addr add 100.100.0.$1/16 dev wt0
+ip link set wt0 mtu 1280 up
+wg show wt0 public-key
+EOF
+    }
+    a=$(endpoint 1 eth2)
+    b=$(endpoint 2 eth0)
+    run 1 wg set wt0 peer "$b" allowed-ips 100.100.0.2/32 endpoint 198.51.100.2:51820 </dev/null
+    run 2 wg set wt0 peer "$a" allowed-ips 100.100.0.1/32 endpoint 198.51.100.1:51820 </dev/null
+fi
+cidr=$(run 1 ip -o -4 addr show dev wt0 </dev/null | awk 'NR==1 {print $4}')
+peer=${cidr%/*}
+network=$(./python -c 'import ipaddress,sys; print(ipaddress.ip_interface(sys.argv[1]).network)' "$cidr")
+run 1 sh -es <<EOF
+ip link set eth1 up
+ip addr replace 192.0.2.1/30 dev eth1
+nft -f - <<RULES
+table ip pod {
+ chain input {
+  type filter hook input priority 100; policy accept;
+  iifname "eth1" ip saddr 192.0.2.2 ip daddr 192.0.2.1 udp dport 53 accept
+  iifname "eth1" ip saddr 192.0.2.2 ip daddr 192.0.2.1 tcp dport 53 accept
+  iifname "eth1" drop
+  iifname "wt0" ip daddr $peer counter dup to 192.0.2.2 device "eth1" drop
+ }
+ chain forward {
+  type filter hook forward priority -10; policy drop;
+  iifname "eth1" oifname "wt0" ip saddr $peer ip daddr $network counter accept
+ }
+}
+RULES
+echo 1 >/proc/sys/net/ipv4/ip_forward
+echo 1 >/proc/sys/net/ipv4/conf/eth1/accept_local
+echo 0 >/proc/sys/net/ipv4/conf/all/rp_filter
+echo 0 >/proc/sys/net/ipv4/conf/eth1/rp_filter
+EOF
+run 0 sh -es <<EOF
+ip link set eth0 name wt0
+ip link set wt0 mtu 1280 up
+ip addr add 192.0.2.2/30 dev wt0
+ip addr add $peer/32 dev wt0
+ip route add $network via 192.0.2.1 dev wt0 src $peer
+EOF
+echo "$cidr"
+if [[ ${2:-} != test ]]; then
+    run 0 sh -ec "echo nameserver 192.0.2.1 >/etc/resolv.conf" </dev/null
+fi

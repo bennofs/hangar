@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+set -euo pipefail
+pod=$1
+vm=1
+guest() { ./python lab.py "$pod" "$vm" "$@"; }
+release=$(guest uname -r </dev/null)
+mods=(/nix/store/*-linux-"$release"-modules)
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+mkdir -p "$tmp"/{mods,bin}
+# The managed kernel has no module tree in the initrd. Keep dependency order.
+modules=(wireguard tun nf_tables nft_ct nft_nat nft_masq nft_chain_nat
+         nft_dup_ipv4 nft_fib_inet nft_reject_inet nft_log nft_limit
+         nft_redir nft_compat nft_tproxy nft_socket nft_hash nft_numgen)
+for mod in "${modules[@]}"; do
+    modprobe -d "${mods[0]}" -S "$release" --show-depends "$mod"
+done | awk '$1=="insmod" && !seen[$2]++ {print $2}' > "$tmp/list"
+i=0
+while read -r path; do
+    xz -dc "$path" > "$tmp/mods/$(printf '%04d' "$i")-$(basename "$path" .xz)"
+    i=$((i+1))
+done < "$tmp/list"
+rm "$tmp/list"
+client=(/nix/store/*-netbird-client-[0-9]*/bin/netbird)
+install_binary() {
+    local path=$1
+    cp "$path" "$tmp/bin/${2:-$(basename "$path")}"
+    ldd "$path" | awk '/=> \// {print $3} /^\s*\// {print $1}' | while read -r lib; do
+        cp -L --parents "$lib" "$tmp"
+    done
+}
+install_binary "$(readlink -f "$(command -v ip)")"
+if [[ ${2:-} == test ]]; then
+    wg=(/nix/store/*-wireguard-tools-*/bin/.wg-wrapped)
+    install_binary "${WG:-${wg[0]}}" wg
+    vm=2
+    tar -C "$tmp" -czf - . | guest tar -C / -xzf -
+    guest sh -ec 'for mod in /mods/*ko; do insmod "$mod"; done' </dev/null
+    vm=1
+fi
+install_binary "${NETBIRD:-${client[0]}}"
+install_binary "$(readlink -f "$(command -v nft)")"
+tar -C "$tmp" -czf - . | guest tar -C / -xzf -
+guest sh -es <<'GUEST'
+for mod in /mods/*ko; do insmod "$mod"; done
+netbird version
+nft list ruleset
+ip link add testwg type wireguard
+ip link del testwg
+mkdir -p /var/run/netbird /var/lib /var/log
+setsid netbird service run >/tmp/daemon.log 2>&1 </dev/null &
+for i in $(seq 1 50); do
+    test ! -S /var/run/netbird/sock || exit 0
+    sleep 0.1
+done
+cat /tmp/daemon.log >&2
+exit 1
+GUEST

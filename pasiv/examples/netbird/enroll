@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# Read the setup key from stdin. Never put it in argv or the pod spec.
+set -euo pipefail
+pod=$1
+url=${2:-https://api.netbird.io:443}
+./python lab.py "$pod" 1 sh -ec '
+    ip link set eth1 up
+    ip addr replace 192.0.2.1/30 dev eth1
+    umask 077
+    trap "rm -f /run/setup-key" EXIT
+    cat >/run/setup-key
+    test -s /run/setup-key
+    netbird up --setup-key-file /run/setup-key --hostname pasiv-lab \
+        --management-url "$1" --disable-ipv6 --disable-server-routes \
+        --disable-client-routes --dns-resolver-address 192.0.2.1:53
+' sh "$url"
+bash connect "$pod"

@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+set -euo pipefail
+pod=$1
+run() { ./python lab.py "$pod" "$@" </dev/null; }
+for vm in 0 2; do
+    addr=100.100.0.1
+    other=100.100.0.2
+    if [[ $vm == 2 ]]; then addr=100.100.0.2; other=100.100.0.1; fi
+    ./python lab.py "$pod" "$vm" sh -es -- "$addr" <<'GUEST'
+mkdir -p /www/cgi-bin
+cat >/www/cgi-bin/source <<'CGI'
+#!/bin/sh
+echo Content-Type: text/plain
+echo
+echo "$REMOTE_ADDR"
+CGI
+chmod +x /www/cgi-bin/source
+if ! pidof httpd >/dev/null; then httpd -h /www -p "$1:8080"; fi
+GUEST
+    run "$vm" ping -c2 -W2 "$other"
+done
+[[ $(run 2 wget -T 3 -qO- http://100.100.0.1:8080/cgi-bin/source) == 100.100.0.2 ]]
+[[ $(run 0 wget -T 3 -qO- http://100.100.0.2:8080/cgi-bin/source) == 100.100.0.1 ]]
+run 1 wg show wt0 transfer
+run 1 nft 'add table ip deny'
+trap 'run 1 nft delete table ip deny' EXIT
+run 1 nft 'add chain ip deny input { type filter hook input priority 0; policy accept; }'
+run 1 nft 'add rule ip deny input iifname "wt0" tcp dport 8080 counter drop'
+if run 2 wget -T 2 -qO- http://100.100.0.1:8080/cgi-bin/source; then exit 1; fi
+run 1 nft list table ip deny | grep -E "counter packets [1-9]"
+echo "Bidirectional HTTP and inbound denial passed"
