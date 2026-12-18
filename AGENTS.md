@@ -1,7 +1,8 @@
-- for changes, first pick subprojects(s) that need to be modified
+- Every implementation task must have an explicit scope. Before starting, identify the subprojects or repository-root files that need changes.
 - if multiple subprojects require changes, use one subagent per subproject
 - if only a single subproject requires changes, use a worktree and no subagent
-- before starting work on a subproject, git sparse-checkout SUBPROJECT and load SUBRPROJECTs AGENTS.md before starting (pass these instructions to the subagent as well). 
+- Read-only investigations may skip sparse-checkout.
+- Before starting any implementation, including a follow-up to a read-only investigation, run `git sparse-checkout set SUBPROJECT` in the implementation worktree. For root-only changes, use `git sparse-checkout set` with no paths. For subproject changes, verify that `git sparse-checkout list` includes the subproject and load its `AGENTS.md` if present. Resolve any setup failure before proceeding. Pass these instructions to every subagent.
 - if using subagents, let the subagent merge it's work back into main itself and fix any conflicts by rebasing itself.
 - after work is done, ONLY run tests if you think there is likely breakage. If subagents already ran tests, don't re-run those tests.
 - remove stale branches / worktrees
