@@ -26,7 +26,9 @@ static ALLOCATOR: Allocator = Allocator;
 static mut ACTIVE: *const Heap = ptr::null();
 static mut BASE: *mut u8 = ptr::null_mut();
 static mut SIZE: usize = 0;
-static mut INPUT_LEN: usize = 0;
+static mut NEXT_ARG: usize = 0;
+static mut ENV_LEN: usize = 0;
+static mut EVENT_LEN: usize = 0;
 
 unsafe impl GlobalAlloc for Allocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
@@ -58,26 +60,34 @@ impl Wake for Signal {
 
 #[repr(C)]
 struct State {
-    initialized: u32,
+    heap_end: Option<ptr::NonNull<u8>>,
     heap: Heap,
     session: Session,
     signal: Option<Arc<Signal>>,
     task: Option<Pin<Box<dyn Future<Output = ()>>>>,
 }
 
-const SCRATCH: usize = 5 << 20;
-
-// Hyperlight allocates one input and reads a length-prefixed output.
-// Reserve four bytes before BASE so neither direction moves the image.
+// Hyperlight marshals the three byte arguments in order. Restoring the
+// post-init snapshot resets NEXT_ARG and keeps each region at a fixed offset.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn malloc(len: usize) -> *mut u8 {
     unsafe {
-        INPUT_LEN = len;
-        if BASE.is_null() {
-            return System.alloc(Layout::from_size_align(len, 1).unwrap());
+        NEXT_ARG += 1;
+        match NEXT_ARG {
+            1 if len <= MAX_SESSION => {
+                SIZE = len;
+                BASE
+            }
+            2 if len <= MAX_ENV => {
+                ENV_LEN = len;
+                BASE.add(MAX_SESSION)
+            }
+            3 if len <= MAX_EVENT => {
+                EVENT_LEN = len;
+                BASE.add(MAX_SESSION + MAX_ENV)
+            }
+            _ => panic!("invalid invocation"),
         }
-        assert!(len >= SIZE && len <= SIZE + SCRATCH);
-        BASE
     }
 }
 
@@ -85,18 +95,18 @@ unsafe extern "C" fn malloc(len: usize) -> *mut u8 {
 extern "C" fn free(_: *mut u8) {}
 
 /// # Safety
-/// Called once with the host's configuration in the allocation from malloc.
-pub unsafe fn init(input: *const u8, asynchronous: bool) -> i32 {
+/// Called once before any invocation.
+pub unsafe fn init(size: u32, asynchronous: bool) -> i32 {
     unsafe {
-        let size: u32 = from_slice(slice::from_raw_parts(input, INPUT_LEN)).unwrap();
-        SIZE = size as usize;
-        if asynchronous
-            && SIZE < size_of::<State>() + talc::min_first_heap_size::<talc::DefaultBinning>()
+        if size as usize > MAX_SESSION
+            || (asynchronous
+                && (size as usize)
+                    < size_of::<State>() + talc::min_first_heap_size::<talc::DefaultBinning>())
         {
             return 0;
         }
-
-        let layout = Layout::from_size_align(16 + SIZE + SCRATCH, 16).unwrap();
+        // Leave room for the length prefix of the packed return value.
+        let layout = Layout::from_size_align(16 + MAX_SESSION + MAX_ENV + MAX_EVENT, 16).unwrap();
         let region = System.alloc(layout);
         assert!(!region.is_null());
         BASE = region.add(16);
@@ -109,37 +119,40 @@ pub unsafe fn init(input: *const u8, asynchronous: bool) -> i32 {
 /// supplies zeroes on first use and the exact previous image thereafter.
 pub unsafe fn run<F: Future<Output = ()> + 'static>(
     input: *mut u8,
+    env: *const u8,
+    event: *const u8,
     handle: impl FnOnce(&'static Session, Bytes) -> F,
 ) -> *const u8 {
     unsafe {
         assert!(input == BASE);
         let state = input.cast::<State>();
-        if ptr::addr_of!((*state).initialized).read() == 0 {
+        if let Some(end) = ptr::addr_of!((*state).heap_end).read() {
+            (*state).heap_end = Some((*state).heap.extend(end, input.add(SIZE)));
+        } else {
             state.write(State {
-                initialized: 1,
+                heap_end: None,
                 heap: Heap::new(Manual),
                 session: Session::default(),
                 signal: None,
                 task: None,
             });
-            (*state)
-                .heap
-                .claim(input.add(size_of::<State>()), SIZE - size_of::<State>())
-                .unwrap();
+            (*state).heap_end = Some(
+                (*state)
+                    .heap
+                    .claim(input.add(size_of::<State>()), SIZE - size_of::<State>())
+                    .unwrap(),
+            );
         }
         let session = &(*state).session;
         // Decode the environment in scratch memory. Only explicit copies
         // made by the authlet may survive this invocation.
-        let mut de = serde_cbor::Deserializer::from_slice(slice::from_raw_parts(
-            input.add(SIZE),
-            INPUT_LEN - SIZE,
-        ));
-        session.env.replace(Env::deserialize(&mut de).unwrap());
+        session
+            .env
+            .replace(from_slice(slice::from_raw_parts(env, ENV_LEN)).unwrap());
         ACTIVE = &raw const (*state).heap;
         // Decode into owned session allocations. No borrow of the transient
         // event buffer can reach the suspended future.
-        let event = Event::deserialize(&mut de).unwrap();
-        de.end().unwrap();
+        let event = from_slice(slice::from_raw_parts(event, EVENT_LEN)).unwrap();
         let task = match &mut (*state).task {
             Some(task) => {
                 session.dispatch(event);
@@ -184,18 +197,15 @@ pub unsafe fn run<F: Future<Output = ()> + 'static>(
 /// Same host contract as run. The event borrow ends before writing output.
 pub unsafe fn run_sync(
     input: *mut u8,
+    env: *const u8,
+    event: *const u8,
     call: fn(Env, &mut [u8], Event<&[u8]>) -> Vec<Action>,
 ) -> *const u8 {
     unsafe {
         assert!(input == BASE);
         let state = slice::from_raw_parts_mut(input, SIZE);
-        let mut de = serde_cbor::Deserializer::from_slice(slice::from_raw_parts(
-            input.add(SIZE),
-            INPUT_LEN - SIZE,
-        ));
-        let env = Env::deserialize(&mut de).unwrap();
-        let event = Event::deserialize(&mut de).unwrap();
-        de.end().unwrap();
+        let env = from_slice(slice::from_raw_parts(env, ENV_LEN)).unwrap();
+        let event = from_slice(slice::from_raw_parts(event, EVENT_LEN)).unwrap();
         let actions = call(env, state, event);
         finish(input, &to_vec(&actions).unwrap())
     }
@@ -204,7 +214,7 @@ pub unsafe fn run_sync(
 unsafe fn finish(input: *mut u8, encoded: &[u8]) -> *const u8 {
     unsafe {
         let scratch = input.add(SIZE);
-        assert!(encoded.len() <= SCRATCH);
+        assert!(encoded.len() <= MAX_ACTIONS);
         ptr::copy_nonoverlapping(encoded.as_ptr(), scratch, encoded.len());
         let header = input.sub(4);
         header.cast::<u32>().write((SIZE + encoded.len()) as u32);

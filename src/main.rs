@@ -46,6 +46,7 @@ struct Config {
     max_instances: usize,
 }
 
+const MAX_CONFIGURATION: usize = 256 << 10;
 const PREFIX: &str = "siev_";
 
 struct Server {
@@ -54,6 +55,7 @@ struct Server {
     store: Arc<Mutex<Store>>,
     client: reqwest::Client,
     builds: Arc<Semaphore>,
+    building: Mutex<std::collections::HashMap<[u8; 32], Arc<Mutex<()>>>>,
 }
 type App = Arc<Server>;
 type Http<T> = Result<T, Status>;
@@ -90,6 +92,7 @@ impl Server {
             store: Arc::new(Mutex::new(store)),
             client: client()?,
             builds: Arc::new(Semaphore::new(2)),
+            building: Mutex::default(),
         });
         Ok(app)
     }
@@ -267,45 +270,59 @@ async fn logout(State(app): State<App>, headers: HeaderMap) -> Http<Status> {
 }
 
 async fn delegate(State(app): State<App>, body: Bytes) -> Http<impl IntoResponse> {
-    let RegisterAuthlet {
-        wasm,
-        upstreams,
-        session_size,
-    } = serde_cbor::from_slice(&body).map_err(|_| Status::BAD_REQUEST)?;
-    if !(1..=128).contains(&upstreams.len())
-        || session_size as usize > policy::MAX_SESSION
-        || wasm.len() > LIMIT
+    let mut registration: RegisterAuthlet =
+        serde_cbor::from_slice(&body).map_err(|_| Status::BAD_REQUEST)?;
+    let size = registration.session_size as usize;
+    if !(1..=128).contains(&registration.upstreams.len())
+        || size > policy::MAX_SESSION
+        || registration.wasm.len() > LIMIT
+        || serde_cbor::to_vec(&registration.configuration)
+            .map_err(|_| Status::BAD_REQUEST)?
+            .len()
+            > MAX_CONFIGURATION
     {
         return Err(Status::BAD_REQUEST);
     }
     let mut parents = Vec::new();
-    for token in upstreams {
+    for token in registration.upstreams.drain(..) {
         parents.push(app.authenticate(&token).await?);
     }
-    let env = Env::delegated(parents.iter().map(|p| &p.instance.env));
+
     let permit = app
         .builds
         .clone()
         .try_acquire_owned()
         .map_err(|_| Status::TOO_MANY_REQUESTS)?;
-    let (result, wasm, _permit) =
-        tokio::task::spawn_blocking(move || (policy::compile(&wasm), wasm, permit))
+    // Wait for a simultaneous registration of these bytes to commit before lookup.
+    // The digest only coordinates builds. Store compares the complete assemblies.
+    let key: [u8; 32] = Sha256::digest(&registration.wasm).into();
+    let build = {
+        let mut building = app.building.lock().await;
+        building.retain(|_, lock| Arc::strong_count(lock) > 1);
+        building.entry(key).or_default().clone()
+    };
+    let _guard = build.lock_owned().await;
+    let cached = app.store.lock().await.runtime(&registration.wasm);
+    let (runtime, registration, _permit) = match cached {
+        Some(runtime) => (runtime, registration, permit),
+        None => {
+            let (result, registration, permit) = tokio::task::spawn_blocking(move || {
+                (policy::compile(&registration.wasm), registration, permit)
+            })
             .await
             .map_err(|_| Status::INTERNAL_SERVER_ERROR)?;
-    let module = result.map_err(|_| Status::BAD_REQUEST)?;
-    let instance = Instance::new(
-        module,
-        parents.iter().map(|p| p.instance.clone()).collect(),
-        env,
-        session_size as usize,
-    )
-    .await
-    .map_err(|_| Status::FORBIDDEN)?;
+            let module = result.map_err(|_| Status::BAD_REQUEST)?;
+            let runtime = policy::Runtime::new(module, size)
+                .await
+                .map_err(|_| Status::FORBIDDEN)?;
+            (runtime, registration, permit)
+        }
+    };
     let token = secret(PREFIX);
     let hash = digest(&token);
     let limit = app.config.max_instances;
     let status = app
-        .database(move |store| store.insert(hash, &wasm, session_size, &parents, instance, limit))
+        .database(move |store| store.insert(hash, registration, runtime, &parents, limit))
         .await?;
     if status != Status::OK {
         return Err(status);
@@ -370,7 +387,7 @@ fn router(app: App) -> Router {
             "/authlets",
             post(delegate)
                 .delete(revoke)
-                .layer(DefaultBodyLimit::max(LIMIT + 16384)),
+                .layer(DefaultBodyLimit::max(LIMIT + MAX_CONFIGURATION + 16384)),
         )
         .route("/call", post(call))
         .route("/stream", get(stream))

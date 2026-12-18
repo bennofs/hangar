@@ -2,7 +2,12 @@ use siev_authlet::{Bytes, Session, UpstreamResponse, Value, from_slice, request,
 
 pub async fn handle(session: &Session, _: Bytes) {
     let connection = session.open(0);
-    connection.send(request("default", "metrics"));
+    let namespace = match session.env().configuration {
+        Value::Text(name) => name,
+        Value::Null => "default".into(),
+        _ => return,
+    };
+    connection.send(request(&namespace, "metrics"));
     if let UpstreamResponse::Data(bytes) = connection.recv().await
         && let Ok(Value::Map(fields)) = from_slice(&bytes)
         && let Some(Value::Integer(count)) = fields.get(&Value::Text("vms".into()))

@@ -23,7 +23,10 @@ fn login_env(value: Value) -> Env {
         data: serde_cbor::to_vec(&value).unwrap().into(),
         until: oauth::now() + 300,
     }));
-    Env { user: Some(user) }
+    Env {
+        user: Some(user),
+        configuration: None,
+    }
 }
 
 fn claims(env: &Env) -> Result<Value> {
@@ -183,6 +186,32 @@ async fn bearer_validation_and_refresh() -> Result<()> {
 }
 
 #[test]
+fn configuration_is_a_local_cbor_value() -> Result<()> {
+    use siev_authlet::Value::{Bytes, Integer, Map, Null};
+    let configuration = Map([(Integer(7), Bytes(vec![0, 255]))].into());
+    let registration = RegisterAuthlet {
+        wasm: vec![],
+        upstreams: vec![],
+        session_size: 1,
+        configuration: configuration.clone(),
+    };
+    let decoded: RegisterAuthlet = serde_cbor::from_slice(&serde_cbor::to_vec(&registration)?)?;
+    let env = Env {
+        user: None,
+        configuration: Some(decoded.configuration),
+    };
+    let guest = |env: &Env| -> Result<siev_authlet::Env> {
+        Ok(serde_cbor::from_slice(&serde_cbor::to_vec(env)?)?)
+    };
+    assert_eq!(guest(&env)?.configuration, configuration);
+    assert_eq!(
+        guest(&Env::delegated([&env].into_iter()))?.configuration,
+        Null
+    );
+    Ok(())
+}
+
+#[test]
 fn rejects_native_code_and_start_functions() {
     assert!(policy::compile(b"\x7fELF").is_err());
     assert!(
@@ -275,6 +304,7 @@ async fn delegation() -> Result<()> {
             .body(
                 serde_cbor::to_vec(&RegisterAuthlet {
                     wasm: example(name).unwrap(),
+                    configuration: siev_authlet::Value::Null,
                     upstreams,
                     session_size,
                 })
@@ -527,7 +557,7 @@ async fn interleaved_futures() -> Result<()> {
 
 #[tokio::test]
 #[ignore = "requires KVM and release wasm examples"]
-async fn one_byte_sessions() -> Result<()> {
+async fn grow_one_byte_session_to_maximum() -> Result<()> {
     let instance = Instance::new(
         policy::compile(&example("sequence")?)?,
         vec![],
@@ -549,17 +579,35 @@ async fn one_byte_sessions() -> Result<()> {
         a.invoke(&instance.env, Event::Request(vec![43])).await?,
         [Action::Respond(vec![0x82, 2, 0x41, 43])]
     );
+    instance.runtime.grow(64 << 20);
+    let actions = a
+        .invoke(&instance.env, Event::Request(vec![44; LIMIT]))
+        .await?;
+    let [Action::Respond(data)] = &actions[..] else {
+        panic!("missing response")
+    };
+    let (n, payload): (u8, &serde_bytes::Bytes) = serde_cbor::from_slice(data)?;
+    assert_eq!(n, 3);
+    assert_eq!(payload.len(), LIMIT);
+    assert!(payload.iter().all(|byte| *byte == 44));
     Ok(())
 }
 
 #[tokio::test]
 #[ignore = "requires KVM and release wasm examples"]
 async fn persisted_delegation() -> Result<()> {
-    async fn issue(app: &App, name: &str, upstreams: Vec<String>) -> Result<String> {
+    async fn issue(
+        app: &App,
+        name: &str,
+        upstreams: Vec<String>,
+        configuration: siev_authlet::Value,
+        session_size: u32,
+    ) -> Result<String> {
         let registration = RegisterAuthlet {
             wasm: example(name)?,
+            configuration,
             upstreams,
-            session_size: 65536,
+            session_size,
         };
         let response = delegate(
             State(app.clone()),
@@ -586,8 +634,64 @@ async fn persisted_delegation() -> Result<()> {
     };
     let pair = login(app.clone()).await;
     let root = pair.access_token;
-    let count = issue(&app, "count", vec![root.clone()]).await?;
-    let combined = issue(&app, "combine", vec![count.clone(), root.clone()]).await?;
+    use siev_authlet::Value::{Null, Text};
+    let count = issue(
+        &app,
+        "count",
+        vec![root.clone()],
+        Text("first".into()),
+        65536,
+    )
+    .await?;
+    let first = app.authenticate(&count).await.unwrap().instance;
+    let original = app.store.lock().await.runtime(&example("count")?).unwrap();
+    let mut pending = first.connect();
+    let actions = pending
+        .invoke(&first.env, Event::Request(vec![0xf6]))
+        .await?;
+    assert!(
+        matches!(&actions[..], [Action::Request {data,..}] if data == &request("first","metrics"))
+    );
+    let second = issue(
+        &app,
+        "count",
+        vec![root.clone()],
+        Text("second".into()),
+        262144,
+    )
+    .await?;
+    let larger = app.store.lock().await.runtime(&example("count")?).unwrap();
+    assert_eq!(larger.size(), 262144);
+    assert!(Arc::ptr_eq(&original, &larger));
+    let smaller = issue(&app, "count", vec![root.clone()], Null, 1).await?;
+    assert!(Arc::ptr_eq(
+        &larger,
+        &app.store.lock().await.runtime(&example("count")?).unwrap()
+    ));
+    assert_eq!(
+        pending
+            .invoke(
+                &first.env,
+                Event::Response {
+                    id: 0,
+                    result: UpstreamResponse::Data(serde_cbor::to_vec(
+                        &json!({"vms": 3, "padding": "x".repeat(80000)})
+                    )?)
+                }
+            )
+            .await?,
+        [Action::Respond(vec![3]), Action::End]
+    );
+    drop((pending, first, original, larger));
+    app.store.lock().await.revoke(digest(&smaller))?;
+    let combined = issue(
+        &app,
+        "combine",
+        vec![count.clone(), root.clone()],
+        Null,
+        65536,
+    )
+    .await?;
     assert_eq!(
         app.store.lock().await.revoke(digest(&count))?,
         Status::NO_CONTENT
@@ -599,6 +703,25 @@ async fn persisted_delegation() -> Result<()> {
     *provider.profile.write().unwrap() =
         json!({"active":true,"sub":"alice","aud":"siev","groups":["new"]});
     let app = Server::open(config.clone(), module.clone()).await?;
+    let db = rusqlite::Connection::open(&config.database)?;
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*),max(session_size) FROM modules WHERE wasm=?",
+            [example("count")?],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+        )?,
+        (1, 262144)
+    );
+    drop(db);
+    let other = app.authenticate(&second).await.unwrap().instance;
+    let actions = other
+        .connect()
+        .invoke(&other.env, Event::Request(vec![0xf6]))
+        .await?;
+    assert!(
+        matches!(&actions[..], [Action::Request {data,..}] if data == &request("second","metrics"))
+    );
+    app.store.lock().await.revoke(digest(&second))?;
     assert!(app.authenticate(&count).await.is_err());
     assert!(app.authenticate(&root).await.is_err());
     let mut headers = HeaderMap::new();
@@ -617,12 +740,13 @@ async fn persisted_delegation() -> Result<()> {
     assert_eq!(claims(&access.instance.env)?["groups"], json!(["new"]));
     assert_eq!(access.instance.upstreams[0].upstreams.len(), 1);
     assert!(access.instance.upstreams[1].upstreams.is_empty());
-    let actions = access.instance.upstreams[0]
+    let parent = &access.instance.upstreams[0];
+    let actions = parent
         .connect()
-        .invoke(&access.instance.env, Event::Request(vec![0xf6]))
+        .invoke(&parent.env, Event::Request(vec![0xf6]))
         .await?;
     assert!(
-        matches!(&actions[..], [Action::Request { data, .. }] if data == &request("default", "metrics"))
+        matches!(&actions[..], [Action::Request { data, .. }] if data == &request("first", "metrics"))
     );
     access.instance.env.user.as_ref().unwrap().update(None);
     provider.unavailable.store(true, Ordering::SeqCst);
@@ -655,6 +779,11 @@ async fn persisted_delegation() -> Result<()> {
     );
     drop(app);
     let db = rusqlite::Connection::open(config.database)?;
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM modules", [], |row| row
+            .get::<_, i64>(0))?,
+        0
+    );
     assert_eq!(
         db.query_row("SELECT count(*) FROM authlets", [], |row| row
             .get::<_, i64>(0))?,

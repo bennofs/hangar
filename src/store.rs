@@ -25,6 +25,7 @@ pub struct Store {
     db: Connection,
     key: LessSafeKey,
     active: HashMap<Hash, Entry>,
+    modules: HashMap<Vec<u8>, (i64, Arc<policy::Runtime>)>,
     sessions: HashMap<i64, watch::Sender<()>>,
     // A second server could otherwise retain a stale cache after revocation.
     _lock: File,
@@ -103,6 +104,7 @@ impl Store {
             users: HashMap::new(),
             key: LessSafeKey::new(key),
             active: HashMap::new(),
+            modules: HashMap::new(),
             sessions: HashMap::new(),
             _lock: lock,
         };
@@ -256,6 +258,7 @@ impl Store {
         Ok(Some(Access {
             instance: root.bind_root(Env {
                 user: Some(self.users[&sub].clone()),
+                configuration: None,
             }),
             lifetime: Lifetime {
                 parent: None,
@@ -340,11 +343,25 @@ impl Store {
             self.count()? <= limit,
             "stored authlets exceed max_instances"
         );
+        let mut modules = HashMap::new();
+        let mut query = self
+            .db
+            .prepare("SELECT id,wasm,session_size FROM modules")?;
+        let mut rows = query.query([])?;
+        while let Some(row) = rows.next()? {
+            let id: i64 = row.get(0)?;
+            let wasm: Vec<u8> = row.get(1)?;
+            let runtime =
+                policy::Runtime::new(policy::compile(&wasm)?, row.get::<_, u32>(2)? as usize)
+                    .await?;
+            modules.insert(id, runtime.clone());
+            self.modules.insert(wasm, (id, runtime));
+        }
         let mut instances = HashMap::<i64, Arc<Instance>>::new();
         // IDs are topological: a grant can reference only earlier grants.
         let mut query = self
             .db
-            .prepare("SELECT id,digest,wasm,session_size FROM authlets ORDER BY id")?;
+            .prepare("SELECT id,digest,module,configuration FROM authlets ORDER BY id")?;
         let mut slots = self
             .db
             .prepare("SELECT parent,subject FROM slots WHERE child=? ORDER BY slot")?;
@@ -367,6 +384,7 @@ impl Store {
                             .ok_or_else(|| anyhow::anyhow!("unknown subject"))?;
                         root.bind_root(Env {
                             user: Some(subject.clone()),
+                            configuration: None,
                         })
                     }
                 });
@@ -375,10 +393,12 @@ impl Store {
                 (1..=128).contains(&parents.len()),
                 "invalid stored upstream count"
             );
-            let env = Env::delegated(parents.iter().map(|p| &p.env));
-            let module = policy::compile(row.get_ref(2)?.as_blob()?)?;
-            let instance =
-                Instance::new(module, parents, env, row.get::<_, u32>(3)? as usize).await?;
+            let mut env = Env::delegated(parents.iter().map(|p| &p.env));
+            env.configuration = serde_cbor::from_slice(row.get_ref(3)?.as_blob()?)?;
+            let runtime = modules
+                .get(&row.get::<_, i64>(2)?)
+                .context("missing module")?;
+            let instance = Instance::bind(runtime.clone(), parents, env);
             instances.insert(id, instance.clone());
             if let Some(hash) = row.get::<_, Option<Hash>>(1)? {
                 self.active.insert(
@@ -414,13 +434,16 @@ impl Store {
         })
     }
 
+    pub fn runtime(&self, wasm: &[u8]) -> Option<Arc<policy::Runtime>> {
+        self.modules.get(wasm).map(|(_, runtime)| runtime.clone())
+    }
+
     pub fn insert(
         &mut self,
         hash: Hash,
-        wasm: &[u8],
-        size: u32,
+        registration: siev_authlet::RegisterAuthlet,
+        runtime: Arc<policy::Runtime>,
         parents: &[Access],
-        instance: Arc<Instance>,
         limit: usize,
     ) -> Result<Status> {
         // Recheck inside the same critical section as revocation, after compilation.
@@ -431,9 +454,29 @@ impl Store {
             return Ok(Status::SERVICE_UNAVAILABLE);
         }
         let tx = self.db.transaction()?;
+        let siev_authlet::RegisterAuthlet {
+            wasm,
+            configuration,
+            session_size,
+            ..
+        } = registration;
+        let size = session_size.max(runtime.size() as u32);
+        let module = if let Some((id, _)) = self.modules.get(&wasm) {
+            tx.execute(
+                "UPDATE modules SET session_size=max(session_size,?) WHERE id=?",
+                params![size, id],
+            )?;
+            *id
+        } else {
+            tx.execute(
+                "INSERT INTO modules(wasm,session_size) VALUES (?,?)",
+                params![wasm, size],
+            )?;
+            tx.last_insert_rowid()
+        };
         tx.execute(
-            "INSERT INTO authlets(digest,wasm,session_size) VALUES (?,?,?)",
-            params![hash, wasm, size],
+            "INSERT INTO authlets(digest,module,configuration) VALUES (?,?,?)",
+            params![hash, module, serde_cbor::to_vec(&configuration)?],
         )?;
         let id = tx.last_insert_rowid();
         for (slot, parent) in parents.iter().enumerate() {
@@ -447,6 +490,15 @@ impl Store {
             )?;
         }
         tx.commit()?;
+        let (_, shared) = self.modules.entry(wasm).or_insert((module, runtime));
+        shared.grow(size as usize);
+        let mut env = Env::delegated(parents.iter().map(|p| &p.instance.env));
+        env.configuration = Some(configuration);
+        let instance = Instance::bind(
+            shared.clone(),
+            parents.iter().map(|p| p.instance.clone()).collect(),
+            env,
+        );
         self.active.insert(
             hash,
             Entry {
@@ -470,7 +522,14 @@ impl Store {
             UNION SELECT parent FROM slots JOIN live ON child=live.id WHERE parent IS NOT NULL
         ) DELETE FROM authlets WHERE id NOT IN (SELECT id FROM live);",
         )?;
+        let removed = tx
+            .prepare(
+                "DELETE FROM modules WHERE id NOT IN (SELECT module FROM authlets) RETURNING id",
+            )?
+            .query_map([], |row| row.get::<_, i64>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         tx.commit()?;
+        self.modules.retain(|_, (id, _)| !removed.contains(id));
         self.active.remove(&hash);
         Ok(Status::NO_CONTENT)
     }

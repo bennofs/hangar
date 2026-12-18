@@ -125,8 +125,10 @@ response, send a single CBOR item to `POST /call`.
 ## Register an authlet
 
 Post a CBOR `siev_authlet::RegisterAuthlet` to `/authlets`. The body contains
-the Wasm byte string, an ordered array of 1–128 upstream bearer tokens, and
-the session size in bytes. Treat the whole body as secret. For example,
+the Wasm byte string, an ordered array of 1–128 upstream bearer tokens,
+the session size in bytes and an optional `configuration` value. Supply
+configuration directly as CBOR (up to 256 KiB encoded). It defaults to
+`null`. Treat the whole body as secret. For example,
 with Python's `cbor2` installed, this issues a count-only token.
 
 ```sh
@@ -134,7 +136,7 @@ child=$(python3 - <<'PYTHON' | curl -fsS -H 'Content-Type: application/cbor' --d
 import cbor2, os, pathlib, sys
 wasm = pathlib.Path("target/wasm32-unknown-unknown/release/examples/count.wasm")
 cbor2.dump(dict(wasm=wasm.read_bytes(), upstreams=[os.environ["SIEV_TOKEN"]],
-                session_size=65536), sys.stdout.buffer)
+                session_size=65536, configuration="default"), sys.stdout.buffer)
 PYTHON
 )
 printf '\366' | curl -fsS -H "Authorization: Bearer $child" \
@@ -150,7 +152,13 @@ Changing the configured root policy affects all grants on restart.
 Revocation closes operations using that token. Revoke each descendant
 separately to remove its access. Siev reclaims a policy once no live
 grant needs it. At `max_instances` stored policies, issuance returns 503.
-Siev recompiles the original Wasm on startup. Connections and their
+Registrations with byte-for-byte identical Wasm share one stored assembly
+and runtime. Each registration still counts toward `max_instances` and
+keeps its own configuration and upstreams. All connections use the largest
+session size requested for that assembly until its last grant is reclaimed.
+Open connections grow on their next invocation. The host zeroes the extra
+bytes and the SDK extends the async heap in place.
+Siev recompiles each assembly once on startup. Connections and their
 session memory are transient.
 
 ## Write a policy
@@ -185,6 +193,10 @@ The host supplies an environment with
 each event. `session.env()` returns an owned copy for the current invocation.
 You can modify that copy locally. Call it again after an await to see any
 updates from the host. A saved copy retains the values it had when read.
+
+Read `session.env().configuration` as a `siev_authlet::Value`. The count
+example accepts a text namespace. The root receives `Value::Null`, and
+delegations never inherit their upstreams’ configuration.
 
 The environment contains a user only when all roots have the same
 subject. Read `user.sub` directly or decode `user.claims` with
@@ -225,20 +237,21 @@ run in order. An empty list waits for another event.
 
 ## Memory and limits
 
-The host calls `siev_init` with CBOR `session_size`, then snapshots the
-loaded sandbox. Before each `siev` invocation it restores that snapshot.
-Input is the fixed-size session image followed by two CBOR items, the
-environment and the event, in that order. Output is
-the updated image followed by a CBOR action array. The SDK reserves the same
-linear-memory address for every poll.
+The host calls `siev_init` with the initial session size as a Wasm i32,
+then snapshots the loaded sandbox. Before each `siev` invocation it restores
+that snapshot. Hyperlight passes three byte buffers in order, each at a
+fixed address in Wasm memory. They hold the current session image, the CBOR
+environment and the CBOR event. Only the active lengths cross the sandbox
+boundary. Output is the updated image followed by a CBOR action array.
 Globals and scratch allocations reset. The async session includes its pinned
 future, queues, allocator metadata and heap. Size it for peak live allocations
 including incoming items. Exhaustion traps that connection. Never reuse
 images across modules or supply them from outside the host.
 
 Wasm and individual CBOR items are limited to 4 MiB each, compiled modules
-to 16 MiB and session state to 12 MiB. The environment and event together
-can occupy up to 5 MiB, as can the encoded action batch.
+to 16 MiB and session state to 64 MiB. The encoded environment can occupy
+up to 1 MiB. The event has room for a 4 MiB payload plus 128 bytes of
+framing. The encoded action batch can occupy up to 5 MiB.
 Each invocation has two seconds and can return up to 128 actions. Each
 connection can open 128 upstream connections across the delegation tree.
 The first stream item and single calls have a 30-second timeout. Access-token streams

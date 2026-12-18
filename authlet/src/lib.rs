@@ -9,6 +9,12 @@ use std::{
     task::Poll,
 };
 
+pub const MAX_SESSION: usize = 64 << 20;
+pub const MAX_ENV: usize = 1 << 20;
+// Include CBOR framing for a 4 MiB payload.
+pub const MAX_EVENT: usize = (4 << 20) + 128;
+pub const MAX_ACTIONS: usize = 5 << 20;
+
 pub type Bytes = Vec<u8>;
 pub type RequestId = u32;
 pub type Upstream = u32;
@@ -17,6 +23,9 @@ pub type Upstream = u32;
 pub struct RegisterAuthlet {
     #[serde(with = "serde_bytes")]
     pub wasm: Bytes,
+    /// CBOR value supplied to this registration on every invocation.
+    #[serde(default = "null")]
+    pub configuration: Value,
     pub upstreams: Vec<String>,
     pub session_size: u32,
 }
@@ -30,10 +39,25 @@ pub struct User {
     pub claims: Bytes,
 }
 
-#[derive(Serialize, Deserialize, Clone, Default, Debug)]
+fn null() -> Value {
+    Value::Null
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
 #[non_exhaustive]
 pub struct Env {
     pub user: Option<User>,
+    #[serde(default = "null")]
+    pub configuration: Value,
+}
+
+impl Default for Env {
+    fn default() -> Self {
+        Self {
+            user: None,
+            configuration: Value::Null,
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug, PartialEq)]
@@ -197,24 +221,24 @@ macro_rules! export {
     (@init $async:literal) => {
         #[cfg(target_arch = "wasm32")]
         #[unsafe(no_mangle)]
-        unsafe extern "C" fn siev_init(input: *const u8) -> i32 {
-            unsafe { $crate::guest::init(input, $async) }
+        unsafe extern "C" fn siev_init(size: u32) -> i32 {
+            unsafe { $crate::guest::init(size, $async) }
         }
     };
     (sync $call:path) => {
         $crate::export!(@init false);
         #[cfg(target_arch = "wasm32")]
         #[unsafe(no_mangle)]
-        unsafe extern "C" fn siev(ptr: *mut u8) -> *const u8 {
-            unsafe { $crate::guest::run_sync(ptr, $call) }
+        unsafe extern "C" fn siev(ptr: *mut u8, env: *const u8, event: *const u8) -> *const u8 {
+            unsafe { $crate::guest::run_sync(ptr, env, event, $call) }
         }
     };
     ($call:path) => {
         $crate::export!(@init true);
         #[cfg(target_arch = "wasm32")]
         #[unsafe(no_mangle)]
-        unsafe extern "C" fn siev(ptr: *mut u8) -> *const u8 {
-            unsafe { $crate::guest::run(ptr, $call) }
+        unsafe extern "C" fn siev(ptr: *mut u8, env: *const u8, event: *const u8) -> *const u8 {
+            unsafe { $crate::guest::run(ptr, env, event, $call) }
         }
     };
 }
