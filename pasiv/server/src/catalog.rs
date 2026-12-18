@@ -192,6 +192,18 @@ fn delete_metadata(c: &Connection, ns: &str, id: &str) -> Result<Value> {
     Ok(v)
 }
 
+pub(crate) enum MetadataOp {
+    Create(MetadataSpec),
+    Update {
+        id: String,
+        generation: u64,
+        spec: MetadataSpec,
+    },
+    Delete {
+        metadata: String,
+    },
+}
+
 pub fn mutate_metadata(c: &mut Connection, ns: &str, op: MetadataOp) -> Result<Value> {
     let t = c.transaction_with_behavior(Immediate)?;
     let columns = |spec: &MetadataSpec| -> Result<_> {
@@ -247,6 +259,11 @@ pub fn mutate_metadata(c: &mut Connection, ns: &str, op: MetadataOp) -> Result<V
     event(&t, ns, &v)?;
     t.commit()?;
     Ok(v)
+}
+
+pub(crate) enum Lookup {
+    Id(Kind, String),
+    Named { extension: String, name: String },
 }
 
 pub fn observe(

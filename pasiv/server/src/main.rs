@@ -286,8 +286,8 @@ struct MetadataSpec {
     data: Value,
 }
 
-mod request;
-use request::*;
+mod api;
+use api::*;
 
 enum Resource<'a> {
     Pod(&'a str),
@@ -308,6 +308,28 @@ impl SupervisorOp {
             Metrics { vm } | Serial { vm } | Kill(KillTarget::Vm { vm }) => Resource::Vm(vm),
         }
     }
+}
+
+#[derive(Serialize, Deserialize)]
+enum Replacement {
+    Pod {
+        generation: u64,
+        spec: PodSpec,
+    },
+    Vm {
+        vm: String,
+        generation: u64,
+        spec: Machine,
+    },
+}
+
+// Only the private pod socket accepts prepared definition changes.
+#[derive(Serialize, Deserialize)]
+enum PodCommand {
+    Control(SupervisorOp),
+    Add(Machine),
+    Replace(Replacement),
+    Remove,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -596,4 +618,86 @@ fn main() -> Result<()> {
         });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vm_spec_defaults_and_unknown_fields() {
+        let spec: VmSpec = serde_json::from_value(json!({"pod":"p","tty":true})).unwrap();
+        assert_eq!(spec.pod.as_deref(), Some("p"));
+        assert!(spec.machine.tty);
+        assert_eq!(spec.machine.interfaces, 5);
+        assert!(serde_json::from_value::<VmSpec>(json!({"pod":"p","extra":0})).is_err());
+    }
+
+    #[test]
+    fn broker_checks_update_specs_before_lookup() {
+        let mut c = rusqlite::Connection::open_in_memory().unwrap();
+        for fields in [
+            json!({"kind":"vm","id":"v","spec":{"links":[],"frozen":false}}),
+            json!({"kind":"pod","id":"p","spec":{}}),
+            json!({"kind":"metadata","id":"m","spec":{}}),
+            json!({"kind":"metadata","id":"m","spec":{"extension":"app","owner":"global","data":0,"extra":false}}),
+        ] {
+            let mut request = fields.clone();
+            request["namespace"] = json!("test");
+            request["version"] = json!(1);
+            request["op"] = json!("update");
+            request["generation"] = json!(1);
+            let r: Request =
+                serde_cbor::from_slice(&serde_cbor::to_vec(&request).unwrap()).unwrap();
+            let Operation::Broker(BrokerOp::Update {
+                kind,
+                id,
+                generation,
+                spec,
+            }) = r.op
+            else {
+                panic!()
+            };
+            let err = update(&mut c, "test", kind, id, generation, spec).unwrap_err();
+            assert!(err.is::<serde_cbor::Error>(), "{fields}: {err}");
+        }
+        let err = update(
+            &mut c,
+            "test",
+            Kind::Namespace,
+            String::new(),
+            1,
+            serde_cbor::Value::Null,
+        )
+        .unwrap_err();
+        assert_eq!(err.to_string(), "cannot update namespace");
+    }
+
+    #[test]
+    fn private_commands_round_trip() {
+        for command in [
+            PodCommand::Control(SupervisorOp::Copy { pod: "p".into() }),
+            PodCommand::Add(Machine::default()),
+            PodCommand::Replace(Replacement::Pod {
+                generation: 1,
+                spec: PodSpec::default(),
+            }),
+            PodCommand::Replace(Replacement::Vm {
+                vm: "v".into(),
+                generation: 2,
+                spec: Machine::default(),
+            }),
+            PodCommand::Remove,
+        ] {
+            let request = PodRequest {
+                namespace: "test".into(),
+                pod: "p".into(),
+                command,
+            };
+            let bytes = serde_cbor::to_vec(&request).unwrap();
+            assert!(serde_cbor::from_slice::<Request>(&bytes).is_err());
+            let decoded: PodRequest = serde_cbor::from_slice(&bytes).unwrap();
+            assert_eq!(serde_cbor::to_vec(&decoded).unwrap(), bytes);
+        }
+    }
 }
