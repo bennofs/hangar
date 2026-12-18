@@ -124,7 +124,6 @@ struct Machine {
     args: Vec<String>,
     tty: bool,
     stop_on_exit: bool,
-    copy_ram: bool,
     uplink: bool,
     #[serde(default = "five")]
     interfaces: u8,
@@ -152,6 +151,21 @@ struct Runtime {
     #[serde(skip)]
     poweroff: Option<Arc<UnixStream>>,
 }
+// Publish a complete, multi-VM checkpoint with a single catalog transaction.
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Slot {
+    A,
+    B,
+}
+impl Slot {
+    fn dir(self, vm: &Vm) -> PathBuf {
+        vm.dir().join(match self {
+            Self::A => "checkpoint-a",
+            Self::B => "checkpoint-b",
+        })
+    }
+}
 #[derive(Clone, Serialize, Deserialize)]
 struct Vm {
     network_group: u32,
@@ -161,7 +175,7 @@ struct Vm {
     generation: u64,
     machine: Machine,
     live: Runtime,
-    saved: bool,
+    checkpoint: Option<Slot>,
     index: usize,
 }
 impl Vm {
@@ -183,7 +197,7 @@ impl Vm {
     }
     fn resource(&self) -> Value {
         json!({"pod":self.pod,"vm":self.id,"generation":self.generation,"spec":VmSpec {pod:Some(self.pod.clone()),machine:self.machine.clone()},
-        "status":{"running":self.live.running,"exit":self.live.exit,"saved":self.saved,"network":self.lease.map(network::Lease::addresses)}})
+        "status":{"running":self.live.running,"exit":self.live.exit,"checkpoint":self.checkpoint.is_some(),"checkpoint_slot":self.checkpoint,"network":self.lease.map(network::Lease::addresses)}})
     }
 }
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -203,7 +217,7 @@ impl Pod {
     }
     fn resource(&self) -> Value {
         json!({"pod":self.id,"generation":self.generation,"spec":self.spec,
-        "status":{"state":self.state},"vms":self.vms.iter().map(Vm::resource).collect::<Vec<_>>()})
+        "status":{"state":self.state,"checkpoint":self.vms.first().is_some_and(|v| v.checkpoint.is_some())},"vms":self.vms.iter().map(Vm::resource).collect::<Vec<_>>()})
     }
     fn validate(&self) -> Result<()> {
         ensure!(
@@ -285,10 +299,11 @@ impl SupervisorOp {
         use SupervisorOp::*;
         match self {
             Start { pod }
-            | Resume { pod }
+            | Restore { pod }
             | Stop { pod }
             | Copy { pod, .. }
-            | Suspend { pod }
+            | Checkpoint { pod }
+            | Discard { pod }
             | Kill(KillTarget::Pod { pod }) => Resource::Pod(pod),
             Metrics { vm } | Serial { vm } | Kill(KillTarget::Vm { vm }) => Resource::Vm(vm),
         }
@@ -346,6 +361,10 @@ impl Pod {
     }
     fn addition(&self, machine: Machine) -> Result<Pod> {
         let mut next = self.clone();
+        ensure!(
+            self.vms[0].checkpoint.is_none(),
+            "discard checkpoint before adding a VM"
+        );
         next.append_vm(self.vms[0].network_group, machine)?;
         next.validate()?;
         Ok(next)
@@ -564,7 +583,7 @@ fn main() -> Result<()> {
     init(pool)?;
     network::reload_firewall()?;
     for p in all_pods(&db()?)? {
-        if !matches!(p.state.as_str(), "stopped" | "suspended") {
+        if p.state != "stopped" {
             connect(&p)?;
         }
     }

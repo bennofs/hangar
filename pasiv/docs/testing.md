@@ -20,7 +20,7 @@ tests/run.sh root@pasiv full
 The quick suite exercises namespace isolation, watches, initrd disk preparation, container
 startup, both VMMs, point-to-point links, TTYs and daemon restart. The full
 suite uses `172.29.80.0/29` and `fd2a:ba5e::/63` to check lease exhaustion,
-IPv4 and IPv6 routing, and address reuse. It adds live RAM copies, mixed-backend suspend and resume, systemd and
+IPv4 and IPv6 routing, and address reuse. It adds live copies, persistent mixed-backend checkpoints, repeated restore, systemd and
 UEFI test images, and fault injection. It needs space for multiple full
 host-sized RAM snapshots. The Windows configuration uses a Linux EFI probe
 with a virtual TPM on x86-64. Actual Windows boot requires a separate

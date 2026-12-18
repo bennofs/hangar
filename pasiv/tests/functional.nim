@@ -83,7 +83,7 @@ block:
       doAssert "unknown VM" in raw(op, fields)["error"].str, op
     expectError("get", %*{"watch": true, "kind": "vm", "id": aVm})
     api("create", %*{"kind": "metadata", "spec": {"extension": "private", "owner": "global", "data": "other"}})
-    for op in ["get", "start", "update", "copy", "kill", "delete"]:
+    for op in ["get", "start", "update", "copy", "checkpoint", "discard", "restore", "kill", "delete"]:
       let fields = if op in ["get", "update", "delete"]: %*{"kind": "pod", "id": a} else: %*{"pod": a}
       if op == "update":
         fields["generation"] = %1
@@ -251,6 +251,7 @@ updatePod(id, true)
 expectError("start", %*{"pod": id})
 expectError("get", %*{"kind": "pod", "id": id, "fresh": true})
 expectError("copy", %*{"pod": id, "frozen": true})
+expectError("copy", %*{"pod": id, "fresh": true})
 let clone = podOp("copy", id)["pod"].str
 podOp("delete", id)
 expectError("get_by_name", %*{"extension": "app/v1", "name": "test/" & id})
@@ -340,7 +341,41 @@ proc awaitOnline(id: string) =
   eventually exec(id, "grep -l '^offline$' /sys/devices/system/memory/memory*/state || true") == ""
 
 if existsEnv("PASIV_SNAPSHOTS"):
-  echo "suspend ignores copy preferences, restore preserves RAM"
+  echo "checkpoint and current disks diverge, restore repeats, discard is independent"
+  block:
+    let src = createPod()
+    let primary = mainVm(src)
+    expectError("restore", %*{"pod": src})
+    expectError("checkpoint", %*{"pod": src})
+    podOp("start", src)
+    let plain = podOp("copy", src)
+    doAssert not plain["status"]["checkpoint"].bval
+    podOp("delete", plain["pod"].str)
+    exec(primary, "echo first > /tmp/marker")
+    podOp("checkpoint", src)
+    exec(primary, "echo second > /tmp/marker; printf old | dd of=/dev/vda conv=fsync")
+    podOp("checkpoint", src)
+    exec(primary, "printf new | dd of=/dev/vda conv=fsync; rm /tmp/marker")
+    let dst = podOp("copy", src)["pod"].str
+    doAssert state(dst) == "stopped" and status(mainVm(dst))["checkpoint"].bval
+    podOp("discard", src)
+    doAssert not pod(src)["status"]["checkpoint"].bval
+    exec(primary, "test ! -e /tmp/marker")
+    destroy(src)
+    let copied = mainVm(dst)
+    podOp("start", dst)
+    exec(copied, "test ! -e /tmp/marker && test $(head -c3 /dev/vda) = new")
+    podOp("stop", dst)
+    for i in 1..2:
+      podOp("restore", dst)
+      exec(copied, "test $(cat /tmp/marker) = second && test $(head -c3 /dev/vda) = old")
+      exec(copied, "printf xxx | dd of=/dev/vda conv=fsync; rm /tmp/marker")
+      podOp("kill", dst)
+    podOp("discard", dst)
+    expectError("restore", %*{"pod": dst})
+    podOp("delete", dst)
+
+  echo "mixed-backend checkpoint keeps guests running and restores RAM"
   block:
     let src = createPod(%*{"uplink": true}, %*{"backend": "cloud-hypervisor"})
     let primary = mainVm(src)
@@ -350,16 +385,20 @@ if existsEnv("PASIV_SNAPSHOTS"):
     exec(side, "touch /tmp/sidecar")
     awaitMemory(primary)
     awaitMemory(side)
-    podOp("suspend", src)
-    doAssert state(src) == "suspended"
+    podOp("checkpoint", src)
+    doAssert state(src) == "running"
+    exec(primary, "rm /tmp/marker")
+    expectError("restore", %*{"pod": src})
+    expectError("create", %*{"kind": "vm", "spec": {"pod": src}})
+    podOp("kill", src)
     # Cloud Hypervisor packs plugged ranges into a shorter RAM file.
     if hostMiB >= 2048:
       for n in vmIds(src):
-        let dir = "/var/lib/pasiv/" & n & "/state"
+        let dir = "/var/lib/pasiv/" & n & "/checkpoint-a/state"
         let file = dir / (if n == primary: "ram" else: "memory-ranges")
         doAssert execCmd("test $(du -sk " & dir & " | cut -f1) -lt " & $(hostMiB * 1024)) == 0
         doAssert execCmd("set -- $(stat -c '%b %s' " & file & "); test $(($1 * 512)) -lt $2") == 0
-    podOp("resume", src)
+    podOp("restore", src)
     awaitOnline(primary)
     awaitOnline(side)
     exec(side, "test -e /tmp/sidecar")
@@ -368,16 +407,17 @@ if existsEnv("PASIV_SNAPSHOTS"):
 
   echo "Firecracker restores share read-only RAM with private guest writes"
   block:
-    let src = createPod(%*{"copy_ram": true})
+    let src = createPod()
     let primary = mainVm(src)
     podOp("start", src)
     exec(primary, "echo original > /tmp/marker")
-    podOp("suspend", src)
+    podOp("checkpoint", src)
+    podOp("kill", src)
     let dst = podOp("copy", src)["pod"].str
-    let ram = "/var/lib/pasiv/" & primary & "/state/ram"
-    let shared = "/var/lib/pasiv/" & mainVm(dst) & "/state/ram"
+    let ram = "/var/lib/pasiv/" & primary & "/checkpoint-a/state/ram"
+    let shared = "/var/lib/pasiv/" & mainVm(dst) & "/checkpoint-a/state/ram"
     doAssert execCmd("test " & ram & " -ef " & shared & " && test $(stat -c %u:%a " & ram & ") = 0:444") == 0
-    podOp("resume", src)
+    podOp("restore", src)
     # Even root cannot write the backing through the jail mount.
     doAssert execCmd("pid=$(systemctl show -p MainPID --value pasiv-" & primary & ".service)\n" &
       "file=/proc/$pid/root/state/ram\n" &
@@ -385,23 +425,24 @@ if existsEnv("PASIV_SNAPSHOTS"):
       """awk -v ino=$(stat -c %i $file) '$5 == ino && $2 == "rw-p" {found=1} END {exit !found}' /proc/$pid/maps""") == 0
     exec(primary, "echo changed > /tmp/marker")
     destroy(src)
-    podOp("start", dst)
+    podOp("restore", dst)
     doAssert exec(mainVm(dst), "cat /tmp/marker") == "original\n"
     destroy(dst)
 
   echo "mixed-backend live RAM copy and routed uplinks"
   block:
-    let src = createPod(%*{"uplink": true, "copy_ram": true}, %*{"backend": "cloud-hypervisor", "copy_ram": true})
+    let src = createPod(%*{"uplink": true}, %*{"backend": "cloud-hypervisor"})
     podOp("start", src)
     for n in vmIds(src):
       exec(n, "dd if=/dev/urandom of=/tmp/marker bs=1M count=2 && sha256sum /tmp/marker > /tmp/hash")
+    podOp("checkpoint", src)
     let dst = podOp("copy", src)["pod"].str
     let address = network(src)[0].str
     doAssert address != network(dst)[0].str
     for n in vmIds(src):
       awaitOnline(n)
       exec(n, "rm /tmp/marker")
-    podOp("start", dst)
+    podOp("restore", dst)
     for n in vmIds(dst):
       awaitOnline(n)
       exec(n, "sha256sum -c /tmp/hash")
@@ -462,7 +503,7 @@ if existsEnv("PASIV_FAULTS"):
       body
       doAssert not fileExists(fault)
 
-  let config = %*{"uplink": true, "copy_ram": true, "args": ["sleep", "3600"]}
+  let config = %*{"uplink": true, "args": ["sleep", "3600"]}
   inject "storage.ready":
     expectError("create", %*{"kind": "vm", "spec": config})
   let source = createPod(config)
@@ -482,12 +523,20 @@ if existsEnv("PASIV_FAULTS"):
   exec(mainVm(source), "true")
   if hostMiB >= 2048:
     awaitOnline(mainVm(source))
-    failure("copy", "snapshot.offline")
+    failure("checkpoint", "snapshot.offline")
     awaitOnline(mainVm(source))
+  exec(mainVm(source), "touch /tmp/original")
+  podOp("checkpoint", source)
+  exec(mainVm(source), "rm /tmp/original")
   for point in ["snapshot.paused", "disk.cloned", "snapshot.disk", "snapshot.memory", "snapshot.sparse"]:
-    failure("copy", point)
+    failure("checkpoint", point)
     doAssert state(source) == "running"
     exec(mainVm(source), "true")
+  podOp("kill", source)
+  failure("restore", "unit.started")
+  doAssert state(source) == "stopped"
+  podOp("restore", source)
+  exec(mainVm(source), "test -e /tmp/original")
   for point in ["unit.stop", "unit.stopped", "network.unlinked", "network.namespace.removed"]:
     failure("kill", point)
     doAssert state(source) == "stopped"

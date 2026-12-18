@@ -1,11 +1,6 @@
 //! One serialized command loop per pod, independent of the API listener.
 use super::*;
 
-enum Capture {
-    Suspend,
-    Copy { fresh: bool },
-}
-
 fn serial(v: &mut Vm) -> Result<()> {
     let path = v.dir().join("serial");
     if !path.try_exists()? {
@@ -72,15 +67,15 @@ fn monitor(v: &mut Vm) {
         }
     });
 }
-fn boot(v: &mut Vm) -> Result<()> {
-    let start = if v.saved {
-        Start::Restore(v.dir().join("state"))
+fn boot(v: &mut Vm, restore: bool) -> Result<()> {
+    let start = if restore {
+        Start::Restore(v.checkpoint.context("no checkpoint")?.dir(v).join("state"))
     } else {
         Start::Cold
     };
     v.live.exit = None;
     runtime::boot(v, &start, network::tap)?;
-    if !v.saved {
+    if !restore {
         match v.machine.mode {
             BootMode::Initrd | BootMode::Container => {
                 runtime::guest(
@@ -97,7 +92,6 @@ fn boot(v: &mut Vm) -> Result<()> {
             _ => (),
         }
     }
-    v.saved = false;
     monitor(v);
     Ok(())
 }
@@ -141,12 +135,12 @@ impl Pod {
         }
         Ok(())
     }
-    // A resumed guest may write its disk before another VM in the pod
-    // fails to boot. Keep a matching disk until the entire start commits.
+    // A restored guest may write its disk before another VM in the pod
+    // fails to boot. Keep the previous files until the entire start commits.
     fn rollback_start(&mut self) -> Result<()> {
         self.cleanup()?;
-        for v in &self.vms {
-            if v.saved {
+        if self.state == "restoring" {
+            for v in &self.vms {
                 for name in ["disk", "tpm-state"] {
                     let old = v.dir().join(format!("{name}.before"));
                     if old.try_exists()? {
@@ -155,38 +149,36 @@ impl Pod {
                 }
             }
         }
-        self.state(if self.state == "resuming" {
-            "suspended"
-        } else {
-            "stopped"
-        })
+        self.state("stopped")
     }
-    fn start(&mut self, resume: bool) -> Result<()> {
+    fn start(&mut self, restore: bool) -> Result<()> {
         ensure!(!self.spec.frozen, "frozen pod");
-        ensure!(
-            self.state == if resume { "suspended" } else { "stopped" },
-            "wrong start state"
-        );
-        for v in &self.vms {
-            if v.saved {
-                for name in ["disk", "tpm-state"] {
-                    let src = v.dir().join(name);
-                    if !src.try_exists()? {
-                        continue;
+        ensure!(self.state == "stopped", "stop first");
+        if restore {
+            for v in &self.vms {
+                ensure!(v.checkpoint.is_some(), "no checkpoint");
+                for name in ["disk.before", "tpm-state.before"] {
+                    let path = v.dir().join(name);
+                    if path.try_exists()? {
+                        fs::remove_file(path)?;
                     }
-                    let temp = v.dir().join("backup.tmp");
-                    if temp.try_exists()? {
-                        fs::remove_file(&temp)?;
-                    }
-                    runtime::clone_file(&src, &temp, 0o600)?;
-                    fs::rename(temp, v.dir().join(format!("{name}.before")))?;
                 }
             }
         }
-        self.state(if resume { "resuming" } else { "starting" })?;
+        self.state(if restore { "restoring" } else { "starting" })?;
         let mut next = self.clone();
         for v in next.vms.iter_mut().rev() {
-            boot(v)?;
+            if restore {
+                let src = v.checkpoint.context("no checkpoint")?.dir(v);
+                for name in ["disk", "tpm-state"] {
+                    let path = v.dir().join(name);
+                    if path.try_exists()? {
+                        fs::rename(path, v.dir().join(format!("{name}.before")))?;
+                    }
+                }
+                runtime::clone_storage(&src, &v.dir())?;
+            }
+            boot(v, restore)?;
         }
         network::wire(&next.vms, &next.spec.links)?;
         next.state("running")?;
@@ -203,26 +195,38 @@ impl Pod {
         let v = &mut self.vms[i];
         runtime::stop(v)?;
         v.live.running = false;
-        boot(v)?;
+        boot(v, false)?;
         network::wire(&self.vms, &self.spec.links)?;
         self.state("running")
     }
-    fn capture(&mut self, mode: Capture) -> Result<Value> {
-        let suspend = matches!(mode, Capture::Suspend);
-        let fresh = matches!(mode, Capture::Copy { fresh: true });
+    // The catalog selects one slot across all VMs. Abandoned writes and
+    // superseded slots can be reclaimed after a crash without guessing.
+    fn prune_checkpoints(&self) {
+        for v in &self.vms {
+            for slot in [Slot::A, Slot::B] {
+                if Some(slot) != v.checkpoint
+                    && let Err(e) = fs::remove_dir_all(slot.dir(v))
+                    && e.kind() != std::io::ErrorKind::NotFound
+                {
+                    eprintln!("removing unused checkpoint for {}: {e}", v.id);
+                }
+            }
+        }
+    }
+    fn publish_checkpoint(&mut self, slot: Option<Slot>) -> Result<()> {
+        let mut next = self.clone();
+        for v in &mut next.vms {
+            v.checkpoint = slot;
+        }
+        save(&next, None)?;
+        *self = next;
+        self.prune_checkpoints();
+        Ok(())
+    }
+    fn capture(&mut self, checkpoint: bool) -> Result<Value> {
         if self.state != "running" {
-            ensure!(
-                !suspend && matches!(self.state.as_str(), "stopped" | "suspended"),
-                "not running"
-            );
-            return create_pod(
-                &mut db()?,
-                &self.namespace,
-                NewPod::Copy {
-                    source: self,
-                    fresh,
-                },
-            );
+            ensure!(!checkpoint && self.state == "stopped", "not running");
+            return create_pod(&mut db()?, &self.namespace, NewPod::Copy(self));
         }
         for v in &self.vms {
             runtime::verify(v)?;
@@ -230,45 +234,39 @@ impl Pod {
                 runtime::guest(v, Guest::Sync)?;
             }
         }
+        let slot = match self.vms[0].checkpoint {
+            Some(Slot::A) => Slot::B,
+            _ => Slot::A,
+        };
         let result = (|| -> Result<Value> {
-            runtime::memory::compact(
-                self.vms
-                    .iter()
-                    .filter(|v| suspend || (!fresh && v.machine.copy_ram)),
-            )?;
+            if checkpoint {
+                runtime::memory::compact(self.vms.iter())?;
+            }
             for v in &self.vms {
                 runtime::pause(v, true)?;
             }
             checkpoint!("snapshot.paused");
-            if suspend {
-                for v in &self.vms {
-                    runtime::snapshot(v, &v.dir(), true)?;
-                    runtime::finish_snapshot(v, &v.dir())?;
-                }
-                Ok(Value::Null)
-            } else {
-                create_pod(
-                    &mut db()?,
-                    &self.namespace,
-                    NewPod::Copy {
-                        source: self,
-                        fresh,
-                    },
-                )
+            if !checkpoint {
+                return create_pod(&mut db()?, &self.namespace, NewPod::Copy(self));
             }
+            for v in &self.vms {
+                let dir = slot.dir(v);
+                fs::create_dir(&dir)?;
+                runtime::snapshot(v, &dir)?;
+            }
+            for v in &self.vms {
+                runtime::ensure_running(v)?;
+            }
+            for v in &self.vms {
+                runtime::finish_snapshot(v, &slot.dir(v))?;
+            }
+            self.publish_checkpoint(Some(slot))?;
+            Ok(self.resource())
         })();
         if result.is_ok() {
-            if !suspend {
-                return result;
-            }
-            self.state("suspending")?;
-            self.cleanup()?;
-            for v in &mut self.vms {
-                v.saved = true;
-            }
-            self.state("suspended")?;
-            return Ok(self.resource());
+            return result;
         }
+        self.prune_checkpoints();
         let mut failure = None;
         for v in &self.vms {
             if let Err(e) = runtime::ensure_running(v) {
@@ -294,7 +292,7 @@ impl Pod {
             stage_vm(&mut c, &mut next)?;
             // Recovery now owns the files until publication commits.
             pending.commit();
-            boot(&mut next.vms[index])?;
+            boot(&mut next.vms[index], false)?;
             publish_members(&mut c, &mut next, index)?;
         } else {
             publish_members(&mut c, &mut next, index)?;
@@ -307,7 +305,7 @@ impl Pod {
         let (mut next, index) = self.replacement(&update)?;
         if let Some(i) = index {
             ensure!(
-                self.state == "stopped" && !next.vms[i].saved,
+                self.state == "stopped" && next.vms[i].checkpoint.is_none(),
                 "configuration requires cold stopped VM"
             );
             capacity(&mut next.vms[i])?;
@@ -348,10 +346,7 @@ impl Pod {
             PodCommand::Add(spec) => return self.add_vm(spec),
             PodCommand::Replace(update) => return self.update(update),
             PodCommand::Remove => {
-                ensure!(
-                    matches!(self.state.as_str(), "stopped" | "suspended"),
-                    "stop first"
-                );
+                ensure!(self.state == "stopped", "stop first");
                 delete(self)?;
                 self.state = "deleted".into();
                 return Ok(json!({"deleted":true}));
@@ -376,7 +371,7 @@ impl Pod {
                 return Ok(m);
             }
             Start { .. } => self.start(false)?,
-            Resume { .. } => self.start(true)?,
+            Restore { .. } => self.start(true)?,
             Stop { .. } | Kill(_) => {
                 ensure!(self.state == "running", "not running");
                 match op {
@@ -385,8 +380,9 @@ impl Pod {
                     _ => self.stop()?,
                 }
             }
-            Copy { fresh, .. } => return self.capture(Capture::Copy { fresh }),
-            Suspend { .. } => return self.capture(Capture::Suspend),
+            Copy { .. } => return self.capture(false),
+            Checkpoint { .. } => return self.capture(true),
+            Discard { .. } => self.publish_checkpoint(None)?,
         }
         Ok(self.resource())
     }
@@ -409,15 +405,8 @@ impl Pod {
                 }
                 self.request_poweroff()?;
             }
-            "stopped" | "suspended" => (),
-            "starting" | "resuming" => self.rollback_start()?,
-            "suspending" => {
-                self.cleanup()?;
-                for v in &mut self.vms {
-                    v.saved = true;
-                }
-                self.state("suspended")?;
-            }
+            "stopped" => (),
+            "starting" | "restoring" => self.rollback_start()?,
             _ => self.shutdown()?,
         }
         Ok(())
@@ -485,7 +474,11 @@ pub fn serve(id: &str) -> Result<()> {
         capacity(v)?;
         serial(v)?;
     }
+    p.prune_checkpoints();
     if let Err(e) = p.recover() {
+        if p.state == "restoring" {
+            return Err(e);
+        }
         eprintln!("recovery: {e:#}");
         if !p.graceful {
             p.shutdown()?;
@@ -510,9 +503,7 @@ pub fn serve(id: &str) -> Result<()> {
             if adding && result.is_err() {
                 rollback_vm(&mut db()?, id)?;
             }
-            if result.is_err()
-                && !p.graceful
-                && !matches!(p.state.as_str(), "stopped" | "suspended" | "running")
+            if result.is_err() && !p.graceful && !matches!(p.state.as_str(), "stopped" | "running")
             {
                 p.recover()?;
             }

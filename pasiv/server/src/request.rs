@@ -97,30 +97,15 @@ pub(crate) enum MetadataOp {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum SupervisorOp {
-    Metrics {
-        vm: String,
-    },
-    Serial {
-        vm: String,
-    },
-    Start {
-        pod: String,
-    },
-    Resume {
-        pod: String,
-    },
-    Stop {
-        pod: String,
-    },
+    Metrics { vm: String },
+    Serial { vm: String },
+    Start { pod: String },
+    Restore { pod: String },
+    Stop { pod: String },
     Kill(KillTarget),
-    Copy {
-        pod: String,
-        #[serde(default)]
-        fresh: bool,
-    },
-    Suspend {
-        pod: String,
-    },
+    Copy { pod: String },
+    Checkpoint { pod: String },
+    Discard { pod: String },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -179,7 +164,10 @@ mod tests {
             json!({"op":"kill","pod":"p"}),
             json!({"op":"metrics"}),
             json!({"op":"metrics","vm":"v"}),
-            json!({"op":"copy","pod":"p","fresh":true}),
+            json!({"op":"copy","pod":"p"}),
+            json!({"op":"checkpoint","pod":"p"}),
+            json!({"op":"restore","pod":"p"}),
+            json!({"op":"discard","pod":"p"}),
             json!({"op":"exec","vm":"v","args":["sh"]}),
             json!({"op":"delete","kind":"metadata","id":"m"}),
             json!({"op":"delete","kind":"pod","id":"p"}),
@@ -256,10 +244,7 @@ mod tests {
     #[test]
     fn private_commands_round_trip() {
         for command in [
-            PodCommand::Control(SupervisorOp::Copy {
-                pod: "p".into(),
-                fresh: true,
-            }),
+            PodCommand::Control(SupervisorOp::Copy { pod: "p".into() }),
             PodCommand::Add(Machine::default()),
             PodCommand::Replace(Replacement::Pod {
                 generation: 1,
@@ -305,6 +290,9 @@ mod tests {
             json!({"op":"start","pod":"p","watch":false}),
             json!({"op":"kill","vm":"v","pod":"p"}),
             json!({"op":"copy","vm":"v"}),
+            json!({"op":"copy","pod":"p","fresh":true}),
+            json!({"op":"suspend","pod":"p"}),
+            json!({"op":"resume","pod":"p"}),
             json!({"op":"exec","vm":"v"}),
             json!({"op":"attach","vm":"v","tty":false}),
             json!({"op":"create","spec":{},"generation":null}),

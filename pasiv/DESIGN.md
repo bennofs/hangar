@@ -49,9 +49,9 @@ VMs can set whether pod copies preserve RAM contents or not. Container/initrd bo
 - Preallocate five interfaces per VM by default, including any uplink. Change the count only while the pod is stopped. Rewire point-to-point links at runtime within a pod only.
 - An uplink lets a VM reach the internet and other uplinked pods and lets the host reach that VM. Without an uplink, direct host access is limited to guest agent exec over vsock.
 - Lifecycle operations target pods. Only kill can also target a single VM, which always restarts, even if it is the main VM. Restart sidecars that exit unexpectedly while the main VM runs.
-- Suspended and stopped are distinct pod states. Suspend saves every VM to disk, including RAM regardless of copy settings. Resume restores the pod. Backend upgrades may invalidate saved state.
+- Each pod can hold one persistent checkpoint independent of its running or stopped state. Save all VMs together, including RAM, execution state and matching CoW disk and TPM snapshots. Continue running after capture. Backend upgrades may invalidate saved state.
 - Frozen pods can be edited, copied or unfrozen. They cannot run while frozen.
-- Pause the source pod during a live copy, then resume it. RAM preservation is per VM. Applications handle consistency beyond backend guarantees.
+- Pause the source pod during a live copy, then resume it. Copy current storage and any existing checkpoint independently. Leave the copy stopped. Applications handle consistency beyond backend guarantees.
 - Use sparse disks matching host disk capacity. The API offers no explicit sizing, resizing, import or export. Require a reflink-capable filesystem for copy-on-write clones.
 - Allocate uplink addresses automatically. Give each copy a new address and update it via the guest agent in initrd, container and systemd modes.
 - For agentless UEFI and Windows guests, provide a small Rust DHCP/RA daemon offering each guest its assigned address. Guests apply the configuration themselves.
@@ -59,7 +59,7 @@ VMs can set whether pod copies preserve RAM contents or not. Container/initrd bo
 - Treat guest agent exit reports as authoritative for metadata only.
 - Initrd mode boots a fixed tools initrd. Clients use it to prepare the disk root filesystem. Container mode boots a separate initrd that launches the main process from disk. The entry point may be fixed.
 - Windows requires Cloud Hypervisor. ARM64 Windows support remains unverified.
-- Reuse the copy machinery for suspend and resume. Host reboot recovery is outside the daemon’s scope.
+- Cold start uses current disks. Restore requires a stopped pod and uses writable clones of the checkpoint disks. Preserve the checkpoint until explicitly discarded or replaced. Host reboot recovery is outside the daemon’s scope.
 
 ## Implementation details
 
@@ -84,4 +84,4 @@ VMs can set whether pod copies preserve RAM contents or not. Container/initrd bo
 ## Testing
 
 - Write the functional tests in Nim. Keep the high-level cases in one file, starting with common uses and progressing to edge cases. Keep the API client and protocol helpers separate.
-- Inject faults throughout the code and verify at each fault point that running pods can still be stopped or killed, stopped pods started and suspended pods resumed.
+- Inject faults throughout the code and verify at each fault point that running pods can still be stopped or killed, stopped pods started and existing checkpoints restored.

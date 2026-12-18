@@ -349,7 +349,7 @@ impl Pod {
             generation: 1,
             machine,
             live: Runtime::default(),
-            saved: false,
+            checkpoint: None,
         });
         Ok(())
     }
@@ -376,7 +376,7 @@ pub fn blank_disk(dir: &Path) -> Result<()> {
 
 pub enum NewPod<'a> {
     Blank(Machine),
-    Copy { source: &'a Pod, fresh: bool },
+    Copy(&'a Pod),
 }
 
 pub fn create_pod(c: &mut Connection, ns: &str, new: NewPod<'_>) -> Result<Value> {
@@ -394,7 +394,7 @@ pub fn create_pod(c: &mut Connection, ns: &str, new: NewPod<'_>) -> Result<Value
         ..Default::default()
     };
     let source = match new {
-        NewPod::Copy { source: src, fresh } => {
+        NewPod::Copy(src) => {
             for vm in &src.vms {
                 p.append_vm(network_group, vm.machine.clone())?;
             }
@@ -408,7 +408,7 @@ pub fn create_pod(c: &mut Connection, ns: &str, new: NewPod<'_>) -> Result<Value
             for (id, _) in p.spec.links.iter_mut().flatten() {
                 *id = (*ids.get(&*id).context("unknown VM")?).clone();
             }
-            Some((src, fresh))
+            Some(src)
         }
         NewPod::Blank(spec) => {
             p.append_vm(network_group, spec)?;
@@ -419,49 +419,40 @@ pub fn create_pod(c: &mut Connection, ns: &str, new: NewPod<'_>) -> Result<Value
     let mut pending = Pending::default();
     for v in &mut p.vms {
         let dir = pending.prepare(v)?;
-        let disk = dir.join("disk");
-        if let Some((s, fresh)) = source {
+        if let Some(s) = source {
             let from = &s.vms[v.index];
-            v.saved = !fresh && from.machine.copy_ram && (from.live.running || from.saved);
-            if from.live.running {
-                runtime::snapshot(from, &dir, v.saved)?;
-            } else {
-                runtime::clone_file(&from.dir().join("disk"), &disk, 0o600)?;
-                if v.saved {
-                    let state = dir.join("state");
-                    fs::create_dir(&state)?;
-                    for e in fs::read_dir(from.dir().join("state"))? {
-                        let e = e?;
-                        let target = state.join(e.file_name());
-                        if from.machine.backend == Backend::Firecracker && e.file_name() == "ram" {
-                            // Firecracker maps the read-only backing privately on restore.
-                            runtime::verify_ram(&e.path())?;
-                            fs::hard_link(e.path(), target)?;
-                        } else {
-                            runtime::clone_file(&e.path(), &target, 0o444)?;
-                        }
+            runtime::clone_storage(&from.dir(), &dir)?;
+            if let Some(slot) = from.checkpoint {
+                let src = slot.dir(from);
+                let dst = slot.dir(v);
+                fs::create_dir(&dst)?;
+                runtime::clone_storage(&src, &dst)?;
+                let state = dst.join("state");
+                fs::create_dir(&state)?;
+                for e in fs::read_dir(src.join("state"))? {
+                    let e = e?;
+                    let target = state.join(e.file_name());
+                    if from.machine.backend == Backend::Firecracker && e.file_name() == "ram" {
+                        // Firecracker maps the read-only backing privately on restore.
+                        runtime::verify_ram(&e.path())?;
+                        fs::hard_link(e.path(), target)?;
+                    } else {
+                        runtime::clone_file(&e.path(), &target, 0o444)?;
                     }
-                    fs::set_permissions(state, fs::Permissions::from_mode(0o555))?;
                 }
-            }
-            if from.dir().join("tpm-state").try_exists()? {
-                runtime::clone_file(&from.dir().join("tpm-state"), &dir.join("tpm-state"), 0o600)?;
+                fs::set_permissions(state, fs::Permissions::from_mode(0o555))?;
+                v.checkpoint = Some(slot);
             }
             checkpoint!("storage.ready");
         } else {
             blank_disk(&dir)?;
         }
     }
-    // Capture every disk, TPM and VM before letting any source run again.
-    // The destination stays private until all RAM files have been synced.
-    if let Some((s, _)) = source
+    if let Some(s) = source
         && s.state == "running"
     {
         for from in &s.vms {
             runtime::ensure_running(from)?;
-        }
-        for v in p.vms.iter().filter(|v| v.saved) {
-            runtime::finish_snapshot(&s.vms[v.index], &v.dir())?;
         }
     }
     // Allocate addresses only at publication. Failed copies consume none,

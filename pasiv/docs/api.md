@@ -1,5 +1,9 @@
 # Pasiv API v1
 
+This development version requires a new catalog. Old pod records with
+`copy_ram` or suspended state cannot be loaded. Export any disks you need
+with the previous version before upgrading.
+
 Import the flake's `nixosModules.default` and enable `services.pasiv.enable`.
 The host needs KVM and a reflink-capable filesystem at `/var/lib/pasiv`.
 The module enables forwarding. The default routed guest networks are
@@ -70,8 +74,8 @@ Supply the pod ID in `spec.pod` on another VM create request to append a sidecar
 ```
 
 The first VM remains the main VM. In a running pod the sidecar boots immediately
-without restarting existing VMs. In a stopped or suspended pod it boots on the
-next start or resume. Adding a VM publishes the updated pod to watchers and
+without restarting existing VMs. In a stopped pod it boots on the next start.
+Discard any checkpoint before adding a VM. Adding a VM publishes the updated pod to watchers and
 leaves the pod spec generation unchanged. Each new VM starts at generation 1.
 
 Read the pod to get its generation. For links, use the two returned VM IDs
@@ -106,9 +110,11 @@ The second powers off the whole pod.
 | `update` | `kind`, `id`, current `generation`, complete `spec` | Updated resource |
 | `start`, `stop`, `kill` | Pod | Pod after transition |
 | `kill` | VM | Pod after restarting just that VM |
-| `copy` | Pod, optional `fresh` | Independent stopped, unfrozen pod |
-| `suspend`, `resume` | Pod | Suspended or running pod |
-| `delete` | `kind` and `id` of a metadata object or stopped or suspended pod | Map with `deleted` true |
+| `copy` | Running or stopped pod | Independent stopped, unfrozen pod |
+| `checkpoint` | Running pod | Running pod with a new checkpoint |
+| `restore` | Stopped, unfrozen pod with a checkpoint | Running pod restored to its checkpoint |
+| `discard` | Running or stopped pod | Pod without a checkpoint |
+| `delete` | `kind` and `id` of a metadata object or stopped pod | Map with `deleted` true |
 | `metrics` | Global or VM | Usage sample, including allocated and logical VM disk bytes |
 | `serial` | VM | `data` array of bytes from the last 64 KiB |
 | `exec` | VM, `args` array and optional `tty` | Process stream |
@@ -123,8 +129,22 @@ All other IDs must be nonempty strings. Both read operations default to
 Only the fields listed for the selected operation and target are accepted.
 Omit unrelated fields even when their value would be `false` or `null`.
 
-Set `fresh` to true for a disk-only copy. Otherwise each VM’s `copy_ram` setting
-determines whether to include RAM. Copies start without
+`checkpoint` pauses all VMs together to save their memory, execution state,
+copy-on-write disks and TPM state, then lets the pod continue running. Each
+pod has one persistent checkpoint. A replacement becomes visible for every VM
+at once. A failed replacement leaves the previous checkpoint intact.
+
+`start` always cold boots a stopped pod from its current disks. `restore`
+replaces those disks with writable clones of the saved disks and resumes
+execution. Changes since the checkpoint are lost on successful restore.
+Both operations preserve the checkpoint, as do `stop` and `kill`. To restore
+again, stop or kill the pod first. `discard` removes the checkpoint without
+changing the active disks or the running guests.
+
+`copy` clones current disks and any existing checkpoint independently. A live
+copy pauses the source for disk consistency and never captures new RAM.
+To clone execution state, checkpoint the source, copy it, then restore the
+copy. Copies start without
 pod-owned or VM-owned metadata. The server rewrites link endpoints to use
 the copied VMs’ new IDs. To freeze a copy, update its pod spec.
 
@@ -151,13 +171,13 @@ with the target and current `generation`. An update replaces the entire spec. Th
 
 | Resource | Identity | Spec | Status |
 | --- | --- | --- | --- |
-| Pod | `pod` | `frozen`, `links` | `state` |
-| VM | `vm` and parent `pod` | Immutable `pod` and flat machine settings below | `running`, `exit`, `saved`, `network` |
+| Pod | `pod` | `frozen`, `links` | `state`, `checkpoint` |
+| VM | `vm` and parent `pod` | Immutable `pod` and flat machine settings below | `running`, `exit`, `checkpoint`, `checkpoint_slot`, `network` |
 | Metadata | `metadata`, `extension`, `name` | `extension`, optional `name`, `owner`, `data` | None |
 
 Pod specs require both fields. VM updates may omit `pod` or repeat the current parent ID. Omitted machine settings take
-their defaults. VM configuration changes require a stopped VM without saved
-RAM. Pod updates can replace links live or set `frozen` while stopped or suspended.
+their defaults. VM configuration changes require a stopped VM without a
+checkpoint. Pod updates can replace links live or set `frozen` while stopped.
 
 Only `update` requires and advances the generation. VM updates publish the full VM to
 global, pod and VM subscribers without changing the pod generation.
@@ -225,11 +245,9 @@ values for each VM's configured capacity. They are shared across namespaces.
   Each point-to-point link pairs two `[vm_id, interface]` endpoints on
   different VMs in the same pod. An interface can be used only once. Configure their addresses
   inside the guests.
-- `status.saved` means the next boot will restore a saved memory snapshot.
-  It clears after successful restore.
-- `copy_ram` defaults to false. Copies pause all running VMs, reflink disks
-  and save selected memory. Starting the copy restores those VMs and
-  cold-boots the rest. Suspension saves RAM for every VM. Before saving RAM,
+- `status.checkpoint` indicates a persistent checkpoint. On VMs,
+  `status.checkpoint_slot` is the current storage slot (`a` or `b`) or null.
+- Before saving RAM,
   Pasiv tries to unplug available memory from managed guests. It keeps at
   least the boot allocation and reserves the larger of 128 MiB or 25% of
   used memory from Linux's `MemAvailable` estimate. The guest first takes
@@ -238,10 +256,10 @@ values for each VM's configured capacity. They are shared across namespaces.
   capture or when the supervisor disconnects. Pasiv accepts partial
   reclamation after two seconds without progress or 30 seconds of waiting.
   Live sources and restored guests request their full allocation again.
-- Once every VM has been captured, live copies resume the source pod.
+- Once every VM has been captured, Pasiv resumes the source pod.
   For both hypervisors Pasiv then scans staged RAM in 1 MiB chunks and
-  punches holes in zero-filled pages. The copy becomes visible only after
-  Pasiv syncs the saved files. Suspended pods stay paused during this work.
+  punches holes in zero-filled pages. The checkpoint becomes visible only
+  after Pasiv syncs the saved files.
   Copies of saved Firecracker VMs share the same read-only RAM file via
   hard links. Each restore maps it privately, so guest writes use copy-on-write.
   Allow space for the uncompressed snapshot while the VMM writes it.

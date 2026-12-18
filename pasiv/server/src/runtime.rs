@@ -705,38 +705,42 @@ pub fn pause(v: &Vm, yes: bool) -> Result<()> {
     }
     Ok(())
 }
-pub fn snapshot(v: &Vm, dest: &Path, memory: bool) -> Result<()> {
+pub fn clone_storage(src: &Path, dst: &Path) -> Result<()> {
+    clone_file(&src.join("disk"), &dst.join("disk"), 0o600)?;
+    if src.join("tpm-state").try_exists()? {
+        clone_file(&src.join("tpm-state"), &dst.join("tpm-state"), 0o600)?;
+    }
+    Ok(())
+}
+
+pub fn snapshot(v: &Vm, dest: &Path) -> Result<()> {
     verify(v)?;
     let save = v.dir().join("jail/save");
     for p in fs::read_dir(&save)? {
         fs::remove_file(p?.path())?;
     }
-    if v.dir() != dest {
-        clone_file(&v.dir().join("disk"), &dest.join("disk"), 0o600)?;
-    }
+    clone_storage(&v.dir(), dest)?;
     checkpoint!("snapshot.disk");
-    if memory {
-        if v.machine.backend == Backend::Firecracker {
-            api(
-                v,
-                "PUT",
-                "/snapshot/create",
-                json!({"snapshot_type":"Full","sync_snapshot_files":false,"snapshot_path":"/save/vm","mem_file_path":"/save/ram"}),
-            )?;
-        } else {
-            api(
-                v,
-                "PUT",
-                "/api/v1/vm.snapshot",
-                json!({"destination_url":"file:///save"}),
-            )?;
-        }
-        checkpoint!("snapshot.memory");
+    if v.machine.backend == Backend::Firecracker {
+        api(
+            v,
+            "PUT",
+            "/snapshot/create",
+            json!({"snapshot_type":"Full","sync_snapshot_files":false,"snapshot_path":"/save/vm","mem_file_path":"/save/ram"}),
+        )?;
+    } else {
+        api(
+            v,
+            "PUT",
+            "/api/v1/vm.snapshot",
+            json!({"destination_url":"file:///save"}),
+        )?;
     }
+    checkpoint!("snapshot.memory");
     Ok(())
 }
 
-// The VMM has finished writing. Live copies can resume before this step.
+// The VMM has finished writing. Guests can resume before this step.
 pub fn finish_snapshot(v: &Vm, dest: &Path) -> Result<()> {
     let save = v.dir().join("jail/save");
     let state = dest.join("state");
