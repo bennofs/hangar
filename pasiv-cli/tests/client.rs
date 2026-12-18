@@ -27,7 +27,6 @@ fn run(args: &[&str], serve: impl FnOnce(&TcpListener)) -> std::process::Output 
             format!("http://{}", listener.local_addr().unwrap()),
         )
         .env("INLET_TOKEN", "access_test")
-        .env("PASIV_SCOPE", "team")
         .env("PASIV_NAMESPACE", "test")
         .args(args)
         .stdin(Stdio::null())
@@ -113,12 +112,11 @@ fn state(listener: &TcpListener) {
         json!({
             "global":{"cpus":2,"memory_mib":1024},
             "metadata":[
-                {"extension":"pasiv/cli/v1","metadata":"scope","name":"scope/team","spec":{"extension":"pasiv/cli/v1","name":"scope/team","owner":"global","data":{}},"generation":2},
-                {"extension":"pasiv/cli/v1","metadata":"binding","name":"name/team/base","spec":{"extension":"pasiv/cli/v1","name":"name/team/base","owner":{"pod":"old"},"data":{}},"generation":4},
-                {"extension":"pasiv/cli/v1","metadata":"builder","name":"name/default/builder","spec":{"extension":"pasiv/cli/v1","name":"name/default/builder","owner":{"pod":"src"},"data":{}},"generation":1},
-                {"extension":"pasiv/cli/v1","spec":{"extension":"pasiv/cli/v1","owner":{"pod":"old"},"data":{"scope":"team","details":{}}}},
-                {"extension":"pasiv/cli/v1","spec":{"extension":"pasiv/cli/v1","owner":{"pod":"src"},"data":{"scope":"default","details":{"size":32}}}},
-                {"extension":"other","name":"name/team/base","spec":{"extension":"other","name":"name/team/base","owner":"global","data":{}}}
+                {"extension":"pasiv/cli/v1","metadata":"binding","name":"name/base","spec":{"extension":"pasiv/cli/v1","name":"name/base","owner":{"pod":"old"},"data":{}},"generation":4},
+                {"extension":"pasiv/cli/v1","metadata":"builder","name":"name/builder","spec":{"extension":"pasiv/cli/v1","name":"name/builder","owner":{"pod":"src"},"data":{}},"generation":1},
+                {"extension":"pasiv/cli/v1","spec":{"extension":"pasiv/cli/v1","owner":{"pod":"old"},"data":{"details":{}}}},
+                {"extension":"pasiv/cli/v1","spec":{"extension":"pasiv/cli/v1","owner":{"pod":"src"},"data":{"details":{"size":32}}}},
+                {"extension":"other","name":"name/base","spec":{"extension":"other","name":"name/base","owner":"global","data":{}}}
             ],
             "pods":[
                 {"pod":"old","generation":2,"spec":{"frozen":true,"links":[]},"vms":[{}]},
@@ -133,7 +131,7 @@ fn record(l: &TcpListener, details: Value) {
     assert_eq!(
         request(&s),
         json!({"op":"create","kind":"metadata","version":1,
-        "spec":{"extension":"pasiv/cli/v1","owner":{"pod":"new"},"data":{"scope":"team","details":details}}})
+        "spec":{"extension":"pasiv/cli/v1","owner":{"pod":"new"},"data":{"details":details}}})
     );
     reply(&s, json!({"generation":1}));
 }
@@ -141,7 +139,7 @@ fn record(l: &TcpListener, details: Value) {
 #[test]
 fn copy_binds_a_stopped_vm_without_freezing_or_starting_it() {
     for op in ["copy", "cp"] {
-        let output = run(&[op, "default/builder", "vm/clone"], |l| {
+        let output = run(&[op, "builder", "vm/clone"], |l| {
             state(l);
             let s = accept(l);
             assert_eq!(request(&s), json!({"version":1,"op":"copy","pod":"src"}));
@@ -154,7 +152,7 @@ fn copy_binds_a_stopped_vm_without_freezing_or_starting_it() {
             assert_eq!(
                 request(&s),
                 json!({"op":"create","kind":"metadata","version":1,
-                "spec":{"extension":"pasiv/cli/v1","name":"name/team/clone","owner":{"pod":"new"},"data":{}}})
+                "spec":{"extension":"pasiv/cli/v1","name":"name/clone","owner":{"pod":"new"},"data":{}}})
             );
             reply(&s, json!({"generation":1}));
         });
@@ -165,7 +163,7 @@ fn copy_binds_a_stopped_vm_without_freezing_or_starting_it() {
 
 #[test]
 fn freeze_updates_the_existing_pod_in_place() {
-    let output = run(&["freeze", "default/builder"], |l| {
+    let output = run(&["freeze", "builder"], |l| {
         state(l);
         let s = accept(l);
         assert_eq!(
@@ -189,7 +187,7 @@ fn failed_copy_removes_only_the_new_copy() {
         assert_eq!(
             request(&s),
             json!({"op":"create","kind":"metadata","version":1,
-            "spec":{"extension":"pasiv/cli/v1","name":"name/team/other","owner":{"pod":"new"},"data":{}}})
+            "spec":{"extension":"pasiv/cli/v1","name":"name/other","owner":{"pod":"new"},"data":{}}})
         );
         reply(&s, json!({"error":"metadata name already exists"}));
         let s = accept(l);
@@ -206,7 +204,7 @@ fn failed_copy_removes_only_the_new_copy() {
 #[test]
 fn kill_selects_exactly_one_resource_by_id() {
     for (target, key) in [("src", "pod"), ("main", "vm"), ("side", "vm")] {
-        let output = run(&["kill", &format!("default/{target}")], |listener| {
+        let output = run(&["kill", target], |listener| {
             state(listener);
             let socket = accept(listener);
             assert_eq!(
@@ -221,7 +219,7 @@ fn kill_selects_exactly_one_resource_by_id() {
 
 #[test]
 fn run_cold_boots_even_when_a_checkpoint_exists() {
-    let output = run(&["run", "default/builder", "-d"], |l| {
+    let output = run(&["run", "builder", "-d"], |l| {
         state(l);
         let s = accept(l);
         assert_eq!(request(&s), json!({"op":"start","version":1,"pod":"src"}));
@@ -234,7 +232,7 @@ fn run_cold_boots_even_when_a_checkpoint_exists() {
 #[test]
 fn lifecycle_commands_omit_generation() {
     for op in ["start", "stop", "kill", "checkpoint", "discard", "restore"] {
-        let output = run(&[op, "default/builder"], |listener| {
+        let output = run(&[op, "builder"], |listener| {
             state(listener);
             let socket = accept(listener);
             let expected = json!({"op":op,"version":1,"pod":"src"});
@@ -246,23 +244,22 @@ fn lifecycle_commands_omit_generation() {
 }
 
 #[test]
-fn scope_network_uses_its_own_generation() {
-    let output = run(&["network", "scope", "online"], |l| {
-        state(l);
-        let s = accept(l);
-        assert_eq!(
-            request(&s),
-            json!({"op":"update","version":1,"kind":"metadata","id":"scope",
-            "generation":2,"spec":{"extension":"pasiv/cli/v1","name":"scope/team","owner":"global","data":{"online":true}}})
-        );
-        reply(&s, json!({"generation":3}));
-    });
+fn list_includes_all_named_pods_in_the_namespace() {
+    let output = run(&["ls", "--json"], state);
     assert!(output.status.success());
+    let rows: Vec<Value> = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["name"], "base");
+    assert_eq!(rows[1]["name"], "builder");
+    assert!(
+        rows.iter()
+            .all(|r| r.get("scope").is_none() && r.get("public").is_none())
+    );
 }
 
 #[test]
 fn duplex_exec() {
-    let output = run(&["exec", "default/main", "cat"], |l| {
+    let output = run(&["exec", "main", "cat"], |l| {
         state(l);
         let s = accept(l);
         assert_eq!(
@@ -415,14 +412,7 @@ fn blank_vm_gets_an_implicit_pod() {
 #[test]
 fn clone_update_uses_the_destination_pod() {
     let output = run(
-        &[
-            "run",
-            "newvm",
-            "--from",
-            "default/builder",
-            "--online",
-            "-d",
-        ],
+        &["run", "newvm", "--from", "builder", "--online", "-d"],
         |l| {
             state(l);
             let s = accept(l);
@@ -475,7 +465,7 @@ fn export_sidecar_streams_sparse_checkpoint() {
         "tpm-state",
     ];
     let offset = 1u64 << 33;
-    let output = run(&["export", "default/side", dest.to_str().unwrap()], |l| {
+    let output = run(&["export", "side", dest.to_str().unwrap()], |l| {
         state(l);
         let s = accept(l);
         assert_eq!(request(&s), json!({"version":1,"op":"export","vm":"side"}));
@@ -509,21 +499,18 @@ fn export_sidecar_streams_sparse_checkpoint() {
 fn export_disconnect_before_done_removes_staging() {
     let temp = tempfile::tempdir().unwrap();
     let dest = temp.path().join("copy");
-    let output = run(
-        &["export", "default/builder", dest.to_str().unwrap()],
-        |l| {
-            state(l);
-            let s = accept(l);
-            assert_eq!(request(&s), json!({"version":1,"op":"export","vm":"main"}));
-            reply(
-                &s,
-                json!({"type":"begin","vm":{"vm":"main","pod":"src","status":{"checkpoint":false}}}),
-            );
-            reply(&s, json!({"type":"file","path":"disk","size":512}));
-            export_data(&s, 0, vec![255; 512]);
-            reply(&s, json!({"type":"end_file"}));
-        },
-    );
+    let output = run(&["export", "builder", dest.to_str().unwrap()], |l| {
+        state(l);
+        let s = accept(l);
+        assert_eq!(request(&s), json!({"version":1,"op":"export","vm":"main"}));
+        reply(
+            &s,
+            json!({"type":"begin","vm":{"vm":"main","pod":"src","status":{"checkpoint":false}}}),
+        );
+        reply(&s, json!({"type":"file","path":"disk","size":512}));
+        export_data(&s, 0, vec![255; 512]);
+        reply(&s, json!({"type":"end_file"}));
+    });
     assert!(!output.status.success());
     assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
 }

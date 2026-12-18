@@ -3,17 +3,14 @@ use std::collections::BTreeMap;
 
 const KEY: &str = "pasiv/cli/v1";
 
-const SCOPE: &str = "scope/";
 const NAME: &str = "name/";
 
 pub struct Catalog<'a> {
     pub api: &'a Api,
     global: Value,
     pods: Vec<Value>,
-    scopes: BTreeMap<String, Value>,
     records: BTreeMap<String, Value>,
     names: BTreeMap<String, Value>,
-    selected: String,
 }
 
 fn kind(p: &Value) -> &'static str {
@@ -42,14 +39,10 @@ fn validate(name: &str) -> Result<()> {
     Ok(())
 }
 impl<'a> Catalog<'a> {
-    pub fn load(api: &'a Api, selected: String) -> Result<Self> {
+    pub fn load(api: &'a Api) -> Result<Self> {
         let mut state = api.call("get", json!({"kind":"namespace","id":""}))?;
         let global = state["global"].take();
         let pods: Vec<Value> = serde_json::from_value(state["pods"].take())?;
-        let mut scopes = BTreeMap::from([
-            ("default".into(), Value::Null),
-            ("global".into(), Value::Null),
-        ]);
         let mut records = BTreeMap::new();
         let mut names = BTreeMap::new();
         let objects: Vec<Value> = serde_json::from_value(state["metadata"].take())?;
@@ -66,73 +59,37 @@ impl<'a> Catalog<'a> {
             let Some(key) = object["name"].as_str() else {
                 continue;
             };
-            if let Some(scope) = key.strip_prefix(SCOPE) {
-                scopes.insert(scope.into(), object);
-            } else if key.starts_with(NAME) {
+            if key.starts_with(NAME) {
                 let owner = object["spec"]["owner"]["pod"]
                     .as_str()
                     .context("missing CLI name owner")?;
                 names.insert(owner.into(), object);
             }
         }
-        ensure!(scopes.contains_key(&selected), "unknown scope {selected}");
         Ok(Self {
             api,
             global,
             pods,
-            scopes,
             records,
             names,
-            selected,
         })
     }
 
-    fn save_scope(&self, name: &str, online: bool) -> Result<()> {
-        let mut fields = json!({"spec":{"extension":KEY,"name":format!("{SCOPE}{name}"),"owner":"global","data":{"online":online}}});
-        if let Some(object) = self.scopes.get(name).filter(|v| !v.is_null()) {
-            self.api.mutate("update", object, fields)?;
-        } else {
-            fields["kind"] = json!("metadata");
-            self.api.call("create", fields)?;
-        }
-        Ok(())
-    }
-    pub fn scope(&mut self, name: String, join: bool) -> Result<()> {
-        validate(&name)?;
-        ensure!(
-            !matches!(name.as_str(), "vm" | "image" | "scope"),
-            "reserved scope"
-        );
-        if self.scopes.contains_key(&name) {
-            return Ok(());
-        }
-        ensure!(!join, "unknown scope {name}");
-        self.save_scope(&name, false)
-    }
     fn record(&self, p: &Value) -> &Value {
         self.records.get(id(p)).unwrap_or(&Value::Null)
     }
-    fn scope_of(&self, p: &Value) -> &str {
-        self.record(p)["scope"].as_str().unwrap_or("default")
-    }
     fn name(&self, p: &Value) -> Option<&str> {
         let key = self.names.get(id(p))?["name"].as_str()?;
-        key.strip_prefix(NAME)?
-            .strip_prefix(self.scope_of(p))?
-            .strip_prefix('/')
+        key.strip_prefix(NAME)
     }
     fn resolve(&self, target: &str) -> Result<Option<(&Value, Option<&Value>)>> {
-        let parts: Vec<_> = target.split('/').collect();
-        let (scope, k, name) = match parts.as_slice() {
-            [name] => (&*self.selected, None, *name),
-            [k @ ("vm" | "image"), name] => (&*self.selected, Some(*k), *name),
-            [scope, name] => (*scope, None, *name),
-            [scope, k @ ("vm" | "image"), name] => (*scope, Some(*k), *name),
+        let (k, name) = match target.split_once('/') {
+            None => (None, target),
+            Some((k @ ("vm" | "image"), name)) if !name.contains('/') => (Some(k), name),
             _ => bail!("invalid target {target}"),
         };
-        ensure!(self.scopes.contains_key(scope), "unknown scope {scope}");
         for p in &self.pods {
-            if self.scope_of(p) != scope || k.is_some_and(|k| kind(p) != k) {
+            if k.is_some_and(|k| kind(p) != k) {
                 continue;
             }
             if id(p) == name || self.name(p) == Some(name) {
@@ -183,7 +140,6 @@ impl<'a> Catalog<'a> {
         v["frozen"] = p["spec"]["frozen"].clone();
         v["kind"] = json!(kind(p));
         v["name"] = json!(self.name(p));
-        v["scope"] = json!(self.scope_of(p));
         v["state"] = if image {
             json!("frozen")
         } else {
@@ -200,7 +156,6 @@ impl<'a> Catalog<'a> {
         v["exit"] = status["exit"].clone();
         v["checkpoint"] = p["status"]["checkpoint"].clone();
         if image {
-            v["public"] = json!(self.scope_of(p) == "global");
             v["restore"] = cfg.clone();
             v["restore"]["command"] = cfg["args"].clone();
             v["restore"]["online"] = cfg["uplink"].clone();
@@ -226,30 +181,15 @@ impl<'a> Catalog<'a> {
         print_json(info)
     }
     pub fn list(&self, filter: Option<String>, json: bool) -> Result<()> {
-        let mut rows = vec![];
-        let scope = match filter.as_deref() {
-            Some("vm" | "image" | "scope") | None => &self.selected,
-            Some(s) => s.strip_prefix("scope/").unwrap_or(s),
-        };
-        ensure!(self.scopes.contains_key(scope), "unknown scope {scope}");
-        for (name, object) in &self.scopes {
-            let online = object["spec"]["data"]["online"] == true;
-            rows.push(
-                json!({"kind":"scope","name":name,"selected":*name==self.selected,"online":online}),
-            );
-        }
-        rows.extend(
-            self.pods
-                .iter()
-                .filter(|p| self.scope_of(p) == scope)
-                .map(|p| self.describe(p)),
-        );
-        list(rows, filter, json)
+        let rows = self
+            .pods
+            .iter()
+            .filter(|p| filter.as_deref().is_none_or(|k| kind(p) == k))
+            .map(|p| self.describe(p))
+            .collect();
+        list(rows, json)
     }
-    pub fn destination(&mut self, name: &str, public: bool) -> Result<String> {
-        if public {
-            self.selected = "global".into()
-        }
+    pub fn destination(&self, name: &str) -> Result<String> {
         let name = name.strip_prefix("image/").unwrap_or(name);
         validate(name)?;
         if let Some(p) = self.lookup(name)? {
@@ -262,7 +202,7 @@ impl<'a> Catalog<'a> {
         // Keep details on the pod when a replacement takes over its name.
         self.api.call(
             "create",
-            json!({"kind":"metadata","spec":{"extension":KEY,"owner":owner,"data":{"scope":self.selected,"details":details}}}),
+            json!({"kind":"metadata","spec":{"extension":KEY,"owner":owner,"data":{"details":details}}}),
         )?;
         if let Some(old) = self.lookup(name)? {
             let binding = &self.names[id(old)];
@@ -272,7 +212,7 @@ impl<'a> Catalog<'a> {
         } else {
             self.api.call(
                 "create",
-                json!({"kind":"metadata","spec":{"extension":KEY,"owner":owner,"data":{},"name":format!("{NAME}{}/{name}", self.selected)}}),
+                json!({"kind":"metadata","spec":{"extension":KEY,"owner":owner,"data":{},"name":format!("{NAME}{name}")}}),
             )?;
         }
         Ok(())
@@ -308,19 +248,13 @@ impl<'a> Catalog<'a> {
     pub fn copy(&self, from: String, name: String) -> Result<()> {
         let name = name.strip_prefix("vm/").unwrap_or(&name);
         validate(name)?;
-        ensure!(self.selected != "global", "global only contains images");
         ensure!(self.lookup(name)?.is_none(), "{name} already exists");
         let p = self.api.mutate("copy", self.find(&from)?, json!({}))?;
         self.finish_publication(&p, self.bind_name(&p, name, json!({})))?;
         println!("{}", id(&p));
         Ok(())
     }
-    pub fn network(&mut self, target: String, online: bool) -> Result<()> {
-        if target == "scope" || target.starts_with("scope/") {
-            let name = target.strip_prefix("scope/").unwrap_or(&self.selected);
-            ensure!(self.scopes.contains_key(name), "unknown scope");
-            return self.save_scope(name, online);
-        }
+    pub fn network(&self, target: String, online: bool) -> Result<()> {
         let (p, vm) = self.find_vm(&target)?;
         ensure!(kind(p) == "vm", "expected VM");
         let mut config = vm["spec"].clone();
@@ -328,7 +262,7 @@ impl<'a> Catalog<'a> {
         self.api.mutate("update", vm, json!({"spec":config}))?;
         Ok(())
     }
-    pub fn run(&mut self, r: Run) -> Result<()> {
+    pub fn run(&self, r: Run) -> Result<()> {
         let name = r.name.strip_prefix("vm/").unwrap_or(&r.name);
         let existing = self.lookup(name)?;
         let new = existing.is_none();
@@ -343,7 +277,6 @@ impl<'a> Catalog<'a> {
         } else {
             validate(name)?;
             ensure!(!r.no_create, "VM not found");
-            ensure!(self.selected != "global", "global only contains images");
             if r.blank {
                 None
             } else if let Some(ref from) = r.from {
@@ -351,7 +284,6 @@ impl<'a> Catalog<'a> {
             } else {
                 Some(
                     self.lookup("image/default")?
-                        .or(self.lookup("global/image/default")?)
                         .context("no default image, use --from or --initrd --blank")?,
                 )
             }
@@ -414,7 +346,7 @@ impl<'a> Catalog<'a> {
         {
             cfg["tty"] = json!(tty);
         }
-        if r.online || (new && self.scopes[&self.selected]["spec"]["data"]["online"] == true) {
+        if r.online {
             cfg["uplink"] = json!(true);
         }
         let foreground = managed && !r.detach;
@@ -451,21 +383,10 @@ impl<'a> Catalog<'a> {
         }
     }
 }
-fn list(mut rows: Vec<Value>, filter: Option<String>, json: bool) -> Result<()> {
-    match filter.as_deref() {
-        Some(kind @ ("vm" | "image" | "scope")) => rows.retain(|r| r["kind"] == kind),
-        Some(_) => rows.retain(|r| r["kind"] != "scope"),
-        None => {}
-    }
+fn list(mut rows: Vec<Value>, json: bool) -> Result<()> {
     fn sort_key(row: &Value) -> (u8, &str, &str) {
-        let rank = match row["kind"].as_str() {
-            Some("scope") => 0,
-            Some("image") => 1,
-            Some("vm") => 2,
-            _ => 3,
-        };
         (
-            rank,
+            u8::from(row["kind"] == "vm"),
             row["name"].as_str().unwrap_or_default(),
             row["id"].as_str().unwrap_or_default(),
         )

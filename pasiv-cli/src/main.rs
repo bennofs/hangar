@@ -28,8 +28,6 @@ struct Cli {
     inlet_url: String,
     #[arg(long, env = "PASIV_NAMESPACE", default_value = "default")]
     namespace: String,
-    #[arg(long, env = "PASIV_SCOPE", default_value = "default")]
-    scope: String,
     #[command(subcommand)]
     op: Op,
 }
@@ -53,16 +51,9 @@ enum Op {
     Import(import::Import),
     /// Export a stopped VM or frozen image as a sparse disk or state directory
     Export { vm: String, path: PathBuf },
-    /// Create a scope within the selected namespace
-    Scope {
-        name: String,
-        /// Fail if the scope does not exist
-        #[arg(long)]
-        join: bool,
-    },
-    /// List VMs, images and scopes
+    /// List VMs and images
     Ls {
-        #[arg(value_name = "vm|image|scope|SCOPE")]
+        #[arg(value_parser = ["vm", "image"])]
         filter: Option<String>,
         #[arg(long)]
         json: bool,
@@ -98,7 +89,7 @@ enum Op {
     Metrics { vm: Option<String> },
     /// Print the recent serial log
     Serial { vm: String },
-    /// Set direct networking on a stopped VM or scope
+    /// Set direct networking on a stopped VM
     Network {
         vm: String,
         #[arg(value_parser=["online","offline"])]
@@ -278,7 +269,6 @@ fn main() -> Result<()> {
     let Cli {
         inlet_url,
         namespace,
-        scope,
         op,
     } = Cli::parse();
     let mut inlet = inlet::Client::new(&inlet_url)?;
@@ -295,15 +285,14 @@ fn main() -> Result<()> {
     if matches!(op, Op::Metrics { vm: None }) {
         return print_json(api.call("metrics", json!({}))?);
     }
-    let mut c = Catalog::load(&api, scope)?;
+    let c = Catalog::load(&api)?;
     match op {
-        Op::Scope { name, join } => c.scope(name, join),
         Op::Ls { filter, json } => c.list(filter, json),
         Op::Inspect { vm } => c.inspect(&vm),
         Op::Run(run) => c.run(run),
         Op::Cp { source, dest } => c.copy(source, dest),
         Op::Freeze { pod } => c.freeze(&pod),
-        Op::Import(args) => args.run(&mut c),
+        Op::Import(args) => args.run(&c),
         Op::Export { vm, path } => export::export(&c, &vm, &path),
         Op::Attach { vm } => api.process(c.find_vm(&vm)?, None, false),
         Op::Exec { vm, tty, command } => api.process(c.find_vm(&vm)?, Some(command), tty),

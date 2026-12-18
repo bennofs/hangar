@@ -52,9 +52,6 @@ pub struct Import {
     /// Use local Skopeo to pull a registry image
     #[arg(long)]
     client_pull: bool,
-    /// Publish in the global scope
-    #[arg(long)]
-    public: bool,
     /// Verify the SHA-256 digest before publishing
     #[arg(long)]
     digest: Option<String>,
@@ -170,17 +167,16 @@ impl Source {
 }
 
 impl Import {
-    pub fn run(self, c: &mut Catalog) -> Result<()> {
+    pub fn run(self, c: &Catalog) -> Result<()> {
         let Self {
             name,
             source,
             fs,
             raw,
             client_pull,
-            public,
             digest,
         } = self;
-        let name = c.destination(&name, public)?;
+        let name = c.destination(&name)?;
         let source = Source::resolve(source, raw, client_pull)?;
         let raw = matches!(source, Source::Raw(..) | Source::Https(_));
         let online = matches!(source, Source::Https(_) | Source::Registry(_));

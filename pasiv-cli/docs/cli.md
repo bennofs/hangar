@@ -103,8 +103,8 @@ VM IDs under `vms[].vm`, or `inspect VM_ID` for one VM.
 `kill NAME` and `kill POD_ID` power off the entire pod. `kill VM_ID` restarts
 only that VM. Other pod lifecycle commands take a name or pod ID.
 
-`run` starts a stopped VM, or creates one from `--from`, the selected scope's
-`default` image, or `global/default`, in that order. Use `--no-create` to
+`run` starts a stopped VM. For a new VM, it uses the source supplied with
+`--from` or the namespace’s `default` image. Use `--no-create` to
 require an existing VM. Use `--initrd --blank` for a new empty disk.
 Boot modes are `--initrd`, `--linux` (container), `--systemd`, `--uefi`
 and `--windows`. The two firmware modes require Cloud Hypervisor.
@@ -156,25 +156,19 @@ the current disk, running workload and other copies alone. Discard before
 changing VM settings, including changes made by `run`. To customize a copy
 of a checkpointed VM, use `copy`, then `discard` on the copy, then `run`.
 
-## Images and scopes
+## Images
 
 ```sh
-pasiv scope team
 pasiv import base docker://docker.io/library/busybox:latest
-pasiv --scope team run builder -f default/image/base -t -- /bin/sh
-pasiv ls team
-pasiv --scope team ls vm --json
+pasiv run builder -f base -t -- /bin/sh
+pasiv ls
+pasiv ls vm --json
 pasiv import system ./root.raw --raw
 pasiv export system ./copy.raw
 ```
 
-Scopes group names within a server namespace. Select one with `--scope` or
-`PASIV_SCOPE`. Names default to the `default` scope. The CLI uses the
-`pasiv/cli/v1` extension for name bindings (`name/<scope>/<name>`) and
-scope settings (`scope/<scope>`). VMs and images share names within a scope.
-Deleting a pod releases its name. An unnamed metadata object owned by the
-pod stores its scope and image details independently of the name binding.
-Pods without such a record appear in the default scope.
+VMs and images share names within a namespace. The CLI stores name bindings
+as `name/<name>` under the `pasiv/cli/v1` metadata extension.
 
 `freeze NAME` freezes a stopped pod in place, keeping its name, ID, disk
 and any existing checkpoint. To keep the source writable, run
@@ -205,8 +199,7 @@ state or a checkpoint, the result is a private directory containing `disk`,
 
 VMs use host CPU, memory and disk capacity. Each VM has one disk.
 
-Networking defaults to isolated. Use `run --online`, `network NAME online`
-or `network scope online` to enable an uplink. Use `offline` to disable it.
+Networking defaults to isolated. Use `run --online` or `network NAME online` to enable an uplink. Use `offline` to disable it.
 Changing a VM's uplink requires a stopped VM without a checkpoint.
 
 ## Testing
