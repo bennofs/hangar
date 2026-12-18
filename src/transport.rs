@@ -89,15 +89,15 @@ async fn pasiv(
 
 #[derive(Clone)]
 struct Operation {
-    socket: Arc<Path>,
+    app: crate::App,
     // Shared across the entire delegation tree, including sequential calls.
     remaining: Arc<AtomicUsize>,
 }
 
 impl Operation {
-    fn new(socket: &Path) -> Self {
+    fn new(app: crate::App) -> Self {
         Self {
-            socket: socket.into(),
+            app,
             remaining: Arc::new(AtomicUsize::new(128)),
         }
     }
@@ -131,7 +131,7 @@ impl Operation {
         children.spawn(async move {
             let result = match parent {
                 Some(parent) => op.run(parent, receiver, tx.clone(), id).await,
-                None => pasiv(&op.socket, receiver, tx.clone(), id).await,
+                None => pasiv(&op.app.config.pasiv, receiver, tx.clone(), id).await,
             };
             let end = if result.is_ok() {
                 Response::End
@@ -174,6 +174,10 @@ impl Operation {
                     }
                     else => return Ok(()),
                 };
+                self.app
+                    .ensure_current(&node)
+                    .await
+                    .map_err(|_| anyhow::anyhow!("identity unavailable"))?;
                 for action in connection.invoke(&node.env, event).await? {
                     match action {
                         Action::End => return Ok(()),
@@ -204,13 +208,13 @@ impl Operation {
     }
 }
 
-pub async fn single(socket: &Path, node: Arc<Instance>, bytes: Vec<u8>) -> Result<Vec<u8>> {
+pub async fn single(app: crate::App, node: Arc<Instance>, bytes: Vec<u8>) -> Result<Vec<u8>> {
     check(&bytes)?;
     let (tx, requests) = mpsc::channel(1);
     tx.send(bytes).await?;
     drop(tx);
     let (replies, mut rx) = mpsc::channel(1);
-    let run = Operation::new(socket).run(node, requests, replies, 0);
+    let run = Operation::new(app).run(node, requests, replies, 0);
     let response = tokio::select! {
         result = run => { result?; rx.recv().await }
         item = rx.recv() => item,
@@ -223,7 +227,7 @@ pub async fn single(socket: &Path, node: Arc<Instance>, bytes: Vec<u8>) -> Resul
 
 pub async fn tunnel(
     client: impl AsyncRead + AsyncWrite + Unpin,
-    socket: &Path,
+    app: crate::App,
     node: Arc<Instance>,
 ) -> Result<()> {
     let (mut reader, mut writer) = tokio::io::split(client);
@@ -246,7 +250,7 @@ pub async fn tunnel(
         }
         anyhow::Ok(())
     };
-    let run = Operation::new(socket).run(node, requests, replies, 0);
+    let run = Operation::new(app).run(node, requests, replies, 0);
     let drive = async {
         tokio::pin!(run);
         tokio::select! {

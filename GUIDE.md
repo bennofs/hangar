@@ -23,10 +23,12 @@ The last test needs KVM and the example modules. It starts a local OAuth
 provider and a Pasiv socket fixture. It never contacts a live Pasiv daemon.
 
 Create a private JSON file, e.g. `siev.json`, with mode 0600. Paths are
-relative to the working directory. Register the exact callback URI with
-an OAuth provider supporting authorization code, S256 PKCE, client credentials
-in the token request body and a UserInfo endpoint returning a stable string
-`sub`. Keep the provider fixed for a given namespace mapping.
+relative to the working directory. Configure Siev as the OAuth client
+backend for a single provider. Register the external client's callback URI,
+require S256 PKCE, and allow Siev to use HTTP Basic client authentication
+at the token and introspection endpoints. Request the provider's offline
+access scope and configure introspection to return a stable, case-sensitive
+`sub` and any required claims such as `groups`.
 
 ```json
 {
@@ -34,34 +36,78 @@ in the token request body and a UserInfo endpoint returning a stable string
   "pasiv": "/run/pasiv.sock",
   "authlet": "target/wasm32-unknown-unknown/release/examples/namespace.wasm",
   "session_size": 1048576,
-  "ttl_seconds": 3600,
+  "database": "/var/lib/siev/grants.sqlite",
+  "key_file": "/etc/siev/identity.key",
+  "claims_ttl_seconds": 60,
+  "access_ttl_seconds": 300,
+  "refresh_ttl_seconds": 2592000,
   "max_instances": 16,
   "oauth": {
-    "authorize_url": "https://id.example/authorize",
     "token_url": "https://id.example/token",
-    "userinfo_url": "https://id.example/userinfo",
-    "redirect_uri": "https://siev.example/callback",
+    "introspection_url": "https://id.example/introspect",
+    "redirect_uri": "https://client.example/callback",
     "client_id": "replace-me",
     "client_secret": "replace-me",
-    "scope": "openid"
+    "audience": "siev"
   }
 }
 ```
 
+Generate the key **once** in a private directory. Use a separate private
+directory for SQLite. Both files must be owned by the service account
+and inaccessible to other users.
+
+```sh
+(umask 077; set -C; openssl rand 32 > /etc/siev/identity.key)
+```
+
+Back up the key separately. Siev encrypts provider credentials and cached
+claims with AES-256-GCM using the subject as associated data. It stores
+SHA-256 digests of Siev credentials. Subjects, policy links and Wasm are
+visible in the database. Protect database integrity and allow only one
+server per file. Keep the provider, client ID and audience fixed for a
+database. When configured, `audience` must match an introspected audience.
+
 Run `target/debug/siev serve siev.json`. The listener speaks HTTP. For remote
 use put it behind HTTPS and forward HTTP/1.1 Upgrade and Connection headers.
-Keep bearer tokens, callback query strings and response bodies out of logs.
+Keep authorization headers, codes, PKCE verifiers and bodies out of logs.
 Limit connections and upload rates at the proxy. The in-process compiler
 handles untrusted bytecode before execution in Hyperlight. Set process
 resource limits appropriate for the instance count and workload.
 
-Open `https://siev.example/login` in a browser. After sign-in, copy the returned
-`token` into `SIEV_TOKEN` in a private shell. The configured root authlet gets the provider subject
-in the environment supplied with each event. The namespace example grants
-every signed-in user all Pasiv operations within `user-<sub>`. Reserve this
-prefix for the provider. The proxy example as a root grants full socket access.
+## Authenticate and renew
+
+The external client starts the authorization code flow using Siev's client ID,
+the registered redirect URI, state and an S256 challenge. It handles the
+redirect and verifies state. Siev has no interactive login or callback route.
+
+| Request | Input | Result |
+| --- | --- | --- |
+| `POST /session` | JSON `{"code":"…","code_verifier":"…"}` | Siev token pair |
+| `POST /refresh` | Current Siev refresh token as Bearer | Replacement pair |
+| `DELETE /session` | Current Siev access or refresh token as Bearer | 204, invalidates the pair |
+| `DELETE /authlets` | Delegated token as Bearer | 204, revokes that token |
+
+A pair is JSON `{"access_token":"…","refresh_token":"…","expires_in":300}`.
+The lifetime in seconds applies to the access token. Use the access token
+or a delegated token as `Authorization: Bearer …` for operations. Only Siev
+exchanges codes, receives provider credentials and rotates the provider
+refresh token. The external client handles only Siev tokens.
+
+Serialize client refreshes and replace both tokens together. Each rotation
+starts a new refresh lifetime and invalidates the previous access token,
+including its streams. Replaying a spent refresh token revokes the entire
+client session. After losing a refresh response, sign in again. Other
+client sessions and delegated tokens have independent lifetimes.
+
+The root authlet gets the provider subject in the environment supplied with
+each event. The namespace example grants every signed-in user all Pasiv
+operations within `user-<sub>`. Reserve this prefix for the provider. The
+proxy example as a root grants full socket access.
 
 ## Use a token
+
+Set `SIEV_TOKEN` to a Siev access or delegated token in a private shell.
 
 ```sh
 export SIEV_URL=https://siev.example
@@ -95,11 +141,17 @@ printf '\366' | curl -fsS -H "Authorization: Bearer $child" \
   --data-binary @- "$SIEV_URL/call" | od -tx1
 ```
 
-The JSON result contains `token` and `expires_in`. The child expires with
-the earliest upstream. Slot numbers start at zero. Only a configured root
-can reach Pasiv directly, through slot zero. Every other slot routes through
-the corresponding upstream policy. Tokens disappear on restart. At capacity,
-issuance returns 503 until a slot expires.
+The JSON result contains `token`. A delegation survives restart, client
+logout, access-token expiry and revocation of its upstream tokens. It
+keeps the original ordered policy chain. Slot numbers start at zero.
+Only the configured root can reach Pasiv directly, through slot zero.
+Changing the configured root policy affects all grants on restart.
+
+Revocation closes operations using that token. Revoke each descendant
+separately to remove its access. Siev reclaims a policy once no live
+grant needs it. At `max_instances` stored policies, issuance returns 503.
+Siev recompiles the original Wasm on startup. Connections and their
+session memory are transient.
 
 ## Write a policy
 
@@ -128,13 +180,25 @@ each event. `session.env()` returns an owned copy for the current invocation.
 You can modify that copy locally. Call it again after an await to see any
 updates from the host. A saved copy retains the values it had when read.
 
-The environment contains a user only
-when every root has the same case-sensitive subject. `user.sub` gives direct
-access to the subject. Decode `user.claims` with `siev_authlet::from_slice`
-to read the entire CBOR UserInfo map, including `sub`. This is a snapshot
-from login. When profiles for the same subject differ, the first upstream's
-snapshot wins. Delegated authlets can read every claim, so request only
-scopes whose claims may be shared with token holders.
+The environment contains a user only when all roots have the same
+subject. Read `user.sub` directly or decode `user.claims` with
+`siev_authlet::from_slice` to access the CBOR introspection response.
+All grants for a subject use the latest verified identity record. A
+subsequent login for that subject replaces its provider grant. Authlets
+can read all claims, so expose only claims suitable for token holders.
+
+Siev checks each underlying identity on demand, including on stream events.
+After the claims TTL or the provider access token's expiry, whichever comes
+first, Siev refreshes the provider grant and introspects the new access token.
+Concurrent requests for one subject share the refresh. Group freshness
+depends on provider behavior and claim mappings. A policy requiring group
+membership should deny missing or malformed groups and check the current
+environment before each privileged action.
+
+Siev denies access while fresh claims are unavailable. A transient failure
+can be retried. After a permanent failure such as `invalid_grant` or a
+subject mismatch, client sessions are invalidated and delegated grants
+remain blocked until a new login for that subject.
 
 Unknown CBOR environment fields are ignored. The SDK owns queued payloads so they can cross an await. Use
 `open` to start multiple requests, `response(id)` to read a specific stream,
@@ -167,5 +231,5 @@ to 16 MiB and session state to 12 MiB. The environment and event together
 can occupy up to 5 MiB, as can the encoded action batch.
 Each invocation has two seconds and can return up to 128 actions. Each
 connection can open 128 upstream connections across the delegation tree.
-The first stream item and single calls have a 30-second timeout. Streams
-end at token expiry.
+The first stream item and single calls have a 30-second timeout. Access-token streams
+end at expiry. Revocation closes streams using the revoked credential.

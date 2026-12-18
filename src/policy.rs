@@ -31,21 +31,62 @@ pub fn compile(wasm: &[u8]) -> Result<Module> {
 
 pub const MAX_SESSION: usize = 12 << 20;
 
-#[derive(Serialize, Clone, Debug, PartialEq)]
 pub struct User {
     pub sub: String,
-    pub claims: serde_bytes::ByteBuf,
+    pub refresh: Mutex<()>,
+    claims: std::sync::RwLock<Option<crate::oauth::Claims>>,
 }
 
-#[derive(Serialize, Default)]
+impl User {
+    pub fn new(sub: String) -> Self {
+        Self {
+            sub,
+            refresh: Mutex::new(()),
+            claims: Default::default(),
+        }
+    }
+
+    pub fn update(&self, claims: Option<crate::oauth::Claims>) {
+        *self.claims.write().unwrap() = claims;
+    }
+
+    pub fn fresh(&self) -> bool {
+        self.claims
+            .read()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|c| c.until > crate::oauth::now())
+    }
+}
+
+impl Serialize for User {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct View<'a> {
+            sub: &'a str,
+            claims: &'a serde_bytes::ByteBuf,
+        }
+        let current = self.claims.read().unwrap();
+        let claims = current
+            .as_ref()
+            .filter(|c| c.until > crate::oauth::now())
+            .ok_or_else(|| serde::ser::Error::custom("claims unavailable"))?;
+        View {
+            sub: &self.sub,
+            claims: &claims.data,
+        }
+        .serialize(serializer)
+    }
+}
+
+#[derive(Serialize, Clone, Default)]
 pub struct Env {
-    pub user: Option<User>,
+    pub user: Option<Arc<User>>,
 }
 
 impl Env {
     pub fn delegated<'a>(mut parents: impl Iterator<Item = &'a Self>) -> Self {
-        // Siev has one configured provider. Claims can change between logins,
-        // so compare subjects only and keep the first upstream's snapshot.
+        // Every root for a subject points to the same live claims record.
         let user = parents
             .next()
             .and_then(|env| env.user.as_ref())
@@ -67,6 +108,7 @@ pub struct Instance {
     sandbox: Arc<Mutex<Sandbox>>,
     pub upstreams: Vec<Arc<Instance>>,
     pub env: Env,
+    pub subjects: Vec<Arc<User>>,
     size: usize,
 }
 
@@ -118,12 +160,32 @@ impl Instance {
             anyhow::Ok(Sandbox { guest, baseline })
         })
         .await??;
+        let mut subjects = Vec::new();
+        for user in upstreams.iter().flat_map(|p| &p.subjects) {
+            if !subjects.iter().any(|u| Arc::ptr_eq(u, user)) {
+                subjects.push(user.clone());
+            }
+        }
         Ok(Arc::new(Self {
+            subjects,
             sandbox: Arc::new(Mutex::new(sandbox)),
             upstreams,
             env,
             size,
         }))
+    }
+
+    // A snapshot contains no identity or session data. All roots can
+    // share the configured sandbox while passing separate environments.
+    pub fn bind_root(&self, env: Env) -> Arc<Self> {
+        assert!(self.upstreams.is_empty());
+        Arc::new(Self {
+            sandbox: self.sandbox.clone(),
+            upstreams: vec![],
+            subjects: env.user.iter().cloned().collect(),
+            env,
+            size: self.size,
+        })
     }
 
     pub fn connect(self: &Arc<Self>) -> Connection {

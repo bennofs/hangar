@@ -1,25 +1,19 @@
-use super::{App, Env, Http, Status, digest, secret};
+use super::{Http, Status};
 use anyhow::{Result, ensure};
-use axum::{
-    extract::{Query, State},
-    http::{HeaderMap, header},
-    response::{IntoResponse, Redirect},
-};
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
-use std::time::{Duration, Instant};
+use serde_json::Value;
+use std::time::{SystemTime, UNIX_EPOCH};
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
-    authorize_url: String,
-    token_url: String,
-    userinfo_url: String,
-    redirect_uri: String,
-    client_id: String,
+    pub token_url: String,
+    pub introspection_url: String,
+    pub client_id: String,
     client_secret: String,
-    scope: String,
+    redirect_uri: String,
+    pub audience: Option<String>,
 }
 
 pub fn validate_url(value: &str) -> Result<()> {
@@ -33,170 +27,215 @@ pub fn validate_url(value: &str) -> Result<()> {
     Ok(())
 }
 
+pub fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Code {
+    code: String,
+    code_verifier: String,
+}
+
+#[derive(Deserialize)]
+pub struct Tokens {
+    pub access_token: String,
+    #[serde(default)]
+    pub refresh_token: Option<String>,
+    token_type: String,
+    pub expires_in: Option<u64>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Claims {
+    pub data: serde_bytes::ByteBuf,
+    pub until: u64,
+}
+
+// A successful provider rotation is durable before introspection. If that
+// second request fails transiently, retry with the pending access token.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Credentials {
+    pub refresh: String,
+    pub pending: Option<Pending>,
+    pub claims: Option<Claims>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Pending {
+    pub access: String,
+    pub expires: Option<u64>,
+}
+
+impl Pending {
+    pub fn new(access: String, expires_in: Option<u64>) -> Self {
+        Self {
+            access,
+            expires: expires_in.map(|t| now().saturating_add(t)),
+        }
+    }
+}
+
 impl Config {
     pub fn validate(&self) -> Result<()> {
-        for url in [
-            &self.authorize_url,
-            &self.token_url,
-            &self.userinfo_url,
-            &self.redirect_uri,
-        ] {
-            validate_url(url)?;
-        }
+        validate_url(&self.introspection_url)?;
+        validate_url(&self.token_url)?;
+        Url::parse(&self.redirect_uri)?;
+        ensure!(!self.client_id.is_empty() && !self.client_secret.is_empty());
+        ensure!(self.audience.as_ref().is_none_or(|a| !a.is_empty()));
         Ok(())
     }
 
-    fn cookie(&self) -> (&'static str, &'static str) {
-        if self.redirect_uri.starts_with("https://") {
-            ("__Host-siev", "; Secure")
-        } else {
-            ("siev", "")
+    async fn exchange(&self, client: &reqwest::Client, fields: &[(&str, &str)]) -> Http<Tokens> {
+        let response = client
+            .post(&self.token_url)
+            .basic_auth(&self.client_id, Some(&self.client_secret))
+            .form(fields)
+            .send()
+            .await
+            .map_err(|_| Status::BAD_GATEWAY)?;
+        if !response.status().is_success() {
+            let code = response.status();
+            let error = response.json::<Value>().await.unwrap_or_default();
+            return Err(
+                if code.is_client_error() && error["error"] == "invalid_grant" {
+                    Status::UNAUTHORIZED
+                } else {
+                    Status::BAD_GATEWAY
+                },
+            );
         }
+        let tokens: Tokens = response.json().await.map_err(|_| Status::BAD_GATEWAY)?;
+        if !tokens.token_type.eq_ignore_ascii_case("bearer")
+            || tokens.access_token.is_empty()
+            || tokens.refresh_token.as_ref().is_some_and(String::is_empty)
+        {
+            return Err(Status::BAD_GATEWAY);
+        }
+        Ok(tokens)
     }
-}
 
-pub struct Login {
-    browser: String,
-    pub(crate) verifier: String,
-    expires: Instant,
-}
-
-pub async fn login(State(app): State<App>) -> Http<impl IntoResponse> {
-    let config = &app.config.oauth;
-    let state = secret();
-    let browser = secret();
-    let verifier = secret();
-    let mut url = Url::parse(&config.authorize_url).unwrap();
-    url.query_pairs_mut().extend_pairs([
-        ("response_type", "code"),
-        ("client_id", &config.client_id),
-        ("scope", &config.scope),
-        ("redirect_uri", &config.redirect_uri),
-        ("state", &state),
-        ("code_challenge_method", "S256"),
-        ("code_challenge", &URL_SAFE_NO_PAD.encode(digest(&verifier))),
-    ]);
-    let mut pending = app.pending.lock().unwrap();
-    pending.retain(|_, login| login.expires > Instant::now());
-    if pending.len() >= 1024 {
-        return Err(Status::TOO_MANY_REQUESTS);
+    pub async fn login(
+        &self,
+        client: &reqwest::Client,
+        code: Code,
+        ttl: u32,
+    ) -> Http<(String, Credentials)> {
+        if code.code.is_empty()
+            || !(43..=128).contains(&code.code_verifier.len())
+            || !code
+                .code_verifier
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"-._~".contains(&c))
+        {
+            return Err(Status::BAD_REQUEST);
+        }
+        let tokens = self
+            .exchange(
+                client,
+                &[
+                    ("grant_type", "authorization_code"),
+                    ("code", &code.code),
+                    ("code_verifier", &code.code_verifier),
+                    ("redirect_uri", &self.redirect_uri),
+                ],
+            )
+            .await?;
+        let refresh = tokens.refresh_token.ok_or(Status::UNAUTHORIZED)?;
+        let access = Pending::new(tokens.access_token, tokens.expires_in);
+        let (sub, claims) = self.introspect(client, &access, ttl).await?;
+        Ok((
+            sub,
+            Credentials {
+                refresh,
+                pending: None,
+                claims: Some(claims),
+            },
+        ))
     }
-    pending.insert(
-        state,
-        Login {
-            browser: browser.clone(),
-            verifier,
-            expires: Instant::now() + Duration::from_secs(300),
-        },
-    );
-    let (name, secure) = config.cookie();
-    Ok((
-        [(
-            header::SET_COOKIE,
-            format!("{name}={browser}; Path=/; HttpOnly; SameSite=Lax; Max-Age=300{secure}"),
-        )],
-        Redirect::to(url.as_str()),
-    ))
-}
 
-#[derive(Deserialize)]
-pub struct Callback {
-    state: String,
-    code: String,
-}
-#[derive(Deserialize)]
-struct Access {
-    access_token: String,
-}
+    pub async fn refresh(&self, client: &reqwest::Client, refresh: &str) -> Http<Tokens> {
+        self.exchange(
+            client,
+            &[("grant_type", "refresh_token"), ("refresh_token", refresh)],
+        )
+        .await
+    }
 
-#[derive(Deserialize, Serialize)]
-pub struct UserInfo {
-    sub: String,
-    #[serde(flatten)]
-    claims: serde_json::Map<String, serde_json::Value>,
-}
-
-impl UserInfo {
-    pub fn into_env(self) -> Http<Env> {
-        if self.sub.trim().is_empty() || self.sub.len() > 1024 {
+    pub async fn introspect(
+        &self,
+        client: &reqwest::Client,
+        token: &Pending,
+        ttl: u32,
+    ) -> Http<(String, Claims)> {
+        let response = client
+            .post(&self.introspection_url)
+            .basic_auth(&self.client_id, Some(&self.client_secret))
+            .form(&[
+                ("token", token.access.as_str()),
+                ("token_type_hint", "access_token"),
+            ])
+            .send()
+            .await
+            .map_err(|_| Status::BAD_GATEWAY)?;
+        if !response.status().is_success() {
+            return Err(Status::BAD_GATEWAY);
+        }
+        let mut claims: Value = response.json().await.map_err(|_| Status::BAD_GATEWAY)?;
+        // A provider extension must never expose credentials to the guest.
+        let fields = claims.as_object_mut().ok_or(Status::BAD_GATEWAY)?;
+        for name in ["access_token", "refresh_token", "id_token", "token"] {
+            fields.remove(name);
+        }
+        if claims["active"] != true
+            || claims
+                .get("client_id")
+                .is_some_and(|id| id != &self.client_id)
+            || self.audience.as_ref().is_some_and(|aud| {
+                claims["aud"] != *aud
+                    && !claims["aud"]
+                        .as_array()
+                        .is_some_and(|list| list.iter().any(|a| a == aud))
+            })
+            || claims
+                .get("nbf")
+                .is_some_and(|v| v.as_u64().is_none_or(|t| t > now()))
+        {
             return Err(Status::UNAUTHORIZED);
         }
-        let userinfo = serde_cbor::to_vec(&self).map_err(|_| Status::BAD_GATEWAY)?;
-        Ok(Env {
-            user: Some(crate::policy::User {
-                sub: self.sub,
-                claims: userinfo.into(),
-            }),
-        })
+        let mut until = now() + u64::from(ttl);
+        if let Some(expires) = token.expires {
+            if expires <= now() {
+                return Err(Status::UNAUTHORIZED);
+            }
+            until = until.min(expires);
+        }
+        if let Some(exp) = claims.get("exp") {
+            until = until.min(
+                exp.as_u64()
+                    .filter(|t| *t > now())
+                    .ok_or(Status::UNAUTHORIZED)?,
+            );
+        }
+        let sub = claims["sub"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty() && s.len() <= 1024)
+            .ok_or(Status::UNAUTHORIZED)?
+            .to_owned();
+        let data = serde_cbor::to_vec(&claims).map_err(|_| Status::BAD_GATEWAY)?;
+        if data.len() > 512 << 10 {
+            return Err(Status::BAD_GATEWAY);
+        }
+        Ok((
+            sub,
+            Claims {
+                data: data.into(),
+                until,
+            },
+        ))
     }
-}
-
-pub async fn callback(
-    State(app): State<App>,
-    headers: HeaderMap,
-    Query(query): Query<Callback>,
-) -> Http<impl IntoResponse> {
-    let config = &app.config.oauth;
-    let (name, secure) = config.cookie();
-    let browser = headers
-        .get(header::COOKIE)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| {
-            v.split(';')
-                .filter_map(|s| s.trim().split_once('='))
-                .find(|(k, _)| *k == name)
-        })
-        .ok_or(Status::UNAUTHORIZED)?
-        .1;
-    let login = app
-        .pending
-        .lock()
-        .unwrap()
-        .remove(&query.state)
-        .filter(|l| l.browser == browser && l.expires > Instant::now())
-        .ok_or(Status::UNAUTHORIZED)?;
-    let access: Access = app
-        .client
-        .post(&config.token_url)
-        .form(&[
-            ("grant_type", "authorization_code"),
-            ("code", &query.code),
-            ("redirect_uri", &config.redirect_uri),
-            ("client_id", &config.client_id),
-            ("client_secret", &config.client_secret),
-            ("code_verifier", &login.verifier),
-        ])
-        .send()
-        .await
-        .and_then(|r| r.error_for_status())
-        .map_err(|_| Status::BAD_GATEWAY)?
-        .json()
-        .await
-        .map_err(|_| Status::BAD_GATEWAY)?;
-    let user: UserInfo = app
-        .client
-        .get(&config.userinfo_url)
-        .bearer_auth(access.access_token)
-        .send()
-        .await
-        .and_then(|r| r.error_for_status())
-        .map_err(|_| Status::UNAUTHORIZED)?
-        .json()
-        .await
-        .map_err(|_| Status::UNAUTHORIZED)?;
-    let env = user.into_env()?;
-    let _permit = app
-        .builds
-        .try_acquire()
-        .map_err(|_| Status::TOO_MANY_REQUESTS)?;
-    let token = app
-        .issue(app.root.clone(), vec![], env, app.config.session_size)
-        .await?;
-    Ok((
-        [(
-            header::SET_COOKIE,
-            format!("{name}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{secure}"),
-        )],
-        token,
-    ))
 }

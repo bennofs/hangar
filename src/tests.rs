@@ -2,6 +2,8 @@ use super::*;
 use axum::Form;
 use serde_json::{Value, json};
 use siev_authlet::{Action, Event, UpstreamResponse, request};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::{collections::HashMap, sync::RwLock};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::timeout;
 
@@ -12,109 +14,171 @@ async fn start(listener: TcpListener, routes: Router) -> String {
 }
 
 fn profile() -> Value {
-    json!({"sub":"alice", "email_verified":true, "name":"Alice", "address":{"country":"DE"},
-           "groups":["one","two"], "updated_at":1234, "nickname":null})
+    json!({"active":true, "sub":"alice", "aud":["siev"], "groups":["one","two"], "name":"Alice"})
 }
 
 fn login_env(value: Value) -> Env {
-    serde_json::from_value::<oauth::UserInfo>(value)
-        .unwrap()
-        .into_env()
-        .unwrap()
+    let user = Arc::new(policy::User::new(value["sub"].as_str().unwrap().into()));
+    user.update(Some(oauth::Claims {
+        data: serde_cbor::to_vec(&value).unwrap().into(),
+        until: oauth::now() + 300,
+    }));
+    Env { user: Some(user) }
 }
 
-async fn fixture(root: Module) -> Result<(App, String, tempfile::TempDir)> {
-    let provider = Router::new()
+fn claims(env: &Env) -> Result<Value> {
+    let wire = serde_cbor::to_vec(env)?;
+    let env: siev_authlet::Env = serde_cbor::from_slice(&wire)?;
+    Ok(siev_authlet::from_slice(&env.user.unwrap().claims)?)
+}
+
+struct Provider {
+    profile: RwLock<Value>,
+    refreshes: AtomicUsize,
+    invalid: AtomicBool,
+    unavailable: AtomicBool,
+}
+
+fn code() -> Value {
+    json!({"code":"test-code","code_verifier":"v".repeat(43)})
+}
+
+async fn fixture() -> Result<(Config, Arc<Provider>, tempfile::TempDir)> {
+    let provider = Arc::new(Provider {
+        profile: RwLock::new(profile()),
+        refreshes: AtomicUsize::new(0),
+        invalid: AtomicBool::new(false),
+        unavailable: AtomicBool::new(false),
+    });
+    let server = Router::new()
         .route(
             "/token",
-            post(|Form(fields): Form<HashMap<String, String>>| async move {
-                assert_eq!(fields["code"], "test-code");
-                assert_eq!(fields["code_verifier"].len(), 43);
-                Json(json!({"access_token":"provider-token"}))
-            }),
+            post(
+                |State(state): State<Arc<Provider>>,
+                 headers: HeaderMap,
+                 Form(form): Form<HashMap<String, String>>| async move {
+                    assert_eq!(headers[header::AUTHORIZATION], "Basic dGVzdDpzZWNyZXQ=");
+                    let n = match form["grant_type"].as_str() {
+                        "authorization_code" => {
+                            assert_eq!(form["code"], "test-code");
+                            assert_eq!(form["code_verifier"], "v".repeat(43));
+                            assert_eq!(form["redirect_uri"], "http://localhost/cb");
+                            state.refreshes.load(Ordering::SeqCst)
+                        }
+                        "refresh_token" => {
+                            let old = state.refreshes.fetch_add(1, Ordering::SeqCst);
+                            assert_eq!(form["refresh_token"], format!("upstream-secret-{old}"));
+                            if state.invalid.load(Ordering::SeqCst) {
+                                return (
+                                    Status::BAD_REQUEST,
+                                    Json(json!({"error":"invalid_grant"})),
+                                )
+                                    .into_response();
+                            }
+                            old + 1
+                        }
+                        _ => panic!("unexpected grant"),
+                    };
+                    Json(
+                        json!({"access_token":format!("upstream-access-{n}"),"token_type":"Bearer",
+                "refresh_token":format!("upstream-secret-{n}")}),
+                    )
+                    .into_response()
+                },
+            ),
         )
         .route(
-            "/userinfo",
-            get(|headers: HeaderMap| async move {
-                assert_eq!(headers[header::AUTHORIZATION], "Bearer provider-token");
-                Json(profile())
-            }),
-        );
-    let provider = start(TcpListener::bind("127.0.0.1:0").await?, provider).await;
+            "/introspect",
+            post(
+                |State(state): State<Arc<Provider>>,
+                 headers: HeaderMap,
+                 Form(form): Form<HashMap<String, String>>| async move {
+                    assert_eq!(headers[header::AUTHORIZATION], "Basic dGVzdDpzZWNyZXQ=");
+                    assert_eq!(form["token_type_hint"], "access_token");
+                    assert!(form["token"].starts_with("upstream-access-"));
+                    if state.unavailable.load(Ordering::SeqCst) {
+                        return Status::SERVICE_UNAVAILABLE.into_response();
+                    }
+                    Json(state.profile.read().unwrap().clone()).into_response()
+                },
+            ),
+        )
+        .with_state(provider.clone());
+    let url = start(TcpListener::bind("127.0.0.1:0").await?, server).await;
     let dir = tempfile::tempdir()?;
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let addr = listener.local_addr()?;
+    let key = dir.path().join("key");
+    fs::write(&key, rand::random::<[u8; 32]>())?;
+    fs::set_permissions(&key, fs::Permissions::from_mode(0o600))?;
     let config = serde_json::from_value(json!({
-        "listen":addr,"pasiv":dir.path().join("pasiv.sock"),"authlet":"unused",
-        "session_size":65536,"ttl_seconds":300,"max_instances":8,
-        "oauth":{"authorize_url":format!("{provider}/authorize"),"token_url":format!("{provider}/token"),
-            "userinfo_url":format!("{provider}/userinfo"),"client_id":"test","client_secret":"secret",
-            "scope":"openid","redirect_uri":format!("http://{addr}/callback")}
+        "listen":"127.0.0.1:0","pasiv":dir.path().join("pasiv.sock"),"authlet":"unused",
+        "database":dir.path().join("siev.db"), "key_file":key, "claims_ttl_seconds":60,
+        "access_ttl_seconds":300, "refresh_ttl_seconds":3600,
+        "session_size":65536,"max_instances":8,
+        "oauth":{"introspection_url":format!("{url}/introspect"),"token_url":format!("{url}/token"),"redirect_uri":"http://localhost/cb","client_id":"test","client_secret":"secret","audience":"siev"}
     }))?;
-    let app = Arc::new(Server {
-        config,
-        root,
-        sessions: Mutex::default(),
-        pending: Mutex::default(),
-        client: client()?,
-        builds: Arc::new(Semaphore::new(2)),
-    });
-    let url = start(listener, router(app.clone())).await;
-    Ok((app, url, dir))
-}
-
-async fn login(app: &App, url: &str) -> Result<(String, String)> {
-    let response = app.client.get(format!("{url}/login")).send().await?;
-    let cookie = response.headers()[header::SET_COOKIE]
-        .to_str()?
-        .split(';')
-        .next()
-        .unwrap();
-    let redirect = reqwest::Url::parse(response.headers()[header::LOCATION].to_str()?)?;
-    let fields: HashMap<_, _> = redirect.query_pairs().collect();
-    let pending = app.pending.lock().unwrap();
-    let login = &pending[fields["state"].as_ref()];
-    assert_eq!(
-        fields["code_challenge"],
-        URL_SAFE_NO_PAD.encode(digest(&login.verifier))
-    );
-    Ok((
-        format!("{url}/callback?state={}&code=test-code", fields["state"]),
-        cookie.into(),
-    ))
+    Ok((config, provider, dir))
 }
 
 #[tokio::test]
-async fn unauthenticated_requests_fail_closed() -> Result<()> {
-    let (app, url, _dir) = fixture(Arc::default()).await?;
-    {
-        let response = app
-            .client
-            .post(format!("{url}/call"))
-            .bearer_auth("bogus")
-            .send()
-            .await?;
-        assert_eq!(response.status(), Status::UNAUTHORIZED);
+async fn bearer_validation_and_refresh() -> Result<()> {
+    let (config, provider, _dir) = fixture().await?;
+    let client = client()?;
+    for invalid in [
+        json!({"active":false}),
+        json!({"active":true,"sub":"alice","aud":"other"}),
+        json!({"active":true,"aud":"siev"}),
+        json!({"active":true,"sub":"alice","aud":"siev","exp":1}),
+    ] {
+        *provider.profile.write().unwrap() = invalid;
+        assert!(matches!(
+            config
+                .oauth
+                .introspect(
+                    &client,
+                    &oauth::Pending::new("upstream-access-0".into(), None),
+                    60
+                )
+                .await,
+            Err(Status::UNAUTHORIZED)
+        ));
     }
-    assert_eq!(
-        app.client
-            .get(format!("{url}/stream"))
-            .send()
-            .await?
-            .status(),
-        Status::UNAUTHORIZED
+    *provider.profile.write().unwrap() = profile();
+    let (sub, credentials) = config
+        .oauth
+        .login(&client, serde_json::from_value(code())?, 60)
+        .await
+        .unwrap();
+    let mut store = Store::open(&config)?;
+    let user = store.user(sub);
+    let pair = Pair::new(&config);
+    store.login(&user, credentials, &pair)?;
+    let wire = fs::read(&config.database)?;
+    for secret in [
+        "upstream-secret-0",
+        &pair.access_token,
+        &pair.refresh_token,
+        "groups",
+    ] {
+        assert!(!wire.windows(secret.len()).any(|s| s == secret.as_bytes()));
+    }
+    drop(store);
+    let mut store = Store::open(&config)?;
+    let rotated = Pair::new(&config);
+    assert!(store.rotate(digest(&pair.refresh_token), &rotated)?);
+    assert!(
+        store
+            .refresh_user(digest(&rotated.refresh_token))?
+            .is_some()
     );
-    let (callback, _) = login(&app, &url).await?;
-    assert_eq!(
-        app.client
-            .get(callback)
-            .header(header::COOKIE, "siev=wrong")
-            .send()
-            .await?
-            .status(),
-        Status::UNAUTHORIZED
+    assert!(!store.rotate(digest(&pair.refresh_token), &rotated)?);
+    assert!(
+        store
+            .refresh_user(digest(&rotated.refresh_token))?
+            .is_none()
     );
-    assert!(app.sessions.lock().unwrap().is_empty());
+    drop(store);
+    fs::write(&config.key_file, rand::random::<[u8; 32]>())?;
+    assert!(Store::open(&config).is_err());
     Ok(())
 }
 
@@ -147,17 +211,64 @@ async fn token(response: reqwest::Response) -> Result<String> {
 #[tokio::test]
 #[ignore = "requires KVM and release wasm examples"]
 async fn delegation() -> Result<()> {
-    let (app, url, _dir) = fixture(policy::compile(&example("namespace")?)?).await?;
+    let (config, provider, _dir) = fixture().await?;
+    let app = Server::open(config, policy::compile(&example("namespace")?)?).await?;
+    let url = start(TcpListener::bind("127.0.0.1:0").await?, router(app.clone())).await;
     let listener = UnixListener::bind(&app.config.pasiv)?;
-    let (callback, cookie) = login(&app, &url).await?;
-    let sign_in = || {
+    let login = app
+        .client
+        .post(format!("{url}/session"))
+        .json(&code())
+        .send()
+        .await?
+        .error_for_status()?;
+    assert_eq!(login.headers()[header::CACHE_CONTROL], "no-store");
+    let pair = login.json::<Value>().await?;
+    assert!(!pair.to_string().contains("upstream-"));
+    let refresh_token = pair["refresh_token"].as_str().unwrap();
+    assert!(app.authenticate(refresh_token).await.is_err());
+    let renewed = app
+        .client
+        .post(format!("{url}/refresh"))
+        .bearer_auth(refresh_token)
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<Value>()
+        .await?;
+    assert_ne!(renewed["refresh_token"], pair["refresh_token"]);
+    assert!(
+        app.authenticate(pair["access_token"].as_str().unwrap())
+            .await
+            .is_err()
+    );
+    assert_eq!(provider.refreshes.load(Ordering::SeqCst), 0);
+    let root = renewed["access_token"].as_str().unwrap().to_string();
+    assert_eq!(
         app.client
-            .get(&callback)
-            .header(header::COOKIE, &cookie)
+            .get(format!("{url}/login"))
             .send()
-    };
-    let root = token(sign_in().await?).await?;
-    assert_eq!(sign_in().await?.status(), Status::UNAUTHORIZED);
+            .await?
+            .status(),
+        Status::NOT_FOUND
+    );
+    assert_eq!(
+        app.client
+            .get(format!("{url}/stream"))
+            .send()
+            .await?
+            .status(),
+        Status::UNAUTHORIZED
+    );
+    assert_eq!(
+        app.client
+            .post(format!("{url}/call"))
+            .bearer_auth("bogus")
+            .send()
+            .await?
+            .status(),
+        Status::UNAUTHORIZED
+    );
     let register = |name: &str, upstreams: Vec<String>, session_size| {
         app.client
             .post(format!("{url}/authlets"))
@@ -192,12 +303,8 @@ async fn delegation() -> Result<()> {
     // A maximum-size CBOR byte string must survive both directions of the guest ABI.
     let mut large = vec![0x5a, 0x00, 0x3f, 0xff, 0xfb];
     large.resize(LIMIT, 42);
-    let proxy = app.sessions.lock().unwrap()[&digest(&child)]
-        .instance
-        .clone();
-    let user = proxy.env.user.as_ref().unwrap();
-    assert_eq!(user.sub, "alice");
-    assert_eq!(serde_cbor::from_slice::<Value>(&user.claims)?, profile());
+    let proxy = app.authenticate(&child).await.unwrap().instance;
+    assert_eq!(claims(&proxy.env)?, profile());
     let actions = proxy
         .connect()
         .invoke(&proxy.env, Event::Request(large.clone()))
@@ -266,18 +373,8 @@ async fn delegation() -> Result<()> {
         .bytes()
         .await?;
     assert_eq!(&result[..], &[7]);
-    let earlier = Instant::now() + Duration::from_secs(90);
-    app.sessions
-        .lock()
-        .unwrap()
-        .get_mut(&digest(&count))
-        .unwrap()
-        .expires = earlier;
-    let combined = token(register("combine", vec![count, root.clone()], 65536).await?).await?;
-    assert_eq!(
-        app.sessions.lock().unwrap()[&digest(&combined)].expires,
-        earlier
-    );
+    let combined =
+        token(register("combine", vec![count.clone(), root.clone()], 65536).await?).await?;
     let socket_path = _dir.path().join("bridge.sock");
     let socket = UnixListener::bind(&socket_path)?;
     let bridge = tokio::spawn(run_bridge(url.clone(), root.clone(), socket));
@@ -288,6 +385,37 @@ async fn delegation() -> Result<()> {
     let mut response = Vec::new();
     timeout(Duration::from_secs(5), stream.read_to_end(&mut response)).await??;
     assert_eq!(response, [1, 2]);
+    assert_eq!(
+        app.client
+            .delete(format!("{url}/session"))
+            .bearer_auth(renewed["refresh_token"].as_str().unwrap())
+            .send()
+            .await?
+            .status(),
+        Status::NO_CONTENT
+    );
+    assert_eq!(
+        app.client
+            .post(format!("{url}/refresh"))
+            .bearer_auth(renewed["refresh_token"].as_str().unwrap())
+            .send()
+            .await?
+            .status(),
+        Status::UNAUTHORIZED
+    );
+    assert!(app.authenticate(&root).await.is_err());
+    let access = app.authenticate(&count).await.unwrap();
+    assert_eq!(
+        app.client
+            .delete(format!("{url}/authlets"))
+            .bearer_auth(&count)
+            .send()
+            .await?
+            .status(),
+        Status::NO_CONTENT
+    );
+    timeout(Duration::from_secs(1), access.lifetime.ended()).await?;
+    assert!(app.authenticate(&count).await.is_err());
     let input = request("foreign", "inspect");
     let result = app
         .client
@@ -305,29 +433,7 @@ async fn delegation() -> Result<()> {
     );
     server.await??;
     bridge.abort();
-    let mut sessions = app.sessions.lock().unwrap();
-    assert_eq!(
-        sessions[&digest(&child)].expires,
-        sessions[&digest(&root)].expires
-    );
-    sessions.get_mut(&digest(&child)).unwrap().expires = Instant::now();
-    drop(sessions);
-    let mut headers = HeaderMap::new();
-    headers.insert(header::AUTHORIZATION, format!("Bearer {child}").parse()?);
-    assert!(app.authenticate(&headers).is_err());
-    Ok(())
-}
-
-#[test]
-fn userinfo_reaches_sdk_as_cbor() -> Result<()> {
-    let wire = serde_cbor::to_vec(&login_env(profile()))?;
-    let env: siev_authlet::Env = serde_cbor::from_slice(&wire)?;
-    let user = env.user.unwrap();
-    assert_eq!(user.sub, "alice");
-    assert_eq!(
-        siev_authlet::from_slice::<Value>(&user.claims)?,
-        profile()
-    );
+    assert!(app.authenticate(&child).await.is_ok());
     Ok(())
 }
 
@@ -337,10 +443,13 @@ fn identity_follows_every_root() {
     let bob = login_env(json!({"sub":"bob"}));
     let renamed = login_env(json!({"sub":"alice","name":"Alicia"}));
     let same = Env::delegated([&alice, &renamed].into_iter());
-    assert_eq!(same.user, alice.user);
+    assert!(Arc::ptr_eq(
+        same.user.as_ref().unwrap(),
+        alice.user.as_ref().unwrap()
+    ));
     let mixed = Env::delegated([&same, &bob].into_iter());
-    assert_eq!(mixed.user, None);
-    assert_eq!(Env::delegated([&alice, &mixed].into_iter()).user, None);
+    assert!(mixed.user.is_none());
+    assert!(Env::delegated([&alice, &mixed].into_iter()).user.is_none());
 }
 
 #[tokio::test]
@@ -439,6 +548,117 @@ async fn one_byte_sessions() -> Result<()> {
     assert_eq!(
         a.invoke(&instance.env, Event::Request(vec![43])).await?,
         [Action::Respond(vec![0x82, 2, 0x41, 43])]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires KVM and release wasm examples"]
+async fn persisted_delegation() -> Result<()> {
+    async fn issue(app: &App, name: &str, upstreams: Vec<String>) -> Result<String> {
+        let registration = RegisterAuthlet {
+            wasm: example(name)?,
+            upstreams,
+            session_size: 65536,
+        };
+        let response = delegate(
+            State(app.clone()),
+            serde_cbor::to_vec(&registration)?.into(),
+        )
+        .await
+        .unwrap()
+        .into_response();
+        let body = axum::body::to_bytes(response.into_body(), 1024).await?;
+        Ok(serde_json::from_slice::<Value>(&body)?["token"]
+            .as_str()
+            .unwrap()
+            .into())
+    }
+    let (config, provider, _dir) = fixture().await?;
+    let module = policy::compile(&example("namespace")?)?;
+
+    let app = Server::open(config.clone(), module.clone()).await?;
+    let login = |app: App| async move {
+        session(State(app), Json(serde_json::from_value(code()).unwrap()))
+            .await
+            .unwrap()
+            .0
+    };
+    let pair = login(app.clone()).await;
+    let root = pair.access_token;
+    let count = issue(&app, "count", vec![root.clone()]).await?;
+    let combined = issue(&app, "combine", vec![count.clone(), root.clone()]).await?;
+    assert_eq!(
+        app.store.lock().await.revoke(digest(&count))?,
+        Status::NO_CONTENT
+    );
+    drop(app);
+    // Expire only the client's access token. Persisted grants are independent.
+    rusqlite::Connection::open(&config.database)?
+        .execute("UPDATE sessions SET access_exp=0", [])?;
+    *provider.profile.write().unwrap() =
+        json!({"active":true,"sub":"alice","aud":"siev","groups":["new"]});
+    let app = Server::open(config.clone(), module.clone()).await?;
+    assert!(app.authenticate(&count).await.is_err());
+    assert!(app.authenticate(&root).await.is_err());
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::AUTHORIZATION,
+        format!("Bearer {}", pair.refresh_token).parse()?,
+    );
+    let renewed = refresh(State(app.clone()), headers).await.unwrap().0;
+    assert!(app.authenticate(&renewed.access_token).await.is_ok());
+    let access = app.authenticate(&combined).await.unwrap();
+    assert_eq!(claims(&access.instance.env)?, profile());
+    access.instance.env.user.as_ref().unwrap().update(None);
+    let (a, b) = tokio::join!(app.authenticate(&combined), app.authenticate(&combined));
+    assert!(a.is_ok() && b.is_ok());
+    assert_eq!(provider.refreshes.load(Ordering::SeqCst), 1);
+    assert_eq!(claims(&access.instance.env)?["groups"], json!(["new"]));
+    assert_eq!(access.instance.upstreams[0].upstreams.len(), 1);
+    assert!(access.instance.upstreams[1].upstreams.is_empty());
+    let actions = access.instance.upstreams[0]
+        .connect()
+        .invoke(&access.instance.env, Event::Request(vec![0xf6]))
+        .await?;
+    assert!(
+        matches!(&actions[..], [Action::Request { data, .. }] if data == &request("default", "metrics"))
+    );
+    access.instance.env.user.as_ref().unwrap().update(None);
+    provider.unavailable.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        app.authenticate(&combined).await,
+        Err(Status::BAD_GATEWAY)
+    ));
+    assert_eq!(provider.refreshes.load(Ordering::SeqCst), 2);
+    drop(access);
+    drop(app);
+    let app = Server::open(config.clone(), module).await?;
+    provider.unavailable.store(false, Ordering::SeqCst);
+    let access = app.authenticate(&combined).await.unwrap();
+    assert_eq!(provider.refreshes.load(Ordering::SeqCst), 2);
+    access.instance.env.user.as_ref().unwrap().update(None);
+    provider.invalid.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        app.authenticate(&combined).await,
+        Err(Status::UNAUTHORIZED)
+    ));
+    assert!(app.authenticate(&renewed.access_token).await.is_err());
+    assert!(app.authenticate(&combined).await.is_err());
+    assert_eq!(provider.refreshes.load(Ordering::SeqCst), 3);
+    provider.invalid.store(false, Ordering::SeqCst);
+    login(app.clone()).await;
+    assert!(app.authenticate(&combined).await.is_ok());
+    assert_eq!(
+        app.store.lock().await.revoke(digest(&combined))?,
+        Status::NO_CONTENT
+    );
+    drop(app);
+    let db = rusqlite::Connection::open(config.database)?;
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM authlets", [], |row| row
+            .get::<_, i64>(0))?,
+        0
     );
     Ok(())
 }
