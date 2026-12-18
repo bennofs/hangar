@@ -714,12 +714,21 @@ pub fn clone_storage(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
+// Files in the VMM's save directory are temporary. Published snapshots
+// live in checkpoint slots outside the jail.
+pub fn clear_snapshot_files(v: &Vm) -> Result<()> {
+    let save = v.dir().join("jail/save");
+    if save.try_exists()? {
+        for p in fs::read_dir(save)? {
+            fs::remove_file(p?.path())?;
+        }
+    }
+    Ok(())
+}
+
 pub fn snapshot(v: &Vm, dest: &Path) -> Result<()> {
     verify(v)?;
-    let save = v.dir().join("jail/save");
-    for p in fs::read_dir(&save)? {
-        fs::remove_file(p?.path())?;
-    }
+    clear_snapshot_files(v)?;
     clone_storage(&v.dir(), dest)?;
     checkpoint!("snapshot.disk");
     if v.machine.backend == Backend::Firecracker {

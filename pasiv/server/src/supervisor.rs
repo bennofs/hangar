@@ -203,6 +203,9 @@ impl Pod {
     // superseded slots can be reclaimed after a crash without guessing.
     fn prune_checkpoints(&self) {
         for v in &self.vms {
+            if let Err(e) = runtime::clear_snapshot_files(v) {
+                eprintln!("removing staged snapshot for {}: {e}", v.id);
+            }
             for slot in [Slot::A, Slot::B] {
                 if Some(slot) != v.checkpoint
                     && let Err(e) = fs::remove_dir_all(slot.dir(v))
@@ -283,21 +286,18 @@ impl Pod {
         let mut next = self.addition(machine)?;
         let index = self.vms.len();
         let mut c = db()?;
-        let mut pending = Pending::default();
-        let vm = &mut next.vms[index];
-        capacity(vm)?;
-        blank_disk(&pending.prepare(vm)?)?;
-        serial(vm)?;
-        if self.state == "running" {
-            stage_vm(&mut c, &mut next)?;
-            // Recovery now owns the files until publication commits.
-            pending.commit();
-            boot(&mut next.vms[index], false)?;
-            publish_members(&mut c, &mut next, index)?;
-        } else {
-            publish_members(&mut c, &mut next, index)?;
-            pending.commit();
-        }
+        provision(&mut c, Some(&self.id), &mut next, index, |c, next| {
+            let vm = &mut next.vms[index];
+            capacity(vm)?;
+            fs::create_dir(vm.dir())?;
+            blank_disk(&vm.dir())?;
+            serial(vm)?;
+            if self.state == "running" {
+                stage_vm(c, next)?;
+                boot(&mut next.vms[index], false)?;
+            }
+            Ok(())
+        })?;
         *self = next;
         Ok(self.vms[index].resource())
     }
@@ -477,7 +477,7 @@ impl Pod {
     }
 }
 pub fn serve(id: &str) -> Result<()> {
-    rollback_vm(&mut db()?, id)?;
+    recover_provisioning(&mut db()?, Some(id))?;
     let mut p = supervisor_pod(&db()?, id)?;
     for v in &mut p.vms {
         capacity(v)?;
@@ -507,7 +507,6 @@ pub fn serve(id: &str) -> Result<()> {
             let Ok(r) = recv_limited::<PodRequest>(&mut BufReader::new(&s), 64 << 20) else {
                 continue;
             };
-            let adding = matches!(r.command, PodCommand::Add(_));
             let stop = matches!(r.command, PodCommand::Control(SupervisorOp::Stop { .. }));
             exports.retain(|worker| !worker.is_finished());
             let mut streaming = false;
@@ -522,9 +521,6 @@ pub fn serve(id: &str) -> Result<()> {
                 streaming = true;
                 Ok(())
             });
-            if adding && result.is_err() {
-                rollback_vm(&mut db()?, id)?;
-            }
             if result.is_err() && !p.graceful && !matches!(p.state.as_str(), "stopped" | "running")
             {
                 p.recover()?;
@@ -616,13 +612,20 @@ mod crash_tests {
         ensure!(env::var_os("PASIV_TEST_ROOT").is_some());
         POOL.set(network::Pool::parse([])?).unwrap();
         if phase == "setup" || phase == "recover" {
-            init()?;
+            let interrupted = init()?;
+            if phase == "recover" {
+                assert_eq!(interrupted.len(), usize::from(operation != "create"));
+            }
         }
         let mut c = db()?;
         match phase.as_str() {
             "setup" => {
                 if operation != "create" {
                     create_pod(&mut c, "test", NewPod::Blank(Machine::default()))?;
+                    if operation == "copy" {
+                        // Crash on the first disk, before the second directory exists.
+                        all_pods(&c)?.remove(0).add_vm(Machine::default())?;
+                    }
                 }
             }
             "recover" => {
@@ -630,13 +633,18 @@ mod crash_tests {
                 assert_eq!(pods.len(), usize::from(operation != "create"));
                 let mut expected = BTreeSet::new();
                 for pod in pods {
-                    if operation == "add" {
-                        rollback_vm(&mut c, &pod.id)?;
+                    recover_provisioning(&mut c, Some(&pod.id))?;
+                    assert_eq!(pod.vms.len(), if operation == "copy" { 2 } else { 1 });
+                    for vm in pod.vms {
+                        assert!(vm.dir().join("disk").is_file());
+                        expected.insert(vm.dir());
                     }
-                    assert_eq!(pod.vms.len(), 1);
-                    assert!(pod.vms[0].dir().join("disk").is_file());
-                    expected.insert(pod.vms[0].dir());
                 }
+                assert_eq!(
+                    c.query_row("SELECT count(*) FROM vm_provisioning", [], |row| row
+                        .get::<_, i64>(0))?,
+                    0
+                );
                 let mut actual = BTreeSet::new();
                 for entry in fs::read_dir(root())? {
                     let entry = entry?;

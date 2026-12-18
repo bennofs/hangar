@@ -657,10 +657,10 @@ fn main() -> Result<()> {
     let lock = File::create(root().join("lock"))?;
     lock.try_lock()?;
     POOL.set(pool).unwrap();
-    init()?;
+    let interrupted = init()?;
     network::reload_firewall()?;
     for p in all_pods(&db()?)? {
-        if p.state != "stopped" {
+        if p.state != "stopped" || interrupted.contains(&p.id) {
             connect(&p)?;
         }
     }
