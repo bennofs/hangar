@@ -94,10 +94,6 @@ impl Client {
             token: String::new(),
         })
     }
-    pub fn local(&self) -> bool {
-        matches!(self.url.host_str(), Some("127.0.0.1" | "[::1]"))
-    }
-
     pub fn authenticate(&mut self, op: &Op) -> Result<Option<String>> {
         self.runtime.block_on(async {
             let session = self.url.join("session")?;

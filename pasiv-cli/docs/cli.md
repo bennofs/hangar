@@ -185,13 +185,20 @@ copy the VM and discard the copy’s checkpoint before publishing it.
 `docker://` reference and optionally `--fs xfs` (default ext4). Use
 `--client-pull` for local Skopeo. With `--raw`, supply a file or HTTPS URL.
 Use `--digest sha256:…` to verify the result. Import replaces an existing
-image by name. Export requires a new destination and a trusted Inlet on the same
-Pasiv host at `127.0.0.1` or `[::1]`. Do not use a forwarded port.
-It reads frozen single-VM files in the local state directory, checks the
-image again before publishing and preserves holes. An image with a checkpoint
-produces a directory with current disk and settings plus a `checkpoint/`
-directory with the saved disk and backend state. Exporting an
-unmodified raw import preserves its original length.
+image by name.
+
+`pasiv export TARGET PATH` streams a stopped VM or frozen image through the
+authenticated Inlet connection. A pod name or ID selects its first VM.
+Use a VM ID to select a sidecar. The supervisor captures the files before
+streaming, so the pod can restart once the transfer begins.
+
+Choose a new destination. The CLI preserves sparse holes and publishes the
+result only after a successful transfer. A disk-only export produces a raw
+file, trimmed to the original length for an unmodified raw import. With TPM
+state or a checkpoint, the result is a private directory containing `disk`,
+`settings.json` and any `tpm-state`. An active checkpoint adds
+`checkpoint/disk`, optional `checkpoint/tpm-state` and the backend files in
+`checkpoint/state/`. Protect these files as they may contain secrets.
 
 ## Resources and networking
 
@@ -204,9 +211,8 @@ Changing a VM's uplink requires a stopped VM without a checkpoint.
 ## Testing
 
 Run `cargo test --locked` for local tests. For the end-to-end suite, use
-a dedicated host with Pasiv, local Inlet, jq and BusyBox installed. Sign in
-as the account running the tests, with permission to read local image
-files for export. Set `PASIV_SNAPSHOTS=1` to exercise checkpoint, copy,
+a dedicated host with Pasiv, Inlet, jq and BusyBox installed. Sign in
+as the account running the tests. Set `PASIV_SNAPSHOTS=1` to exercise checkpoint, copy,
 restore and discard on a host with snapshot support. Run from the checkout
 on that host.
 

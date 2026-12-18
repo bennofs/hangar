@@ -1,5 +1,5 @@
-//! Public wire types from pasiv/server/src/request.rs, Git blob
-//! 7c8c01adc588ad10e13d6e553aa6fa4da97e2fbe.
+//! Public wire types from pasiv/server/src/api.rs, Git blob
+//! cc22ddfe25ed101b72b61a4283178eca24321f0c.
 //! Use Inlet’s re-export of serde_cbor::Value.
 use serde::{Deserialize, Serialize};
 
@@ -74,6 +74,7 @@ pub(crate) enum BrokerOp {
 pub(crate) enum SupervisorOp {
     Metrics { vm: String },
     Serial { vm: String },
+    Export { vm: String },
     Start { pod: String },
     Restore { pod: String },
     Stop { pod: String },

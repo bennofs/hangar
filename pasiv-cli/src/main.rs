@@ -65,8 +65,8 @@ enum Op {
     },
     /// Build an image from an OCI archive, registry, raw file or HTTPS URL
     Import(import::Import),
-    /// Export a local frozen image as a sparse disk or snapshot directory
-    Export { image: String, path: PathBuf },
+    /// Export a stopped VM or frozen image as a sparse disk or state directory
+    Export { vm: String, path: PathBuf },
     /// Create a scope within the selected namespace
     Scope {
         name: String,
@@ -188,13 +188,16 @@ fn send(mut s: &UnixStream, v: &impl Serialize) -> Result<()> {
     Ok(())
 }
 fn recv<T: serde::de::DeserializeOwned>(r: &mut BufReader<UnixStream>) -> Result<T> {
+    recv_limited(r, 64 << 20)
+}
+fn recv_limited<T: serde::de::DeserializeOwned>(r: &mut impl Read, limit: u64) -> Result<T> {
     #[derive(Deserialize)]
     #[serde(untagged)]
     enum Reply<T> {
         Error { error: String },
         Ok(T),
     }
-    let mut decoder = serde_cbor::Deserializer::from_reader(r.take(64 << 20));
+    let mut decoder = serde_cbor::Deserializer::from_reader(r.take(limit));
     match Reply::deserialize(&mut decoder)? {
         Reply::Error { error } => bail!("{error}"),
         Reply::Ok(v) => Ok(v),
@@ -320,7 +323,7 @@ fn main() -> Result<()> {
             replace,
         } => c.publish(name, from, public, replace),
         Op::Import(args) => args.run(&mut c),
-        Op::Export { image, path } => export::export(&api, &c.describe(c.find(&image)?), &path),
+        Op::Export { vm, path } => export::export(&c, &vm, &path),
         Op::Attach { vm } => api.process(c.find_vm(&vm)?, None, false),
         Op::Exec { vm, tty, command } => api.process(c.find_vm(&vm)?, Some(command), tty),
         Op::Kill { vm } => c.kill(&vm),

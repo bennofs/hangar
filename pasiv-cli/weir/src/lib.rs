@@ -100,6 +100,7 @@ mod tests {
             json!({"op":"metrics"}),
             json!({"op":"metrics","vm":"v"}),
             json!({"op":"serial","vm":"v"}),
+            json!({"op":"export","vm":"v"}),
             json!({"op":"exec","vm":"v","args":["sh"]}),
             json!({"op":"exec","vm":"v","args":["sh"],"tty":true}),
             json!({"op":"attach","vm":"v"}),
@@ -134,6 +135,7 @@ mod tests {
     fn rejects_unknown_or_malformed_requests() {
         for mut req in [
             json!({"op":"unknown"}),
+            json!({"op":"export","pod":"p"}),
             json!({"op":"get"}),
             json!({"op":"get","kind":"namespace"}),
             json!({"op":"get","extension":"e","name":"n"}),

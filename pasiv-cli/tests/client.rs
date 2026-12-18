@@ -477,3 +477,80 @@ fn clone_update_uses_the_destination_pod() {
     );
     assert!(!output.status.success());
 }
+
+fn export_data(socket: &TcpStream, offset: u64, bytes: Vec<u8>) {
+    use serde_cbor::Value as Cbor;
+    let mut item = serde_cbor::value::to_value(json!({"type":"data","offset":offset})).unwrap();
+    let Cbor::Map(fields) = &mut item else {
+        unreachable!()
+    };
+    fields.insert(Cbor::Text("data".into()), Cbor::Bytes(bytes));
+    serde_cbor::to_writer(socket, &item).unwrap();
+}
+
+#[test]
+fn export_sidecar_streams_sparse_checkpoint() {
+    use std::os::unix::fs::{FileExt, MetadataExt};
+    let temp = tempfile::tempdir().unwrap();
+    let dest = temp.path().join("copy");
+    let vm = json!({"vm":"side","pod":"src","status":{"checkpoint":true}});
+    let paths = [
+        "checkpoint/state/ram",
+        "disk",
+        "checkpoint/tpm-state",
+        "checkpoint/disk",
+        "tpm-state",
+    ];
+    let offset = 1u64 << 33;
+    let output = run(&["export", "default/side", dest.to_str().unwrap()], |l| {
+        state(l);
+        let s = accept(l);
+        assert_eq!(request(&s), json!({"version":1,"op":"export","vm":"side"}));
+        reply(&s, json!({"type":"begin","vm":vm}));
+        for (i, path) in paths.iter().enumerate() {
+            reply(&s, json!({"type":"file","path":path,"size":offset*2}));
+            export_data(&s, offset, vec![i as u8 + 1; 256 * 1024]);
+            reply(&s, json!({"type":"end_file"}));
+        }
+        assert!(!dest.exists());
+        reply(&s, json!({"type":"done"}));
+    });
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&std::fs::read(dest.join("settings.json")).unwrap())
+            .unwrap(),
+        vm
+    );
+    for (i, path) in paths.iter().enumerate() {
+        let f = std::fs::File::open(dest.join(path)).unwrap();
+        let m = f.metadata().unwrap();
+        assert_eq!(m.len(), offset * 2);
+        assert!(m.blocks() * 512 < offset);
+        let mut bytes = [0; 3];
+        f.read_exact_at(&mut bytes, offset - 1).unwrap();
+        assert_eq!(bytes, [0, i as u8 + 1, i as u8 + 1]);
+    }
+}
+
+#[test]
+fn export_disconnect_before_done_removes_staging() {
+    let temp = tempfile::tempdir().unwrap();
+    let dest = temp.path().join("copy");
+    let output = run(
+        &["export", "default/builder", dest.to_str().unwrap()],
+        |l| {
+            state(l);
+            let s = accept(l);
+            assert_eq!(request(&s), json!({"version":1,"op":"export","vm":"main"}));
+            reply(
+                &s,
+                json!({"type":"begin","vm":{"vm":"main","pod":"src","status":{"checkpoint":false}}}),
+            );
+            reply(&s, json!({"type":"file","path":"disk","size":512}));
+            export_data(&s, 0, vec![255; 512]);
+            reply(&s, json!({"type":"end_file"}));
+        },
+    );
+    assert!(!output.status.success());
+    assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
+}
