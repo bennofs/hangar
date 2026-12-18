@@ -16,15 +16,16 @@ use std::{
 mod catalog;
 mod export;
 mod import;
+mod inlet;
 mod terminal;
 use catalog::Catalog;
 
 #[derive(Parser)]
 #[command(version, about = "Run isolated virtual machines")]
 struct Cli {
-    /// Local daemon (unix or unix:///path/to/socket)
-    #[arg(long, env = "PASIV_HOST", default_value = "unix")]
-    host: String,
+    /// Inlet HTTP(S) origin
+    #[arg(long, env = "INLET_URL", default_value = "http://127.0.0.1:8080")]
+    inlet_url: String,
     #[arg(long, env = "PASIV_NAMESPACE", default_value = "default")]
     namespace: String,
     #[arg(long, env = "PASIV_SCOPE", default_value = "default")]
@@ -35,6 +36,12 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Op {
+    /// Start browser login and print the private login link
+    Login,
+    /// Check login status and show the authenticated subject
+    Session,
+    /// Revoke the session or cancel pending login
+    Logout,
     /// Boot an existing VM or create one from a VM or image
     Run(Run),
     /// Copy a VM or image into a frozen image
@@ -167,7 +174,7 @@ enum Frame {
 }
 
 struct Api {
-    path: PathBuf,
+    inlet: inlet::Client,
     namespace: String,
 }
 fn send(mut s: &UnixStream, v: &impl Serialize) -> Result<()> {
@@ -194,8 +201,7 @@ impl Api {
         req["version"] = json!(1);
         req["namespace"] = json!(self.namespace);
         req["op"] = json!(op);
-        let s = UnixStream::connect(&self.path)
-            .with_context(|| format!("connecting to {}", self.path.display()))?;
+        let s = self.inlet.stream()?;
         send(&s, &req)?;
         Ok(s)
     }
@@ -271,21 +277,22 @@ fn print_json(v: Value) -> Result<()> {
 }
 fn main() -> Result<()> {
     let Cli {
-        host,
+        inlet_url,
         namespace,
         scope,
         op,
     } = Cli::parse();
-    let path = if host == "unix" {
-        "/run/pasiv.sock".into()
-    } else {
-        let path = host
-            .strip_prefix("unix://")
-            .context("Pasiv requires a local Unix socket")?;
-        ensure!(path.starts_with('/'), "expected an absolute socket path");
-        path.into()
+    let mut inlet = inlet::Client::new(&inlet_url)?;
+    let Some(sub) = inlet.authenticate(&op)? else {
+        return Ok(());
     };
-    let api = Api { path, namespace };
+    ensure!(!namespace.trim().is_empty(), "empty namespace suffix");
+    let namespace = format!("{sub}::{namespace}");
+    ensure!(
+        namespace.len() <= 255,
+        "qualified namespace exceeds 255 bytes"
+    );
+    let api = Api { inlet, namespace };
     if matches!(op, Op::Metrics { vm: None }) {
         return print_json(api.call("metrics", json!({}))?);
     }
@@ -331,7 +338,7 @@ fn main() -> Result<()> {
                 print_json(api.call("metrics", req)?)
             }
         }
-        Op::Metrics { vm: None } => unreachable!(),
+        Op::Login | Op::Session | Op::Logout | Op::Metrics { vm: None } => unreachable!(),
         Op::Network { vm, mode } => c.network(vm, mode == "online"),
     }
 }

@@ -1,32 +1,34 @@
 use serde_json::{Value, json};
 use std::{
-    os::unix::net::{UnixListener, UnixStream},
+    io::{Read, Write},
+    net::{TcpListener, TcpStream},
     process::{Command, Stdio},
 };
 
-fn request(socket: &UnixStream) -> Value {
+fn request(socket: &TcpStream) -> Value {
     let mut req: Value =
         serde::Deserialize::deserialize(&mut serde_cbor::Deserializer::from_reader(socket))
             .unwrap();
     assert_eq!(req["version"], 1);
     assert_eq!(
         req.as_object_mut().unwrap().remove("namespace"),
-        Some(json!("test"))
+        Some(json!("alice::test"))
     );
     req
 }
-fn reply(socket: &UnixStream, data: Value) {
+fn reply(socket: &TcpStream, data: Value) {
     serde_cbor::to_writer(socket, &data).unwrap();
 }
-fn run(args: &[&str], serve: impl FnOnce(&UnixListener)) -> std::process::Output {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("pasiv.sock");
-    let listener = UnixListener::bind(&path).unwrap();
+fn run(args: &[&str], serve: impl FnOnce(&TcpListener)) -> std::process::Output {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let child = Command::new(env!("CARGO_BIN_EXE_pasiv"))
-        .env("PASIV_HOST", "unix:///missing")
+        .env(
+            "INLET_URL",
+            format!("http://{}", listener.local_addr().unwrap()),
+        )
+        .env("INLET_TOKEN", "access_test")
         .env("PASIV_SCOPE", "team")
         .env("PASIV_NAMESPACE", "test")
-        .args(["--host", &format!("unix://{}", path.display())])
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -35,10 +37,60 @@ fn run(args: &[&str], serve: impl FnOnce(&UnixListener)) -> std::process::Output
         .unwrap();
     // Bound a test failure even when argument parsing exits before connecting.
     listener.set_nonblocking(true).unwrap();
+    respond(
+        &listener,
+        "GET /session",
+        Some("access_test"),
+        "200 OK",
+        r#"{"sub":"alice"}"#,
+    );
     serve(&listener);
     child.wait_with_output().unwrap()
 }
-fn accept(listener: &UnixListener) -> UnixStream {
+fn accept(listener: &TcpListener) -> TcpStream {
+    let (mut socket, headers) = http(listener, "GET /stream", Some("access_test"));
+    assert!(headers.contains("upgrade: pasiv/1\r\n"));
+    assert!(headers.contains("connection: upgrade\r\n"));
+    socket
+        .write_all(
+            b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: pasiv/1\r\n\r\n",
+        )
+        .unwrap();
+    socket
+}
+fn respond(l: &TcpListener, request: &str, token: Option<&str>, status: &str, body: &str) {
+    let (mut socket, _) = http(l, request, token);
+    write!(
+        socket,
+        "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+}
+fn http(listener: &TcpListener, request: &str, token: Option<&str>) -> (TcpStream, String) {
+    let socket = connect(listener);
+    socket
+        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .unwrap();
+    let mut headers = vec![];
+    for byte in std::io::BufReader::new(&socket).bytes() {
+        headers.push(byte.unwrap());
+        if headers.ends_with(b"\r\n\r\n") {
+            break;
+        }
+    }
+    let headers = String::from_utf8(headers).unwrap();
+    assert!(
+        headers.starts_with(&format!("{request} HTTP/1.1\r\n")),
+        "{headers}"
+    );
+    match token {
+        Some(t) => assert!(headers.contains(&format!("authorization: Bearer {t}\r\n"))),
+        None => assert!(!headers.contains("authorization:")),
+    }
+    (socket, headers)
+}
+fn connect(listener: &TcpListener) -> TcpStream {
     for _ in 0..500 {
         match listener.accept() {
             Ok((socket, _)) => return socket,
@@ -50,7 +102,7 @@ fn accept(listener: &UnixListener) -> UnixStream {
     }
     panic!("CLI did not connect")
 }
-fn state(listener: &UnixListener) {
+fn state(listener: &TcpListener) {
     let s = accept(listener);
     assert_eq!(request(&s), json!({"version":1,"op":"get"}));
     reply(
@@ -72,7 +124,7 @@ fn state(listener: &UnixListener) {
         }),
     );
 }
-fn freeze_copy(l: &UnixListener, s: &UnixStream) {
+fn freeze_copy(l: &TcpListener, s: &TcpStream) {
     let links = json!([[["main2", 1], ["side2", 0]]]);
     reply(
         s,
@@ -85,7 +137,7 @@ fn freeze_copy(l: &UnixListener, s: &UnixStream) {
     );
     reply(&s, json!({"pod":"new","generation":2}));
 }
-fn record(l: &UnixListener, details: Value) {
+fn record(l: &TcpListener, details: Value) {
     let s = accept(l);
     assert_eq!(
         request(&s),
@@ -193,4 +245,136 @@ fn scope_network_uses_its_own_generation() {
         reply(&s, json!({"generation":3}));
     });
     assert!(output.status.success());
+}
+
+#[test]
+fn duplex_exec() {
+    let output = run(&["exec", "default/main", "cat"], |l| {
+        state(l);
+        let s = accept(l);
+        assert_eq!(
+            request(&s),
+            json!({"version":1,"op":"exec","vm":"main","args":["cat"],"tty":false})
+        );
+        reply(&s, json!({"Data":[65,66]}));
+        let input: Value =
+            serde::Deserialize::deserialize(&mut serde_cbor::Deserializer::from_reader(&s))
+                .unwrap();
+        assert_eq!(input, "Eof");
+        reply(&s, json!({"Exit":0}));
+    });
+    assert!(output.status.success(), "{:?}", output.stderr);
+    assert_eq!(output.stdout, b"AB");
+}
+
+#[test]
+fn login_pending_rotation_logout_and_lost_response() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    l.set_nonblocking(true).unwrap();
+    let start = |op: &str| {
+        Command::new(env!("CARGO_BIN_EXE_pasiv"))
+            .env("INLET_URL", format!("http://{}/", l.local_addr().unwrap()))
+            .env_remove("INLET_TOKEN")
+            .env("XDG_STATE_HOME", dir.path())
+            .arg(op)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let login = || {
+        let child = start("login");
+        respond(
+            &l,
+            "POST /session",
+            None,
+            "200 OK",
+            r#"{"access_token":"a","refresh_token":"r","login_url":"https://login.example/private","expires_in":10}"#,
+        );
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(output.stdout, b"https://login.example/private\n");
+    };
+    login();
+    let path = dir
+        .path()
+        .join("pasiv")
+        .read_dir()
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    let pending = start("session");
+    respond(&l, "GET /session", Some("a"), "202 Accepted", "");
+    assert_eq!(pending.wait_with_output().unwrap().stdout, b"pending\n");
+    let mut first = start("session");
+    let mut second = start("session");
+    respond(&l, "GET /session", Some("a"), "401 Unauthorized", "");
+    respond(
+        &l,
+        "POST /refresh",
+        Some("r"),
+        "200 OK",
+        r#"{"access_token":"b","refresh_token":"s","expires_in":10}"#,
+    );
+    for _ in 0..2 {
+        respond(
+            &l,
+            "GET /session",
+            Some("b"),
+            "200 OK",
+            r#"{"sub":"alice"}"#,
+        );
+    }
+    assert!(first.wait().unwrap().success() && second.wait().unwrap().success());
+    let mut logout = start("logout");
+    respond(&l, "DELETE /session", Some("s"), "204 No Content", "");
+    assert!(logout.wait().unwrap().success());
+    assert!(!path.exists());
+    login();
+    let mut lost = start("session");
+    respond(&l, "GET /session", Some("a"), "401 Unauthorized", "");
+    drop(http(&l, "POST /refresh", Some("r")));
+    assert!(!lost.wait().unwrap().success());
+    assert!(!path.exists());
+}
+
+#[test]
+fn rejects_ambiguous_subjects_and_invalid_upgrade() {
+    for sub in ["", "alice:", "alice::team", "alice"] {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        l.set_nonblocking(true).unwrap();
+        let child = Command::new(env!("CARGO_BIN_EXE_pasiv"))
+            .env("INLET_URL", format!("http://{}", l.local_addr().unwrap()))
+            .env("INLET_TOKEN", "access_private")
+            .arg("metrics")
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        respond(
+            &l,
+            "GET /session",
+            Some("access_private"),
+            "200 OK",
+            &json!({"sub":sub}).to_string(),
+        );
+        if sub == "alice" {
+            respond(&l, "GET /stream", Some("access_private"), "200 OK", "");
+        }
+        let output = child.wait_with_output().unwrap();
+        let err = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success());
+        assert!(!err.contains("access_private"));
+        assert!(
+            err.contains(if sub == "alice" {
+                "upgrade failed"
+            } else {
+                "invalid Inlet subject"
+            }),
+            "{err}"
+        );
+    }
 }

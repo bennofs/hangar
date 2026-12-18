@@ -32,8 +32,8 @@ fn sparse(src: &Path, mut out: &File, size: Option<u64>) -> Result<()> {
 }
 pub fn export(api: &Api, p: &Value, path: &Path) -> Result<()> {
     ensure!(
-        api.path == Path::new("/run/pasiv.sock"),
-        "export requires the local system daemon"
+        api.inlet.local(),
+        "export requires a loopback Inlet on the Pasiv host"
     );
     ensure!(
         p["spec"]["frozen"] == true && p["vms"].as_array().is_some_and(|v| v.len() == 1),

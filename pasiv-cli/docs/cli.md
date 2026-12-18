@@ -1,11 +1,72 @@
 # Pasiv CLI
 
 Build the client with `cargo build --locked` or `./build` (Nix). Install it
-with `nix profile install .`. Run `pasiv` as root on the daemon host. It connects to
-`/run/pasiv.sock`. Use `--host unix` to select this socket or
-`--host unix:///absolute/path` for another local socket. The flag overrides
-`PASIV_HOST`. Select a server namespace with `--namespace` or
-`PASIV_NAMESPACE`. The CLI defaults to `default`.
+with `nix profile install .`.
+
+## Sign in through Inlet
+
+The CLI connects directly to Inlet. Set `INLET_URL` or pass
+`--inlet-url` before the command. The default is `http://127.0.0.1:8080`.
+Use HTTPS for remote connections. Inlet and any reverse proxy must support
+HTTP/1.1 Upgrade with protocol `pasiv/1`.
+
+```sh
+export INLET_URL=https://inlet.example
+pasiv login
+# Open the private link printed by login and complete sign-in.
+pasiv session
+pasiv --namespace build ls
+```
+
+Only open a link from your own terminal. `pasiv session` prints `pending`
+until browser approval, then shows the OIDC subject. `pasiv logout` revokes
+the session or cancels pending login. Log out before switching users.
+A new login replaces the locally saved credentials for that origin.
+
+The CLI stores one private token pair per origin under
+`$XDG_STATE_HOME/pasiv` (default `~/.local/state/pasiv`). It serializes
+rotation across processes and refreshes on a 401 from `GET /session`.
+Inlet invalidates existing streams on rotation. If a refresh response is
+lost, log in again. The CLI discards the old pair before attempting rotation
+because replaying a spent refresh token revokes the session.
+
+For automation, set `INLET_TOKEN` to an Inlet access token in a private
+environment. It overrides saved credentials and is never refreshed. Logout
+with this variable set revokes the supplied session and leaves saved files
+alone. Unset the variable before using browser login. Delegated tokens
+cannot identify a user through `GET /session`.
+
+Select a namespace suffix with `--namespace` or `PASIV_NAMESPACE`
+(default `default`). For subject `alice`, suffix `build` selects
+`alice::build`. The CLI reads the subject from Inlet for each command.
+Subjects must be nonblank, contain no `::` and never end in a colon.
+The suffix must be nonblank and the full namespace at most 255 UTF-8 bytes.
+
+## Deploy the Pasiv weir
+
+From `pasiv-cli` in the repository checkout, build the standalone policy
+against the sibling Inlet SDK.
+
+```sh
+rustup target add wasm32-unknown-unknown
+cargo test --locked --manifest-path weir/Cargo.toml
+cargo build --locked --manifest-path weir/Cargo.toml --release --target wasm32-unknown-unknown
+```
+
+Set Inlet's root `weir` to the absolute path of
+`weir/target/wasm32-unknown-unknown/release/pasiv_weir.wasm` and set
+`session_size` to at least 256 bytes. Follow [Inlet setup](../../inlet/GUIDE.md)
+for OIDC and socket permissions. Keep the Pasiv socket private and reserve
+the qualified namespaces for this provider. Check existing namespace
+ownership before enabling the policy.
+
+The weir checks the authenticated subject and exact namespace on each new
+operation. It accepts known Pasiv v1 operations, validates targets and
+nested specs, and rejects duplicate or unexpected fields. Metadata data
+can contain arbitrary JSON values. Pasiv checks resource ownership within
+the namespace and validates current state and generations. Only `exec`
+and `attach` accept further input, using the CLI's named CBOR encoding
+for Data, Size, Interrupt, Detach and Eof. A denied request ends the stream.
 
 ## Start a VM
 
@@ -78,7 +139,8 @@ disk-only copy.
 `docker://` reference and optionally `--fs xfs` (default ext4). Use
 `--client-pull` for local Skopeo. With `--raw`, supply a file or HTTPS URL.
 Use `--digest sha256:…` to verify the result. Import replaces an existing
-image by name. Export requires a new destination and the system socket.
+image by name. Export requires a new destination and a trusted Inlet on the same
+Pasiv host at `127.0.0.1` or `[::1]`. Do not use a forwarded port.
 It reads frozen single-VM files in the local state directory, checks the
 image again before publishing and preserves holes. A saved-memory image
 produces a directory with disk, settings and backend state. Exporting an
@@ -95,8 +157,9 @@ Changing a VM's uplink requires a stopped VM without saved RAM.
 ## Testing
 
 Run `cargo test --locked` for local tests. For the end-to-end suite, use
-a dedicated host with a running Pasiv daemon and jq installed. Run as root
-from the checkout on that host.
+a dedicated host with Pasiv, local Inlet, jq and BusyBox installed. Sign in
+as the account running the tests, with permission to read local image
+files for export. Run from the checkout on that host.
 
 ```sh
 PATH="$(./build)/bin:$PATH" bash tests/cli.sh

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Run only on a dedicated test deployment.
 set -euo pipefail
-export PASIV_HOST=unix PASIV_SCOPE=default
+export PASIV_SCOPE=default
+pasiv session
 tmp=$(mktemp -d)
 vm=cli-${tmp##*.}
 image=$vm-image
