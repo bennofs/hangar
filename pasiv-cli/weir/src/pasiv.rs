@@ -72,30 +72,15 @@ pub(crate) enum BrokerOp {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum SupervisorOp {
-    Metrics {
-        vm: String,
-    },
-    Serial {
-        vm: String,
-    },
-    Start {
-        pod: String,
-    },
-    Resume {
-        pod: String,
-    },
-    Stop {
-        pod: String,
-    },
+    Metrics { vm: String },
+    Serial { vm: String },
+    Start { pod: String },
+    Restore { pod: String },
+    Stop { pod: String },
     Kill(KillTarget),
-    Copy {
-        pod: String,
-        #[serde(default)]
-        fresh: bool,
-    },
-    Suspend {
-        pod: String,
-    },
+    Copy { pod: String },
+    Checkpoint { pod: String },
+    Discard { pod: String },
 }
 
 #[derive(Serialize, Deserialize)]

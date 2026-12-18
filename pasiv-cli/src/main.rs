@@ -44,15 +44,18 @@ enum Op {
     Logout,
     /// Boot an existing VM or create one from a VM or image
     Run(Run),
-    /// Copy a VM or image into a frozen image
-    Cp {
+    /// Clone a VM or image and its existing checkpoint into a stopped VM
+    #[command(visible_alias = "cp")]
+    Copy {
         name: String,
-        /// Copy a VM or image, including saved memory when available
         #[arg(short, long)]
         from: String,
-        /// Copy only disk and settings
-        #[arg(long)]
-        fresh: bool,
+    },
+    /// Copy a VM or image into a frozen image
+    Publish {
+        name: String,
+        #[arg(short, long)]
+        from: String,
         /// Publish the image in the global scope
         #[arg(long)]
         public: bool,
@@ -86,10 +89,14 @@ enum Op {
     Kill { vm: String },
     /// Delete a stopped VM or image
     Rm { vm: String },
-    /// Save a running pod including RAM
-    Suspend { vm: String },
-    /// Restore a suspended pod
-    Resume { vm: String },
+    /// Cold boot a stopped VM from its current disk
+    Start { vm: String },
+    /// Save or replace the running pod's checkpoint and continue running
+    Checkpoint { vm: String },
+    /// Discard the checkpoint without changing the current disk or runtime
+    Discard { vm: String },
+    /// Roll a stopped pod back to its checkpoint and run it
+    Restore { vm: String },
     /// Connect to the main workload (Ctrl-P Ctrl-Q to detach)
     Attach { vm: String },
     /// Execute a command over vsock
@@ -120,14 +127,11 @@ struct Run {
     /// Fail if the VM does not exist
     #[arg(long, conflicts_with = "from")]
     no_create: bool,
-    /// Copy a VM or image, including saved memory when available
+    /// Copy a VM or image, including any existing checkpoint
     #[arg(short, long)]
     from: Option<String>,
-    /// Copy only disk and settings
-    #[arg(long, conflicts_with = "no_create")]
-    fresh: bool,
     /// Start with an empty host-sized disk
-    #[arg(long,requires="initrd",conflicts_with_all=["from","no_create","fresh"])]
+    #[arg(long,requires="initrd",conflicts_with_all=["from","no_create"])]
     blank: bool,
     /// Boot a tools VM with the disk unmounted
     #[arg(long, group = "boot")]
@@ -308,31 +312,24 @@ fn main() -> Result<()> {
         Op::Ls { filter, json } => c.list(filter, json),
         Op::Inspect { vm } => c.inspect(&vm),
         Op::Run(run) => c.run(run),
-        Op::Cp {
+        Op::Copy { name, from } => c.copy(name, from),
+        Op::Publish {
             name,
             from,
-            fresh,
             public,
             replace,
-        } => c.copy(name, from, fresh, public, replace),
+        } => c.publish(name, from, public, replace),
         Op::Import(args) => args.run(&mut c),
         Op::Export { image, path } => export::export(&api, &c.describe(c.find(&image)?), &path),
         Op::Attach { vm } => api.process(c.find_vm(&vm)?, None, false),
         Op::Exec { vm, tty, command } => api.process(c.find_vm(&vm)?, Some(command), tty),
         Op::Kill { vm } => c.kill(&vm),
-        Op::Stop { ref vm }
-        | Op::Rm { ref vm }
-        | Op::Suspend { ref vm }
-        | Op::Resume { ref vm } => {
-            let action = match op {
-                Op::Stop { .. } => "stop",
-                Op::Rm { .. } => "delete",
-                Op::Suspend { .. } => "suspend",
-                _ => "resume",
-            };
-            api.mutate(action, c.find(vm)?, json!({}))?;
-            Ok(())
-        }
+        Op::Start { vm } => c.lifecycle("start", &vm),
+        Op::Stop { vm } => c.lifecycle("stop", &vm),
+        Op::Rm { vm } => c.lifecycle("delete", &vm),
+        Op::Checkpoint { vm } => c.lifecycle("checkpoint", &vm),
+        Op::Discard { vm } => c.lifecycle("discard", &vm),
+        Op::Restore { vm } => c.lifecycle("restore", &vm),
         Op::Metrics { vm: Some(ref vm) } | Op::Serial { ref vm } => {
             let req = json!({"vm":c.find_vm(vm)?.1["vm"]});
             if matches!(op, Op::Serial { .. }) {

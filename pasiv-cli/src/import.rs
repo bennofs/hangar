@@ -233,8 +233,7 @@ impl Import {
             } else {
                 serde_json::from_value::<Vec<String>>(report["command"].clone())?
             };
-            let config =
-                json!({"mode":"container","args":args,"copy_ram":true,"stop_on_exit":true});
+            let config = json!({"mode":"container","args":args,"stop_on_exit":true});
             api.mutate("update", &pod["vms"][0], json!({"spec":config}))?;
             let details = json!({"digest":hash,"fs":(!raw).then(||kind.get_name()),"size":length});
             Ok(details)

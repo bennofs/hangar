@@ -38,16 +38,25 @@ done
 echo 'CLI names, process streams, copy, lifecycle and raw image round trip'
 id=$(pasiv run "$vm" --initrd --blank -dt -- sh -c 'printf first; read line; printf second; exit 23')
 if [[ ${PASIV_SNAPSHOTS:-} == 1 ]]; then
-  pasiv cp "$image" -f "$vm"
-  printf 'go\n' | timeout 60 pasiv run "$copy" -tf "$image" >"$tmp/restored" && exit 1 || test "$?" = 23
+  pasiv checkpoint "$vm"
+  pasiv inspect "$vm" | jq -e '.running and .checkpoint' >/dev/null
+  restored=$(pasiv copy "$copy" -f "$vm")
+  pasiv inspect "$copy" | jq -e --arg id "$restored" '.id == $id and .state == "stopped" and .checkpoint' >/dev/null
+  pasiv discard "$vm"
+  pasiv restore "$copy"
+  if pasiv restore "$copy" 2>/dev/null; then exit 1; fi
+  printf 'go\n' | timeout 60 pasiv attach "$copy" >"$tmp/restored" && exit 1 || test "$?" = 23
   grep -q second "$tmp/restored"
   pasiv kill "$copy"
-  pasiv rm "$copy"
-  restored=$(timeout 60 pasiv run "$copy" -dtf "$image" </dev/null)
-  pasiv inspect "$copy" | jq -e --arg id "$restored" '.id == $id and .running' >/dev/null
+  pasiv start "$copy"
+  pasiv inspect "$copy" | jq -e '.running and .checkpoint' >/dev/null
   pasiv kill "$copy"
+  pasiv restore "$copy"
+  pasiv inspect "$copy" | jq -e '.running and .checkpoint' >/dev/null
+  pasiv kill "$copy"
+  pasiv discard "$copy"
+  if pasiv restore "$copy" 2>/dev/null; then exit 1; fi
   pasiv rm "$copy"
-  pasiv rm "$image"
 fi
 test "$(printf '\020\021' | pasiv attach "$vm")" = first
 printf 'go\n' | pasiv attach "$vm" >"$tmp/reattach" && exit 1 || test "$?" = 23
@@ -58,13 +67,13 @@ test "$(printf hello | pasiv exec "vm/$vm" cat)" = hello
 pasiv exec "$id" sh -c 'echo err >&2; exit 42' 2>"$tmp/err" && exit 1 || test "$?" = 42
 grep -qx err "$tmp/err"
 pasiv metrics "$vm" | jq -e '.capacity_bytes > 0' >/dev/null
-pasiv cp "$image" -f "$vm" --fresh
-pasiv inspect "image/$image" | jq -e '.frozen and (.memory_snapshot|not)' >/dev/null
+pasiv publish "$image" -f "$vm"
+pasiv inspect "image/$image" | jq -e '.frozen and (.checkpoint == false)' >/dev/null
 pasiv exec "$vm" cat /bin/busybox >"$tmp/busybox"
 pasiv stop "$vm"
 pasiv inspect "$vm" | jq -e '.state == "stopped" and .mode == "initrd"' >/dev/null
 pasiv rm "$vm"
-test "$(pasiv run "$copy" -f "$image" --fresh --tty=false -- sh -c 'echo short')" = short
+test "$(pasiv run "$copy" -f "$image" --tty=false -- sh -c 'echo short')" = short
 pasiv rm "$copy"
 pasiv run "$copy" -d -f "$image" --tty=false -- sh -c 'printf out; printf err >&2; exit 17'
 for i in {1..100}; do
@@ -82,7 +91,7 @@ pasiv rm "$image"
 dd if=/dev/urandom of="$tmp/raw" bs=512 count=32 status=none
 pasiv import "$image" "$tmp/raw" --raw --digest "sha256:$(sha256sum "$tmp/raw" | cut -d' ' -f1)"
 old=$(pasiv inspect "$image" | jq -r .id)
-pasiv cp "$image" -f "$old" --replace
+pasiv publish "$image" -f "$old" --replace
 pasiv inspect "$old" | jq -e '.name == null and .size == 16384' >/dev/null
 pasiv rm "$old"
 pasiv export "$image" "$tmp/export"

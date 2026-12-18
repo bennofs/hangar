@@ -30,6 +30,40 @@ fn sparse(src: &Path, mut out: &File, size: Option<u64>) -> Result<()> {
     out.sync_all()?;
     Ok(())
 }
+fn disks(src: &Path, dst: &Path) -> Result<()> {
+    for name in ["disk", "tpm-state"] {
+        let input = src.join(name);
+        if name == "disk" || input.try_exists()? {
+            sparse(&input, &File::create_new(dst.join(name))?, None)?;
+        }
+    }
+    Ok(())
+}
+
+fn export_checkpoint(src: &Path, dir: &Path, vm: &Value) -> Result<()> {
+    let slot = match vm["status"]["checkpoint_slot"].as_str() {
+        Some(slot @ ("a" | "b")) => slot,
+        _ => bail!("invalid checkpoint slot"),
+    };
+    disks(src, dir)?;
+    serde_json::to_writer_pretty(File::create_new(dir.join("settings.json"))?, vm)?;
+    let checkpoint = src.join(format!("checkpoint-{slot}"));
+    let out = dir.join("checkpoint");
+    fs::create_dir(&out)?;
+    disks(&checkpoint, &out)?;
+    let state = out.join("state");
+    fs::create_dir(&state)?;
+    for entry in fs::read_dir(checkpoint.join("state"))? {
+        let entry = entry?;
+        sparse(
+            &entry.path(),
+            &File::create_new(state.join(entry.file_name()))?,
+            None,
+        )?;
+    }
+    Ok(())
+}
+
 pub fn export(api: &Api, p: &Value, path: &Path) -> Result<()> {
     ensure!(
         api.inlet.local(),
@@ -55,7 +89,7 @@ pub fn export(api: &Api, p: &Value, path: &Path) -> Result<()> {
         );
         Ok(())
     };
-    if vm["status"]["saved"] != true {
+    if vm["status"]["checkpoint"] != true {
         let out = tempfile::NamedTempFile::new_in(parent)?;
         sparse(&src.join("disk"), out.as_file(), p["size"].as_u64())?;
         verify()?;
@@ -65,23 +99,37 @@ pub fn export(api: &Api, p: &Value, path: &Path) -> Result<()> {
             .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
             .tempdir_in(parent)?;
         let dir = tmp.path();
-        sparse(
-            &src.join("disk"),
-            &File::create_new(dir.join("disk"))?,
-            None,
-        )?;
-        serde_json::to_writer_pretty(File::create_new(dir.join("settings.json"))?, vm)?;
-        fs::create_dir(dir.join("state"))?;
-        for entry in fs::read_dir(src.join("state"))? {
-            let entry = entry?;
-            sparse(
-                &entry.path(),
-                &File::create_new(dir.join("state").join(entry.file_name()))?,
-                None,
-            )?;
-        }
+        export_checkpoint(&src, dir, vm)?;
         verify()?;
         rfs::renameat_with(rfs::CWD, dir, rfs::CWD, path, rfs::RenameFlags::NOREPLACE)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exports_current_disk_and_active_checkpoint_separately() -> Result<()> {
+        let src = tempfile::tempdir()?;
+        let dst = tempfile::tempdir()?;
+        let vm = json!({"status":{"checkpoint":true,"checkpoint_slot":"b"}});
+        fs::write(src.path().join("disk"), b"current")?;
+        let checkpoint = src.path().join("checkpoint-b");
+        fs::create_dir_all(checkpoint.join("state"))?;
+        fs::write(checkpoint.join("disk"), b"old")?;
+        fs::write(checkpoint.join("tpm-state"), b"tpm")?;
+        fs::write(checkpoint.join("state/ram"), b"memory")?;
+        export_checkpoint(src.path(), dst.path(), &vm)?;
+        for (path, expected) in [
+            ("disk", "current"),
+            ("checkpoint/disk", "old"),
+            ("checkpoint/tpm-state", "tpm"),
+            ("checkpoint/state/ram", "memory"),
+        ] {
+            assert_eq!(fs::read_to_string(dst.path().join(path))?, expected);
+        }
+        Ok(())
+    }
 }

@@ -89,7 +89,7 @@ pasiv exec tools -t sh
 pasiv metrics tools
 pasiv serial tools
 pasiv stop tools
-pasiv cp base -f tools
+pasiv publish base -f tools
 pasiv run demo --from base -- sh -c 'echo hello'
 pasiv rm demo
 ```
@@ -110,8 +110,7 @@ and `--windows`. The two firmware modes require Cloud Hypervisor.
 Use `--backend cloud-hypervisor` to select it for Linux.
 
 Foreground runs return the process status. New foreground workloads stop the
-VM on exit. When restoring memory, `run` attaches to the saved workload
-unless you pass `-d`. The saved stop-on-exit setting still applies.
+VM on exit. Like `start`, `run` always boots from the current disk.
 Use `-t` for a terminal, Ctrl-P Ctrl-Q to detach and `pasiv attach NAME` to
 connect again. Each attachment replays and clears the last 64 KiB of output
 produced while detached, then shows live output. If the workload has
@@ -120,7 +119,41 @@ remaining output and exit status. With `-d`, `run` prints the pod ID and
 keeps newly booted VMs up after the process exits. Firmware and systemd
 boots run detached. `stop` waits indefinitely for graceful shutdown.
 To force poweroff while it waits, run `kill` with the pod name or pod ID
-from another terminal. Use `suspend` and `resume` to preserve the entire pod.
+from another terminal.
+
+## Copy and restore
+
+`copy NAME -f SOURCE` (alias `cp`) creates a stopped VM from a running or
+stopped pod or a frozen image. It copies the current disk and any existing
+checkpoint independently. It never takes a new checkpoint. Use `start NAME`
+to cold boot the copy from its current disk, or `restore NAME` to roll it
+back to the checkpoint and run it. Both commands require a stopped pod
+and run detached. Use `attach NAME` to connect to the workload.
+
+```sh
+pasiv start tools
+pasiv checkpoint tools
+pasiv copy experiment -f tools
+pasiv restore experiment
+pasiv kill experiment
+pasiv restore experiment
+pasiv discard experiment
+```
+
+`checkpoint` saves RAM, execution state, TPM state if present, and a
+matching copy-on-write disk snapshot for the whole pod. The source keeps
+running. Each pod has one checkpoint. A successful checkpoint replaces
+the previous one. A failed replacement leaves it intact. To free runtime
+resources after saving, run `kill NAME`. A later restore returns to the
+checkpoint, losing changes made between the checkpoint and the kill.
+
+`restore` requires a checkpoint and replaces the current disk with a writable
+clone of the saved disk. The checkpoint survives repeated restores, cold
+boots, stops and kills. Use `ls` or the `checkpoint` field in `inspect` to
+check for one. `discard` deletes it on a running or stopped VM and leaves
+the current disk, running workload and other copies alone. Discard before
+changing VM settings, including changes made by `run`. To customize a copy
+of a checkpointed VM, use `copy`, then `discard` on the copy, then `run`.
 
 ## Images and scopes
 
@@ -142,10 +175,11 @@ Deleting a pod releases its name. An unnamed metadata object owned by the
 pod stores its scope and image details independently of the name binding.
 Pods without such a record appear in the default scope.
 
-`cp NAME -f SOURCE` creates a frozen image. Use `--replace` to retain the
-previous image by ID and `--public` to put the new name in `global`.
-A live managed copy can include RAM. Use `--fresh` on `cp` or `run` for a
-disk-only copy.
+`publish NAME -f SOURCE` creates a frozen image including any existing
+checkpoint. Use `--replace` to retain the previous image by ID and
+`--public` to put the new name in `global`. Checkpoints can contain sensitive
+data from memory and disk. To publish only the current disk and settings,
+copy the VM and discard the copy’s checkpoint before publishing it.
 
 `import` builds an image in a tools VM. Supply an OCI archive or a
 `docker://` reference and optionally `--fs xfs` (default ext4). Use
@@ -154,8 +188,9 @@ Use `--digest sha256:…` to verify the result. Import replaces an existing
 image by name. Export requires a new destination and a trusted Inlet on the same
 Pasiv host at `127.0.0.1` or `[::1]`. Do not use a forwarded port.
 It reads frozen single-VM files in the local state directory, checks the
-image again before publishing and preserves holes. A saved-memory image
-produces a directory with disk, settings and backend state. Exporting an
+image again before publishing and preserves holes. An image with a checkpoint
+produces a directory with current disk and settings plus a `checkpoint/`
+directory with the saved disk and backend state. Exporting an
 unmodified raw import preserves its original length.
 
 ## Resources and networking
@@ -164,14 +199,16 @@ VMs use host CPU, memory and disk capacity. Each VM has one disk.
 
 Networking defaults to isolated. Use `run --online`, `network NAME online`
 or `network scope online` to enable an uplink. Use `offline` to disable it.
-Changing a VM's uplink requires a stopped VM without saved RAM.
+Changing a VM's uplink requires a stopped VM without a checkpoint.
 
 ## Testing
 
 Run `cargo test --locked` for local tests. For the end-to-end suite, use
 a dedicated host with Pasiv, local Inlet, jq and BusyBox installed. Sign in
 as the account running the tests, with permission to read local image
-files for export. Run from the checkout on that host.
+files for export. Set `PASIV_SNAPSHOTS=1` to exercise checkpoint, copy,
+restore and discard on a host with snapshot support. Run from the checkout
+on that host.
 
 ```sh
 PATH="$(./build)/bin:$PATH" bash tests/cli.sh

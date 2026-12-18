@@ -198,7 +198,7 @@ impl<'a> Catalog<'a> {
         v["addresses"] = status["network"].clone();
         v["running"] = status["running"].clone();
         v["exit"] = status["exit"].clone();
-        v["memory_snapshot"] = status["saved"].clone();
+        v["checkpoint"] = p["status"]["checkpoint"].clone();
         if image {
             v["public"] = json!(self.scope_of(p) == "global");
             v["restore"] = cfg.clone();
@@ -295,18 +295,31 @@ impl<'a> Catalog<'a> {
         }
         Ok(())
     }
-    pub fn copy(
+    pub fn lifecycle(&self, op: &str, target: &str) -> Result<()> {
+        self.api.mutate(op, self.find(target)?, json!({}))?;
+        Ok(())
+    }
+    pub fn copy(&self, name: String, from: String) -> Result<()> {
+        let name = name.strip_prefix("vm/").unwrap_or(&name);
+        validate(name)?;
+        ensure!(self.selected != "global", "global only contains images");
+        ensure!(self.lookup(name)?.is_none(), "{name} already exists");
+        let p = self.api.mutate("copy", self.find(&from)?, json!({}))?;
+        self.finish_publication(&p, self.bind_name(&p, name, json!({})))?;
+        println!("{}", id(&p));
+        Ok(())
+    }
+    pub fn publish(
         &mut self,
         name: String,
         from: String,
-        fresh: bool,
         public: bool,
         replace: bool,
     ) -> Result<()> {
         let src = self.find(&from)?.clone();
         let name = self.destination(&name, public, replace)?;
         let details = self.record(&src)["details"].clone();
-        let p = self.api.mutate("copy", &src, json!({"fresh":fresh}))?;
+        let p = self.api.mutate("copy", &src, json!({}))?;
         self.publish_image(&p, name, details)?;
         println!("{}", id(&p));
         Ok(())
@@ -331,7 +344,7 @@ impl<'a> Catalog<'a> {
         let source = if let Some(p) = existing {
             ensure!(kind(p) == "vm", "cannot start an image");
             ensure!(
-                r.from.is_none() && !r.blank && !r.fresh,
+                r.from.is_none() && !r.blank,
                 "cannot replace an existing VM"
             );
             ensure!(p["status"]["state"] == "stopped", "VM must be stopped");
@@ -356,22 +369,11 @@ impl<'a> Catalog<'a> {
             || {
                 json!({
                     "mode":"initrd","backend":"firecracker","args":[],"tty":false,
-                    "interfaces":5,"uplink":false,"copy_ram":true,"stop_on_exit":false
+                    "interfaces":5,"uplink":false,"stop_on_exit":false
                 })
             },
             |p| p["vms"][0]["spec"].clone(),
         );
-        let restoring = source.is_some_and(|p| {
-            let vm = &p["vms"][0];
-            let saved = vm["status"]["saved"] == true;
-            if new {
-                !r.fresh
-                    && vm["spec"]["copy_ram"] == true
-                    && (saved || vm["status"]["running"] == true)
-            } else {
-                saved
-            }
-        });
         let mode = if r.initrd {
             Some("initrd")
         } else if r.linux || (r.tty == Some(true) && cfg["mode"] == "systemd" && !r.systemd) {
@@ -410,7 +412,7 @@ impl<'a> Catalog<'a> {
         if !r.command.is_empty() {
             cfg["args"] = json!(r.command);
         }
-        let shell = !restoring && cfg["mode"] == "initrd" && cfg["args"] == json!([]) && !r.detach;
+        let shell = cfg["mode"] == "initrd" && cfg["args"] == json!([]) && !r.detach;
         if shell {
             cfg["args"] = json!(["/bin/sh"]);
         }
@@ -425,13 +427,10 @@ impl<'a> Catalog<'a> {
             cfg["uplink"] = json!(true);
         }
         let foreground = managed && !r.detach;
-        if !restoring {
-            cfg["stop_on_exit"] = json!(foreground);
-            cfg["copy_ram"] = json!(!firmware);
-        }
+        cfg["stop_on_exit"] = json!(foreground);
         let p = match source {
             None => self.api.create(&cfg)?,
-            Some(p) if new => self.api.mutate("copy", p, json!({"fresh":r.fresh}))?,
+            Some(p) if new => self.api.mutate("copy", p, json!({}))?,
             Some(p) => p.clone(),
         };
         let vm = &p["vms"][0];
@@ -498,8 +497,8 @@ fn list(mut rows: Vec<Value>, filter: Option<String>, json: bool) -> Result<()> 
         .collect();
     let width = names.iter().map(String::len).max().unwrap_or(0).max(4);
     println!(
-        "{:<width$}  {:<8}  {:>10}  {:>4}",
-        "NAME", "STATE", "MEMORY", "CPUS"
+        "{:<width$}  {:<8}  {:<10}  {:>10}  {:>4}",
+        "NAME", "STATE", "CHECKPOINT", "MEMORY", "CPUS"
     );
     for (row, name) in rows.iter().zip(names) {
         let memory = match row["memory"].as_u64() {
@@ -511,8 +510,13 @@ fn list(mut rows: Vec<Value>, filter: Option<String>, json: bool) -> Result<()> 
             .as_u64()
             .map_or_else(|| "-".into(), |n| n.to_string());
         println!(
-            "{name:<width$}  {:<8}  {memory:>10}  {cpus:>4}",
-            row["state"].as_str().unwrap_or("-")
+            "{name:<width$}  {:<8}  {:<10}  {memory:>10}  {cpus:>4}",
+            row["state"].as_str().unwrap_or("-"),
+            if row["checkpoint"] == true {
+                "yes"
+            } else {
+                "-"
+            }
         );
     }
     Ok(())

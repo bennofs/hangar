@@ -122,8 +122,8 @@ fn state(listener: &TcpListener) {
             ],
             "pods":[
                 {"pod":"old","generation":2,"spec":{"frozen":true,"links":[]},"vms":[{}]},
-                {"pod":"src","generation":3,"spec":{"frozen":false,"links":[]},"status":{"state":"stopped"},
-                 "vms":[{"pod":"src","vm":"main","spec":{"pod":"src","mode":"initrd","args":[],"stop_on_exit":false}},{"pod":"src","vm":"side"}]}
+                {"pod":"src","generation":3,"spec":{"frozen":false,"links":[]},"status":{"state":"stopped","checkpoint":true},
+                 "vms":[{"pod":"src","vm":"main","spec":{"pod":"src","mode":"initrd","args":[],"stop_on_exit":false},"status":{"checkpoint":true}},{"pod":"src","vm":"side"}]}
             ]
         }),
     );
@@ -152,23 +152,44 @@ fn record(l: &TcpListener, details: Value) {
 }
 
 #[test]
+fn copy_binds_a_stopped_vm_without_freezing_or_starting_it() {
+    for op in ["copy", "cp"] {
+        let output = run(&[op, "vm/clone", "-f", "default/builder"], |l| {
+            state(l);
+            let s = accept(l);
+            assert_eq!(request(&s), json!({"version":1,"op":"copy","pod":"src"}));
+            reply(
+                &s,
+                json!({"pod":"new","status":{"state":"stopped","checkpoint":true}}),
+            );
+            record(l, json!({}));
+            let s = accept(l);
+            assert_eq!(
+                request(&s),
+                json!({"op":"create","kind":"metadata","version":1,
+                "spec":{"extension":"pasiv/cli/v1","name":"name/team/clone","owner":{"pod":"new"},"data":{}}})
+            );
+            reply(&s, json!({"generation":1}));
+        });
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"new\n");
+    }
+}
+
+#[test]
 fn replace_across_scopes_preserves_metadata_and_previous_id() {
     let output = run(
         &[
-            "cp",
+            "publish",
             "image/base",
             "-f",
             "default/vm/builder",
             "--replace",
-            "--fresh",
         ],
         |l| {
             state(l);
             let s = accept(l);
-            assert_eq!(
-                request(&s),
-                json!({"version":1,"op":"copy","pod":"src","fresh":true})
-            );
+            assert_eq!(request(&s), json!({"version":1,"op":"copy","pod":"src"}));
             freeze_copy(l, &s);
             record(l, json!({"size":32}));
             let s = accept(l);
@@ -185,7 +206,7 @@ fn replace_across_scopes_preserves_metadata_and_previous_id() {
 }
 #[test]
 fn failed_publication_removes_only_the_new_copy() {
-    let output = run(&["cp", "other", "-f", "base"], |l| {
+    let output = run(&["publish", "other", "-f", "base"], |l| {
         state(l);
         let s = accept(l);
         assert_eq!(request(&s)["pod"], "old");
@@ -226,8 +247,20 @@ fn kill_selects_exactly_one_resource_by_id() {
 }
 
 #[test]
+fn run_cold_boots_even_when_a_checkpoint_exists() {
+    let output = run(&["run", "default/builder", "-d"], |l| {
+        state(l);
+        let s = accept(l);
+        assert_eq!(request(&s), json!({"op":"start","version":1,"pod":"src"}));
+        reply(&s, json!({"pod":"src"}));
+    });
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"src\n");
+}
+
+#[test]
 fn lifecycle_commands_omit_generation() {
-    for op in ["stop", "kill", "suspend", "resume"] {
+    for op in ["start", "stop", "kill", "checkpoint", "discard", "restore"] {
         let output = run(&[op, "default/builder"], |listener| {
             state(listener);
             let socket = accept(listener);
