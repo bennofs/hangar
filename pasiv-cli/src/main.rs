@@ -44,25 +44,11 @@ enum Op {
     Logout,
     /// Boot an existing VM or create one from a VM or image
     Run(Run),
-    /// Clone a VM or image and its existing checkpoint into a stopped VM
-    #[command(visible_alias = "cp")]
-    Copy {
-        name: String,
-        #[arg(short, long)]
-        from: String,
-    },
-    /// Copy a VM or image into a frozen image
-    Publish {
-        name: String,
-        #[arg(short, long)]
-        from: String,
-        /// Publish the image in the global scope
-        #[arg(long)]
-        public: bool,
-        /// Keep the previous image by ID
-        #[arg(long)]
-        replace: bool,
-    },
+    /// Copy a pod and its existing checkpoint into a stopped pod
+    #[command(visible_alias = "copy")]
+    Cp { source: String, dest: String },
+    /// Freeze a stopped pod in place
+    Freeze { pod: String },
     /// Build an image from an OCI archive, registry, raw file or HTTPS URL
     Import(import::Import),
     /// Export a stopped VM or frozen image as a sparse disk or state directory
@@ -315,13 +301,8 @@ fn main() -> Result<()> {
         Op::Ls { filter, json } => c.list(filter, json),
         Op::Inspect { vm } => c.inspect(&vm),
         Op::Run(run) => c.run(run),
-        Op::Copy { name, from } => c.copy(name, from),
-        Op::Publish {
-            name,
-            from,
-            public,
-            replace,
-        } => c.publish(name, from, public, replace),
+        Op::Cp { source, dest } => c.copy(source, dest),
+        Op::Freeze { pod } => c.freeze(&pod),
         Op::Import(args) => args.run(&mut c),
         Op::Export { vm, path } => export::export(&c, &vm, &path),
         Op::Attach { vm } => api.process(c.find_vm(&vm)?, None, false),

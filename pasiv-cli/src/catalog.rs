@@ -246,14 +246,14 @@ impl<'a> Catalog<'a> {
         );
         list(rows, filter, json)
     }
-    pub fn destination(&mut self, name: &str, public: bool, replace: bool) -> Result<String> {
+    pub fn destination(&mut self, name: &str, public: bool) -> Result<String> {
         if public {
             self.selected = "global".into()
         }
         let name = name.strip_prefix("image/").unwrap_or(name);
         validate(name)?;
         if let Some(p) = self.lookup(name)? {
-            ensure!(replace && kind(p) == "image", "{name} already exists");
+            ensure!(kind(p) == "image", "{name} already exists");
         }
         Ok(name.into())
     }
@@ -277,12 +277,18 @@ impl<'a> Catalog<'a> {
         }
         Ok(())
     }
-    pub fn publish_image(&self, p: &Value, name: String, details: Value) -> Result<()> {
+    fn freeze_pod(&self, p: &Value) -> Result<Value> {
         let mut spec = p["spec"].clone();
         spec["frozen"] = json!(true);
+        self.api.mutate("update", p, json!({"spec":spec}))
+    }
+    pub fn freeze(&self, target: &str) -> Result<()> {
+        self.freeze_pod(self.find(target)?)?;
+        Ok(())
+    }
+    pub fn publish_image(&self, p: &Value, name: String, details: Value) -> Result<()> {
         let result = self
-            .api
-            .mutate("update", p, json!({"spec":spec}))
+            .freeze_pod(p)
             .and_then(|image| self.bind_name(&image, &name, details));
         self.finish_publication(p, result)
     }
@@ -299,28 +305,13 @@ impl<'a> Catalog<'a> {
         self.api.mutate(op, self.find(target)?, json!({}))?;
         Ok(())
     }
-    pub fn copy(&self, name: String, from: String) -> Result<()> {
+    pub fn copy(&self, from: String, name: String) -> Result<()> {
         let name = name.strip_prefix("vm/").unwrap_or(&name);
         validate(name)?;
         ensure!(self.selected != "global", "global only contains images");
         ensure!(self.lookup(name)?.is_none(), "{name} already exists");
         let p = self.api.mutate("copy", self.find(&from)?, json!({}))?;
         self.finish_publication(&p, self.bind_name(&p, name, json!({})))?;
-        println!("{}", id(&p));
-        Ok(())
-    }
-    pub fn publish(
-        &mut self,
-        name: String,
-        from: String,
-        public: bool,
-        replace: bool,
-    ) -> Result<()> {
-        let src = self.find(&from)?.clone();
-        let name = self.destination(&name, public, replace)?;
-        let details = self.record(&src)["details"].clone();
-        let p = self.api.mutate("copy", &src, json!({}))?;
-        self.publish_image(&p, name, details)?;
         println!("{}", id(&p));
         Ok(())
     }

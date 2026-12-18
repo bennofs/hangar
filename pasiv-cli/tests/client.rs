@@ -128,19 +128,6 @@ fn state(listener: &TcpListener) {
         }),
     );
 }
-fn freeze_copy(l: &TcpListener, s: &TcpStream) {
-    let links = json!([[["main2", 1], ["side2", 0]]]);
-    reply(
-        s,
-        json!({"pod":"new","generation":1,"spec":{"frozen":false,"links":links}}),
-    );
-    let s = accept(l);
-    assert_eq!(
-        request(&s),
-        json!({"op":"update","version":1,"kind":"pod","id":"new","generation":1,"spec":{"frozen":true,"links":links}})
-    );
-    reply(&s, json!({"pod":"new","generation":2}));
-}
 fn record(l: &TcpListener, details: Value) {
     let s = accept(l);
     assert_eq!(
@@ -154,7 +141,7 @@ fn record(l: &TcpListener, details: Value) {
 #[test]
 fn copy_binds_a_stopped_vm_without_freezing_or_starting_it() {
     for op in ["copy", "cp"] {
-        let output = run(&[op, "vm/clone", "-f", "default/builder"], |l| {
+        let output = run(&[op, "default/builder", "vm/clone"], |l| {
             state(l);
             let s = accept(l);
             assert_eq!(request(&s), json!({"version":1,"op":"copy","pod":"src"}));
@@ -177,40 +164,26 @@ fn copy_binds_a_stopped_vm_without_freezing_or_starting_it() {
 }
 
 #[test]
-fn replace_across_scopes_preserves_metadata_and_previous_id() {
-    let output = run(
-        &[
-            "publish",
-            "image/base",
-            "-f",
-            "default/vm/builder",
-            "--replace",
-        ],
-        |l| {
-            state(l);
-            let s = accept(l);
-            assert_eq!(request(&s), json!({"version":1,"op":"copy","pod":"src"}));
-            freeze_copy(l, &s);
-            record(l, json!({"size":32}));
-            let s = accept(l);
-            assert_eq!(
-                request(&s),
-                json!({"op":"update","version":1,"kind":"metadata","id":"binding",
-                "spec":{"extension":"pasiv/cli/v1","name":"name/team/base","owner":{"pod":"new"},"data":{}},"generation":4})
-            );
-            reply(&s, json!({"generation":5}));
-        },
-    );
+fn freeze_updates_the_existing_pod_in_place() {
+    let output = run(&["freeze", "default/builder"], |l| {
+        state(l);
+        let s = accept(l);
+        assert_eq!(
+            request(&s),
+            json!({"op":"update","version":1,"kind":"pod",
+            "id":"src","generation":3,"spec":{"frozen":true,"links":[]}})
+        );
+        reply(&s, json!({"pod":"src","generation":4}));
+    });
     assert!(output.status.success());
-    assert_eq!(output.stdout, b"new\n");
 }
 #[test]
-fn failed_publication_removes_only_the_new_copy() {
-    let output = run(&["publish", "other", "-f", "base"], |l| {
+fn failed_copy_removes_only_the_new_copy() {
+    let output = run(&["cp", "base", "other"], |l| {
         state(l);
         let s = accept(l);
         assert_eq!(request(&s)["pod"], "old");
-        freeze_copy(l, &s);
+        reply(&s, json!({"pod":"new"}));
         record(l, json!({}));
         let s = accept(l);
         assert_eq!(

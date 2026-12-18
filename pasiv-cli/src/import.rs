@@ -180,7 +180,7 @@ impl Import {
             public,
             digest,
         } = self;
-        let name = c.destination(&name, public, true)?;
+        let name = c.destination(&name, public)?;
         let source = Source::resolve(source, raw, client_pull)?;
         let raw = matches!(source, Source::Raw(..) | Source::Https(_));
         let online = matches!(source, Source::Https(_) | Source::Registry(_));

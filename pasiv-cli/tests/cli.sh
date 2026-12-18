@@ -40,7 +40,7 @@ id=$(pasiv run "$vm" --initrd --blank -dt -- sh -c 'printf first; read line; pri
 if [[ ${PASIV_SNAPSHOTS:-} == 1 ]]; then
   pasiv checkpoint "$vm"
   pasiv inspect "$vm" | jq -e '.running and .checkpoint' >/dev/null
-  restored=$(pasiv copy "$copy" -f "$vm")
+  restored=$(pasiv cp "$vm" "$copy")
   pasiv inspect "$copy" | jq -e --arg id "$restored" '.id == $id and .state == "stopped" and .checkpoint' >/dev/null
   pasiv discard "$vm"
   pasiv restore "$copy"
@@ -67,7 +67,8 @@ test "$(printf hello | pasiv exec "vm/$vm" cat)" = hello
 pasiv exec "$id" sh -c 'echo err >&2; exit 42' 2>"$tmp/err" && exit 1 || test "$?" = 42
 grep -qx err "$tmp/err"
 pasiv metrics "$vm" | jq -e '.capacity_bytes > 0' >/dev/null
-pasiv publish "$image" -f "$vm"
+pasiv cp "$vm" "$image"
+pasiv freeze "$image"
 pasiv inspect "image/$image" | jq -e '.frozen and (.checkpoint == false)' >/dev/null
 pasiv exec "$vm" cat /bin/busybox >"$tmp/busybox"
 pasiv stop "$vm"
@@ -91,7 +92,7 @@ pasiv rm "$image"
 dd if=/dev/urandom of="$tmp/raw" bs=512 count=32 status=none
 pasiv import "$image" "$tmp/raw" --raw --digest "sha256:$(sha256sum "$tmp/raw" | cut -d' ' -f1)"
 old=$(pasiv inspect "$image" | jq -r .id)
-pasiv publish "$image" -f "$old" --replace
+pasiv import "$image" "$tmp/raw" --raw
 pasiv inspect "$old" | jq -e '.name == null and .size == 16384' >/dev/null
 pasiv rm "$old"
 pasiv export "$image" "$tmp/export"

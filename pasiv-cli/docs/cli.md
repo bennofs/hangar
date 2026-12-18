@@ -89,7 +89,8 @@ pasiv exec tools -t sh
 pasiv metrics tools
 pasiv serial tools
 pasiv stop tools
-pasiv publish base -f tools
+pasiv cp tools base
+pasiv freeze base
 pasiv run demo --from base -- sh -c 'echo hello'
 pasiv rm demo
 ```
@@ -123,7 +124,7 @@ from another terminal.
 
 ## Copy and restore
 
-`copy NAME -f SOURCE` (alias `cp`) creates a stopped VM from a running or
+`cp SOURCE DEST` (alias `copy`) creates a stopped VM from a running or
 stopped pod or a frozen image. It copies the current disk and any existing
 checkpoint independently. It never takes a new checkpoint. Use `start NAME`
 to cold boot the copy from its current disk, or `restore NAME` to roll it
@@ -133,7 +134,7 @@ and run detached. Use `attach NAME` to connect to the workload.
 ```sh
 pasiv start tools
 pasiv checkpoint tools
-pasiv copy experiment -f tools
+pasiv cp tools experiment
 pasiv restore experiment
 pasiv kill experiment
 pasiv restore experiment
@@ -175,11 +176,11 @@ Deleting a pod releases its name. An unnamed metadata object owned by the
 pod stores its scope and image details independently of the name binding.
 Pods without such a record appear in the default scope.
 
-`publish NAME -f SOURCE` creates a frozen image including any existing
-checkpoint. Use `--replace` to retain the previous image by ID and
-`--public` to put the new name in `global`. Checkpoints can contain sensitive
-data from memory and disk. To publish only the current disk and settings,
-copy the VM and discard the copy’s checkpoint before publishing it.
+`freeze NAME` freezes a stopped pod in place, keeping its name, ID, disk
+and any existing checkpoint. To keep the source writable, run
+`pasiv cp SOURCE DEST` and then `pasiv freeze DEST`. Checkpoints can contain
+sensitive data from memory and disk. To omit the checkpoint, run
+`pasiv discard DEST` before freezing the copy.
 
 `import` builds an image in a tools VM. Supply an OCI archive or a
 `docker://` reference and optionally `--fs xfs` (default ext4). Use
