@@ -4,6 +4,7 @@ use rusqlite::TransactionBehavior::Immediate;
 pub fn db() -> Result<Connection> {
     let c = Connection::open(root().join("catalog.db"))?;
     c.busy_timeout(Duration::from_secs(30))?;
+    c.pragma_update(None, "foreign_keys", true)?;
     Ok(c)
 }
 fn pack(v: &impl Serialize) -> Result<Vec<u8>> {
@@ -17,54 +18,122 @@ fn unpack<T: serde::de::DeserializeOwned>(b: Vec<u8>) -> Result<T> {
         64 << 20,
     )?)?)
 }
-pub fn init(pool: network::Pool) -> Result<()> {
-    let c = db()?;
-    schema(&c)?;
-    c.execute("INSERT OR REPLACE INTO pool VALUES(1,?)", [pack(&pool)?])?;
-    Ok(())
+pub fn init() -> Result<()> {
+    schema(&db()?)
 }
 fn schema(c: &Connection) -> Result<()> {
+    ensure!(
+        !c.table_exists(None, "namespace_pods")?,
+        "legacy catalog detected, start with a fresh Pasiv data directory"
+    );
     c.execute_batch(
         "PRAGMA journal_mode=WAL;
+    PRAGMA foreign_keys=ON;
     CREATE TABLE IF NOT EXISTS namespaces(id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL);
-    CREATE TABLE IF NOT EXISTS namespace_pods(id TEXT PRIMARY KEY, namespace TEXT NOT NULL, data BLOB NOT NULL);
-    CREATE INDEX IF NOT EXISTS by_namespace ON namespace_pods(namespace,id);
-    CREATE TABLE IF NOT EXISTS vm_ids(id TEXT PRIMARY KEY, pod TEXT NOT NULL);
-    CREATE INDEX IF NOT EXISTS by_pod ON vm_ids(pod);
-    CREATE TABLE IF NOT EXISTS metadata_objects(
-        id TEXT PRIMARY KEY, namespace TEXT NOT NULL, extension TEXT NOT NULL, name TEXT, owner TEXT, vm TEXT,
-        generation INTEGER NOT NULL, data BLOB NOT NULL, UNIQUE(namespace,extension,name)
+    CREATE TABLE IF NOT EXISTS pods(
+        id TEXT PRIMARY KEY NOT NULL, namespace TEXT NOT NULL REFERENCES namespaces(name),
+        generation INTEGER NOT NULL, spec BLOB NOT NULL, status BLOB NOT NULL,
+        UNIQUE(namespace,id)
     );
-    CREATE INDEX IF NOT EXISTS metadata_owner ON metadata_objects(namespace,owner);
-    CREATE TABLE IF NOT EXISTS pool(id INTEGER PRIMARY KEY, config BLOB);
-    CREATE TABLE IF NOT EXISTS pending_vms(pod TEXT PRIMARY KEY, data BLOB NOT NULL);
-    CREATE TABLE IF NOT EXISTS leases(pod TEXT PRIMARY KEY, guest TEXT UNIQUE, subnet TEXT UNIQUE);
-    CREATE TABLE IF NOT EXISTS namespace_events(namespace TEXT, seq INTEGER, data BLOB NOT NULL, PRIMARY KEY(namespace,seq)) WITHOUT ROWID;",
+    CREATE TABLE IF NOT EXISTS vms(
+        id TEXT PRIMARY KEY NOT NULL, pod TEXT NOT NULL REFERENCES pods(id) ON DELETE CASCADE,
+        position INTEGER NOT NULL, generation INTEGER NOT NULL, spec BLOB NOT NULL, status BLOB NOT NULL,
+        UNIQUE(pod,position), UNIQUE(pod,id)
+    );
+    CREATE TABLE IF NOT EXISTS metadata(
+        id TEXT PRIMARY KEY NOT NULL, namespace TEXT NOT NULL REFERENCES namespaces(name),
+        extension TEXT NOT NULL, name TEXT, owner_pod TEXT, owner_vm TEXT,
+        generation INTEGER NOT NULL, data BLOB NOT NULL, UNIQUE(namespace,extension,name),
+        CHECK(owner_vm IS NULL OR owner_pod IS NOT NULL),
+        FOREIGN KEY(namespace,owner_pod) REFERENCES pods(namespace,id),
+        FOREIGN KEY(owner_pod,owner_vm) REFERENCES vms(pod,id)
+    );
+    CREATE INDEX IF NOT EXISTS metadata_owner ON metadata(namespace,owner_pod);
+    CREATE TABLE IF NOT EXISTS pending_vms(pod TEXT PRIMARY KEY REFERENCES pods(id), data BLOB NOT NULL);
+    CREATE TABLE IF NOT EXISTS leases(pod TEXT PRIMARY KEY REFERENCES pods(id) ON DELETE CASCADE, guest TEXT UNIQUE, subnet TEXT UNIQUE);
+    CREATE TABLE IF NOT EXISTS events(
+        namespace TEXT REFERENCES namespaces(name), seq INTEGER, kind TEXT NOT NULL,
+        resource_id TEXT NOT NULL, pod TEXT, data BLOB NOT NULL, PRIMARY KEY(namespace,seq)
+    ) WITHOUT ROWID;",
     )?;
     Ok(())
 }
+
+const VM_COLUMNS: &str = "v.id,v.pod,v.position,v.generation,v.spec,v.status,n.id";
+fn read_vm(row: &rusqlite::Row) -> Result<Vm> {
+    let (live, checkpoint, lease) = unpack(row.get(5)?)?;
+    Ok(Vm {
+        id: row.get(0)?,
+        pod: row.get(1)?,
+        index: row.get::<_, i64>(2)?.try_into()?,
+        generation: row.get::<_, i64>(3)?.try_into()?,
+        machine: unpack(row.get(4)?)?,
+        live,
+        checkpoint,
+        lease,
+        network_group: row.get(6)?,
+    })
+}
+
+fn load_vm(c: &Connection, ns: &str, id: &str) -> Result<Vm> {
+    let mut stmt = c.prepare(&format!(
+        "SELECT {VM_COLUMNS} FROM vms v JOIN pods p ON p.id=v.pod
+        JOIN namespaces n ON n.name=p.namespace WHERE n.name=? AND v.id=?"
+    ))?;
+    read_vm(stmt.query([ns, id])?.next()?.context("unknown VM")?)
+}
+
+// Keep the outer statement open so membership and pod state share one SQLite snapshot.
+fn pods(c: &Connection, ns: Option<&str>, id: Option<&str>) -> Result<Vec<Pod>> {
+    let (filter, args): (&str, &[&dyn rusqlite::ToSql]) = match (ns, id) {
+        (Some(_), Some(_)) => ("WHERE namespace=? AND id=?", &[&ns, &id]),
+        (Some(_), None) => ("WHERE namespace=?", &[&ns]),
+        (None, Some(_)) => ("WHERE id=?", &[&id]),
+        (None, None) => ("", &[]),
+    };
+    let mut stmt = c.prepare(&format!(
+        "SELECT id,namespace,generation,spec,status FROM pods {filter} ORDER BY id"
+    ))?;
+    let mut members = c.prepare(&format!(
+        "SELECT {VM_COLUMNS} FROM vms v JOIN namespaces n ON n.name=?
+         WHERE v.pod=? ORDER BY v.position"
+    ))?;
+    let mut rows = stmt.query(args)?;
+    let mut result = Vec::new();
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        let namespace: String = row.get(1)?;
+        let (state, graceful) = unpack(row.get(4)?)?;
+        let vms = members
+            .query([&namespace, &id])?
+            .and_then(read_vm)
+            .collect::<Result<Vec<_>>>()?;
+        result.push(Pod {
+            id,
+            namespace,
+            generation: row.get::<_, i64>(2)?.try_into()?,
+            spec: unpack(row.get(3)?)?,
+            state,
+            graceful,
+            vms,
+        });
+    }
+    Ok(result)
+}
 pub fn list(c: &Connection, ns: &str) -> Result<Vec<Pod>> {
-    c.prepare("SELECT data FROM namespace_pods WHERE namespace=? ORDER BY id")?
-        .query_map([ns], |r| r.get(0))?
-        .map(|b| unpack(b?))
-        .collect()
+    pods(c, Some(ns), None)
 }
 pub fn load(c: &Connection, ns: &str, id: &str) -> Result<Pod> {
-    unpack(
-        c.query_row(
-            "SELECT data FROM namespace_pods WHERE namespace=? AND id=?",
-            [ns, id],
-            |r| r.get(0),
-        )
-        .context("unknown pod")?,
-    )
+    pods(c, Some(ns), Some(id))?.pop().context("unknown pod")
 }
-
 fn vm_parent(c: &Connection, ns: &str, vm: &str) -> Result<String> {
-    c.query_row("SELECT p.id FROM namespace_pods p JOIN vm_ids v ON p.id=v.pod WHERE p.namespace=? AND v.id=?",
-        [ns,vm], |row| row.get(0)).context("unknown VM")
+    c.query_row(
+        "SELECT p.id FROM pods p JOIN vms v ON p.id=v.pod WHERE p.namespace=? AND v.id=?",
+        [ns, vm],
+        |row| row.get(0),
+    )
+    .context("unknown VM")
 }
-
 pub fn target_pod(c: &Connection, ns: &str, target: Resource<'_>) -> Result<Pod> {
     match target {
         Resource::Pod(id) => load(c, ns, id),
@@ -74,54 +143,74 @@ pub fn target_pod(c: &Connection, ns: &str, target: Resource<'_>) -> Result<Pod>
 
 // Only daemon recovery and supervisor startup may look up pods across namespaces.
 pub fn all_pods(c: &Connection) -> Result<Vec<Pod>> {
-    c.prepare("SELECT data FROM namespace_pods")?
-        .query_map([], |r| r.get(0))?
-        .map(|b| unpack(b?))
-        .collect()
+    pods(c, None, None)
 }
 pub fn supervisor_pod(c: &Connection, id: &str) -> Result<Pod> {
-    unpack(
-        c.query_row("SELECT data FROM namespace_pods WHERE id=?", [id], |r| {
-            r.get(0)
-        })?,
-    )
+    pods(c, None, Some(id))?.pop().context("unknown pod")
 }
 fn sequence(c: &Connection, ns: &str) -> Result<i64> {
     Ok(c.query_row(
-        "SELECT coalesce(max(seq),0) FROM namespace_events WHERE namespace=?",
+        "SELECT coalesce(max(seq),0) FROM events WHERE namespace=?",
         [ns],
         |r| r.get(0),
     )?)
 }
 fn event(c: &Connection, ns: &str, v: &Value) -> Result<()> {
+    let (kind, id) = ["vm", "pod", "metadata"]
+        .into_iter()
+        .find_map(|k| v[k].as_str().map(|id| (k, id)))
+        .context("missing event identity")?;
     let seq = sequence(c, ns)? + 1;
     c.execute(
-        "INSERT INTO namespace_events VALUES(?,?,?)",
-        params![ns, seq, pack(v)?],
+        "INSERT INTO events VALUES(?,?,?,?,?,?)",
+        params![ns, seq, kind, id, v["pod"].as_str(), pack(v)?],
     )?;
     c.execute(
-        "DELETE FROM namespace_events WHERE namespace=? AND seq<=?",
+        "DELETE FROM events WHERE namespace=? AND seq<=?",
         params![ns, seq - 4096],
     )?;
     Ok(())
 }
-fn store(c: &Connection, p: &Pod, vm: Option<usize>) -> Result<()> {
-    let written = c.execute(
-        "INSERT INTO namespace_pods VALUES(?,?,?)
-         ON CONFLICT(id) DO UPDATE SET data=excluded.data WHERE namespace=excluded.namespace",
-        params![p.id, p.namespace, pack(p)?],
-    )?;
-    ensure!(written == 1, "pod ID collision");
-    event(
-        c,
-        &p.namespace,
-        &vm.map_or_else(|| p.resource(), |i| p.vms[i].resource()),
-    )
+fn pod_status(p: &Pod) -> Result<Vec<u8>> {
+    pack(&(&p.state, p.graceful))
+}
+fn vm_status(v: &Vm) -> Result<Vec<u8>> {
+    pack(&(&v.live, v.checkpoint, v.lease))
+}
+fn save_vm_status(t: &Connection, v: &Vm) -> Result<()> {
+    ensure!(
+        t.execute(
+            "UPDATE vms SET status=? WHERE id=? AND pod=? AND generation=?",
+            params![vm_status(v)?, v.id, v.pod, i64::try_from(v.generation)?]
+        )? == 1,
+        "stale VM"
+    );
+    Ok(())
 }
 pub fn save(p: &Pod, vm: Option<usize>) -> Result<()> {
     let mut c = db()?;
     let t = c.transaction_with_behavior(Immediate)?;
-    store(&t, p, vm)?;
+    if let Some(i) = vm {
+        save_vm_status(&t, &p.vms[i])?;
+        event(&t, &p.namespace, &p.vms[i].resource())?;
+    } else {
+        ensure!(
+            t.execute(
+                "UPDATE pods SET status=? WHERE namespace=? AND id=? AND generation=?",
+                params![
+                    pod_status(p)?,
+                    p.namespace,
+                    p.id,
+                    i64::try_from(p.generation)?
+                ]
+            )? == 1,
+            "stale pod"
+        );
+        for v in &p.vms {
+            save_vm_status(&t, v)?;
+        }
+        event(&t, &p.namespace, &p.resource())?;
+    }
     t.commit()?;
     Ok(())
 }
@@ -129,7 +218,7 @@ pub fn delete(p: &Pod) -> Result<()> {
     let mut c = db()?;
     let t = c.transaction_with_behavior(Immediate)?;
     let owned = t
-        .prepare("SELECT id FROM metadata_objects WHERE namespace=? AND owner=?")?
+        .prepare("SELECT id FROM metadata WHERE namespace=? AND owner_pod=?")?
         .query_map([&p.namespace, &p.id], |row| row.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for id in owned {
@@ -137,13 +226,11 @@ pub fn delete(p: &Pod) -> Result<()> {
     }
     ensure!(
         t.execute(
-            "DELETE FROM namespace_pods WHERE namespace=? AND id=?",
+            "DELETE FROM pods WHERE namespace=? AND id=?",
             [&p.namespace, &p.id]
         )? == 1,
         "unknown pod"
     );
-    t.execute("DELETE FROM leases WHERE pod=?", [&p.id])?;
-    t.execute("DELETE FROM vm_ids WHERE pod=?", [&p.id])?;
     event(&t, &p.namespace, &json!({"deleted":true,"pod":p.id}))?;
     t.commit()?;
     for v in &p.vms {
@@ -170,7 +257,7 @@ fn metadata_resource(row: &rusqlite::Row) -> Result<Value> {
 }
 
 const METADATA: &str =
-    "SELECT id,extension,name,owner,vm,generation,data FROM metadata_objects WHERE namespace=?";
+    "SELECT id,extension,name,owner_pod,owner_vm,generation,data FROM metadata WHERE namespace=?";
 
 fn metadata(c: &Connection, ns: &str, id: &str) -> Result<Value> {
     lookup_metadata(c, "id=?", &[&ns, &id])
@@ -182,10 +269,7 @@ fn lookup_metadata(c: &Connection, filter: &str, args: &[&dyn rusqlite::ToSql]) 
 }
 
 fn delete_metadata(c: &Connection, ns: &str, id: &str) -> Result<Value> {
-    let deleted = c.execute(
-        "DELETE FROM metadata_objects WHERE namespace=? AND id=?",
-        [ns, id],
-    )?;
+    let deleted = c.execute("DELETE FROM metadata WHERE namespace=? AND id=?", [ns, id])?;
     ensure!(deleted == 1, "unknown metadata");
     let v = json!({"metadata":id,"deleted":true});
     event(c, ns, &v)?;
@@ -222,6 +306,7 @@ pub fn mutate_metadata(c: &mut Connection, ns: &str, op: MetadataOp) -> Result<V
             return Ok(v);
         }
         MetadataOp::Create(spec) => {
+            t.execute("INSERT OR IGNORE INTO namespaces(name) VALUES(?)", [ns])?;
             let MetadataSpec {
                 extension, name, ..
             } = &spec;
@@ -230,7 +315,7 @@ pub fn mutate_metadata(c: &mut Connection, ns: &str, op: MetadataOp) -> Result<V
             ensure!(name.as_deref() != Some(""), "empty metadata name");
             let id = random(12)?;
             let inserted = t.execute(
-                "INSERT INTO metadata_objects(namespace,id,extension,name,owner,vm,generation,data) VALUES(?,?,?,?,?,?,1,?) ON CONFLICT(namespace,extension,name) DO NOTHING",
+                "INSERT INTO metadata(namespace,id,extension,name,owner_pod,owner_vm,generation,data) VALUES(?,?,?,?,?,?,1,?) ON CONFLICT(namespace,extension,name) DO NOTHING",
                 params![ns,id,extension,name,pod,vm,data],
             )?;
             ensure!(inserted == 1, "metadata name already exists");
@@ -248,10 +333,11 @@ pub fn mutate_metadata(c: &mut Connection, ns: &str, op: MetadataOp) -> Result<V
                 "metadata extension and name are immutable"
             );
             check_generation(generation, current["generation"].as_u64().unwrap())?;
-            t.execute(
-                "UPDATE metadata_objects SET generation=generation+1,owner=?,vm=?,data=? WHERE namespace=? AND id=?",
-                params![pod,vm,data,ns,id],
+            let written=t.execute(
+                "UPDATE metadata SET generation=generation+1,owner_pod=?,owner_vm=?,data=? WHERE namespace=? AND id=? AND generation=?",
+                params![pod,vm,data,ns,id,i64::try_from(generation)?],
             )?;
+            ensure!(written == 1, "stale metadata");
             id
         }
     };
@@ -281,7 +367,7 @@ pub fn observe(
             lookup_metadata(&t, "extension=? AND name=?", &[&ns, extension, name])?
         }
         Lookup::Id(Kind::Pod, pod) => load(&t, ns, pod)?.resource(),
-        Lookup::Id(Kind::Vm, vm) => target_pod(&t, ns, Resource::Vm(vm))?.vm(vm)?.resource(),
+        Lookup::Id(Kind::Vm, vm) => load_vm(&t, ns, vm)?.resource(),
         Lookup::Id(Kind::Namespace, _) => {
             let objects = t
                 .prepare(&format!("{METADATA} ORDER BY id"))?
@@ -298,12 +384,18 @@ pub fn observe(
     }
     send(s, &initial)?;
     let mut stmt = c.prepare(
-        "SELECT seq,data FROM namespace_events WHERE namespace=? AND seq>? ORDER BY seq LIMIT 64",
+        "SELECT seq,kind,resource_id,pod,data FROM events WHERE namespace=? AND seq>? ORDER BY seq LIMIT 64",
     )?;
     loop {
         let events = stmt
             .query_map(params![ns, seq], |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, Vec<u8>>(4)?,
+                ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         if events.is_empty() {
@@ -312,20 +404,24 @@ pub fn observe(
                 return Ok(Value::Null);
             }
         }
-        for (next, b) in events {
+        for (next, kind, id, pod, b) in events {
             ensure!(next == seq + 1, "watch lagged, reconnect");
             seq = next;
-            let v: Value = unpack(b)?;
-            if let Some(id) = initial.get("metadata").filter(|v| v.is_string()) {
-                if v["metadata"] != *id {
+            if let Some(want) = initial["metadata"].as_str() {
+                if kind != "metadata" || id != want {
                     continue;
                 }
-                if v["deleted"] == true {
-                    return Ok(v);
+            }
+            if let Some(want) = initial["pod"].as_str() {
+                if pod.as_deref() != Some(want)
+                    || (kind == "vm" && initial["vm"].as_str().is_some_and(|vm| vm != id))
+                {
+                    continue;
                 }
             }
-            if initial.get("pod").is_some_and(|id| v["pod"] != *id) {
-                continue;
+            let v: Value = unpack(b)?;
+            if kind == "metadata" && initial["metadata"].is_string() && v["deleted"] == true {
+                return Ok(v);
             }
             if let Lookup::Id(Kind::Vm, id) = &target {
                 if v["deleted"] == true {
@@ -488,7 +584,35 @@ pub fn create_pod(c: &mut Connection, ns: &str, new: NewPod<'_>) -> Result<Value
 pub fn publish(c: &mut Connection, p: &mut Pod, index: Option<usize>) -> Result<()> {
     let t = c.transaction_with_behavior(Immediate)?;
     assign_lease(&t, p, index)?;
-    store(&t, p, index)?;
+    if let Some(i) = index {
+        let v = &p.vms[i];
+        let written = t.execute(
+            "UPDATE vms SET spec=?,status=?,generation=generation+1
+             WHERE id=? AND pod=? AND generation=?",
+            params![
+                pack(&v.machine)?,
+                vm_status(v)?,
+                v.id,
+                p.id,
+                i64::try_from(v.generation)? - 1
+            ],
+        )?;
+        ensure!(written == 1, "stale VM");
+        event(&t, &p.namespace, &v.resource())?;
+    } else {
+        let written = t.execute(
+            "UPDATE pods SET spec=?,generation=generation+1
+             WHERE namespace=? AND id=? AND generation=?",
+            params![
+                pack(&p.spec)?,
+                p.namespace,
+                p.id,
+                i64::try_from(p.generation)? - 1
+            ],
+        )?;
+        ensure!(written == 1, "stale pod");
+        event(&t, &p.namespace, &p.resource())?;
+    }
     t.commit()?;
     Ok(())
 }
@@ -497,8 +621,7 @@ fn assign_lease(t: &Connection, p: &mut Pod, index: Option<usize>) -> Result<()>
     let uplink = p.vms.iter_mut().find(|v| v.machine.uplink);
     if let Some(v) = uplink {
         if v.lease.is_none() {
-            let pool: network::Pool =
-                unpack(t.query_row("SELECT config FROM pool WHERE id=1", [], |row| row.get(0))?)?;
+            let pool = startup_pool()?;
             let used = t
                 .prepare("SELECT guest FROM leases UNION ALL SELECT subnet FROM leases")?
                 .query_map([], |row| row.get(0))?
@@ -531,18 +654,36 @@ pub fn stage_vm(c: &mut Connection, next: &mut Pod) -> Result<()> {
     Ok(())
 }
 
-// Publish the lookup entries with the pod and its watch event. New pods
-// and copies register all VMs. An append registers only the new member.
+// Publish membership and its pod event atomically.
 pub fn publish_members(c: &mut Connection, p: &mut Pod, first: usize) -> Result<()> {
     let t = c.transaction_with_behavior(Immediate)?;
+    if first == 0 {
+        t.execute(
+            "INSERT INTO pods VALUES(?,?,?,?,?)",
+            params![
+                p.id,
+                p.namespace,
+                i64::try_from(p.generation)?,
+                pack(&p.spec)?,
+                pod_status(p)?
+            ],
+        )?;
+    }
     assign_lease(&t, p, None)?;
-    store(&t, p, None)?;
     {
-        let mut insert = t.prepare("INSERT INTO vm_ids(id,pod) VALUES(?,?)")?;
-        for vm in &p.vms[first..] {
-            insert.execute([&vm.id, &p.id])?;
+        let mut insert = t.prepare("INSERT INTO vms VALUES(?,?,?,?,?,?)")?;
+        for v in &p.vms[first..] {
+            insert.execute(params![
+                v.id,
+                p.id,
+                i64::try_from(v.index)?,
+                i64::try_from(v.generation)?,
+                pack(&v.machine)?,
+                vm_status(v)?
+            ])?;
         }
     }
+    event(&t, &p.namespace, &p.resource())?;
     t.execute("DELETE FROM pending_vms WHERE pod=?", [&p.id])?;
     t.commit()?;
     Ok(())
@@ -575,6 +716,53 @@ pub fn rollback_vm(c: &mut Connection, pod: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn independent_resources_and_leases() -> Result<()> {
+        let mut c = Connection::open_in_memory()?;
+        schema(&c)?;
+        assert!(!c.table_exists(None, "pool")?);
+        c.execute("INSERT INTO namespaces(name) VALUES('test'),('other')", [])?;
+        let mut p = Pod {
+            id: "p".into(),
+            namespace: "test".into(),
+            generation: 1,
+            state: "stopped".into(),
+            ..Default::default()
+        };
+        p.append_vm(1, Machine::default())?;
+        publish_members(&mut c, &mut p, 0)?;
+        p.append_vm(1, Machine::default())?;
+        publish_members(&mut c, &mut p, 1)?;
+        let id = p.vms[1].id.clone();
+        assert!(load_vm(&c, "other", &id).is_err());
+        assert_eq!(load(&c, "test", "p")?.resource(), p.resource());
+
+        let pool = network::Pool::parse(["--ipv4-subnet=172.20.8.0/29".to_string()])?;
+        POOL.set(network::Pool::parse(pool.args())?).unwrap();
+        p.vms[1].machine.uplink = true;
+        p.vms[1].generation += 1;
+        publish(&mut c, &mut p, Some(1))?;
+        let vm = load_vm(&c, "test", &id)?;
+        assert_eq!(vm.lease.unwrap().guest.to_string(), "172.20.8.2");
+        assert_eq!(vm.generation, 2);
+        assert!(publish(&mut c, &mut p, Some(1)).is_err());
+        assert_eq!(sequence(&c, "test")?, 3);
+        p.spec.frozen = true;
+        p.generation += 1;
+        publish(&mut c, &mut p, None)?;
+        assert!(publish(&mut c, &mut p, None).is_err());
+        assert_eq!(load(&c, "test", "p")?.resource(), p.resource());
+        assert_eq!(sequence(&c, "test")?, 4);
+        c.execute("DELETE FROM pods WHERE id='p'", [])?;
+        assert!(load_vm(&c, "test", &id).is_err());
+        assert_eq!(
+            c.query_row("SELECT count(*) FROM leases", [], |row| row
+                .get::<_, i64>(0))?,
+            0
+        );
+        Ok(())
+    }
 
     #[test]
     fn metadata_update_requires_a_complete_spec() -> Result<()> {
@@ -622,14 +810,15 @@ mod tests {
     fn watch_retention_is_per_namespace() -> Result<()> {
         let c = Connection::open_in_memory()?;
         schema(&c)?;
-        event(&c, "quiet", &json!(1))?;
+        c.execute("INSERT INTO namespaces(name) VALUES('quiet'),('busy')", [])?;
+        event(&c, "quiet", &json!({"pod":"p"}))?;
         for i in 1..=4097 {
-            event(&c, "busy", &json!(i))?;
+            event(&c, "busy", &json!({"pod":"p","generation":i}))?;
         }
         assert_eq!(sequence(&c, "quiet")?, 1);
         assert_eq!(sequence(&c, "busy")?, 4097);
         let oldest: i64 = c.query_row(
-            "SELECT min(seq) FROM namespace_events WHERE namespace='busy'",
+            "SELECT min(seq) FROM events WHERE namespace='busy'",
             [],
             |r| r.get(0),
         )?;

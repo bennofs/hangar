@@ -511,16 +511,18 @@ fn connect(p: &Pod) -> Result<UnixStream> {
     if env::var_os("PASIV_TEST_ROOT").is_some() {
         command.arg("--setenv=PASIV_TEST_ROOT");
     }
-    let result = run(command.args([
-        "--collect",
-        "--service-type=exec",
-        "--property=Restart=on-failure",
-        "--unit",
-        &unit,
-        &env::var("PASIV_BIN")?,
-        "supervise",
-        id,
-    ]));
+    let result = run(command
+        .args([
+            "--collect",
+            "--service-type=exec",
+            "--property=Restart=on-failure",
+            "--unit",
+            &unit,
+            &env::var("PASIV_BIN")?,
+            "supervise",
+            id,
+        ])
+        .args(startup_pool()?.args()));
     for _ in 0..200 {
         if let Ok(s) = UnixStream::connect(&path) {
             return Ok(s);
@@ -621,6 +623,13 @@ fn dispatch_regular(s: &UnixStream, mut input: BufReader<UnixStream>, r: Request
         send(s, &f)?;
     }
 }
+static POOL: std::sync::OnceLock<network::Pool> = std::sync::OnceLock::new();
+
+fn startup_pool() -> Result<network::Pool> {
+    POOL.get()
+        .copied()
+        .context("missing startup network configuration")
+}
 fn main() -> Result<()> {
     let mut args = env::args().skip(1);
     let first = args.next();
@@ -630,7 +639,11 @@ fn main() -> Result<()> {
                 &args.next().context("lease")?,
             )?);
         }
-        Some("supervise") => return supervisor::serve(&args.next().context("pod")?),
+        Some("supervise") => {
+            let id = args.next().context("pod")?;
+            POOL.set(network::Pool::parse(args)?).unwrap();
+            return supervisor::serve(&id);
+        }
         Some("reload") => return network::reload_firewall(),
         Some("--help") => {
             println!("pasivd [--ipv4-subnet CIDR] [--ipv6-subnet CIDR]");
@@ -643,7 +656,8 @@ fn main() -> Result<()> {
     fs::set_permissions(root(), fs::Permissions::from_mode(0o700))?;
     let lock = File::create(root().join("lock"))?;
     lock.try_lock()?;
-    init(pool)?;
+    POOL.set(pool).unwrap();
+    init()?;
     network::reload_firewall()?;
     for p in all_pods(&db()?)? {
         if p.state != "stopped" {

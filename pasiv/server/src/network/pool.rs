@@ -3,7 +3,7 @@
 use super::*;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
-#[derive(Serialize, Deserialize, Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 pub struct Pool {
     v4: Ipv4Addr,
     bits4: u8,
@@ -31,6 +31,12 @@ impl Lease {
     }
 }
 impl Pool {
+    pub fn args(self) -> [String; 2] {
+        [
+            format!("--ipv4-subnet={}/{}", self.v4, self.bits4),
+            format!("--ipv6-subnet={}/{}", self.v6, self.bits6),
+        ]
+    }
     pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Self> {
         let mut ipv4 = "10.192.0.0/10".to_owned();
         let mut ipv6 = "fd84:7061:7370::/44".to_owned();

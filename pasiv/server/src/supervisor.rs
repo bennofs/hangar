@@ -313,8 +313,8 @@ impl Pod {
             ensure!(!next.spec.frozen || self.state != "running", "running pod");
         }
         if self.state == "running" && next.spec.links != self.spec.links {
-            let update =
-                network::wire(&self.vms, &next.spec.links).and_then(|_| save(&next, index));
+            let update = network::wire(&self.vms, &next.spec.links)
+                .and_then(|_| publish(&mut db()?, &mut next, index));
             if let Err(e) = update {
                 if network::wire(&self.vms, &self.spec.links).is_err() {
                     self.shutdown()?;
@@ -614,8 +614,9 @@ mod crash_tests {
         let operation = env::var("PASIV_TEST_OPERATION")?;
         let phase = env::var("PASIV_TEST_PHASE")?;
         ensure!(env::var_os("PASIV_TEST_ROOT").is_some());
+        POOL.set(network::Pool::parse([])?).unwrap();
         if phase == "setup" || phase == "recover" {
-            init(network::Pool::parse([])?)?;
+            init()?;
         }
         let mut c = db()?;
         match phase.as_str() {
