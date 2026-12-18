@@ -14,14 +14,15 @@ HTTP/1.1 Upgrade with protocol `pasiv/1`.
 export INLET_URL=https://inlet.example
 pasiv login
 # Open the private link printed by login and complete sign-in.
-pasiv session
 pasiv --namespace build ls
 ```
 
-Only open a link from your own terminal. `pasiv session` prints `pending`
-until browser approval, then shows the OIDC subject. `pasiv logout` revokes
-the session or cancels pending login. Log out before switching users.
-A new login replaces the locally saved credentials for that origin.
+Only open a link from your own terminal. `pasiv login` prints the private URL
+to stdout and waits for browser approval, checking every two seconds. It
+prints the authenticated subject to stderr and exits successfully once the
+credentials are saved. Ctrl+C cancels the login. Cancellation or expiration
+leaves any previous credentials in place. Use `pasiv logout` to revoke the
+saved session before switching users.
 
 The CLI stores one private token pair per origin under
 `$XDG_STATE_HOME/pasiv` (default `~/.local/state/pasiv`). It serializes

@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 # Run only on a dedicated test deployment.
 set -euo pipefail
-pasiv session
 tmp=$(mktemp -d)
 vm=cli-${tmp##*.}
 image=$vm-image

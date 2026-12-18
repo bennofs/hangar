@@ -34,11 +34,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Op {
-    /// Start browser login and print the private login link
+    /// Print the private login link and wait for browser approval
     Login,
-    /// Check login status and show the authenticated subject
-    Session,
-    /// Revoke the session or cancel pending login
+    /// Revoke the current session
     Logout,
     /// Boot an existing VM or create one from a VM or image
     Run(Run),
@@ -346,7 +344,7 @@ fn main() -> Result<()> {
                 print_json(api.call("metrics", req)?)
             }
         }
-        Op::Login | Op::Session | Op::Logout | Op::Cp { .. } | Op::Metrics { vm: None } => {
+        Op::Login | Op::Logout | Op::Cp { .. } | Op::Metrics { vm: None } => {
             unreachable!()
         }
         Op::Network { vm, mode } => c.network(vm, mode == "online"),

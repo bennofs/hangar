@@ -50,7 +50,10 @@ fn run(args: &[&str], serve: impl FnOnce(&TcpListener)) -> std::process::Output 
     child.wait_with_output().unwrap()
 }
 fn accept(listener: &TcpListener) -> TcpStream {
-    let (mut socket, headers) = http(listener, "GET /stream", Some("access_test"));
+    let (socket, headers) = http(listener, "GET /stream", Some("access_test"));
+    upgrade(socket, &headers)
+}
+fn upgrade(mut socket: TcpStream, headers: &str) -> TcpStream {
     assert!(headers.contains("upgrade: pasiv/1\r\n"));
     assert!(headers.contains("connection: upgrade\r\n"));
     socket
@@ -61,7 +64,10 @@ fn accept(listener: &TcpListener) -> TcpStream {
     socket
 }
 fn respond(l: &TcpListener, request: &str, token: Option<&str>, status: &str, body: &str) {
-    let (mut socket, _) = http(l, request, token);
+    let (socket, _) = http(l, request, token);
+    respond_on(socket, status, body);
+}
+fn respond_on(mut socket: TcpStream, status: &str, body: &str) {
     write!(
         socket,
         "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
@@ -70,6 +76,14 @@ fn respond(l: &TcpListener, request: &str, token: Option<&str>, status: &str, bo
     .unwrap();
 }
 fn http(listener: &TcpListener, request: &str, token: Option<&str>) -> (TcpStream, String) {
+    let (socket, headers) = read_http(listener, token);
+    assert!(
+        headers.starts_with(&format!("{request} HTTP/1.1\r\n")),
+        "{headers}"
+    );
+    (socket, headers)
+}
+fn read_http(listener: &TcpListener, token: Option<&str>) -> (TcpStream, String) {
     let socket = connect(listener);
     socket
         .set_read_timeout(Some(std::time::Duration::from_secs(5)))
@@ -82,10 +96,6 @@ fn http(listener: &TcpListener, request: &str, token: Option<&str>) -> (TcpStrea
         }
     }
     let headers = String::from_utf8(headers).unwrap();
-    assert!(
-        headers.starts_with(&format!("{request} HTTP/1.1\r\n")),
-        "{headers}"
-    );
     match token {
         Some(t) => assert!(headers.contains(&format!("authorization: Bearer {t}\r\n"))),
         None => assert!(!headers.contains("authorization:")),
@@ -332,25 +342,41 @@ fn login_pending_rotation_logout_and_lost_response() {
             .env("INLET_URL", format!("http://{}/", l.local_addr().unwrap()))
             .env_remove("INLET_TOKEN")
             .env("XDG_STATE_HOME", dir.path())
+            .env_remove("PASIV_NAMESPACE")
             .arg(op)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .unwrap()
     };
-    let login = || {
+    let begin = |ttl: u32| {
         let child = start("login");
         respond(
             &l,
             "POST /session",
             None,
             "200 OK",
-            r#"{"access_token":"a","refresh_token":"r","login_url":"https://login.example/private","expires_in":10}"#,
+            &json!({"access_token":"a","refresh_token":"r","login_url":"https://login.example/private","expires_in":ttl}).to_string(),
+        );
+        child
+    };
+    let approve = |child: std::process::Child| {
+        respond(
+            &l,
+            "GET /session",
+            Some("a"),
+            "200 OK",
+            r#"{"sub":"alice"}"#,
         );
         let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
         assert_eq!(output.stdout, b"https://login.example/private\n");
+        assert!(String::from_utf8_lossy(&output.stderr).contains("Logged in as alice."));
     };
-    login();
+    let mut pending = begin(10);
+    respond(&l, "GET /session", Some("a"), "202 Accepted", "");
+    assert!(pending.try_wait().unwrap().is_none());
+    approve(pending);
     let path = dir
         .path()
         .join("pasiv")
@@ -361,11 +387,31 @@ fn login_pending_rotation_logout_and_lost_response() {
         .unwrap()
         .path();
     assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
-    let pending = start("session");
-    respond(&l, "GET /session", Some("a"), "202 Accepted", "");
-    assert_eq!(pending.wait_with_output().unwrap().stdout, b"pending\n");
-    let mut first = start("session");
-    let mut second = start("session");
+    let saved = std::fs::read(&path).unwrap();
+    for cancel in [true, false] {
+        let child = begin(if cancel { 10 } else { 1 });
+        respond(&l, "GET /session", Some("a"), "202 Accepted", "");
+        if cancel {
+            assert!(
+                Command::new("kill")
+                    .args(["-INT", &child.id().to_string()])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        respond(&l, "DELETE /session", Some("r"), "204 No Content", "");
+        let output = child.wait_with_output().unwrap();
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains(if cancel {
+            "cancelled"
+        } else {
+            "expired"
+        }));
+        assert_eq!(std::fs::read(&path).unwrap(), saved);
+    }
+    let first = start("metrics");
+    let second = start("metrics");
     respond(&l, "GET /session", Some("a"), "401 Unauthorized", "");
     respond(
         &l,
@@ -374,22 +420,28 @@ fn login_pending_rotation_logout_and_lost_response() {
         "200 OK",
         r#"{"access_token":"b","refresh_token":"s","expires_in":10}"#,
     );
-    for _ in 0..2 {
-        respond(
-            &l,
-            "GET /session",
-            Some("b"),
-            "200 OK",
-            r#"{"sub":"alice"}"#,
-        );
+    // The second identity check can race the first command's stream request.
+    for _ in 0..4 {
+        let (socket, headers) = read_http(&l, Some("b"));
+        if headers.starts_with("GET /session ") {
+            respond_on(socket, "200 OK", r#"{"sub":"alice"}"#);
+        } else {
+            assert!(headers.starts_with("GET /stream "));
+            let socket = upgrade(socket, &headers);
+            assert_eq!(request_in(&socket, "alice::default")["op"], "metrics");
+            reply(&socket, json!({}));
+        }
     }
-    assert!(first.wait().unwrap().success() && second.wait().unwrap().success());
+    for child in [first, second] {
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "{:?}", output.stderr);
+    }
     let mut logout = start("logout");
     respond(&l, "DELETE /session", Some("s"), "204 No Content", "");
     assert!(logout.wait().unwrap().success());
     assert!(!path.exists());
-    login();
-    let mut lost = start("session");
+    approve(begin(10));
+    let mut lost = start("metrics");
     respond(&l, "GET /session", Some("a"), "401 Unauthorized", "");
     drop(http(&l, "POST /refresh", Some("r")));
     assert!(!lost.wait().unwrap().success());

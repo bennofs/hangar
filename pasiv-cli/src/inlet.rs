@@ -95,13 +95,20 @@ impl Client {
         })
     }
     pub fn authenticate(&mut self, op: &Op) -> Result<Option<String>> {
+        let session = self.url.join("session")?;
+        let external = std::env::var("INLET_TOKEN");
+        if matches!(op, Op::Login) {
+            ensure!(
+                matches!(external, Err(std::env::VarError::NotPresent)),
+                "unset INLET_TOKEN to log in"
+            );
+            self.runtime.block_on(self.login(session))?;
+            return Ok(None);
+        }
         self.runtime.block_on(async {
-            let session = self.url.join("session")?;
-            let external = std::env::var("INLET_TOKEN");
             let mut saved = None;
             if let Ok(token) = external {
                 ensure!(!token.is_empty(), "empty INLET_TOKEN");
-                ensure!(!matches!(op, Op::Login), "unset INLET_TOKEN to log in");
                 self.token = token;
             } else {
                 ensure!(
@@ -109,24 +116,6 @@ impl Client {
                     "invalid INLET_TOKEN"
                 );
                 let store = Store::lock(self.url.as_str())?;
-                if matches!(op, Op::Login) {
-                    #[derive(Deserialize)]
-                    struct Login {
-                        #[serde(flatten)]
-                        pair: Pair,
-                        login_url: String,
-                    }
-                    let res = self.http.post(session).send().await?;
-                    ensure!(
-                        res.status() == Status::OK,
-                        "login failed ({})",
-                        res.status()
-                    );
-                    let login: Login = res.json().await?;
-                    store.save(&login.pair)?;
-                    println!("{}", login.login_url);
-                    return Ok(None);
-                }
                 let pair: Pair = serde_json::from_reader(
                     File::open(&store.path).context("run pasiv login first")?,
                 )?;
@@ -179,33 +168,94 @@ impl Client {
                 self.token = pair.access_token;
                 res = identity(&self.token).await?;
             }
-            if res.status() == Status::ACCEPTED {
-                if matches!(op, Op::Session) {
-                    println!("pending");
-                    return Ok(None);
-                }
-                bail!("login pending, open the login link");
-            }
             ensure!(
                 res.status() == Status::OK,
                 "session unavailable ({}), check INLET_TOKEN or run pasiv login",
                 res.status()
             );
-            #[derive(Deserialize)]
-            struct Identity {
-                sub: String,
-            }
-            let Identity { sub } = res.json().await?;
-            ensure!(
-                !sub.trim().is_empty() && !sub.contains("::") && !sub.ends_with(':'),
-                "invalid Inlet subject"
-            );
-            if matches!(op, Op::Session) {
-                print_json(json!({"sub":sub}))?;
-                return Ok(None);
-            }
-            Ok(Some(sub))
+            Ok(Some(Self::subject(res).await?))
         })
+    }
+
+    async fn subject(res: reqwest::Response) -> Result<String> {
+        #[derive(Deserialize)]
+        struct Identity {
+            sub: String,
+        }
+        let Identity { sub } = res.json().await?;
+        ensure!(
+            !sub.trim().is_empty() && !sub.contains("::") && !sub.ends_with(':'),
+            "invalid Inlet subject"
+        );
+        Ok(sub)
+    }
+
+    async fn login(&self, session: Url) -> Result<()> {
+        use tokio::signal::unix::{SignalKind, signal};
+        #[derive(Deserialize)]
+        struct Login {
+            #[serde(flatten)]
+            pair: Pair,
+            login_url: String,
+            expires_in: u32,
+        }
+        let mut interrupt = signal(SignalKind::interrupt())?;
+        let started = tokio::time::Instant::now();
+        let res = self.http.post(session.clone()).send().await?;
+        ensure!(
+            res.status() == Status::OK,
+            "login failed ({})",
+            res.status()
+        );
+        let login: Login = res.json().await?;
+        let deadline = started + Duration::from_secs(login.expires_in.into());
+        eprintln!("Open this link to sign in:");
+        println!("{}", login.login_url);
+        io::stdout().flush()?;
+        eprintln!("Waiting for authentication...");
+        let poll = async {
+            loop {
+                let res = self
+                    .http
+                    .get(session.clone())
+                    .bearer_auth(&login.pair.access_token)
+                    .send()
+                    .await?;
+                match res.status() {
+                    Status::ACCEPTED => tokio::time::sleep(Duration::from_secs(2)).await,
+                    Status::OK => return Self::subject(res).await,
+                    Status::UNAUTHORIZED => {
+                        bail!("login expired or invalid, run pasiv login again")
+                    }
+                    status => bail!("login failed ({status})"),
+                }
+            }
+        };
+        let result = tokio::select! {
+            biased;
+            _ = interrupt.recv() => Err(anyhow::anyhow!("login cancelled")),
+            _ = tokio::time::sleep_until(deadline) => Err(anyhow::anyhow!("login expired, run pasiv login again")),
+            result = poll => result,
+        };
+        let result = result.and_then(|sub| {
+            Store::lock(self.url.as_str())?.save(&login.pair)?;
+            Ok(sub)
+        });
+        if result.is_err() {
+            let revoked = self
+                .http
+                .delete(session)
+                .bearer_auth(&login.pair.refresh_token)
+                .timeout(Duration::from_secs(3))
+                .send()
+                .await;
+            if !matches!(revoked, Ok(r) if matches!(r.status(), Status::NO_CONTENT | Status::UNAUTHORIZED))
+            {
+                eprintln!("Could not confirm cancellation with Inlet");
+            }
+        }
+        eprintln!("Logged in as {}.", result?);
+        Ok(())
     }
 
     pub fn stream(&self) -> Result<UnixStream> {
