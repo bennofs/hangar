@@ -1,3 +1,6 @@
 - for changes, first pick subprojects(s) that need to be modified
-- use one subagent per subproject, in a worktree created with ./workstart.sh SUBPROJECT WORKTREEE-NAME (worktree name must be unique). Subagent should merge back changes with ./workend.sh SUBPROJECT WORKTREE-NAME once done.
-- 
+- if multiple subprojects require changes, use one subagent per subproject, otherwise use a worktree. before starting work on a subproject, git sparse-checkout SUBPROJECT and load SUBRPROJECTs AGENTS.md before starting (pass these instructions to the subagent as well). 
+- if using subagents, let the subagent merge it's work back into main itself and fix any conflicts by rebasing itself.
+- after work is done, ONLY run tests if you think there is likely breakage. If subagents already ran tests, don't re-run those tests.
+- remove stale branches / worktrees
+- When a follow-up request revises changes already committed in the same session, amend the original commit. Use `git commit --fixup` and `git rebase -i --autosquash` when needed. If the original commit is already on main, update main to the rewritten history while preserving intervening commits.
