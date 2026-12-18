@@ -394,7 +394,7 @@ impl Store {
         // IDs are topological: a grant can reference only earlier grants.
         let mut query = self
             .db
-            .prepare("SELECT id,digest,module,configuration FROM authlets ORDER BY id")?;
+            .prepare("SELECT id,token_hash,module,configuration FROM authlets ORDER BY id")?;
         let mut slots = self
             .db
             .prepare("SELECT parent,subject FROM slots WHERE child=? ORDER BY slot")?;
@@ -508,7 +508,7 @@ impl Store {
             tx.last_insert_rowid()
         };
         tx.execute(
-            "INSERT INTO authlets(digest,module,configuration) VALUES (?,?,?)",
+            "INSERT INTO authlets(token_hash,module,configuration) VALUES (?,?,?)",
             params![hash, module, serde_cbor::to_vec(&configuration)?],
         )?;
         let id = tx.last_insert_rowid();
@@ -545,13 +545,17 @@ impl Store {
 
     pub fn revoke(&mut self, hash: Hash) -> Result<Status> {
         let tx = self.db.transaction()?;
-        if tx.execute("UPDATE authlets SET digest=NULL WHERE digest=?", [hash])? == 0 {
+        if tx.execute(
+            "UPDATE authlets SET token_hash=NULL WHERE token_hash=?",
+            [hash],
+        )? == 0
+        {
             return Ok(Status::UNAUTHORIZED);
         }
         // Keep all policies reachable from a live token, including revoked parents.
         tx.execute_batch(
             "WITH RECURSIVE live(id) AS (
-            SELECT id FROM authlets WHERE digest IS NOT NULL
+            SELECT id FROM authlets WHERE token_hash IS NOT NULL
             UNION SELECT parent FROM slots JOIN live ON child=live.id WHERE parent IS NOT NULL
         ) DELETE FROM authlets WHERE id NOT IN (SELECT id FROM live);",
         )?;

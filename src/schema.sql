@@ -25,7 +25,7 @@ CREATE TABLE IF NOT EXISTS modules (
 );
 CREATE TABLE IF NOT EXISTS authlets (
     id INTEGER PRIMARY KEY,
-    digest BLOB UNIQUE,
+    token_hash BLOB UNIQUE,
     module INTEGER NOT NULL REFERENCES modules,
     configuration BLOB NOT NULL
 );
