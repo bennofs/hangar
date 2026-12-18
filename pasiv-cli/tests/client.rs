@@ -104,22 +104,26 @@ fn connect(listener: &TcpListener) -> TcpStream {
 }
 fn state(listener: &TcpListener) {
     let s = accept(listener);
-    assert_eq!(request(&s), json!({"version":1,"op":"get"}));
+    assert_eq!(
+        request(&s),
+        json!({"version":1,"op":"get","kind":"namespace","id":""})
+    );
     reply(
         &s,
         json!({
             "global":{"cpus":2,"memory_mib":1024},
             "metadata":[
-                {"extension":"pasiv/cli/v1","metadata":"scope","name":"scope/team","generation":2},
-                {"extension":"pasiv/cli/v1","metadata":"binding","name":"name/team/base","spec":{"owner":{"pod":"old"},"data":{}},"generation":4},
-                {"extension":"pasiv/cli/v1","metadata":"builder","name":"name/default/builder","spec":{"owner":{"pod":"src"},"data":{}},"generation":1},
-                {"extension":"pasiv/cli/v1","spec":{"owner":{"pod":"old"},"data":{"scope":"team","details":{}}}},
-                {"extension":"pasiv/cli/v1","spec":{"owner":{"pod":"src"},"data":{"scope":"default","details":{"size":32}}}},
-                {"extension":"other","name":"name/team/base","spec":{"owner":"global","data":{}}}
+                {"extension":"pasiv/cli/v1","metadata":"scope","name":"scope/team","spec":{"extension":"pasiv/cli/v1","name":"scope/team","owner":"global","data":{}},"generation":2},
+                {"extension":"pasiv/cli/v1","metadata":"binding","name":"name/team/base","spec":{"extension":"pasiv/cli/v1","name":"name/team/base","owner":{"pod":"old"},"data":{}},"generation":4},
+                {"extension":"pasiv/cli/v1","metadata":"builder","name":"name/default/builder","spec":{"extension":"pasiv/cli/v1","name":"name/default/builder","owner":{"pod":"src"},"data":{}},"generation":1},
+                {"extension":"pasiv/cli/v1","spec":{"extension":"pasiv/cli/v1","owner":{"pod":"old"},"data":{"scope":"team","details":{}}}},
+                {"extension":"pasiv/cli/v1","spec":{"extension":"pasiv/cli/v1","owner":{"pod":"src"},"data":{"scope":"default","details":{"size":32}}}},
+                {"extension":"other","name":"name/team/base","spec":{"extension":"other","name":"name/team/base","owner":"global","data":{}}}
             ],
             "pods":[
                 {"pod":"old","generation":2,"spec":{"frozen":true,"links":[]},"vms":[{}]},
-                {"pod":"src","generation":3,"spec":{"frozen":false,"links":[]},"vms":[{"pod":"src","vm":"main"},{"pod":"src","vm":"side"}]}
+                {"pod":"src","generation":3,"spec":{"frozen":false,"links":[]},"status":{"state":"stopped"},
+                 "vms":[{"pod":"src","vm":"main","spec":{"pod":"src","mode":"initrd","args":[],"stop_on_exit":false}},{"pod":"src","vm":"side"}]}
             ]
         }),
     );
@@ -133,7 +137,7 @@ fn freeze_copy(l: &TcpListener, s: &TcpStream) {
     let s = accept(l);
     assert_eq!(
         request(&s),
-        json!({"op":"update","version":1,"pod":"new","generation":1,"spec":{"frozen":true,"links":links}})
+        json!({"op":"update","version":1,"kind":"pod","id":"new","generation":1,"spec":{"frozen":true,"links":links}})
     );
     reply(&s, json!({"pod":"new","generation":2}));
 }
@@ -141,8 +145,8 @@ fn record(l: &TcpListener, details: Value) {
     let s = accept(l);
     assert_eq!(
         request(&s),
-        json!({"op":"create_metadata","version":1,
-        "extension":"pasiv/cli/v1","spec":{"owner":{"pod":"new"},"data":{"scope":"team","details":details}}})
+        json!({"op":"create","kind":"metadata","version":1,
+        "spec":{"extension":"pasiv/cli/v1","owner":{"pod":"new"},"data":{"scope":"team","details":details}}})
     );
     reply(&s, json!({"generation":1}));
 }
@@ -170,8 +174,8 @@ fn replace_across_scopes_preserves_metadata_and_previous_id() {
             let s = accept(l);
             assert_eq!(
                 request(&s),
-                json!({"op":"update","version":1,"metadata":"binding",
-                "spec":{"owner":{"pod":"new"},"data":{}},"generation":4})
+                json!({"op":"update","version":1,"kind":"metadata","id":"binding",
+                "spec":{"extension":"pasiv/cli/v1","name":"name/team/base","owner":{"pod":"new"},"data":{}},"generation":4})
             );
             reply(&s, json!({"generation":5}));
         },
@@ -190,12 +194,15 @@ fn failed_publication_removes_only_the_new_copy() {
         let s = accept(l);
         assert_eq!(
             request(&s),
-            json!({"op":"create_metadata","version":1,
-            "extension":"pasiv/cli/v1","name":"name/team/other","spec":{"owner":{"pod":"new"},"data":{}}})
+            json!({"op":"create","kind":"metadata","version":1,
+            "spec":{"extension":"pasiv/cli/v1","name":"name/team/other","owner":{"pod":"new"},"data":{}}})
         );
         reply(&s, json!({"error":"metadata name already exists"}));
         let s = accept(l);
-        assert_eq!(request(&s), json!({"version":1,"op":"delete","pod":"new"}));
+        assert_eq!(
+            request(&s),
+            json!({"version":1,"op":"delete","kind":"pod","id":"new"})
+        );
         reply(&s, json!({"deleted":true}));
     });
     assert!(!output.status.success());
@@ -239,8 +246,8 @@ fn scope_network_uses_its_own_generation() {
         let s = accept(l);
         assert_eq!(
             request(&s),
-            json!({"op":"update","version":1,"metadata":"scope",
-            "generation":2,"spec":{"owner":"global","data":{"online":true}}})
+            json!({"op":"update","version":1,"kind":"metadata","id":"scope",
+            "generation":2,"spec":{"extension":"pasiv/cli/v1","name":"scope/team","owner":"global","data":{"online":true}}})
         );
         reply(&s, json!({"generation":3}));
     });
@@ -377,4 +384,63 @@ fn rejects_ambiguous_subjects_and_invalid_upgrade() {
             "{err}"
         );
     }
+}
+
+#[test]
+fn blank_vm_gets_an_implicit_pod() {
+    let output = run(&["run", "blank", "--blank", "--initrd", "-d"], |l| {
+        state(l);
+        let s = accept(l);
+        let create = request(&s);
+        assert_eq!(create["op"], "create");
+        assert_eq!(create["kind"], "vm");
+        assert!(create["spec"].get("pod").is_none());
+        reply(&s, json!({"pod":"new","vm":"v"}));
+        let s = accept(l);
+        assert_eq!(
+            request(&s),
+            json!({"version":1,"op":"get","kind":"pod","id":"new"})
+        );
+        reply(&s, json!({"error":"test read failure"}));
+    });
+    assert!(!output.status.success());
+}
+
+#[test]
+fn clone_update_uses_the_destination_pod() {
+    let output = run(
+        &[
+            "run",
+            "newvm",
+            "--from",
+            "default/builder",
+            "--online",
+            "-d",
+        ],
+        |l| {
+            state(l);
+            let s = accept(l);
+            assert_eq!(request(&s)["op"], "copy");
+            reply(
+                &s,
+                json!({"pod":"new","vms":[{"pod":"new","vm":"v","generation":1,
+            "spec":{"pod":"new","mode":"initrd","args":[],"stop_on_exit":false}}]}),
+            );
+            let s = accept(l);
+            let update = request(&s);
+            assert_eq!(update["op"], "update");
+            assert_eq!(update["kind"], "vm");
+            assert_eq!(update["id"], "v");
+            assert_eq!(update["spec"]["pod"], "new");
+            assert_eq!(update["spec"]["uplink"], true);
+            reply(&s, json!({"error":"test update failure"}));
+            let s = accept(l);
+            assert_eq!(
+                request(&s),
+                json!({"version":1,"op":"delete","kind":"pod","id":"new"})
+            );
+            reply(&s, json!({"deleted":true}));
+        },
+    );
+    assert!(!output.status.success());
 }

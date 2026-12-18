@@ -209,8 +209,8 @@ impl Api {
         recv(&mut BufReader::new(self.open(op, req)?))
     }
     fn create(&self, spec: &Value) -> Result<Value> {
-        let vm = self.call("create", json!({"spec":spec}))?;
-        self.call("get", json!({"pod":vm["pod"]}))
+        let vm = self.call("create", json!({"kind":"vm","spec":spec}))?;
+        self.call("get", json!({"kind":"pod","id":vm["pod"]}))
     }
     fn mutate(&self, op: &str, target: &Value, mut fields: Value) -> Result<Value> {
         if op == "update" {
@@ -223,7 +223,12 @@ impl Api {
         } else {
             "pod"
         };
-        fields[key] = target[key].clone();
+        if matches!(op, "update" | "delete") {
+            fields["kind"] = json!(key);
+            fields["id"] = target[key].clone();
+        } else {
+            fields[key] = target[key].clone();
+        }
         self.call(op, fields)
     }
     fn process(
@@ -259,7 +264,8 @@ impl Api {
         {
             // The supervisor records the exit and shuts down asynchronously.
             // Wait so a subsequent rm or run sees the completed transition.
-            let mut watch = BufReader::new(self.open("get", json!({"pod":p["pod"],"watch":true}))?);
+            let mut watch =
+                BufReader::new(self.open("get", json!({"kind":"pod","id":p["pod"],"watch":true}))?);
             loop {
                 let event: Value = recv(&mut watch)?;
                 if event["status"]["state"] == "stopped" || event["deleted"] == true {

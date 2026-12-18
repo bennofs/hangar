@@ -43,7 +43,7 @@ fn validate(name: &str) -> Result<()> {
 }
 impl<'a> Catalog<'a> {
     pub fn load(api: &'a Api, selected: String) -> Result<Self> {
-        let mut state = api.call("get", json!({}))?;
+        let mut state = api.call("get", json!({"kind":"namespace","id":""}))?;
         let global = state["global"].take();
         let pods: Vec<Value> = serde_json::from_value(state["pods"].take())?;
         let mut scopes = BTreeMap::from([
@@ -88,13 +88,12 @@ impl<'a> Catalog<'a> {
     }
 
     fn save_scope(&self, name: &str, online: bool) -> Result<()> {
-        let mut fields = json!({"spec":{"owner":"global","data":{"online":online}}});
+        let mut fields = json!({"spec":{"extension":KEY,"name":format!("{SCOPE}{name}"),"owner":"global","data":{"online":online}}});
         if let Some(object) = self.scopes.get(name).filter(|v| !v.is_null()) {
             self.api.mutate("update", object, fields)?;
         } else {
-            fields["extension"] = json!(KEY);
-            fields["name"] = json!(format!("{SCOPE}{name}"));
-            self.api.call("create_metadata", fields)?;
+            fields["kind"] = json!("metadata");
+            self.api.call("create", fields)?;
         }
         Ok(())
     }
@@ -262,8 +261,8 @@ impl<'a> Catalog<'a> {
         let owner = json!({"pod":id(p)});
         // Keep details on the pod when a replacement takes over its name.
         self.api.call(
-            "create_metadata",
-            json!({"extension":KEY,"spec":{"owner":owner,"data":{"scope":self.selected,"details":details}}}),
+            "create",
+            json!({"kind":"metadata","spec":{"extension":KEY,"owner":owner,"data":{"scope":self.selected,"details":details}}}),
         )?;
         if let Some(old) = self.lookup(name)? {
             let binding = &self.names[id(old)];
@@ -272,8 +271,8 @@ impl<'a> Catalog<'a> {
             self.api.mutate("update", binding, json!({"spec":spec}))?;
         } else {
             self.api.call(
-                "create_metadata",
-                json!({"extension":KEY,"spec":{"owner":owner,"data":{}},"name":format!("{NAME}{}/{name}", self.selected)}),
+                "create",
+                json!({"kind":"metadata","spec":{"extension":KEY,"owner":owner,"data":{},"name":format!("{NAME}{}/{name}", self.selected)}}),
             )?;
         }
         Ok(())
@@ -436,6 +435,12 @@ impl<'a> Catalog<'a> {
             Some(p) => p.clone(),
         };
         let vm = &p["vms"][0];
+        // A copy belongs to its own pod, even when its machine settings match.
+        if let Some(pod) = vm["spec"].get("pod") {
+            cfg["pod"] = pod.clone();
+        } else if let Some(spec) = cfg.as_object_mut() {
+            spec.remove("pod");
+        }
         if cfg != vm["spec"]
             && let Err(e) = self.api.mutate("update", vm, json!({"spec":cfg}))
         {

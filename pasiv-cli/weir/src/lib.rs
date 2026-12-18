@@ -12,27 +12,13 @@ fn allowed(sub: &str, input: &[u8]) -> bool {
     let Ok(req) = from_slice::<Request>(input) else {
         return false;
     };
-    req.version == 1
-        && req.namespace.len() <= 255
-        && matches!(req.namespace.split_once("::"), Some((owner, suffix)) if owner == sub && !suffix.trim().is_empty())
-        && matches!(
-            req.op.as_str(),
-            "get"
-                | "create"
-                | "create_metadata"
-                | "update"
-                | "start"
-                | "stop"
-                | "suspend"
-                | "resume"
-                | "copy"
-                | "kill"
-                | "delete"
-                | "metrics"
-                | "serial"
-                | "exec"
-                | "attach"
-        )
+    if req.version != 1 || req.namespace.len() > 255 {
+        return false;
+    }
+    let Some((owner, suffix)) = req.namespace.split_once("::") else {
+        return false;
+    };
+    owner == sub && !suffix.trim().is_empty()
 }
 
 pub async fn handle(session: &Session, input: Bytes) {
@@ -79,32 +65,67 @@ mod tests {
         ] {
             assert!(!allowed(
                 sub,
-                &to_vec(&json!({"version":1,"namespace":ns,"op":"get"})).unwrap()
+                &to_vec(&json!({"version":1,"namespace":ns,"op":"get","kind":"namespace","id":""}))
+                    .unwrap()
             ));
         }
     }
 
     #[test]
-    fn known_operations() {
-        for op in [
-            "get",
-            "create",
-            "create_metadata",
-            "update",
-            "start",
-            "resume",
-            "suspend",
-            "stop",
-            "kill",
-            "delete",
-            "copy",
-            "metrics",
-            "serial",
-            "exec",
-            "attach",
+    fn accepts_operation_specific_bodies() {
+        for mut req in [
+            json!({"op":"get","kind":"namespace","id":""}),
+            json!({"op":"get","kind":"pod","id":"p","watch":true}),
+            json!({"op":"get","kind":"vm","id":"v"}),
+            json!({"op":"get","kind":"metadata","id":"m"}),
+            json!({"op":"get_by_name","extension":"e","name":"n"}),
+            json!({"op":"create","kind":"vm","spec":{"mode":"initrd"}}),
+            json!({"op":"create","kind":"vm","spec":{"pod":"p"}}),
+            json!({"op":"create","kind":"metadata","spec":{"extension":"e","owner":{"pod":"p"},"data":{}}}),
+            json!({"op":"create","kind":"metadata","spec":{"extension":"e","name":"n","owner":"global","data":{}}}),
+            json!({"op":"update","kind":"metadata","id":"m","generation":1,"spec":{"extension":"e","owner":"global","data":{}}}),
+            json!({"op":"update","kind":"pod","id":"p","generation":1,"spec":{"frozen":false,"links":[]}}),
+            json!({"op":"update","kind":"vm","id":"v","generation":1,"spec":{}}),
+            json!({"op":"update","kind":"pod","id":"p","generation":1,"spec":{}}),
+            json!({"op":"start","pod":"p"}),
+            json!({"op":"resume","pod":"p"}),
+            json!({"op":"suspend","pod":"p"}),
+            json!({"op":"stop","pod":"p"}),
+            json!({"op":"kill","pod":"p"}),
+            json!({"op":"kill","vm":"v"}),
+            json!({"op":"delete","kind":"pod","id":"p"}),
+            json!({"op":"delete","kind":"metadata","id":"m"}),
+            json!({"op":"copy","pod":"p","fresh":true}),
+            json!({"op":"metrics"}),
+            json!({"op":"metrics","vm":"v"}),
+            json!({"op":"serial","vm":"v"}),
+            json!({"op":"exec","vm":"v","args":["sh"]}),
+            json!({"op":"exec","vm":"v","args":["sh"],"tty":true}),
+            json!({"op":"attach","vm":"v"}),
         ] {
-            let bytes = to_vec(&json!({"op":op,"namespace":"alice::default","version":1})).unwrap();
-            assert!(allowed("alice", &bytes), "{op}");
+            req["namespace"] = json!("alice::default");
+            req["version"] = json!(1);
+            assert!(allowed("alice", &to_vec(&req).unwrap()), "{req}");
+            req["extra"] = json!(false);
+            assert!(!allowed("alice", &to_vec(&req).unwrap()), "{req}");
+        }
+    }
+
+    #[test]
+    fn leaves_resource_rules_to_pasiv() {
+        for mut req in [
+            json!({"op":"get","kind":"namespace","id":"p"}),
+            json!({"op":"get","kind":"vm","id":""}),
+            json!({"op":"create","kind":"pod","spec":{}}),
+            json!({"op":"update","kind":"namespace","id":"","generation":1,"spec":{}}),
+            json!({"op":"delete","kind":"vm","id":"v"}),
+            json!({"op":"delete","kind":"pod","id":""}),
+        ] {
+            req["namespace"] = json!("alice::default");
+            req["version"] = json!(1);
+            let bytes = to_vec(&req).unwrap();
+            assert!(allowed("alice", &bytes));
+            assert!(!allowed("bob", &bytes));
         }
     }
 
@@ -112,18 +133,44 @@ mod tests {
     fn rejects_unknown_or_malformed_requests() {
         for mut req in [
             json!({"op":"unknown"}),
+            json!({"op":"get"}),
+            json!({"op":"get","kind":"namespace"}),
+            json!({"op":"get","extension":"e","name":"n"}),
+            json!({"op":"get_by_name","name":"n"}),
+            json!({"op":"create_metadata","extension":"e","spec":{}}),
+            json!({"op":"update","kind":"vm","id":"v","spec":{}}),
             json!({"op":"get","extra":false}),
             json!({"op":"create","spec":{"mode":"other"}}),
             json!({"op":"create","spec":{"interfaces":256}}),
-            json!({"op":"exec","args":[0]}),
+            json!({"op":"exec","vm":"v","args":[0]}),
+            json!({"op":"exec","vm":"v"}),
+            json!({"op":"attach","vm":"v","tty":false}),
+            json!({"op":"start","vm":"v"}),
+            json!({"op":"kill","pod":"p","vm":"v"}),
+            json!({"op":"metrics","pod":"p"}),
+            json!({"op":"get","name":"n"}),
+            json!({"op":"create"}),
+            json!({"op":"update","vm":"v","spec":{}}),
+            json!({"op":"update","pod":"p","vm":"v","generation":1,"spec":{}}),
+            json!({"op":"update","name":"n","generation":1,"spec":{}}),
+            json!({"op":"update","metadata":"m","generation":1}),
+            json!({"op":"get","target":{"pod":"p"}}),
+            json!({"op":"replace","pod":"p"}),
+            json!({"op":"delete","metadata":"m","generation":1}),
         ] {
             req["namespace"] = json!("alice::n");
             req["version"] = json!(1);
             assert!(!allowed("alice", &to_vec(&req).unwrap()));
         }
-        let get = to_vec(&json!({"op":"get","namespace":"alice::n","version":1})).unwrap();
+        let get = to_vec(
+            &json!({"op":"get","kind":"namespace","id":"","namespace":"alice::n","version":1}),
+        )
+        .unwrap();
         for bytes in [
-            to_vec(&json!({"op":"get","namespace":"alice::n","version":2})).unwrap(),
+            to_vec(
+                &json!({"op":"get","kind":"namespace","id":"","namespace":"alice::n","version":2}),
+            )
+            .unwrap(),
             b"\xa4gversion\x01bopcgetinamespacehalice::ninamespacehalice::n".to_vec(),
             [get, vec![0]].concat(),
             vec![0xff],

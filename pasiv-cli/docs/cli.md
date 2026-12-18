@@ -60,15 +60,25 @@ for OIDC and socket permissions. Keep the Pasiv socket private and reserve
 the qualified namespaces for this provider. Check existing namespace
 ownership before enabling the policy.
 
-The weir decodes the first CBOR request using the Pasiv types copied into
-`weir/src/pasiv.rs` at revision `83cfe59324c165276cf920171c95b185f82f8a5d`.
-It requires a known v1 operation and a namespace owned by the authenticated
-subject. A denied request ends the stream before the weir opens a connection.
+The weir decodes the first CBOR request using a copy of Pasiv’s public
+request types. The source blob is pinned in `weir/src/pasiv.rs`.
+It requires version 1 and a namespace owned by the authenticated subject.
+It rejects unknown operations and malformed request bodies. Pasiv checks
+which resource kinds each operation supports and validates resource IDs.
+
+Use `get` with `kind` and `id`. Reading the catalog requires `kind: "namespace"`
+and an explicit `id: ""`. Only metadata supports `get_by_name`, which takes
+`extension` and `name`. Both reads accept `watch`. Use `create` with `kind`
+and `spec`, `update` with those fields plus `id` and `generation`, and
+`delete` with `kind` and `id` for pods or metadata. Pasiv validates each
+CBOR specification. Omit `spec.pod` to create a VM in a new pod. VM updates
+can omit it or repeat the current pod ID. Metadata updates must preserve
+the extension and optional name in `spec`.
 
 Pasiv handles one operation per connection. The weir sends the original
 request unchanged and relays subsequent messages in both directions.
-Pasiv checks operation-specific fields and handles stream frames. Review
-the operation allowlist and this connection model when updating the types.
+Pasiv checks request semantics and handles stream frames. Review the
+accepted operations and connection model when refreshing the snapshot.
 
 ## Start a VM
 

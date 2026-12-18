@@ -48,7 +48,7 @@ pub fn export(api: &Api, p: &Value, path: &Path) -> Result<()> {
     let src = Path::new("/var/lib/pasiv").join(id);
     let parent = path.parent().context("missing destination")?;
     let verify = || -> Result<()> {
-        let current = api.call("get", json!({"pod":p["pod"]}))?;
+        let current = api.call("get", json!({"kind":"pod","id":p["pod"]}))?;
         ensure!(
             current["generation"] == p["generation"] && current["vms"] == p["vms"],
             "image changed during export"
