@@ -1,4 +1,4 @@
-use super::{App, Event, Http, Status, digest, secret};
+use super::{App, Env, Http, Status, digest, secret};
 use anyhow::{Result, ensure};
 use axum::{
     extract::{Query, State},
@@ -7,7 +7,7 @@ use axum::{
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use reqwest::Url;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
 
 #[derive(Deserialize)]
@@ -108,9 +108,27 @@ pub struct Callback {
 struct Access {
     access_token: String,
 }
-#[derive(Deserialize)]
-struct User {
+
+#[derive(Deserialize, Serialize)]
+pub struct UserInfo {
     sub: String,
+    #[serde(flatten)]
+    claims: serde_json::Map<String, serde_json::Value>,
+}
+
+impl UserInfo {
+    pub fn into_env(self) -> Http<Env> {
+        if self.sub.trim().is_empty() || self.sub.len() > 1024 {
+            return Err(Status::UNAUTHORIZED);
+        }
+        let userinfo = serde_cbor::to_vec(&self).map_err(|_| Status::BAD_GATEWAY)?;
+        Ok(Env {
+            user: Some(crate::policy::User {
+                sub: self.sub,
+                claims: userinfo.into(),
+            }),
+        })
+    }
 }
 
 pub async fn callback(
@@ -155,7 +173,7 @@ pub async fn callback(
         .json()
         .await
         .map_err(|_| Status::BAD_GATEWAY)?;
-    let user: User = app
+    let user: UserInfo = app
         .client
         .get(&config.userinfo_url)
         .bearer_auth(access.access_token)
@@ -166,15 +184,13 @@ pub async fn callback(
         .json()
         .await
         .map_err(|_| Status::UNAUTHORIZED)?;
-    if user.sub.trim().is_empty() || user.sub.len() > 1024 {
-        return Err(Status::UNAUTHORIZED);
-    }
+    let env = user.into_env()?;
     let _permit = app
         .builds
         .try_acquire()
         .map_err(|_| Status::TOO_MANY_REQUESTS)?;
     let token = app
-        .issue(app.root.clone(), None, Event::SignIn(user.sub))
+        .issue(app.root.clone(), vec![], env, app.config.session_size)
         .await?;
     Ok((
         [(

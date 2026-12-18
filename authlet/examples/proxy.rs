@@ -1,12 +1,7 @@
-use siev_authlet::{Action, Authlet, Bytes};
+use siev_authlet::Session;
 
-#[derive(Default)]
-pub struct Proxy;
-
-impl Authlet for Proxy {
-    fn request(&mut self, request: Bytes) -> Action {
-        Action::Forward(request)
-    }
+pub async fn call(session: &Session) {
+    session.proxy(0, session.recv().await).await;
 }
 
-siev_authlet::export!(Proxy);
+siev_authlet::export!(call);

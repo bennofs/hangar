@@ -1,5 +1,6 @@
 use anyhow::{Result, bail, ensure};
-use hyperlight_wasm::{LoadedWasmSandbox, SandboxBuilder};
+use hyperlight_wasm::{LoadedWasmSandbox, SandboxBuilder, Snapshot};
+use serde::Serialize;
 use siev_authlet::{Action, Event};
 use std::{sync::Arc, time::Duration};
 use tokio::{sync::Mutex, task::spawn_blocking};
@@ -28,54 +29,137 @@ pub fn compile(wasm: &[u8]) -> Result<Module> {
     Ok(Arc::new(bytes))
 }
 
+pub const MAX_SESSION: usize = 12 << 20;
+
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct User {
+    pub sub: String,
+    pub claims: serde_bytes::ByteBuf,
+}
+
+#[derive(Serialize, Default)]
+pub struct Env {
+    pub user: Option<User>,
+}
+
+impl Env {
+    pub fn delegated<'a>(mut parents: impl Iterator<Item = &'a Self>) -> Self {
+        // Siev has one configured provider. Claims can change between logins,
+        // so compare subjects only and keep the first upstream's snapshot.
+        let user = parents
+            .next()
+            .and_then(|env| env.user.as_ref())
+            .filter(|first| {
+                parents.all(|env| env.user.as_ref().is_some_and(|user| user.sub == first.sub))
+            });
+        Self {
+            user: user.cloned(),
+        }
+    }
+}
+
+struct Sandbox {
+    guest: LoadedWasmSandbox,
+    baseline: Snapshot<LoadedWasmSandbox>,
+}
+
 pub struct Instance {
-    sandbox: Arc<Mutex<LoadedWasmSandbox>>,
-    pub parent: Option<Arc<Instance>>,
+    sandbox: Arc<Mutex<Sandbox>>,
+    pub upstreams: Vec<Arc<Instance>>,
+    pub env: Env,
+    size: usize,
+}
+
+// One image per connection at each level of delegation. Never expose it
+// to the client or pass it between instances.
+pub struct Connection {
+    instance: Arc<Instance>,
+    state: Vec<u8>,
+}
+
+fn timed<T>(
+    guest: &mut LoadedWasmSandbox,
+    call: impl FnOnce(&mut LoadedWasmSandbox) -> hyperlight_wasm::Result<T>,
+) -> Result<T> {
+    let interrupt = guest.interrupt_handle()?;
+    let timer = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        interrupt.kill();
+    });
+    let result = call(guest);
+    timer.abort();
+    Ok(result?)
 }
 
 impl Instance {
-    pub async fn new(module: Module, parent: Option<Arc<Self>>, init: Event) -> Result<Arc<Self>> {
+    pub async fn new(
+        module: Module,
+        upstreams: Vec<Arc<Self>>,
+        env: Env,
+        size: usize,
+    ) -> Result<Arc<Self>> {
+        ensure!(size <= MAX_SESSION);
+        let init = serde_cbor::to_vec(&(size as u32))?;
         let sandbox = spawn_blocking(move || {
-            // Leave spare descriptors and pages beyond the 16 MiB module
-            // and 4 MiB reply limits for Hyperlight framing. Scratch also
-            // holds the runtime, guest heap and temporary copies.
-            SandboxBuilder::new()
+            // Reserve room for the module or session plus one framed item.
+            let mut guest = SandboxBuilder::new()
                 .with_h2g_buffer_size(256 << 10)
                 .with_h2g_queue_size(128)
                 .with_g2h_buffer_size(256 << 10)
                 .with_h2g_pool_pages(4608)
-                .with_g2h_pool_pages(1536)
+                .with_g2h_pool_pages(1536 + size.div_ceil(4096))
                 .with_guest_scratch_size(128 << 20)
                 .build()?
                 .load_runtime()?
-                .load_module_from_buffer(&module)
+                .load_module_from_buffer(&module)?;
+            let ok: i32 = timed(&mut guest, |g| g.call_guest_function("siev_init", (init,)))?;
+            ensure!(ok == 1, "invalid authlet configuration");
+            let baseline = guest.snapshot()?;
+            anyhow::Ok(Sandbox { guest, baseline })
         })
         .await??;
-        let instance = Arc::new(Self {
+        Ok(Arc::new(Self {
             sandbox: Arc::new(Mutex::new(sandbox)),
-            parent,
-        });
-        ensure!(
-            matches!(instance.invoke(init).await?, Action::Accept),
-            "initialization denied"
-        );
-        Ok(instance)
+            upstreams,
+            env,
+            size,
+        }))
     }
 
-    pub async fn invoke(&self, event: Event) -> Result<Action> {
-        let mut sandbox = self.sandbox.clone().lock_owned().await;
-        spawn_blocking(move || {
-            let input = serde_cbor::to_vec(&event)?;
-            let interrupt = sandbox.interrupt_handle()?;
-            let timer = tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_secs(2)).await;
-                interrupt.kill();
-            });
-            let output: hyperlight_wasm::Result<Vec<u8>> =
-                sandbox.call_guest_function("siev", (input,));
-            timer.abort();
-            Ok(serde_cbor::from_slice(&output?)?)
+    pub fn connect(self: &Arc<Self>) -> Connection {
+        Connection {
+            instance: self.clone(),
+            state: vec![0; self.size],
+        }
+    }
+}
+
+impl Connection {
+    pub async fn invoke(&mut self, env: &Env, event: Event) -> Result<Vec<Action>> {
+        let mut sandbox = self.instance.sandbox.clone().lock_owned().await;
+        let mut input = std::mem::take(&mut self.state);
+        let size = self.instance.size;
+        ensure!(input.len() == size);
+        serde_cbor::to_writer(&mut input, env)?;
+        let (state, actions) = spawn_blocking(move || {
+            serde_cbor::to_writer(&mut input, &event)?;
+            ensure!(
+                input.len() <= size + (5 << 20),
+                "environment and event exceed scratch space"
+            );
+            let Sandbox { guest, baseline } = &mut *sandbox;
+            // Restore even after a trap or cancellation of the previous caller.
+            guest.restore(baseline.clone())?;
+            let mut output: Vec<u8> = timed(guest, |g| g.call_guest_function("siev", (input,)))?;
+            ensure!((size..=size + (5 << 20)).contains(&output.len()));
+            let actions: Vec<Action> = serde_cbor::from_slice(&output[size..])?;
+            ensure!(actions.len() <= 128);
+            output.truncate(size);
+            output.shrink_to_fit();
+            anyhow::Ok((output, actions))
         })
-        .await?
+        .await??;
+        self.state = state;
+        Ok(actions)
     }
 }

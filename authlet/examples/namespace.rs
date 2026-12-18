@@ -1,18 +1,18 @@
-use siev_authlet::{Action, Authlet, Bytes, with_namespace};
+use siev_authlet::{Session, Value, from_slice, to_vec};
 
-#[derive(Default)]
-pub struct Namespace(String);
-
-impl Authlet for Namespace {
-    fn init(&mut self, subject: Option<&str>) -> bool {
-        let Some(sub) = subject else { return false };
-        self.0 = format!("user-{sub}");
-        self.0.len() <= 255
+pub async fn call(session: &Session) {
+    let Some(user) = session.env().user else {
+        return;
+    };
+    let namespace = format!("user-{}", user.sub);
+    if namespace.len() > 255 {
+        return;
     }
-
-    fn request(&mut self, request: Bytes) -> Action {
-        with_namespace(&request, &self.0)
-    }
+    let Ok(Value::Map(mut fields)) = from_slice(&session.recv().await) else {
+        return;
+    };
+    fields.insert(Value::Text("namespace".into()), Value::Text(namespace));
+    session.proxy(0, to_vec(&fields).unwrap()).await;
 }
 
-siev_authlet::export!(Namespace);
+siev_authlet::export!(call);

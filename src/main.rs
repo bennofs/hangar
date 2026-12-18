@@ -15,10 +15,10 @@ use axum::{
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use hyper_util::rt::TokioIo;
-use policy::{Instance, LIMIT, Module};
+use policy::{Env, Instance, LIMIT, Module};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use siev_authlet::Event;
+use siev_authlet::RegisterAuthlet;
 use std::{
     collections::HashMap,
     env, fs,
@@ -39,13 +39,14 @@ struct Config {
     listen: SocketAddr,
     pasiv: PathBuf,
     authlet: PathBuf,
+    session_size: usize,
     oauth: oauth::Config,
     ttl_seconds: u32,
     max_instances: usize,
 }
 
 #[derive(Clone)]
-struct Session {
+struct Grant {
     instance: Arc<Instance>,
     expires: Instant,
 }
@@ -53,7 +54,7 @@ struct Session {
 struct Server {
     config: Config,
     root: Module,
-    sessions: Mutex<HashMap<[u8; 32], Session>>,
+    sessions: Mutex<HashMap<[u8; 32], Grant>>,
     pending: Mutex<HashMap<String, oauth::Login>>,
     client: reqwest::Client,
     builds: Arc<Semaphore>,
@@ -69,7 +70,7 @@ fn digest(token: &str) -> [u8; 32] {
 }
 
 impl Server {
-    fn authenticate(&self, headers: &HeaderMap) -> Http<Session> {
+    fn authenticate(&self, headers: &HeaderMap) -> Http<Grant> {
         let token = headers
             .get(header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
@@ -87,10 +88,11 @@ impl Server {
     async fn issue(
         &self,
         module: Module,
-        parent: Option<Session>,
-        init: Event,
+        parents: Vec<Grant>,
+        env: Env,
+        size: usize,
     ) -> Http<Json<serde_json::Value>> {
-        let expires = parent.as_ref().map(|p| p.expires).unwrap_or_else(|| {
+        let expires = parents.iter().map(|p| p.expires).min().unwrap_or_else(|| {
             Instant::now() + Duration::from_secs(self.config.ttl_seconds.into())
         });
         {
@@ -100,12 +102,17 @@ impl Server {
                 return Err(Status::SERVICE_UNAVAILABLE);
             }
         }
-        let instance = Instance::new(module, parent.map(|p| p.instance), init)
-            .await
-            .map_err(|e| {
-                eprintln!("authlet initialization failed: {e}");
-                Status::FORBIDDEN
-            })?;
+        let instance = Instance::new(
+            module,
+            parents.into_iter().map(|p| p.instance).collect(),
+            env,
+            size,
+        )
+        .await
+        .map_err(|e| {
+            eprintln!("authlet initialization failed: {e}");
+            Status::FORBIDDEN
+        })?;
         let token = secret();
         let mut sessions = self.sessions.lock().unwrap();
         if expires <= Instant::now() {
@@ -114,19 +121,37 @@ impl Server {
         if sessions.len() >= self.config.max_instances {
             return Err(Status::SERVICE_UNAVAILABLE);
         }
-        sessions.insert(digest(&token), Session { instance, expires });
+        sessions.insert(digest(&token), Grant { instance, expires });
         Ok(Json(
             serde_json::json!({"token":token,"expires_in":expires.saturating_duration_since(Instant::now()).as_secs()}),
         ))
     }
 }
 
-async fn delegate(
-    State(app): State<App>,
-    headers: HeaderMap,
-    wasm: Bytes,
-) -> Http<impl IntoResponse> {
-    let parent = app.authenticate(&headers)?;
+async fn delegate(State(app): State<App>, body: Bytes) -> Http<impl IntoResponse> {
+    let RegisterAuthlet {
+        wasm,
+        upstreams,
+        session_size,
+    } = serde_cbor::from_slice(&body).map_err(|_| Status::BAD_REQUEST)?;
+    if upstreams.is_empty() || upstreams.len() > 128 || session_size as usize > policy::MAX_SESSION
+    {
+        return Err(Status::BAD_REQUEST);
+    }
+    let parents = {
+        let sessions = app.sessions.lock().unwrap();
+        upstreams
+            .iter()
+            .map(|token| {
+                sessions
+                    .get(&digest(token))
+                    .filter(|s| s.expires > Instant::now())
+                    .cloned()
+                    .ok_or(Status::UNAUTHORIZED)
+            })
+            .collect::<Http<Vec<_>>>()?
+    };
+    let env = Env::delegated(parents.iter().map(|p| &p.instance.env));
     let permit = app
         .builds
         .clone()
@@ -137,7 +162,7 @@ async fn delegate(
         .await
         .map_err(|_| Status::INTERNAL_SERVER_ERROR)?;
     let module = result.map_err(|_| Status::BAD_REQUEST)?;
-    app.issue(module, Some(parent), Event::Delegated).await
+    app.issue(module, parents, env, session_size as usize).await
 }
 
 async fn call(State(app): State<App>, headers: HeaderMap, body: Bytes) -> Http<impl IntoResponse> {
@@ -187,7 +212,10 @@ fn router(app: App) -> Router {
     Router::new()
         .route("/login", get(oauth::login))
         .route("/callback", get(oauth::callback))
-        .route("/authlets", post(delegate))
+        .route(
+            "/authlets",
+            post(delegate).layer(DefaultBodyLimit::max(LIMIT + 16384)),
+        )
         .route("/call", post(call))
         .route("/stream", get(stream))
         .layer(DefaultBodyLimit::max(LIMIT))
@@ -214,7 +242,11 @@ fn client() -> Result<reqwest::Client> {
 
 async fn serve(path: &str) -> Result<()> {
     let config: Config = serde_json::from_slice(&fs::read(path)?)?;
-    ensure!(config.ttl_seconds > 0 && config.max_instances > 0);
+    ensure!(
+        config.ttl_seconds > 0
+            && config.max_instances > 0
+            && config.session_size <= policy::MAX_SESSION
+    );
     config.oauth.validate()?;
     let root = policy::compile(&fs::read(&config.authlet)?)?;
     let listener = TcpListener::bind(config.listen).await?;

@@ -1,7 +1,7 @@
 use super::*;
 use axum::Form;
 use serde_json::{Value, json};
-use siev_authlet::{Action, request};
+use siev_authlet::{Action, Event, UpstreamResponse, request};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::timeout;
 
@@ -9,6 +9,18 @@ async fn start(listener: TcpListener, routes: Router) -> String {
     let url = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
     url
+}
+
+fn profile() -> Value {
+    json!({"sub":"alice", "email_verified":true, "name":"Alice", "address":{"country":"DE"},
+           "groups":["one","two"], "updated_at":1234, "nickname":null})
+}
+
+fn login_env(value: Value) -> Env {
+    serde_json::from_value::<oauth::UserInfo>(value)
+        .unwrap()
+        .into_env()
+        .unwrap()
 }
 
 async fn fixture(root: Module) -> Result<(App, String, tempfile::TempDir)> {
@@ -25,7 +37,7 @@ async fn fixture(root: Module) -> Result<(App, String, tempfile::TempDir)> {
             "/userinfo",
             get(|headers: HeaderMap| async move {
                 assert_eq!(headers[header::AUTHORIZATION], "Bearer provider-token");
-                Json(json!({"sub":"alice"}))
+                Json(profile())
             }),
         );
     let provider = start(TcpListener::bind("127.0.0.1:0").await?, provider).await;
@@ -34,7 +46,7 @@ async fn fixture(root: Module) -> Result<(App, String, tempfile::TempDir)> {
     let addr = listener.local_addr()?;
     let config = serde_json::from_value(json!({
         "listen":addr,"pasiv":dir.path().join("pasiv.sock"),"authlet":"unused",
-        "ttl_seconds":300,"max_instances":8,
+        "session_size":65536,"ttl_seconds":300,"max_instances":8,
         "oauth":{"authorize_url":format!("{provider}/authorize"),"token_url":format!("{provider}/token"),
             "userinfo_url":format!("{provider}/userinfo"),"client_id":"test","client_secret":"secret",
             "scope":"openid","redirect_uri":format!("http://{addr}/callback")}
@@ -75,10 +87,10 @@ async fn login(app: &App, url: &str) -> Result<(String, String)> {
 #[tokio::test]
 async fn unauthenticated_requests_fail_closed() -> Result<()> {
     let (app, url, _dir) = fixture(Arc::default()).await?;
-    for route in ["authlets", "call"] {
+    {
         let response = app
             .client
-            .post(format!("{url}/{route}"))
+            .post(format!("{url}/call"))
             .bearer_auth("bogus")
             .send()
             .await?;
@@ -146,40 +158,53 @@ async fn delegation() -> Result<()> {
     };
     let root = token(sign_in().await?).await?;
     assert_eq!(sign_in().await?.status(), Status::UNAUTHORIZED);
-    // The namespace example requires a provider subject. Uploading the same
-    // Wasm must not reproduce a root instance or inherit its identity.
-    let denied = app
-        .client
-        .post(format!("{url}/authlets"))
-        .bearer_auth(&root)
-        .body(example("namespace")?)
-        .send()
-        .await?;
-    assert_eq!(denied.status(), Status::FORBIDDEN);
-    assert_eq!(app.sessions.lock().unwrap().len(), 1);
-    let mut child = root.clone();
-    for name in ["count", "proxy"] {
-        child = token(
-            app.client
-                .post(format!("{url}/authlets"))
-                .bearer_auth(child)
-                .body(example(name)?)
-                .send()
-                .await?,
-        )
-        .await?;
-    }
+    let register = |name: &str, upstreams: Vec<String>, session_size| {
+        app.client
+            .post(format!("{url}/authlets"))
+            .body(
+                serde_cbor::to_vec(&RegisterAuthlet {
+                    wasm: example(name).unwrap(),
+                    upstreams,
+                    session_size,
+                })
+                .unwrap(),
+            )
+            .send()
+    };
+    assert_eq!(
+        register("proxy", vec![], 65536).await?.status(),
+        Status::BAD_REQUEST
+    );
+    assert_eq!(
+        register("proxy", vec![root.clone(), "bogus".into()], 65536)
+            .await?
+            .status(),
+        Status::UNAUTHORIZED
+    );
+    assert_eq!(
+        register("proxy", vec![root.clone()], policy::MAX_SESSION as u32 + 1)
+            .await?
+            .status(),
+        Status::BAD_REQUEST
+    );
+    let count = token(register("count", vec![root.clone()], 65536).await?).await?;
+    let child = token(register("proxy", vec![count.clone()], 5 << 20).await?).await?;
     // A maximum-size CBOR byte string must survive both directions of the guest ABI.
     let mut large = vec![0x5a, 0x00, 0x3f, 0xff, 0xfb];
     large.resize(LIMIT, 42);
     let proxy = app.sessions.lock().unwrap()[&digest(&child)]
         .instance
         .clone();
-    let Action::Forward(bytes) = proxy.invoke(Event::Request(large.clone())).await? else {
-        anyhow::bail!("proxy refused input")
-    };
-    assert_eq!(bytes.len(), large.len());
-    ensure!(bytes == large);
+    let user = proxy.env.user.as_ref().unwrap();
+    assert_eq!(user.sub, "alice");
+    assert_eq!(serde_cbor::from_slice::<Value>(&user.claims)?, profile());
+    let actions = proxy
+        .connect()
+        .invoke(&proxy.env, Event::Request(large.clone()))
+        .await?;
+    ensure!(
+        matches!(&actions[..], [Action::Request { upstream: 0, id: 0, data }] if *data == large)
+    );
     let invalid = app
         .client
         .post(format!("{url}/call"))
@@ -212,6 +237,22 @@ async fn delegation() -> Result<()> {
             json!({"version":1,"namespace":"user-alice","op":"attach"})
         );
         socket.write_all(b"\x01\x02").await?;
+        drop(socket);
+        for _ in 0..2 {
+            let (mut socket, _) = listener.accept().await?;
+            let mut item = vec![0; request("user-alice", "metrics").len()];
+            socket.read_exact(&mut item).await?;
+            let op = serde_cbor::from_slice::<Value>(&item)?;
+            match op["op"].as_str() {
+                Some("metrics") => {
+                    socket
+                        .write_all(&serde_cbor::to_vec(&json!({"vms":8}))?)
+                        .await?
+                }
+                Some("inspect") => socket.write_all(&[9]).await?,
+                _ => anyhow::bail!("unexpected operation"),
+            }
+        }
         anyhow::Ok(())
     });
     let result = app
@@ -225,9 +266,21 @@ async fn delegation() -> Result<()> {
         .bytes()
         .await?;
     assert_eq!(&result[..], &[7]);
+    let earlier = Instant::now() + Duration::from_secs(90);
+    app.sessions
+        .lock()
+        .unwrap()
+        .get_mut(&digest(&count))
+        .unwrap()
+        .expires = earlier;
+    let combined = token(register("combine", vec![count, root.clone()], 65536).await?).await?;
+    assert_eq!(
+        app.sessions.lock().unwrap()[&digest(&combined)].expires,
+        earlier
+    );
     let socket_path = _dir.path().join("bridge.sock");
     let socket = UnixListener::bind(&socket_path)?;
-    let bridge = tokio::spawn(run_bridge(url, root.clone(), socket));
+    let bridge = tokio::spawn(run_bridge(url.clone(), root.clone(), socket));
     let mut stream = tokio::net::UnixStream::connect(&socket_path).await?;
     let mut bytes = request("foreign", "attach");
     bytes.extend_from_slice(b"\x63Eof");
@@ -235,6 +288,21 @@ async fn delegation() -> Result<()> {
     let mut response = Vec::new();
     timeout(Duration::from_secs(5), stream.read_to_end(&mut response)).await??;
     assert_eq!(response, [1, 2]);
+    let input = request("foreign", "inspect");
+    let result = app
+        .client
+        .post(format!("{url}/call"))
+        .bearer_auth(combined)
+        .body(input.clone())
+        .send()
+        .await?
+        .error_for_status()?
+        .bytes()
+        .await?;
+    assert_eq!(
+        &result[..],
+        serde_cbor::to_vec(&("alice", input, vec![8], vec![9]))?
+    );
     server.await??;
     bridge.abort();
     let mut sessions = app.sessions.lock().unwrap();
@@ -247,5 +315,130 @@ async fn delegation() -> Result<()> {
     let mut headers = HeaderMap::new();
     headers.insert(header::AUTHORIZATION, format!("Bearer {child}").parse()?);
     assert!(app.authenticate(&headers).is_err());
+    Ok(())
+}
+
+#[test]
+fn userinfo_reaches_sdk_as_cbor() -> Result<()> {
+    let wire = serde_cbor::to_vec(&login_env(profile()))?;
+    let env: siev_authlet::Env = serde_cbor::from_slice(&wire)?;
+    let user = env.user.unwrap();
+    assert_eq!(user.sub, "alice");
+    assert_eq!(
+        siev_authlet::from_slice::<Value>(&user.claims)?,
+        profile()
+    );
+    Ok(())
+}
+
+#[test]
+fn identity_follows_every_root() {
+    let alice = login_env(profile());
+    let bob = login_env(json!({"sub":"bob"}));
+    let renamed = login_env(json!({"sub":"alice","name":"Alicia"}));
+    let same = Env::delegated([&alice, &renamed].into_iter());
+    assert_eq!(same.user, alice.user);
+    let mixed = Env::delegated([&same, &bob].into_iter());
+    assert_eq!(mixed.user, None);
+    assert_eq!(Env::delegated([&alice, &mixed].into_iter()).user, None);
+}
+
+#[tokio::test]
+#[ignore = "requires KVM and release wasm examples"]
+async fn interleaved_futures() -> Result<()> {
+    let instance = Instance::new(
+        policy::compile(&example("combine")?)?,
+        vec![],
+        login_env(profile()),
+        65536,
+    )
+    .await?;
+    let mut a = instance.connect();
+    let mut b = instance.connect();
+    let reply = |id, n| Event::Response {
+        id,
+        result: UpstreamResponse::Data(vec![n]),
+    };
+    for (session, n) in [(&mut a, 1), (&mut b, 2)] {
+        assert_eq!(
+            session
+                .invoke(&instance.env, Event::Request(vec![n]))
+                .await?,
+            [
+                Action::Request {
+                    upstream: 0,
+                    id: 0,
+                    data: vec![n]
+                },
+                Action::Request {
+                    upstream: 1,
+                    id: 1,
+                    data: vec![n]
+                },
+            ]
+        );
+        assert!(
+            session
+                .invoke(&instance.env, reply(1, n + 2))
+                .await?
+                .is_empty()
+        );
+    }
+    // Exhaust a third session's heap. The next invocation must recover
+    // from the trap without losing either pending task.
+    assert!(
+        instance
+            .connect()
+            .invoke(&instance.env, Event::Request(vec![0; 100000]))
+            .await
+            .is_err()
+    );
+    // The future was created with Alice's environment. Change the
+    // environment only on B's final poll without changing either image.
+    let anonymous = Env::default();
+    for (session, n, env, subject) in [
+        (&mut b, 2u8, &anonymous, None),
+        (&mut a, 1, &instance.env, Some("alice")),
+    ] {
+        assert_eq!(
+            session.invoke(env, reply(0, n + 4)).await?,
+            [
+                Action::Respond(serde_cbor::to_vec(&(
+                    subject,
+                    vec![n],
+                    vec![n + 4],
+                    vec![n + 2]
+                ))?),
+                Action::End,
+            ]
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires KVM and release wasm examples"]
+async fn one_byte_sessions() -> Result<()> {
+    let instance = Instance::new(
+        policy::compile(&example("sequence")?)?,
+        vec![],
+        Env::default(),
+        1,
+    )
+    .await?;
+    let mut a = instance.connect();
+    let mut b = instance.connect();
+    for (session, n) in [(&mut a, 1), (&mut b, 1)] {
+        assert_eq!(
+            session
+                .invoke(&instance.env, Event::Request(vec![42]))
+                .await?,
+            [Action::Respond(vec![0x82, n, 0x41, 42])]
+        );
+    }
+    assert_eq!(
+        a.invoke(&instance.env, Event::Request(vec![43])).await?,
+        [Action::Respond(vec![0x82, 2, 0x41, 43])]
+    );
     Ok(())
 }

@@ -19,3 +19,14 @@ crate-type = ["cdylib"]
 [[example]]
 name = "proxy"
 crate-type = ["cdylib"]
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+talc = { version = "5.1.1", default-features = false }
+
+[[example]]
+name = "combine"
+crate-type = ["cdylib"]
+
+[[example]]
+name = "sequence"
+crate-type = ["cdylib"]

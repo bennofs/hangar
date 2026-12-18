@@ -2808,6 +2808,7 @@ dependencies = [
  "rand 0.9.5",
  "reqwest",
  "serde",
+ "serde_bytes",
  "serde_cbor",
  "serde_json",
  "sha2 0.10.9",
@@ -2825,6 +2826,7 @@ dependencies = [
  "serde",
  "serde_bytes",
  "serde_cbor",
+ "talc",
 ]
 
 [[package]]
