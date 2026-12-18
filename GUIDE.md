@@ -1,8 +1,8 @@
 # Inlet
 
-Inlet runs on x86-64 Linux. The service account needs KVM and access to
-Pasiv's Unix socket. Anyone who can reach that socket directly can bypass
-Inlet. Keep it private.
+Inlet runs on x86-64 and AArch64 Linux. The service account needs KVM and
+access to Pasiv's Unix socket. Anyone who can reach that socket directly
+can bypass Inlet. Keep it private.
 
 ## Build and run
 

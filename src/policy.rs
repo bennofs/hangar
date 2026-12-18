@@ -27,7 +27,7 @@ pub fn compile(wasm: &[u8]) -> Result<Module> {
     }
     // Match hyperlight-wasm-aot's LTS target. Never deserialize user-supplied AOT.
     let mut config = wasmtime::Config::new();
-    config.target("x86_64-unknown-hyperlight")?;
+    config.target(&format!("{}-unknown-hyperlight", std::env::consts::ARCH))?;
     config.cranelift_opt_level(wasmtime::OptLevel::None);
     let engine = wasmtime::Engine::new(&config)?;
     let bytes = engine.precompile_module(wasm)?;
