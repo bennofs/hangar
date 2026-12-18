@@ -1,19 +1,14 @@
 PRAGMA foreign_keys = ON;
 
-CREATE TABLE IF NOT EXISTS provider (
-    id INTEGER PRIMARY KEY CHECK(id = 1),
-    token_url TEXT NOT NULL,
-    introspection_url TEXT NOT NULL,
-    client_id TEXT NOT NULL,
-    audience TEXT
-);
 CREATE TABLE IF NOT EXISTS subjects (
     sub TEXT PRIMARY KEY,
+    identity_scope BLOB NOT NULL,
     credentials BLOB
 );
 CREATE TABLE IF NOT EXISTS sessions (
     id INTEGER PRIMARY KEY,
-    sub TEXT NOT NULL REFERENCES subjects,
+    sub TEXT REFERENCES subjects,
+    login_hash BLOB UNIQUE,
     access_hash BLOB UNIQUE NOT NULL,
     access_exp INTEGER NOT NULL,
     refresh_hash BLOB UNIQUE NOT NULL,

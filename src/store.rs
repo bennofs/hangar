@@ -24,6 +24,7 @@ pub struct Store {
     users: HashMap<String, Arc<policy::User>>,
     db: Connection,
     key: LessSafeKey,
+    identity_scope: Hash,
     active: HashMap<Hash, Entry>,
     modules: HashMap<Vec<u8>, (i64, Arc<policy::Runtime>)>,
     sessions: HashMap<i64, watch::Sender<()>>,
@@ -79,28 +80,15 @@ impl Store {
         lock.try_lock()?;
         let db = Connection::open(&config.database)?;
         db.execute_batch(include_str!("schema.sql"))?;
-        let provider = params![
-            config.oauth.token_url,
-            config.oauth.introspection_url,
-            config.oauth.client_id,
-            config.oauth.audience
-        ];
-        db.execute(
-            "INSERT OR IGNORE INTO provider VALUES (1,?1,?2,?3,?4)",
-            provider,
-        )?;
-        let matches = db.query_row(
-            "SELECT token_url=?1 AND introspection_url=?2 AND client_id=?3 AND audience IS ?4
-             FROM provider WHERE id=1",
-            provider,
-            |r| r.get::<_, bool>(0),
-        )?;
-        ensure!(
-            matches,
-            "database belongs to another OAuth provider, client or audience"
-        );
+        db.execute("DELETE FROM sessions WHERE sub IS NULL", [])?;
+        // A subject is only meaningful within its issuer and client registration.
+        let identity_scope = digest(&serde_json::to_string(&(
+            &config.oidc.issuer,
+            &config.oidc.client_id,
+        ))?);
         let mut store = Self {
             db,
+            identity_scope,
             users: HashMap::new(),
             key: LessSafeKey::new(key),
             active: HashMap::new(),
@@ -110,10 +98,16 @@ impl Store {
         };
         let subjects = store
             .db
-            .prepare("SELECT sub FROM subjects")?
-            .query_map([], |row| row.get::<_, String>(0))?
+            .prepare("SELECT sub,identity_scope FROM subjects")?
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, Hash>(1)?))
+            })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        for sub in subjects {
+        for (sub, scope) in subjects {
+            ensure!(
+                scope == identity_scope,
+                "subject belongs to another OIDC issuer or client"
+            );
             let claims = store.credentials(&sub)?.and_then(|c| c.claims);
             store.user(sub).update(claims);
         }
@@ -196,28 +190,17 @@ impl Store {
         Ok(())
     }
 
-    pub fn login(
-        &mut self,
-        user: &policy::User,
-        credentials: oauth::Credentials,
-        pair: &super::Pair,
-    ) -> Result<()> {
-        let sealed = self.seal(&user.sub, &credentials)?;
+    pub fn begin(&mut self, pair: &super::Pair, link: Hash) -> Result<()> {
         let tx = self.db.transaction()?;
         let expired = tx
-            .prepare("DELETE FROM sessions WHERE refresh_exp<=? RETURNING id")?
+            .prepare("DELETE FROM sessions WHERE refresh_exp<=?1 OR (sub IS NULL AND access_exp<=?1) RETURNING id")?
             .query_map([oauth::now()], |row| row.get::<_, i64>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         tx.execute(
-            "INSERT INTO subjects(sub,credentials) VALUES (?,?)
-             ON CONFLICT(sub) DO UPDATE SET credentials=excluded.credentials",
-            params![user.sub, sealed],
-        )?;
-        tx.execute(
-            "INSERT INTO sessions(sub,access_hash,access_exp,refresh_hash,refresh_exp)
+            "INSERT INTO sessions(login_hash,access_hash,access_exp,refresh_hash,refresh_exp)
              VALUES (?,?,?,?,?)",
             params![
-                user.sub,
+                link,
                 digest(&pair.access_token),
                 pair.access_exp,
                 digest(&pair.refresh_token),
@@ -228,15 +211,65 @@ impl Store {
         for id in expired {
             self.sessions.remove(&id);
         }
-        user.update(credentials.claims);
         Ok(())
+    }
+
+    // Consume each browser step once. The second step also requires the browser cookie.
+    pub fn advance(&mut self, current: Hash, next: Option<Hash>) -> Result<Option<Hash>> {
+        Ok(self
+            .db
+            .query_row(
+                "UPDATE sessions SET login_hash=?
+             WHERE login_hash=? AND sub IS NULL AND access_exp>? RETURNING access_hash",
+                params![next, current, oauth::now()],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn identity(&self, access: Hash) -> Result<Option<Option<String>>> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT sub FROM sessions WHERE access_hash=? AND access_exp>?",
+                params![access, oauth::now()],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn login(
+        &mut self,
+        user: &policy::User,
+        credentials: oauth::Credentials,
+        access: Hash,
+    ) -> Result<bool> {
+        let sealed = self.seal(&user.sub, &credentials)?;
+        let tx = self.db.transaction()?;
+        tx.execute(
+            "INSERT INTO subjects(sub,credentials,identity_scope) VALUES (?,?,?)
+             ON CONFLICT(sub) DO UPDATE SET credentials=excluded.credentials",
+            params![user.sub, sealed, self.identity_scope],
+        )?;
+        // Logout or expiry during the upstream exchange must also roll back the grant.
+        if tx.execute(
+            "UPDATE sessions SET sub=? WHERE access_hash=? AND sub IS NULL
+             AND login_hash IS NULL AND access_exp>?",
+            params![user.sub, access, oauth::now()],
+        )? == 0
+        {
+            return Ok(false);
+        }
+        tx.commit()?;
+        user.update(credentials.claims);
+        Ok(true)
     }
 
     pub fn session(&mut self, root: &Instance, hash: Hash) -> Result<Option<Access>> {
         let row = self
             .db
             .query_row(
-                "SELECT id,sub,access_exp FROM sessions WHERE access_hash=? AND access_exp>?",
+                "SELECT id,sub,access_exp FROM sessions WHERE sub IS NOT NULL AND access_hash=? AND access_exp>?",
                 params![hash, oauth::now()],
                 |r| {
                     Ok((
@@ -306,7 +339,7 @@ impl Store {
         Ok(self
             .db
             .query_row(
-                "SELECT id,sub FROM sessions WHERE refresh_hash=? AND refresh_exp>?",
+                "SELECT id,sub FROM sessions WHERE sub IS NOT NULL AND refresh_hash=? AND refresh_exp>?",
                 params![hash, oauth::now()],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )

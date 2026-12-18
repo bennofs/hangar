@@ -1,3 +1,4 @@
+mod login;
 mod oauth;
 mod policy;
 mod store;
@@ -34,10 +35,11 @@ use tokio::{
 #[serde(deny_unknown_fields)]
 struct Config {
     listen: SocketAddr,
+    public_url: String,
     pasiv: PathBuf,
     authlet: PathBuf,
     session_size: usize,
-    oauth: oauth::Config,
+    oidc: oauth::Config,
     database: PathBuf,
     key_file: PathBuf,
     claims_ttl_seconds: u32,
@@ -54,6 +56,7 @@ struct Server {
     root: Arc<Instance>,
     store: Arc<Mutex<Store>>,
     client: reqwest::Client,
+    provider: oauth::Provider,
     builds: Arc<Semaphore>,
     building: Mutex<std::collections::HashMap<[u8; 32], Arc<Mutex<()>>>>,
 }
@@ -82,7 +85,16 @@ impl Server {
                 && config.access_ttl_seconds > 0
                 && config.refresh_ttl_seconds > config.access_ttl_seconds
         );
-        config.oauth.validate()?;
+        oauth::validate_url(&config.public_url)?;
+        ensure!(
+            reqwest::Url::parse(&config.public_url)?
+                .origin()
+                .ascii_serialization()
+                == config.public_url,
+            "public_url must be an origin without a trailing slash"
+        );
+        let client = client()?;
+        let provider = config.oidc.discover(&client).await?;
         let mut store = Store::open(&config)?;
         let root = Instance::new(module, vec![], Env::default(), config.session_size).await?;
         store.restore(&root, config.max_instances).await?;
@@ -90,7 +102,8 @@ impl Server {
             config,
             root,
             store: Arc::new(Mutex::new(store)),
-            client: client()?,
+            client,
+            provider,
             builds: Arc::new(Semaphore::new(2)),
             building: Mutex::default(),
         });
@@ -149,34 +162,42 @@ impl Server {
             .database(move |store| store.credentials(&sub))
             .await?
             .ok_or(Status::UNAUTHORIZED)?;
-        let provider = &self.config.oauth;
+        let provider = &self.provider;
+        let ttl = self.config.claims_ttl_seconds;
+        let mut info = None;
         if credentials
-            .pending
-            .as_ref()
-            .is_none_or(|t| t.expires.is_some_and(|exp| exp <= oauth::now()))
+            .access
+            .expires
+            .map_or(credentials.claims.is_none(), |exp| exp > oauth::now())
         {
+            match provider
+                .userinfo(&self.client, &credentials.access, ttl)
+                .await
+            {
+                Err(Status::UNAUTHORIZED) => (),
+                result => info = Some(result?),
+            }
+        }
+        let (sub, claims) = if let Some(info) = info {
+            info
+        } else {
             let tokens = provider.refresh(&self.client, &credentials.refresh).await?;
             if let Some(rotated) = tokens.refresh_token {
                 credentials.refresh = rotated;
             }
-            credentials.pending = Some(oauth::Pending::new(tokens.access_token, tokens.expires_in));
+            credentials.access = oauth::AccessToken::new(tokens.access_token, tokens.expires_in);
             credentials.claims = None;
             let pending = credentials.clone();
             let user = user.clone();
             self.database(move |store| store.save(&user, pending))
                 .await?;
-        }
-        let (sub, claims) = provider
-            .introspect(
-                &self.client,
-                credentials.pending.as_ref().unwrap(),
-                self.config.claims_ttl_seconds,
-            )
-            .await?;
+            provider
+                .userinfo(&self.client, &credentials.access, ttl)
+                .await?
+        };
         if sub != user.sub {
             return Err(Status::UNAUTHORIZED);
         }
-        credentials.pending = None;
         credentials.claims = Some(claims);
         let user = user.clone();
         self.database(move |store| store.save(&user, credentials))
@@ -232,23 +253,6 @@ impl Pair {
             refresh_exp: now + u64::from(config.refresh_ttl_seconds),
         }
     }
-}
-
-async fn session(State(app): State<App>, Json(code): Json<oauth::Code>) -> Http<Json<Pair>> {
-    let (sub, credentials) = app
-        .config
-        .oauth
-        .login(&app.client, code, app.config.claims_ttl_seconds)
-        .await?;
-    let subject = app.store.lock().await.user(sub);
-    let _guard = subject.refresh.lock().await;
-    let pair = Pair::new(&app.config);
-    let user = subject.clone();
-    app.database(move |store| {
-        store.login(&user, credentials, &pair)?;
-        Ok(Json(pair))
-    })
-    .await
 }
 
 async fn refresh(State(app): State<App>, headers: HeaderMap) -> Http<Json<Pair>> {
@@ -381,7 +385,12 @@ async fn stream(State(app): State<App>, mut req: Request) -> Http<Response> {
 
 fn router(app: App) -> Router {
     Router::new()
-        .route("/session", post(session).delete(logout))
+        .route(
+            "/session",
+            post(login::begin).get(login::identity).delete(logout),
+        )
+        .route("/login", get(login::confirm).post(login::authorize))
+        .route("/callback", get(login::callback))
         .route("/refresh", post(refresh))
         .route(
             "/authlets",
@@ -399,7 +408,8 @@ fn router(app: App) -> Router {
                     .insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
                 response
                     .headers_mut()
-                    .insert(header::REFERRER_POLICY, "no-referrer".parse().unwrap());
+                    .entry(header::REFERRER_POLICY)
+                    .or_insert("no-referrer".parse().unwrap());
                 response
             },
         ))

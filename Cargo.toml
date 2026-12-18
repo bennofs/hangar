@@ -13,6 +13,7 @@ axum = "0.8"
 base64 = "0.22"
 hyper = "1"
 hyper-util = {version="0.1",features=["tokio"]}
+jsonwebtoken = {version="12",default-features=false,features=["rust_crypto"]}
 hyperlight-wasm = {version="=0.18.1",default-features=false,features=["kvm"]}
 rand = "0.9"
 ring = "0.17"

@@ -19,20 +19,25 @@ cargo test --workspace
 cargo test -- --ignored
 ```
 
-The last test needs KVM and the example modules. It starts a local OAuth
-provider and a Pasiv socket fixture. It never contacts a live Pasiv daemon.
+The ignored delegation tests need KVM and the example modules. They use a
+local OIDC provider and never contact a live Pasiv daemon.
 
 Create a private JSON file, e.g. `siev.json`, with mode 0600. Paths are
-relative to the working directory. Configure Siev as the OAuth client
-backend for a single provider. Register the external client's callback URI,
-require S256 PKCE, and allow Siev to use HTTP Basic client authentication
-at the token and introspection endpoints. Request the provider's offline
-access scope and configure introspection to return a stable, case-sensitive
-`sub` and any required claims such as `groups`.
+relative to the working directory. Register Siev with one OIDC provider
+that supports authorization code flow with S256 PKCE and refresh tokens.
+Set `public_url` to Siev's public origin, without a trailing slash. Register
+`<public_url>/callback` as the redirect URI with the provider. Use the exact issuer
+(including any trailing slash). At startup Siev discovers the authorization, token,
+UserInfo and JWKS endpoints. The provider must issue RS256 or ES256 ID tokens
+and return JSON UserInfo with a stable, case-sensitive `sub` and any required
+claims such as `groups`. Include `openid` and request offline access using
+the provider's scopes. Omit `client_secret` for a public client. When set,
+Siev authenticates with HTTP Basic at the token endpoint.
 
 ```json
 {
   "listen": "127.0.0.1:8080",
+  "public_url": "https://siev.example",
   "pasiv": "/run/pasiv.sock",
   "authlet": "target/wasm32-unknown-unknown/release/examples/namespace.wasm",
   "session_size": 1048576,
@@ -42,13 +47,11 @@ access scope and configure introspection to return a stable, case-sensitive
   "access_ttl_seconds": 300,
   "refresh_ttl_seconds": 2592000,
   "max_instances": 16,
-  "oauth": {
-    "token_url": "https://id.example/token",
-    "introspection_url": "https://id.example/introspect",
-    "redirect_uri": "https://client.example/callback",
-    "client_id": "replace-me",
+  "oidc": {
+    "issuer": "https://id.example",
+    "client_id": "siev",
     "client_secret": "replace-me",
-    "audience": "siev"
+    "scopes": ["openid", "offline_access", "profile", "groups"]
   }
 }
 ```
@@ -65,34 +68,55 @@ Back up the key separately. Siev encrypts provider credentials and cached
 claims with AES-256-GCM using the subject as associated data. It stores
 SHA-256 digests of Siev credentials. Subjects, policy links and Wasm are
 visible in the database. Protect database integrity and allow only one
-server per file. Keep the provider, client ID and audience fixed for a
-database. When configured, `audience` must match an introspected audience.
+server per file. Use a fresh database for this schema. Each subject stores a
+digest of its issuer and client ID. Siev refuses to open grants from another
+registration, including subjects whose credentials have been disabled.
 
 Run `target/debug/siev serve siev.json`. The listener speaks HTTP. For remote
 use put it behind HTTPS and forward HTTP/1.1 Upgrade and Connection headers.
-Keep authorization headers, codes, PKCE verifiers and bodies out of logs.
+Keep authorization headers, cookies, login and callback query strings, and
+bodies out of logs. Rate-limit session creation at the proxy.
 Limit connections and upload rates at the proxy. The in-process compiler
 handles untrusted bytecode before execution in Hyperlight. Set process
 resource limits appropriate for the instance count and workload.
 
 ## Authenticate and renew
 
-The external client starts the authorization code flow using Siev's client ID,
-the registered redirect URI, state and an S256 challenge. It handles the
-redirect and verifies state. Siev has no interactive login or callback route.
+The CLI sends an empty `POST /session` to Siev and saves the returned token
+pair privately. A typical response looks like this.
+
+```json
+{
+  "access_token": "access_…",
+  "refresh_token": "refresh_…",
+  "expires_in": 300,
+  "login_url": "https://siev.example/login?request=login_…"
+}
+```
+
+Open `login_url` in the user's browser or print it for the user to open on
+another device. Treat the link as private. It contains neither bearer token.
+Only approve links from your own terminal. The confirmation page redirects
+to the configured provider, which redirects the browser back to Siev.
+The browser must accept cookies. Siev checks the state and browser cookie,
+exchanges the code using PKCE, validates the ID token signature, issuer,
+audience, nonce and lifetime, and checks that UserInfo identifies the same
+subject. It stores the provider access and refresh tokens encrypted and
+authorizes the existing session. The CLI keeps the original token pair.
 
 | Request | Input | Result |
 | --- | --- | --- |
-| `POST /session` | JSON `{"code":"…","code_verifier":"…"}` | Siev token pair |
+| `POST /session` | Empty | Pending Siev token pair and login URL |
+| `GET /session` | Siev access token as Bearer | 202 while pending, 200 with `{"sub":"…"}` once identified |
 | `POST /refresh` | Current Siev refresh token as Bearer | Replacement pair |
-| `DELETE /session` | Current Siev access or refresh token as Bearer | 204, invalidates the pair |
+| `DELETE /session` | Current Siev access or refresh token as Bearer | 204, invalidates the pair or cancels login |
 | `DELETE /authlets` | Delegated token as Bearer | 204, revokes that token |
 
-A pair is JSON `{"access_token":"…","refresh_token":"…","expires_in":300}`.
-The lifetime in seconds applies to the access token. Use the access token
-or a delegated token as `Authorization: Bearer …` for operations. Only Siev
-exchanges codes, receives provider credentials and rotates the provider
-refresh token. The external client handles only Siev tokens.
+A pending session cannot access services, delegate or refresh. The access
+lifetime in `expires_in` seconds starts at creation. Complete login before
+it expires. Pending sessions are discarded on restart. If the callback
+fails or `GET /session` returns 401, start a new session. Once authorized,
+use the same access token as `Authorization: Bearer …` for operations.
 
 Serialize client refreshes and replace both tokens together. Each rotation
 starts a new refresh lifetime and invalidates the previous access token,
@@ -200,14 +224,16 @@ delegations never inherit their upstreams’ configuration.
 
 The environment contains a user only when all roots have the same
 subject. Read `user.sub` directly or decode `user.claims` with
-`siev_authlet::from_slice` to access the CBOR introspection response.
+`siev_authlet::from_slice` to access the CBOR UserInfo response.
 All grants for a subject use the latest verified identity record. A
 subsequent login for that subject replaces its provider grant. Authlets
 can read all claims, so expose only claims suitable for token holders.
 
 Siev checks each underlying identity on demand, including on stream events.
-After the claims TTL or the provider access token's expiry, whichever comes
-first, Siev refreshes the provider grant and introspects the new access token.
+After the claims TTL Siev fetches UserInfo again. It reuses the provider
+access token while its known lifetime allows. On expiry, unknown lifetime
+or a 401, Siev refreshes the grant before fetching UserInfo. A shorter
+access token lifetime also shortens the claims TTL.
 Concurrent requests for one subject share the refresh. Group freshness
 depends on provider behavior and claim mappings. A policy requiring group
 membership should deny missing or malformed groups and check the current

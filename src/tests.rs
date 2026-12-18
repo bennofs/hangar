@@ -14,7 +14,7 @@ async fn start(listener: TcpListener, routes: Router) -> String {
 }
 
 fn profile() -> Value {
-    json!({"active":true, "sub":"alice", "aud":["siev"], "groups":["one","two"], "name":"Alice"})
+    json!({"sub":"alice", "groups":["one","two"], "name":"Alice"})
 }
 
 fn login_env(value: Value) -> Env {
@@ -36,128 +36,243 @@ fn claims(env: &Env) -> Result<Value> {
 }
 
 struct Provider {
+    issuer: String,
+    signing_key: ring::signature::EcdsaKeyPair,
+    invalid_signature: AtomicBool,
+    wrong_nonce: AtomicBool,
     profile: RwLock<Value>,
     refreshes: AtomicUsize,
     invalid: AtomicBool,
     unavailable: AtomicBool,
 }
 
-fn code() -> Value {
-    json!({"code":"test-code","code_verifier":"v".repeat(43)})
+fn signing_key() -> ring::signature::EcdsaKeyPair {
+    use ring::{
+        rand::SystemRandom,
+        signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair},
+    };
+    let rng = SystemRandom::new();
+    let alg = &ECDSA_P256_SHA256_FIXED_SIGNING;
+    let der = EcdsaKeyPair::generate_pkcs8(alg, &rng).unwrap();
+    EcdsaKeyPair::from_pkcs8(alg, der.as_ref(), &rng).unwrap()
+}
+
+fn signed_token(provider: &Provider, verifier: &str) -> String {
+    let nonce = if provider.wrong_nonce.load(Ordering::SeqCst) {
+        String::new()
+    } else {
+        URL_SAFE_NO_PAD.encode(digest(&format!("nonce:{verifier}")))
+    };
+    let claims = json!({"sub":"alice","aud":"test","iss":provider.issuer,"nonce":nonce,"iat":oauth::now(),"exp":oauth::now()+300});
+    let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"ES256","kid":"test"}"#);
+    let data = format!("{header}.{}", URL_SAFE_NO_PAD.encode(claims.to_string()));
+    let key = if provider.invalid_signature.load(Ordering::SeqCst) {
+        &signing_key()
+    } else {
+        &provider.signing_key
+    };
+    let signature = key
+        .sign(&ring::rand::SystemRandom::new(), data.as_bytes())
+        .unwrap();
+    format!("{data}.{}", URL_SAFE_NO_PAD.encode(signature.as_ref()))
 }
 
 async fn fixture() -> Result<(Config, Arc<Provider>, tempfile::TempDir)> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let issuer = format!("http://{}", listener.local_addr()?);
     let provider = Arc::new(Provider {
+        issuer,
+        signing_key: signing_key(),
+        invalid_signature: AtomicBool::new(false),
+        wrong_nonce: AtomicBool::new(false),
         profile: RwLock::new(profile()),
         refreshes: AtomicUsize::new(0),
         invalid: AtomicBool::new(false),
         unavailable: AtomicBool::new(false),
     });
-    let server = Router::new()
-        .route(
-            "/token",
-            post(
-                |State(state): State<Arc<Provider>>,
-                 headers: HeaderMap,
-                 Form(form): Form<HashMap<String, String>>| async move {
-                    assert_eq!(headers[header::AUTHORIZATION], "Basic dGVzdDpzZWNyZXQ=");
-                    let n = match form["grant_type"].as_str() {
-                        "authorization_code" => {
-                            assert_eq!(form["code"], "test-code");
-                            assert_eq!(form["code_verifier"], "v".repeat(43));
-                            assert_eq!(form["redirect_uri"], "http://localhost/cb");
-                            state.refreshes.load(Ordering::SeqCst)
+    let server =
+        Router::new()
+            .route(
+                "/.well-known/openid-configuration",
+                get(|State(state): State<Arc<Provider>>| async move {
+                    let url = &state.issuer;
+                    Json(json!({
+                        "issuer": url,
+                        "authorization_endpoint": format!("{url}/authorize"),
+                        "token_endpoint": format!("{url}/token"),
+                        "userinfo_endpoint": format!("{url}/userinfo"),
+                        "jwks_uri": format!("{url}/keys")
+                    }))
+                }),
+            )
+            .route(
+                "/keys",
+                get(|State(state): State<Arc<Provider>>| async move {
+                    use ring::signature::KeyPair;
+                    let point = state.signing_key.public_key().as_ref();
+                    Json(json!({"keys":[{"kid":"test","kty":"EC","crv":"P-256","alg":"ES256","use":"sig",
+                        "x":URL_SAFE_NO_PAD.encode(&point[1..33]),"y":URL_SAFE_NO_PAD.encode(&point[33..])}]}))
+                }),
+            )
+            .route(
+                "/token",
+                post(
+                    |State(state): State<Arc<Provider>>,
+                     headers: HeaderMap,
+                     Form(form): Form<HashMap<String, String>>| async move {
+                        if let Some(auth) = headers.get(header::AUTHORIZATION) {
+                            assert_eq!(auth, "Basic dGVzdDpzZWNyZXQ=");
+                        } else {
+                            assert_eq!(form["client_id"], "test");
+                            assert!(!form.contains_key("client_secret"));
                         }
-                        "refresh_token" => {
-                            let old = state.refreshes.fetch_add(1, Ordering::SeqCst);
-                            assert_eq!(form["refresh_token"], format!("upstream-secret-{old}"));
-                            if state.invalid.load(Ordering::SeqCst) {
-                                return (
-                                    Status::BAD_REQUEST,
-                                    Json(json!({"error":"invalid_grant"})),
-                                )
-                                    .into_response();
+                        let n = match form["grant_type"].as_str() {
+                            "authorization_code" => {
+                                assert_eq!(form["code"],"test-code");
+                                assert!(form["redirect_uri"].ends_with("/callback"));
+                                assert_eq!(form["code_verifier"].len(),43);
+                                state.refreshes.load(Ordering::SeqCst)
                             }
-                            old + 1
+                            "refresh_token" => {
+                                let old = state.refreshes.fetch_add(1, Ordering::SeqCst);
+                                assert_eq!(form["refresh_token"], format!("upstream-secret-{old}"));
+                                if state.invalid.load(Ordering::SeqCst) {
+                                    return (
+                                        Status::BAD_REQUEST,
+                                        Json(json!({"error":"invalid_grant"})),
+                                    )
+                                        .into_response();
+                                }
+                                old + 1
+                            }
+                            _ => panic!("unexpected grant"),
+                        };
+                        Json(json!({
+                            "id_token": form.get("code_verifier").map(|v| signed_token(&state,v)),
+                            "access_token": format!("upstream-access-{n}"),
+                            "token_type": "Bearer",
+                            "refresh_token": format!("upstream-secret-{n}")
+                        }))
+                        .into_response()
+                    },
+                ),
+            )
+            .route(
+                "/userinfo",
+                get(
+                    |State(state): State<Arc<Provider>>, headers: HeaderMap| async move {
+                        assert!(
+                            headers[header::AUTHORIZATION]
+                                .to_str()
+                                .unwrap()
+                                .starts_with("Bearer upstream-access-")
+                        );
+                        if state.unavailable.load(Ordering::SeqCst) {
+                            return Status::SERVICE_UNAVAILABLE.into_response();
                         }
-                        _ => panic!("unexpected grant"),
-                    };
-                    Json(
-                        json!({"access_token":format!("upstream-access-{n}"),"token_type":"Bearer",
-                "refresh_token":format!("upstream-secret-{n}")}),
-                    )
-                    .into_response()
-                },
-            ),
-        )
-        .route(
-            "/introspect",
-            post(
-                |State(state): State<Arc<Provider>>,
-                 headers: HeaderMap,
-                 Form(form): Form<HashMap<String, String>>| async move {
-                    assert_eq!(headers[header::AUTHORIZATION], "Basic dGVzdDpzZWNyZXQ=");
-                    assert_eq!(form["token_type_hint"], "access_token");
-                    assert!(form["token"].starts_with("upstream-access-"));
-                    if state.unavailable.load(Ordering::SeqCst) {
-                        return Status::SERVICE_UNAVAILABLE.into_response();
-                    }
-                    Json(state.profile.read().unwrap().clone()).into_response()
-                },
-            ),
-        )
-        .with_state(provider.clone());
-    let url = start(TcpListener::bind("127.0.0.1:0").await?, server).await;
+                        Json(state.profile.read().unwrap().clone()).into_response()
+                    },
+                ),
+            )
+            .with_state(provider.clone());
+    let url = start(listener, server).await;
     let dir = tempfile::tempdir()?;
     let key = dir.path().join("key");
     fs::write(&key, rand::random::<[u8; 32]>())?;
     fs::set_permissions(&key, fs::Permissions::from_mode(0o600))?;
     let config = serde_json::from_value(json!({
-        "listen":"127.0.0.1:0","pasiv":dir.path().join("pasiv.sock"),"authlet":"unused",
+        "listen":"127.0.0.1:0","public_url":"https://siev.test","pasiv":dir.path().join("pasiv.sock"),"authlet":"unused",
         "database":dir.path().join("siev.db"), "key_file":key, "claims_ttl_seconds":60,
         "access_ttl_seconds":300, "refresh_ttl_seconds":3600,
         "session_size":65536,"max_instances":8,
-        "oauth":{"introspection_url":format!("{url}/introspect"),"token_url":format!("{url}/token"),"redirect_uri":"http://localhost/cb","client_id":"test","client_secret":"secret","audience":"siev"}
+        "oidc":{"issuer":url,"client_id":"test","client_secret":"secret","scopes":["openid","offline_access"]}
     }))?;
     Ok((config, provider, dir))
+}
+
+fn pending(store: &mut Store, pair: &Pair) -> Result<[u8; 32]> {
+    let link = digest("test-login");
+    let state = digest("test-state");
+    store.begin(pair, link)?;
+    let access = digest(&pair.access_token);
+    assert_eq!(store.identity(access)?, Some(None));
+    assert!(store.refresh_user(digest(&pair.refresh_token))?.is_none());
+    assert_eq!(store.advance(link, Some(state))?, Some(access));
+    assert_eq!(store.advance(link, Some(state))?, None);
+    assert_eq!(store.advance(state, None)?, Some(access));
+    assert_eq!(store.advance(state, None)?, None);
+    Ok(access)
+}
+
+#[tokio::test]
+async fn cancelled_login_cannot_save_a_grant() -> Result<()> {
+    let (mut config, _, _dir) = fixture().await?;
+    let client = client()?;
+    config.oidc = serde_json::from_value(json!({
+        "issuer": config.oidc.issuer, "client_id": "test", "scopes": ["openid","offline_access"]
+    }))?;
+    let oidc = config.oidc.discover(&client).await?;
+    let pair = Pair::new(&config);
+    let mut store = Store::open(&config)?;
+    let access = pending(&mut store, &pair)?;
+    let (sub, credentials) = oidc
+        .login(
+            &client,
+            "https://siev.test/callback",
+            "test-code",
+            &secret(""),
+            60,
+        )
+        .await
+        .unwrap();
+    assert_eq!(store.logout(access)?, Status::NO_CONTENT);
+    let user = store.user(sub);
+    assert!(!store.login(&user, credentials, access)?);
+    assert_eq!(store.identity(access)?, None);
+    let db = rusqlite::Connection::open(&config.database)?;
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM subjects", [], |r| r
+            .get::<_, usize>(0))?,
+        0
+    );
+    Ok(())
 }
 
 #[tokio::test]
 async fn bearer_validation_and_refresh() -> Result<()> {
     let (config, provider, _dir) = fixture().await?;
     let client = client()?;
-    for invalid in [
-        json!({"active":false}),
-        json!({"active":true,"sub":"alice","aud":"other"}),
-        json!({"active":true,"aud":"siev"}),
-        json!({"active":true,"sub":"alice","aud":"siev","exp":1}),
-    ] {
-        *provider.profile.write().unwrap() = invalid;
-        assert!(matches!(
-            config
-                .oauth
-                .introspect(
-                    &client,
-                    &oauth::Pending::new("upstream-access-0".into(), None),
-                    60
-                )
-                .await,
-            Err(Status::UNAUTHORIZED)
-        ));
-    }
+    let oidc = config.oidc.discover(&client).await?;
+    let verifier = secret("");
+    let login = || {
+        oidc.login(
+            &client,
+            "https://siev.test/callback",
+            "test-code",
+            &verifier,
+            60,
+        )
+    };
+    *provider.profile.write().unwrap() = json!({"sub":"bob"});
+    assert!(matches!(login().await, Err(Status::UNAUTHORIZED)));
     *provider.profile.write().unwrap() = profile();
-    let (sub, credentials) = config
-        .oauth
-        .login(&client, serde_json::from_value(code())?, 60)
-        .await
-        .unwrap();
+    for flag in [&provider.invalid_signature, &provider.wrong_nonce] {
+        flag.store(true, Ordering::SeqCst);
+        assert!(matches!(login().await, Err(Status::UNAUTHORIZED)));
+        flag.store(false, Ordering::SeqCst);
+    }
+    let (sub, credentials) = login().await.unwrap();
+    assert_eq!(sub, "alice");
     let mut store = Store::open(&config)?;
     let user = store.user(sub);
     let pair = Pair::new(&config);
-    store.login(&user, credentials, &pair)?;
+    let access = pending(&mut store, &pair)?;
+    assert!(store.login(&user, credentials, access)?);
+    assert_eq!(store.identity(access)?, Some(Some("alice".into())));
     let wire = fs::read(&config.database)?;
     for secret in [
         "upstream-secret-0",
+        "upstream-access-0",
         &pair.access_token,
         &pair.refresh_token,
         "groups",
@@ -165,6 +280,9 @@ async fn bearer_validation_and_refresh() -> Result<()> {
         assert!(!wire.windows(secret.len()).any(|s| s == secret.as_bytes()));
     }
     drop(store);
+    let mut other = config.clone();
+    other.oidc.issuer.push_str("/other");
+    assert!(Store::open(&other).is_err());
     let mut store = Store::open(&config)?;
     let rotated = Pair::new(&config);
     assert!(store.rotate(digest(&pair.refresh_token), &rotated)?);
@@ -240,20 +358,97 @@ async fn token(response: reqwest::Response) -> Result<String> {
 #[tokio::test]
 #[ignore = "requires KVM and release wasm examples"]
 async fn delegation() -> Result<()> {
-    let (config, provider, _dir) = fixture().await?;
+    let (mut config, provider, _dir) = fixture().await?;
+    let http = TcpListener::bind("127.0.0.1:0").await?;
+    config.public_url = format!("http://{}", http.local_addr()?);
     let app = Server::open(config, policy::compile(&example("namespace")?)?).await?;
-    let url = start(TcpListener::bind("127.0.0.1:0").await?, router(app.clone())).await;
+    let url = start(http, router(app.clone())).await;
     let listener = UnixListener::bind(&app.config.pasiv)?;
     let login = app
         .client
         .post(format!("{url}/session"))
-        .json(&code())
         .send()
         .await?
         .error_for_status()?;
     assert_eq!(login.headers()[header::CACHE_CONTROL], "no-store");
     let pair = login.json::<Value>().await?;
     assert!(!pair.to_string().contains("upstream-"));
+    let token_value = pair["access_token"].as_str().unwrap();
+    let status = || {
+        app.client
+            .get(format!("{url}/session"))
+            .bearer_auth(token_value)
+            .send()
+    };
+    assert_eq!(status().await?.status(), Status::ACCEPTED);
+    assert!(app.authenticate(token_value).await.is_err());
+    let link = pair["login_url"].as_str().unwrap();
+    assert!(!link.contains(token_value));
+    assert!(app.client.get(link).send().await?.status().is_success());
+    let authorize = || app.client.post(link).header(header::ORIGIN, &url).send();
+    assert_eq!(
+        app.client.post(link).send().await?.status(),
+        Status::FORBIDDEN
+    );
+    let redirect = authorize().await?;
+    assert_eq!(redirect.status(), Status::SEE_OTHER);
+    assert_eq!(authorize().await?.status(), Status::GONE);
+    let cookie = redirect.headers()[header::SET_COOKIE]
+        .to_str()?
+        .split(';')
+        .next()
+        .unwrap();
+    let verifier = cookie.split_once('=').unwrap().1;
+    let target = reqwest::Url::parse(redirect.headers()[header::LOCATION].to_str()?)?;
+    assert_eq!(
+        target.as_str().split('?').next().unwrap(),
+        format!("{}/authorize", provider.issuer)
+    );
+    let query: HashMap<_, _> = target.query_pairs().into_owned().collect();
+    assert_eq!(query["scope"], "openid offline_access");
+    assert_eq!(query["redirect_uri"], format!("{url}/callback"));
+    assert_eq!(query["code_challenge_method"], "S256");
+    assert_eq!(
+        query["code_challenge"],
+        URL_SAFE_NO_PAD.encode(digest(verifier))
+    );
+    assert_eq!(
+        query["nonce"],
+        URL_SAFE_NO_PAD.encode(digest(&format!("nonce:{verifier}")))
+    );
+    let callback = || {
+        app.client
+            .get(&query["redirect_uri"])
+            .query(&[("state", &query["state"][..]), ("code", "test-code")])
+    };
+    assert_eq!(callback().send().await?.status(), Status::FORBIDDEN);
+    let finish = || callback().header(header::COOKIE, cookie).send();
+    assert_eq!(
+        callback()
+            .header(header::COOKIE, format!("{cookie}x"))
+            .send()
+            .await?
+            .status(),
+        Status::GONE
+    );
+    assert_eq!(finish().await?.status(), Status::OK);
+    assert_eq!(finish().await?.status(), Status::GONE);
+    assert_eq!(
+        status().await?.json::<Value>().await?,
+        json!({"sub":"alice"})
+    );
+    let session = app.authenticate(token_value).await.unwrap();
+    // With a known remaining lifetime, claims can be refreshed without token rotation.
+    let user = session.instance.env.user.as_ref().unwrap();
+    {
+        let mut store = app.store.lock().await;
+        let mut grant = store.credentials(&user.sub)?.unwrap();
+        grant.access.expires = Some(oauth::now() + 300);
+        grant.claims = None;
+        store.save(user, grant)?;
+    }
+    assert!(app.authenticate(token_value).await.is_ok());
+    drop(session);
     let refresh_token = pair["refresh_token"].as_str().unwrap();
     assert!(app.authenticate(refresh_token).await.is_err());
     let renewed = app
@@ -279,7 +474,7 @@ async fn delegation() -> Result<()> {
             .send()
             .await?
             .status(),
-        Status::NOT_FOUND
+        Status::BAD_REQUEST
     );
     assert_eq!(
         app.client
@@ -627,10 +822,23 @@ async fn persisted_delegation() -> Result<()> {
 
     let app = Server::open(config.clone(), module.clone()).await?;
     let login = |app: App| async move {
-        session(State(app), Json(serde_json::from_value(code()).unwrap()))
+        let pair = Pair::new(&app.config);
+        let (sub, credentials) = app
+            .provider
+            .login(
+                &app.client,
+                "https://siev.test/callback",
+                "test-code",
+                &secret(""),
+                60,
+            )
             .await
-            .unwrap()
-            .0
+            .unwrap();
+        let mut store = app.store.lock().await;
+        let access = pending(&mut store, &pair).unwrap();
+        let user = store.user(sub);
+        assert!(store.login(&user, credentials, access).unwrap());
+        pair
     };
     let pair = login(app.clone()).await;
     let root = pair.access_token;
@@ -700,8 +908,7 @@ async fn persisted_delegation() -> Result<()> {
     // Expire only the client's access token. Persisted grants are independent.
     rusqlite::Connection::open(&config.database)?
         .execute("UPDATE sessions SET access_exp=0", [])?;
-    *provider.profile.write().unwrap() =
-        json!({"active":true,"sub":"alice","aud":"siev","groups":["new"]});
+    *provider.profile.write().unwrap() = json!({"sub":"alice","groups":["new"]});
     let app = Server::open(config.clone(), module.clone()).await?;
     let db = rusqlite::Connection::open(&config.database)?;
     assert_eq!(
