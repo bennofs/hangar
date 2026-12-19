@@ -68,8 +68,8 @@ fn denial(code: u16, message: String) -> Result<Response> {
     Ok(Response::Denied { code, message })
 }
 
-type Replies = mpsc::Sender<(RequestId, Response)>;
-type Requests = mpsc::Receiver<Vec<u8>>;
+pub(crate) type Replies = mpsc::Sender<(RequestId, Response)>;
+pub(crate) type Requests = mpsc::Receiver<Vec<u8>>;
 
 async fn pasiv(
     socket: &Path,
@@ -168,6 +168,10 @@ impl Operation {
         id: RequestId,
     ) -> Pin<Box<dyn Future<Output = Result<Response>> + Send>> {
         Box::pin(async move {
+            if matches!(&*node.runtime, crate::policy::Runtime::Connect) {
+                let subject = node.env.user.clone().map(|user| (self.app, user));
+                return crate::connect::run(requests, replies, id, subject).await;
+            }
             let mut connection = node.connect();
             let (tx, mut rx) = mpsc::channel(8);
             let mut children = JoinSet::new();

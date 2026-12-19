@@ -1,4 +1,5 @@
 mod compiler;
+mod connect;
 mod login;
 mod oauth;
 mod policy;
@@ -40,6 +41,8 @@ use tokio::{
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Weir {
+    #[serde(default)]
+    upstreams: BTreeMap<String, String>,
     weir: PathBuf,
     session_size: usize,
     configuration: Option<serde_cbor::Value>,
@@ -61,6 +64,7 @@ struct Config {
     public_url: String,
     pasiv: PathBuf,
     oidc: Option<oauth::Config>,
+    #[serde(default)]
     weirs: BTreeMap<String, Weir>,
     #[serde(default)]
     static_tokens: BTreeMap<String, StaticToken>,
@@ -113,6 +117,58 @@ fn bearer(headers: &HeaderMap) -> Http<&str> {
         .ok_or(Status::UNAUTHORIZED)
 }
 
+// Validate the graph before opening any sandboxes. Resolve leaves first.
+fn root_order(config: &Config) -> Result<Vec<String>> {
+    let mut pending = BTreeSet::new();
+    for (name, spec) in &config.weirs {
+        ensure!(
+            !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)),
+            "invalid weir name {name:?}"
+        );
+        ensure!(spec.upstreams.len() <= 128, "too many upstreams for {name}");
+        for (alias, target) in &spec.upstreams {
+            ensure!(!alias.is_empty(), "empty upstream name for {name}");
+            ensure!(
+                target == connect::NAME || config.weirs.contains_key(target),
+                "unknown upstream {target:?} for {name}"
+            );
+        }
+        pending.insert(name.clone());
+    }
+    let mut order = Vec::new();
+    let mut depth = BTreeMap::from([(connect::NAME.to_owned(), 1)]);
+    while !pending.is_empty() {
+        let before = pending.len();
+        pending.retain(|name| {
+            let targets = &config.weirs[name].upstreams;
+            if !targets.values().all(|target| depth.contains_key(target)) {
+                return true;
+            }
+            let level = targets
+                .values()
+                .map(|target| depth[target])
+                .max()
+                .unwrap_or(0)
+                + 1;
+            depth.insert(name.clone(), level);
+            order.push(name.clone());
+            false
+        });
+        ensure!(
+            pending.len() < before,
+            "cycle in weir upstreams: {pending:?}"
+        );
+    }
+    ensure!(
+        depth.values().all(|d| *d <= 129),
+        "weir graph exceeds operation budget"
+    );
+    Ok(order)
+}
+
 async fn load_roots(config: &mut Config) -> Result<BTreeMap<String, Arc<Instance>>> {
     for names in config
         .oidc
@@ -121,19 +177,28 @@ async fn load_roots(config: &mut Config) -> Result<BTreeMap<String, Arc<Instance
         .chain(config.static_tokens.values().map(|token| &token.weirs))
     {
         for name in names {
-            ensure!(config.weirs.contains_key(name), "unknown weir {name:?}");
+            ensure!(
+                name == connect::NAME || config.weirs.contains_key(name),
+                "unknown weir {name:?}"
+            );
         }
     }
-    let mut roots = BTreeMap::new();
+    let mut roots = BTreeMap::from([(
+        connect::NAME.to_owned(),
+        Instance::bind(
+            Arc::new(policy::Runtime::Connect),
+            BTreeMap::new(),
+            Env::default(),
+        ),
+    )]);
     let mut runtimes = BTreeMap::<_, Arc<policy::Runtime>>::new();
-    for (name, spec) in &mut config.weirs {
-        ensure!(
-            !name.is_empty()
-                && name
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)),
-            "invalid weir name {name:?}"
-        );
+    for name in root_order(config)? {
+        let spec = config.weirs.get_mut(&name).unwrap();
+        let upstreams = spec
+            .upstreams
+            .iter()
+            .map(|(alias, target)| (alias.clone(), roots[target].clone()))
+            .collect();
         let env = Env {
             user: None,
             configuration: spec.configuration.take(),
@@ -154,7 +219,7 @@ async fn load_roots(config: &mut Config) -> Result<BTreeMap<String, Arc<Instance
                 runtime
             }
         };
-        roots.insert(name.clone(), Instance::bind(runtime, BTreeMap::new(), env));
+        roots.insert(name, Instance::bind(runtime, upstreams, env));
     }
     Ok(roots)
 }

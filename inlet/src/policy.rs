@@ -94,7 +94,12 @@ struct Sandbox {
     baseline: Snapshot<LoadedWasmSandbox>,
 }
 
-pub struct Runtime {
+pub enum Runtime {
+    Connect,
+    Wasm(WasmRuntime),
+}
+
+pub struct WasmRuntime {
     sandbox: Arc<Mutex<Sandbox>>,
     size: AtomicUsize,
 }
@@ -152,19 +157,24 @@ impl Runtime {
             anyhow::Ok(Sandbox { guest, baseline })
         })
         .await??;
-        Ok(Arc::new(Self {
+        Ok(Arc::new(Self::Wasm(WasmRuntime {
             sandbox: Arc::new(Mutex::new(sandbox)),
             size: AtomicUsize::new(size),
-        }))
+        })))
     }
 
     pub fn size(&self) -> usize {
-        self.size.load(Ordering::Relaxed)
+        match self {
+            Self::Wasm(wasm) => wasm.size.load(Ordering::Relaxed),
+            Self::Connect => 0,
+        }
     }
 
     pub fn grow(&self, size: usize) {
         assert!(size <= MAX_SESSION);
-        self.size.fetch_max(size, Ordering::Relaxed);
+        if let Self::Wasm(wasm) = self {
+            wasm.size.fetch_max(size, Ordering::Relaxed);
+        }
     }
 }
 
@@ -199,20 +209,35 @@ impl Instance {
         })
     }
 
-    // A snapshot contains no identity or session data. All roots can
-    // share the configured sandbox while passing separate environments.
+    // Bind the subject throughout a configured graph. Share repeated ancestors
+    // without modifying the templates used by other logins or static grants.
     pub fn bind_root(&self, user: Arc<User>) -> Arc<Self> {
-        let env = Env {
-            user: Some(user),
-            ..self.env.clone()
-        };
-        assert!(self.upstreams.is_empty());
-        Arc::new(Self {
-            runtime: self.runtime.clone(),
-            upstreams: BTreeMap::new(),
-            subjects: env.user.iter().cloned().collect(),
-            env,
-        })
+        fn bind(
+            node: &Instance,
+            user: &Arc<User>,
+            seen: &mut BTreeMap<*const Instance, Arc<Instance>>,
+        ) -> Arc<Instance> {
+            if let Some(bound) = seen.get(&std::ptr::from_ref(node)) {
+                return bound.clone();
+            }
+            let upstreams = node
+                .upstreams
+                .iter()
+                .map(|(alias, parent)| (alias.clone(), bind(parent, user, seen)))
+                .collect();
+            let bound = Arc::new(Instance {
+                runtime: node.runtime.clone(),
+                upstreams,
+                subjects: vec![user.clone()],
+                env: Env {
+                    user: Some(user.clone()),
+                    ..node.env.clone()
+                },
+            });
+            seen.insert(node, bound.clone());
+            bound
+        }
+        bind(self, &user, &mut BTreeMap::new())
     }
 
     pub fn connect(self: &Arc<Self>) -> Connection {
@@ -225,7 +250,10 @@ impl Instance {
 
 impl Connection {
     pub async fn invoke(&mut self, env: &Env, event: Event) -> Result<Vec<Action>> {
-        let mut sandbox = self.runtime.sandbox.clone().lock_owned().await;
+        let Runtime::Wasm(runtime) = &*self.runtime else {
+            anyhow::bail!("builtin has no sandbox")
+        };
+        let mut sandbox = runtime.sandbox.clone().lock_owned().await;
         let mut input = std::mem::take(&mut self.state);
         let size = self.runtime.size();
         let env = serde_cbor::to_vec(env)?;

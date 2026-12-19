@@ -1,4 +1,5 @@
 //! One async task per client connection. Only session memory survives a poll.
+pub mod connect;
 use serde::{Deserialize, Serialize};
 pub use serde_cbor::{Value, from_slice, to_vec};
 use std::{

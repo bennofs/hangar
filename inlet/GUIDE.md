@@ -138,6 +138,102 @@ scoped tokens and disables dependent grants. Restoring access reconnects
 unrevoked grants. Replacing the Wasm under an existing name changes the
 policy for its existing tokens.
 
+### Configured upstreams
+
+A configured weir can declare an `upstreams` map from local names to other
+configured weirs or the reserved name `builtin:connect`. Inlet resolves
+references at startup, in any declaration order, and rejects cycles and
+unknown targets. A configured weir with no bindings retains direct access
+to the Pasiv socket under `pasiv`. With bindings it can use only its aliases.
+Each weir keeps its own configuration and secrets. An OIDC subject follows
+the entire chain.
+
+This fragment grants the example guest network access under `network`.
+It connects to a local IPv4 service on port 9000, sends `ping` and returns
+the first reply bytes as a CBOR array. To expose only that operation,
+assign `probe` to a credential.
+
+```json
+{
+  "weirs": {
+    "probe": {
+      "weir": "target/wasm32-unknown-unknown/release/examples/connect.wasm",
+      "session_size": 65536,
+      "configuration": 9000,
+      "upstreams": { "network": "builtin:connect" }
+    }
+  }
+}
+```
+
+Inlet provides `builtin:connect` automatically. Never define it in `weirs`.
+Listing it directly in `oidc.weirs` or a static credential's `weirs` grants
+the holder unrestricted network access from Inlet, including loopback,
+private networks and link-local services. A directly scoped client uses
+the bidirectional `/stream` endpoint. A dynamically registered weir still
+needs an explicit local name and a valid upstream bearer token. A literal
+builtin name cannot stand in for a token.
+
+### Connect protocol
+
+The Rust SDK exposes `Session::connect`. The two closures select allowed
+addresses and approve peer identity. Here the guest allows only IPv4
+loopback and validates the certificate against system trust.
+
+```rust
+use inlet_weir::connect::{Transport, Trust};
+let stream = session.connect(
+    "network", "localhost", 443, Transport::Tls(Trust::default()),
+    |ips| ips.into_iter().filter(|ip| ip.is_ipv4() && ip.is_loopback()).collect(),
+    |peer| peer.validation.is_ok(),
+).await?;
+stream.send(request_bytes);
+let response_chunk = stream.recv().await?;
+stream.close();
+```
+
+On the wire each message is a CBOR-encoded `inlet_weir::connect::Command`
+or `Event` on one Weir connection. All setup steps share a 30-second deadline.
+
+1. Send `Open { host, port, transport }`. Inlet returns `Resolved` with
+   distinct IP addresses. Send `Select` with a subset in preferred dial
+   order. An empty subset denies the connection. Inlet rejects duplicates
+   and unoffered addresses and never resolves the hostname again for dialing.
+2. TCP skips identity approval. For TLS and SSH, Inlet verifies proof of
+   key possession during the handshake. `Peer` contains the connected IP,
+   identity and `validation` result. Send `Approve` or `Abort`. An explicit
+   approval may override failed trust validation, for example after matching
+   a pinned key. No application data is relayed before approval.
+3. `Connected` reports the selected IP and, for SSH, the initial session ID
+   for guest-side authentication. TCP and TLS carry `Data` byte strings in
+   both directions with arbitrary read boundaries. `Shutdown` ends writes
+   while retaining reads. `Close` ends the stream. EOF yields
+   `UpstreamResponse::End`, denial yields `Denied` and failures yield `Error`.
+
+`Trust::Extend` adds anchors to system trust. Its empty form is the default.
+`Trust::Replace` uses only the supplied anchors. Replacing with an empty
+list yields an untrusted peer. The trust selection is per connection.
+
+* `Transport::Tls` takes DER certificates or PEM bundles. System roots are
+  cached until restart. The guest sees the peer chain in DER, leaf first.
+  Validation checks the original name or IP, chain and validity dates.
+* `Transport::Ssh` takes OpenSSH CA public key lines. System trust reads
+  `/etc/ssh/ssh_known_hosts` and `/etc/ssh/ssh_known_hosts2`, including
+  `@cert-authority`. A bare key uses the host and port entry. Host certificates
+  require a trusted signing key, valid signature, time and host principal.
+  The guest receives the raw SSH public key blob and optional certificate blob.
+* `Transport::Tcp` has no peer identity or trust check.
+
+SSH uses the PureSSH transport with Tokio socket I/O. The host handles key
+exchange, encryption, rekeying and framing. Rekeying must preserve the approved
+host key or certificate. PureSSH also handles OpenSSH trust checks. Each `Data`
+carries one SSH payload beginning with the message number. The guest implements
+service requests, user authentication and channels. After approval, incoming
+packets arrive automatically. A guest can call `send` while `recv` is pending.
+An idle SSH socket does not occupy a blocking worker. Treat the SSH
+dependency as unaudited. See [the SSH guest](weir/examples/ssh.rs) for a
+pinned-key connection with concurrent send and receive.
+
 ## Static tokens
 
 Use `static_tokens` alongside OIDC or on its own. Without `oidc`, Inlet

@@ -1598,3 +1598,216 @@ async fn static_tokens() -> Result<()> {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn connect_config() -> Result<()> {
+    let (mut config, _, _dir) = fixture().await?;
+    config.oidc = None;
+    let mut a = config.weirs.remove("pasiv").unwrap();
+    a.upstreams.insert("net".into(), "missing".into());
+    config.weirs.insert("A".into(), a.clone());
+    assert!(root_order(&config).is_err());
+    config
+        .weirs
+        .get_mut("A")
+        .unwrap()
+        .upstreams
+        .insert("net".into(), "B".into());
+    a.upstreams.insert("net".into(), "A".into());
+    config.weirs.insert("B".into(), a.clone());
+    assert!(root_order(&config).is_err());
+    config
+        .weirs
+        .get_mut("B")
+        .unwrap()
+        .upstreams
+        .insert("net".into(), connect::NAME.into());
+    assert_eq!(root_order(&config)?, ["B", "A"]);
+    config.weirs.insert(connect::NAME.into(), a);
+    assert!(root_order(&config).is_err());
+
+    config.weirs.clear();
+    config.static_tokens.insert(
+        "net".into(),
+        StaticToken {
+            token_sha256: base64::engine::general_purpose::STANDARD.encode(digest("static_client")),
+            weirs: [connect::NAME.into()].into(),
+        },
+    );
+    let app = Server::open(config).await?;
+    let token = scoped(&app, "static_client", connect::NAME).await?;
+    let access = app.authenticate(&token).await.unwrap();
+    assert!(matches!(
+        &*access.instance.runtime,
+        policy::Runtime::Connect
+    ));
+    // A direct scope can also drive the builtin over the standard upgrade.
+    use inlet_weir::connect::{Command, Event as NetEvent, Transport};
+    let address = TcpListener::bind("127.0.0.1:0").await?;
+    let port = address.local_addr()?.port();
+    let url = start(TcpListener::bind("127.0.0.1:0").await?, router(app.clone())).await;
+    let response = app
+        .client
+        .get(format!("{url}/stream"))
+        .bearer_auth(token)
+        .header(header::CONNECTION, "upgrade")
+        .header(header::UPGRADE, PROTOCOL)
+        .send()
+        .await?;
+    assert_eq!(response.status(), Status::SWITCHING_PROTOCOLS);
+    let mut stream = response.upgrade().await?;
+    let ip = std::net::IpAddr::from([127, 0, 0, 1]);
+    for (command, event) in [
+        (
+            Command::Open {
+                host: ip.to_string(),
+                port,
+                transport: Transport::Tcp,
+            },
+            NetEvent::Resolved(vec![ip]),
+        ),
+        (
+            Command::Select(vec![ip]),
+            NetEvent::Connected {
+                address: ip,
+                ssh_session_id: None,
+            },
+        ),
+    ] {
+        stream.write_all(&serde_cbor::to_vec(&command)?).await?;
+        let expected = serde_cbor::to_vec(&event)?;
+        let mut bytes = vec![0; expected.len()];
+        timeout(Duration::from_secs(3), stream.read_exact(&mut bytes)).await??;
+        assert_eq!(bytes, expected);
+    }
+    let (mut peer, _) = address.accept().await?;
+    stream
+        .write_all(&serde_cbor::to_vec(&Command::Data(vec![57].into()))?)
+        .await?;
+    assert_eq!(timeout(Duration::from_secs(3), peer.read_u8()).await??, 57);
+    stream
+        .write_all(&serde_cbor::to_vec(&Command::Close)?)
+        .await?;
+    assert_eq!(
+        timeout(Duration::from_secs(3), peer.read(&mut [0])).await??,
+        0
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires KVM and release wasm examples"]
+async fn connect_graph() -> Result<()> {
+    let (mut config, _, dir) = fixture().await?;
+    config.oidc = None;
+    let echo = TcpListener::bind("127.0.0.1:0").await?;
+    let guest = dir.path().join("connect.wasm");
+    let proxy = dir.path().join("proxy.wasm");
+    fs::write(&guest, example("connect")?)?;
+    fs::write(&proxy, example("proxy")?)?;
+    config.weirs = serde_json::from_value(json!({
+        "entry":{"weir":proxy,"session_size":65536,"upstreams":{"pasiv":"service"}},
+        "service":{"weir":guest,"session_size":65536,"configuration":echo.local_addr()?.port(),
+            "upstreams":{"network":"builtin:connect"}},
+        "unbound":{"weir":guest,"session_size":65536,"configuration":echo.local_addr()?.port()}
+    }))?;
+    config.static_tokens.insert(
+        "client".into(),
+        StaticToken {
+            token_sha256: base64::engine::general_purpose::STANDARD.encode(digest("static_client")),
+            weirs: ["entry".into(), "unbound".into()].into(),
+        },
+    );
+    let app = Server::open(config).await?;
+    assert_eq!(
+        app.store.lock().await.mint(
+            store::Credential::Static(digest("static_client")),
+            connect::NAME,
+            digest("forbidden"),
+            &app.config
+        )?,
+        Err(Status::FORBIDDEN)
+    );
+    let entry = scoped(&app, "static_client", "entry").await?;
+    let unbound = scoped(&app, "static_client", "unbound").await?;
+    let template = app.authenticate(&entry).await.unwrap().instance;
+    let user = Arc::new(policy::User::new("guest".into()));
+    let bound = template.bind_root(user.clone());
+    assert!(Arc::ptr_eq(
+        bound.upstreams["pasiv"].env.user.as_ref().unwrap(),
+        &user
+    ));
+    assert!(template.upstreams["pasiv"].env.user.is_none());
+    let url = start(TcpListener::bind("127.0.0.1:0").await?, router(app.clone())).await;
+    let call = |token| {
+        app.client
+            .post(format!("{url}/call"))
+            .bearer_auth(token)
+            .body(vec![0])
+            .send()
+    };
+    assert_eq!(call(unbound).await?.status(), Status::FORBIDDEN);
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = echo.accept().await?;
+        let mut bytes = Vec::new();
+        stream.read_to_end(&mut bytes).await?;
+        assert_eq!(bytes, b"ping");
+        stream.write_all(b"pong").await?;
+        anyhow::Ok(())
+    });
+    let result = call(entry).await?.error_for_status()?.bytes().await?;
+    assert_eq!(serde_cbor::from_slice::<Vec<u8>>(&result)?, b"pong");
+    server.await??;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires KVM and release wasm examples"]
+async fn connect_ssh_guest() -> Result<()> {
+    use puressh::hostkey::{Ed25519HostKey, HostKey};
+    let (mut config, _, dir) = fixture().await?;
+    config.oidc = None;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let key = Ed25519HostKey::from_seed(rand::random());
+    let guest = dir.path().join("ssh.wasm");
+    fs::write(&guest, example("ssh")?)?;
+    config.weirs = serde_json::from_value(json!({
+        "ssh":{"weir":guest,"session_size":65536,
+            "configuration":[listener.local_addr()?.port(),key.public_blob()],
+            "upstreams":{"network":"builtin:connect"}}
+    }))?;
+    config.static_tokens.insert(
+        "client".into(),
+        StaticToken {
+            token_sha256: base64::engine::general_purpose::STANDARD.encode(digest("static_client")),
+            weirs: ["ssh".into()].into(),
+        },
+    );
+    let app = Server::open(config).await?;
+    let token = scoped(&app, "static_client", "ssh").await?;
+    let url = start(TcpListener::bind("127.0.0.1:0").await?, router(app.clone())).await;
+    let server = tokio::spawn(async move {
+        let socket = listener.accept().await?.0;
+        connect::ssh_server::Server::accept(socket, Box::new(key))
+            .await?
+            .service_request()
+            .await
+    });
+    let reply = app
+        .client
+        .post(format!("{url}/call"))
+        .bearer_auth(token)
+        .body(vec![0])
+        .timeout(std::time::Duration::from_secs(15))
+        .send()
+        .await?
+        .error_for_status()?
+        .bytes()
+        .await?;
+    assert_eq!(
+        serde_cbor::from_slice::<Vec<u8>>(&reply)?,
+        b"\x06\0\0\0\x0cssh-userauth"
+    );
+    server.await??;
+    Ok(())
+}

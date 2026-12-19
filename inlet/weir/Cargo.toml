@@ -33,3 +33,11 @@ crate-type = ["cdylib"]
 
 [dev-dependencies]
 futures-util = { version = "0.3", default-features = false }
+
+[[example]]
+name = "connect"
+crate-type = ["cdylib"]
+
+[[example]]
+name = "ssh"
+crate-type = ["cdylib"]
