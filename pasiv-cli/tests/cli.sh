@@ -3,7 +3,8 @@
 # Run pasiv login once and approve the link in your browser. Each command
 # requests access to the weir named pasiv using your saved login. If access
 # is granted later, retry the command without signing in again.
-# You can also supply an already scoped Pasiv access token via INLET_TOKEN.
+# To skip login, set INLET_TOKEN to the token field returned by POST /session/token
+# for the pasiv weir. Your proxy must allow the inlet/1 upgrade on /stream.
 # Set PASIV_SNAPSHOTS=1 to include the checkpoint examples.
 set -euo pipefail
 

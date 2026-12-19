@@ -141,11 +141,11 @@ pub(super) fn export_data(socket: &TcpStream, offset: u64, bytes: Vec<u8>) {
 
 // Inlet handles login and upgrades each operation to a Pasiv stream.
 pub(super) fn upgrade(mut socket: TcpStream, headers: &str) -> TcpStream {
-    assert!(headers.contains("upgrade: pasiv/1\r\n"));
+    assert!(headers.contains("upgrade: inlet/1\r\n"));
     assert!(headers.contains("connection: upgrade\r\n"));
     socket
         .write_all(
-            b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: pasiv/1\r\n\r\n",
+            b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: inlet/1\r\n\r\n",
         )
         .unwrap();
     socket

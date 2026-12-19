@@ -899,7 +899,7 @@ fn login_pending_rotation_logout_and_lost_response() {
     respond(&l, "GET /session", Some("a"), "401 Unauthorized", "");
     respond(
         &l,
-        "POST /refresh",
+        "POST /session/refresh",
         Some("r"),
         "200 OK",
         r#"{"access_token":"b","refresh_token":"s","expires_in":10}"#,
@@ -927,7 +927,7 @@ fn login_pending_rotation_logout_and_lost_response() {
     approve(begin(10));
     let mut lost = start("metrics");
     respond(&l, "GET /session", Some("a"), "401 Unauthorized", "");
-    drop(http(&l, "POST /refresh", Some("r")));
+    drop(http(&l, "POST /session/refresh", Some("r")));
     assert!(!lost.wait().unwrap().success());
     assert!(!path.exists());
 }
@@ -1016,7 +1016,7 @@ fn saved_login_uses_current_pasiv_assignment_after_refresh() {
             respond(&l, "GET /session", Some("a"), "401 Unauthorized", "");
             respond(
                 &l,
-                "POST /refresh",
+                "POST /session/refresh",
                 Some("r"),
                 "200 OK",
                 r#"{"access_token":"b","refresh_token":"s"}"#,
@@ -1037,7 +1037,7 @@ fn saved_login_uses_current_pasiv_assignment_after_refresh() {
         respond_on(
             socket,
             "200 OK",
-            &json!({"access_token":scoped,"expires_in":60}).to_string(),
+            &json!({"token":scoped,"expires_in":60}).to_string(),
         );
         let (socket, headers) = http(&l, "GET /stream", Some(scoped));
         let stream = upgrade(socket, &headers);

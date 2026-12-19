@@ -4,6 +4,8 @@ use sha2::{Digest, Sha256};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use tokio::runtime::Runtime;
 
+const STREAM_PROTOCOL: &str = "inlet/1";
+
 #[derive(Deserialize, Serialize)]
 struct Pair {
     access_token: String,
@@ -193,7 +195,7 @@ impl Client {
                 store.remove()?;
                 let rotated = self
                     .http
-                    .post(self.url.join("refresh")?)
+                    .post(self.url.join("session/refresh")?)
                     .bearer_auth(refresh)
                     .send()
                     .await
@@ -237,7 +239,7 @@ impl Client {
     async fn pasiv_token(&self, login: &str) -> Result<String> {
         #[derive(Deserialize)]
         struct ScopedToken {
-            access_token: String,
+            token: String,
         }
         let res = self
             .http
@@ -252,7 +254,7 @@ impl Client {
             "Could not obtain a Pasiv access token ({})",
             res.status()
         );
-        let token = res.json::<ScopedToken>().await?.access_token;
+        let token = res.json::<ScopedToken>().await?.token;
         ensure!(
             !token.is_empty() && !token.contains(char::is_whitespace),
             "Invalid Pasiv access token from Inlet"
@@ -348,7 +350,7 @@ impl Client {
                 .get(self.url.join("stream")?)
                 .bearer_auth(token)
                 .header(header::CONNECTION, "upgrade")
-                .header(header::UPGRADE, "pasiv/1")
+                .header(header::UPGRADE, STREAM_PROTOCOL)
                 .send()
                 .await?;
             check_availability(res.status())?;
@@ -362,7 +364,7 @@ impl Client {
                     && res
                         .headers()
                         .get(header::UPGRADE)
-                        .is_some_and(|v| v == "pasiv/1"),
+                        .is_some_and(|v| v == STREAM_PROTOCOL),
                 "Inlet upgrade failed ({}). Check that INLET_URL and your proxy support Pasiv connections",
                 res.status()
             );
