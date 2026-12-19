@@ -1292,3 +1292,55 @@ fn saved_login_uses_current_pasiv_assignment_after_refresh() {
     respond(&l, "DELETE /session", Some("s"), "204 No Content", "");
     assert!(logout.wait().unwrap().success());
 }
+
+#[test]
+fn explicit_socket_skips_inlet_and_preserves_namespace() {
+    use std::os::unix::net::UnixListener;
+    use std::time::{Duration, Instant};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pasiv.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_pasiv"));
+    cmd.env("INLET_URL", "invalid")
+        .env("INLET_TOKEN", "unused")
+        .arg("--socket")
+        .arg(&path)
+        .args(["--namespace", "lab", "metrics"])
+        .stdout(Stdio::piped());
+    let child = cmd.spawn().unwrap();
+    let start = Instant::now();
+    let mut socket = loop {
+        match listener.accept() {
+            Ok((socket, _)) => break socket,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(start.elapsed() < Duration::from_secs(5));
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => panic!("{e}"),
+        }
+    };
+    socket
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let request: Value =
+        serde::Deserialize::deserialize(&mut serde_cbor::Deserializer::from_reader(&socket))
+            .unwrap();
+    assert_eq!(
+        request,
+        json!({"op":"metrics","version":1,"namespace":"lab"})
+    );
+    serde_cbor::to_writer(&mut socket, &json!({"cpus":2})).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+        json!({"cpus":2})
+    );
+
+    drop(listener);
+    let output = cmd.output().unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("pasiv.sock"));
+}

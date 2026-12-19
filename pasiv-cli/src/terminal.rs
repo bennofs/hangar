@@ -203,10 +203,11 @@ fn retry_attach(api: &Api, vm: &Value) -> Result<(BufReader<UnixStream>, bool)> 
     let mut delay = Duration::from_millis(250);
     loop {
         thread::sleep(delay);
-        let result = api
-            .inlet
-            .resume(&api.namespace)
-            .and_then(|_| api.attach(vm));
+        let result = match api.transport.as_ref() {
+            Transport::Inlet(client) => client.resume(&api.namespace),
+            Transport::Local { .. } => Ok(()),
+        }
+        .and_then(|_| api.attach(vm));
         match result {
             Err(err) if error::temporary(&err) => {}
             // The guest may still be releasing the previous attachment.

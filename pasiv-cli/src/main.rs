@@ -28,9 +28,12 @@ use catalog::Catalog;
     after_help = "Use POD/NAME to select a member for VM operations. POD alone selects the main VM."
 )]
 struct Cli {
-    /// Inlet HTTP(S) origin
-    #[arg(long, env = "INLET_URL", default_value = "http://127.0.0.1:8080")]
-    inlet_url: String,
+    /// Inlet origin (defaults to http://127.0.0.1:8080 when local access is unavailable)
+    #[arg(long, env = "INLET_URL")]
+    inlet_url: Option<String>,
+    /// Require a direct Pasiv socket (auto-try /run/pasiv.sock unless INLET_URL or INLET_TOKEN is set)
+    #[arg(long, env = "PASIV_SOCKET")]
+    socket: Option<PathBuf>,
     #[arg(long, env = "PASIV_NAMESPACE", default_value = "default")]
     namespace: String,
     #[command(subcommand)]
@@ -191,9 +194,41 @@ enum Frame {
     ShellExit(i32),
 }
 
+enum Transport {
+    Local {
+        path: PathBuf,
+        first: Mutex<Option<UnixStream>>,
+    },
+    Inlet(inlet::Client),
+}
+
+impl Transport {
+    fn try_local(path: PathBuf) -> Option<Self> {
+        // Use the probe for the first request. Later requests stay on this socket path.
+        let stream = UnixStream::connect(&path).ok()?;
+        Some(Self::Local {
+            path,
+            first: Mutex::new(Some(stream)),
+        })
+    }
+
+    fn stream(&self) -> Result<UnixStream> {
+        match self {
+            Self::Inlet(client) => client.stream(),
+            Self::Local { path, first } => {
+                if let Some(stream) = first.lock().unwrap().take() {
+                    return Ok(stream);
+                }
+                UnixStream::connect(path)
+                    .with_context(|| format!("Could not connect to {}", path.display()))
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 struct Api {
-    inlet: std::sync::Arc<inlet::Client>,
+    transport: std::sync::Arc<Transport>,
     namespace: String,
 }
 fn send(mut s: &UnixStream, v: &impl Serialize) -> Result<()> {
@@ -247,7 +282,7 @@ impl Api {
         req["version"] = json!(1);
         req["namespace"] = json!(self.namespace);
         req["op"] = json!(op);
-        let s = self.inlet.stream()?;
+        let s = self.transport.stream()?;
         send(&s, &req)?;
         Ok(s)
     }
@@ -350,15 +385,18 @@ fn print_json(v: Value) -> Result<()> {
     println!("{}", serde_json::to_string_pretty(&v)?);
     Ok(())
 }
-fn qualify(sub: &str, namespace: &str) -> Result<String> {
+fn qualify(sub: Option<&str>, namespace: &str) -> Result<String> {
     ensure!(
         !namespace.trim().is_empty(),
         "Choose a nonempty namespace with --namespace"
     );
-    let namespace = format!("{sub}::{namespace}");
+    let namespace = match sub {
+        Some(sub) => format!("{sub}::{namespace}"),
+        None => namespace.to_owned(),
+    };
     ensure!(
         namespace.len() <= 255,
-        "Choose a shorter namespace. The account and namespace together must fit in 255 bytes"
+        "Choose a shorter namespace. The namespace including any account prefix must fit in 255 bytes"
     );
     Ok(namespace)
 }
@@ -375,16 +413,34 @@ fn main() -> std::process::ExitCode {
 fn run() -> Result<()> {
     let Cli {
         inlet_url,
+        socket,
         namespace,
         op,
     } = Cli::parse();
-    let inlet = inlet::Client::new(&inlet_url)?;
-    let Some(sub) = inlet.authenticate(&op)? else {
-        return Ok(());
+    let local = if matches!(op, Op::Login | Op::Logout) {
+        None
+    } else if let Some(path) = socket {
+        Some(Transport::Local {
+            path,
+            first: Mutex::default(),
+        })
+    } else if inlet_url.is_none() && std::env::var_os("INLET_TOKEN").is_none() {
+        Transport::try_local("/run/pasiv.sock".into())
+    } else {
+        None
     };
-    let namespace = qualify(&sub, &namespace)?;
+    let (transport, sub) = if let Some(local) = local {
+        (local, None)
+    } else {
+        let inlet = inlet::Client::new(inlet_url.as_deref().unwrap_or("http://127.0.0.1:8080"))?;
+        let Some(sub) = inlet.authenticate(&op)? else {
+            return Ok(());
+        };
+        (Transport::Inlet(inlet), Some(sub))
+    };
+    let namespace = qualify(sub.as_deref(), &namespace)?;
     let api = Api {
-        inlet: inlet.into(),
+        transport: transport.into(),
         namespace,
     };
     if matches!(op, Op::Metrics { pod: None }) {
@@ -398,14 +454,14 @@ fn run() -> Result<()> {
     {
         let target = to_namespace
             .as_deref()
-            .map(|name| qualify(&sub, name))
+            .map(|name| qualify(sub.as_deref(), name))
             .transpose()?;
         let c = Catalog::load(&api)?;
         let Some(namespace) = target.filter(|ns| ns != &api.namespace) else {
             return c.copy(source, dest, &c);
         };
         let target = Api {
-            inlet: api.inlet.clone(),
+            transport: api.transport.clone(),
             namespace,
         };
         return c.copy(source, dest, &Catalog::load(&target)?);
@@ -471,5 +527,33 @@ fn run() -> Result<()> {
             unreachable!()
         }
         Op::Network { pod, mode } => c.network(pod, mode == "online"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::net::UnixListener;
+
+    #[test]
+    fn local_probe_supplies_first_request_and_never_switches_servers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pasiv.sock");
+        assert!(Transport::try_local(path.clone()).is_none());
+        let listener = UnixListener::bind(&path).unwrap();
+        let transport = Transport::try_local(path.clone()).unwrap();
+        let (peer, _) = listener.accept().unwrap();
+        fs::remove_file(path).unwrap();
+        let api = Api {
+            transport: transport.into(),
+            namespace: qualify(None, "default").unwrap(),
+        };
+        drop(api.open("metrics", json!({})).unwrap());
+        let request: Value = serde_cbor::from_reader(BufReader::new(peer)).unwrap();
+        assert_eq!(
+            request,
+            json!({"op":"metrics","version":1,"namespace":"default"})
+        );
+        assert!(api.transport.stream().is_err());
     }
 }

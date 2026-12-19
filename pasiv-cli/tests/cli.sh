@@ -1,6 +1,14 @@
 #!/usr/bin/env bash
-# Run with "bash tests/cli.sh" on a dedicated, signed-in test deployment.
-# Run pasiv login once and approve the link in your browser. Each command
+# Run with "bash tests/cli.sh" on a dedicated test deployment.
+# With no Inlet URL or token, pasiv tries /run/pasiv.sock first. Local commands
+# use the exact namespace (default: default), including cp --to-namespace.
+# To require local access, run pasiv --socket /run/pasiv.sock ls or export
+# PASIV_SOCKET=/run/pasiv.sock for this tutorial. This overrides Inlet settings.
+# Otherwise, if the socket is unavailable, pasiv uses http://127.0.0.1:8080.
+#
+# For Inlet, unset PASIV_SOCKET and set INLET_URL to your Inlet origin.
+# Login and logout always use Inlet. Run pasiv login once and approve
+# the link in your browser. Each command
 # requests access to the weir named pasiv using your saved login. If access
 # is granted later, retry the command without signing in again.
 # To skip login, set INLET_TOKEN to the token field returned by POST /session/token
