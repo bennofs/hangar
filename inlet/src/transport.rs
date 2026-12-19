@@ -67,15 +67,24 @@ fn denial(code: u16, message: String) -> Result<Response> {
 pub(crate) type Replies = mpsc::Sender<(RequestId, Response)>;
 pub(crate) type Requests = mpsc::Receiver<Vec<u8>>;
 
-async fn pasiv(
+async fn unix_socket(
+    app: &crate::App,
+    node: &Instance,
     socket: &Path,
     mut requests: Requests,
     replies: Replies,
     id: RequestId,
 ) -> Result<()> {
+    let check_identity = || async {
+        app.ensure_current(node)
+            .await
+            .map_err(|_| anyhow::anyhow!("identity unavailable"))
+    };
+    check_identity().await?;
     let (mut reader, mut writer) = UnixStream::connect(socket).await?.into_split();
     let send = async {
         while let Some(bytes) = requests.recv().await {
+            check_identity().await?;
             writer.write_all(&bytes).await?;
         }
         writer.shutdown().await?;
@@ -84,6 +93,7 @@ async fn pasiv(
     let receive = async {
         let mut items = Items::default();
         while let Some(bytes) = items.next(&mut reader).await? {
+            check_identity().await?;
             replies.send((id, Response::Data(bytes))).await?;
         }
         anyhow::Ok(())
@@ -174,28 +184,15 @@ impl Operation {
         self.remaining
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
             .map_err(|_| anyhow::anyhow!("operation budget exceeded"))?;
-        // Registration requires at least one parent. Only configured
-        // root weirs can reach the Pasiv socket.
-        let parent = if node.upstreams.is_empty() {
-            ensure!(upstream == "pasiv");
-            None
-        } else {
-            Some(
-                node.upstreams
-                    .get(upstream)
-                    .ok_or_else(|| anyhow::anyhow!("unknown upstream"))?
-                    .clone(),
-            )
-        };
+        let parent = node
+            .upstreams
+            .get(upstream)
+            .ok_or_else(|| anyhow::anyhow!("unknown upstream"))?
+            .clone();
         let (sender, receiver) = mpsc::channel(8);
         let op = self.clone();
         children.spawn(async move {
-            let result = match parent {
-                Some(parent) => op.run(parent, receiver, tx.clone(), id).await,
-                None => pasiv(&op.app.config.pasiv, receiver, tx.clone(), id)
-                    .await
-                    .map(|()| Response::End),
-            };
+            let result = op.run(parent, receiver, tx.clone(), id).await;
             let _ = tx.send((id, result.unwrap_or(Response::Error))).await;
         });
         Ok(sender)
@@ -214,6 +211,10 @@ impl Operation {
             if matches!(&*node.runtime, crate::policy::Runtime::Connect) {
                 let subject = node.env.user.clone().map(|user| (self.app, user));
                 return crate::connect::run(requests, replies, id, subject).await;
+            }
+            if let crate::policy::Runtime::UnixSocket(path) = &*node.runtime {
+                unix_socket(&self.app, &node, path, requests, replies, id).await?;
+                return Ok(Response::End);
             }
             let mut connection = node.connect();
             let (tx, mut rx) = mpsc::channel(8);
@@ -259,18 +260,16 @@ impl Operation {
                 for action in actions {
                     match action {
                         Action::Log(_) => continue,
-                        Action::Update(value) => {
+                        Action::Update { revision, value } => {
                             ensure!(updated.is_none(), "multiple updates in one invocation");
-                            let expected = connection.expected_revision.unwrap();
                             let instance = node.clone();
-                            let (result, revision) = self
+                            let result = self
                                 .app
                                 .database(move |store| {
-                                    store.update_state(&instance.env, expected, value)
+                                    store.update_state(&instance.env, revision, value)
                                 })
                                 .await
                                 .map_err(|_| anyhow::anyhow!("state update failed"))?;
-                            connection.expected_revision = Some(revision);
                             updated = Some(result);
                         }
                         Action::End => return Ok(Response::End),

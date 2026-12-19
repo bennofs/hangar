@@ -1,5 +1,5 @@
 //! CBOR protocol for explicitly bound builtin:connect upstreams.
-use super::{Connection, Session, UpstreamResponse, from_slice, to_vec};
+use super::{Connection, Context, UpstreamError, from_slice, to_vec};
 use serde::{Deserialize, Serialize};
 use serde_bytes::ByteBuf;
 use std::{cell::Cell, net::IpAddr};
@@ -87,18 +87,15 @@ fn send(connection: &Connection<'_>, command: Command) {
     connection.send(to_vec(&command).unwrap());
 }
 
-async fn event(connection: &Connection<'_>) -> Result<Option<Event>, &'static str> {
-    match connection.recv().await {
-        UpstreamResponse::Data(bytes) => from_slice(&bytes)
-            .map(Some)
-            .map_err(|_| "invalid connect event"),
-        UpstreamResponse::End => Ok(None),
-        UpstreamResponse::Denied { .. } => Err("connection denied"),
-        UpstreamResponse::Error => Err("connection failed"),
-    }
+async fn event(connection: &Connection<'_>) -> Result<Option<Event>, UpstreamError> {
+    connection
+        .recv()
+        .await?
+        .map(|bytes| from_slice(&bytes).map_err(|_| UpstreamError::Internal))
+        .transpose()
 }
 
-impl Session {
+impl Context {
     /// Select only acceptable addresses. Reject untrusted peers unless the
     /// caller has another way to authenticate them, such as a pinned key.
     pub async fn connect(
@@ -109,7 +106,7 @@ impl Session {
         transport: Transport,
         select: impl FnOnce(Vec<IpAddr>) -> Vec<IpAddr>,
         approve: impl FnOnce(&Peer) -> bool,
-    ) -> Result<Stream<'_>, &'static str> {
+    ) -> Result<Stream<'_>, UpstreamError> {
         let connection = self.open(upstream);
         let secure = !matches!(transport, Transport::Tcp);
         send(
@@ -121,21 +118,21 @@ impl Session {
             },
         );
         let Some(Event::Resolved(addresses)) = event(&connection).await? else {
-            return Err("expected addresses");
+            return Err(UpstreamError::Internal);
         };
         let selected = select(addresses);
         let denied = selected.is_empty();
         send(&connection, Command::Select(selected));
         if denied {
-            return Err("no approved address");
+            return Err(UpstreamError::Internal);
         }
         if secure {
             let Some(Event::Peer(peer)) = event(&connection).await? else {
-                return Err("expected peer");
+                return Err(UpstreamError::Internal);
             };
             if !approve(&peer) {
                 send(&connection, Command::Abort);
-                return Err("peer rejected");
+                return Err(UpstreamError::Internal);
             }
             send(&connection, Command::Approve);
         }
@@ -144,7 +141,7 @@ impl Session {
             ssh_session_id,
         }) = event(&connection).await?
         else {
-            return Err("expected connection");
+            return Err(UpstreamError::Internal);
         };
         Ok(Stream {
             connection,
@@ -160,7 +157,7 @@ impl Stream<'_> {
         send(&self.connection, Command::Data(bytes.into()));
     }
 
-    pub async fn recv(&self) -> Result<Option<Vec<u8>>, &'static str> {
+    pub async fn recv(&self) -> Result<Option<Vec<u8>>, UpstreamError> {
         if self.ended.get() {
             return Ok(None);
         }
@@ -170,7 +167,7 @@ impl Stream<'_> {
                 self.ended.set(true);
                 match other? {
                     None => Ok(None),
-                    _ => Err("unexpected connect event"),
+                    _ => Err(UpstreamError::Internal),
                 }
             }
         }

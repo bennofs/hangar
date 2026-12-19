@@ -1,6 +1,6 @@
 //! Single-threaded wasm32 only. Hyperlight restores the post-init snapshot
 //! before each invocation, then writes the previous image to the SAME address.
-//! Never deserialize an image from a client or another module/session.
+//! Never deserialize an image from a client or another module/connection.
 use super::*;
 use std::{
     alloc::{GlobalAlloc, Layout, System},
@@ -11,7 +11,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    task::{Context, Wake, Waker},
+    task::{Context as TaskContext, Wake, Waker},
 };
 use talc::{TalcCell, source::Manual};
 
@@ -62,9 +62,9 @@ impl Wake for Signal {
 struct State {
     heap_end: Option<ptr::NonNull<u8>>,
     heap: Heap,
-    session: Session,
+    ctx: Context,
     signal: Option<Arc<Signal>>,
-    task: Option<Pin<Box<dyn Future<Output = ()>>>>,
+    task: Option<Pin<Box<dyn Future<Output = Result<(), Denial>>>>>,
 }
 
 // Hyperlight marshals the three byte arguments in order. Restoring the
@@ -74,17 +74,17 @@ unsafe extern "C" fn malloc(len: usize) -> *mut u8 {
     unsafe {
         NEXT_ARG += 1;
         match NEXT_ARG {
-            1 if len <= MAX_SESSION => {
+            1 if len <= MAX_MEMORY => {
                 SIZE = len;
                 BASE
             }
             2 if len <= MAX_ENV => {
                 ENV_LEN = len;
-                BASE.add(MAX_SESSION)
+                BASE.add(MAX_MEMORY)
             }
             3 if len <= MAX_EVENT => {
                 EVENT_LEN = len;
-                BASE.add(MAX_SESSION + MAX_ENV)
+                BASE.add(MAX_MEMORY + MAX_ENV)
             }
             _ => panic!("invalid invocation"),
         }
@@ -98,7 +98,7 @@ extern "C" fn free(_: *mut u8) {}
 /// Called once before any invocation.
 pub unsafe fn init(size: u32, asynchronous: bool) -> i32 {
     unsafe {
-        if size as usize > MAX_SESSION
+        if size as usize > MAX_MEMORY
             || (asynchronous
                 && (size as usize)
                     < size_of::<State>() + talc::min_first_heap_size::<talc::DefaultBinning>())
@@ -106,7 +106,7 @@ pub unsafe fn init(size: u32, asynchronous: bool) -> i32 {
             return 0;
         }
         // Leave room for the length prefix of the packed return value.
-        let layout = Layout::from_size_align(16 + MAX_SESSION + MAX_ENV + MAX_EVENT, 16).unwrap();
+        let layout = Layout::from_size_align(16 + MAX_MEMORY + MAX_ENV + MAX_EVENT, 16).unwrap();
         let region = System.alloc(layout);
         assert!(!region.is_null());
         BASE = region.add(16);
@@ -117,11 +117,11 @@ pub unsafe fn init(size: u32, asynchronous: bool) -> i32 {
 /// # Safety
 /// Called once after restore with the input returned by malloc. The host
 /// supplies zeroes on first use and the exact previous image thereafter.
-pub unsafe fn run<F: Future<Output = ()> + 'static>(
+pub unsafe fn run<F: Future<Output = Result<(), Denial>> + 'static>(
     input: *mut u8,
     env: *const u8,
     event: *const u8,
-    handle: impl FnOnce(&'static Session, Bytes) -> F,
+    handle: impl FnOnce(&'static Context, Bytes) -> F,
 ) -> *const u8 {
     unsafe {
         assert!(input == BASE);
@@ -132,7 +132,7 @@ pub unsafe fn run<F: Future<Output = ()> + 'static>(
             state.write(State {
                 heap_end: None,
                 heap: Heap::new(Manual),
-                session: Session::default(),
+                ctx: Context::default(),
                 signal: None,
                 task: None,
             });
@@ -143,26 +143,25 @@ pub unsafe fn run<F: Future<Output = ()> + 'static>(
                     .unwrap(),
             );
         }
-        let session = &(*state).session;
+        let ctx = &(*state).ctx;
         // Decode the environment in scratch memory. Only explicit copies
         // made by the weir may survive this invocation.
-        session
-            .env
+        ctx.env
             .replace(from_slice(slice::from_raw_parts(env, ENV_LEN)).unwrap());
         ACTIVE = &raw const (*state).heap;
-        // Decode into owned session allocations. No borrow of the transient
+        // Decode into owned connection allocations. No borrow of the transient
         // event buffer can reach the suspended future.
         let event = from_slice(slice::from_raw_parts(event, EVENT_LEN)).unwrap();
         let task = match &mut (*state).task {
             Some(task) => {
-                session.dispatch(event);
+                ctx.dispatch(event);
                 task
             }
             slot @ None => {
                 let Event::Request(first) = event else {
                     unreachable!("a connection starts with a client request")
                 };
-                slot.insert(Box::pin(handle(session, first)))
+                slot.insert(Box::pin(handle(ctx, first)))
             }
         };
         let signal = (*state)
@@ -170,12 +169,11 @@ pub unsafe fn run<F: Future<Output = ()> + 'static>(
             .get_or_insert_with(|| Arc::new(Signal(AtomicBool::new(false))));
         let waker = Waker::from(signal.clone());
         loop {
-            if task
-                .as_mut()
-                .poll(&mut Context::from_waker(&waker))
-                .is_ready()
-            {
-                session.actions.borrow_mut().push(Action::End);
+            if let Poll::Ready(result) = task.as_mut().poll(&mut TaskContext::from_waker(&waker)) {
+                ctx.actions.borrow_mut().push(match result {
+                    Ok(()) => Action::End,
+                    Err(Denial { code, message }) => Action::Deny { code, message },
+                });
                 break;
             }
             if !signal.0.swap(false, Ordering::Relaxed) {
@@ -185,8 +183,8 @@ pub unsafe fn run<F: Future<Output = ()> + 'static>(
         drop(waker);
 
         ACTIVE = ptr::null();
-        drop(session.env.take());
-        let mut actions = session.actions.borrow_mut();
+        drop(ctx.env.take());
+        let mut actions = ctx.actions.borrow_mut();
         let encoded = to_vec(&*actions).unwrap();
         actions.clear();
         finish(input, &encoded)

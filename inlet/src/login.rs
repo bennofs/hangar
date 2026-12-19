@@ -62,7 +62,7 @@ pub async fn token(
     let expires_in = app
         .database(move |store| store.mint(access, &request.weir, hash, &server.config))
         .await??;
-    Ok(Json(json!({"access_token":token, "expires_in":expires_in})))
+    Ok(Json(json!({"token":token, "expires_in":expires_in})))
 }
 
 #[derive(Deserialize)]

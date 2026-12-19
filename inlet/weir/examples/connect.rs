@@ -1,14 +1,14 @@
 //! Send one fixed probe to a configured local TCP service and read its response.
-use inlet_weir::{Bytes, Session, connect::Transport, to_vec};
+use inlet_weir::{Bytes, Context, Denial, connect::Transport, to_vec};
 
-pub async fn handle(session: &Session, _: Bytes) {
-    let inlet_weir::Value::Integer(port) = session.env().configuration else {
-        return session.deny(500, "missing port");
+pub async fn handle(ctx: &Context, _: Bytes) -> Result<(), Denial> {
+    let inlet_weir::Value::Integer(port) = ctx.env().configuration else {
+        return Err(Denial::new(500, "missing port"));
     };
     let Ok(port) = u16::try_from(port) else {
-        return session.deny(500, "bad port");
+        return Err(Denial::new(500, "bad port"));
     };
-    let Ok(stream) = session
+    let stream = ctx
         .connect(
             "network",
             "localhost",
@@ -22,20 +22,18 @@ pub async fn handle(session: &Session, _: Bytes) {
             },
             |peer| peer.validation.is_ok(),
         )
-        .await
-    else {
-        return session.deny(502, "connection failed");
-    };
+        .await?;
     stream.send(b"ping".to_vec());
     stream.shutdown();
     let mut reply = Vec::new();
     while reply.len() < 4 {
-        let Ok(Some(bytes)) = stream.recv().await else {
-            return session.deny(502, "short response");
+        let Some(bytes) = stream.recv().await? else {
+            return Err(Denial::new(502, "short response"));
         };
         reply.extend(bytes);
     }
-    session.respond(to_vec(&reply).unwrap());
+    ctx.respond(to_vec(&reply).unwrap());
+    Ok(())
 }
 
 inlet_weir::export!(handle);

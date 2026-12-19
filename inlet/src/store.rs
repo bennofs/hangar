@@ -150,6 +150,9 @@ impl Store {
         let index_logs =
             tx.table_exists(None, "weir_logs")? && !tx.table_exists(None, "subject_logs")?;
         tx.execute_batch(include_str!("schema.sql"))?;
+        if tx.column_exists(None, "modules", "session_size")? {
+            tx.execute_batch("ALTER TABLE modules RENAME COLUMN session_size TO memory_size")?;
+        }
         if index_logs {
             // Old batches also contain a single host-authenticated subject.
             // Read only the envelope, never a guest field inside record.
@@ -292,20 +295,15 @@ impl Store {
 
     // The exclusive database lock and Store mutex serialize all writers.
     // Publish only after SQLite commits, even if the caller was cancelled.
-    pub fn update_state(
-        &mut self,
-        env: &Env,
-        expected: u64,
-        value: Value,
-    ) -> Result<(UpdateResult, u64)> {
+    pub fn update_state(&mut self, env: &Env, expected: u64, value: Value) -> Result<UpdateResult> {
         let shared = &env.shared;
-        let revision = shared.current.read().unwrap().state_revision;
+        let revision = shared.current.read().unwrap().revision;
         if revision != expected {
-            return Ok((UpdateResult::Conflict, revision));
+            return Ok(UpdateResult::Conflict);
         }
         let next = StateSnapshot {
-            state: Some(value),
-            state_revision: revision
+            value,
+            revision: revision
                 .checked_add(1)
                 .context("state revision exhausted")?,
         };
@@ -318,9 +316,8 @@ impl Store {
             )? == 1,
             "weir removed"
         );
-        let revision = next.state_revision;
         *shared.current.write().unwrap() = Arc::new(next);
-        Ok((UpdateResult::Success, revision))
+        Ok(UpdateResult::Success)
     }
 
     pub fn credentials(&self, sub: &str) -> Result<Option<oauth::Credentials>> {
@@ -733,9 +730,7 @@ impl Store {
             "stored weirs exceed max_instances"
         );
         let mut modules = HashMap::new();
-        let mut query = self
-            .db
-            .prepare("SELECT id,wasm,session_size FROM modules")?;
+        let mut query = self.db.prepare("SELECT id,wasm,memory_size FROM modules")?;
         let mut rows = query.query([])?;
         while let Some(row) = rows.next()? {
             let id: i64 = row.get(0)?;
@@ -873,23 +868,24 @@ impl Store {
             )
             .min();
         let tx = self.db.transaction()?;
-        let inlet_weir::RegisterWeir {
+        let inlet_weir::WeirSpec {
             wasm,
             configuration,
             secrets,
-            session_size,
+            memory_size,
             ..
-        } = registration;
-        let size = session_size.max(runtime.size() as u32);
+        } = registration.spec;
+        let wasm = wasm.into_vec();
+        let size = memory_size.max(runtime.size() as u32);
         let module = if let Some((id, _)) = self.modules.get(&wasm) {
             tx.execute(
-                "UPDATE modules SET session_size=max(session_size,?) WHERE id=?",
+                "UPDATE modules SET memory_size=max(memory_size,?) WHERE id=?",
                 params![size, id],
             )?;
             *id
         } else {
             tx.execute(
-                "INSERT INTO modules(wasm,session_size) VALUES (?,?)",
+                "INSERT INTO modules(wasm,memory_size) VALUES (?,?)",
                 params![wasm, size],
             )?;
             tx.last_insert_rowid()

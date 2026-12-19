@@ -1,9 +1,9 @@
 mod relay;
 
-use inlet_weir::{Bytes, Session};
+use inlet_weir::{Bytes, Context, Denial};
 
-pub async fn handle(session: &Session, input: Bytes) {
-    relay::run(session, input).await;
+pub async fn handle(ctx: &Context, input: Bytes) -> Result<(), Denial> {
+    relay::run(ctx, input).await
 }
 
 inlet_weir::export!(handle);

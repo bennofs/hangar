@@ -1,10 +1,11 @@
-use inlet_weir::{Bytes, Session, from_slice};
+use inlet_weir::{Bytes, Context, Denial, from_slice};
 
 // Echo a CBOR item and record it privately for the creator.
-pub async fn handle(session: &Session, input: Bytes) {
+pub async fn handle(ctx: &Context, input: Bytes) -> Result<(), Denial> {
     let record = from_slice(&input).unwrap();
-    session.respond(input);
-    session.log(record);
+    ctx.respond(input);
+    ctx.log(record);
+    Ok(())
 }
 
 inlet_weir::export!(handle);

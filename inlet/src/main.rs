@@ -19,7 +19,7 @@ use axum::{
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use hyper_util::rt::TokioIo;
-use inlet_weir::RegisterWeir;
+use inlet_weir::{RegisterWeir, Value as Cbor, WeirSpec};
 use policy::{Env, Instance, LIMIT};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -39,16 +39,13 @@ use tokio::{
 };
 
 #[derive(Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Weir {
-    #[serde(default)]
-    upstreams: BTreeMap<String, String>,
-    weir: PathBuf,
+    #[serde(flatten)]
+    spec: WeirSpec<PathBuf, String, Option<u32>>,
     log_token_sha256: Option<String>,
-    session_size: usize,
-    configuration: Option<serde_cbor::Value>,
-    secrets: Option<serde_cbor::Value>,
 }
+
+const UNIX_SOCKET: &str = "builtin:unixsocket";
 
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -63,7 +60,6 @@ struct Config {
     listen: SocketAddr,
     #[serde(default)]
     public_url: String,
-    pasiv: PathBuf,
     oidc: Option<oauth::Config>,
     #[serde(default)]
     weirs: BTreeMap<String, Weir>,
@@ -119,7 +115,8 @@ fn bearer(headers: &HeaderMap) -> Http<&str> {
 // Validate the graph before opening any sandboxes. Resolve leaves first.
 fn root_order(config: &Config) -> Result<Vec<String>> {
     let mut pending = BTreeSet::new();
-    for (name, spec) in &config.weirs {
+    for (name, weir) in &config.weirs {
+        let spec = &weir.spec;
         ensure!(
             !name.is_empty()
                 && name
@@ -142,7 +139,7 @@ fn root_order(config: &Config) -> Result<Vec<String>> {
     while !pending.is_empty() {
         let before = pending.len();
         pending.retain(|name| {
-            let targets = &config.weirs[name].upstreams;
+            let targets = &config.weirs[name].spec.upstreams;
             if !targets.values().all(|target| depth.contains_key(target)) {
                 return true;
             }
@@ -192,7 +189,34 @@ async fn load_roots(config: &mut Config, store: &Store) -> Result<BTreeMap<Strin
     )]);
     let mut runtimes = BTreeMap::<_, Arc<policy::Runtime>>::new();
     for name in root_order(config)? {
-        let spec = config.weirs.get_mut(&name).unwrap();
+        let spec = &mut config.weirs.get_mut(&name).unwrap().spec;
+        if spec.wasm.as_os_str() == UNIX_SOCKET {
+            let Cbor::Text(path) = &spec.configuration else {
+                anyhow::bail!("expected a socket path for {name}");
+            };
+            ensure!(
+                !path.is_empty() && !path.contains('\0'),
+                "invalid socket path for {name}"
+            );
+            ensure!(
+                spec.upstreams.is_empty()
+                    && spec.memory_size.is_none()
+                    && spec.secrets == Cbor::Null,
+                "unixsocket {name} only accepts configuration"
+            );
+            roots.insert(
+                name,
+                Instance::bind(
+                    Arc::new(policy::Runtime::UnixSocket(path.into())),
+                    BTreeMap::new(),
+                    Env::default(),
+                ),
+            );
+            continue;
+        }
+        let size = spec
+            .memory_size
+            .with_context(|| format!("missing memory_size for {name}"))?;
         let upstreams = spec
             .upstreams
             .iter()
@@ -200,12 +224,12 @@ async fn load_roots(config: &mut Config, store: &Store) -> Result<BTreeMap<Strin
             .collect();
         let env = Env {
             user: None,
-            configuration: spec.configuration.take(),
-            secrets: spec.secrets.take(),
+            configuration: Some(std::mem::replace(&mut spec.configuration, Cbor::Null)),
+            secrets: Some(std::mem::replace(&mut spec.secrets, Cbor::Null)),
             shared: store.root_state(&name)?,
         };
         env.encode(&env.shared.current.read().unwrap())?;
-        let key = (spec.weir.clone(), spec.session_size);
+        let key = (spec.wasm.clone(), size as usize);
         let runtime = match runtimes.entry(key) {
             std::collections::btree_map::Entry::Occupied(entry) => entry.get().clone(),
             std::collections::btree_map::Entry::Vacant(entry) => {
@@ -461,18 +485,18 @@ fn registration_data_size(value: &inlet_weir::Value) -> Http<usize> {
 async fn delegate(State(app): State<App>, body: Bytes) -> Http<impl IntoResponse> {
     let mut registration: RegisterWeir =
         serde_cbor::from_slice(&body).map_err(|_| Status::BAD_REQUEST)?;
-    let size = registration.session_size as usize;
-    if !(1..=128).contains(&registration.upstreams.len())
-        || size > policy::MAX_SESSION
-        || registration.wasm.len() > LIMIT
-        || registration_data_size(&registration.configuration)?
-            + registration_data_size(&registration.secrets)?
+    let size = registration.spec.memory_size as usize;
+    if !(1..=128).contains(&registration.spec.upstreams.len())
+        || size > policy::MAX_MEMORY
+        || registration.spec.wasm.len() > LIMIT
+        || registration_data_size(&registration.spec.configuration)?
+            + registration_data_size(&registration.spec.secrets)?
             > MAX_CONFIGURATION
     {
         return Err(Status::BAD_REQUEST);
     }
     let mut parents = BTreeMap::new();
-    for (name, token) in std::mem::take(&mut registration.upstreams) {
+    for (name, token) in std::mem::take(&mut registration.spec.upstreams) {
         if name.is_empty() {
             return Err(Status::BAD_REQUEST);
         }
@@ -486,19 +510,23 @@ async fn delegate(State(app): State<App>, body: Bytes) -> Http<impl IntoResponse
         .map_err(|_| Status::TOO_MANY_REQUESTS)?;
     // Wait for a simultaneous registration of these bytes to commit before lookup.
     // The digest only coordinates builds. Store compares the complete assemblies.
-    let key: [u8; 32] = Sha256::digest(&registration.wasm).into();
+    let key: [u8; 32] = Sha256::digest(&registration.spec.wasm).into();
     let build = {
         let mut building = app.building.lock().await;
         building.retain(|_, lock| Arc::strong_count(lock) > 1);
         building.entry(key).or_default().clone()
     };
     let _guard = build.lock_owned().await;
-    let cached = app.store.lock().await.runtime(&registration.wasm);
+    let cached = app.store.lock().await.runtime(&registration.spec.wasm);
     let (runtime, registration, _permit) = match cached {
         Some(runtime) => (runtime, registration, permit),
         None => {
             let (result, registration, permit) = tokio::task::spawn_blocking(move || {
-                (policy::compile(&registration.wasm), registration, permit)
+                (
+                    policy::compile(&registration.spec.wasm),
+                    registration,
+                    permit,
+                )
             })
             .await
             .map_err(|_| Status::INTERNAL_SERVER_ERROR)?;
@@ -605,7 +633,7 @@ async fn call(State(app): State<App>, headers: HeaderMap, body: Bytes) -> Http<R
     }
 }
 
-const PROTOCOL: &str = "pasiv/1";
+const PROTOCOL: &str = "inlet/1";
 
 async fn stream(State(app): State<App>, mut req: Request) -> Http<Response> {
     let token = bearer(req.headers())?;
@@ -647,17 +675,17 @@ fn router(app: App) -> Router {
                 get(login::authorize).head(|| async { Status::METHOD_NOT_ALLOWED }),
             )
             .route("/callback", get(login::callback))
-            .route("/refresh", post(refresh));
+            .route("/session/refresh", post(refresh));
     }
     routes
         .route(
-            "/weirs",
+            "/weir",
             post(delegate)
                 .delete(revoke)
                 .layer(DefaultBodyLimit::max(LIMIT + MAX_CONFIGURATION + 16384)),
         )
-        .route("/weirs/logs", get(logs))
-        .route("/weirs/keepalive", post(keepalive))
+        .route("/weir/logs", get(logs))
+        .route("/weir/keepalive", post(keepalive))
         .route("/call", post(call))
         .route("/stream", get(stream))
         .layer(DefaultBodyLimit::max(LIMIT))

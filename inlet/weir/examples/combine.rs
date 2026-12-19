@@ -1,17 +1,18 @@
-use inlet_weir::{Bytes, Session, UpstreamResponse::Data, to_vec};
+use inlet_weir::{Bytes, Context, Denial, to_vec};
 
 // Send the same item to both upstreams and return the count reply first.
-pub async fn handle(session: &Session, input: Bytes) {
-    let count = session.open("count");
+pub async fn handle(ctx: &Context, input: Bytes) -> Result<(), Denial> {
+    let count = ctx.open("count");
     count.send(input.clone());
-    let pasiv = session.open("pasiv");
+    let pasiv = ctx.open("pasiv");
     pasiv.send(input.clone());
-    if let Data(first) = count.recv().await
-        && let Data(second) = pasiv.recv().await
+    if let Some(first) = count.recv().await?
+        && let Some(second) = pasiv.recv().await?
     {
-        let user = session.env().user.map(|u| u.sub);
-        session.respond(to_vec(&(user, input, first, second)).unwrap());
+        let user = ctx.env().user.map(|u| u.sub);
+        ctx.respond(to_vec(&(user, input, first, second)).unwrap());
     }
+    Ok(())
 }
 
 inlet_weir::export!(handle);

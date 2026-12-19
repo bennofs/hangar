@@ -1,6 +1,9 @@
 use super::*;
 use axum::Form;
-use inlet_weir::{Action, Event, UpstreamResponse, request};
+use inlet_weir::{Action, Event, UpstreamResponse};
+#[path = "../weir/examples/pasiv/mod.rs"]
+mod pasiv;
+use pasiv::request;
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::{collections::HashMap, sync::RwLock};
@@ -181,10 +184,13 @@ async fn fixture() -> Result<(Config, Arc<Provider>, tempfile::TempDir)> {
     fs::write(&key, rand::random::<[u8; 32]>())?;
     fs::set_permissions(&key, fs::Permissions::from_mode(0o600))?;
     let config = serde_json::from_value(json!({
-        "listen":"127.0.0.1:0","public_url":"https://inlet.test","pasiv":dir.path().join("pasiv.sock"),
+        "listen":"127.0.0.1:0","public_url":"https://inlet.test",
         "database":dir.path().join("inlet.db"), "key_file":key, "claims_ttl_seconds":60,
         "access_ttl_seconds":300, "refresh_ttl_seconds":3600,
-        "weirs":{"pasiv":{"weir":dir.path().join("namespace.wasm"),"session_size":65536}},"max_instances":8,
+        "weirs":{
+            "socket":{"wasm":"builtin:unixsocket","configuration":dir.path().join("pasiv.sock")},
+            "pasiv":{"wasm":dir.path().join("namespace.wasm"),"memory_size":65536,"upstreams":{"pasiv":"socket"}}
+        },"max_instances":8,
         "oidc":{"issuer":url,"weirs":["pasiv"],"client_id":"test","client_secret":"secret","scopes":["openid","offline_access"]}
     }))?;
     Ok((config, provider, dir))
@@ -321,18 +327,20 @@ fn configuration_and_secrets_are_local_cbor_values() -> Result<()> {
     let registration = RegisterWeir {
         keepalive_seconds: None,
         ttl_seconds: None,
-        secrets: secrets.clone(),
-        wasm: vec![],
-        upstreams: [("pasiv".into(), "token".into())].into(),
-        session_size: 1,
-        configuration: configuration.clone(),
+        spec: WeirSpec {
+            secrets: secrets.clone(),
+            wasm: vec![].into(),
+            upstreams: [("pasiv".into(), "token".into())].into(),
+            memory_size: 1,
+            configuration: configuration.clone(),
+        },
     };
     let decoded: RegisterWeir = serde_cbor::from_slice(&serde_cbor::to_vec(&registration)?)?;
-    assert_eq!(decoded.upstreams, registration.upstreams);
+    assert_eq!(decoded.spec.upstreams, registration.spec.upstreams);
     let env = Env {
         user: None,
-        configuration: Some(decoded.configuration),
-        secrets: Some(decoded.secrets),
+        configuration: Some(decoded.spec.configuration),
+        secrets: Some(decoded.spec.secrets),
         ..Env::default()
     };
     let guest = |env: &Env| -> Result<inlet_weir::Env> {
@@ -346,20 +354,20 @@ fn configuration_and_secrets_are_local_cbor_values() -> Result<()> {
     assert_eq!(child.configuration, Null);
     assert_eq!(child.secrets, Null);
     let omitted: RegisterWeir = serde_cbor::from_slice(&serde_cbor::to_vec(&json!({
-        "wasm": [], "upstreams": {}, "session_size": 1
+        "wasm": [], "upstreams": {}, "memory_size": 1
     }))?)?;
-    assert_eq!(omitted.secrets, Null);
+    assert_eq!(omitted.spec.secrets, Null);
     assert_eq!(omitted.ttl_seconds, None);
     assert_eq!(omitted.keepalive_seconds, None);
     assert!(
         serde_cbor::from_slice::<RegisterWeir>(&serde_cbor::to_vec(&json!({
-            "wasm": [], "upstreams": {}, "session_size": 1, "keepalive_seconds": 0
+            "wasm": [], "upstreams": {}, "memory_size": 1, "keepalive_seconds": 0
         }))?)
         .is_err()
     );
     assert!(
         serde_cbor::from_slice::<RegisterWeir>(&serde_cbor::to_vec(&json!({
-            "wasm": [], "upstreams": {}, "session_size": 1, "ttl_seconds": 0
+            "wasm": [], "upstreams": {}, "memory_size": 1, "ttl_seconds": 0
         }))?)
         .is_err()
     );
@@ -473,7 +481,9 @@ async fn oidc_weir_tokens() -> Result<()> {
         .error_for_status()?
         .json::<Value>()
         .await?;
-    let old = initial["access_token"].as_str().unwrap();
+    assert!(initial.get("access_token").is_none());
+    assert!(initial["expires_in"].as_u64().unwrap() > 0);
+    let old = initial["token"].as_str().unwrap();
     assert!(app.authenticate(old).await.is_ok());
     stop.send(()).unwrap();
     server.await??;
@@ -483,9 +493,9 @@ async fn oidc_weir_tokens() -> Result<()> {
     let http = TcpListener::bind(url.trim_start_matches("http://")).await?;
     config.oidc.as_mut().unwrap().weirs = ["personal".into(), "team".into()].into();
     config.weirs = serde_json::from_value(json!({
-        "personal": {"weir":path,"session_size":65536},
-        "team": {"weir":path,"session_size":131072},
-        "private": {"weir":path,"session_size":65536}
+        "personal": {"wasm":path,"memory_size":65536},
+        "team": {"wasm":path,"memory_size":131072},
+        "private": {"wasm":path,"memory_size":65536}
     }))?;
     let app = Server::open(config.clone()).await?;
     let routes = router(app.clone());
@@ -517,7 +527,7 @@ async fn oidc_weir_tokens() -> Result<()> {
             .await?;
         assert!(issued.get("refresh_token").is_none());
         assert!((1..=300).contains(&issued["expires_in"].as_u64().unwrap()));
-        let token = issued["access_token"].as_str().unwrap().to_owned();
+        let token = issued["token"].as_str().unwrap().to_owned();
         assert_eq!(
             identity(&token).await?.json::<Value>().await?,
             json!({"sub":"alice","weir":weir})
@@ -577,7 +587,7 @@ async fn delegation() -> Result<()> {
     let (mut config, provider, _dir) = fixture().await?;
     let http = TcpListener::bind("127.0.0.1:0").await?;
     config.public_url = format!("http://{}", http.local_addr()?);
-    fs::write(&config.weirs["pasiv"].weir, example("namespace")?)?;
+    fs::write(&config.weirs["pasiv"].spec.wasm, example("namespace")?)?;
     let app = Server::open(config).await?;
     let url = start(http, router(app.clone())).await;
     let login = app
@@ -685,7 +695,7 @@ async fn delegation() -> Result<()> {
     assert!(app.authenticate(refresh_token).await.is_err());
     let renewed = app
         .client
-        .post(format!("{url}/refresh"))
+        .post(format!("{url}/session/refresh"))
         .bearer_auth(refresh_token)
         .send()
         .await?
@@ -725,18 +735,20 @@ async fn delegation() -> Result<()> {
             .status(),
         Status::UNAUTHORIZED
     );
-    let register = |name: &str, upstreams: BTreeMap<String, String>, session_size| {
+    let register = |name: &str, upstreams: BTreeMap<String, String>, memory_size| {
         app.client
-            .post(format!("{url}/weirs"))
+            .post(format!("{url}/weir"))
             .body(
                 serde_cbor::to_vec(&RegisterWeir {
                     keepalive_seconds: None,
                     ttl_seconds: None,
-                    wasm: example(name).unwrap(),
-                    configuration: inlet_weir::Value::Null,
-                    secrets: inlet_weir::Value::Null,
-                    upstreams,
-                    session_size,
+                    spec: WeirSpec {
+                        wasm: example(name).unwrap().into(),
+                        configuration: inlet_weir::Value::Null,
+                        secrets: inlet_weir::Value::Null,
+                        upstreams,
+                        memory_size,
+                    },
                 })
                 .unwrap(),
             )
@@ -745,15 +757,17 @@ async fn delegation() -> Result<()> {
     let oversized = RegisterWeir {
         keepalive_seconds: None,
         ttl_seconds: None,
-        wasm: vec![],
-        configuration: inlet_weir::Value::Bytes(vec![0; MAX_CONFIGURATION / 2]),
-        secrets: inlet_weir::Value::Bytes(vec![0; MAX_CONFIGURATION / 2]),
-        upstreams: pasiv_upstream(&root),
-        session_size: 1,
+        spec: WeirSpec {
+            wasm: vec![].into(),
+            configuration: inlet_weir::Value::Bytes(vec![0; MAX_CONFIGURATION / 2]),
+            secrets: inlet_weir::Value::Bytes(vec![0; MAX_CONFIGURATION / 2]),
+            upstreams: pasiv_upstream(&root),
+            memory_size: 1,
+        },
     };
     assert_eq!(
         app.client
-            .post(format!("{url}/weirs"))
+            .post(format!("{url}/weir"))
             .body(serde_cbor::to_vec(&oversized)?)
             .send()
             .await?
@@ -801,7 +815,7 @@ async fn delegation() -> Result<()> {
         register(
             "proxy",
             pasiv_upstream(&root),
-            policy::MAX_SESSION as u32 + 1
+            policy::MAX_MEMORY as u32 + 1
         )
         .await?
         .status(),
@@ -869,7 +883,7 @@ async fn delegation() -> Result<()> {
         assert_eq!(response.text().await?, message);
     }
 
-    let listener = UnixListener::bind(&app.config.pasiv)?;
+    let listener = UnixListener::bind(_dir.path().join("pasiv.sock"))?;
     let server = tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await?;
         let expected = request("user-alice", "metrics");
@@ -965,7 +979,7 @@ async fn delegation() -> Result<()> {
     );
     assert_eq!(
         app.client
-            .post(format!("{url}/refresh"))
+            .post(format!("{url}/session/refresh"))
             .bearer_auth(renewed["refresh_token"].as_str().unwrap())
             .send()
             .await?
@@ -994,7 +1008,7 @@ async fn delegation() -> Result<()> {
     let access = app.authenticate(&count).await.unwrap();
     assert_eq!(
         app.client
-            .delete(format!("{url}/weirs"))
+            .delete(format!("{url}/weir"))
             .bearer_auth(&count)
             .send()
             .await?
@@ -1139,7 +1153,7 @@ async fn grow_one_byte_session_to_maximum() -> Result<()> {
 #[ignore = "requires KVM and release wasm examples"]
 async fn persisted_delegation() -> Result<()> {
     let (config, provider, _dir) = fixture().await?;
-    fs::write(&config.weirs["pasiv"].weir, example("namespace")?)?;
+    fs::write(&config.weirs["pasiv"].spec.wasm, example("namespace")?)?;
 
     let app = Server::open(config.clone()).await?;
     let login = |app: App| async move {
@@ -1263,7 +1277,7 @@ async fn persisted_delegation() -> Result<()> {
     let db = rusqlite::Connection::open(&config.database)?;
     assert_eq!(
         db.query_row(
-            "SELECT count(*),max(session_size) FROM modules WHERE wasm=?",
+            "SELECT count(*),max(memory_size) FROM modules WHERE wasm=?",
             [example("count")?],
             |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
         )?,
@@ -1306,7 +1320,10 @@ async fn persisted_delegation() -> Result<()> {
     assert_eq!(provider.refreshes.load(Ordering::SeqCst), 1);
     assert_eq!(claims(&access.instance.env)?["groups"], json!(["new"]));
     assert_eq!(access.instance.upstreams["count"].upstreams.len(), 1);
-    assert!(access.instance.upstreams["pasiv"].upstreams.is_empty());
+    assert!(matches!(
+        &*access.instance.upstreams["pasiv"].upstreams["pasiv"].runtime,
+        policy::Runtime::UnixSocket(_)
+    ));
     assert_eq!(access.instance.env.secrets, None);
     let parent = &access.instance.upstreams["count"];
     assert_eq!(parent.env.secrets, Some(Text("first-secret".into())));
@@ -1385,18 +1402,20 @@ async fn issue(
     upstreams: BTreeMap<String, String>,
     configuration: inlet_weir::Value,
     secrets: inlet_weir::Value,
-    session_size: u32,
+    memory_size: u32,
 ) -> Result<String> {
     register_weir(
         app,
         RegisterWeir {
             keepalive_seconds: None,
             ttl_seconds: None,
-            wasm: example(name)?,
-            configuration,
-            secrets,
-            upstreams,
-            session_size,
+            spec: WeirSpec {
+                wasm: example(name)?.into(),
+                configuration,
+                secrets,
+                upstreams,
+                memory_size,
+            },
         },
     )
     .await
@@ -1442,18 +1461,20 @@ async fn delegation_keepalive() -> Result<()> {
     let url = start(TcpListener::bind("127.0.0.1:0").await?, router(app.clone())).await;
     let ping = |token: &str| {
         app.client
-            .post(format!("{url}/weirs/keepalive"))
+            .post(format!("{url}/weir/keepalive"))
             .bearer_auth(token)
             .send()
     };
     let registration = |ttl_seconds, keepalive_seconds| RegisterWeir {
-        wasm: example("proxy").unwrap(),
-        configuration: Null,
-        secrets: Null,
-        upstreams: pasiv_upstream(&root),
-        session_size: 65536,
         ttl_seconds,
         keepalive_seconds,
+        spec: WeirSpec {
+            wasm: example("proxy").unwrap().into(),
+            configuration: Null,
+            secrets: Null,
+            upstreams: pasiv_upstream(&root),
+            memory_size: 65536,
+        },
     };
     assert_eq!(ping(&root).await?.status(), Status::UNAUTHORIZED);
     let parent = register_weir(&app, registration(None, NonZeroU32::new(2))).await?;
@@ -1487,13 +1508,15 @@ async fn delegation_expiry() -> Result<()> {
     let app = Server::open(config.clone()).await?;
     let root = scoped(&app, "static_client", connect::NAME).await?;
     let registration = |seconds| RegisterWeir {
-        wasm: example("proxy").unwrap(),
-        configuration: Null,
-        secrets: Null,
-        upstreams: pasiv_upstream(&root),
-        session_size: 65536,
         keepalive_seconds: None,
         ttl_seconds: std::num::NonZeroU32::new(seconds),
+        spec: WeirSpec {
+            wasm: example("proxy").unwrap().into(),
+            configuration: Null,
+            secrets: Null,
+            upstreams: pasiv_upstream(&root),
+            memory_size: 65536,
+        },
     };
     let later = register_weir(&app, registration(3600)).await?;
     let parent = register_weir(&app, registration(1)).await?;
@@ -1515,7 +1538,15 @@ async fn delegation_expiry() -> Result<()> {
     assert!(app.authenticate(&parent).await.is_err());
     assert!(app.authenticate(&child).await.is_err());
     assert!(app.authenticate(&later).await.is_ok());
+    // The timer may still hold the database lock after committing the deletion.
+    let store = Arc::downgrade(&app.store);
     drop(app);
+    timeout(Duration::from_secs(3), async {
+        while store.upgrade().is_some() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
     // Simulate the remaining deadline passing while Inlet is offline.
     db.execute("UPDATE weirs SET expires_ms=0", [])?;
     let app = Server::open(config).await?;
@@ -1577,17 +1608,17 @@ async fn static_tokens() -> Result<()> {
     fs::write(&weir, example("count")?)?;
     let entry = |name: &str| {
         json!({
-            "weir":weir, "session_size":65536, "configuration":name, "secrets":{"key":name}
+            "upstreams":{"pasiv":"socket"}, "wasm":weir, "memory_size":65536, "configuration":name, "secrets":{"key":name}
         })
     };
     let key = dir.path().join("key");
     fs::write(&key, rand::random::<[u8; 32]>())?;
     fs::set_permissions(&key, fs::Permissions::from_mode(0o600))?;
     let mut config: Config = serde_json::from_value(json!({
-        "listen":"127.0.0.1:0","pasiv":pasiv,"key_file":key,
+        "listen":"127.0.0.1:0","key_file":key,
         "database":dir.path().join("grants.sqlite"),"max_instances":8,
         "access_ttl_seconds":300,
-        "weirs":{"red":entry("red"),"blue":entry("blue")},
+        "weirs":{"red":entry("red"),"blue":entry("blue"),"socket":{"wasm":"builtin:unixsocket","configuration":pasiv}},
         "static_tokens":{
             "both":{"token_sha256":base64::engine::general_purpose::STANDARD.encode(digest("static_red")), "weirs":["red","blue"]},
             "reader":{"token_sha256":base64::engine::general_purpose::STANDARD.encode(digest("static_blue")), "weirs":["blue"]}
@@ -1631,7 +1662,7 @@ async fn static_tokens() -> Result<()> {
     assert!(app.authenticate(&blue_token).await.is_ok());
     drop(app);
 
-    config.weirs.get_mut("red").unwrap().configuration = Some(Text("restored".into()));
+    config.weirs.get_mut("red").unwrap().spec.configuration = Text("restored".into());
     let app = Server::open(config).await?;
     assert!(app.authenticate(&child).await.is_ok());
     assert!(app.authenticate(&red_token).await.is_err());
@@ -1673,7 +1704,7 @@ async fn static_tokens() -> Result<()> {
         .json::<Value>()
         .await?;
     assert_eq!(response["expires_in"], 300);
-    let scoped_blue = response["access_token"].as_str().unwrap();
+    let scoped_blue = response["token"].as_str().unwrap();
     assert_eq!(
         identity(scoped_blue).await?.json::<Value>().await?,
         json!({"sub":"reader","weir":"blue"})
@@ -1714,26 +1745,80 @@ async fn static_tokens() -> Result<()> {
 }
 
 #[tokio::test]
+async fn unix_socket_requires_operator_binding_and_valid_cbor() -> Result<()> {
+    let (mut config, dir) = expiry_fixture().await?;
+    let path = dir.path().join("service.sock");
+    config.static_tokens.get_mut("net").unwrap().weirs = ["service".into()].into();
+    for invalid in [json!(null), json!(""), json!({"path":path})] {
+        config.weirs = serde_json::from_value(json!({
+            "service":{"wasm":"builtin:unixsocket","configuration":invalid}
+        }))?;
+        assert!(Server::open(config.clone()).await.is_err());
+    }
+    config.weirs = serde_json::from_value(json!({
+        "service":{"wasm":"builtin:unixsocket","configuration":path}
+    }))?;
+    let listener = UnixListener::bind(&path)?;
+    let app = Server::open(config).await?;
+    let token = scoped(&app, "static_client", "service").await?;
+    let node = app.authenticate(&token).await.unwrap().instance;
+    let call = |input| transport::single(app.clone(), node.clone(), digest(&token), input);
+    assert!(call(vec![0xff]).await.is_err());
+    for bytes in [vec![0x82, 1, 2], vec![0x82, 1]] {
+        let reply = async {
+            let (mut stream, _) = listener.accept().await?;
+            assert_eq!(stream.read_u8().await?, 1);
+            stream.write_all(&bytes).await?;
+            anyhow::Ok(())
+        };
+        let (response, sent) = timeout(Duration::from_secs(3), async {
+            tokio::join!(call(vec![1]), reply)
+        })
+        .await?;
+        sent?;
+        if bytes.len() == 3 {
+            assert_eq!(response?, UpstreamResponse::Data(bytes));
+        } else {
+            assert!(response.is_err());
+        }
+    }
+    // A delegate cannot use the operator's module selector as Wasm.
+    let body = serde_cbor::to_vec(&json!({
+        "wasm":"builtin:unixsocket","configuration":path,
+        "upstreams":{"service":token},"memory_size":65536
+    }))?;
+    assert!(matches!(
+        delegate(State(app), body.into()).await,
+        Err(Status::BAD_REQUEST)
+    ));
+    Ok(())
+}
+
+#[tokio::test]
 async fn connect_config() -> Result<()> {
     let (mut config, _, _dir) = fixture().await?;
     config.oidc = None;
     let mut a = config.weirs.remove("pasiv").unwrap();
-    a.upstreams.insert("net".into(), "missing".into());
+    config.weirs.clear();
+    a.spec.upstreams.clear();
+    a.spec.upstreams.insert("net".into(), "missing".into());
     config.weirs.insert("A".into(), a.clone());
     assert!(root_order(&config).is_err());
     config
         .weirs
         .get_mut("A")
         .unwrap()
+        .spec
         .upstreams
         .insert("net".into(), "B".into());
-    a.upstreams.insert("net".into(), "A".into());
+    a.spec.upstreams.insert("net".into(), "A".into());
     config.weirs.insert("B".into(), a.clone());
     assert!(root_order(&config).is_err());
     config
         .weirs
         .get_mut("B")
         .unwrap()
+        .spec
         .upstreams
         .insert("net".into(), connect::NAME.into());
     assert_eq!(root_order(&config)?, ["B", "A"]);
@@ -1765,10 +1850,11 @@ async fn connect_config() -> Result<()> {
         .get(format!("{url}/stream"))
         .bearer_auth(token)
         .header(header::CONNECTION, "upgrade")
-        .header(header::UPGRADE, PROTOCOL)
+        .header(header::UPGRADE, "inlet/1")
         .send()
         .await?;
     assert_eq!(response.status(), Status::SWITCHING_PROTOCOLS);
+    assert_eq!(response.headers()[header::UPGRADE], "inlet/1");
     let mut stream = response.upgrade().await?;
     let ip = std::net::IpAddr::from([127, 0, 0, 1]);
     for (command, event) in [
@@ -1820,10 +1906,11 @@ async fn connect_graph() -> Result<()> {
     fs::write(&guest, example("connect")?)?;
     fs::write(&proxy, example("proxy")?)?;
     config.weirs = serde_json::from_value(json!({
-        "entry":{"weir":proxy,"session_size":65536,"upstreams":{"pasiv":"service"}},
-        "service":{"weir":guest,"session_size":65536,"configuration":echo.local_addr()?.port(),
+        "entry":{"wasm":proxy,"memory_size":65536,"upstreams":{"pasiv":"service"}},
+        "service":{"wasm":guest,"memory_size":65536,"configuration":echo.local_addr()?.port(),
             "upstreams":{"network":"builtin:connect"}},
-        "unbound":{"weir":guest,"session_size":65536,"configuration":echo.local_addr()?.port()}
+        "socket":{"wasm":"builtin:unixsocket","configuration":dir.path().join("pasiv.sock")},
+        "unbound":{"wasm":proxy,"memory_size":65536}
     }))?;
     config.static_tokens.insert(
         "client".into(),
@@ -1868,6 +1955,7 @@ async fn connect_graph() -> Result<()> {
             .body(vec![0])
             .send()
     };
+    // Even the example's "pasiv" alias must be explicitly bound.
     assert_eq!(call(unbound).await?.status(), Status::FORBIDDEN);
     let server = tokio::spawn(async move {
         let (mut stream, _) = echo.accept().await?;
@@ -1894,7 +1982,7 @@ async fn connect_ssh_guest() -> Result<()> {
     let guest = dir.path().join("ssh.wasm");
     fs::write(&guest, example("ssh")?)?;
     config.weirs = serde_json::from_value(json!({
-        "ssh":{"weir":guest,"session_size":65536,
+        "ssh":{"wasm":guest,"memory_size":65536,
             "configuration":[listener.local_addr()?.port(),key.public_blob()],
             "upstreams":{"network":"builtin:connect"}}
     }))?;
@@ -1955,26 +2043,33 @@ async fn state_is_durable_and_versioned_per_root() -> Result<()> {
             &env.encode(&env.shared.current.read().unwrap())?,
         )?)
     };
-    assert_eq!(snapshot(&root)?.state, Null);
-    assert_eq!(store.update_state(&root, 0, Integer(7))?, (Success, 1));
-    assert_eq!(store.update_state(&root, 1, Null)?, (Success, 2));
-    assert_eq!(store.update_state(&root, 0, Integer(8))?, (Conflict, 2));
-    assert_eq!(snapshot(&root)?.state, Null);
+    assert_eq!(snapshot(&root)?.state.value, Null);
+    assert_eq!(store.update_state(&root, 0, Integer(7))?, Success);
+    assert_eq!(store.update_state(&root, 1, Null)?, Success);
+    assert_eq!(store.update_state(&root, 0, Integer(8))?, Conflict);
+    assert_eq!(snapshot(&root)?.state.value, Null);
     assert!(
         store
             .update_state(&root, 2, Bytes(vec![0; inlet_weir::MAX_ENV]))
             .is_err()
     );
     let value = Text("private state".into());
-    assert_eq!(store.update_state(&root, 2, value.clone())?, (Success, 3));
-    assert_eq!(snapshot(&other)?.state_revision, 0);
+    assert_eq!(store.update_state(&root, 2, value.clone())?, Success);
+    assert_eq!(snapshot(&other)?.state.revision, 0);
     drop(store);
+    rusqlite::Connection::open(&config.database)?
+        .execute_batch("ALTER TABLE modules RENAME COLUMN memory_size TO session_size")?;
     let store = Store::open(&config)?;
+    assert!(rusqlite::Connection::open(&config.database)?.column_exists(
+        None,
+        "modules",
+        "memory_size"
+    )?);
     let restored = snapshot(&Env {
         shared: store.root_state("a")?,
         ..Env::default()
     })?;
-    assert_eq!((restored.state_revision, restored.state), (3, value));
+    assert_eq!((restored.state.revision, restored.state.value), (3, value));
     Ok(())
 }
 
@@ -2002,7 +2097,7 @@ async fn state_conflicts_across_session_awaits() -> Result<()> {
     }
 
     let (mut config, _, _dir) = fixture().await?;
-    fs::write(&config.weirs["pasiv"].weir, example("state")?)?;
+    fs::write(&config.weirs["pasiv"].spec.wasm, example("state")?)?;
     config.static_tokens.insert(
         "reader".into(),
         StaticToken {
@@ -2056,7 +2151,7 @@ async fn private_weir_logs() -> Result<()> {
     use inlet_weir::Value::Null;
     let (mut config, _, _dir) = fixture().await?;
     let spec = config.weirs.get_mut("pasiv").unwrap();
-    fs::write(&spec.weir, example("log")?)?;
+    fs::write(&spec.spec.wasm, example("log")?)?;
     spec.log_token_sha256 =
         Some(base64::engine::general_purpose::STANDARD.encode(digest("log_root")));
     config.static_tokens.insert(
@@ -2091,17 +2186,19 @@ async fn private_weir_logs() -> Result<()> {
     let static_root = scoped(&app, "static_reader", "pasiv").await?;
     let url = start(TcpListener::bind("127.0.0.1:0").await?, router(app.clone())).await;
     let registration = RegisterWeir {
-        wasm: example("log")?,
-        upstreams: pasiv_upstream(&root),
-        session_size: 65536,
-        configuration: Null,
-        secrets: Null,
         keepalive_seconds: None,
         ttl_seconds: None,
+        spec: WeirSpec {
+            wasm: example("log")?.into(),
+            upstreams: pasiv_upstream(&root),
+            memory_size: 65536,
+            configuration: Null,
+            secrets: Null,
+        },
     };
     let issued = app
         .client
-        .post(format!("{url}/weirs"))
+        .post(format!("{url}/weir"))
         .body(serde_cbor::to_vec(&registration)?)
         .send()
         .await?
@@ -2113,7 +2210,7 @@ async fn private_weir_logs() -> Result<()> {
     let leaf = issue(&app, "proxy", pasiv_upstream(grant), Null, Null, 65536).await?;
     let read = |token: &str, after: u64| {
         app.client
-            .get(format!("{url}/weirs/logs?after={after}"))
+            .get(format!("{url}/weir/logs?after={after}"))
             .bearer_auth(token)
             .send()
     };

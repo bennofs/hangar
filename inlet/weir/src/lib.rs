@@ -1,4 +1,4 @@
-//! One async task per client connection. Only session memory survives a poll.
+//! One async task per client connection. Only connection memory survives a poll.
 pub mod connect;
 use serde::{Deserialize, Serialize};
 pub use serde_cbor::{Value, from_slice, to_vec};
@@ -10,7 +10,7 @@ use std::{
     task::Poll,
 };
 
-pub const MAX_SESSION: usize = 64 << 20;
+pub const MAX_MEMORY: usize = 64 << 20;
 pub const MAX_ENV: usize = 1 << 20;
 // Include CBOR framing for a 4 MiB payload.
 pub const MAX_EVENT: usize = (4 << 20) + 128;
@@ -20,19 +20,27 @@ pub type Bytes = Vec<u8>;
 pub type RequestId = u32;
 pub type Upstream = String;
 
-#[derive(Serialize, Deserialize)]
-pub struct RegisterWeir {
-    #[serde(with = "serde_bytes")]
-    pub wasm: Bytes,
+/// Configured weirs name a module and upstreams. Delegations supply bytes and tokens.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WeirSpec<W, U, M = u32> {
+    pub wasm: W,
     /// CBOR value supplied to this registration on every invocation.
     #[serde(default = "null")]
     pub configuration: Value,
     /// Private CBOR value for this registration, encrypted at rest by Inlet.
     #[serde(default = "null")]
     pub secrets: Value,
-    /// Upstream names used by Session::open and their bearer tokens.
-    pub upstreams: BTreeMap<Upstream, String>,
-    pub session_size: u32,
+    /// Local aliases used by Context::open.
+    #[serde(default)]
+    pub upstreams: BTreeMap<Upstream, U>,
+    pub memory_size: M,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct RegisterWeir {
+    #[serde(flatten)]
+    pub spec: WeirSpec<serde_bytes::ByteBuf, String>,
     /// Optional lifetime from registration. A delegated upstream can expire sooner.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ttl_seconds: Option<std::num::NonZeroU32>,
@@ -58,17 +66,62 @@ fn null() -> Value {
 #[non_exhaustive]
 pub struct Env {
     pub user: Option<User>,
-    /// Latest committed value for this registration, initially null.
-    #[serde(default = "null")]
-    pub state: Value,
-    /// Advances on every successful update, even if the value is unchanged.
     #[serde(default)]
-    pub state_revision: u64,
+    pub state: State,
     #[serde(default = "null")]
     pub configuration: Value,
     /// Private CBOR value for this registration, encrypted at rest by Inlet.
     #[serde(default = "null")]
     pub secrets: Value,
+}
+
+/// Latest committed snapshot. Every successful write advances the revision.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct State {
+    #[serde(alias = "state_revision")]
+    pub revision: u64,
+    #[serde(alias = "state")]
+    pub value: Value,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            revision: 0,
+            value: Value::Null,
+        }
+    }
+}
+
+/// Public error returned by a handler. Use HTTP 400–599 and at most 4096 UTF-8 bytes.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Denial {
+    pub code: u16,
+    pub message: String,
+}
+
+impl Denial {
+    pub fn new(code: u16, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum UpstreamError {
+    Denied(Denial),
+    Internal,
+}
+
+impl From<UpstreamError> for Denial {
+    fn from(error: UpstreamError) -> Self {
+        match error {
+            UpstreamError::Denied(denial) => denial,
+            UpstreamError::Internal => Self::new(502, "upstream error"),
+        }
+    }
 }
 
 impl std::fmt::Debug for Env {
@@ -84,8 +137,7 @@ impl Default for Env {
     fn default() -> Self {
         Self {
             user: None,
-            state: Value::Null,
-            state_revision: 0,
+            state: State::default(),
             configuration: Value::Null,
             secrets: Value::Null,
         }
@@ -127,7 +179,10 @@ pub enum UpdateResult {
 #[derive(Serialize, Deserialize, Debug, PartialEq)]
 pub enum Action {
     Log(Value),
-    Update(Value),
+    Update {
+        revision: u64,
+        value: Value,
+    },
     Request {
         upstream: Upstream,
         id: RequestId,
@@ -166,7 +221,7 @@ impl<T> Inbox<T> {
 }
 
 #[derive(Default)]
-pub struct Session {
+pub struct Context {
     env: RefCell<Env>,
     next_id: Cell<RequestId>,
     requests: Inbox<Bytes>,
@@ -175,7 +230,7 @@ pub struct Session {
     actions: RefCell<Vec<Action>>,
 }
 
-impl Session {
+impl Context {
     /// An owned copy of this invocation's environment. Read again after an
     /// await for updates. Editing the copy cannot change the host's claims.
     pub fn env(&self) -> Env {
@@ -192,7 +247,7 @@ impl Session {
             .insert(id, Rc::downgrade(&responses));
         Connection {
             responses,
-            session: self,
+            ctx: self,
             upstream: upstream.to_owned(),
             id,
         }
@@ -206,15 +261,6 @@ impl Session {
 
     pub fn respond(&self, data: Bytes) {
         self.actions.borrow_mut().push(Action::Respond(data));
-    }
-
-    /// End the operation with a public HTTP error (400–599, at most 4096 UTF-8 bytes).
-    /// Return from the handler after calling this. The host ignores later actions.
-    pub fn deny(&self, code: u16, message: impl Into<String>) {
-        self.actions.borrow_mut().push(Action::Deny {
-            code,
-            message: message.into(),
-        });
     }
 
     #[cfg(any(target_arch = "wasm32", test))]
@@ -235,17 +281,19 @@ impl Session {
         }
     }
 
-    /// Replace the shared state if unchanged since session start or the last
-    /// update result. On conflict, recompute from env() before retrying.
+    /// Replace the shared state at the supplied revision.
+    /// On conflict, recompute from env() before retrying.
     /// Only one update may be outstanding, even if its future is dropped.
-    pub async fn update(&self, state: Value) -> UpdateResult {
+    pub async fn update(&self, revision: u64, value: Value) -> UpdateResult {
         let reply = Rc::new(Inbox::default());
         assert!(
             self.update_reply.borrow().is_none(),
             "update already pending"
         );
         self.update_reply.replace(Some(Rc::downgrade(&reply)));
-        self.actions.borrow_mut().push(Action::Update(state));
+        self.actions
+            .borrow_mut()
+            .push(Action::Update { revision, value });
         reply.recv().await
     }
 
@@ -255,17 +303,17 @@ impl Session {
     }
 }
 
-/// A handle to one upstream stream within a client session.
+/// A handle to one upstream stream within a client connection.
 pub struct Connection<'a> {
     responses: Rc<Inbox<UpstreamResponse>>,
-    session: &'a Session,
+    ctx: &'a Context,
     upstream: Upstream,
     id: RequestId,
 }
 
 impl Connection<'_> {
     pub fn send(&self, data: Bytes) {
-        self.session.actions.borrow_mut().push(Action::Request {
+        self.ctx.actions.borrow_mut().push(Action::Request {
             upstream: self.upstream.clone(),
             id: self.id,
             data,
@@ -273,24 +321,22 @@ impl Connection<'_> {
     }
 
     /// Wait for the next item on this stream.
-    pub async fn recv(&self) -> UpstreamResponse {
-        self.responses.recv().await
+    pub async fn recv(&self) -> Result<Option<Bytes>, UpstreamError> {
+        match self.responses.recv().await {
+            UpstreamResponse::Data(bytes) => Ok(Some(bytes)),
+            UpstreamResponse::End => Ok(None),
+            UpstreamResponse::Error => Err(UpstreamError::Internal),
+            UpstreamResponse::Denied { code, message } => {
+                Err(UpstreamError::Denied(Denial::new(code, message)))
+            }
+        }
     }
 }
 
 impl Drop for Connection<'_> {
     fn drop(&mut self) {
-        self.session.connections.borrow_mut().remove(&self.id);
+        self.ctx.connections.borrow_mut().remove(&self.id);
     }
-}
-
-pub fn request(namespace: &str, op: &str) -> Bytes {
-    to_vec(&std::collections::BTreeMap::from([
-        ("namespace", Value::Text(namespace.into())),
-        ("version", Value::Integer(1)),
-        ("op", Value::Text(op.into())),
-    ]))
-    .unwrap()
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -330,76 +376,117 @@ mod tests {
 
     #[test]
     fn connections_on_one_upstream_route_independently() {
-        use std::task::{Context, Waker};
+        use std::task::Waker;
 
-        let session = Session::default();
-        let a = session.open("pasiv");
-        let b = session.open("pasiv");
+        let ctx = Context::default();
+        let a = ctx.open("service");
+        let b = ctx.open("service");
         assert_ne!(a.id, b.id);
-        assert!(session.actions.borrow().is_empty());
+        assert!(ctx.actions.borrow().is_empty());
         for (connection, byte) in [(&a, 1), (&b, 2), (&a, 3)] {
             connection.send(vec![byte]);
             assert_eq!(
-                session.actions.take(),
+                ctx.actions.take(),
                 [Action::Request {
-                    upstream: "pasiv".into(),
+                    upstream: "service".into(),
                     id: connection.id,
                     data: vec![byte],
                 }]
             );
         }
 
-        session.dispatch(Event::Response {
+        ctx.dispatch(Event::Response {
             id: b.id,
             result: UpstreamResponse::Data(vec![4]),
         });
-        session.dispatch(Event::Request(vec![5]));
-        session.dispatch(Event::Response {
+        ctx.dispatch(Event::Request(vec![5]));
+        ctx.dispatch(Event::Response {
             id: b.id,
             result: UpstreamResponse::End,
         });
-        let mut cx = Context::from_waker(Waker::noop());
+        let mut cx = std::task::Context::from_waker(Waker::noop());
         let mut reply = std::pin::pin!(a.recv());
         assert!(reply.as_mut().poll(&mut cx).is_pending());
-        session.dispatch(Event::Response {
+        ctx.dispatch(Event::Response {
             id: a.id,
             result: UpstreamResponse::End,
         });
+        assert_eq!(reply.as_mut().poll(&mut cx), Poll::Ready(Ok(None)));
         assert_eq!(
-            reply.as_mut().poll(&mut cx),
-            Poll::Ready(UpstreamResponse::End)
+            std::pin::pin!(b.recv()).poll(&mut cx),
+            Poll::Ready(Ok(Some(vec![4])))
         );
         assert_eq!(
             std::pin::pin!(b.recv()).poll(&mut cx),
-            Poll::Ready(UpstreamResponse::Data(vec![4]))
+            Poll::Ready(Ok(None))
         );
         assert_eq!(
-            std::pin::pin!(b.recv()).poll(&mut cx),
-            Poll::Ready(UpstreamResponse::End)
-        );
-        assert_eq!(
-            std::pin::pin!(session.recv()).poll(&mut cx),
+            std::pin::pin!(ctx.recv()).poll(&mut cx),
             Poll::Ready(vec![5])
         );
     }
 
     #[test]
+    fn upstream_errors_preserve_only_public_details() {
+        let ctx = Context::default();
+        for (result, expected) in [
+            (
+                UpstreamResponse::Denied {
+                    code: 429,
+                    message: "slow down".into(),
+                },
+                Denial::new(429, "slow down"),
+            ),
+            (UpstreamResponse::Error, Denial::new(502, "upstream error")),
+        ] {
+            let stream = ctx.open("service");
+            ctx.dispatch(Event::Response {
+                id: stream.id,
+                result,
+            });
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            let Poll::Ready(Err(error)) = std::pin::pin!(stream.recv()).poll(&mut cx) else {
+                panic!("expected terminal error")
+            };
+            assert_eq!(Denial::from(error), expected);
+        }
+    }
+
+    #[test]
+    fn update_uses_the_callers_revision() {
+        let ctx = Context::default();
+        ctx.env.borrow_mut().state.revision = 8;
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        let mut update = std::pin::pin!(ctx.update(3, Value::Null));
+        assert!(update.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(
+            ctx.actions.take(),
+            [Action::Update {
+                revision: 3,
+                value: Value::Null
+            }]
+        );
+        ctx.dispatch(Event::Updated(UpdateResult::Conflict));
+        assert_eq!(update.poll(&mut cx), Poll::Ready(UpdateResult::Conflict));
+    }
+
+    #[test]
     fn dropping_connection_releases_buffer_and_ignores_late_replies() {
-        let session = Session::default();
-        let connection = session.open("pasiv");
+        let ctx = Context::default();
+        let connection = ctx.open("service");
         let id = connection.id;
         let inbox = Rc::downgrade(&connection.responses);
-        session.dispatch(Event::Response {
+        ctx.dispatch(Event::Response {
             id,
             result: UpstreamResponse::Data(vec![1]),
         });
         drop(connection);
         assert!(inbox.upgrade().is_none());
-        session.dispatch(Event::Response {
+        ctx.dispatch(Event::Response {
             id,
             result: UpstreamResponse::End,
         });
-        assert!(session.connections.borrow().is_empty());
+        assert!(ctx.connections.borrow().is_empty());
     }
 
     #[test]

@@ -1,7 +1,7 @@
 use anyhow::{Result, ensure};
 use hyperlight_wasm::{LoadedWasmSandbox, SandboxBuilder, Snapshot};
 use inlet_weir::{Action, Event, MAX_ACTIONS, MAX_ENV, MAX_EVENT};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::{
     collections::BTreeMap,
     sync::{
@@ -16,7 +16,7 @@ pub const LIMIT: usize = 4 << 20;
 pub type Module = Arc<Vec<u8>>;
 
 pub use crate::compiler::compile;
-pub use inlet_weir::MAX_SESSION;
+pub use inlet_weir::MAX_MEMORY;
 
 pub struct User {
     pub sub: String,
@@ -66,11 +66,7 @@ impl Serialize for User {
     }
 }
 
-#[derive(Default, Serialize, Deserialize)]
-pub struct StateSnapshot {
-    pub state: Option<serde_cbor::Value>,
-    pub state_revision: u64,
-}
+pub use inlet_weir::State as StateSnapshot;
 
 #[derive(Default)]
 pub struct WeirState {
@@ -93,12 +89,11 @@ impl Env {
         struct Invocation<'a> {
             #[serde(flatten)]
             env: &'a Env,
-            #[serde(flatten)]
-            snapshot: &'a StateSnapshot,
+            state: &'a StateSnapshot,
         }
         let bytes = serde_cbor::to_vec(&Invocation {
             env: self,
-            snapshot,
+            state: snapshot,
         })?;
         ensure!(bytes.len() <= MAX_ENV, "weir environment too large");
         Ok(bytes)
@@ -126,6 +121,7 @@ struct Sandbox {
 
 pub enum Runtime {
     Connect,
+    UnixSocket(std::path::PathBuf),
     Wasm(WasmRuntime),
 }
 
@@ -146,7 +142,6 @@ pub struct Instance {
 pub struct Connection {
     runtime: Arc<Runtime>,
     state: Vec<u8>,
-    pub expected_revision: Option<u64>,
 }
 
 fn timed<T>(
@@ -165,10 +160,10 @@ fn timed<T>(
 
 impl Runtime {
     pub async fn new(module: Module, size: usize) -> Result<Arc<Self>> {
-        ensure!(size <= MAX_SESSION);
+        ensure!(size <= MAX_MEMORY);
         let sandbox = spawn_blocking(move || {
             // Allow a full session plus framed CBOR and transport overhead in either direction.
-            let pages = (MAX_SESSION + (6 << 20)) / 4096;
+            let pages = (MAX_MEMORY + (6 << 20)) / 4096;
             let mut guest = SandboxBuilder::new()
                 .with_h2g_buffer_size(256 << 10)
                 .with_h2g_queue_size(512)
@@ -197,12 +192,12 @@ impl Runtime {
     pub fn size(&self) -> usize {
         match self {
             Self::Wasm(wasm) => wasm.size.load(Ordering::Relaxed),
-            Self::Connect => 0,
+            Self::Connect | Self::UnixSocket(_) => 0,
         }
     }
 
     pub fn grow(&self, size: usize) {
-        assert!(size <= MAX_SESSION);
+        assert!(size <= MAX_MEMORY);
         if let Self::Wasm(wasm) = self {
             wasm.size.fetch_max(size, Ordering::Relaxed);
         }
@@ -274,7 +269,6 @@ impl Instance {
     pub fn connect(self: &Arc<Self>) -> Connection {
         Connection {
             state: Vec::new(),
-            expected_revision: None,
             runtime: self.runtime.clone(),
         }
     }
@@ -288,10 +282,7 @@ impl Connection {
         let mut sandbox = runtime.sandbox.clone().lock_owned().await;
         let mut input = std::mem::take(&mut self.state);
         let size = self.runtime.size();
-        // Ordinary polls see fresh state without advancing the write baseline.
         let snapshot = env.shared.current.read().unwrap().clone();
-        self.expected_revision
-            .get_or_insert(snapshot.state_revision);
         let env = env.encode(&snapshot)?;
         drop(snapshot);
         let (state, actions) = spawn_blocking(move || {

@@ -1,8 +1,13 @@
 # Inlet
 
-Inlet runs on x86-64 and AArch64 Linux. The service account needs KVM and
-access to Pasiv's Unix socket. Anyone who can reach that socket directly
-can bypass Inlet. Keep it private.
+Inlet runs WebAssembly policies called weirs on x86-64 and AArch64 Linux.
+The service account needs KVM and access to any Unix sockets the operator
+configures. The examples below use Pasiv. Keep its socket private because
+anyone with direct access can bypass Inlet.
+
+A **credential** is a login access token or a static credential. Exchange it
+for a **weir token** to invoke one named weir. A delegated weir also has a
+weir token. A **log token** reads a single weir's private logs.
 
 ## Build and run
 
@@ -24,7 +29,8 @@ local OIDC provider and never contact a live Pasiv daemon.
 
 Create a private JSON file, e.g. `inlet.json`, with mode 0600. Paths are
 relative to the working directory. For a deployment without interactive
-login, see [Static tokens](#static-tokens). For login, register Inlet with one OIDC provider
+login, see [Static credentials](#static-credentials). For login, register
+Inlet with one OIDC provider
 that supports authorization code flow with S256 PKCE and refresh tokens.
 Set `public_url` to Inlet's public origin, without a trailing slash. Register
 `<public_url>/callback` as the redirect URI with the provider. Use the exact issuer
@@ -39,11 +45,12 @@ Inlet authenticates with HTTP Basic at the token endpoint.
 {
   "listen": "127.0.0.1:8080",
   "public_url": "https://inlet.example",
-  "pasiv": "/run/pasiv.sock",
   "weirs": {
+    "backend": {"wasm": "builtin:unixsocket", "configuration": "/run/pasiv.sock"},
     "pasiv": {
-      "weir": "target/wasm32-unknown-unknown/release/examples/namespace.wasm",
-      "session_size": 1048576
+      "wasm": "target/wasm32-unknown-unknown/release/examples/namespace.wasm",
+      "memory_size": 1048576,
+      "upstreams": {"pasiv": "backend"}
     }
   },
   "database": "/var/lib/inlet/grants.sqlite",
@@ -118,23 +125,28 @@ filter support. Compilation fails if the sandbox cannot be installed.
 
 Define each deployment once in the top-level `weirs` object. Names may
 contain ASCII letters, digits, dots, underscores and hyphens. List the
-names available to all signed-in users in `oidc.weirs`. Each static token
+names available to all signed-in users in `oidc.weirs`. Each static credential
 has its own `weirs` list. Lists may overlap. An empty list grants nothing,
-and an unknown name prevents startup. The Pasiv CLI automatically requests
-a scoped token for the weir named `pasiv`.
+and an unknown name prevents startup. The Pasiv examples use a
+scoped weir token for the weir named `pasiv`.
 
 For example, add the `counts` deployment below to the first configuration
 and set `oidc.weirs` to `["counts", "pasiv"]` to give all signed-in users
-both deployments. The `monitor` token below can only request `counts`.
+both deployments. The `monitor` credential below can only request `counts`.
 
-When upgrading, move the old top-level `weir` and `session_size` into
-`weirs.pasiv` and set `oidc.weirs` to `["pasiv"]`. For an old `oidc_weirs`
-map, include only deployments that every signed-in user may access.
-Subject-specific lists are no longer supported.
+Configured and delegated Wasm weirs share the fields of `WeirSpec`.
+The operator supplies a file path in `wasm` and names in `upstreams`.
+A delegation supplies Wasm bytes and weir tokens instead. Both specify
+`memory_size` in bytes per connection and accept `configuration` and `secrets`.
+Configured Wasm weirs can set `log_token_sha256`. Delegations can set deadlines.
+
+Rebuild weirs against the current SDK before upgrading. The environment
+now contains a versioned state object, and state updates carry an explicit
+revision. Reissue delegations that embed older Wasm.
 
 Restart Inlet to apply changes. A saved login can request newly assigned
 weirs immediately. Removing a name from a list revokes the corresponding
-scoped tokens and disables dependent grants. Restoring access reconnects
+scoped weir tokens and disables dependent grants. Restoring access reconnects
 unrevoked grants. Replacing the Wasm under an existing name changes the
 policy for its existing tokens.
 
@@ -143,10 +155,17 @@ policy for its existing tokens.
 A configured weir can declare an `upstreams` map from local names to other
 configured weirs or the reserved name `builtin:connect`. Inlet resolves
 references at startup, in any declaration order, and rejects cycles and
-unknown targets. A configured weir with no bindings retains direct access
-to the Pasiv socket under `pasiv`. With bindings it can use only its aliases.
-Each weir keeps its own configuration and secrets. An OIDC subject follows
-the entire chain.
+unknown targets. A weir can only open its declared aliases. Omitting
+`upstreams` gives a configured weir no upstream access. Each weir keeps
+its own configuration and secrets. An OIDC subject follows the entire chain.
+
+Only the operator can define a Unix socket endpoint. Set `wasm` to
+`"builtin:unixsocket"` and `configuration` to the socket path. Omit
+`memory_size`, `secrets` and `upstreams`. Each connection carries a CBOR
+sequence in each direction. The first example binds the guest's `pasiv`
+alias to the named endpoint `backend`. Listing `backend` directly in a
+credential's assignments would grant direct access to the socket.
+Delegation can use an issued token for an endpoint but cannot choose its path.
 
 This fragment grants the example guest network access under `network`.
 It connects to a local IPv4 service on port 9000, sends `ping` and returns
@@ -157,8 +176,8 @@ assign `probe` to a credential.
 {
   "weirs": {
     "probe": {
-      "weir": "target/wasm32-unknown-unknown/release/examples/connect.wasm",
-      "session_size": 65536,
+      "wasm": "target/wasm32-unknown-unknown/release/examples/connect.wasm",
+      "memory_size": 65536,
       "configuration": 9000,
       "upstreams": { "network": "builtin:connect" }
     }
@@ -176,13 +195,13 @@ builtin name cannot stand in for a token.
 
 ### Connect protocol
 
-The Rust SDK exposes `Session::connect`. The two closures select allowed
+The Rust SDK exposes `Context::connect`. The two closures select allowed
 addresses and approve peer identity. Here the guest allows only IPv4
 loopback and validates the certificate against system trust.
 
 ```rust
 use inlet_weir::connect::{Transport, Trust};
-let stream = session.connect(
+let stream = ctx.connect(
     "network", "localhost", 443, Transport::Tls(Trust::default()),
     |ips| ips.into_iter().filter(|ip| ip.is_ipv4() && ip.is_loopback()).collect(),
     |peer| peer.validation.is_ok(),
@@ -193,7 +212,7 @@ stream.close();
 ```
 
 On the wire each message is a CBOR-encoded `inlet_weir::connect::Command`
-or `Event` on one Weir connection. All setup steps share a 30-second deadline.
+or `Event` on one weir connection. All setup steps share a 30-second deadline.
 
 1. Send `Open { host, port, transport }`. Inlet returns `Resolved` with
    distinct IP addresses. Send `Select` with a subset in preferred dial
@@ -234,13 +253,13 @@ An idle SSH socket does not occupy a blocking worker. Treat the SSH
 dependency as unaudited. See [the SSH guest](weir/examples/ssh.rs) for a
 pinned-key connection with concurrent send and receive.
 
-## Static tokens
+## Static credentials
 
 Use `static_tokens` alongside OIDC or on its own. Without `oidc`, Inlet
 still serves `GET /session` and `POST /session/token`. Browser login,
 refresh and logout are unavailable.
 
-Generate a separate bearer token for each entry in a private shell. Give
+Generate a separate static credential for each entry in a private shell. Give
 the client the full `LOGIN_ACCESS` value. Put only the command's output
 in `token_sha256` (standard Base64 of the SHA-256 digest, including the
 `static_` prefix in the input and no newline).
@@ -253,16 +272,17 @@ printf '%s' "$LOGIN_ACCESS" | openssl dgst -sha256 -binary | openssl base64 -A
 ```json
 {
   "listen": "127.0.0.1:8080",
-  "pasiv": "/run/pasiv.sock",
   "database": "/var/lib/inlet/grants.sqlite",
   "key_file": "/etc/inlet/identity.key",
   "max_instances": 16,
   "access_ttl_seconds": 300,
   "weirs": {
+    "backend": {"wasm": "builtin:unixsocket", "configuration": "/run/pasiv.sock"},
     "counts": {
-      "weir": "target/wasm32-unknown-unknown/release/examples/count.wasm",
-      "session_size": 65536,
-      "configuration": "production"
+      "wasm": "target/wasm32-unknown-unknown/release/examples/count.wasm",
+      "memory_size": 65536,
+      "configuration": "production",
+      "upstreams": {"pasiv": "backend"}
     }
   },
   "static_tokens": {
@@ -275,16 +295,16 @@ printf '%s' "$LOGIN_ACCESS" | openssl dgst -sha256 -binary | openssl base64 -A
 ```
 
 The example grants only the VM count in `production`. The session reports
-`{"sub":"monitor","weirs":["counts"]}`. The static token name identifies
+`{"sub":"monitor","weirs":["counts"]}`. The static credential name identifies
 the client in session responses. The weir receives no OIDC user.
 
-Static credentials have no expiry. Exchange one for a scoped token using
+Static credentials have no expiry. Exchange one for a scoped weir token using
 the commands below. Request a new token
 after `access_ttl_seconds`. Removing the credential or changing its digest
-invalidates its scoped tokens and disables dependent grants on restart.
+invalidates its scoped weir tokens and disables dependent grants on restart.
 Restoring the same digest and assignment reconnects unrevoked grants.
 Disabled grants count toward `max_instances` and can still be revoked
-with `DELETE /weirs`. Old static grants without a weir name must be reissued.
+with `DELETE /weir`. Old static grants without a weir name must be reissued.
 
 ## Authenticate and renew
 
@@ -317,12 +337,12 @@ and the CLI keeps the original token pair.
 | --- | --- | --- |
 | `POST /session` | Empty | Pending Inlet token pair and login URL |
 | `GET /session` | Login access token or static credential as Bearer | 202 while pending, then 200 with `{"sub":"alice","weirs":["counts","pasiv"]}` |
-| `POST /session/token` | Login access token or static credential as Bearer and JSON `{"weir":"counts"}` | 200 with `{"access_token":"access_…","expires_in":240}`, or 403 for an unavailable name |
-| `GET /session` | Scoped access token as Bearer | 200 with `{"sub":"alice","weir":"counts"}` |
-| `POST /refresh` | Current Inlet refresh token as Bearer | Replacement pair |
+| `POST /session/token` | Login access token or static credential as Bearer and JSON `{"weir":"counts"}` | 200 with `{"token":"access_…","expires_in":240}`, or 403 for an unavailable name |
+| `GET /session` | Scoped weir token as Bearer | 200 with `{"sub":"alice","weir":"counts"}` |
+| `POST /session/refresh` | Current Inlet refresh token as Bearer | Replacement pair |
 | `DELETE /session` | Current login access or refresh token as Bearer | 204, invalidates the pair or cancels login |
-| `POST /weirs/keepalive` | Delegated token as Bearer, empty body | 204, resets that grant's keepalive interval |
-| `DELETE /weirs` | Delegated token as Bearer | 204, revokes that token and all descendant grants |
+| `POST /weir/keepalive` | Delegated weir token as Bearer, empty body | 204, resets that grant's keepalive interval |
+| `DELETE /weir` | Delegated weir token as Bearer | 204, revokes that token and all descendant grants |
 
 A pending session cannot access services, delegate or refresh. The access
 lifetime in `expires_in` seconds starts at creation. Complete login before
@@ -338,30 +358,30 @@ and `LOGIN_ACCESS` to request a token for the `counts` deployment.
 curl -fsS -H "Authorization: Bearer $LOGIN_ACCESS" "$INLET_URL/session"
 INLET_TOKEN=$(curl -fsS -H "Authorization: Bearer $LOGIN_ACCESS" \
   -H 'Content-Type: application/json' -d '{"weir":"counts"}' \
-  "$INLET_URL/session/token" | jq -er .access_token)
+  "$INLET_URL/session/token" | jq -er .token)
 export INLET_TOKEN
 ```
 
-Use the scoped token for `/call`, `/stream` and delegation. It cannot
+Use the scoped weir token for `/call`, `/stream` and delegation. It cannot
 issue session tokens or refresh a login. Both login and static credentials
-require this exchange, even with a single deployment. OIDC scoped tokens
+require this exchange, even with a single deployment. OIDC scoped weir tokens
 expire with the login access token and are invalidated on rotation or logout.
-Request fresh scoped tokens after rotation.
+Request fresh scoped weir tokens after rotation.
 
 Serialize client refreshes and replace both tokens together. Each rotation
 starts a new refresh lifetime and invalidates the previous access token,
 including its streams. Replaying a spent refresh token revokes the entire
 client session. After losing a refresh response, sign in again. Other
-client sessions and delegated tokens have independent lifetimes.
+client sessions and delegated weir tokens have independent lifetimes.
 
 The OIDC root weir gets the provider subject in the environment supplied with
 each event. The namespace example grants every signed-in user all Pasiv
 operations within `user-<sub>`. Reserve this prefix for the provider. The
-proxy example as a root grants full socket access.
+proxy example grants full access to whatever its `pasiv` alias targets.
 
 ## Use a token
 
-Set `INLET_TOKEN` to a scoped access token or delegated token in a private shell.
+Set `INLET_TOKEN` to a scoped or delegated weir token in a private shell.
 
 ```sh
 export INLET_URL=https://inlet.example
@@ -371,16 +391,17 @@ target/debug/inlet bridge "$INLET_URL" "$dir/pasiv.sock"
 
 Point an existing Pasiv client at this socket. Use a fresh path in a
 private directory. The bridge opens one authenticated `GET /stream` with
-`Upgrade: pasiv/1` per connection. After HTTP 101, both directions carry raw
-Pasiv CBOR sequences. Each item passes through the weir, including
+`Upgrade: inlet/1` per connection. After HTTP 101, both directions carry raw
+CBOR sequences. Each item passes through the weir, including
 follow-up input and each upstream response. For one request and one
 response, send a single CBOR item to `POST /call`.
 
 ## Register a weir
 
-Post a CBOR `inlet_weir::RegisterWeir` to `/weirs`. The body contains
-the Wasm byte string, a map of 1–128 nonempty upstream names to bearer tokens,
-the session size in bytes and optional `configuration` and `secrets` values.
+Send a CBOR `inlet_weir::RegisterWeir` with `POST /weir`. Its `spec` fields
+appear directly in the CBOR map. Supply `wasm` as a byte string, `upstreams`
+as a map of 1–128 nonempty aliases to weir tokens, and `memory_size` in
+bytes. The `configuration` and `secrets` fields are optional.
 Both accept CBOR, default to `null` and share a 256 KiB encoded limit.
 Inlet stores configuration in plaintext and encrypts secrets with the
 database key. Treat the whole body as secret.
@@ -390,8 +411,8 @@ Two optional fields control expiry. Each accepts a positive integer in seconds
 
 - `ttl_seconds` sets a fixed lifetime from registration. Keepalives never extend it.
 - `keepalive_seconds` sets the maximum gap between explicit keepalives. The
-  first interval starts at registration. Send `POST /weirs/keepalive` with
-  the grant's invocation token as Bearer before each deadline. A successful request starts
+  first interval starts at registration. Send `POST /weir/keepalive` with
+  the grant's weir token as Bearer before each deadline. A successful request starts
   a fresh interval for that grant alone. Calls, streams and keepalives for
   descendants do not reset it.
 
@@ -406,30 +427,30 @@ one hour. Send the keepalive request regularly, for example every 30 seconds
 for the 60-second interval below.
 
 ```sh
-child=$(python3 - <<'PYTHON' | curl -fsS -H 'Content-Type: application/cbor' --data-binary @- "$INLET_URL/weirs" | jq -er .token
+child=$(python3 - <<'PYTHON' | curl -fsS -H 'Content-Type: application/cbor' --data-binary @- "$INLET_URL/weir" | jq -er .token
 import cbor2, os, pathlib, sys
 wasm = pathlib.Path("target/wasm32-unknown-unknown/release/examples/count.wasm")
 cbor2.dump(dict(wasm=wasm.read_bytes(), upstreams={"pasiv": os.environ["INLET_TOKEN"]},
-                session_size=65536, configuration="default",
+                memory_size=65536, configuration="default",
                 ttl_seconds=3600, keepalive_seconds=60),
            sys.stdout.buffer)
 PYTHON
 )
 printf '\366' | curl -fsS -H "Authorization: Bearer $child" \
   --data-binary @- "$INLET_URL/call" | od -tx1
-curl -fsS -X POST -H "Authorization: Bearer $child" "$INLET_URL/weirs/keepalive"
+curl -fsS -X POST -H "Authorization: Bearer $child" "$INLET_URL/weir/keepalive"
 ```
 
-The JSON result contains the invocation `token` and a separate `log_token`.
+The JSON result contains the weir `token` and a separate `log_token`.
 Save the latter privately at registration if you need to read logs. The
 example above discards it. A delegation survives restart, client
 logout and access-token expiry. It keeps the original name-to-policy bindings.
 Names are case-sensitive and local to each registration. For example, the
 combine weir opens `count` and `pasiv` with the tokens bound to those names.
-Only deployment roots can reach Pasiv directly via `session.open("pasiv")`.
+The name `pasiv` has no special meaning to Inlet.
 Changing a root policy affects its dependent grants on restart.
 
-`DELETE /weirs` permanently revokes the supplied token and all grants that
+`DELETE /weir` permanently revokes the supplied token and all grants that
 depend on it, directly or indirectly. Inlet closes active operations for
 all revoked tokens and reclaims their policies. If a grant has multiple
 upstreams, revoking any one of them revokes the entire grant. Unrelated
@@ -439,11 +460,11 @@ At `max_instances` stored policies, issuance returns 503.
 Registrations with byte-for-byte identical Wasm share one stored assembly
 and runtime. Each registration still counts toward `max_instances` and
 keeps its own configuration and upstreams. All connections use the largest
-session size requested for that assembly until its last grant is reclaimed.
+memory size requested for that assembly until its last grant is reclaimed.
 Open connections grow on their next invocation. The host zeroes the extra
 bytes and the SDK extends the async heap in place.
 Inlet recompiles each assembly once on startup. Connections and their
-session memory are transient.
+memory are transient.
 
 ## Write a policy
 
@@ -452,20 +473,18 @@ on `inlet-weir` in `weir/`. Build for `wasm32-unknown-unknown` in release
 mode without imports or a start function.
 
 ```rust
-use inlet_weir::{Bytes, Session, UpstreamResponse};
+use inlet_weir::{Bytes, Context, Denial};
 
-async fn handle(session: &Session, input: Bytes) {
-    if session.env().user.is_none() {
-        return session.deny(403, "authorization denied");
+async fn handle(ctx: &Context, input: Bytes) -> Result<(), Denial> {
+    if ctx.env().user.is_none() {
+        return Err(Denial::new(403, "authorization denied"));
     }
-    let connection = session.open("pasiv");
+    let connection = ctx.open("pasiv");
     connection.send(input);
-    match connection.recv().await {
-        UpstreamResponse::Data(bytes) => session.respond(bytes),
-        UpstreamResponse::Denied { code, message } => session.deny(code, message),
-        UpstreamResponse::Error => session.deny(502, "upstream error"),
-        UpstreamResponse::End => (),
+    if let Some(bytes) = connection.recv().await? {
+        ctx.respond(bytes);
     }
+    Ok(())
 }
 
 inlet_weir::export!(handle);
@@ -473,13 +492,13 @@ inlet_weir::export!(handle);
 
 The SDK calls `handle` once per client connection with the first request.
 Rust compiles the async function into a future. The SDK polls the same
-future on each subsequent client message, upstream response or state update result. Returning
-from `handle` ends the connection and cancels outstanding work.
+future on each subsequent client message, upstream response or state update
+result. Returning from `handle` ends the connection and cancels outstanding work.
 
-Use `session.deny(code, message)` or `Action::Deny { code, message }` to
-end the operation. Return immediately after calling `deny`. The host ignores
-later actions. Codes must be in 400–599 and messages may contain up to
-4096 UTF-8 bytes. Invalid denials fail without exposing their contents.
+Return `Err(Denial::new(code, message))` to deny the operation. The SDK
+emits `Action::Deny { code, message }` for a denial and `Action::End` for
+`Ok(())`. The host ignores later actions. Codes must be in 400–599 and
+messages may contain up to 4096 UTF-8 bytes. Invalid denials fail without exposing their contents.
 Messages are public, so keep credentials and internal diagnostics out of them.
 
 `POST /call` returns the first response. A denial before any data sets the
@@ -488,17 +507,19 @@ response still gives an empty 403. On an upgraded `/stream`, Inlet sends
 any earlier data, then a final CBOR map such as
 `{"code": 403, "error": "authorization denied"}` and closes the stream.
 
-A delegated weir receives a denial as a terminal `UpstreamResponse::Denied`.
-It can forward the denial as shown above or replace it with its own message.
-Transport and execution failures yield `UpstreamResponse::Error` without
-internal details.
+`connection.recv().await` returns `Result<Option<Bytes>, UpstreamError>`.
+Data arrives as `Ok(Some(bytes))` and end of stream as `Ok(None)`.
+The `?` operator forwards an upstream's public denial unchanged and turns
+an internal failure into a generic 502. Match `UpstreamError::Denied(denial)`
+or `UpstreamError::Internal` to handle them yourself. Low-level handlers
+receive `UpstreamResponse::Denied` or `UpstreamResponse::Error`.
 
-The host supplies an environment with
-each event. `session.env()` returns an owned copy for the current invocation.
+The host supplies an environment with each event. `ctx.env()` returns an
+owned copy for the current invocation.
 You can modify that copy locally. Call it again after an await to see any
 updates from the host. A saved copy retains the values it had when read.
 
-Read `session.env().configuration` and `session.env().secrets` as
+Read `ctx.env().configuration` and `ctx.env().secrets` as
 `inlet_weir::Value`. The count example accepts a text namespace as
 configuration. A weir that needs a private value can register with, for
 example, `secrets={"api_key": os.environ["API_KEY"]}` in the Python call
@@ -530,11 +551,11 @@ subject mismatch, client sessions are invalidated and delegated grants
 remain blocked until a new login for that subject.
 
 Unknown CBOR environment fields are ignored. The SDK owns queued payloads
-so they can cross an await. Each `session.open(name)` returns a distinct
+so they can cross an await. Each `ctx.open(name)` returns a distinct
 `Connection`. The first `connection.send(bytes)` starts the operation and
 later sends continue it. Use `connection.recv().await` for that stream's
-next response or `session.recv().await` for the next client request.
-The session buffers client requests. Each connection buffers its own replies
+next response or `ctx.recv().await` for the next client request.
+The context buffers client requests. Each connection buffers its own replies
 in arrival order. Dropping a connection discards its buffered replies and
 ignores later replies for that ID. To relay in both directions, wait on
 both receives with `futures_util::future::select`. See the proxy, namespace,
@@ -547,7 +568,7 @@ run in order after logs commit. An empty list waits for another event.
 
 ## Private weir logs
 
-Call `session.log(value)` with an `inlet_weir::Value` or emit
+Call `ctx.log(value)` with an `inlet_weir::Value` or emit
 `Action::Log(value)` from a synchronous handler. See `weir/examples/log.rs`.
 Inlet commits all records from one invocation together before processing
 other actions, even if a response was queued first. Actions after a denial
@@ -560,19 +581,19 @@ presented to `/call` or `/stream`. Every upstream sees that same ID in its
 own logs. Inlet includes `sub` when the logging weir has an OIDC user,
 including through delegation. The same identity rules as `env.user` apply.
 
-Use the creator's `log_token` as the bearer for `GET /weirs/logs`. It reads
+Use the creator's `log_token` as the bearer for `GET /weir/logs`. It reads
 only that registration and cannot invoke or delegate. Never share it with
 callers or put it in guest configuration. For a deployment root, generate a
 private random token prefixed with `log_` and set `log_token_sha256` in its
 configuration to the standard Base64 encoding of the full token's SHA-256
 digest.
 
-An OIDC user can also call `GET /weirs/logs` with their unscoped session
+An OIDC user can also call `GET /weir/logs` with their unscoped session
 `access_token`. This returns all batches attributed to their subject across
 roots and delegations, even after expiry or revocation of a weir. Signing
 in again restores access to the same history. Shared roots return only
 that user's batches. Records without a subject are available only through
-the creator's log token. Scoped and static tokens cannot read logs.
+the creator's log token. Weir tokens and static credentials cannot read logs.
 Keep separate cursors for each user and each creator log token.
 
 Each 200 response carries one zstd-compressed CBOR sequence
@@ -584,26 +605,24 @@ automatic retention limit. Avoid logging secrets and monitor disk usage.
 
 ## Shared weir state
 
-Each registration starts with `env.state = Value::Null` and
-`env.state_revision = 0`. Inlet encrypts the CBOR state in SQLite and
-restores it on restart. Registrations using the same WASM have independent
-state. All users and delegations reaching a deployment root share its state
-by root name. Reusing the name also reuses its state.
+Each registration starts with `env.state = State { revision: 0, value: Value::Null }`.
+Inlet encrypts the CBOR state in SQLite and restores it on restart.
+Registrations using the same Wasm have independent state. All users and
+delegations reaching a configured weir share its state by name. Reusing the
+name also reuses its state.
 
-Each event supplies the latest committed snapshot. Save `state_revision`
-before an await and compare it with `session.env().state_revision` afterward
-to detect intervening writes. Even writing the same value advances the
-revision. Changes to claims leave it alone.
+Each event supplies the latest committed snapshot. Save `let state = ctx.env().state;`
+when reading the value. Pass that snapshot's revision to
+`ctx.update(state.revision, value).await`, even if you waited for other
+events while computing the replacement. Every successful write advances
+the revision, including writes of the same value.
 
-`session.update(value).await` replaces the entire state if its revision
-still matches the one at session start or the last update result. Reading
-the environment or receiving other events leaves that comparison unchanged.
-On `UpdateResult::Success`, the write has committed. On
-`UpdateResult::Conflict`, nothing was written. Both outcomes advance the
-session's comparison point. Read the environment again and recompute any
-retry from fresh state. A conflict cannot undo an upstream request.
+`UpdateResult::Success` means the replacement committed.
+`UpdateResult::Conflict` means the supplied revision was stale and nothing
+was written. Read the environment again and recompute any retry from fresh
+state. A conflict cannot undo an upstream request.
 
-For synchronous handlers, emit `Action::Update(value)` and wait for
+For synchronous handlers, emit `Action::Update { revision, value }` and wait for
 `Event::Updated(result)`. Only one update may be outstanding. Keep the
 whole environment within 1 MiB, allowing room for varying user claims.
 An oversized write fails the operation without committing. See
@@ -611,22 +630,22 @@ An oversized write fails the operation without committing. See
 
 ## Memory and limits
 
-The host calls `inlet_init` with the initial session size as a Wasm i32,
+The host calls `inlet_init` with the initial `memory_size` as a Wasm i32,
 then snapshots the loaded sandbox. Before each `inlet` invocation it restores
 that snapshot. Hyperlight passes three byte buffers in order, each at a
-fixed address in Wasm memory. They hold the current session image, the CBOR
+fixed address in Wasm memory. They hold the current connection image, the CBOR
 environment and the CBOR event. Only the active lengths cross the sandbox
 boundary. Output is the updated image followed by a CBOR action array.
-Globals and scratch allocations reset. The async session includes its pinned
+Globals and scratch allocations reset. The async context includes its pinned
 future, queues, allocator metadata and heap. Size it for peak live allocations
 including incoming items. Exhaustion traps that connection. Never reuse
 images across modules or supply them from outside the host.
 
 Wasm and individual CBOR items are limited to 4 MiB each, compiled modules
-to 16 MiB and session state to 64 MiB. The encoded environment can occupy
+to 16 MiB and connection memory to 64 MiB. The encoded environment can occupy
 up to 1 MiB. The event has room for a 4 MiB payload plus 128 bytes of
 framing. The encoded action batch can occupy up to 5 MiB.
 Each invocation has two seconds and can return up to 128 actions. Each
 connection can open 128 upstream connections across the delegation tree.
-The first stream item and single calls have a 30-second timeout. Access-token streams
-end at expiry. Revocation closes streams using the revoked credential.
+The first stream item and single calls have a 30-second timeout. Streams
+end when the weir token expires or is revoked.
