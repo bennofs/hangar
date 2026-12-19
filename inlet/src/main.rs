@@ -19,18 +19,39 @@ use axum::{
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use hyper_util::rt::TokioIo;
 use inlet_weir::RegisterWeir;
-use policy::{Env, Instance, LIMIT, Module};
+use policy::{Env, Instance, LIMIT};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap, env, fs, net::SocketAddr, os::unix::fs::PermissionsExt, path::PathBuf,
-    sync::Arc, time::Duration,
+    collections::{BTreeMap, BTreeSet},
+    env, fs,
+    net::SocketAddr,
+    os::unix::fs::PermissionsExt,
+    path::PathBuf,
+    sync::Arc,
+    time::Duration,
 };
 use store::{Access, Store};
 use tokio::{
     net::{TcpListener, UnixListener},
     sync::{Mutex, Semaphore},
 };
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OidcWeir {
+    weir: PathBuf,
+    session_size: usize,
+    subjects: Option<BTreeSet<String>>,
+}
+
+impl OidcWeir {
+    fn allows(&self, sub: &str) -> bool {
+        self.subjects
+            .as_ref()
+            .is_none_or(|subjects| subjects.contains(sub))
+    }
+}
 
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -55,6 +76,8 @@ struct Config {
     session_size: usize,
     oidc: Option<oauth::Config>,
     #[serde(default)]
+    oidc_weirs: BTreeMap<String, OidcWeir>,
+    #[serde(default)]
     static_tokens: Vec<StaticToken>,
     database: PathBuf,
     key_file: PathBuf,
@@ -67,6 +90,18 @@ struct Config {
     max_instances: usize,
 }
 
+impl Config {
+    fn direct_weir(&self) -> Option<&'static str> {
+        (!self.weir.as_os_str().is_empty()).then_some("pasiv")
+    }
+
+    fn assigned(&self, sub: &str, name: &str) -> bool {
+        self.oidc_weirs
+            .get(name)
+            .is_some_and(|spec| spec.allows(sub))
+    }
+}
+
 const MAX_CONFIGURATION: usize = 256 << 10;
 const PREFIX: &str = "inlet_";
 
@@ -74,7 +109,6 @@ struct Server {
     #[cfg(test)]
     spike: Option<transport::kvm::Backend>,
     config: Config,
-    root: Option<Arc<Instance>>,
     store: Arc<Mutex<Store>>,
     client: reqwest::Client,
     provider: Option<oauth::Provider>,
@@ -133,10 +167,11 @@ async fn load_static_roots(tokens: Vec<StaticToken>) -> Result<BTreeMap<[u8; 32]
 }
 
 impl Server {
-    async fn open(mut config: Config, module: Option<Module>) -> Result<App> {
+    async fn open(mut config: Config) -> Result<App> {
         ensure!(config.max_instances > 0);
         let client = client()?;
-        let (provider, root) = if let Some(oidc) = &config.oidc {
+        let mut roots = BTreeMap::new();
+        let provider = if let Some(oidc) = &config.oidc {
             ensure!(
                 config.claims_ttl_seconds > 0
                     && config.access_ttl_seconds > 0
@@ -147,28 +182,53 @@ impl Server {
                 public_url.origin().ascii_serialization() == config.public_url,
                 "public_url must be an origin without a trailing slash"
             );
-            let provider = oidc.discover(&client).await?;
-            let root = Instance::new(
-                module.context("missing OIDC weir")?,
-                BTreeMap::new(),
-                Env::default(),
-                config.session_size,
-            )
-            .await?;
-            (Some(provider), Some(root))
+            if config.oidc_weirs.is_empty() {
+                ensure!(!config.weir.as_os_str().is_empty(), "missing OIDC weir");
+                config.oidc_weirs.insert(
+                    "pasiv".into(),
+                    OidcWeir {
+                        weir: config.weir.clone(),
+                        session_size: config.session_size,
+                        subjects: None,
+                    },
+                );
+            } else {
+                ensure!(
+                    config.weir.as_os_str().is_empty() && config.session_size == 0,
+                    "use either oidc_weirs or a single weir"
+                );
+            }
+            for (name, spec) in &config.oidc_weirs {
+                ensure!(
+                    !name.is_empty()
+                        && name
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)),
+                    "invalid OIDC weir name {name:?}"
+                );
+                let wasm =
+                    fs::read(&spec.weir).with_context(|| format!("reading OIDC weir {name}"))?;
+                let root = Instance::new(
+                    policy::compile(&wasm)?,
+                    BTreeMap::new(),
+                    Env::default(),
+                    spec.session_size,
+                )
+                .await?;
+                roots.insert(name.clone(), root);
+            }
+            Some(oidc.discover(&client).await?)
         } else {
-            (None, None)
+            ensure!(config.oidc_weirs.is_empty(), "oidc_weirs requires oidc");
+            None
         };
         let mut store = Store::open(&config)?;
         let static_roots = load_static_roots(std::mem::take(&mut config.static_tokens)).await?;
-        store
-            .restore(root.as_ref(), static_roots, config.max_instances)
-            .await?;
+        store.restore(roots, static_roots, &config).await?;
         let app = Arc::new(Self {
             #[cfg(test)]
             spike: None,
             config,
-            root,
             store: Arc::new(Mutex::new(store)),
             client,
             provider,
@@ -280,8 +340,8 @@ impl Server {
                 .await
                 .lookup(hash, token.starts_with("static_"))?
         } else if token.starts_with("access_") {
-            let root = self.root.clone().ok_or(Status::UNAUTHORIZED)?;
-            self.database(move |store| store.session(&root, hash))
+            let direct = self.config.direct_weir();
+            self.database(move |store| store.session(hash, direct))
                 .await?
                 .ok_or(Status::UNAUTHORIZED)?
         } else {
@@ -488,6 +548,7 @@ fn router(app: App) -> Router {
                 get(login::authorize).head(|| async { Status::METHOD_NOT_ALLOWED }),
             )
             .route("/callback", get(login::callback))
+            .route("/session/token", post(login::token))
             .route("/refresh", post(refresh));
     }
     routes
@@ -524,13 +585,8 @@ fn client() -> Result<reqwest::Client> {
 
 async fn serve(path: &str) -> Result<()> {
     let config: Config = serde_json::from_slice(&fs::read(path)?)?;
-    let root = config
-        .oidc
-        .as_ref()
-        .map(|_| policy::compile(&fs::read(&config.weir)?))
-        .transpose()?;
     let listener = TcpListener::bind(config.listen).await?;
-    let app = Server::open(config, root).await?;
+    let app = Server::open(config).await?;
     axum::serve(listener, router(app)).await?;
     Ok(())
 }

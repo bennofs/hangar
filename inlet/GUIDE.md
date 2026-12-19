@@ -109,6 +109,43 @@ to 16 MiB. Only Hyperlight loads the compiled code.
 The service needs Linux with `memfd_create`, `close_range` and seccomp
 filter support. Compilation fails if the sandbox cannot be installed.
 
+## Assign OIDC weirs
+
+For a single weir available to everyone, keep the configuration above.
+To allow several weirs per login, replace the top-level `weir` and `session_size` fields
+with an `oidc_weirs` object. For example, Alice can use both weirs,
+Bob gets only `pasiv`, and everyone else is denied.
+
+```json
+{
+  "oidc_weirs": {
+    "pasiv": {
+      "weir": "target/wasm32-unknown-unknown/release/examples/namespace.wasm",
+      "session_size": 1048576,
+      "subjects": ["alice", "bob"]
+    },
+    "operations": {
+      "weir": "/etc/inlet/operations.wasm",
+      "session_size": 65536,
+      "subjects": ["alice"]
+    }
+  }
+}
+```
+
+Use exact, case-sensitive provider `sub` values. Omitting `subjects` grants
+that weir to **every signed-in user**. An empty list grants it to nobody.
+Weir names can contain ASCII letters, digits, dots, underscores and hyphens.
+The Pasiv CLI automatically requests a token for the weir named `pasiv`.
+The original single-weir configuration uses this name too.
+
+Restart Inlet to apply changes. A saved login can list and use newly assigned
+weirs immediately, even when replacing the single weir with different names.
+Keep names stable for scoped tokens and delegations. Removing an assignment
+revokes its scoped tokens and disables dependent grants. Restoring it
+reconnects unrevoked grants. Replacing the Wasm under an existing name
+changes the policy for its existing tokens.
+
 ## Static tokens
 
 Add a `static_tokens` array to the login configuration above, or use the
@@ -183,22 +220,44 @@ single-use, so if a link scanner opens it first, start a new login.
 The browser must accept cookies. Inlet checks the state and browser cookie,
 exchanges the code using PKCE, validates the ID token signature, issuer,
 audience, nonce and lifetime, and checks that UserInfo identifies the same
-subject. It stores the provider access and refresh tokens encrypted and
-authorizes the existing session. The CLI keeps the original token pair.
+subject. Sign-in requires at least one assignment. The browser never
+receives the CLI tokens. Inlet stores the provider credentials encrypted
+and the CLI keeps the original token pair.
 
 | Request | Input | Result |
 | --- | --- | --- |
 | `POST /session` | Empty | Pending Inlet token pair and login URL |
-| `GET /session` | Inlet access token as Bearer | 202 while pending, 200 with `{"sub":"…"}` once identified |
+| `GET /session` | Login access token as Bearer | 202 while pending, then 200 with `{"sub":"alice","weirs":["operations","pasiv"]}` |
+| `POST /session/token` | Login access token as Bearer and JSON `{"weir":"operations"}` | 200 with `{"access_token":"access_…","expires_in":240}`, or 403 for an unavailable name |
+| `GET /session` | Scoped access token as Bearer | 200 with `{"sub":"alice","weir":"operations"}` |
 | `POST /refresh` | Current Inlet refresh token as Bearer | Replacement pair |
-| `DELETE /session` | Current Inlet access or refresh token as Bearer | 204, invalidates the pair or cancels login |
+| `DELETE /session` | Current login access or refresh token as Bearer | 204, invalidates the pair or cancels login |
 | `DELETE /weirs` | Delegated token as Bearer | 204, revokes that token |
 
 A pending session cannot access services, delegate or refresh. The access
 lifetime in `expires_in` seconds starts at creation. Complete login before
 it expires. Pending sessions are discarded on restart. If the callback
-fails or `GET /session` returns 401, start a new session. Once authorized,
-use the same access token as `Authorization: Bearer …` for operations.
+fails, start a new session. For an expired login access token, use the
+refresh token to renew the pair.
+
+Use the saved login access token to list assignments and request a separate
+token for each weir. For example, with `INLET_URL` and `LOGIN_ACCESS` set
+in a private shell, Alice can request an operations token.
+
+```sh
+curl -fsS -H "Authorization: Bearer $LOGIN_ACCESS" "$INLET_URL/session"
+INLET_TOKEN=$(curl -fsS -H "Authorization: Bearer $LOGIN_ACCESS" \
+  -H 'Content-Type: application/json' -d '{"weir":"operations"}' \
+  "$INLET_URL/session/token" | jq -er .access_token)
+export INLET_TOKEN
+```
+
+Use the scoped token for `/call`, `/stream` and delegation. It cannot
+issue session tokens or refresh the login. It expires with the login access
+token and is invalidated on rotation or logout. Request fresh scoped tokens
+after rotation. Only the original single-weir configuration also accepts
+the login access token directly for operations and includes `"weir":"pasiv"`
+alongside `weirs` in the login response to `GET /session`.
 
 Serialize client refreshes and replace both tokens together. Each rotation
 starts a new refresh lifetime and invalidates the previous access token,

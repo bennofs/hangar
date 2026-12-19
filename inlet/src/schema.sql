@@ -12,6 +12,16 @@ CREATE TABLE IF NOT EXISTS sessions (
     refresh_hash BLOB UNIQUE NOT NULL,
     refresh_exp INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS scoped_tokens (
+    hash BLOB PRIMARY KEY,
+    session INTEGER NOT NULL REFERENCES sessions ON DELETE CASCADE,
+    weir TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS scoped_session ON scoped_tokens(session);
+CREATE VIEW IF NOT EXISTS session_access AS
+    SELECT id,sub,access_exp,access_hash,NULL AS weir FROM sessions
+    UNION ALL
+    SELECT id,sub,access_exp,hash,weir FROM sessions JOIN scoped_tokens ON session=id;
 CREATE TABLE IF NOT EXISTS spent (
     hash BLOB PRIMARY KEY,
     session INTEGER NOT NULL REFERENCES sessions ON DELETE CASCADE
@@ -37,6 +47,7 @@ CREATE TABLE IF NOT EXISTS upstreams (
     parent INTEGER REFERENCES weirs,
     subject TEXT REFERENCES subjects,
     static_hash BLOB,
+    oidc_weir TEXT DEFAULT 'pasiv',
     PRIMARY KEY(child,name),
     CHECK ((parent IS NOT NULL) + (subject IS NOT NULL) + (static_hash IS NOT NULL) = 1),
     CHECK (parent < child)

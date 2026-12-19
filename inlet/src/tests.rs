@@ -268,7 +268,13 @@ async fn bearer_validation_and_refresh() -> Result<()> {
     let pair = Pair::new(&config);
     let access = pending(&mut store, &pair)?;
     assert!(store.login(&user, credentials, access)?);
-    assert_eq!(store.identity(access)?, Some(Some("alice".into())));
+    assert_eq!(
+        store.identity(access)?,
+        Some(Some(store::Identity {
+            sub: "alice".into(),
+            weir: None
+        }))
+    );
     let wire = fs::read(&config.database)?;
     for secret in [
         "upstream-secret-0",
@@ -371,11 +377,175 @@ async fn token(response: reqwest::Response) -> Result<String> {
 
 #[tokio::test]
 #[ignore = "requires KVM and release wasm examples"]
+async fn oidc_weir_tokens() -> Result<()> {
+    use inlet_weir::Value::Null;
+    let (mut config, _provider, dir) = fixture().await?;
+    let http = TcpListener::bind("127.0.0.1:0").await?;
+    config.public_url = format!("http://{}", http.local_addr()?);
+    let path = dir.path().join("namespace.wasm");
+    fs::write(&path, example("namespace")?)?;
+    config.weir = path.clone();
+    let app = Server::open(config.clone()).await?;
+    let routes = router(app.clone());
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        axum::serve(http, routes)
+            .with_graceful_shutdown(async { stopped.await.unwrap() })
+            .await
+    });
+    let url = &config.public_url;
+    let client = app.client.clone();
+    let pair = client
+        .post(format!("{url}/session"))
+        .send()
+        .await?
+        .json::<Value>()
+        .await?;
+    let access = pair["access_token"].as_str().unwrap();
+    let refresh = pair["refresh_token"].as_str().unwrap();
+    let redirect = client
+        .get(pair["login_url"].as_str().unwrap())
+        .send()
+        .await?;
+    let cookie = redirect.headers()[header::SET_COOKIE]
+        .to_str()?
+        .split(';')
+        .next()
+        .unwrap();
+    let target = reqwest::Url::parse(redirect.headers()[header::LOCATION].to_str()?)?;
+    let query: HashMap<_, _> = target.query_pairs().into_owned().collect();
+    let state = query["state"].as_str();
+    let page = client
+        .get(&query["redirect_uri"])
+        .query(&[("state", state), ("code", "test-code")])
+        .header(header::COOKIE, cookie)
+        .send()
+        .await?
+        .error_for_status()?
+        .text()
+        .await?;
+    assert!(page.contains("authorized"));
+    assert!(!page.contains(access) && !page.contains(refresh));
+    let mint = |bearer: &str, name: &str| {
+        client
+            .post(format!("{url}/session/token"))
+            .bearer_auth(bearer)
+            .json(&json!({"weir":name}))
+            .send()
+    };
+    let legacy = mint(access, "pasiv")
+        .await?
+        .error_for_status()?
+        .json::<Value>()
+        .await?;
+    let old = legacy["access_token"].as_str().unwrap();
+    assert!(app.authenticate(old).await.is_ok());
+    stop.send(()).unwrap();
+    server.await??;
+    drop(app);
+
+    // Reuse the same login even when the legacy root is replaced entirely.
+    let http = TcpListener::bind(url.trim_start_matches("http://")).await?;
+    config.weir.clear();
+    config.session_size = 0;
+    config.oidc_weirs = serde_json::from_value(json!({
+        "personal": {"weir":path,"session_size":65536},
+        "team": {"weir":path,"session_size":131072,"subjects":["alice"]},
+        "private": {"weir":path,"session_size":65536,"subjects":["bob"]}
+    }))?;
+    let app = Server::open(config.clone()).await?;
+    let routes = router(app.clone());
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        axum::serve(http, routes)
+            .with_graceful_shutdown(async { stopped.await.unwrap() })
+            .await
+    });
+    let identity = |token: &str| {
+        client
+            .get(format!("{url}/session"))
+            .bearer_auth(token)
+            .send()
+    };
+    assert_eq!(
+        identity(access).await?.json::<Value>().await?,
+        json!({"sub":"alice","weirs":["personal","team"]})
+    );
+    assert!(app.authenticate(access).await.is_err());
+    assert!(app.authenticate(old).await.is_err());
+    assert_eq!(mint(access, "private").await?.status(), Status::FORBIDDEN);
+    let mut tokens = Vec::new();
+    for weir in ["team", "personal"] {
+        let issued = mint(access, weir)
+            .await?
+            .error_for_status()?
+            .json::<Value>()
+            .await?;
+        assert!(issued.get("refresh_token").is_none());
+        assert!((1..=300).contains(&issued["expires_in"].as_u64().unwrap()));
+        let token = issued["access_token"].as_str().unwrap().to_owned();
+        assert_eq!(
+            identity(&token).await?.json::<Value>().await?,
+            json!({"sub":"alice","weir":weir})
+        );
+        assert_eq!(
+            mint(&token, "personal").await?.status(),
+            Status::UNAUTHORIZED
+        );
+        let size = if weir == "team" { 131072 } else { 65536 };
+        assert_eq!(
+            app.authenticate(&token)
+                .await
+                .unwrap()
+                .instance
+                .runtime
+                .size(),
+            size
+        );
+        tokens.push(token);
+    }
+    let team = &tokens[0];
+    let personal = &tokens[1];
+    let child = issue(&app, "proxy", pasiv_upstream(team), Null, Null, 65536).await?;
+    stop.send(()).unwrap();
+    server.await??;
+    drop(app);
+    let app = Server::open(config.clone()).await?;
+    let grant = app.authenticate(&child).await.unwrap();
+    assert_eq!(grant.instance.upstreams["pasiv"].runtime.size(), 131072);
+    assert_eq!(
+        app.authenticate(team)
+            .await
+            .unwrap()
+            .instance
+            .runtime
+            .size(),
+        131072
+    );
+    drop(grant);
+    drop(app);
+    config.oidc_weirs.get_mut("team").unwrap().subjects = Some(BTreeSet::new());
+    let app = Server::open(config).await?;
+    assert!(app.authenticate(team).await.is_err());
+    assert!(app.authenticate(&child).await.is_err());
+    let session = app.authenticate(personal).await.unwrap();
+    let pair = Pair::new(&app.config);
+    assert!(app.store.lock().await.rotate(digest(refresh), &pair)?);
+    assert!(!session.lifetime.valid());
+    assert!(app.authenticate(personal).await.is_err());
+    assert!(app.authenticate(&child).await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires KVM and release wasm examples"]
 async fn delegation() -> Result<()> {
     let (mut config, provider, _dir) = fixture().await?;
     let http = TcpListener::bind("127.0.0.1:0").await?;
     config.public_url = format!("http://{}", http.local_addr()?);
-    let app = Server::open(config, Some(policy::compile(&example("namespace")?)?)).await?;
+    config.weir = _dir.path().join("namespace.wasm");
+    fs::write(&config.weir, example("namespace")?)?;
+    let app = Server::open(config).await?;
     let url = start(http, router(app.clone())).await;
     let login = app
         .client
@@ -462,7 +632,7 @@ async fn delegation() -> Result<()> {
     assert_eq!(finish().await?.status(), Status::GONE);
     assert_eq!(
         status().await?.json::<Value>().await?,
-        json!({"sub":"alice"})
+        json!({"sub":"alice","weir":"pasiv","weirs":["pasiv"]})
     );
     let session = app.authenticate(token_value).await.unwrap();
     // With a known remaining lifetime, claims can be refreshed without token rotation.
@@ -926,10 +1096,11 @@ async fn grow_one_byte_session_to_maximum() -> Result<()> {
 #[tokio::test]
 #[ignore = "requires KVM and release wasm examples"]
 async fn persisted_delegation() -> Result<()> {
-    let (config, provider, _dir) = fixture().await?;
-    let module = policy::compile(&example("namespace")?)?;
+    let (mut config, provider, _dir) = fixture().await?;
+    config.weir = _dir.path().join("namespace.wasm");
+    fs::write(&config.weir, example("namespace")?)?;
 
-    let app = Server::open(config.clone(), Some(module.clone())).await?;
+    let app = Server::open(config.clone()).await?;
     let login = |app: App| async move {
         let pair = Pair::new(&app.config);
         let (sub, credentials) = app
@@ -1046,10 +1217,12 @@ async fn persisted_delegation() -> Result<()> {
         "CREATE TABLE previous AS SELECT child,name,parent,subject FROM upstreams;
          DROP TABLE upstreams;
          ALTER TABLE previous RENAME TO upstreams;
+         DROP VIEW session_access;
+         DROP TABLE scoped_tokens;
          UPDATE sessions SET access_exp=0;",
     )?;
     *provider.profile.write().unwrap() = json!({"sub":"alice","groups":["new"]});
-    let app = Server::open(config.clone(), Some(module.clone())).await?;
+    let app = Server::open(config.clone()).await?;
     let db = rusqlite::Connection::open(&config.database)?;
     assert_eq!(
         db.query_row(
@@ -1115,7 +1288,7 @@ async fn persisted_delegation() -> Result<()> {
     assert_eq!(provider.refreshes.load(Ordering::SeqCst), 2);
     drop(access);
     drop(app);
-    let app = Server::open(config.clone(), Some(module)).await?;
+    let app = Server::open(config.clone()).await?;
     provider.unavailable.store(false, Ordering::SeqCst);
     let access = app.authenticate(&combined).await.unwrap();
     assert_eq!(provider.refreshes.load(Ordering::SeqCst), 2);
@@ -1244,7 +1417,7 @@ async fn static_tokens() -> Result<()> {
         "database":dir.path().join("grants.sqlite"),"max_instances":8,
         "static_tokens":[entry("red"),entry("blue")]
     }))?;
-    let app = Server::open(config.clone(), None).await?;
+    let app = Server::open(config.clone()).await?;
     let red = app.authenticate("static_red").await.unwrap().instance;
     let blue = app.authenticate("static_blue").await.unwrap().instance;
     assert!(Arc::ptr_eq(&red.runtime, &blue.runtime));
@@ -1272,7 +1445,7 @@ async fn static_tokens() -> Result<()> {
 
     let mut removed = config.clone();
     removed.static_tokens.remove(0);
-    let app = Server::open(removed, None).await?;
+    let app = Server::open(removed).await?;
     for token in ["static_red", &child, &grandchild] {
         assert!(matches!(
             app.authenticate(token).await,
@@ -1283,7 +1456,7 @@ async fn static_tokens() -> Result<()> {
     drop(app);
 
     config.static_tokens[0].configuration = Some(Text("restored".into()));
-    let app = Server::open(config, None).await?;
+    let app = Server::open(config).await?;
     assert!(app.authenticate(&child).await.is_ok());
     let listener = UnixListener::bind(&pasiv)?;
     let url = start(TcpListener::bind("127.0.0.1:0").await?, router(app)).await;

@@ -23,7 +23,7 @@ fn weir_aad(id: i64) -> [u8; 9] {
 
 #[derive(Clone)]
 enum Parent {
-    Subject(String),
+    Subject(String, String),
     Grant(i64),
     Static(Hash),
 }
@@ -35,6 +35,7 @@ struct Entry {
 }
 
 pub struct Store {
+    roots: BTreeMap<String, Arc<Instance>>,
     users: HashMap<String, Arc<policy::User>>,
     db: Connection,
     key: LessSafeKey,
@@ -44,6 +45,12 @@ pub struct Store {
     sessions: HashMap<i64, watch::Sender<()>>,
     // A second server could otherwise retain a stale cache after revocation.
     _lock: File,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct Identity {
+    pub sub: String,
+    pub weir: Option<String>,
 }
 
 pub struct Access {
@@ -101,6 +108,9 @@ impl Store {
             tx.execute_batch("ALTER TABLE upstreams RENAME TO old_upstreams")?;
         }
         tx.execute_batch(include_str!("schema.sql"))?;
+        if !tx.column_exists(None, "upstreams", "oidc_weir")? {
+            tx.execute_batch("ALTER TABLE upstreams ADD COLUMN oidc_weir TEXT DEFAULT 'pasiv';")?;
+        }
         if migrate {
             tx.execute_batch(
                 "INSERT INTO upstreams(child,name,parent,subject)
@@ -121,6 +131,7 @@ impl Store {
         let mut store = Self {
             db,
             identity_scope,
+            roots: BTreeMap::new(),
             users: HashMap::new(),
             key: LessSafeKey::new(key),
             active: HashMap::new(),
@@ -265,13 +276,48 @@ impl Store {
             .optional()?)
     }
 
-    pub fn identity(&self, access: Hash) -> Result<Option<Option<String>>> {
+    pub fn mint(&self, access: Hash, weir: &str, hash: Hash, config: &Config) -> Result<Http<u64>> {
+        let now = oauth::now();
+        // Only the login credential appears in sessions. Scoped tokens cannot mint.
+        let row = self
+            .db
+            .query_row(
+                "SELECT id,sub,access_exp FROM sessions
+             WHERE access_hash=? AND sub IS NOT NULL AND access_exp>?",
+                params![access, now],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, u64>(2)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((id, sub, exp)) = row else {
+            return Ok(Err(Status::UNAUTHORIZED));
+        };
+        if !config.assigned(&sub, weir) {
+            return Ok(Err(Status::FORBIDDEN));
+        }
+        self.db.execute(
+            "INSERT INTO scoped_tokens(hash,session,weir) VALUES (?,?,?)",
+            params![hash, id, weir],
+        )?;
+        Ok(Ok(exp - now))
+    }
+
+    pub fn identity(&self, access: Hash) -> Result<Option<Option<Identity>>> {
         Ok(self
             .db
             .query_row(
-                "SELECT sub FROM sessions WHERE access_hash=? AND access_exp>?",
+                "SELECT sub,weir FROM session_access WHERE access_hash=? AND access_exp>?",
                 params![access, oauth::now()],
-                |r| r.get(0),
+                |r| {
+                    let sub: Option<String> = r.get(0)?;
+                    let weir = r.get(1)?;
+                    Ok(sub.map(|sub| Identity { sub, weir }))
+                },
             )
             .optional()?)
     }
@@ -303,22 +349,28 @@ impl Store {
         Ok(true)
     }
 
-    pub fn session(&mut self, root: &Instance, hash: Hash) -> Result<Option<Access>> {
+    pub fn session(&mut self, hash: Hash, direct: Option<&str>) -> Result<Option<Access>> {
         let row = self
             .db
             .query_row(
-                "SELECT id,sub,access_exp FROM sessions WHERE sub IS NOT NULL AND access_hash=? AND access_exp>?",
-                params![hash, oauth::now()],
+                "SELECT id,sub,access_exp,coalesce(weir,?3) FROM session_access
+                 WHERE sub IS NOT NULL AND access_hash=?1 AND access_exp>?2
+                 AND (weir IS NOT NULL OR ?3 IS NOT NULL)",
+                params![hash, oauth::now(), direct],
                 |r| {
                     Ok((
                         r.get::<_, i64>(0)?,
                         r.get::<_, String>(1)?,
                         r.get::<_, u64>(2)?,
+                        r.get::<_, String>(3)?,
                     ))
                 },
             )
             .optional()?;
-        let Some((id, sub, exp)) = row else {
+        let Some((id, sub, exp, weir)) = row else {
+            return Ok(None);
+        };
+        let Some(root) = self.roots.get(&weir) else {
             return Ok(None);
         };
         let revoked = self
@@ -332,7 +384,7 @@ impl Store {
                 ..Env::default()
             }),
             lifetime: Lifetime {
-                parent: Parent::Subject(sub),
+                parent: Parent::Subject(sub, weir),
                 expires: Some(exp),
                 revoked,
             },
@@ -400,6 +452,7 @@ impl Store {
             "INSERT INTO spent(hash,session) VALUES (?,?)",
             params![hash, id],
         )?;
+        tx.execute("DELETE FROM scoped_tokens WHERE session=?", [id])?;
         tx.execute(
             "UPDATE sessions SET access_hash=?,access_exp=?,refresh_hash=?,refresh_exp=? WHERE id=?",
             params![digest(&pair.access_token), pair.access_exp, digest(&pair.refresh_token),
@@ -411,11 +464,33 @@ impl Store {
 
     pub async fn restore(
         &mut self,
-        root: Option<&Arc<Instance>>,
+        roots: BTreeMap<String, Arc<Instance>>,
         static_roots: BTreeMap<Hash, Arc<Instance>>,
-        limit: usize,
+        config: &Config,
     ) -> Result<()> {
-        ensure!(self.count()? <= limit, "stored weirs exceed max_instances");
+        self.roots = roots;
+        if config.oidc.is_some() {
+            // A login follows current assignments. Only scoped tokens pin a name.
+            let tx = self.db.transaction()?;
+            let tokens = tx
+                .prepare("SELECT hash,sub,weir FROM scoped_tokens JOIN sessions ON session=id")?
+                .query_map([], |row| {
+                    let sub: String = row.get(1)?;
+                    let name: String = row.get(2)?;
+                    Ok((row.get::<_, Hash>(0)?, config.assigned(&sub, &name)))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for (hash, assigned) in tokens {
+                if !assigned {
+                    tx.execute("DELETE FROM scoped_tokens WHERE hash=?", [hash])?;
+                }
+            }
+            tx.commit()?;
+        }
+        ensure!(
+            self.count()? <= config.max_instances,
+            "stored weirs exceed max_instances"
+        );
         let mut modules = HashMap::new();
         let mut query = self
             .db
@@ -436,9 +511,9 @@ impl Store {
             "SELECT id,token_hash,module,configuration,sealed FROM weirs
                       LEFT JOIN weir_secrets ON weir=id ORDER BY id",
         )?;
-        let mut upstreams = self
-            .db
-            .prepare("SELECT name,parent,subject,static_hash FROM upstreams WHERE child=?")?;
+        let mut upstreams = self.db.prepare(
+            "SELECT name,parent,subject,static_hash,oidc_weir FROM upstreams WHERE child=?",
+        )?;
         let mut rows = query.query([])?;
         'grants: while let Some(row) = rows.next()? {
             let id = row.get(0)?;
@@ -449,15 +524,18 @@ impl Store {
                     instances.get(&parent).context("missing upstream")?.clone()
                 } else if let Some(hash) = edge.get::<_, Option<Hash>>(3)? {
                     static_roots.get(&hash).cloned()
-                } else if let Some(root) = root {
-                    let sub: String = edge.get(2)?;
-                    let subject = self.users.get(&sub).context("unknown subject")?;
-                    Some(root.bind_root(Env {
-                        user: Some(subject.clone()),
-                        ..Env::default()
-                    }))
                 } else {
-                    None
+                    let sub: String = edge.get(2)?;
+                    let name: String = edge.get(4)?;
+                    if config.assigned(&sub, &name) {
+                        let subject = self.users.get(&sub).context("unknown subject")?;
+                        Some(self.roots[&name].bind_root(Env {
+                            user: Some(subject.clone()),
+                            ..Env::default()
+                        }))
+                    } else {
+                        None
+                    }
                 };
                 // A missing deployment root disables the whole grant and its
                 // descendants. Keep every edge for the next restart.
@@ -586,14 +664,14 @@ impl Store {
             )?;
         }
         for (name, parent) in &parents {
-            let (upstream, subject, static_hash) = match &parent.lifetime.parent {
-                Parent::Subject(sub) => (None, Some(sub), None),
-                Parent::Grant(id) => (Some(id), None, None),
-                Parent::Static(hash) => (None, None, Some(hash)),
+            let (upstream, subject, static_hash, weir) = match &parent.lifetime.parent {
+                Parent::Subject(sub, weir) => (None, Some(sub), None, Some(weir)),
+                Parent::Grant(id) => (Some(id), None, None, None),
+                Parent::Static(hash) => (None, None, Some(hash), None),
             };
             tx.execute(
-                "INSERT INTO upstreams(child,name,parent,subject,static_hash) VALUES (?,?,?,?,?)",
-                params![id, name, upstream, subject, static_hash],
+                "INSERT INTO upstreams(child,name,parent,subject,static_hash,oidc_weir) VALUES (?,?,?,?,?,?)",
+                params![id, name, upstream, subject, static_hash, weir],
             )?;
         }
         tx.commit()?;

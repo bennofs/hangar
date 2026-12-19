@@ -135,7 +135,7 @@ async fn probe(file: &str, backend: Backend) -> Result<()> {
     });
     memory("before load")?;
     let start = Instant::now();
-    let mut app = Server::open(config, None).await?;
+    let mut app = Server::open(config).await?;
     let tls = matches!(backend, Backend::Tls(_));
     Arc::get_mut(&mut app).unwrap().spike = Some(backend);
     let instance = app.authenticate(token).await.unwrap().instance;

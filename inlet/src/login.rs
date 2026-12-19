@@ -28,8 +28,47 @@ pub async fn identity(State(app): State<App>, headers: HeaderMap) -> Http<Respon
     match app.database(move |store| store.identity(access)).await? {
         None => Err(Status::UNAUTHORIZED),
         Some(None) => Ok(Status::ACCEPTED.into_response()),
-        Some(Some(sub)) => Ok(Json(json!({"sub":sub})).into_response()),
+        Some(Some(identity)) => {
+            let sub = identity.sub;
+            let mut response = json!({"sub": sub});
+            if let Some(weir) = identity.weir {
+                response["weir"] = json!(weir);
+            } else {
+                let names: Vec<_> = app
+                    .config
+                    .oidc_weirs
+                    .iter()
+                    .filter(|(_, spec)| spec.allows(&sub))
+                    .map(|(name, _)| name)
+                    .collect();
+                response["weirs"] = json!(names);
+                if let Some(name) = app.config.direct_weir() {
+                    response["weir"] = json!(name);
+                }
+            }
+            Ok(Json(response).into_response())
+        }
     }
+}
+
+#[derive(Deserialize)]
+pub struct TokenRequest {
+    weir: String,
+}
+
+pub async fn token(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Json(request): Json<TokenRequest>,
+) -> Http<Json<Value>> {
+    let access = digest(bearer(&headers)?);
+    let token = secret("access_");
+    let hash = digest(&token);
+    let server = app.clone();
+    let expires_in = app
+        .database(move |store| store.mint(access, &request.weir, hash, &server.config))
+        .await??;
+    Ok(Json(json!({"access_token":token, "expires_in":expires_in})))
 }
 
 #[derive(Deserialize)]
@@ -152,6 +191,9 @@ pub async fn callback(
                 app.config.claims_ttl_seconds,
             )
             .await?;
+        if !app.config.oidc_weirs.values().any(|spec| spec.allows(&sub)) {
+            return Err(Status::FORBIDDEN);
+        }
         let subject = app.store.lock().await.user(sub);
         let _guard = subject.refresh.lock().await;
         let user = subject.clone();
