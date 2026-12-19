@@ -1,10 +1,11 @@
 //! Public wire types from pasiv/server/src/api.rs, Git blob
-//! 8d315b547b9319d35d331e1207e0ba8a75ca8604.
+//! e286f6cd7d6a4740b6916a8a027f6377c08dfca5.
 //! Use Inlet’s re-export of serde_cbor::Value.
 use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Request {
+    #[serde(default)]
     pub namespace: String,
     pub version: u8,
     #[serde(flatten)]
@@ -31,6 +32,9 @@ pub enum Kind {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum BrokerOp {
+    ListNamespaces {
+        prefix: Option<String>,
+    },
     Get {
         kind: Kind,
         id: String,

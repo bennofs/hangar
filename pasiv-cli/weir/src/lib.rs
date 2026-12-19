@@ -1,42 +1,69 @@
 mod pasiv;
 
 use futures_util::future::{Either, select};
-use inlet_weir::{Bytes, Context, Denial, from_slice};
-use pasiv::Request;
+use inlet_weir::{Bytes, Context, Denial, Value, from_slice, to_vec};
+use pasiv::{BrokerOp, Operation, Request, SupervisorOp};
 use std::pin::pin;
 
-fn allowed(sub: &str, input: &[u8]) -> bool {
-    if sub.trim().is_empty() || sub.contains("::") || sub.ends_with(':') || input.len() > 4 << 20 {
-        return false;
-    }
-    let Ok(req) = from_slice::<Request>(input) else {
-        return false;
+fn namespace_prefix<'a>(configuration: &'a Value, sub: Option<&'a str>) -> Option<&'a str> {
+    let prefix = match configuration {
+        Value::Null => sub.filter(|s| !s.contains("::"))?,
+        Value::Text(mode) if mode == "oidc" => sub.filter(|s| !s.contains("::"))?,
+        Value::Map(fields) if fields.len() == 1 => {
+            let Value::Text(prefix) = fields.get(&Value::Text("static".into()))? else {
+                return None;
+            };
+            prefix.as_str()
+        }
+        _ => return None,
     };
+    // Leave room for the delimiter and at least one byte of namespace.
+    (prefix.len() <= 252 && !prefix.trim().is_empty() && !prefix.ends_with(':')).then_some(prefix)
+}
+
+fn authorize(configuration: &Value, sub: Option<&str>, input: Bytes) -> Option<Bytes> {
+    let prefix = namespace_prefix(configuration, sub)?;
+    if input.len() > 4 << 20 {
+        return None;
+    }
+    let mut req = from_slice::<Request>(&input).ok()?;
+    if req.version != 1 {
+        return None;
+    }
     let owned = |ns: &str| {
         ns.len() <= 255
             && ns
-                .split_once("::")
-                .is_some_and(|(owner, suffix)| owner == sub && !suffix.trim().is_empty())
+                .strip_prefix(prefix)
+                .and_then(|s| s.strip_prefix("::"))
+                .is_some_and(|suffix| !suffix.trim().is_empty())
     };
-    req.version == 1
-        && owned(&req.namespace)
-        && match req.op {
-            pasiv::Operation::Supervisor(pasiv::SupervisorOp::Copy {
-                to_namespace: Some(ns),
-                ..
-            }) => owned(&ns),
-            _ => true,
+    if let Operation::Broker(BrokerOp::ListNamespaces { prefix: filter }) = &mut req.op {
+        if !req.namespace.is_empty() && !owned(&req.namespace) {
+            return None;
         }
+        // Listing spans namespaces. Only the trusted prefix may reach Pasiv.
+        *filter = Some(prefix.to_owned());
+        return to_vec(&req).ok();
+    }
+    if let Operation::Supervisor(SupervisorOp::Copy {
+        to_namespace: Some(ns),
+        ..
+    }) = &req.op
+        && !owned(ns)
+    {
+        return None;
+    }
+    owned(&req.namespace).then_some(input)
 }
 
 pub async fn handle(ctx: &Context, input: Bytes) -> Result<(), Denial> {
-    if !ctx
-        .env()
-        .user
-        .is_some_and(|user| allowed(&user.sub, &input))
-    {
-        return Err(Denial::new(403, "authorization denied"));
-    }
+    let env = ctx.env();
+    let input = authorize(
+        &env.configuration,
+        env.user.as_ref().map(|u| u.sub.as_str()),
+        input,
+    )
+    .ok_or_else(|| Denial::new(403, "authorization denied"))?;
 
     // Pasiv handles exactly one operation per connection.
     let connection = ctx.open("pasiv");
@@ -57,8 +84,89 @@ inlet_weir::export!(handle);
 #[cfg(test)]
 mod tests {
     use super::*;
-    use inlet_weir::to_vec;
     use serde_json::json;
+
+    fn allowed(sub: &str, input: &[u8]) -> bool {
+        authorize(&Value::Null, Some(sub), input.to_vec()).is_some()
+    }
+
+    fn config(value: serde_json::Value) -> Value {
+        from_slice(&to_vec(&value).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn list_uses_only_the_configured_prefix() {
+        for (configuration, sub, expected) in [
+            (Value::Null, Some("alice"), "alice"),
+            (config(json!("oidc")), Some("alice"), "alice"),
+            (config(json!({"static":"org::team"})), None, "org::team"),
+            (
+                config(json!({"static":"org::team"})),
+                Some("bob"),
+                "org::team",
+            ),
+        ] {
+            for request in [
+                json!({"version":1,"op":"list_namespaces"}),
+                json!({"version":1,"op":"list_namespaces","namespace":"","prefix":null}),
+                json!({"version":1,"op":"list_namespaces","prefix":"other"}),
+            ] {
+                let sent = authorize(&configuration, sub, to_vec(&request).unwrap()).unwrap();
+                assert_eq!(
+                    from_slice::<Value>(&sent).unwrap(),
+                    config(
+                        json!({"version":1,"op":"list_namespaces","namespace":"","prefix":expected})
+                    )
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn list_requires_a_valid_prefix_and_request() {
+        let list = to_vec(&json!({"version":1,"op":"list_namespaces"})).unwrap();
+        assert!(authorize(&Value::Null, None, list.clone()).is_none());
+        for invalid in [
+            json!("unknown"),
+            json!({"static":" "}),
+            json!({"static":"team:"}),
+            json!({"static":true}),
+            json!({"static":"ok","extra":true}),
+        ] {
+            assert!(authorize(&config(invalid), Some("alice"), list.clone()).is_none());
+        }
+        for request in [
+            json!({"version":2,"op":"list_namespaces"}),
+            json!({"version":1,"op":"list_namespaces","extra":true}),
+            json!({"version":1,"op":"list_namespaces","namespace":"bob::n"}),
+            json!({"version":1,"op":"metrics"}),
+        ] {
+            assert!(!allowed("alice", &to_vec(&request).unwrap()));
+        }
+    }
+
+    #[test]
+    fn static_copy_checks_both_nested_namespaces() {
+        let configuration = config(json!({"static":"org::team"}));
+        let copy = |src: &str, dest: &str| {
+            let input = to_vec(
+                &json!({"version":1,"namespace":src,"op":"copy","pod":"p","to_namespace":dest}),
+            )
+            .unwrap();
+            authorize(&configuration, None, input).is_some()
+        };
+        let src = "org::team::src::nested";
+        assert!(copy(src, "org::team::dest::a::b"));
+        for invalid in [
+            "org::team",
+            "org::team:: ",
+            "org::team2::dest",
+            "org::other::n",
+        ] {
+            assert!(!copy(src, invalid));
+            assert!(!copy(invalid, src));
+        }
+    }
 
     #[test]
     fn copy_requires_both_namespaces_to_belong_to_the_subject() {
@@ -71,7 +179,7 @@ mod tests {
                 .unwrap(),
             )
         };
-        assert!(copy("alice::src", "alice::dest"));
+        assert!(copy("alice::src", "alice::dest::nested"));
         for invalid in [
             "bob::dest",
             "dest",
