@@ -65,6 +65,9 @@ enum Op {
     Export { pod: String, path: PathBuf },
     /// List pods, frozen first
     Ls {
+        /// List pods from all accessible namespaces
+        #[arg(long)]
+        all: bool,
         #[arg(long)]
         json: bool,
     },
@@ -438,6 +441,15 @@ fn run() -> Result<()> {
         };
         (Transport::Inlet(inlet), Some(sub))
     };
+    if let Op::Ls { all: true, json } = op {
+        return catalog::list_all(
+            Api {
+                transport: transport.into(),
+                namespace: String::new(),
+            },
+            json,
+        );
+    }
     let namespace = qualify(sub.as_deref(), &namespace)?;
     let api = Api {
         transport: transport.into(),
@@ -468,7 +480,7 @@ fn run() -> Result<()> {
     }
     let c = Catalog::load(&api)?;
     match op {
-        Op::Ls { json } => c.list(json),
+        Op::Ls { json, .. } => c.list(json),
         Op::Inspect { pod } => c.inspect(&pod),
         Op::Run(run) => c.run(run),
         Op::Freeze { pod } => c.freeze(&pod),

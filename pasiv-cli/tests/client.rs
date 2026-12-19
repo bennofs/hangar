@@ -101,6 +101,69 @@ fn list_shows_frozen_pods_first_without_type_prefixes() {
 }
 
 #[test]
+fn list_all_discovers_namespaces_before_loading_each_catalog() {
+    let catalogs = |listener: &TcpListener| {
+        let discovery = accept(listener);
+        assert_eq!(
+            request_in(&discovery, ""),
+            json!({"version":1,"op":"list_namespaces"})
+        );
+        let namespaces = ["alice::dev::east", "alice::prod"];
+        reply(&discovery, json!(namespaces));
+        for (namespace, id) in namespaces.into_iter().zip(["a", "b"]) {
+            let socket = accept(listener);
+            assert_eq!(
+                request_in(&socket, namespace),
+                json!({"version":1,"op":"get","kind":"namespace","id":""})
+            );
+            reply(
+                &socket,
+                json!({
+                    "global":{}, "pods":[{"pod":id,"vms":[{}]}],
+                    "metadata":[{"extension":"pasiv/cli/v1","name":"name/web",
+                                 "spec":{"owner":{"pod":id}}}]
+                }),
+            );
+        }
+    };
+    let output = run(&["ls", "--all"], catalogs);
+    assert!(output.status.success());
+    let table = String::from_utf8(output.stdout).unwrap();
+    let columns: Vec<_> = table
+        .lines()
+        .map(|line| line.split_whitespace().take(2).collect::<Vec<_>>())
+        .collect();
+    assert_eq!(
+        columns,
+        [
+            ["NAMESPACE", "NAME"],
+            ["alice::dev::east", "web"],
+            ["alice::prod", "web"]
+        ]
+    );
+
+    let output = run(&["ls", "--all", "--json"], catalogs);
+    assert!(output.status.success());
+    let rows: Vec<Value> = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["namespace"], "alice::dev::east");
+    assert_eq!(rows[0]["id"], "a");
+    assert_eq!(rows[1]["namespace"], "alice::prod");
+    assert_eq!(rows[1]["id"], "b");
+}
+
+#[test]
+fn list_all_with_no_namespaces_returns_an_empty_array() {
+    let output = run(&["ls", "--all", "--json"], |listener| {
+        let socket = accept(listener);
+        assert_eq!(request_in(&socket, "")["op"], "list_namespaces");
+        reply(&socket, json!([]));
+    });
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"[]\n");
+}
+
+#[test]
 fn inspect_shows_member_names_and_source() {
     let output = run(&["inspect", "builder"], |l| {
         state(l);

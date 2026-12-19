@@ -255,7 +255,11 @@ impl<'a> Catalog<'a> {
         print_json(info)
     }
     pub fn list(&self, json: bool) -> Result<()> {
-        list(self.pods.iter().map(|p| self.describe(p)).collect(), json)
+        list(
+            self.pods.iter().map(|p| self.describe(p)).collect(),
+            json,
+            false,
+        )
     }
     pub fn destination(&self, name: &str) -> Result<String> {
         validate(name)?;
@@ -566,10 +570,28 @@ impl<'a> Catalog<'a> {
         Ok(())
     }
 }
-fn list(mut rows: Vec<Value>, json: bool) -> Result<()> {
-    fn sort_key(row: &Value) -> (bool, &str, &str) {
+pub fn list_all(mut api: Api, json: bool) -> Result<()> {
+    let namespaces: Vec<String> = serde_json::from_value(api.call("list_namespaces", json!({}))?)
+        .context("Could not read the namespace list from Pasiv")?;
+    let mut rows = Vec::new();
+    for namespace in namespaces {
+        api.namespace = namespace;
+        let catalog = Catalog::load(&api)
+            .with_context(|| format!("Could not list namespace {}", api.namespace))?;
+        for pod in &catalog.pods {
+            let mut row = catalog.describe(pod);
+            row["namespace"] = json!(api.namespace);
+            rows.push(row);
+        }
+    }
+    list(rows, json, true)
+}
+
+fn list(mut rows: Vec<Value>, json: bool, all: bool) -> Result<()> {
+    fn sort_key(row: &Value) -> (bool, &str, &str, &str) {
         (
             row["frozen"] != true,
+            row["namespace"].as_str().unwrap_or_default(),
             row["name"].as_str().unwrap_or_default(),
             row["id"].as_str().unwrap_or_default(),
         )
@@ -578,6 +600,16 @@ fn list(mut rows: Vec<Value>, json: bool) -> Result<()> {
     if json {
         println!("{}", serde_json::to_string_pretty(&rows)?);
         return Ok(());
+    }
+    let namespace_width = rows
+        .iter()
+        .filter_map(|row| row["namespace"].as_str())
+        .map(str::len)
+        .max()
+        .unwrap_or(0)
+        .max("NAMESPACE".len());
+    if all {
+        print!("{:<namespace_width$}  ", "NAMESPACE");
     }
     let names: Vec<_> = rows
         .iter()
@@ -600,6 +632,9 @@ fn list(mut rows: Vec<Value>, json: bool) -> Result<()> {
         "NAME", "STATE", "CHECKPOINT", "MEMORY", "CPUS"
     );
     for (row, name) in rows.iter().zip(names) {
+        if all {
+            print!("{:<namespace_width$}  ", row["namespace"].as_str().unwrap());
+        }
         let memory = match row["memory"].as_u64() {
             Some(m) if m % 1024 == 0 => format!("{} GiB", m / 1024),
             Some(m) => format!("{m} MiB"),
