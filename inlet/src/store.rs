@@ -1,8 +1,10 @@
 //! SQLite stores original WASM, named policy edges and hashed Inlet
 //! credentials. Provider credentials are encrypted per subject, weir secrets per grant.
 use super::{Config, Env, Http, Instance, Status, digest, oauth, policy};
+use crate::policy::{StateSnapshot, WeirState};
 use anyhow::{Context, Result, ensure};
 use base64::Engine;
+use inlet_weir::{UpdateResult, Value};
 use ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::{
@@ -36,6 +38,12 @@ impl Credential {
 fn weir_aad(id: i64) -> [u8; 9] {
     let mut aad = [0xff; 9];
     aad[1..].copy_from_slice(&id.to_be_bytes());
+    aad
+}
+
+fn state_aad(id: i64) -> [u8; 9] {
+    let mut aad = weir_aad(id);
+    aad[0] = 0xfe;
     aad
 }
 
@@ -218,6 +226,63 @@ impl Store {
         .map_err(|_| anyhow::anyhow!("could not encrypt record"))?;
         data.extend(nonce);
         Ok(data)
+    }
+
+    fn load_state(&self, id: i64, sealed: Option<Vec<u8>>) -> Result<Arc<WeirState>> {
+        let snapshot = match sealed {
+            Some(blob) => self.unseal(&state_aad(id), blob)?,
+            None => StateSnapshot::default(),
+        };
+        Ok(Arc::new(WeirState {
+            id,
+            current: Arc::new(snapshot).into(),
+        }))
+    }
+
+    pub fn root_state(&self, name: &str) -> Result<Arc<WeirState>> {
+        self.db.execute(
+            "INSERT INTO weir_state(root) VALUES (?) ON CONFLICT(root) DO NOTHING",
+            [name],
+        )?;
+        let (id, sealed) = self.db.query_row(
+            "SELECT id,sealed FROM weir_state WHERE root=?",
+            [name],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        self.load_state(id, sealed)
+    }
+
+    // The exclusive database lock and Store mutex serialize all writers.
+    // Publish only after SQLite commits, even if the caller was cancelled.
+    pub fn update_state(
+        &mut self,
+        env: &Env,
+        expected: u64,
+        value: Value,
+    ) -> Result<(UpdateResult, u64)> {
+        let shared = &env.shared;
+        let revision = shared.current.read().unwrap().state_revision;
+        if revision != expected {
+            return Ok((UpdateResult::Conflict, revision));
+        }
+        let next = StateSnapshot {
+            state: Some(value),
+            state_revision: revision
+                .checked_add(1)
+                .context("state revision exhausted")?,
+        };
+        env.encode(&next)?;
+        let sealed = Self::seal(&self.key, &state_aad(shared.id), &next)?;
+        ensure!(
+            self.db.execute(
+                "UPDATE weir_state SET sealed=? WHERE id=?",
+                params![sealed, shared.id]
+            )? == 1,
+            "weir removed"
+        );
+        let revision = next.state_revision;
+        *shared.current.write().unwrap() = Arc::new(next);
+        Ok((UpdateResult::Success, revision))
     }
 
     pub fn credentials(&self, sub: &str) -> Result<Option<oauth::Credentials>> {
@@ -631,8 +696,9 @@ impl Store {
         let mut instances = HashMap::<i64, Option<Arc<Instance>>>::new();
         // IDs are topological: a grant can reference only earlier grants.
         let mut query = self.db.prepare(
-            "SELECT id,token_hash,module,configuration,sealed FROM weirs
-                      LEFT JOIN weir_secrets ON weir=id ORDER BY id",
+            "SELECT w.id,token_hash,module,configuration,s.sealed,t.id,t.sealed FROM weirs w
+                      LEFT JOIN weir_secrets s ON s.weir=w.id
+                      JOIN weir_state t ON t.weir=w.id ORDER BY w.id",
         )?;
         let mut upstreams = self.db.prepare(
             "SELECT name,parent,subject,static_hash,root_weir FROM upstreams WHERE child=?",
@@ -672,6 +738,7 @@ impl Store {
                 "invalid stored upstream count"
             );
             let mut env = Env::delegated(parents.values().map(|p| &p.env));
+            env.shared = self.load_state(row.get(5)?, row.get(6)?)?;
             env.configuration = serde_cbor::from_slice(row.get_ref(3)?.as_blob()?)?;
             if let Some(blob) = row.get(4)? {
                 env.secrets = Some(self.unseal(&weir_aad(id), blob)?);
@@ -760,6 +827,8 @@ impl Store {
             params![hash, module, serde_cbor::to_vec(&configuration)?],
         )?;
         let id = tx.last_insert_rowid();
+        tx.execute("INSERT INTO weir_state(weir) VALUES (?)", [id])?;
+        let state_id = tx.last_insert_rowid();
         let secrets = (secrets != inlet_weir::Value::Null).then_some(secrets);
         if let Some(value) = &secrets {
             let sealed = Self::seal(&self.key, &weir_aad(id), value)?;
@@ -780,9 +849,11 @@ impl Store {
             )?;
         }
         tx.commit()?;
+        let state = self.load_state(state_id, None)?;
         let (_, shared) = self.modules.entry(wasm).or_insert((module, runtime));
         shared.grow(size as usize);
         let mut env = Env::delegated(parents.values().map(|p| &p.instance.env));
+        env.shared = state;
         env.configuration = Some(configuration);
         env.secrets = secrets;
         let instance = Instance::bind(

@@ -52,6 +52,12 @@ fn null() -> Value {
 #[non_exhaustive]
 pub struct Env {
     pub user: Option<User>,
+    /// Latest committed value for this registration, initially null.
+    #[serde(default = "null")]
+    pub state: Value,
+    /// Advances on every successful update, even if the value is unchanged.
+    #[serde(default)]
+    pub state_revision: u64,
     #[serde(default = "null")]
     pub configuration: Value,
     /// Private CBOR value for this registration, encrypted at rest by Inlet.
@@ -72,6 +78,8 @@ impl Default for Env {
     fn default() -> Self {
         Self {
             user: None,
+            state: Value::Null,
+            state_revision: 0,
             configuration: Value::Null,
             secrets: Value::Null,
         }
@@ -84,6 +92,7 @@ impl Default for Env {
     deserialize = "B: serde_bytes::Deserialize<'de>"
 ))]
 pub enum Event<B = Bytes> {
+    Updated(UpdateResult),
     Request(#[serde(with = "serde_bytes")] B),
     Response {
         id: RequestId,
@@ -104,7 +113,14 @@ pub enum UpstreamResponse<B = Bytes> {
 }
 
 #[derive(Serialize, Deserialize, Debug, PartialEq)]
+pub enum UpdateResult {
+    Success,
+    Conflict,
+}
+
+#[derive(Serialize, Deserialize, Debug, PartialEq)]
 pub enum Action {
+    Update(Value),
     Request {
         upstream: Upstream,
         id: RequestId,
@@ -147,6 +163,7 @@ pub struct Session {
     env: RefCell<Env>,
     next_id: Cell<RequestId>,
     requests: Inbox<Bytes>,
+    update_reply: RefCell<Option<Weak<Inbox<UpdateResult>>>>,
     connections: RefCell<BTreeMap<RequestId, Weak<Inbox<UpstreamResponse>>>>,
     actions: RefCell<Vec<Action>>,
 }
@@ -190,6 +207,11 @@ impl Session {
     #[cfg(any(target_arch = "wasm32", test))]
     fn dispatch(&self, event: Event) {
         match event {
+            Event::Updated(result) => {
+                if let Some(reply) = self.update_reply.take().and_then(|w| w.upgrade()) {
+                    reply.push(result);
+                }
+            }
             Event::Request(bytes) => self.requests.push(bytes),
             Event::Response { id, result } => {
                 // A reply may still be in flight after its connection is dropped.
@@ -198,6 +220,20 @@ impl Session {
                 }
             }
         }
+    }
+
+    /// Replace the shared state if unchanged since session start or the last
+    /// update result. On conflict, recompute from env() before retrying.
+    /// Only one update may be outstanding, even if its future is dropped.
+    pub async fn update(&self, state: Value) -> UpdateResult {
+        let reply = Rc::new(Inbox::default());
+        assert!(
+            self.update_reply.borrow().is_none(),
+            "update already pending"
+        );
+        self.update_reply.replace(Some(Rc::downgrade(&reply)));
+        self.actions.borrow_mut().push(Action::Update(state));
+        reply.recv().await
     }
 
     /// Wait for a follow-up client request.

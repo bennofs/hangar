@@ -41,3 +41,7 @@ crate-type = ["cdylib"]
 [[example]]
 name = "ssh"
 crate-type = ["cdylib"]
+
+[[example]]
+name = "state"
+crate-type = ["cdylib"]

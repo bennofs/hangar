@@ -177,21 +177,26 @@ impl Operation {
             let mut children = JoinSet::new();
             let mut streams = HashMap::<RequestId, (String, _)>::new();
             let mut open = true;
+            let mut updated = None;
             loop {
-                let event = tokio::select! {
-                    request = requests.recv(), if open => match request {
-                        Some(bytes) => Event::Request(bytes),
-                        None => { open = false; continue }
-                    },
-                    Some((id, result)) = rx.recv(), if !streams.is_empty() => {
-                        if !matches!(result, Response::Data(_)) { streams.remove(&id); }
-                        Event::Response { id, result }
+                let event = if let Some(result) = updated.take() {
+                    Event::Updated(result)
+                } else {
+                    tokio::select! {
+                        request = requests.recv(), if open => match request {
+                            Some(bytes) => Event::Request(bytes),
+                            None => { open = false; continue }
+                        },
+                        Some((id, result)) = rx.recv(), if !streams.is_empty() => {
+                            if !matches!(result, Response::Data(_)) { streams.remove(&id); }
+                            Event::Response { id, result }
+                        }
+                        Some(result) = children.join_next(), if !children.is_empty() => {
+                            result?;
+                            continue
+                        }
+                        else => return Ok(Response::End),
                     }
-                    Some(result) = children.join_next(), if !children.is_empty() => {
-                        result?;
-                        continue
-                    }
-                    else => return Ok(Response::End),
                 };
                 self.app
                     .ensure_current(&node)
@@ -199,6 +204,20 @@ impl Operation {
                     .map_err(|_| anyhow::anyhow!("identity unavailable"))?;
                 for action in connection.invoke(&node.env, event).await? {
                     match action {
+                        Action::Update(value) => {
+                            ensure!(updated.is_none(), "multiple updates in one invocation");
+                            let expected = connection.expected_revision.unwrap();
+                            let instance = node.clone();
+                            let (result, revision) = self
+                                .app
+                                .database(move |store| {
+                                    store.update_state(&instance.env, expected, value)
+                                })
+                                .await
+                                .map_err(|_| anyhow::anyhow!("state update failed"))?;
+                            connection.expected_revision = Some(revision);
+                            updated = Some(result);
+                        }
                         Action::End => return Ok(Response::End),
                         Action::Deny { code, message } => return denial(code, message),
                         Action::Respond(bytes) => {

@@ -1,7 +1,7 @@
 use anyhow::{Result, ensure};
 use hyperlight_wasm::{LoadedWasmSandbox, SandboxBuilder, Snapshot};
 use inlet_weir::{Action, Event, MAX_ACTIONS, MAX_ENV, MAX_EVENT};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     sync::{
@@ -66,14 +66,44 @@ impl Serialize for User {
     }
 }
 
+#[derive(Default, Serialize, Deserialize)]
+pub struct StateSnapshot {
+    pub state: Option<serde_cbor::Value>,
+    pub state_revision: u64,
+}
+
+#[derive(Default)]
+pub struct WeirState {
+    pub id: i64,
+    pub current: std::sync::RwLock<Arc<StateSnapshot>>,
+}
+
 #[derive(Serialize, Clone, Default)]
 pub struct Env {
     pub user: Option<Arc<User>>,
     pub configuration: Option<serde_cbor::Value>,
     pub secrets: Option<serde_cbor::Value>,
+    #[serde(skip)]
+    pub shared: Arc<WeirState>,
 }
 
 impl Env {
+    pub fn encode(&self, snapshot: &StateSnapshot) -> Result<Vec<u8>> {
+        #[derive(Serialize)]
+        struct Invocation<'a> {
+            #[serde(flatten)]
+            env: &'a Env,
+            #[serde(flatten)]
+            snapshot: &'a StateSnapshot,
+        }
+        let bytes = serde_cbor::to_vec(&Invocation {
+            env: self,
+            snapshot,
+        })?;
+        ensure!(bytes.len() <= MAX_ENV, "weir environment too large");
+        Ok(bytes)
+    }
+
     pub fn delegated<'a>(mut parents: impl Iterator<Item = &'a Self>) -> Self {
         // Every root for a subject points to the same live claims record.
         let user = parents
@@ -116,6 +146,7 @@ pub struct Instance {
 pub struct Connection {
     runtime: Arc<Runtime>,
     state: Vec<u8>,
+    pub expected_revision: Option<u64>,
 }
 
 fn timed<T>(
@@ -243,6 +274,7 @@ impl Instance {
     pub fn connect(self: &Arc<Self>) -> Connection {
         Connection {
             state: Vec::new(),
+            expected_revision: None,
             runtime: self.runtime.clone(),
         }
     }
@@ -256,8 +288,12 @@ impl Connection {
         let mut sandbox = runtime.sandbox.clone().lock_owned().await;
         let mut input = std::mem::take(&mut self.state);
         let size = self.runtime.size();
-        let env = serde_cbor::to_vec(env)?;
-        ensure!(env.len() <= MAX_ENV);
+        // Ordinary polls see fresh state without advancing the write baseline.
+        let snapshot = env.shared.current.read().unwrap().clone();
+        self.expected_revision
+            .get_or_insert(snapshot.state_revision);
+        let env = env.encode(&snapshot)?;
+        drop(snapshot);
         let (state, actions) = spawn_blocking(move || {
             input.resize(size, 0);
             let event = serde_cbor::to_vec(&event)?;

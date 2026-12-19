@@ -169,7 +169,7 @@ fn root_order(config: &Config) -> Result<Vec<String>> {
     Ok(order)
 }
 
-async fn load_roots(config: &mut Config) -> Result<BTreeMap<String, Arc<Instance>>> {
+async fn load_roots(config: &mut Config, store: &Store) -> Result<BTreeMap<String, Arc<Instance>>> {
     for names in config
         .oidc
         .iter()
@@ -203,11 +203,9 @@ async fn load_roots(config: &mut Config) -> Result<BTreeMap<String, Arc<Instance
             user: None,
             configuration: spec.configuration.take(),
             secrets: spec.secrets.take(),
+            shared: store.root_state(&name)?,
         };
-        ensure!(
-            serde_cbor::to_vec(&env)?.len() <= inlet_weir::MAX_ENV,
-            "static weir environment too large"
-        );
+        env.encode(&env.shared.current.read().unwrap())?;
         let key = (spec.weir.clone(), spec.session_size);
         let runtime = match runtimes.entry(key) {
             std::collections::btree_map::Entry::Occupied(entry) => entry.get().clone(),
@@ -246,8 +244,8 @@ impl Server {
         } else {
             None
         };
-        let roots = load_roots(&mut config).await?;
         let mut store = Store::open(&config)?;
+        let roots = load_roots(&mut config, &store).await?;
         store.restore(roots, &config).await?;
         let app = Arc::new(Self {
             #[cfg(test)]

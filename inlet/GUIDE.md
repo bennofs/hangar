@@ -445,7 +445,7 @@ inlet_weir::export!(handle);
 
 The SDK calls `handle` once per client connection with the first request.
 Rust compiles the async function into a future. The SDK polls the same
-future on each subsequent client message or upstream response. Returning
+future on each subsequent client message, upstream response or state update result. Returning
 from `handle` ends the connection and cancels outstanding work.
 
 Use `session.deny(code, message)` or `Action::Deny { code, message }` to
@@ -514,8 +514,35 @@ count and combine examples in `weir/examples/`.
 
 For explicit state machines use `inlet_weir::export!(sync call)` with
 `fn call(env: Env, state: &mut [u8], event: Event<&[u8]>) -> Vec<Action>`.
-The state starts zeroed. Borrowed input lasts for one invocation. Actions
+The per-connection byte buffer starts zeroed. Borrowed input lasts for one invocation. Actions
 run in order. An empty list waits for another event.
+
+## Shared weir state
+
+Each registration starts with `env.state = Value::Null` and
+`env.state_revision = 0`. Inlet encrypts the CBOR state in SQLite and
+restores it on restart. Registrations using the same WASM have independent
+state. All users and delegations reaching a deployment root share its state
+by root name. Reusing the name also reuses its state.
+
+Each event supplies the latest committed snapshot. Save `state_revision`
+before an await and compare it with `session.env().state_revision` afterward
+to detect intervening writes. Even writing the same value advances the
+revision. Changes to claims leave it alone.
+
+`session.update(value).await` replaces the entire state if its revision
+still matches the one at session start or the last update result. Reading
+the environment or receiving other events leaves that comparison unchanged.
+On `UpdateResult::Success`, the write has committed. On
+`UpdateResult::Conflict`, nothing was written. Both outcomes advance the
+session's comparison point. Read the environment again and recompute any
+retry from fresh state. A conflict cannot undo an upstream request.
+
+For synchronous handlers, emit `Action::Update(value)` and wait for
+`Event::Updated(result)`. Only one update may be outstanding. Keep the
+whole environment within 1 MiB, allowing room for varying user claims.
+An oversized write fails the operation without committing. See
+`weir/examples/state.rs` for a read and update loop.
 
 ## Memory and limits
 

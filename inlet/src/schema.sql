@@ -59,3 +59,13 @@ CREATE TABLE IF NOT EXISTS upstreams (
     CHECK ((parent IS NOT NULL) + (subject IS NOT NULL) + (static_hash IS NOT NULL) = 1),
     CHECK (parent < child)
 );
+-- Never reuse an ID while a cancelled session could still have a write in flight.
+CREATE TABLE IF NOT EXISTS weir_state (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    root TEXT UNIQUE,
+    weir INTEGER UNIQUE REFERENCES weirs ON DELETE CASCADE,
+    sealed BLOB,
+    CHECK ((root IS NULL) != (weir IS NULL))
+);
+INSERT INTO weir_state(weir) SELECT id FROM weirs
+    WHERE NOT EXISTS (SELECT 1 FROM weir_state WHERE weir=weirs.id);

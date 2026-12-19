@@ -331,6 +331,7 @@ fn configuration_and_secrets_are_local_cbor_values() -> Result<()> {
         user: None,
         configuration: Some(decoded.configuration),
         secrets: Some(decoded.secrets),
+        ..Env::default()
     };
     let guest = |env: &Env| -> Result<inlet_weir::Env> {
         Ok(serde_cbor::from_slice(&serde_cbor::to_vec(env)?)?)
@@ -1425,8 +1426,9 @@ async fn static_credential_and_scope_expiry() -> Result<()> {
             weirs: ["counts".into()].into(),
         },
     );
+    let mut store = Store::open(&config)?;
     assert!(
-        load_roots(&mut config)
+        load_roots(&mut config, &store)
             .await
             .err()
             .unwrap()
@@ -1436,7 +1438,6 @@ async fn static_credential_and_scope_expiry() -> Result<()> {
     config
         .weirs
         .insert("counts".into(), config.weirs["pasiv"].clone());
-    let mut store = Store::open(&config)?;
     let hash = digest("access_scoped");
     let login = || store::Credential::Static(key);
     assert_eq!(
@@ -1738,6 +1739,14 @@ async fn connect_graph() -> Result<()> {
         &user
     ));
     assert!(template.upstreams["pasiv"].env.user.is_none());
+    assert!(Arc::ptr_eq(
+        &template.upstreams["pasiv"].env.shared,
+        &bound.upstreams["pasiv"].env.shared,
+    ));
+    assert!(!Arc::ptr_eq(
+        &bound.env.shared,
+        &bound.upstreams["pasiv"].env.shared
+    ));
     let url = start(TcpListener::bind("127.0.0.1:0").await?, router(app.clone())).await;
     let call = |token| {
         app.client
@@ -1809,5 +1818,116 @@ async fn connect_ssh_guest() -> Result<()> {
         b"\x06\0\0\0\x0cssh-userauth"
     );
     server.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn state_is_durable_and_versioned_per_root() -> Result<()> {
+    use inlet_weir::{
+        UpdateResult::{Conflict, Success},
+        Value::{Bytes, Integer, Null, Text},
+    };
+    let (config, _, _dir) = fixture().await?;
+    let mut store = Store::open(&config)?;
+    let root = Env {
+        shared: store.root_state("a")?,
+        ..Env::default()
+    };
+    let other = Env {
+        shared: store.root_state("b")?,
+        ..Env::default()
+    };
+    let snapshot = |env: &Env| -> Result<inlet_weir::Env> {
+        Ok(serde_cbor::from_slice(
+            &env.encode(&env.shared.current.read().unwrap())?,
+        )?)
+    };
+    assert_eq!(snapshot(&root)?.state, Null);
+    assert_eq!(store.update_state(&root, 0, Integer(7))?, (Success, 1));
+    assert_eq!(store.update_state(&root, 1, Null)?, (Success, 2));
+    assert_eq!(store.update_state(&root, 0, Integer(8))?, (Conflict, 2));
+    assert_eq!(snapshot(&root)?.state, Null);
+    assert!(
+        store
+            .update_state(&root, 2, Bytes(vec![0; inlet_weir::MAX_ENV]))
+            .is_err()
+    );
+    let value = Text("private state".into());
+    assert_eq!(store.update_state(&root, 2, value.clone())?, (Success, 3));
+    assert_eq!(snapshot(&other)?.state_revision, 0);
+    drop(store);
+    let store = Store::open(&config)?;
+    let restored = snapshot(&Env {
+        shared: store.root_state("a")?,
+        ..Env::default()
+    })?;
+    assert_eq!((restored.state_revision, restored.state), (3, value));
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires KVM and release wasm examples"]
+async fn state_conflicts_across_session_awaits() -> Result<()> {
+    use inlet_weir::{
+        UpdateResult::{self, Conflict, Success},
+        Value::{self, Integer, Null},
+    };
+    use tokio::io::DuplexStream;
+    async fn exchange(
+        stream: &mut DuplexStream,
+        input: Value,
+        expected: (u64, Option<UpdateResult>, u64, Value),
+    ) -> Result<()> {
+        stream.write_all(&serde_cbor::to_vec(&input)?).await?;
+        let mut bytes = vec![0; serde_cbor::to_vec(&expected)?.len()];
+        timeout(Duration::from_secs(5), stream.read_exact(&mut bytes)).await??;
+        assert_eq!(
+            serde_cbor::from_slice::<(u64, Option<UpdateResult>, u64, Value)>(&bytes)?,
+            expected
+        );
+        Ok(())
+    }
+
+    let (mut config, _, _dir) = fixture().await?;
+    fs::write(&config.weirs["pasiv"].weir, example("state")?)?;
+    config.static_tokens.insert(
+        "reader".into(),
+        StaticToken {
+            token_sha256: base64::engine::general_purpose::STANDARD.encode(digest("static_reader")),
+            weirs: ["pasiv".into()].into(),
+        },
+    );
+    let app = Server::open(config.clone()).await?;
+    let token = scoped(&app, "static_reader", "pasiv").await?;
+    let grant = issue(&app, "state", pasiv_upstream(&token), Null, Null, 65536).await?;
+    let other = issue(&app, "state", pasiv_upstream(&token), Null, Null, 65536).await?;
+    let node = app.authenticate(&grant).await.unwrap().instance;
+    let (mut a, left) = tokio::io::duplex(1024);
+    let (mut b, right) = tokio::io::duplex(1024);
+    let first = tokio::spawn(transport::tunnel(left, app.clone(), node.clone()));
+    let second = tokio::spawn(transport::tunnel(right, app.clone(), node));
+    exchange(&mut a, Null, (0, None, 0, Null)).await?;
+    exchange(&mut b, Integer(1), (0, Some(Success), 1, Integer(1))).await?;
+    exchange(&mut b, Integer(2), (1, Some(Success), 2, Integer(2))).await?;
+    exchange(&mut a, Integer(3), (2, Some(Conflict), 2, Integer(2))).await?;
+    exchange(&mut a, Integer(4), (2, Some(Success), 3, Integer(4))).await?;
+    drop((a, b));
+    first.await??;
+    second.await??;
+    drop(app);
+    let app = Server::open(config).await?;
+    for (token, revision, state) in [(grant, 3u64, Integer(4)), (other, 0, Null)] {
+        let node = app.authenticate(&token).await.unwrap().instance;
+        let response = transport::single(app.clone(), node, vec![0xf6]).await?;
+        assert_eq!(
+            response,
+            UpstreamResponse::Data(serde_cbor::to_vec(&(
+                revision,
+                None::<UpdateResult>,
+                revision,
+                state
+            ))?)
+        );
+    }
     Ok(())
 }
