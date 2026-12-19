@@ -1,5 +1,3 @@
-PRAGMA foreign_keys = ON;
-
 CREATE TABLE IF NOT EXISTS subjects (
     sub TEXT PRIMARY KEY,
     identity_scope BLOB NOT NULL,
@@ -38,7 +36,8 @@ CREATE TABLE IF NOT EXISTS upstreams (
     name TEXT NOT NULL,
     parent INTEGER REFERENCES weirs,
     subject TEXT REFERENCES subjects,
+    static_hash BLOB,
     PRIMARY KEY(child,name),
-    CHECK ((parent IS NULL) != (subject IS NULL)),
+    CHECK ((parent IS NOT NULL) + (subject IS NOT NULL) + (static_hash IS NOT NULL) = 1),
     CHECK (parent < child)
 );

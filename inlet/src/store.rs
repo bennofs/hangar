@@ -21,8 +21,15 @@ fn weir_aad(id: i64) -> [u8; 9] {
     aad
 }
 
+#[derive(Clone)]
+enum Parent {
+    Subject(String),
+    Grant(i64),
+    Static(Hash),
+}
+
 struct Entry {
-    id: i64,
+    parent: Parent,
     instance: Arc<Instance>,
     cancel: watch::Sender<()>,
 }
@@ -31,7 +38,7 @@ pub struct Store {
     users: HashMap<String, Arc<policy::User>>,
     db: Connection,
     key: LessSafeKey,
-    identity_scope: Hash,
+    identity_scope: Option<Hash>,
     active: HashMap<Hash, Entry>,
     modules: HashMap<Vec<u8>, (i64, Arc<policy::Runtime>)>,
     sessions: HashMap<i64, watch::Sender<()>>,
@@ -45,7 +52,7 @@ pub struct Access {
 }
 
 pub struct Lifetime {
-    parent: Option<i64>,
+    parent: Parent,
     expires: Option<u64>,
     revoked: watch::Receiver<()>,
 }
@@ -85,14 +92,32 @@ impl Store {
             "database must be private (mode 0600)"
         );
         lock.try_lock()?;
-        let db = Connection::open(&config.database)?;
-        db.execute_batch(include_str!("schema.sql"))?;
+        let mut db = Connection::open(&config.database)?;
+        db.pragma_update(None, "foreign_keys", true)?;
+        let tx = db.transaction()?;
+        let migrate = tx.table_exists(None, "upstreams")?
+            && !tx.column_exists(None, "upstreams", "static_hash")?;
+        if migrate {
+            tx.execute_batch("ALTER TABLE upstreams RENAME TO old_upstreams")?;
+        }
+        tx.execute_batch(include_str!("schema.sql"))?;
+        if migrate {
+            tx.execute_batch(
+                "INSERT INTO upstreams(child,name,parent,subject)
+                SELECT child,name,parent,subject FROM old_upstreams;
+                DROP TABLE old_upstreams;",
+            )?;
+        }
+        tx.commit()?;
         db.execute("DELETE FROM sessions WHERE sub IS NULL", [])?;
         // A subject is only meaningful within its issuer and client registration.
-        let identity_scope = digest(&serde_json::to_string(&(
-            &config.oidc.issuer,
-            &config.oidc.client_id,
-        ))?);
+        let identity_scope = config
+            .oidc
+            .as_ref()
+            .map(|oidc| serde_json::to_string(&(&oidc.issuer, &oidc.client_id)))
+            .transpose()?
+            .as_deref()
+            .map(digest);
         let mut store = Self {
             db,
             identity_scope,
@@ -102,6 +127,9 @@ impl Store {
             modules: HashMap::new(),
             sessions: HashMap::new(),
             _lock: lock,
+        };
+        let Some(identity_scope) = identity_scope else {
+            return Ok(store);
         };
         let subjects = store
             .db
@@ -304,7 +332,7 @@ impl Store {
                 ..Env::default()
             }),
             lifetime: Lifetime {
-                parent: None,
+                parent: Parent::Subject(sub),
                 expires: Some(exp),
                 revoked,
             },
@@ -381,7 +409,12 @@ impl Store {
         Ok(true)
     }
 
-    pub async fn restore(&mut self, root: &Arc<Instance>, limit: usize) -> Result<()> {
+    pub async fn restore(
+        &mut self,
+        root: Option<&Arc<Instance>>,
+        static_roots: BTreeMap<Hash, Arc<Instance>>,
+        limit: usize,
+    ) -> Result<()> {
         ensure!(self.count()? <= limit, "stored weirs exceed max_instances");
         let mut modules = HashMap::new();
         let mut query = self
@@ -397,7 +430,7 @@ impl Store {
             modules.insert(id, runtime.clone());
             self.modules.insert(wasm, (id, runtime));
         }
-        let mut instances = HashMap::<i64, Arc<Instance>>::new();
+        let mut instances = HashMap::<i64, Option<Arc<Instance>>>::new();
         // IDs are topological: a grant can reference only earlier grants.
         let mut query = self.db.prepare(
             "SELECT id,token_hash,module,configuration,sealed FROM weirs
@@ -405,29 +438,32 @@ impl Store {
         )?;
         let mut upstreams = self
             .db
-            .prepare("SELECT name,parent,subject FROM upstreams WHERE child=?")?;
+            .prepare("SELECT name,parent,subject,static_hash FROM upstreams WHERE child=?")?;
         let mut rows = query.query([])?;
-        while let Some(row) = rows.next()? {
+        'grants: while let Some(row) = rows.next()? {
             let id = row.get(0)?;
             let mut parents = BTreeMap::new();
             let mut edges = upstreams.query([id])?;
             while let Some(edge) = edges.next()? {
-                let parent = match edge.get::<_, Option<i64>>(1)? {
-                    Some(parent) => instances
-                        .get(&parent)
-                        .ok_or_else(|| anyhow::anyhow!("missing upstream"))?
-                        .clone(),
-                    None => {
-                        let sub: String = edge.get(2)?;
-                        let subject = self
-                            .users
-                            .get(&sub)
-                            .ok_or_else(|| anyhow::anyhow!("unknown subject"))?;
-                        root.bind_root(Env {
-                            user: Some(subject.clone()),
-                            ..Env::default()
-                        })
-                    }
+                let parent = if let Some(parent) = edge.get::<_, Option<i64>>(1)? {
+                    instances.get(&parent).context("missing upstream")?.clone()
+                } else if let Some(hash) = edge.get::<_, Option<Hash>>(3)? {
+                    static_roots.get(&hash).cloned()
+                } else if let Some(root) = root {
+                    let sub: String = edge.get(2)?;
+                    let subject = self.users.get(&sub).context("unknown subject")?;
+                    Some(root.bind_root(Env {
+                        user: Some(subject.clone()),
+                        ..Env::default()
+                    }))
+                } else {
+                    None
+                };
+                // A missing deployment root disables the whole grant and its
+                // descendants. Keep every edge for the next restart.
+                let Some(parent) = parent else {
+                    instances.insert(id, None);
+                    continue 'grants;
                 };
                 parents.insert(edge.get(0)?, parent);
             }
@@ -444,17 +480,31 @@ impl Store {
                 .get(&row.get::<_, i64>(2)?)
                 .context("missing module")?;
             let instance = Instance::bind(runtime.clone(), parents, env);
-            instances.insert(id, instance.clone());
+            instances.insert(id, Some(instance.clone()));
             if let Some(hash) = row.get::<_, Option<Hash>>(1)? {
                 self.active.insert(
                     hash,
                     Entry {
-                        id,
+                        parent: Parent::Grant(id),
                         instance,
                         cancel: watch::channel(()).0,
                     },
                 );
             }
+        }
+        for (hash, instance) in static_roots {
+            ensure!(
+                !self.active.contains_key(&hash),
+                "static token conflicts with a stored grant"
+            );
+            self.active.insert(
+                hash,
+                Entry {
+                    parent: Parent::Static(hash),
+                    instance,
+                    cancel: watch::channel(()).0,
+                },
+            );
         }
         Ok(())
     }
@@ -466,12 +516,15 @@ impl Store {
             as usize)
     }
 
-    pub fn lookup(&self, hash: Hash) -> Http<Access> {
+    pub fn lookup(&self, hash: Hash, is_static: bool) -> Http<Access> {
         let entry = self.active.get(&hash).ok_or(Status::UNAUTHORIZED)?;
+        if matches!(entry.parent, Parent::Static(_)) != is_static {
+            return Err(Status::UNAUTHORIZED);
+        }
         Ok(Access {
             instance: entry.instance.clone(),
             lifetime: Lifetime {
-                parent: Some(entry.id),
+                parent: entry.parent.clone(),
                 expires: None,
                 revoked: entry.cancel.subscribe(),
             },
@@ -533,13 +586,14 @@ impl Store {
             )?;
         }
         for (name, parent) in &parents {
-            let (upstream, subject) = match parent.lifetime.parent {
-                None => (None, Some(&parent.instance.env.user.as_ref().unwrap().sub)),
-                Some(id) => (Some(id), None),
+            let (upstream, subject, static_hash) = match &parent.lifetime.parent {
+                Parent::Subject(sub) => (None, Some(sub), None),
+                Parent::Grant(id) => (Some(id), None, None),
+                Parent::Static(hash) => (None, None, Some(hash)),
             };
             tx.execute(
-                "INSERT INTO upstreams(child,name,parent,subject) VALUES (?,?,?,?)",
-                params![id, name, upstream, subject],
+                "INSERT INTO upstreams(child,name,parent,subject,static_hash) VALUES (?,?,?,?,?)",
+                params![id, name, upstream, subject, static_hash],
             )?;
         }
         tx.commit()?;
@@ -559,7 +613,7 @@ impl Store {
         self.active.insert(
             hash,
             Entry {
-                id,
+                parent: Parent::Grant(id),
                 instance,
                 cancel: watch::channel(()).0,
             },

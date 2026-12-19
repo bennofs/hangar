@@ -78,6 +78,8 @@ pub async fn authorize(
         .ok_or(Status::GONE)?;
     let url = app
         .provider
+        .as_ref()
+        .ok_or(Status::UNAUTHORIZED)?
         .authorize(&format!("{origin}/callback"), &state, &verifier);
     let secure = if origin.starts_with("https://") {
         "; Secure"
@@ -130,7 +132,8 @@ pub async fn callback(
         .await?
         .ok_or(Status::GONE)?;
     let result = async {
-        if reply.error.is_some() || reply.iss.is_some_and(|iss| iss != app.config.oidc.issuer) {
+        let oidc = app.config.oidc.as_ref().ok_or(Status::UNAUTHORIZED)?;
+        if reply.error.is_some() || reply.iss.is_some_and(|iss| iss != oidc.issuer) {
             return Err(Status::FORBIDDEN);
         }
         let code = reply
@@ -139,6 +142,8 @@ pub async fn callback(
             .ok_or(Status::BAD_REQUEST)?;
         let (sub, credentials) = app
             .provider
+            .as_ref()
+            .ok_or(Status::UNAUTHORIZED)?
             .login(
                 &app.client,
                 &format!("{origin}/callback"),

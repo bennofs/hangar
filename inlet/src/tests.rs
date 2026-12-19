@@ -209,9 +209,9 @@ async fn cancelled_login_cannot_save_a_grant() -> Result<()> {
     let (mut config, _, _dir) = fixture().await?;
     let client = client()?;
     config.oidc = serde_json::from_value(json!({
-        "issuer": config.oidc.issuer, "client_id": "test", "scopes": ["openid","offline_access"]
+        "issuer": config.oidc.as_ref().unwrap().issuer, "client_id": "test", "scopes": ["openid","offline_access"]
     }))?;
-    let oidc = config.oidc.discover(&client).await?;
+    let oidc = config.oidc.as_ref().unwrap().discover(&client).await?;
     let pair = Pair::new(&config);
     let mut store = Store::open(&config)?;
     let access = pending(&mut store, &pair)?;
@@ -242,7 +242,7 @@ async fn cancelled_login_cannot_save_a_grant() -> Result<()> {
 async fn bearer_validation_and_refresh() -> Result<()> {
     let (config, provider, _dir) = fixture().await?;
     let client = client()?;
-    let oidc = config.oidc.discover(&client).await?;
+    let oidc = config.oidc.as_ref().unwrap().discover(&client).await?;
     let verifier = secret("");
     let login = || {
         oidc.login(
@@ -281,7 +281,7 @@ async fn bearer_validation_and_refresh() -> Result<()> {
     }
     drop(store);
     let mut other = config.clone();
-    other.oidc.issuer.push_str("/other");
+    other.oidc.as_mut().unwrap().issuer.push_str("/other");
     assert!(Store::open(&other).is_err());
     let mut store = Store::open(&config)?;
     let rotated = Pair::new(&config);
@@ -375,7 +375,7 @@ async fn delegation() -> Result<()> {
     let (mut config, provider, _dir) = fixture().await?;
     let http = TcpListener::bind("127.0.0.1:0").await?;
     config.public_url = format!("http://{}", http.local_addr()?);
-    let app = Server::open(config, policy::compile(&example("namespace")?)?).await?;
+    let app = Server::open(config, Some(policy::compile(&example("namespace")?)?)).await?;
     let url = start(http, router(app.clone())).await;
     let login = app
         .client
@@ -926,42 +926,16 @@ async fn grow_one_byte_session_to_maximum() -> Result<()> {
 #[tokio::test]
 #[ignore = "requires KVM and release wasm examples"]
 async fn persisted_delegation() -> Result<()> {
-    async fn issue(
-        app: &App,
-        name: &str,
-        upstreams: BTreeMap<String, String>,
-        configuration: inlet_weir::Value,
-        secrets: inlet_weir::Value,
-        session_size: u32,
-    ) -> Result<String> {
-        let registration = RegisterWeir {
-            wasm: example(name)?,
-            configuration,
-            secrets,
-            upstreams,
-            session_size,
-        };
-        let response = delegate(
-            State(app.clone()),
-            serde_cbor::to_vec(&registration)?.into(),
-        )
-        .await
-        .unwrap()
-        .into_response();
-        let body = axum::body::to_bytes(response.into_body(), 1024).await?;
-        Ok(serde_json::from_slice::<Value>(&body)?["token"]
-            .as_str()
-            .unwrap()
-            .into())
-    }
     let (config, provider, _dir) = fixture().await?;
     let module = policy::compile(&example("namespace")?)?;
 
-    let app = Server::open(config.clone(), module.clone()).await?;
+    let app = Server::open(config.clone(), Some(module.clone())).await?;
     let login = |app: App| async move {
         let pair = Pair::new(&app.config);
         let (sub, credentials) = app
             .provider
+            .as_ref()
+            .unwrap()
             .login(
                 &app.client,
                 "https://inlet.test/callback",
@@ -1067,11 +1041,15 @@ async fn persisted_delegation() -> Result<()> {
         Status::NO_CONTENT
     );
     drop(app);
-    // Expire only the client's access token. Persisted grants are independent.
-    rusqlite::Connection::open(&config.database)?
-        .execute("UPDATE sessions SET access_exp=0", [])?;
+    // Simulate an upgrade from the subject/grant-only upstream schema.
+    rusqlite::Connection::open(&config.database)?.execute_batch(
+        "CREATE TABLE previous AS SELECT child,name,parent,subject FROM upstreams;
+         DROP TABLE upstreams;
+         ALTER TABLE previous RENAME TO upstreams;
+         UPDATE sessions SET access_exp=0;",
+    )?;
     *provider.profile.write().unwrap() = json!({"sub":"alice","groups":["new"]});
-    let app = Server::open(config.clone(), module.clone()).await?;
+    let app = Server::open(config.clone(), Some(module.clone())).await?;
     let db = rusqlite::Connection::open(&config.database)?;
     assert_eq!(
         db.query_row(
@@ -1137,7 +1115,7 @@ async fn persisted_delegation() -> Result<()> {
     assert_eq!(provider.refreshes.load(Ordering::SeqCst), 2);
     drop(access);
     drop(app);
-    let app = Server::open(config.clone(), module).await?;
+    let app = Server::open(config.clone(), Some(module)).await?;
     provider.unavailable.store(false, Ordering::SeqCst);
     let access = app.authenticate(&combined).await.unwrap();
     assert_eq!(provider.refreshes.load(Ordering::SeqCst), 2);
@@ -1212,6 +1190,135 @@ async fn unison_probe() -> Result<()> {
             assert_eq!(actions, [Action::Respond(vec![result])], "{name}({byte})");
         }
         eprintln!("{name} passed");
+    }
+    Ok(())
+}
+
+async fn issue(
+    app: &App,
+    name: &str,
+    upstreams: BTreeMap<String, String>,
+    configuration: inlet_weir::Value,
+    secrets: inlet_weir::Value,
+    session_size: u32,
+) -> Result<String> {
+    let registration = RegisterWeir {
+        wasm: example(name)?,
+        configuration,
+        secrets,
+        upstreams,
+        session_size,
+    };
+    let response = delegate(
+        State(app.clone()),
+        serde_cbor::to_vec(&registration)?.into(),
+    )
+    .await
+    .unwrap()
+    .into_response();
+    let body = axum::body::to_bytes(response.into_body(), 1024).await?;
+    Ok(serde_json::from_slice::<Value>(&body)?["token"]
+        .as_str()
+        .unwrap()
+        .into())
+}
+
+#[tokio::test]
+#[ignore = "requires KVM and release wasm examples"]
+async fn static_tokens() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let pasiv = dir.path().join("pasiv.sock");
+    let weir = dir.path().join("count.wasm");
+    fs::write(&weir, example("count")?)?;
+    let entry = |name: &str| {
+        json!({
+            "token_sha256":base64::engine::general_purpose::STANDARD.encode(digest(&format!("static_{name}"))),
+            "weir":weir, "session_size":65536, "configuration":name, "secrets":{"key":name}
+        })
+    };
+    let key = dir.path().join("key");
+    fs::write(&key, rand::random::<[u8; 32]>())?;
+    fs::set_permissions(&key, fs::Permissions::from_mode(0o600))?;
+    let mut config: Config = serde_json::from_value(json!({
+        "listen":"127.0.0.1:0","pasiv":pasiv,"key_file":key,
+        "database":dir.path().join("grants.sqlite"),"max_instances":8,
+        "static_tokens":[entry("red"),entry("blue")]
+    }))?;
+    let app = Server::open(config.clone(), None).await?;
+    let red = app.authenticate("static_red").await.unwrap().instance;
+    let blue = app.authenticate("static_blue").await.unwrap().instance;
+    assert!(Arc::ptr_eq(&red.runtime, &blue.runtime));
+    assert!(red.env.user.is_none());
+    assert_eq!(
+        serde_json::to_value(&red.env.secrets)?,
+        json!({"key":"red"})
+    );
+    assert!(app.authenticate("static_unknown").await.is_err());
+    use inlet_weir::Value::{Null, Text};
+    let child = issue(
+        &app,
+        "proxy",
+        pasiv_upstream("static_red"),
+        Null,
+        Null,
+        65536,
+    )
+    .await?;
+    let mut parents = pasiv_upstream(&child);
+    parents.insert("other".into(), "static_blue".into());
+    let grandchild = issue(&app, "proxy", parents, Null, Null, 65536).await?;
+    assert!(app.authenticate(&grandchild).await.is_ok());
+    drop(app);
+
+    let mut removed = config.clone();
+    removed.static_tokens.remove(0);
+    let app = Server::open(removed, None).await?;
+    for token in ["static_red", &child, &grandchild] {
+        assert!(matches!(
+            app.authenticate(token).await,
+            Err(Status::UNAUTHORIZED)
+        ));
+    }
+    assert!(app.authenticate("static_blue").await.is_ok());
+    drop(app);
+
+    config.static_tokens[0].configuration = Some(Text("restored".into()));
+    let app = Server::open(config, None).await?;
+    assert!(app.authenticate(&child).await.is_ok());
+    let listener = UnixListener::bind(&pasiv)?;
+    let url = start(TcpListener::bind("127.0.0.1:0").await?, router(app)).await;
+    let client = client()?;
+    assert_eq!(
+        client.post(format!("{url}/session")).send().await?.status(),
+        Status::NOT_FOUND
+    );
+    for (token, name) in [("static_blue", "blue"), (grandchild.as_str(), "restored")] {
+        let reply = async {
+            let (mut socket, _) = listener.accept().await?;
+            let expected = request(name, "metrics");
+            let mut bytes = vec![0; expected.len()];
+            socket.read_exact(&mut bytes).await?;
+            assert_eq!(bytes, expected);
+            socket
+                .write_all(&serde_cbor::to_vec(&json!({"vms":7}))?)
+                .await?;
+            anyhow::Ok(())
+        };
+        let call = async {
+            let response = client
+                .post(format!("{url}/call"))
+                .bearer_auth(token)
+                .body(vec![0xf6])
+                .send()
+                .await?
+                .error_for_status()?;
+            assert_eq!(response.bytes().await?[..], [7]);
+            anyhow::Ok(())
+        };
+        timeout(Duration::from_secs(10), async {
+            tokio::try_join!(reply, call)
+        })
+        .await??;
     }
     Ok(())
 }

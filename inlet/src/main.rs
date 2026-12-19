@@ -7,7 +7,7 @@ mod store;
 mod tests;
 mod transport;
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use axum::{
     Json, Router,
     body::Bytes,
@@ -34,17 +34,35 @@ use tokio::{
 
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Config {
-    listen: SocketAddr,
-    public_url: String,
-    pasiv: PathBuf,
+struct StaticToken {
+    token_sha256: String,
     weir: PathBuf,
     session_size: usize,
-    oidc: oauth::Config,
+    configuration: Option<serde_cbor::Value>,
+    secrets: Option<serde_cbor::Value>,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Config {
+    listen: SocketAddr,
+    #[serde(default)]
+    public_url: String,
+    pasiv: PathBuf,
+    #[serde(default)]
+    weir: PathBuf,
+    #[serde(default)]
+    session_size: usize,
+    oidc: Option<oauth::Config>,
+    #[serde(default)]
+    static_tokens: Vec<StaticToken>,
     database: PathBuf,
     key_file: PathBuf,
+    #[serde(default)]
     claims_ttl_seconds: u32,
+    #[serde(default)]
     access_ttl_seconds: u32,
+    #[serde(default)]
     refresh_ttl_seconds: u32,
     max_instances: usize,
 }
@@ -54,10 +72,10 @@ const PREFIX: &str = "inlet_";
 
 struct Server {
     config: Config,
-    root: Arc<Instance>,
+    root: Option<Arc<Instance>>,
     store: Arc<Mutex<Store>>,
     client: reqwest::Client,
-    provider: oauth::Provider,
+    provider: Option<oauth::Provider>,
     builds: Arc<Semaphore>,
     building: Mutex<std::collections::HashMap<[u8; 32], Arc<Mutex<()>>>>,
 }
@@ -78,25 +96,72 @@ fn bearer(headers: &HeaderMap) -> Http<&str> {
         .ok_or(Status::UNAUTHORIZED)
 }
 
+async fn load_static_roots(tokens: Vec<StaticToken>) -> Result<BTreeMap<[u8; 32], Arc<Instance>>> {
+    let mut static_roots = BTreeMap::new();
+    let mut runtimes = BTreeMap::<_, Arc<policy::Runtime>>::new();
+    for token in tokens {
+        let hash: [u8; 32] = base64::engine::general_purpose::STANDARD
+            .decode(&token.token_sha256)?
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("expected a 32-byte token digest"))?;
+        ensure!(!static_roots.contains_key(&hash), "duplicate static token");
+        let env = Env {
+            user: None,
+            configuration: token.configuration,
+            secrets: token.secrets,
+        };
+        ensure!(
+            serde_cbor::to_vec(&env)?.len() <= inlet_weir::MAX_ENV,
+            "static weir environment too large"
+        );
+        let key = (token.weir, token.session_size);
+        let runtime = match runtimes.entry(key) {
+            std::collections::btree_map::Entry::Occupied(entry) => entry.get().clone(),
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                let (path, size) = entry.key();
+                let wasm = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+                let runtime = policy::Runtime::new(policy::compile(&wasm)?, *size).await?;
+                entry.insert(runtime.clone());
+                runtime
+            }
+        };
+        static_roots.insert(hash, Instance::bind(runtime, BTreeMap::new(), env));
+    }
+    Ok(static_roots)
+}
+
 impl Server {
-    async fn open(config: Config, module: Module) -> Result<App> {
-        ensure!(
-            config.claims_ttl_seconds > 0
-                && config.max_instances > 0
-                && config.access_ttl_seconds > 0
-                && config.refresh_ttl_seconds > config.access_ttl_seconds
-        );
-        let public_url = oauth::validate_url(&config.public_url)?;
-        ensure!(
-            public_url.origin().ascii_serialization() == config.public_url,
-            "public_url must be an origin without a trailing slash"
-        );
+    async fn open(mut config: Config, module: Option<Module>) -> Result<App> {
+        ensure!(config.max_instances > 0);
         let client = client()?;
-        let provider = config.oidc.discover(&client).await?;
+        let (provider, root) = if let Some(oidc) = &config.oidc {
+            ensure!(
+                config.claims_ttl_seconds > 0
+                    && config.access_ttl_seconds > 0
+                    && config.refresh_ttl_seconds > config.access_ttl_seconds
+            );
+            let public_url = oauth::validate_url(&config.public_url)?;
+            ensure!(
+                public_url.origin().ascii_serialization() == config.public_url,
+                "public_url must be an origin without a trailing slash"
+            );
+            let provider = oidc.discover(&client).await?;
+            let root = Instance::new(
+                module.context("missing OIDC weir")?,
+                BTreeMap::new(),
+                Env::default(),
+                config.session_size,
+            )
+            .await?;
+            (Some(provider), Some(root))
+        } else {
+            (None, None)
+        };
         let mut store = Store::open(&config)?;
-        let root =
-            Instance::new(module, BTreeMap::new(), Env::default(), config.session_size).await?;
-        store.restore(&root, config.max_instances).await?;
+        let static_roots = load_static_roots(std::mem::take(&mut config.static_tokens)).await?;
+        store
+            .restore(root.as_ref(), static_roots, config.max_instances)
+            .await?;
         let app = Arc::new(Self {
             config,
             root,
@@ -161,7 +226,7 @@ impl Server {
             .database(move |store| store.credentials(&sub))
             .await?
             .ok_or(Status::UNAUTHORIZED)?;
-        let provider = &self.provider;
+        let provider = self.provider.as_ref().ok_or(Status::UNAUTHORIZED)?;
         let ttl = self.config.claims_ttl_seconds;
         let mut info = None;
         if credentials
@@ -205,10 +270,13 @@ impl Server {
 
     async fn authenticate(self: &App, token: &str) -> Http<Access> {
         let hash = digest(token);
-        let access = if token.starts_with(PREFIX) {
-            self.store.lock().await.lookup(hash)?
+        let access = if token.starts_with(PREFIX) || token.starts_with("static_") {
+            self.store
+                .lock()
+                .await
+                .lookup(hash, token.starts_with("static_"))?
         } else if token.starts_with("access_") {
-            let root = self.root.clone();
+            let root = self.root.clone().ok_or(Status::UNAUTHORIZED)?;
             self.database(move |store| store.session(&root, hash))
                 .await?
                 .ok_or(Status::UNAUTHORIZED)?
@@ -404,17 +472,21 @@ async fn stream(State(app): State<App>, mut req: Request) -> Http<Response> {
 }
 
 fn router(app: App) -> Router {
-    Router::new()
-        .route(
-            "/session",
-            post(login::begin).get(login::identity).delete(logout),
-        )
-        .route(
-            "/login",
-            get(login::authorize).head(|| async { Status::METHOD_NOT_ALLOWED }),
-        )
-        .route("/callback", get(login::callback))
-        .route("/refresh", post(refresh))
+    let mut routes = Router::new();
+    if app.provider.is_some() {
+        routes = routes
+            .route(
+                "/session",
+                post(login::begin).get(login::identity).delete(logout),
+            )
+            .route(
+                "/login",
+                get(login::authorize).head(|| async { Status::METHOD_NOT_ALLOWED }),
+            )
+            .route("/callback", get(login::callback))
+            .route("/refresh", post(refresh));
+    }
+    routes
         .route(
             "/weirs",
             post(delegate)
@@ -448,7 +520,11 @@ fn client() -> Result<reqwest::Client> {
 
 async fn serve(path: &str) -> Result<()> {
     let config: Config = serde_json::from_slice(&fs::read(path)?)?;
-    let root = policy::compile(&fs::read(&config.weir)?)?;
+    let root = config
+        .oidc
+        .as_ref()
+        .map(|_| policy::compile(&fs::read(&config.weir)?))
+        .transpose()?;
     let listener = TcpListener::bind(config.listen).await?;
     let app = Server::open(config, root).await?;
     axum::serve(listener, router(app)).await?;

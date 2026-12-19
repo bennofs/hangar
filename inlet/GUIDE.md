@@ -23,7 +23,8 @@ The ignored delegation tests need KVM and the example modules. They use a
 local OIDC provider and never contact a live Pasiv daemon.
 
 Create a private JSON file, e.g. `inlet.json`, with mode 0600. Paths are
-relative to the working directory. Register Inlet with one OIDC provider
+relative to the working directory. For a deployment without interactive
+login, see [Static tokens](#static-tokens). For login, register Inlet with one OIDC provider
 that supports authorization code flow with S256 PKCE and refresh tokens.
 Set `public_url` to Inlet's public origin, without a trailing slash. Register
 `<public_url>/callback` as the redirect URI with the provider. Use the exact issuer
@@ -68,7 +69,8 @@ Back up the key separately. Inlet encrypts provider credentials and cached
 claims with AES-256-GCM using the subject as associated data. It stores
 SHA-256 digests of Inlet credentials. Subjects, policy links and Wasm are
 visible in the database. Protect database integrity and allow only one
-server per file. Use a fresh database for this schema. Each subject stores a
+server per file. Inlet upgrades existing subject and delegation links on
+startup to support static upstreams. Each subject stores a
 digest of its issuer and client ID. Inlet refuses to open grants from another
 registration, including subjects whose credentials have been disabled.
 
@@ -106,6 +108,57 @@ to 16 MiB. Only Hyperlight loads the compiled code.
 
 The service needs Linux with `memfd_create`, `close_range` and seccomp
 filter support. Compilation fails if the sandbox cannot be installed.
+
+## Static tokens
+
+Add a `static_tokens` array to the login configuration above, or use the
+following configuration on its own. Both modes use the database and key
+for persistent delegations. Without `oidc`, Inlet disables login, session
+and refresh routes.
+
+Generate a separate bearer token for each entry in a private shell. Give
+the client the full `INLET_TOKEN` value. Put only the command's output
+in `token_sha256` (standard Base64 of the SHA-256 digest, including the
+`static_` prefix in the input and no newline).
+
+```sh
+export INLET_TOKEN="static_$(openssl rand -hex 32)"
+printf '%s' "$INLET_TOKEN" | openssl dgst -sha256 -binary | openssl base64 -A
+```
+
+```json
+{
+  "listen": "127.0.0.1:8080",
+  "pasiv": "/run/pasiv.sock",
+  "database": "/var/lib/inlet/grants.sqlite",
+  "key_file": "/etc/inlet/identity.key",
+  "max_instances": 16,
+  "static_tokens": [
+    {
+      "token_sha256": "REPLACE_WITH_BASE64_DIGEST",
+      "weir": "target/wasm32-unknown-unknown/release/examples/count.wasm",
+      "session_size": 65536,
+      "configuration": "production"
+    }
+  ]
+}
+```
+
+Each entry is a root weir with direct access to the Pasiv socket and no
+OIDC user. The example grants only the VM count in `production`. The proxy
+example would grant unrestricted socket access. Optional `configuration`
+and `secrets` accept JSON values and default to null. Both are plaintext
+in the private deployment file. Entries sharing a weir path and session
+size share a runtime and receive separate environments.
+
+Static tokens can call, stream and delegate. They have no expiry. Edit the
+file and restart Inlet to change or remove them. Removing a token disables
+every grant that depends on it, even indirectly or through just one of
+several upstreams. Inlet keeps these grants in SQLite and counts them
+toward `max_instances`. Restoring the same token digest reconnects unrevoked
+grants to the currently configured weir. A new token digest starts a
+separate chain. Use `DELETE /weirs` to revoke individual delegated tokens,
+including while their static upstream is absent.
 
 ## Authenticate and renew
 
@@ -153,14 +206,14 @@ including its streams. Replaying a spent refresh token revokes the entire
 client session. After losing a refresh response, sign in again. Other
 client sessions and delegated tokens have independent lifetimes.
 
-The root weir gets the provider subject in the environment supplied with
+The OIDC root weir gets the provider subject in the environment supplied with
 each event. The namespace example grants every signed-in user all Pasiv
 operations within `user-<sub>`. Reserve this prefix for the provider. The
 proxy example as a root grants full socket access.
 
 ## Use a token
 
-Set `INLET_TOKEN` to an Inlet access or delegated token in a private shell.
+Set `INLET_TOKEN` to an Inlet access, static or delegated token in a private shell.
 
 ```sh
 export INLET_URL=https://inlet.example
@@ -202,8 +255,8 @@ logout, access-token expiry and revocation of its upstream tokens. It
 keeps the original name-to-policy bindings. Names are case-sensitive and
 local to each registration. For example, the combine weir opens `count`
 and `pasiv` using the tokens registered under those names.
-Only the configured root can reach Pasiv directly via `session.open("pasiv")`.
-Changing the configured root policy affects all grants on restart.
+Only deployment roots can reach Pasiv directly via `session.open("pasiv")`.
+Changing a root policy affects its dependent grants on restart.
 
 Revocation closes operations using that token. Revoke each descendant
 separately to remove its access. Inlet reclaims a policy once no live
@@ -275,7 +328,7 @@ Read `session.env().configuration` and `session.env().secrets` as
 configuration. A weir that needs a private value can register with, for
 example, `secrets={"api_key": os.environ["API_KEY"]}` in the Python call
 above. Only give secrets to trusted weir code, which can read and forward
-them. The root receives `Value::Null` for both fields. Delegations never
+them. The OIDC root receives `Value::Null` for both fields. Delegations never
 inherit either value from their upstreams.
 
 The environment contains a user only when all roots have the same

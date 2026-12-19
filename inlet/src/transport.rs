@@ -121,8 +121,8 @@ impl Operation {
         self.remaining
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
             .map_err(|_| anyhow::anyhow!("operation budget exceeded"))?;
-        // Registration requires at least one parent. Only the configured
-        // root weir can reach the Pasiv socket.
+        // Registration requires at least one parent. Only configured
+        // root weirs can reach the Pasiv socket.
         let parent = if node.upstreams.is_empty() {
             ensure!(upstream == "pasiv");
             None
