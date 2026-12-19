@@ -25,7 +25,7 @@ fn login_env(value: Value) -> Env {
     }));
     Env {
         user: Some(user),
-        configuration: None,
+        ..Env::default()
     }
 }
 
@@ -304,10 +304,12 @@ async fn bearer_validation_and_refresh() -> Result<()> {
 }
 
 #[test]
-fn configuration_is_a_local_cbor_value() -> Result<()> {
+fn configuration_and_secrets_are_local_cbor_values() -> Result<()> {
     use inlet_weir::Value::{Bytes, Integer, Map, Null};
     let configuration = Map([(Integer(7), Bytes(vec![0, 255]))].into());
+    let secrets = Map([(Integer(1), inlet_weir::Value::Text("private-key".into()))].into());
     let registration = RegisterWeir {
+        secrets: secrets.clone(),
         wasm: vec![],
         upstreams: vec![],
         session_size: 1,
@@ -317,15 +319,22 @@ fn configuration_is_a_local_cbor_value() -> Result<()> {
     let env = Env {
         user: None,
         configuration: Some(decoded.configuration),
+        secrets: Some(decoded.secrets),
     };
     let guest = |env: &Env| -> Result<inlet_weir::Env> {
         Ok(serde_cbor::from_slice(&serde_cbor::to_vec(env)?)?)
     };
-    assert_eq!(guest(&env)?.configuration, configuration);
-    assert_eq!(
-        guest(&Env::delegated([&env].into_iter()))?.configuration,
-        Null
-    );
+    let local = guest(&env)?;
+    assert_eq!(local.configuration, configuration);
+    assert_eq!(local.secrets, secrets);
+    assert!(!format!("{local:?}").contains("private-key"));
+    let child = guest(&Env::delegated([&env].into_iter()))?;
+    assert_eq!(child.configuration, Null);
+    assert_eq!(child.secrets, Null);
+    let omitted: RegisterWeir = serde_cbor::from_slice(&serde_cbor::to_vec(&json!({
+        "wasm": [], "upstreams": [], "session_size": 1
+    }))?)?;
+    assert_eq!(omitted.secrets, Null);
     Ok(())
 }
 
@@ -513,6 +522,7 @@ async fn delegation() -> Result<()> {
                 serde_cbor::to_vec(&RegisterWeir {
                     wasm: example(name).unwrap(),
                     configuration: inlet_weir::Value::Null,
+                    secrets: inlet_weir::Value::Null,
                     upstreams,
                     session_size,
                 })
@@ -520,6 +530,22 @@ async fn delegation() -> Result<()> {
             )
             .send()
     };
+    let oversized = RegisterWeir {
+        wasm: vec![],
+        configuration: inlet_weir::Value::Bytes(vec![0; MAX_CONFIGURATION / 2]),
+        secrets: inlet_weir::Value::Bytes(vec![0; MAX_CONFIGURATION / 2]),
+        upstreams: vec![root.clone()],
+        session_size: 1,
+    };
+    assert_eq!(
+        app.client
+            .post(format!("{url}/weirs"))
+            .body(serde_cbor::to_vec(&oversized)?)
+            .send()
+            .await?
+            .status(),
+        Status::BAD_REQUEST
+    );
     assert_eq!(
         register("proxy", vec![], 65536).await?.status(),
         Status::BAD_REQUEST
@@ -858,11 +884,13 @@ async fn persisted_delegation() -> Result<()> {
         name: &str,
         upstreams: Vec<String>,
         configuration: inlet_weir::Value,
+        secrets: inlet_weir::Value,
         session_size: u32,
     ) -> Result<String> {
         let registration = RegisterWeir {
             wasm: example(name)?,
             configuration,
+            secrets,
             upstreams,
             session_size,
         };
@@ -927,10 +955,12 @@ async fn persisted_delegation() -> Result<()> {
         "count",
         vec![root.clone()],
         Text("first".into()),
+        Text("first-secret".into()),
         65536,
     )
     .await?;
     let first = app.authenticate(&count).await.unwrap().instance;
+    assert_eq!(first.env.secrets, Some(Text("first-secret".into())));
     let original = app.store.lock().await.runtime(&example("count")?).unwrap();
     let mut pending = first.connect();
     let actions = pending
@@ -944,13 +974,14 @@ async fn persisted_delegation() -> Result<()> {
         "count",
         vec![root.clone()],
         Text("second".into()),
+        Text("second-secret".into()),
         262144,
     )
     .await?;
     let larger = app.store.lock().await.runtime(&example("count")?).unwrap();
     assert_eq!(larger.size(), 262144);
     assert!(Arc::ptr_eq(&original, &larger));
-    let smaller = issue(&app, "count", vec![root.clone()], Null, 1).await?;
+    let smaller = issue(&app, "count", vec![root.clone()], Null, Null, 1).await?;
     assert!(Arc::ptr_eq(
         &larger,
         &app.store.lock().await.runtime(&example("count")?).unwrap()
@@ -976,6 +1007,7 @@ async fn persisted_delegation() -> Result<()> {
         "combine",
         vec![count.clone(), root.clone()],
         Null,
+        Null,
         65536,
     )
     .await?;
@@ -998,8 +1030,17 @@ async fn persisted_delegation() -> Result<()> {
         )?,
         (1, 262144)
     );
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM weir_secrets WHERE instr(sealed, 'secret') = 0",
+            [],
+            |row| row.get::<_, i64>(0)
+        )?,
+        2
+    );
     drop(db);
     let other = app.authenticate(&second).await.unwrap().instance;
+    assert_eq!(other.env.secrets, Some(Text("second-secret".into())));
     let actions = other
         .connect()
         .invoke(&other.env, Event::Request(vec![0xf6]))
@@ -1026,7 +1067,9 @@ async fn persisted_delegation() -> Result<()> {
     assert_eq!(claims(&access.instance.env)?["groups"], json!(["new"]));
     assert_eq!(access.instance.upstreams[0].upstreams.len(), 1);
     assert!(access.instance.upstreams[1].upstreams.is_empty());
+    assert_eq!(access.instance.env.secrets, None);
     let parent = &access.instance.upstreams[0];
+    assert_eq!(parent.env.secrets, Some(Text("first-secret".into())));
     let actions = parent
         .connect()
         .invoke(&parent.env, Event::Request(vec![0xf6]))
@@ -1067,6 +1110,11 @@ async fn persisted_delegation() -> Result<()> {
     let db = rusqlite::Connection::open(config.database)?;
     assert_eq!(
         db.query_row("SELECT count(*) FROM modules", [], |row| row
+            .get::<_, i64>(0))?,
+        0
+    );
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM weir_secrets", [], |row| row
             .get::<_, i64>(0))?,
         0
     );

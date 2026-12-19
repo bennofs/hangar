@@ -69,6 +69,7 @@ impl Serialize for User {
 pub struct Env {
     pub user: Option<Arc<User>>,
     pub configuration: Option<serde_cbor::Value>,
+    pub secrets: Option<serde_cbor::Value>,
 }
 
 impl Env {
@@ -82,7 +83,7 @@ impl Env {
             });
         Self {
             user: user.cloned(),
-            configuration: None,
+            ..Self::default()
         }
     }
 }

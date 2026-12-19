@@ -179,9 +179,10 @@ response, send a single CBOR item to `POST /call`.
 
 Post a CBOR `inlet_weir::RegisterWeir` to `/weirs`. The body contains
 the Wasm byte string, an ordered array of 1–128 upstream bearer tokens,
-the session size in bytes and an optional `configuration` value. Supply
-configuration directly as CBOR (up to 256 KiB encoded). It defaults to
-`null`. Treat the whole body as secret. For example,
+the session size in bytes and optional `configuration` and `secrets` values.
+Both accept CBOR, default to `null` and share a 256 KiB encoded limit.
+Inlet stores configuration in plaintext and encrypts secrets with the
+database key. Treat the whole body as secret. For example,
 with Python's `cbor2` installed, this issues a count-only token.
 
 ```sh
@@ -267,9 +268,13 @@ each event. `session.env()` returns an owned copy for the current invocation.
 You can modify that copy locally. Call it again after an await to see any
 updates from the host. A saved copy retains the values it had when read.
 
-Read `session.env().configuration` as a `inlet_weir::Value`. The count
-example accepts a text namespace. The root receives `Value::Null`, and
-delegations never inherit their upstreams’ configuration.
+Read `session.env().configuration` and `session.env().secrets` as
+`inlet_weir::Value`. The count example accepts a text namespace as
+configuration. A weir that needs a private value can register with, for
+example, `secrets={"api_key": os.environ["API_KEY"]}` in the Python call
+above. Only give secrets to trusted weir code, which can read and forward
+them. The root receives `Value::Null` for both fields. Delegations never
+inherit either value from their upstreams.
 
 The environment contains a user only when all roots have the same
 subject. Read `user.sub` directly or decode `user.claims` with

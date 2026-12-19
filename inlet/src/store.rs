@@ -1,5 +1,5 @@
 //! SQLite stores original WASM, ordered policy edges and hashed Inlet
-//! credentials. Provider secrets and claims are encrypted once per subject.
+//! credentials. Provider credentials are encrypted per subject, weir secrets per grant.
 use super::{Config, Env, Http, Instance, Status, digest, oauth, policy};
 use anyhow::{Context, Result, ensure};
 use ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
@@ -13,6 +13,13 @@ use std::{
 use tokio::sync::watch;
 
 type Hash = [u8; 32];
+
+// The leading byte cannot occur in a UTF-8 subject used for provider credentials.
+fn weir_aad(id: i64) -> [u8; 9] {
+    let mut aad = [0xff; 9];
+    aad[1..].copy_from_slice(&id.to_be_bytes());
+    aad
+}
 
 struct Entry {
     id: i64,
@@ -121,16 +128,15 @@ impl Store {
             .clone()
     }
 
-    fn seal(&self, sub: &str, credentials: &oauth::Credentials) -> Result<Vec<u8>> {
+    fn seal(key: &LessSafeKey, aad: &[u8], value: &impl serde::Serialize) -> Result<Vec<u8>> {
         let nonce = rand::random::<[u8; 12]>();
-        let mut data = serde_cbor::to_vec(credentials)?;
-        self.key
-            .seal_in_place_append_tag(
-                Nonce::assume_unique_for_key(nonce),
-                Aad::from(sub.as_bytes()),
-                &mut data,
-            )
-            .map_err(|_| anyhow::anyhow!("could not encrypt credentials"))?;
+        let mut data = serde_cbor::to_vec(value)?;
+        key.seal_in_place_append_tag(
+            Nonce::assume_unique_for_key(nonce),
+            Aad::from(aad),
+            &mut data,
+        )
+        .map_err(|_| anyhow::anyhow!("could not encrypt record"))?;
         data.extend(nonce);
         Ok(data)
     }
@@ -141,27 +147,31 @@ impl Store {
             [sub],
             |row| row.get(0),
         )?;
-        let Some(mut blob) = blob else {
+        let Some(blob) = blob else {
             return Ok(None);
         };
+        Ok(Some(self.unseal(sub.as_bytes(), blob)?))
+    }
+
+    fn unseal<T: serde::de::DeserializeOwned>(&self, aad: &[u8], mut blob: Vec<u8>) -> Result<T> {
         let n = blob
             .len()
             .checked_sub(12)
-            .context("invalid credential record")?;
+            .context("invalid encrypted record")?;
         let (data, nonce) = blob.split_at_mut(n);
         let plaintext = self
             .key
             .open_in_place(
                 Nonce::assume_unique_for_key(nonce.try_into()?),
-                Aad::from(sub.as_bytes()),
+                Aad::from(aad),
                 data,
             )
-            .map_err(|_| anyhow::anyhow!("credential authentication failed"))?;
-        Ok(Some(serde_cbor::from_slice(plaintext)?))
+            .map_err(|_| anyhow::anyhow!("record authentication failed"))?;
+        Ok(serde_cbor::from_slice(plaintext)?)
     }
 
     pub fn save(&mut self, user: &policy::User, credentials: oauth::Credentials) -> Result<()> {
-        let sealed = self.seal(&user.sub, &credentials)?;
+        let sealed = Self::seal(&self.key, user.sub.as_bytes(), &credentials)?;
         ensure!(
             self.db.execute(
                 "UPDATE subjects SET credentials=? WHERE sub=?",
@@ -244,7 +254,7 @@ impl Store {
         credentials: oauth::Credentials,
         access: Hash,
     ) -> Result<bool> {
-        let sealed = self.seal(&user.sub, &credentials)?;
+        let sealed = Self::seal(&self.key, user.sub.as_bytes(), &credentials)?;
         let tx = self.db.transaction()?;
         tx.execute(
             "INSERT INTO subjects(sub,credentials,identity_scope) VALUES (?,?,?)
@@ -291,7 +301,7 @@ impl Store {
         Ok(Some(Access {
             instance: root.bind_root(Env {
                 user: Some(self.users[&sub].clone()),
-                configuration: None,
+                ..Env::default()
             }),
             lifetime: Lifetime {
                 parent: None,
@@ -389,9 +399,10 @@ impl Store {
         }
         let mut instances = HashMap::<i64, Arc<Instance>>::new();
         // IDs are topological: a grant can reference only earlier grants.
-        let mut query = self
-            .db
-            .prepare("SELECT id,token_hash,module,configuration FROM weirs ORDER BY id")?;
+        let mut query = self.db.prepare(
+            "SELECT id,token_hash,module,configuration,sealed FROM weirs
+                      LEFT JOIN weir_secrets ON weir=id ORDER BY id",
+        )?;
         let mut slots = self
             .db
             .prepare("SELECT parent,subject FROM slots WHERE child=? ORDER BY slot")?;
@@ -414,7 +425,7 @@ impl Store {
                             .ok_or_else(|| anyhow::anyhow!("unknown subject"))?;
                         root.bind_root(Env {
                             user: Some(subject.clone()),
-                            configuration: None,
+                            ..Env::default()
                         })
                     }
                 });
@@ -425,6 +436,9 @@ impl Store {
             );
             let mut env = Env::delegated(parents.iter().map(|p| &p.env));
             env.configuration = serde_cbor::from_slice(row.get_ref(3)?.as_blob()?)?;
+            if let Some(blob) = row.get(4)? {
+                env.secrets = Some(self.unseal(&weir_aad(id), blob)?);
+            }
             let runtime = modules
                 .get(&row.get::<_, i64>(2)?)
                 .context("missing module")?;
@@ -486,6 +500,7 @@ impl Store {
         let inlet_weir::RegisterWeir {
             wasm,
             configuration,
+            secrets,
             session_size,
             ..
         } = registration;
@@ -508,6 +523,14 @@ impl Store {
             params![hash, module, serde_cbor::to_vec(&configuration)?],
         )?;
         let id = tx.last_insert_rowid();
+        let secrets = (secrets != inlet_weir::Value::Null).then_some(secrets);
+        if let Some(value) = &secrets {
+            let sealed = Self::seal(&self.key, &weir_aad(id), value)?;
+            tx.execute(
+                "INSERT INTO weir_secrets(weir,sealed) VALUES (?,?)",
+                params![id, sealed],
+            )?;
+        }
         for (slot, parent) in parents.iter().enumerate() {
             let (upstream, subject) = match parent.lifetime.parent {
                 None => (None, Some(&parent.instance.env.user.as_ref().unwrap().sub)),
@@ -523,6 +546,7 @@ impl Store {
         shared.grow(size as usize);
         let mut env = Env::delegated(parents.iter().map(|p| &p.instance.env));
         env.configuration = Some(configuration);
+        env.secrets = secrets;
         let instance = Instance::bind(
             shared.clone(),
             parents.iter().map(|p| p.instance.clone()).collect(),

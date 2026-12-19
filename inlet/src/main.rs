@@ -271,6 +271,15 @@ async fn logout(State(app): State<App>, headers: HeaderMap) -> Http<Status> {
     app.database(move |store| store.logout(hash)).await
 }
 
+fn registration_data_size(value: &inlet_weir::Value) -> Http<usize> {
+    if value == &inlet_weir::Value::Null {
+        return Ok(0);
+    }
+    Ok(serde_cbor::to_vec(value)
+        .map_err(|_| Status::BAD_REQUEST)?
+        .len())
+}
+
 async fn delegate(State(app): State<App>, body: Bytes) -> Http<impl IntoResponse> {
     let mut registration: RegisterWeir =
         serde_cbor::from_slice(&body).map_err(|_| Status::BAD_REQUEST)?;
@@ -278,9 +287,8 @@ async fn delegate(State(app): State<App>, body: Bytes) -> Http<impl IntoResponse
     if !(1..=128).contains(&registration.upstreams.len())
         || size > policy::MAX_SESSION
         || registration.wasm.len() > LIMIT
-        || serde_cbor::to_vec(&registration.configuration)
-            .map_err(|_| Status::BAD_REQUEST)?
-            .len()
+        || registration_data_size(&registration.configuration)?
+            + registration_data_size(&registration.secrets)?
             > MAX_CONFIGURATION
     {
         return Err(Status::BAD_REQUEST);

@@ -26,6 +26,9 @@ pub struct RegisterWeir {
     /// CBOR value supplied to this registration on every invocation.
     #[serde(default = "null")]
     pub configuration: Value,
+    /// Private CBOR value for this registration, encrypted at rest by Inlet.
+    #[serde(default = "null")]
+    pub secrets: Value,
     pub upstreams: Vec<String>,
     pub session_size: u32,
 }
@@ -43,12 +46,24 @@ fn null() -> Value {
     Value::Null
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone)]
 #[non_exhaustive]
 pub struct Env {
     pub user: Option<User>,
     #[serde(default = "null")]
     pub configuration: Value,
+    /// Private CBOR value for this registration, encrypted at rest by Inlet.
+    #[serde(default = "null")]
+    pub secrets: Value,
+}
+
+impl std::fmt::Debug for Env {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Env")
+            .field("user", &self.user)
+            .field("configuration", &self.configuration)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for Env {
@@ -56,6 +71,7 @@ impl Default for Env {
         Self {
             user: None,
             configuration: Value::Null,
+            secrets: Value::Null,
         }
     }
 }
