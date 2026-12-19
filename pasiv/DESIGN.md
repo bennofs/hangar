@@ -35,6 +35,16 @@ Pods support a "frozen" attribute, which means that they cannot be started, but 
 Persistent modes are container, systemd, UEFI and Windows. A temporary start can boot the main VM into the tools initrd or the installed filesystem with the image command suppressed. Use exec for custom commands. Main exec workloads survive disconnection and support attach.
 Each VM selects none, disk or full checkpoint capture. Restore resumes full checkpoints, cold boots disk checkpoints from saved storage and boots other members from current storage.
 
+On x86-64, set `"nested": true` in the VM spec to expose hardware virtualization.
+It defaults to false. Both backends require nested KVM enabled on the host for
+opt-in VMs. Firecracker masks VMX and SVM by default, and Cloud Hypervisor
+uses its `cpus.nested` setting. The same initrd loads the host vendor's KVM
+driver only for opted-in guests. Firmware guests supply their own drivers.
+Stop the VM and discard its checkpoint before changing this setting.
+Discard old Firecracker RAM checkpoints before upgrading, since they can
+restore the previous CPU features. Avoid RAM checkpoints with an active
+inner VM because the backends may not preserve nested CPU state.
+
 **Metadata and watches** — Each metadata object belongs to one extension and has a global, pod or VM owner. Named objects are unique by extension and name within a namespace. Pods, VMs and metadata objects have independent generations. Watches can follow a namespace or an individual object. Lifecycle events publish the full affected pod or VM resource without changing its generation. Status and host capacity are read-only.
 
 **Guest agent and metrics**: Pasiv has a guest agent to support exec functionality (also with tty) inside initrd, container and systemd guests.

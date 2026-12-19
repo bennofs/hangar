@@ -32,15 +32,27 @@ fn mount(src: &str, target: &str, kind: &str, flags: MountFlags) -> Result<()> {
     mount::mount(src, target, kind, flags, None)?;
     Ok(())
 }
-fn init() -> Result<bool> {
-    for (s, p) in [("devtmpfs", "/dev"), ("proc", "/proc"), ("sysfs", "/sys")] {
-        mount(s, p, s, MountFlags::empty())?
-    }
-    let mut modules = fs::read_dir("/mods")?.collect::<std::io::Result<Vec<_>>>()?;
+fn load_modules(dir: &str) -> Result<()> {
+    let mut modules = fs::read_dir(dir)?.collect::<std::io::Result<Vec<_>>>()?;
     modules.sort_by_key(|e| e.file_name());
     for m in modules {
         let data = fs::read(m.path())?;
         system::init_module(&data, c"")?;
+    }
+    Ok(())
+}
+fn init() -> Result<bool> {
+    for (s, p) in [("devtmpfs", "/dev"), ("proc", "/proc"), ("sysfs", "/sys")] {
+        mount(s, p, s, MountFlags::empty())?
+    }
+    load_modules("/mods")?;
+    let cmdline = fs::read_to_string("/proc/cmdline")?;
+    for arg in cmdline.split_whitespace() {
+        match arg {
+            "pasiv.kvm=intel" => load_modules("/kvm-intel")?,
+            "pasiv.kvm=amd" => load_modules("/kvm-amd")?,
+            _ => (),
+        }
     }
     for _ in 0..200 {
         if fs::metadata("/dev/vda").is_ok() {
@@ -49,7 +61,7 @@ fn init() -> Result<bool> {
         thread::sleep(Duration::from_millis(10))
     }
     mount("devpts", "/dev/pts", "devpts", MountFlags::empty())?;
-    let initrd = fs::read_to_string("/proc/cmdline")?
+    let initrd = cmdline
         .split_whitespace()
         .any(|arg| arg == "pasiv.initrd=1");
     if initrd {

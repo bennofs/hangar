@@ -388,6 +388,19 @@ pub fn stop(v: &Vm) -> Result<()> {
 }
 pub fn boot(v: &mut Vm, start: &Start, attach: impl FnOnce(&Vm) -> Result<()>) -> Result<()> {
     ensure!(pid(v)? == 0, "already running");
+    let kvm = if v.machine.nested {
+        Some(
+            ["intel", "amd"]
+                .into_iter()
+                .find(|vendor| {
+                    fs::read_to_string(format!("/sys/module/kvm_{vendor}/parameters/nested"))
+                        .is_ok_and(|value| matches!(value.trim(), "Y" | "1"))
+                })
+                .context("nested KVM is unavailable or disabled on the host")?,
+        )
+    } else {
+        None
+    };
     // An interrupted boot may have created the namespace, veth or firewall
     // before ever starting a VMM.
     stop(v).context("clearing previous VM runtime before boot")?;
@@ -553,7 +566,7 @@ pub fn boot(v: &mut Vm, start: &Start, attach: impl FnOnce(&Vm) -> Result<()>) -
             )?;
         }
     } else {
-        configure(v, 1)?;
+        configure(v, 1, kvm)?;
     }
     if !v.mode().firmware() {
         // A single vsock attempt can consume the whole 10s socket timeout
@@ -597,13 +610,13 @@ pub fn boot(v: &mut Vm, start: &Start, attach: impl FnOnce(&Vm) -> Result<()>) -
     v.live.running = true;
     Ok(())
 }
-fn configure(v: &Vm, count: usize) -> Result<()> {
+fn configure(v: &Vm, count: usize, kvm: Option<&str>) -> Result<()> {
     let machine = &v.machine;
     let base = memory::boot_mib(v);
     let extra = (machine.memory - base).next_multiple_of(128);
     // Allow some hotplugged blocks to hold kernel allocations (including
     // page metadata) when boot memory is small relative to total RAM.
-    let cmdline = format!(
+    let mut cmdline = format!(
         "console=ttyS0 reboot=k panic=1 quiet random.trust_cpu=on memhp_default_state=online memory_hotplug.online_policy=auto-movable{}",
         if v.mode() == BootMode::Initrd {
             " pasiv.initrd=1"
@@ -615,12 +628,28 @@ fn configure(v: &Vm, count: usize) -> Result<()> {
             ""
         }
     );
+    if let Some(vendor) = kvm {
+        cmdline.push_str(&format!(" pasiv.kvm={vendor}"));
+    }
     let put = |p: &str, d| api(v, "PUT", p, d);
     if machine.backend == Backend::Firecracker {
         put(
             "/machine-config",
             json!({"vcpu_count":machine.cpus,"mem_size_mib":base}),
         )?;
+        // Firecracker exposes host KVM features by default. Clear VMX
+        // (CPUID.1:ECX[5]) and SVM (CPUID.80000001:ECX[2]) on every vCPU.
+        if cfg!(target_arch = "x86_64") && !machine.nested {
+            put(
+                "/cpu-config",
+                json!({"cpuid_modifiers":[
+                    {"leaf":"0x1","subleaf":"0x0","flags":0,"modifiers":[
+                        {"register":"ecx","bitmap":"0bxxxxxxxxxxxxxxxxxxxxxxxxxx0xxxxx"}]},
+                    {"leaf":"0x80000001","subleaf":"0x0","flags":0,"modifiers":[
+                        {"register":"ecx","bitmap":"0bxxxxxxxxxxxxxxxxxxxxxxxxxxxxx0xx"}]}
+                ]}),
+            )?;
+        }
         if extra != 0 {
             put("/hotplug/memory", json!({"total_size_mib":extra}))?;
         }
@@ -656,7 +685,7 @@ fn configure(v: &Vm, count: usize) -> Result<()> {
         put("/actions", json!({"action_type":"InstanceStart"}))?;
     } else {
         let mut config = json!({
-            "cpus":{"boot_vcpus":machine.cpus,"max_vcpus":machine.cpus},
+            "cpus":{"boot_vcpus":machine.cpus,"max_vcpus":machine.cpus,"nested":machine.nested},
             "memory":{"size":base<<20},
             "disks":(0..count).map(|i|json!({"path":format!("/disk{i}"),"image_type":"Raw"})).collect::<Vec<_>>(),
             "serial":{"mode":"Tty"}, "console":{"mode":"Off"},

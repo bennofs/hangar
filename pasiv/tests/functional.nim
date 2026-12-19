@@ -14,6 +14,7 @@ example "Create a VM and inspect its new pod":
   let vmId = machine["vm"]
   let podId = machine["pod"]
   doAssert machine["spec"]["pod"] == podId
+  doAssert machine["spec"]["nested"] == %false
   doAssert machine["spec"]["mode"] == %"container"
   doAssert machine["spec"]["checkpoint"] == %"full"
   doAssert machine["generation"] == %1
@@ -38,6 +39,32 @@ example "Boot a blank disk into the tools initrd and run a command":
 
   api("stop", %*{"pod": podId})
   api("delete", %*{"kind": "pod", "id": podId})
+
+when defined(amd64):
+  example "Control nested KVM per VM on both backends":
+    var available = false
+    for vendor in ["intel", "amd"]:
+      let path = "/sys/module/kvm_" & vendor & "/parameters/nested"
+      if fileExists(path) and readFile(path).strip in ["Y", "1"]:
+        available = true
+    for backend in ["firecracker", "cloud-hypervisor"]:
+      let id = createPod(%*{"backend": backend})
+      let main = mainVm(id)
+      api("start", %*{"pod": id, "initrd": true})
+      exec(main, "test ! -e /dev/kvm && ! grep -qwE 'vmx|svm' /proc/cpuinfo")
+      api("stop", %*{"pod": id})
+      let machine = vm(main)
+      let spec = machine["spec"].copy()
+      spec["nested"] = %true
+      let updated = updateVm(main, machine["generation"].getInt, spec)
+      doAssert updated["spec"]["nested"] == %true
+      if available:
+        api("start", %*{"pod": id, "initrd": true})
+        exec(main, "test -c /dev/kvm && grep -qwE 'vmx|svm' /proc/cpuinfo")
+        api("stop", %*{"pod": id})
+      else:
+        expectError("start", %*{"pod": id, "initrd": true})
+      deletePod(id)
 
 example "Read host capacity and namespace usage":
   let resources = api("get", %*{"kind": "namespace", "id": ""})

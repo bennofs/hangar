@@ -152,6 +152,7 @@ struct PodSpec {
 #[serde(default, deny_unknown_fields)]
 struct Machine {
     backend: Backend,
+    nested: bool,
     #[serde(deserialize_with = "persistent_mode")]
     mode: BootMode,
     checkpoint: Checkpoint,
@@ -319,6 +320,10 @@ impl Pod {
             ensure!(
                 m.mode != BootMode::Windows || cfg!(target_arch = "x86_64"),
                 "Windows requires x86-64"
+            );
+            ensure!(
+                !m.nested || cfg!(target_arch = "x86_64"),
+                "nested virtualization requires x86-64"
             );
             ensure!(m.interfaces > 0 || !m.uplink, "no uplink interface");
         }
@@ -786,6 +791,10 @@ mod tests {
         let spec: VmSpec = serde_json::from_value(json!({"pod":"p","tty":true})).unwrap();
         assert_eq!(spec.pod.as_deref(), Some("p"));
         assert!(spec.machine.tty);
+        assert!(!spec.machine.nested);
+        let nested: VmSpec = serde_json::from_value(json!({"nested":true})).unwrap();
+        assert!(nested.machine.nested);
+        assert_eq!(serde_json::to_value(nested).unwrap()["nested"], true);
         assert!(spec.machine.mode == BootMode::Container);
         assert!(spec.machine.checkpoint == Checkpoint::Full);
         for invalid in [
@@ -794,6 +803,7 @@ mod tests {
             json!({"args":[]}),
             json!({"stop_on_exit":false}),
             json!({"checkpoint":false}),
+            json!({"nested":"true"}),
             json!({"pod":"p"}),
         ] {
             assert!(

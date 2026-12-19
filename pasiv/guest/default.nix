@@ -33,15 +33,27 @@ in pkgs.runCommand "pasiv-guest" {
   for app in $(bin/busybox --list); do
     ln -s busybox "bin/$app"
   done
-  for mod in af_packet virtio_pci virtio_mmio virtio_blk virtio_net virtio_balloon virtio_mem vmw_vsock_virtio_transport ext4 xfs crc32c btrfs; do
-    modprobe -d ${kernel.modules} -S ${kernel.modDirVersion} --show-depends "$mod"
-  done | awk '$1=="insmod" && !seen[$2]++ {print $2}' > ../list
-  i=0
-  while read -r path; do
-    xz -dc "$path" > mods/$(printf '%04d' "$i")
-    i=$((i+1))
-  done < ../list
-  test "$i" -gt 0
+  pack_modules() {
+    local dir=$1 i=0
+    shift
+    mkdir -p "$dir"
+    for mod in "$@"; do
+      modprobe -d ${kernel.modules} -S ${kernel.modDirVersion} --show-depends "$mod"
+    done | awk '$1=="insmod" && !seen[$2]++ {print $2}' > ../list
+    while read -r path; do
+      # Share common dependencies between the two KVM drivers.
+      file=../$(basename "$path" .xz)
+      if ! test -f "$file"; then xz -dc "$path" > "$file"; fi
+      ln "$file" "$dir/$(printf '%04d' "$i")"
+      i=$((i+1))
+    done < ../list
+    test "$i" -gt 0
+  }
+  pack_modules mods af_packet virtio_pci virtio_mmio virtio_blk virtio_net virtio_balloon virtio_mem vmw_vsock_virtio_transport ext4 xfs crc32c btrfs
+  ${pkgs.lib.optionalString (!arm) ''
+    pack_modules kvm-intel kvm-intel
+    pack_modules kvm-amd kvm-amd
+  ''}
   archive() {
     find . -exec touch -h -d @1 {} +
     find . | sort | cpio --quiet --reproducible --owner 0:0 -o -H newc | zstd -q -1 -T1
