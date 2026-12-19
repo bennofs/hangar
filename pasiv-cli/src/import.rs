@@ -25,16 +25,16 @@ fn receive(r: UnixStream) -> Result<Vec<u8>> {
             Frame::Data(bytes) => {
                 ensure!(
                     output.len() + bytes.len() <= 4 << 20,
-                    "unexpected importer output"
+                    "The import helper returned too much data"
                 );
                 output.extend(bytes);
             }
             Frame::Error(bytes) => io::stderr().write_all(&bytes)?,
             Frame::Exit(code) => {
-                ensure!(code == 0, "import helper failed ({code})");
+                ensure!(code == 0, "The import helper stopped with exit code {code}");
                 return Ok(output);
             }
-            _ => bail!("unexpected guest frame"),
+            _ => bail!("The VM sent an unexpected message during import"),
         }
     }
 }
@@ -120,7 +120,8 @@ fn local_pull(source: &str) -> Result<File> {
                 source,
                 &format!("oci-archive:{}", path.display())
             ])
-            .status()?
+            .status()
+            .context("Could not start skopeo. Install it or omit --client-pull")?
             .success(),
         "skopeo copy failed"
     );
@@ -135,7 +136,10 @@ enum Source {
 impl Source {
     fn resolve(source: String, raw: bool, client_pull: bool) -> Result<Self> {
         if source.starts_with("docker://") {
-            ensure!(!raw && source.len() > 9, "invalid registry import");
+            ensure!(
+                !raw && source.len() > 9,
+                "Use docker:// followed by an image name and omit --raw"
+            );
             return if client_pull {
                 Ok(Self::Archive(local_pull(&source)?))
             } else {
@@ -151,9 +155,10 @@ impl Source {
             return Ok(Self::Https(source));
         }
         ensure!(!source.starts_with("http://"), "disk URLs require HTTPS");
-        let file = File::open(&source).with_context(|| format!("opening import file {source}"))?;
+        let file =
+            File::open(&source).with_context(|| format!("Could not open import file {source}"))?;
         let meta = file.metadata()?;
-        ensure!(meta.is_file(), "expected a local file");
+        ensure!(meta.is_file(), "Select a regular file to import");
         if raw {
             ensure!(
                 meta.len() > 0 && meta.len().is_multiple_of(512),
@@ -207,16 +212,23 @@ impl Import {
                     builder.exec(&["unpack"], io::empty())?
                 }
             };
-            let report: Value =
-                serde_json::from_slice(&data).context("decoding guest import report")?;
-            let hash = report["digest"].as_str().context("missing digest")?;
+            let report: Value = serde_json::from_slice(&data)
+                .context("Could not read the import result from the VM")?;
+            let hash = report["digest"]
+                .as_str()
+                .context("The import result did not include a SHA-256 digest")?;
             ensure!(
                 digest.as_deref().is_none_or(|d| d == hash),
-                "digest mismatch"
+                "The imported image does not match the SHA-256 digest you supplied"
             );
             let length = if raw {
-                let n = report["size"].as_u64().context("missing raw disk size")?;
-                ensure!(size.is_none_or(|s| s == n), "short raw disk");
+                let n = report["size"]
+                    .as_u64()
+                    .context("The import result did not include the disk size")?;
+                ensure!(
+                    size.is_none_or(|s| s == n),
+                    "The imported disk size differs from the original"
+                );
                 Some(n)
             } else {
                 None
@@ -227,7 +239,8 @@ impl Import {
             let args = if raw {
                 vec![]
             } else {
-                serde_json::from_value::<Vec<String>>(report["command"].clone())?
+                serde_json::from_value::<Vec<String>>(report["command"].clone())
+                    .context("Could not read the startup command from the imported image")?
             };
             let config = json!({"mode":"container","args":args,"stop_on_exit":true});
             api.mutate("update", &pod["vms"][0], json!({"spec":config}))?;
@@ -239,7 +252,11 @@ impl Import {
             Err(e) => {
                 let _ = api.mutate("kill", &pod, json!({}));
                 if let Err(cleanup) = api.mutate("delete", &pod, json!({})) {
-                    eprintln!("could not delete builder {}: {cleanup:#}", pod["pod"]);
+                    eprintln!(
+                        "pasiv: Could not delete temporary import pod {}: {}",
+                        pod["pod"],
+                        error::message(&cleanup)
+                    );
                 }
                 return Err(e);
             }

@@ -14,6 +14,7 @@ use std::{
 };
 
 mod catalog;
+mod error;
 mod export;
 mod import;
 mod inlet;
@@ -163,14 +164,16 @@ enum Frame {
     ShellExit(i32),
 }
 
+#[derive(Clone)]
 struct Api {
     inlet: std::sync::Arc<inlet::Client>,
     namespace: String,
 }
 fn send(mut s: &UnixStream, v: &impl Serialize) -> Result<()> {
-    let data = serde_cbor::to_vec(v)?;
-    ensure!(data.len() <= 4 << 20, "request too large");
-    s.write_all(&data)?;
+    let data = serde_cbor::to_vec(v).context("Could not prepare the request")?;
+    ensure!(data.len() <= 4 << 20, "The request exceeds the 4 MiB limit");
+    s.write_all(&data)
+        .map_err(|_| error::Disconnected("Lost the connection to Pasiv while sending data"))?;
     Ok(())
 }
 fn recv<T: serde::de::DeserializeOwned>(r: &mut BufReader<UnixStream>) -> Result<T> {
@@ -183,9 +186,19 @@ fn recv_limited<T: serde::de::DeserializeOwned>(r: &mut impl Read, limit: u64) -
         Error { error: String },
         Ok(T),
     }
-    let mut decoder = serde_cbor::Deserializer::from_reader(r.take(limit));
-    match Reply::deserialize(&mut decoder)? {
-        Reply::Error { error } => bail!("{error}"),
+    let mut input = r.take(limit);
+    let reply = Reply::deserialize(&mut serde_cbor::Deserializer::from_reader(&mut input)).map_err(|e| {
+        if input.limit() == 0 {
+            return anyhow::anyhow!("The response from Pasiv exceeded the size limit of {} KiB", limit / 1024);
+        }
+        if e.is_eof() || e.is_io() {
+            anyhow::Error::new(error::Disconnected("Lost the connection to Pasiv before the response was complete"))
+        } else {
+            anyhow::anyhow!("Pasiv sent an invalid response. Check that the CLI and server versions are compatible")
+        }
+    })?;
+    match reply {
+        Reply::Error { error } => Err(error::remote(&error)),
         Reply::Ok(v) => Ok(v),
     }
 }
@@ -224,34 +237,36 @@ impl Api {
         }
         self.call(op, fields)
     }
+    fn attach(&self, vm: &Value) -> Result<(BufReader<UnixStream>, bool)> {
+        let mut reader = BufReader::new(self.open("attach", json!({"vm":vm}))?);
+        reader
+            .get_ref()
+            .set_read_timeout(Some(Duration::from_secs(15)))?;
+        let tty = match recv(&mut reader)? {
+            Frame::Attached(t) => t,
+            Frame::Error(e) => return Err(error::remote(&String::from_utf8_lossy(&e))),
+            _ => bail!("Pasiv did not confirm the attachment"),
+        };
+        reader.get_ref().set_read_timeout(None)?;
+        Ok((reader, tty))
+    }
     fn process(
         &self,
         (p, vm): (&Value, &Value),
         command: Option<Vec<String>>,
         tty: bool,
     ) -> Result<()> {
-        let mut req = json!({"vm":vm["vm"]});
-        let op = if let Some(args) = command {
-            req["args"] = json!(args);
-            req["tty"] = json!(tty);
-            "exec"
+        let attached = command.is_none();
+        let (reader, tty) = if let Some(args) = command {
+            let req = json!({"vm":vm["vm"], "args":args, "tty":tty});
+            (BufReader::new(self.open("exec", req)?), tty)
         } else {
-            "attach"
+            self.attach(&vm["vm"])?
         };
-        let mut s = BufReader::new(self.open(op, req)?);
-        let tty = if op == "attach" {
-            match recv(&mut s)? {
-                Frame::Attached(t) => t,
-                Frame::Error(e) => bail!("{}", String::from_utf8_lossy(&e)),
-                _ => bail!("expected workload attachment"),
-            }
-        } else {
-            tty
-        };
-        let exit =
-            terminal::interactive(s, tty, op == "attach" && (tty || io::stdin().is_terminal()))?;
+        let target = attached.then(|| (self.clone(), vm["vm"].clone()));
+        let exit = terminal::interactive(reader, tty, target)?;
         if exit.is_some()
-            && op == "attach"
+            && attached
             && vm["vm"] == p["vms"][0]["vm"]
             && vm["spec"]["stop_on_exit"] == true
         {
@@ -275,21 +290,34 @@ fn print_json(v: Value) -> Result<()> {
     Ok(())
 }
 fn qualify(sub: &str, namespace: &str) -> Result<String> {
-    ensure!(!namespace.trim().is_empty(), "empty namespace suffix");
+    ensure!(
+        !namespace.trim().is_empty(),
+        "Choose a nonempty namespace with --namespace"
+    );
     let namespace = format!("{sub}::{namespace}");
     ensure!(
         namespace.len() <= 255,
-        "qualified namespace exceeds 255 bytes"
+        "Choose a shorter namespace. The account and namespace together must fit in 255 bytes"
     );
     Ok(namespace)
 }
-fn main() -> Result<()> {
+fn main() -> std::process::ExitCode {
+    match run() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("pasiv: {}", error::message(&err));
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+fn run() -> Result<()> {
     let Cli {
         inlet_url,
         namespace,
         op,
     } = Cli::parse();
-    let mut inlet = inlet::Client::new(&inlet_url)?;
+    let inlet = inlet::Client::new(&inlet_url)?;
     let Some(sub) = inlet.authenticate(&op)? else {
         return Ok(());
     };
@@ -342,8 +370,10 @@ fn main() -> Result<()> {
             let req = json!({"vm":c.find_vm(pod)?.1["vm"]});
             if matches!(op, Op::Serial { .. }) {
                 let data = api.call("serial", req)?;
-                io::stdout()
-                    .write_all(&serde_json::from_value::<Vec<u8>>(data["data"].clone())?)?;
+                io::stdout().write_all(
+                    &serde_json::from_value::<Vec<u8>>(data["data"].clone())
+                        .context("Could not read the serial log from Pasiv")?,
+                )?;
                 Ok(())
             } else {
                 print_json(api.call("metrics", req)?)

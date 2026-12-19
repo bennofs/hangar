@@ -23,8 +23,15 @@ fn reply(socket: &TcpStream, data: Value) {
     serde_cbor::to_writer(socket, &data).unwrap();
 }
 fn run(args: &[&str], serve: impl FnOnce(&TcpListener)) -> std::process::Output {
+    run_with_input(args, Stdio::null(), |l, _| serve(l))
+}
+fn run_with_input(
+    args: &[&str],
+    stdin: Stdio,
+    serve: impl FnOnce(&TcpListener, &mut std::process::Child),
+) -> std::process::Output {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let child = Command::new(env!("CARGO_BIN_EXE_pasiv"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_pasiv"))
         .env(
             "INLET_URL",
             format!("http://{}", listener.local_addr().unwrap()),
@@ -32,7 +39,7 @@ fn run(args: &[&str], serve: impl FnOnce(&TcpListener)) -> std::process::Output 
         .env("INLET_TOKEN", "access_test")
         .env("PASIV_NAMESPACE", "test")
         .args(args)
-        .stdin(Stdio::null())
+        .stdin(stdin)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -46,7 +53,7 @@ fn run(args: &[&str], serve: impl FnOnce(&TcpListener)) -> std::process::Output 
         "200 OK",
         r#"{"sub":"alice"}"#,
     );
-    serve(&listener);
+    serve(&listener, &mut child);
     child.wait_with_output().unwrap()
 }
 fn accept(listener: &TcpListener) -> TcpStream {
@@ -748,4 +755,153 @@ fn export_disconnect_before_done_removes_staging() {
     });
     assert!(!output.status.success());
     assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
+}
+
+fn attachment(l: &TcpListener) -> TcpStream {
+    let s = accept(l);
+    assert_eq!(request(&s), json!({"version":1,"op":"attach","vm":"side"}));
+    reply(&s, json!({"Attached":true}));
+    s
+}
+
+#[test]
+fn reconnects_to_the_same_member_after_a_partial_frame_and_temporary_outage() {
+    let output = run_with_input(&["attach", "builder/cache"], Stdio::piped(), |l, child| {
+        state(l);
+        let mut first = attachment(l);
+        reply(&first, json!({"Data":[65]}));
+        first.write_all(&[0xa1, 0x64, b'D']).unwrap();
+        drop(first);
+        respond(
+            l,
+            "GET /stream",
+            Some("access_test"),
+            "503 Service Unavailable",
+            "",
+        );
+        let second = attachment(l);
+        reply(&second, json!({"Data":[66]}));
+        let mut seen = [0; 2];
+        child
+            .stdout
+            .as_mut()
+            .unwrap()
+            .read_exact(&mut seen)
+            .unwrap();
+        assert_eq!(&seen, b"AB");
+        child.stdin.as_mut().unwrap().write_all(b"ls\n").unwrap();
+        let data: Value =
+            serde::Deserialize::deserialize(&mut serde_cbor::Deserializer::from_reader(&second))
+                .unwrap();
+        assert_eq!(data, json!({"Data":[108,115,10]}));
+        reply(&second, json!({"ShellExit":23}));
+    });
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(23), "{err}");
+    assert!(
+        err.contains("Reconnecting") && err.contains("Reconnected"),
+        "{err}"
+    );
+    assert!(!err.contains("EOF"));
+}
+
+#[test]
+fn detach_works_during_reconnect() {
+    let output = run_with_input(&["attach", "builder/cache"], Stdio::piped(), |l, child| {
+        state(l);
+        drop(attachment(l));
+        let pending = accept(l);
+        assert_eq!(request(&pending)["op"], "attach");
+        child.stdin.as_mut().unwrap().write_all(&[16, 17]).unwrap();
+        let mut byte = [0];
+        assert_eq!((&pending).read(&mut byte).unwrap(), 0);
+    });
+    assert!(output.status.success(), "{:?}", output.stderr);
+}
+
+#[test]
+fn disconnect_outside_interactive_attach_is_a_readable_failure() {
+    for args in [
+        &["exec", "-t", "builder", "cat"][..],
+        &["attach", "builder"],
+    ] {
+        let output = run(args, |l| {
+            state(l);
+            let s = accept(l);
+            let req = request(&s);
+            if req["op"] == "attach" {
+                reply(&s, json!({"Attached":false}));
+            }
+            let _: Value =
+                serde::Deserialize::deserialize(&mut serde_cbor::Deserializer::from_reader(&s))
+                    .unwrap();
+        });
+        let err = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success());
+        assert!(err.contains("Lost the connection to Pasiv"), "{err}");
+        assert!(!err.contains("EOF") && !err.contains("Reconnecting"));
+    }
+}
+
+#[test]
+fn reconnect_stops_on_authentication_failure_or_invalid_reply() {
+    for expired in [true, false] {
+        let output = run(&["attach", "builder/cache"], |l| {
+            state(l);
+            let first = attachment(l);
+            let _: Value =
+                serde::Deserialize::deserialize(&mut serde_cbor::Deserializer::from_reader(&first))
+                    .unwrap();
+            drop(first);
+            if expired {
+                respond(
+                    l,
+                    "GET /stream",
+                    Some("access_test"),
+                    "401 Unauthorized",
+                    "",
+                );
+            } else {
+                let mut s = accept(l);
+                assert_eq!(request(&s)["vm"], "side");
+                s.write_all(&[0xff]).unwrap();
+            }
+        });
+        let err = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success());
+        assert!(err.contains("Could not reconnect"), "{err}");
+        assert!(
+            err.contains(if expired {
+                "pasiv login"
+            } else {
+                "invalid response"
+            }),
+            "{err}"
+        );
+        assert!(!err.contains("access_test") && !err.contains("Caused by"));
+    }
+}
+
+#[test]
+fn malformed_catalog_and_missing_files_have_readable_context() {
+    let output = run(&["ls"], |l| {
+        let s = accept(l);
+        request(&s);
+        reply(&s, json!({"pods":false}));
+    });
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(
+        err.contains("pod list") && !err.contains("invalid type"),
+        "{err}"
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("missing.tar");
+    let output = run(&["import", "new", path.to_str().unwrap()], state);
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(
+        err.contains("missing.tar") && !err.contains("os error"),
+        "{err}"
+    );
 }

@@ -23,7 +23,7 @@ enum Item {
 
 pub fn export(c: &Catalog, target: &str, path: &Path) -> Result<()> {
     let (pod, vm) = c.find_vm(target)?;
-    let id = vm["vm"].as_str().context("missing VM ID")?;
+    let id = vm["vm"].as_str().context("Pasiv did not return a VM ID")?;
     let raw_size = if pod["spec"]["frozen"] == true && pod["vms"][0]["vm"] == id {
         c.describe(pod)["size"].as_u64()
     } else {
@@ -31,6 +31,7 @@ pub fn export(c: &Catalog, target: &str, path: &Path) -> Result<()> {
     };
     let stream = c.api.open("export", json!({"vm":id}))?;
     extract(&mut BufReader::new(stream), id, &pod["pod"], raw_size, path)
+        .with_context(|| format!("Could not export {target} to {}", path.display()))
 }
 
 fn valid_path(path: &str, checkpoint: bool) -> bool {
@@ -62,13 +63,13 @@ fn receive_file(input: &mut impl Read, file: File, size: u64) -> Result<()> {
                         && offset >= end
                         && offset <= size
                         && bytes.len() as u64 <= size - offset,
-                    "invalid export extent"
+                    "The exported file contains overlapping or out-of-range data"
                 );
                 file.write_all_at(&bytes, offset)?;
                 end = offset + bytes.len() as u64;
             }
             Item::EndFile {} => return Ok(file.sync_all()?),
-            _ => bail!("expected export bytes or end_file"),
+            _ => bail!("Pasiv sent unexpected data before the file was complete"),
         }
     }
 }
@@ -81,15 +82,21 @@ fn extract(
     path: &Path,
 ) -> Result<()> {
     let Item::Begin { vm } = recv_limited(input, 64 << 20)? else {
-        bail!("missing export header")
+        bail!("Pasiv did not send the export details")
     };
-    ensure!(vm["vm"] == id && vm["pod"] == *pod, "wrong VM in export");
+    ensure!(
+        vm["vm"] == id && vm["pod"] == *pod,
+        "The export belongs to a different VM"
+    );
     let checkpoint = vm["status"]["checkpoint"]
         .as_bool()
-        .context("missing checkpoint status")?;
+        .context("Pasiv did not say whether the export includes a checkpoint")?;
     let tmp = tempfile::Builder::new()
         .permissions(fs::Permissions::from_mode(0o700))
-        .tempdir_in(path.parent().context("missing destination")?)?;
+        .tempdir_in(
+            path.parent()
+                .context("Choose a destination file or directory")?,
+        )?;
     let dir = tmp.path();
     if checkpoint {
         fs::create_dir_all(dir.join("checkpoint/state"))?;
@@ -99,7 +106,7 @@ fn extract(
             Item::File { path, size } => {
                 ensure!(
                     valid_path(&path, checkpoint),
-                    "unexpected export path {path:?}"
+                    "Pasiv sent an unexpected file name {path:?}"
                 );
                 // Exclusive creation rejects duplicate names, including filesystem aliases.
                 let file = File::options()
@@ -110,27 +117,36 @@ fn extract(
                 receive_file(input, file, size)?;
             }
             Item::Done {} => break,
-            _ => bail!("expected export file or done"),
+            _ => bail!("Pasiv sent an unexpected message between files"),
         }
     }
 
     let disk = dir.join("disk");
-    ensure!(disk.is_file(), "missing disk");
+    ensure!(disk.is_file(), "The export did not include a disk");
     let source = if checkpoint || dir.join("tpm-state").try_exists()? {
         ensure!(
             !checkpoint || dir.join("checkpoint/disk").is_file(),
-            "missing checkpoint disk"
+            "The export did not include the checkpoint disk"
         );
         serde_json::to_writer_pretty(File::create_new(dir.join("settings.json"))?, &vm)?;
         dir
     } else {
         if let Some(size) = raw_size {
-            ensure!(size <= disk.metadata()?.len(), "invalid raw disk length");
+            ensure!(
+                size <= disk.metadata()?.len(),
+                "The exported disk is smaller than expected"
+            );
             File::options().write(true).open(&disk)?.set_len(size)?;
         }
         &disk
     };
-    renameat_with(CWD, source, CWD, path, RenameFlags::NOREPLACE)?;
+    renameat_with(CWD, source, CWD, path, RenameFlags::NOREPLACE).map_err(|err| {
+        if err == rustix::io::Errno::EXIST {
+            anyhow::anyhow!("The destination already exists. Choose a new path")
+        } else {
+            anyhow::Error::from(io::Error::from(err))
+        }
+    })?;
     Ok(())
 }
 

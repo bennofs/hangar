@@ -19,6 +19,9 @@ fn frozen(p: &Value) -> bool {
 fn id(p: &Value) -> &str {
     p["pod"].as_str().unwrap()
 }
+fn not_found(target: &str) -> String {
+    format!("{target} not found. Check the name and namespace with pasiv ls")
+}
 fn validate(name: &str) -> Result<()> {
     ensure!(
         !name.is_empty()
@@ -26,22 +29,27 @@ fn validate(name: &str) -> Result<()> {
             && name
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)),
-        "invalid name {name:?}"
+        "Invalid name {name:?}. Use 1 to 128 letters, digits, dots, underscores or hyphens"
     );
     ensure!(
         name.len() != 24 || !name.bytes().all(|b| b.is_ascii_hexdigit()),
-        "names cannot look like IDs"
+        "Choose a name other than 24 hexadecimal digits, which Pasiv reserves for IDs"
     );
     Ok(())
 }
 impl<'a> Catalog<'a> {
     pub fn load(api: &'a Api) -> Result<Self> {
-        let mut state = api.call("get", json!({"kind":"namespace","id":""}))?;
+        let mut state = api
+            .call("get", json!({"kind":"namespace","id":""}))
+            .context("Could not load the pod list")?;
+        ensure!(state.is_object(), "Pasiv returned an invalid pod list");
         let global = state["global"].take();
-        let mut pods: Vec<Value> = serde_json::from_value(state["pods"].take())?;
+        let mut pods: Vec<Value> = serde_json::from_value(state["pods"].take())
+            .context("Could not read the pod list from Pasiv")?;
         let mut records = BTreeMap::new();
         let mut names = BTreeMap::new();
-        let objects: Vec<Value> = serde_json::from_value(state["metadata"].take())?;
+        let objects: Vec<Value> = serde_json::from_value(state["metadata"].take())
+            .context("Could not read pod names from Pasiv")?;
         for object in objects {
             if object["extension"] != KEY {
                 continue;
@@ -58,19 +66,21 @@ impl<'a> Catalog<'a> {
             if key.starts_with(NAME) {
                 let owner = object["spec"]["owner"]["pod"]
                     .as_str()
-                    .context("missing CLI name owner")?;
+                    .context("Pasiv returned a name without a matching pod")?;
                 names.insert(owner.into(), object);
             }
         }
         // Copies preserve member order but receive new VM IDs.
         for pod in &mut pods {
+            ensure!(pod["pod"].is_string(), "Pasiv returned a pod without an ID");
             let names = records.get(id(pod)).map(|r| &r["spec"]["data"]["vm_names"]);
             for (index, vm) in pod["vms"]
                 .as_array_mut()
-                .context("missing VMs")?
+                .context("Pasiv did not return the list of VMs for this pod")?
                 .iter_mut()
                 .enumerate()
             {
+                ensure!(vm.is_object(), "Pasiv returned an invalid VM description");
                 vm["name"] = if index == 0 {
                     json!("main")
                 } else {
@@ -106,10 +116,10 @@ impl<'a> Catalog<'a> {
         let p = self.find(pod)?;
         let vm = p["vms"]
             .as_array()
-            .context("missing VMs")?
+            .context("Pasiv did not return the list of VMs for this pod")?
             .iter()
             .find(|vm| vm["name"] == member)
-            .with_context(|| format!("{target} not found"))?;
+            .with_context(|| not_found(target))?;
         Ok(Some((p, Some(vm))))
     }
     fn lookup(&self, target: &str) -> Result<Option<&Value>> {
@@ -126,7 +136,9 @@ impl<'a> Catalog<'a> {
             p["status"]["checkpoint"] != true,
             "discard the pod checkpoint before adding a sidecar"
         );
-        let members = p["vms"].as_array().context("missing VMs")?;
+        let members = p["vms"]
+            .as_array()
+            .context("Pasiv did not return the list of VMs for this pod")?;
         ensure!(
             !members.iter().any(|v| v["name"] == name),
             "member {name} already exists"
@@ -137,10 +149,10 @@ impl<'a> Catalog<'a> {
         let pod = self.api.call("get", json!({"kind":"pod","id":id(p)}))?;
         let index = pod["vms"]
             .as_array()
-            .context("missing VMs")?
+            .context("Pasiv did not return the list of VMs for this pod")?
             .iter()
             .position(|v| v["vm"] == vm["vm"])
-            .context("new sidecar not found")?;
+            .context("Pasiv did not return the newly created sidecar")?;
         let mut data = self.record(p).clone();
         data["vm_names"][index.to_string()] = json!(name);
         let saved = if let Some(record) = self.records.get(id(p)) {
@@ -162,21 +174,16 @@ impl<'a> Catalog<'a> {
         }
     }
     pub fn find_vm(&self, target: &str) -> Result<(&Value, &Value)> {
-        let (p, vm) = self
-            .resolve(target)?
-            .with_context(|| format!("{target} not found"))?;
+        let (p, vm) = self.resolve(target)?.with_context(|| not_found(target))?;
         Ok((p, vm.unwrap_or(&p["vms"][0])))
     }
     pub fn kill(&self, target: &str) -> Result<()> {
-        let (p, vm) = self
-            .resolve(target)?
-            .with_context(|| format!("{target} not found"))?;
+        let (p, vm) = self.resolve(target)?.with_context(|| not_found(target))?;
         self.api.mutate("kill", vm.unwrap_or(p), json!({}))?;
         Ok(())
     }
     pub fn find(&self, target: &str) -> Result<&Value> {
-        self.lookup(target)?
-            .with_context(|| format!("{target} not found"))
+        self.lookup(target)?.with_context(|| not_found(target))
     }
     pub fn describe(&self, p: &Value) -> Value {
         let m = &p["vms"][0];
@@ -219,9 +226,7 @@ impl<'a> Catalog<'a> {
         v
     }
     pub fn inspect(&self, target: &str) -> Result<()> {
-        let (p, selected) = self
-            .resolve(target)?
-            .with_context(|| format!("{target} not found"))?;
+        let (p, selected) = self.resolve(target)?.with_context(|| not_found(target))?;
         let vm = selected.unwrap_or(&p["vms"][0]);
         let mut info = selected.cloned().unwrap_or_else(|| self.describe(p));
         let sample = self.api.call("metrics", json!({"vm":vm["vm"]}))?;
@@ -287,7 +292,11 @@ impl<'a> Catalog<'a> {
     fn finish_publication(&self, p: &Value, result: Result<()>) -> Result<()> {
         if let Err(e) = result {
             if let Err(cleanup) = self.api.mutate("delete", p, json!({})) {
-                eprintln!("could not delete {}: {cleanup:#}", id(p));
+                eprintln!(
+                    "pasiv: Could not delete {}: {}",
+                    id(p),
+                    error::message(&cleanup)
+                );
             }
             return Err(e);
         }
@@ -327,10 +336,13 @@ impl<'a> Catalog<'a> {
         let existing = self.lookup(name)?;
         let new = existing.is_none();
         let source = if r.sidecar.is_some() {
-            ensure!(existing.is_some(), "pod not found");
+            ensure!(existing.is_some(), not_found(name));
             None
         } else if let Some(p) = existing {
-            ensure!(!frozen(p), "cannot start a frozen pod");
+            ensure!(
+                !frozen(p),
+                "Cannot start a frozen pod. Use pasiv run NEW_NAME --from {name} to make a copy"
+            );
             ensure!(!r.blank, "cannot replace an existing pod");
             if let Some(from) = &r.from {
                 ensure!(
@@ -354,11 +366,14 @@ impl<'a> Catalog<'a> {
                     return Ok(());
                 }
             }
-            ensure!(p["status"]["state"] == "stopped", "pod must be stopped");
+            ensure!(
+                p["status"]["state"] == "stopped",
+                "Stop the pod with pasiv stop {name} before running it again"
+            );
             Some(p)
         } else {
             validate(name)?;
-            ensure!(!r.no_create, "pod not found");
+            ensure!(!r.no_create, not_found(name));
             if r.blank {
                 None
             } else if let Some(ref from) = r.from {
@@ -409,11 +424,11 @@ impl<'a> Catalog<'a> {
         }
         ensure!(
             !firmware || cfg["backend"] == "cloud-hypervisor",
-            "firmware requires cloud-hypervisor"
+            "Firmware boot requires --backend cloud-hypervisor"
         );
         ensure!(
             managed || (r.command.is_empty() && (!firmware || r.tty != Some(true))),
-            "this boot mode has no main process"
+            "This boot mode does not support a foreground command or terminal"
         );
         if !r.command.is_empty() {
             cfg["args"] = json!(r.command);
@@ -434,7 +449,12 @@ impl<'a> Catalog<'a> {
         }
         let foreground = managed && !r.detach;
         if let Some(sidecar) = &r.sidecar {
-            return self.add_sidecar(existing.context("pod not found")?, sidecar, cfg, foreground);
+            return self.add_sidecar(
+                existing.with_context(|| not_found(name))?,
+                sidecar,
+                cfg,
+                foreground,
+            );
         }
         cfg["stop_on_exit"] = json!(foreground);
         let p = match source {

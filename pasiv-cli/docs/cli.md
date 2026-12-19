@@ -141,6 +141,13 @@ boots run detached. `stop` waits indefinitely for graceful shutdown.
 To force poweroff while it waits, run `kill` with the pod name or pod ID
 from another terminal.
 
+If the connection drops during an interactive `attach` or foreground
+`run`, Pasiv reconnects to the same VM automatically. Retries back off
+to once every five seconds. While reconnecting, Pasiv ignores keystrokes
+except Ctrl-P Ctrl-Q to detach. Wait for the reconnection message before
+typing. Check whether a command you entered just before the disconnect
+ran before entering it again. Pasiv never repeats an `exec` command.
+
 ## Copy and restore
 
 `cp [--to-namespace NAME] SOURCE DEST` (alias `copy`) creates a stopped pod

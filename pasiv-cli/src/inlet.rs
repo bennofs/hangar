@@ -26,17 +26,19 @@ impl Store {
         fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
-            .create(&root)?;
-        let dir = File::open(&root)?;
+            .create(&root)
+            .with_context(|| format!("Could not create the login directory {}", root.display()))?;
+        let dir = File::open(&root)
+            .with_context(|| format!("Could not open the login directory {}", root.display()))?;
         let meta = dir.metadata()?;
         ensure!(
             meta.is_dir()
                 && meta.mode() & 0o077 == 0
                 && meta.uid() == rustix::process::geteuid().as_raw(),
-            "expected private state directory {}",
+            "The login directory {} must belong to you and be accessible only to you",
             root.display()
         );
-        dir.lock()?;
+        dir.lock().context("Could not lock the login directory")?;
         let path = root.join(format!("{:x}.json", Sha256::digest(origin)));
         Ok(Self { dir, path })
     }
@@ -53,7 +55,7 @@ impl Store {
         Ok(())
     }
     fn remove(&self) -> Result<()> {
-        fs::remove_file(&self.path)?;
+        fs::remove_file(&self.path).context("Could not remove the saved login")?;
         self.dir.sync_all()?;
         Ok(())
     }
@@ -63,11 +65,13 @@ pub struct Client {
     runtime: Runtime,
     http: Http,
     url: Url,
-    token: String,
+    token: Mutex<String>,
 }
 impl Client {
     pub fn new(origin: &str) -> Result<Self> {
-        let url = Url::parse(origin)?;
+        let url = Url::parse(origin).map_err(|_| {
+            anyhow::anyhow!("Invalid INLET_URL. Use an address such as https://inlet.example")
+        })?;
         ensure!(
             matches!(url.scheme(), "http" | "https")
                 && url.path() == "/"
@@ -75,7 +79,7 @@ impl Client {
                 && url.password().is_none()
                 && url.query().is_none()
                 && url.fragment().is_none(),
-            "expected an HTTP(S) Inlet origin"
+            "Use an HTTP or HTTPS Inlet address without credentials, a path, a query or a fragment"
         );
         let http = Http::builder()
             .http1_only()
@@ -91,13 +95,13 @@ impl Client {
             runtime,
             http,
             url,
-            token: String::new(),
+            token: Mutex::default(),
         })
     }
-    pub fn authenticate(&mut self, op: &Op) -> Result<Option<String>> {
-        let session = self.url.join("session")?;
-        let external = std::env::var("INLET_TOKEN");
+    pub fn authenticate(&self, op: &Op) -> Result<Option<String>> {
         if matches!(op, Op::Login) {
+            let session = self.url.join("session")?;
+            let external = std::env::var("INLET_TOKEN");
             ensure!(
                 matches!(external, Err(std::env::VarError::NotPresent)),
                 "unset INLET_TOKEN to log in"
@@ -105,25 +109,55 @@ impl Client {
             self.runtime.block_on(self.login(session))?;
             return Ok(None);
         }
+        self.session(matches!(op, Op::Logout))
+    }
+
+    pub fn resume(&self, namespace: &str) -> Result<()> {
+        if std::env::var_os("INLET_TOKEN").is_none() {
+            // Another CLI may have rotated the saved token while we were attached.
+            let user = self
+                .session(false)?
+                .context("Sign in again with pasiv login")?;
+            ensure!(
+                namespace.starts_with(&format!("{user}::")),
+                "Your Inlet account changed. Sign in with the original account to reconnect"
+            );
+        }
+        Ok(())
+    }
+
+    fn session(&self, logout: bool) -> Result<Option<String>> {
+        let session = self.url.join("session")?;
+        let external = std::env::var("INLET_TOKEN");
         self.runtime.block_on(async {
             let mut saved = None;
+            let mut access;
             if let Ok(token) = external {
-                ensure!(!token.is_empty(), "empty INLET_TOKEN");
-                self.token = token;
+                ensure!(
+                    !token.is_empty(),
+                    "INLET_TOKEN is empty. Set it or unset it and run pasiv login"
+                );
+                access = token;
             } else {
                 ensure!(
                     matches!(external, Err(std::env::VarError::NotPresent)),
                     "invalid INLET_TOKEN"
                 );
                 let store = Store::lock(self.url.as_str())?;
-                let pair: Pair = serde_json::from_reader(
-                    File::open(&store.path).context("run pasiv login first")?,
-                )?;
-                self.token = pair.access_token;
+                let pair: Pair =
+                    serde_json::from_reader(File::open(&store.path).map_err(|err| {
+                        if err.kind() == io::ErrorKind::NotFound {
+                            anyhow::anyhow!("You are not signed in. Run pasiv login")
+                        } else {
+                            anyhow::Error::from(err).context("Could not open your saved session")
+                        }
+                    })?)
+                    .context("Could not read your saved session. Run pasiv login again")?;
+                access = pair.access_token;
                 saved = Some((store, pair.refresh_token));
             }
-            if matches!(op, Op::Logout) {
-                let token = saved.as_ref().map_or(&self.token, |(_, refresh)| refresh);
+            if logout {
+                let token = saved.as_ref().map_or(&access, |(_, refresh)| refresh);
                 let status = self
                     .http
                     .delete(session)
@@ -138,11 +172,14 @@ impl Client {
                 if let Some((store, _)) = saved {
                     store.remove()?;
                 }
-                ensure!(status == Status::NO_CONTENT, "session no longer valid");
+                ensure!(
+                    status == Status::NO_CONTENT,
+                    "Your session has already expired"
+                );
                 return Ok(None);
             }
             let identity = |token: &str| self.http.get(session.clone()).bearer_auth(token).send();
-            let mut res = identity(&self.token).await?;
+            let mut res = identity(&access).await?;
             if res.status() == Status::UNAUTHORIZED
                 && let Some((store, refresh)) = saved
             {
@@ -164,16 +201,21 @@ impl Client {
                     .json()
                     .await
                     .context("invalid refresh response, run pasiv login")?;
-                store.save(&pair)?;
-                self.token = pair.access_token;
-                res = identity(&self.token).await?;
+                store
+                    .save(&pair)
+                    .context("Could not save your renewed session. Run pasiv login again")?;
+                access = pair.access_token;
+                res = identity(&access).await?;
             }
+            check_availability(res.status())?;
             ensure!(
                 res.status() == Status::OK,
                 "session unavailable ({}), check INLET_TOKEN or run pasiv login",
                 res.status()
             );
-            Ok(Some(Self::subject(res).await?))
+            let sub = Self::subject(res).await?;
+            *self.token.lock().unwrap() = access;
+            Ok(Some(sub))
         })
     }
 
@@ -185,7 +227,7 @@ impl Client {
         let Identity { sub } = res.json().await?;
         ensure!(
             !sub.trim().is_empty() && !sub.contains("::") && !sub.ends_with(':'),
-            "invalid Inlet subject"
+            "invalid Inlet subject. Sign in with a valid user account"
         );
         Ok(sub)
     }
@@ -238,7 +280,9 @@ impl Client {
             result = poll => result,
         };
         let result = result.and_then(|sub| {
-            Store::lock(self.url.as_str())?.save(&login.pair)?;
+            Store::lock(self.url.as_str())?
+                .save(&login.pair)
+                .context("Could not save your Inlet login")?;
             Ok(sub)
         });
         if result.is_err() {
@@ -260,21 +304,28 @@ impl Client {
 
     pub fn stream(&self) -> Result<UnixStream> {
         self.runtime.block_on(async {
+            let token = self.token.lock().unwrap().clone();
             let res = self
                 .http
                 .get(self.url.join("stream")?)
-                .bearer_auth(&self.token)
+                .bearer_auth(token)
                 .header(header::CONNECTION, "upgrade")
                 .header(header::UPGRADE, "pasiv/1")
                 .send()
                 .await?;
+            check_availability(res.status())?;
+            match res.status() {
+                Status::UNAUTHORIZED => bail!("Your Inlet session expired. Check INLET_TOKEN or run pasiv login"),
+                Status::FORBIDDEN => bail!("Inlet denied access to Pasiv. Check your account permissions"),
+                _ => {}
+            }
             ensure!(
                 res.status() == Status::SWITCHING_PROTOCOLS
                     && res
                         .headers()
                         .get(header::UPGRADE)
                         .is_some_and(|v| v == "pasiv/1"),
-                "Inlet upgrade failed ({})",
+                "Inlet upgrade failed ({}). Check that INLET_URL and your proxy support Pasiv connections",
                 res.status()
             );
             let mut stream = res.upgrade().await?;
@@ -288,4 +339,15 @@ impl Client {
             Ok(socket)
         })
     }
+}
+
+fn check_availability(status: Status) -> Result<()> {
+    if status.is_server_error()
+        || matches!(status, Status::TOO_MANY_REQUESTS | Status::REQUEST_TIMEOUT)
+    {
+        return Err(
+            error::Disconnected("Inlet is temporarily unavailable. Try again shortly").into(),
+        );
+    }
+    Ok(())
 }
