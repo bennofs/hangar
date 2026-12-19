@@ -1,0 +1,218 @@
+//! HTTP and CBOR helpers and sample catalogs for the CLI examples.
+
+use serde_json::{Value, json};
+use std::{
+    io::{Read, Write},
+    net::{TcpListener, TcpStream},
+    process::{Command, Stdio},
+};
+
+pub(super) fn run(args: &[&str], serve: impl FnOnce(&TcpListener)) -> std::process::Output {
+    run_with_input(args, Stdio::null(), |l, _| serve(l))
+}
+
+pub(super) fn run_with_input(
+    args: &[&str],
+    stdin: Stdio,
+    serve: impl FnOnce(&TcpListener, &mut std::process::Child),
+) -> std::process::Output {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_pasiv"))
+        .env(
+            "INLET_URL",
+            format!("http://{}", listener.local_addr().unwrap()),
+        )
+        .env("INLET_TOKEN", "access_test")
+        .env("PASIV_NAMESPACE", "test")
+        .args(args)
+        .stdin(stdin)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Bound a test failure even when argument parsing exits before connecting.
+    listener.set_nonblocking(true).unwrap();
+    respond(
+        &listener,
+        "GET /session",
+        Some("access_test"),
+        "200 OK",
+        r#"{"sub":"alice"}"#,
+    );
+    serve(&listener, &mut child);
+    child.wait_with_output().unwrap()
+}
+
+pub(super) fn accept(listener: &TcpListener) -> TcpStream {
+    let (socket, headers) = http(listener, "GET /stream", Some("access_test"));
+    upgrade(socket, &headers)
+}
+
+pub(super) fn request(socket: &TcpStream) -> Value {
+    request_in(socket, "alice::test")
+}
+
+pub(super) fn request_in(socket: &TcpStream, namespace: &str) -> Value {
+    let mut req: Value =
+        serde::Deserialize::deserialize(&mut serde_cbor::Deserializer::from_reader(socket))
+            .unwrap();
+    assert_eq!(req["version"], 1);
+    assert_eq!(
+        req.as_object_mut().unwrap().remove("namespace"),
+        Some(json!(namespace))
+    );
+    req
+}
+
+pub(super) fn reply(socket: &TcpStream, data: Value) {
+    serde_cbor::to_writer(socket, &data).unwrap();
+}
+
+// The default namespace has a frozen base and a builder with a cache sidecar.
+pub(super) fn state(listener: &TcpListener) {
+    let s = accept(listener);
+    assert_eq!(
+        request(&s),
+        json!({"version":1,"op":"get","kind":"namespace","id":""})
+    );
+    reply(
+        &s,
+        json!({
+            "global":{"cpus":2,"memory_mib":1024},
+            "metadata":[
+                {"extension":"pasiv/cli/v1","metadata":"binding","name":"name/base","spec":{"extension":"pasiv/cli/v1","name":"name/base","owner":{"pod":"old"},"data":{}},"generation":4},
+                {"extension":"pasiv/cli/v1","metadata":"builder","name":"name/builder","spec":{"extension":"pasiv/cli/v1","name":"name/builder","owner":{"pod":"src"},"data":{}},"generation":1},
+                {"extension":"pasiv/cli/v1","spec":{"extension":"pasiv/cli/v1","owner":{"pod":"old"},"data":{"details":{}}}},
+                {"extension":"pasiv/cli/v1","spec":{"extension":"pasiv/cli/v1","owner":{"pod":"src"},"data":{"source":"base","vm_names":{"1":"cache"},"details":{"size":32}}}},
+                {"extension":"other","name":"name/base","spec":{"extension":"other","name":"name/base","owner":"global","data":{}}}
+            ],
+            "pods":[
+                {"pod":"old","generation":2,"spec":{"frozen":true,"links":[]},"vms":[{"spec":{"mode":"container"}}]},
+                {"pod":"src","generation":3,"spec":{"frozen":false,"links":[]},"status":{"state":"stopped","checkpoint":true},
+                 "vms":[{"pod":"src","vm":"main","spec":{"pod":"src","mode":"container"},"status":{"checkpoint":"full"}},{"pod":"src","vm":"side"}]}
+            ]
+        }),
+    );
+}
+
+pub(super) fn running_pod(l: &TcpListener) {
+    let s = accept(l);
+    assert_eq!(request(&s)["kind"], "namespace");
+    reply(
+        &s,
+        json!({
+            "pods":[{"pod":"image","vms":[{"spec":{"mode":"container","pod":"image"}}]},{"pod":"p","spec":{"frozen":false},"status":{"state":"running"},
+                "vms":[{"vm":"v","pod":"p"}]}],
+            "metadata":[
+                {"extension":"pasiv/cli/v1","name":"name/test","spec":{"owner":{"pod":"p"}}},
+                {"extension":"pasiv/cli/v1","metadata":"m","generation":2,
+                 "spec":{"extension":"pasiv/cli/v1","owner":{"pod":"p"},"data":{"source":"bar"}}}
+            ]
+        }),
+    );
+}
+
+pub(super) fn record(l: &TcpListener, data: Value) {
+    let s = accept(l);
+    assert_eq!(
+        request(&s),
+        json!({"op":"create","kind":"metadata","version":1,
+        "spec":{"extension":"pasiv/cli/v1","owner":{"pod":"new"},"data":data}})
+    );
+    reply(&s, json!({"generation":1}));
+}
+
+pub(super) fn attachment(l: &TcpListener) -> TcpStream {
+    let s = accept(l);
+    assert_eq!(request(&s), json!({"version":1,"op":"attach","vm":"side"}));
+    reply(&s, json!({"Attached":true}));
+    s
+}
+
+pub(super) fn export_data(socket: &TcpStream, offset: u64, bytes: Vec<u8>) {
+    use serde_cbor::Value as Cbor;
+    let mut item = serde_cbor::value::to_value(json!({"type":"data","offset":offset})).unwrap();
+    let Cbor::Map(fields) = &mut item else {
+        unreachable!()
+    };
+    fields.insert(Cbor::Text("data".into()), Cbor::Bytes(bytes));
+    serde_cbor::to_writer(socket, &item).unwrap();
+}
+
+// Inlet handles login and upgrades each operation to a Pasiv stream.
+pub(super) fn upgrade(mut socket: TcpStream, headers: &str) -> TcpStream {
+    assert!(headers.contains("upgrade: pasiv/1\r\n"));
+    assert!(headers.contains("connection: upgrade\r\n"));
+    socket
+        .write_all(
+            b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: pasiv/1\r\n\r\n",
+        )
+        .unwrap();
+    socket
+}
+
+pub(super) fn respond(
+    l: &TcpListener,
+    request: &str,
+    token: Option<&str>,
+    status: &str,
+    body: &str,
+) {
+    let (socket, _) = http(l, request, token);
+    respond_on(socket, status, body);
+}
+
+pub(super) fn respond_on(mut socket: TcpStream, status: &str, body: &str) {
+    write!(
+        socket,
+        "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+}
+
+pub(super) fn http(
+    listener: &TcpListener,
+    request: &str,
+    token: Option<&str>,
+) -> (TcpStream, String) {
+    let (socket, headers) = read_http(listener, token);
+    assert!(
+        headers.starts_with(&format!("{request} HTTP/1.1\r\n")),
+        "{headers}"
+    );
+    (socket, headers)
+}
+
+pub(super) fn read_http(listener: &TcpListener, token: Option<&str>) -> (TcpStream, String) {
+    let socket = connect(listener);
+    socket
+        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .unwrap();
+    let mut headers = vec![];
+    for byte in std::io::BufReader::new(&socket).bytes() {
+        headers.push(byte.unwrap());
+        if headers.ends_with(b"\r\n\r\n") {
+            break;
+        }
+    }
+    let headers = String::from_utf8(headers).unwrap();
+    match token {
+        Some(t) => assert!(headers.contains(&format!("authorization: Bearer {t}\r\n"))),
+        None => assert!(!headers.contains("authorization:")),
+    }
+    (socket, headers)
+}
+
+fn connect(listener: &TcpListener) -> TcpStream {
+    for _ in 0..500 {
+        match listener.accept() {
+            Ok((socket, _)) => return socket,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(std::time::Duration::from_millis(10))
+            }
+            Err(e) => panic!("{e}"),
+        }
+    }
+    panic!("CLI did not connect")
+}

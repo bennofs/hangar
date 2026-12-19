@@ -88,9 +88,11 @@ fn extract(
         vm["vm"] == id && vm["pod"] == *pod,
         "The export belongs to a different VM"
     );
-    let checkpoint = vm["status"]["checkpoint"]
-        .as_bool()
-        .context("Pasiv did not say whether the export includes a checkpoint")?;
+    let checkpoint = match vm["status"]["checkpoint"].as_str() {
+        Some("none") => false,
+        Some("disk" | "full") => true,
+        _ => bail!("Pasiv returned an invalid checkpoint type"),
+    };
     let tmp = tempfile::Builder::new()
         .permissions(fs::Permissions::from_mode(0o700))
         .tempdir_in(
@@ -158,7 +160,7 @@ mod tests {
     fn frame(value: Value) -> Cbor {
         to_value(value).unwrap()
     }
-    fn begin(id: &str, checkpoint: bool) -> Cbor {
+    fn begin(id: &str, checkpoint: &str) -> Cbor {
         frame(json!({"type":"begin","vm":{"vm":id,"pod":"p","status":{"checkpoint":checkpoint}}}))
     }
     fn file(path: &str) -> Cbor {
@@ -187,7 +189,7 @@ mod tests {
         let end = frame(json!({"type":"end_file"}));
         let done = frame(json!({"type":"done"}));
         let mut items = vec![
-            begin("v", false),
+            begin("v", "none"),
             file("disk"),
             data(1),
             end.clone(),
@@ -209,31 +211,52 @@ mod tests {
     }
 
     #[test]
+    fn disk_checkpoint_exports_without_memory_state() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("out");
+        let end = frame(json!({"type":"end_file"}));
+        unpack(
+            &path,
+            &[
+                begin("v", "disk"),
+                file("disk"),
+                end.clone(),
+                file("checkpoint/disk"),
+                end,
+                frame(json!({"type":"done"})),
+            ],
+        )?;
+        assert!(path.join("checkpoint/disk").is_file());
+        assert_eq!(fs::read_dir(path.join("checkpoint/state"))?.count(), 0);
+        Ok(())
+    }
+
+    #[test]
     fn invalid_or_interrupted_streams_leave_no_files() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let dest = temp.path().join("out");
         let end = frame(json!({"type":"end_file"}));
         let done = frame(json!({"type":"done"}));
         for (header, tail) in [
-            (begin("other", false), vec![end.clone(), done.clone()]),
-            (begin("v", true), vec![end.clone(), done.clone()]),
-            (begin("v", false), vec![end.clone()]),
-            (begin("v", false), vec![done.clone()]),
+            (begin("other", "none"), vec![end.clone(), done.clone()]),
+            (begin("v", "full"), vec![end.clone(), done.clone()]),
+            (begin("v", "none"), vec![end.clone()]),
+            (begin("v", "none"), vec![done.clone()]),
             (
-                begin("v", false),
+                begin("v", "none"),
                 vec![end.clone(), file("disk"), end.clone(), done.clone()],
             ),
-            (begin("v", false), vec![data(7), end.clone(), done.clone()]),
+            (begin("v", "none"), vec![data(7), end.clone(), done.clone()]),
             (
-                begin("v", false),
+                begin("v", "none"),
                 vec![data(u64::MAX), end.clone(), done.clone()],
             ),
             (
-                begin("v", false),
+                begin("v", "none"),
                 vec![data(2), data(3), end.clone(), done.clone()],
             ),
             (
-                begin("v", false),
+                begin("v", "none"),
                 vec![
                     frame(json!({"type":"data","offset":0,"data":[1]})),
                     end.clone(),
@@ -241,7 +264,7 @@ mod tests {
                 ],
             ),
             (
-                begin("v", false),
+                begin("v", "none"),
                 vec![end, frame(json!({"error":"failed"})), done],
             ),
         ] {

@@ -72,7 +72,7 @@ impl Builder<'_> {
         command.extend_from_slice(args);
         let r = self.api.open(
             "exec",
-            json!({"vm":self.pod["vms"][0]["vm"],"args":command}),
+            json!({"vm":self.pod["vms"][0]["vm"],"args":command,"main":false}),
         )?;
         let socket = r.try_clone()?;
         thread::scope(|scope| {
@@ -197,7 +197,7 @@ impl Import {
         let pod = api.create(&json!({"uplink":online}))?;
         let builder = Builder { api, pod: &pod };
         let result = (|| -> Result<Value> {
-            api.mutate("start", &pod, json!({}))?;
+            api.start(&pod, true, false)?;
             let kind = fs.unwrap_or_default().to_possible_value().unwrap();
             let data = match source {
                 Source::Https(url) => builder.exec(&["https"], Cursor::new(url.as_bytes()))?,
@@ -236,15 +236,10 @@ impl Import {
 
             api.mutate("stop", &pod, json!({}))?;
             ensure!(!INTERRUPTED.load(Ordering::Relaxed), "import interrupted");
-            let args = if raw {
-                vec![]
-            } else {
-                serde_json::from_value::<Vec<String>>(report["command"].clone())
-                    .context("Could not read the startup command from the imported image")?
-            };
-            let config = json!({"mode":"container","args":args,"stop_on_exit":true});
-            api.mutate("update", &pod["vms"][0], json!({"spec":config}))?;
-            let details = json!({"digest":hash,"fs":(!raw).then(||kind.get_name()),"size":length});
+            if online {
+                api.mutate("update", &pod["vms"][0], json!({"spec":{"uplink":false}}))?;
+            }
+            let details = json!({"digest":hash,"fs":(!raw).then(||kind.get_name()),"size":length,"command":report["command"]});
             Ok(details)
         })();
         let details = match result {

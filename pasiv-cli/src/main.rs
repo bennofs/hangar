@@ -71,10 +71,28 @@ enum Op {
     Stop { pod: String },
     /// Power off a pod, or restart one member with POD/NAME
     Kill { pod: String },
-    /// Delete a stopped or frozen pod
+    /// Delete a stopped or frozen pod, or remove a sidecar with POD/NAME
     Rm { pod: String },
     /// Cold boot a stopped pod from its current disk
-    Start { pod: String },
+    Start {
+        pod: String,
+        /// Boot the tools initrd once
+        #[arg(long, conflicts_with = "exec")]
+        initrd: bool,
+        /// Boot the installed filesystem once without its default command
+        #[arg(long)]
+        exec: bool,
+    },
+    /// Print the content hash of a stopped pod
+    Hash { pod: String },
+    /// Replace a stopped pod's contents if its hash still matches
+    Replace {
+        pod: String,
+        #[arg(long)]
+        from: String,
+        #[arg(long)]
+        if_hash: String,
+    },
     /// Save or replace the running pod's checkpoint and continue running
     Checkpoint { pod: String },
     /// Discard the checkpoint without changing the current disk or runtime
@@ -86,6 +104,9 @@ enum Op {
     /// Execute a command over vsock
     Exec {
         pod: String,
+        /// Launch the primary workload and stop the pod when it exits
+        #[arg(long)]
+        main: bool,
         /// Allocate a terminal
         #[arg(short, long)]
         tty: bool,
@@ -108,8 +129,8 @@ enum Op {
 #[group(multiple = true)]
 struct Run {
     pod: String,
-    /// Append a named tools VM with a blank disk to an existing pod
-    #[arg(long, value_name="NAME", conflicts_with_all=["from","no_create","linux","systemd","uefi","windows"])]
+    /// Append a named copy of a standalone VM from --from
+    #[arg(long, value_name="NAME", requires="from", conflicts_with_all=["initrd","command"])]
     sidecar: Option<String>,
     /// Fail if the pod does not exist
     #[arg(long, conflicts_with = "from")]
@@ -137,6 +158,12 @@ struct Run {
     windows: bool,
     #[arg(long,value_parser=["firecracker","cloud-hypervisor"])]
     backend: Option<String>,
+    /// Enable or disable nested virtualization on x86-64
+    #[arg(long,num_args=0..=1,require_equals=true,default_missing_value="true")]
+    nested: Option<bool>,
+    /// Select what to save for this VM during a pod checkpoint
+    #[arg(long,value_parser=["none","disk","full"])]
+    checkpoint: Option<String>,
     /// Give the VM a direct uplink
     #[arg(long)]
     online: bool,
@@ -202,6 +229,19 @@ fn recv_limited<T: serde::de::DeserializeOwned>(r: &mut impl Read, limit: u64) -
         Reply::Ok(v) => Ok(v),
     }
 }
+enum Process {
+    Attach,
+    Exec {
+        args: Vec<String>,
+        tty: bool,
+    },
+    Main {
+        args: Vec<String>,
+        tty: bool,
+        detach: bool,
+    },
+}
+
 impl Api {
     fn open(&self, op: &str, mut req: Value) -> Result<UnixStream> {
         req["version"] = json!(1);
@@ -237,8 +277,21 @@ impl Api {
         }
         self.call(op, fields)
     }
+    fn start(&self, pod: &Value, initrd: bool, exec: bool) -> Result<Value> {
+        let options = if initrd {
+            json!({"initrd":true})
+        } else if exec {
+            json!({"exec":true})
+        } else {
+            json!({})
+        };
+        self.mutate("start", pod, options)
+    }
     fn attach(&self, vm: &Value) -> Result<(BufReader<UnixStream>, bool)> {
-        let mut reader = BufReader::new(self.open("attach", json!({"vm":vm}))?);
+        Self::attachment(self.open("attach", json!({"vm":vm}))?)
+    }
+    fn attachment(stream: UnixStream) -> Result<(BufReader<UnixStream>, bool)> {
+        let mut reader = BufReader::new(stream);
         reader
             .get_ref()
             .set_read_timeout(Some(Duration::from_secs(15)))?;
@@ -250,26 +303,34 @@ impl Api {
         reader.get_ref().set_read_timeout(None)?;
         Ok((reader, tty))
     }
-    fn process(
-        &self,
-        (p, vm): (&Value, &Value),
-        command: Option<Vec<String>>,
-        tty: bool,
-    ) -> Result<()> {
-        let attached = command.is_none();
-        let (reader, tty) = if let Some(args) = command {
-            let req = json!({"vm":vm["vm"], "args":args, "tty":tty});
-            (BufReader::new(self.open("exec", req)?), tty)
-        } else {
-            self.attach(&vm["vm"])?
+    fn process(&self, (p, vm): (&Value, &Value), process: Process) -> Result<()> {
+        let attached = !matches!(process, Process::Exec { .. });
+        let detach = matches!(process, Process::Main { detach: true, .. });
+        let (mut reader, tty) = match process {
+            Process::Attach => self.attach(&vm["vm"])?,
+            Process::Exec { args, tty } | Process::Main { args, tty, .. } => {
+                let req = json!({"vm":vm["vm"], "args":args, "tty":tty,"main":attached});
+                let stream = self.open("exec", req)?;
+                if attached {
+                    Self::attachment(stream)?
+                } else {
+                    (BufReader::new(stream), tty)
+                }
+            }
         };
+        if detach {
+            send(reader.get_ref(), &Frame::Detach)?;
+            loop {
+                match recv(&mut reader)? {
+                    Frame::Detached | Frame::Exit(_) | Frame::ShellExit(_) => return Ok(()),
+                    Frame::Data(_) | Frame::Error(_) => continue,
+                    _ => bail!("Pasiv did not confirm detachment"),
+                }
+            }
+        }
         let target = attached.then(|| (self.clone(), vm["vm"].clone()));
         let exit = terminal::interactive(reader, tty, target)?;
-        if exit.is_some()
-            && attached
-            && vm["vm"] == p["vms"][0]["vm"]
-            && vm["spec"]["stop_on_exit"] == true
-        {
+        if exit.is_some() && attached && vm["vm"] == p["vms"][0]["vm"] {
             // The supervisor records the exit and shuts down asynchronously.
             // Wait so a subsequent rm or run sees the completed transition.
             let mut watch =
@@ -357,12 +418,37 @@ fn run() -> Result<()> {
         Op::Freeze { pod } => c.freeze(&pod),
         Op::Import(args) => args.run(&c),
         Op::Export { pod, path } => export::export(&c, &pod, &path),
-        Op::Attach { pod } => api.process(c.find_vm(&pod)?, None, false),
-        Op::Exec { pod, tty, command } => api.process(c.find_vm(&pod)?, Some(command), tty),
+        Op::Attach { pod } => api.process(c.find_vm(&pod)?, Process::Attach),
+        Op::Exec {
+            pod,
+            tty,
+            command,
+            main,
+        } => {
+            let process = if main {
+                Process::Main {
+                    args: command,
+                    tty,
+                    detach: false,
+                }
+            } else {
+                Process::Exec { args: command, tty }
+            };
+            api.process(c.find_vm(&pod)?, process)
+        }
         Op::Kill { pod } => c.kill(&pod),
-        Op::Start { pod } => c.lifecycle("start", &pod),
+        Op::Start { pod, initrd, exec } => {
+            api.start(c.find(&pod)?, initrd, exec)?;
+            Ok(())
+        }
+        Op::Hash { pod } => {
+            let result = api.mutate("hash", c.find(&pod)?, json!({}))?;
+            println!("{}", result["hash"].as_str().context("Missing pod hash")?);
+            Ok(())
+        }
+        Op::Replace { pod, from, if_hash } => c.replace(&pod, &from, &if_hash),
         Op::Stop { pod } => c.lifecycle("stop", &pod),
-        Op::Rm { pod } => c.lifecycle("delete", &pod),
+        Op::Rm { pod } => c.remove(&pod),
         Op::Checkpoint { pod } => c.lifecycle("checkpoint", &pod),
         Op::Discard { pod } => c.lifecycle("discard", &pod),
         Op::Restore { pod } => c.lifecycle("restore", &pod),

@@ -74,9 +74,10 @@ Use `get` with `kind` and `id`. Reading the catalog requires `kind: "namespace"`
 and an explicit `id: ""`. Only metadata supports `get_by_name`, which takes
 `extension` and `name`. Both reads accept `watch`. Use `create` with `kind`
 and `spec`, `update` with those fields plus `id` and `generation`, and
-`delete` with `kind` and `id` for pods or metadata. Pasiv validates each
-CBOR specification. Omit `spec.pod` to create a VM in a new pod. VM updates
-can omit it or repeat the current pod ID. Metadata updates must preserve
+`delete` with `kind` and `id` for pods, sidecars or metadata. Pasiv validates each
+CBOR specification. Create each VM without `spec.pod`. To move a stopped standalone VM
+into another pod, update only `spec.pod`. The source pod is retired.
+Every `exec` request must specify `main`. Metadata updates must preserve
 the extension and optional name in `spec`.
 
 Pasiv handles one operation per connection. The weir sends the original
@@ -89,13 +90,13 @@ accepted operations and connection model when refreshing the snapshot.
 ```sh
 pasiv run tools --initrd --blank -d
 pasiv exec tools sh -c 'uname -a'
-pasiv exec tools -t sh
+pasiv exec -t tools sh
 pasiv metrics tools
 pasiv serial tools
 pasiv stop tools
 pasiv cp tools base
 pasiv freeze base
-pasiv run demo --from base -- sh -c 'echo hello'
+pasiv run demo --from base --initrd -- sh -c 'echo hello'
 pasiv rm demo
 ```
 
@@ -108,17 +109,17 @@ that member. Other lifecycle commands operate on the whole pod.
 
 ```sh
 pasiv run test -f bar -d
-pasiv run test --sidecar cache -d
+pasiv run test --sidecar cache --from cache-image -d
 pasiv exec test/cache sh -c 'uname -a'
 pasiv serial test/main
 ```
 
-`--sidecar NAME` adds a tools VM with a blank disk to an existing pod.
-It boots immediately in a running pod or on the next start of a stopped pod.
-Discard checkpoints before adding members. The server only copies whole pods,
-so `--from` cannot be combined with `--sidecar`. Names are client metadata,
-preserved on copy. The first member is `main`. Unnamed sidecars appear as
-`sidecar-1`, `sidecar-2` and so on.
+`--sidecar NAME --from SOURCE` copies a single-VM pod and moves the copy
+into the destination. The source stays intact. The sidecar needs a bootable
+disk and uses its persistent boot mode and image command. It boots immediately
+in a running pod or on the next start of a stopped pod. Use `pasiv rm test/cache`
+to remove an unlinked sidecar. Member names are copied with a pod. The first
+member is `main`. Unnamed sidecars appear as `sidecar-1`, `sidecar-2` and so on.
 
 `run` creates a pod from `--from` or the frozen pod named `default`.
 The CLI stores the source name or ID as supplied. Repeating the same
@@ -126,18 +127,27 @@ The CLI stores the source name or ID as supplied. Repeating the same
 the command prints its ID without restarting or reconfiguring it. A different
 source is an error. Use `--no-create` to require an existing pod or
 `--initrd --blank` for a new empty disk.
-Boot modes are `--initrd`, `--linux` (container), `--systemd`, `--uefi`
+Persistent boot modes are `--linux` (container), `--systemd`, `--uefi`
 and `--windows`. The two firmware modes require Cloud Hypervisor.
-Use `--backend cloud-hypervisor` to select it for Linux.
+Use `--backend cloud-hypervisor` to select it for Linux. On x86-64 hosts
+with nested virtualization support, use `--nested` or `--nested=false`
+to configure the selected VM.
 
-Foreground runs return the process status. New foreground workloads stop the
-VM on exit. Like `start`, `run` always boots from the current disk.
+`--initrd` boots the tools environment once. Repeat it on every boot of
+an unprepared blank disk. A custom command after `--` runs once as the
+main workload, suppressing the image command for that boot. To separate
+these steps, use `pasiv start NAME --exec` for the installed filesystem or
+`pasiv start NAME --initrd` for tools, then `pasiv exec --main NAME COMMAND`.
+Plain `exec` runs an additional process. In `inspect`, `mode` is the persistent
+setting and `boot` is the active boot mode.
+
+Foreground runs return the process status. Main workload exit stops the pod,
+including after `run -d`. Sidecars restart when their workload exits.
 Use `-t` for a terminal, Ctrl-P Ctrl-Q to detach and `pasiv attach NAME` to
-connect again. Each attachment replays and clears the last 64 KiB of output
-produced while detached, then shows live output. If the workload has
-already exited and its VM is still running, attach once to retrieve the
-remaining output and exit status. With `-d`, `run` prints the pod ID and
-keeps newly booted VMs up after the process exits. Firmware and systemd
+connect again while the VM is running. Each attachment replays and clears
+the last 64 KiB of output produced while detached. Output produced before
+a custom command detaches may already have been consumed. Use `serial` to
+check recent logs. With `-d`, `run` prints the pod ID. Firmware and systemd
 boots run detached. `stop` waits indefinitely for graceful shutdown.
 To force poweroff while it waits, run `kill` with the pod name or pod ID
 from another terminal.
@@ -164,11 +174,11 @@ must be available there, so you can keep the same name across namespaces.
 
 ```sh
 pasiv --namespace dev cp --to-namespace staging tools tools
-pasiv --namespace staging start tools
+pasiv --namespace staging start tools --initrd
 ```
 
 ```sh
-pasiv start tools
+pasiv start tools --initrd
 pasiv checkpoint tools
 pasiv cp tools experiment
 pasiv restore experiment
@@ -177,9 +187,12 @@ pasiv restore experiment
 pasiv discard experiment
 ```
 
-`checkpoint` saves RAM, execution state, TPM state if present, and a
-matching copy-on-write disk snapshot for the whole pod. The source keeps
-running. Each pod has one checkpoint. A successful checkpoint replaces
+Set `run --checkpoint full|disk|none` per VM. The default `full` saves
+RAM, execution state, disk and any TPM state. `disk` saves disk and any TPM
+state and cold boots on restore. `none` keeps the current disk on restore
+and cold boots. Check `vms[].status.checkpoint` for each saved type.
+The pod-level `checkpoint` flag is true if any member has a saved checkpoint.
+The source keeps running. A successful checkpoint replaces
 the previous one. A failed replacement leaves it intact. To free runtime
 resources after saving, run `kill NAME`. A later restore returns to the
 checkpoint, losing changes made between the checkpoint and the kill.
@@ -191,6 +204,11 @@ check for one. `discard` deletes it on a running or stopped VM and leaves
 the current disk, running workload and other copies alone. Discard before
 changing VM settings, including changes made by `run`. To customize a copy
 of a checkpointed VM, use `copy`, then `discard` on the copy, then `run`.
+
+Use `pasiv hash TARGET` to read a stopped pod’s content hash. To replace
+its contents from another stopped pod while retaining its name and ID, use
+`pasiv replace TARGET --from SOURCE --if-hash HASH`. The server rejects a
+changed target. The CLI updates the source and member names after replacement.
 
 ## Listing, freezing and transferring pods
 
@@ -239,14 +257,20 @@ VMs use host CPU, memory and disk capacity. Each VM has one disk.
 Networking defaults to isolated. Use `run --online` or `network NAME online` to enable an uplink. Use `offline` to disable it.
 Changing a VM's uplink requires a stopped VM without a checkpoint.
 
-## Testing
+## Run the examples
 
-Run `cargo test --locked` for local tests. For the end-to-end suite, use
-a dedicated host with Pasiv, Inlet, jq and BusyBox installed. Sign in
-as the account running the tests. Set `PASIV_SNAPSHOTS=1` to exercise checkpoint, copy,
-restore and discard on a host with snapshot support. Run from the checkout
-on that host.
+[The CLI walkthrough](../tests/cli.sh) starts with a blank VM and a shell
+command. It builds up to images, terminals, sidecars and checkpoints, then
+covers failed commands, existing files and concurrent starts. Each example
+checks its results. The script creates temporary pods and removes them on exit.
+
+Sign in on a dedicated test deployment with Pasiv, Inlet, jq and BusyBox.
+Run from the `pasiv-cli` directory. Set `PASIV_SNAPSHOTS=1` on hosts that
+support snapshots to include the checkpoint example.
 
 ```sh
 PATH="$(./build)/bin:$PATH" bash tests/cli.sh
 ```
+
+For local testing, run `cargo test --locked`. The [Rust examples](../tests/client.rs)
+show the requests and replies behind each command using a local test server.

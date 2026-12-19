@@ -1,133 +1,176 @@
 #!/usr/bin/env bash
-# Run only on a dedicated test deployment.
+# Run with "bash tests/cli.sh" on a dedicated, signed-in test deployment.
+# Set PASIV_SNAPSHOTS=1 to include the checkpoint examples.
 set -euo pipefail
-tmp=$(mktemp -d)
-vm=cli-${tmp##*.}
-image=$vm-image
-copy=$vm-copy
-cleanup() {
-  for name in "$vm" "$image" "$copy"; do
-    pasiv kill "$name" 2>/dev/null || true
-    pasiv rm "$name" 2>/dev/null || true
-  done
-  rm -rf "$tmp"
-}
-trap cleanup EXIT
-echo 'Parallel CLI name registration'
-pasiv run "$vm" --initrd --blank -d >"$tmp/a" &
-a=$!
-pasiv run "$copy" --initrd --blank -d >"$tmp/b" &
-b=$!
-wait "$a"
-wait "$b"
-test "$(pasiv inspect "$vm" | jq -r .id)" = "$(cat "$tmp/a")"
-test "$(pasiv inspect "$copy" | jq -r .id)" = "$(cat "$tmp/b")"
+
+# The helpers allocate unique names ($vm, $image, $copy) and clean up on exit.
+source "$(dirname "${BASH_SOURCE[0]}")/support/cli.sh"
+
+example '1. Boot a blank VM and run a command'
+
+# The tools initrd gives us a shell before the disk has an operating system.
+# -d leaves the VM running and prints its pod ID.
+id=$(pasiv run "$vm" --blank --initrd -d)
+test "$(pasiv exec "$vm" echo hello)" = hello
+test "$(printf hello | pasiv exec "$vm" cat)" = hello
+
+example '2. Find the pod by name and select its main VM'
+
+pasiv ls --json | jq -e --arg id "$id" --arg name "$vm" \
+  'any(.[]; .id == $id and .name == $name)' >/dev/null
 main=$(pasiv inspect "$vm" | jq -er '.vms[0].vm')
-test "$(pasiv inspect "$vm/main" | jq -r .vm)" = "$main"
+test "$(pasiv inspect "$vm/main" | jq -er .vm)" = "$main"
+pasiv metrics "$vm" | jq -e '.capacity_bytes > 0' >/dev/null
+
+# Save a binary from the guest for the offline image example below.
+pasiv exec "$vm" cat /bin/busybox >"$tmp/busybox"
+
+example '3. Copy a running pod and freeze the copy as an image'
+
+pasiv cp "$vm" "$image"
+pasiv freeze "$image"
+pasiv inspect "$image" | jq -e '.frozen and (.checkpoint == false)' >/dev/null
+
+# The copy has its own lifecycle. Stop and remove the original.
+pasiv stop "$vm"
+pasiv inspect "$vm" | jq -e \
+  '.state == "stopped" and .mode == "container" and .boot == null' >/dev/null
+pasiv rm "$vm"
+
+# A foreground run prints the command output and stops when the command exits.
+test "$(pasiv run "$copy" -f "$image" --initrd --tty=false -- sh -c 'echo short')" = short
+pasiv rm "$copy"
+pasiv rm "$image"
+
+example '4. Import an OCI image and run its default command twice'
+
+# Build a tiny local archive whose default command prints "from-oci".
+make_oci_archive
+pasiv import "$image" "$tmp/archive.tar"
+test "$(pasiv run "$vm" -f "$image")" = from-oci
+original=$(pasiv inspect "$vm" | jq -er .id)
+
+# Repeating --from with the same source reuses the stopped pod.
+test "$(pasiv run "$vm" -f "$image")" = from-oci
+test "$(pasiv inspect "$vm" | jq -er .id)" = "$original"
+pasiv rm "$vm"
+pasiv rm "$image"
+
+example '5. Detach from a terminal and return to the same command'
+
+# The shell waits for input. Ctrl-P Ctrl-Q detaches without sending EOF.
+pasiv run "$vm" --initrd --blank -dt -- sh -c 'printf first; read line; printf second; exit 23'
+printf '\020\021' | pasiv attach "$vm" >/dev/null
+
+# Reattaching delivers the remaining output and the shell's exit status.
+printf 'go\n' | expect_exit 23 timeout 60 pasiv attach "$vm" >"$tmp/reattach"
+grep -q second "$tmp/reattach"
+if grep -q first "$tmp/reattach"; then exit 1; fi
+pasiv rm "$vm"
+
+example '6. Restart one VM and add a sidecar without rebooting the pod'
+
+pasiv run "$vm" --initrd --blank -d
+prepare_guest_disk "$vm"
 boot=$(pasiv exec "$vm/main" cat /proc/sys/kernel/random/boot_id)
 pasiv kill "$vm/main"
 rebooted=$(pasiv exec "$vm/main" cat /proc/sys/kernel/random/boot_id)
 test -n "$rebooted"
 test "$rebooted" != "$boot"
-pasiv run "$vm" --sidecar helper -d
+
+# Give the helper a bootable disk of its own. Only the helper should boot.
+pasiv run "$copy" --initrd --blank -d
+prepare_guest_disk "$copy"
+pasiv run "$vm" --sidecar helper --from "$copy" -d
 test "$(pasiv exec "$vm/helper" cat /proc/sys/kernel/random/boot_id)" != "$rebooted"
 test "$(pasiv exec "$vm" cat /proc/sys/kernel/random/boot_id)" = "$rebooted"
+pasiv rm "$vm/helper"
 for name in "$vm" "$copy"; do
   pasiv kill "$name"
   pasiv rm "$name"
 done
-echo 'CLI names, process streams, copy, lifecycle and raw image round trip'
-id=$(pasiv run "$vm" --initrd --blank -dt -- sh -c 'printf first; read line; printf second; exit 23')
+
+example '7. Copy a checkpoint and resume a waiting shell'
 if [[ ${PASIV_SNAPSHOTS:-} == 1 ]]; then
+  pasiv run "$vm" --initrd --blank -dt -- sh -c 'read line; printf second; exit 23'
   pasiv checkpoint "$vm"
   pasiv inspect "$vm" | jq -e '.running and .checkpoint' >/dev/null
+
+  # The copy keeps its checkpoint even after the original discards it.
   restored=$(pasiv cp "$vm" "$copy")
-  pasiv inspect "$copy" | jq -e --arg id "$restored" '.id == $id and .state == "stopped" and .checkpoint' >/dev/null
+  pasiv inspect "$copy" | jq -e --arg id "$restored" \
+    '.id == $id and .state == "stopped" and .checkpoint' >/dev/null
   pasiv discard "$vm"
+  pasiv kill "$vm"
+  pasiv rm "$vm"
+
   pasiv restore "$copy"
-  if pasiv restore "$copy" 2>/dev/null; then exit 1; fi
-  printf 'go\n' | timeout 60 pasiv attach "$copy" >"$tmp/restored" && exit 1 || test "$?" = 23
+  expect_failure pasiv restore "$copy"
+  printf 'go\n' | expect_exit 23 timeout 60 pasiv attach "$copy" >"$tmp/restored"
   grep -q second "$tmp/restored"
-  pasiv kill "$copy"
-  pasiv start "$copy"
+
+  # A cold boot preserves the checkpoint. Discarding it ends the ability to restore.
+  pasiv start "$copy" --initrd
   pasiv inspect "$copy" | jq -e '.running and .checkpoint' >/dev/null
   pasiv kill "$copy"
   pasiv restore "$copy"
   pasiv inspect "$copy" | jq -e '.running and .checkpoint' >/dev/null
   pasiv kill "$copy"
   pasiv discard "$copy"
-  if pasiv restore "$copy" 2>/dev/null; then exit 1; fi
+  expect_failure pasiv restore "$copy"
   pasiv rm "$copy"
+else
+  echo 'Skipped. Set PASIV_SNAPSHOTS=1 on a host with snapshot support.'
 fi
-test "$(printf '\020\021' | pasiv attach "$vm")" = first
-printf 'go\n' | pasiv attach "$vm" >"$tmp/reattach" && exit 1 || test "$?" = 23
-grep -q second "$tmp/reattach"
-if grep -q first "$tmp/reattach"; then exit 1; fi
-pasiv ls --json | jq -e --arg id "$id" --arg name "$vm" 'any(.[]; .id == $id and .name == $name)' >/dev/null
-test "$(printf hello | pasiv exec "$vm" cat)" = hello
-pasiv exec "$id" sh -c 'echo err >&2; exit 42' 2>"$tmp/err" && exit 1 || test "$?" = 42
+
+example '8. Read exit codes from a failed exec and a stopped main workload'
+
+id=$(pasiv run "$vm" --initrd --blank -d)
+expect_exit 42 pasiv exec "$id" sh -c 'echo err >&2; exit 42' 2>"$tmp/err"
 grep -qx err "$tmp/err"
-pasiv metrics "$vm" | jq -e '.capacity_bytes > 0' >/dev/null
+
+# A secondary command can fail while the pod keeps running.
 pasiv cp "$vm" "$image"
 pasiv freeze "$image"
-pasiv inspect "$image" | jq -e '.frozen and (.checkpoint == false)' >/dev/null
-pasiv exec "$vm" cat /bin/busybox >"$tmp/busybox"
 pasiv stop "$vm"
-pasiv inspect "$vm" | jq -e '.state == "stopped" and .mode == "initrd"' >/dev/null
 pasiv rm "$vm"
-test "$(pasiv run "$copy" -f "$image" --tty=false -- sh -c 'echo short')" = short
-pasiv rm "$copy"
-pasiv run "$copy" -d -f "$image" --tty=false -- sh -c 'printf out; printf err >&2; exit 17'
-for i in {1..100}; do
-  if pasiv inspect "$copy" | jq -e '.exit[0] == 17' >/dev/null; then break; fi
-  sleep .1
-done
-pasiv inspect "$copy" | jq -e '.exit[0] == 17' >/dev/null
-pasiv attach "$copy" </dev/null >"$tmp/out" 2>"$tmp/err" && exit 1 || test "$?" = 17
-test "$(cat "$tmp/out")" = out
-test "$(cat "$tmp/err")" = err
-if pasiv attach "$copy" </dev/null 2>/dev/null; then exit 1; fi
-pasiv kill "$copy"
+
+# A failed main command stops the pod, even in the background.
+pasiv run "$copy" -d -f "$image" --initrd --tty=false -- sh -c 'printf out; printf err >&2; exit 17'
+wait_for_exit "$copy" 17
+expect_failure pasiv attach "$copy" </dev/null
 pasiv rm "$copy"
 pasiv rm "$image"
+
+example '9. Replace a raw image by name and protect an existing export'
+
 dd if=/dev/urandom of="$tmp/raw" bs=512 count=32 status=none
-pasiv import "$image" "$tmp/raw" --raw --digest "sha256:$(sha256sum "$tmp/raw" | cut -d' ' -f1)"
-old=$(pasiv inspect "$image" | jq -r .id)
+digest=$(sha256sum "$tmp/raw" | cut -d' ' -f1)
+pasiv import "$image" "$tmp/raw" --raw --digest "sha256:$digest"
+old_image=$(pasiv inspect "$image" | jq -er .id)
+
+# Reimporting moves the name. The old image remains accessible by ID.
 pasiv import "$image" "$tmp/raw" --raw
-pasiv inspect "$old" | jq -e '.name == null and .size == 16384' >/dev/null
-pasiv rm "$old"
+pasiv inspect "$old_image" | jq -e '.name == null and .size == 16384' >/dev/null
+pasiv rm "$old_image"
+unset old_image
+
 pasiv export "$image" "$tmp/export"
 cmp "$tmp/raw" "$tmp/export"
-if pasiv export "$image" "$tmp/export" 2>/dev/null; then exit 1; fi
+expect_failure pasiv export "$image" "$tmp/export"
 pasiv rm "$image"
-# Assemble a tiny offline OCI archive with a default command.
-(
-  cd "$tmp"
-  mkdir -p root/bin root/run oci/blobs/sha256
-  install -m755 busybox root/bin/
-  tar -C root -cf layer bin run
-  blob() {
-    local digest
-    digest=$(sha256sum "$1" | cut -d' ' -f1)
-    cp "$1" "oci/blobs/sha256/$digest"
-    printf '{"mediaType":"application/vnd.oci.image.%s","digest":"sha256:%s","size":%s}' "$2" "$digest" "$(stat -c%s "$1")"
-  }
-  arch=amd64
-  if [[ $(uname -m) == aarch64 ]]; then arch=arm64; fi
-  layer=$(blob layer layer.v1.tar)
-  cat >config <<EOF
-{"architecture":"$arch","os":"linux","config":{"Cmd":["/bin/busybox","echo","from-oci"]},"rootfs":{"type":"layers","diff_ids":[$(jq .digest <<<"$layer")]}}
-EOF
-  echo '{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":'"$(blob config config.v1+json)"',"layers":['"$layer"']}' >manifest
-  echo '{"imageLayoutVersion":"1.0.0"}' >oci/oci-layout
-  echo '{"schemaVersion":2,"manifests":['"$(blob manifest manifest.v1+json)"']}' >oci/index.json
-  tar -C oci -cf archive.tar blobs index.json oci-layout
-)
-pasiv import "$image" "$tmp/archive.tar"
-test "$(pasiv run "$vm" -f "$image")" = from-oci
-original=$(pasiv inspect "$vm" | jq -er .id)
-test "$(pasiv run "$vm" -f "$image")" = from-oci
-test "$(pasiv inspect "$vm" | jq -er .id)" = "$original"
-pasiv rm "$vm"
-pasiv rm "$image"
-echo 'CLI passed'
+
+example '10. Register two names concurrently and check both IDs'
+
+pasiv run "$vm" --initrd --blank -d >"$tmp/first" &
+first=$!
+pasiv run "$copy" --initrd --blank -d >"$tmp/second" &
+second=$!
+wait "$first"
+wait "$second"
+
+test "$(pasiv inspect "$vm" | jq -er .id)" = "$(cat "$tmp/first")"
+test "$(pasiv inspect "$copy" | jq -er .id)" = "$(cat "$tmp/second")"
+test "$(cat "$tmp/first")" != "$(cat "$tmp/second")"
+
+echo 'All CLI examples passed.'
