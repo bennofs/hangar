@@ -27,7 +27,7 @@ The pasiv core (without tests or guest agent) should be kept to below 8k lines o
 
 **Pods**: made of 1 main vm and optional sidecar VMs whose lifetimes are bound to the main VM.
 Create each VM in its own pod. Move a stopped standalone VM into another pod as a sidecar. Remove links before deleting a sidecar.
-Every VM has a unique ID. Use it alone to address that VM. Point-to-point L2 links use VM IDs and interface numbers. Links can be configured between VMs using preallocated interfaces, and at most one vm (main or a sidecar) gets an uplink interface.
+Every VM has a unique ID. Use it alone to address that VM. Point-to-point L2 links use VM IDs and interface numbers. Links can be configured between VMs using preallocated interfaces, and at most one VM (main or a sidecar) can have its uplink enabled.
 Pods can be freely copied, including RAM (subject to vm configuration).
 Pods support a "frozen" attribute, which means that they cannot be started, but can still be copied (the copy is not frozen).
 
@@ -55,7 +55,7 @@ inner VM because the backends may not preserve nested CPU state.
 
 ## Clarification
 
-- Preallocate five interfaces per VM by default, including any uplink. Change the count only while the pod is stopped. Rewire point-to-point links at runtime within a pod only.
+- Preallocate five interfaces per VM by default. Reserve interface 0 for the uplink even when offline. Use interfaces 1 and above for point-to-point links within a pod. Change the count only while the pod is stopped. Rewire links or toggle a VM’s `uplink` flag while running without disturbing the other interfaces.
 - An uplink lets a VM reach the internet and other uplinked pods and lets the host reach that VM. Without an uplink, direct host access is limited to guest agent exec over vsock.
 - Lifecycle operations target pods. Only kill can also target a single VM, which always restarts, even if it is the main VM. Restart sidecars that exit unexpectedly while the main VM runs.
 - Each pod can hold one persistent checkpoint independent of its running or stopped state. Pause all VMs together and capture each according to its checkpoint policy. Continue running after capture. Backend upgrades may invalidate saved state.

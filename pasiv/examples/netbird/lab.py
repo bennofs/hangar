@@ -53,11 +53,11 @@ def request(op, **fields):
 
 
 def create(test):
-    vms = [dict(interfaces=1), dict(interfaces=2 + test, uplink=True)]
-    links = [[[0, 0], [1, 1]]]
+    vms = [dict(interfaces=2), dict(interfaces=2 + test, uplink=True)]
+    links = [[[0, 1], [1, 1]]]
     if test:
-        vms.append(dict(interfaces=1))
-        links.append([[1, 2], [2, 0]])
+        vms.append(dict(interfaces=2))
+        links.append([[1, 2], [2, 1]])
     if legacy:
         return request("create", vms=vms, links=links)["pod"]
     main = request("create", kind="vm", spec=vms[0])

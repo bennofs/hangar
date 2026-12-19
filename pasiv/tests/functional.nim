@@ -224,7 +224,7 @@ proc moveTo(machine, pod: JsonNode): JsonNode {.discardable.} =
   spec["pod"] = pod
   api("update", %*{"kind": "vm", "id": machine["vm"], "generation": machine["generation"], "spec": spec})
 proc sideVm(id: string): string = vmIds(id)[1]
-proc pairLinks(p: string): JsonNode = %*[[[mainVm(p), 1], [sideVm(p), 0]]]
+proc pairLinks(p: string): JsonNode = %*[[[mainVm(p), 1], [sideVm(p), 1]]]
 
 example "Move a standalone VM into a pod and connect two interfaces":
   let primary = api("create", %*{"kind": "vm", "spec": {}})
@@ -234,7 +234,7 @@ example "Move a standalone VM into a pod and connect two interfaces":
   let pod = api("get", %*{"kind": "pod", "id": podId})
   doAssert pod["vms"] == %*[primary, sidecar]
 
-  let links = %*[[[primary["vm"], 1], [sidecar["vm"], 0]]]
+  let links = %*[[[primary["vm"], 1], [sidecar["vm"], 1]]]
   let linked = api("update", %*{
     "kind": "pod", "id": podId, "generation": pod["generation"],
     "spec": {"frozen": false, "links": links}
@@ -245,7 +245,7 @@ example "Move a standalone VM into a pod and connect two interfaces":
   let clone = api("copy", %*{"pod": podId})
   doAssert api("get", %*{"kind": "pod", "id": clone["pod"]}) == clone
   let vms = clone["vms"]
-  doAssert clone["spec"]["links"] == %*[[[vms[0]["vm"], 1], [vms[1]["vm"], 0]]]
+  doAssert clone["spec"]["links"] == %*[[[vms[0]["vm"], 1], [vms[1]["vm"], 1]]]
   doAssert clone["spec"]["links"] != links
   api("delete", %*{"kind": "pod", "id": clone["pod"]})
   api("delete", %*{"kind": "pod", "id": podId})
@@ -275,6 +275,29 @@ example "Copy a pod into another namespace":
 
 proc network(id: string): JsonNode = status(mainVm(id))["network"]
 
+example "Connect and disconnect a running VM without rebooting":
+  let peer = createPod(%*{"uplink": true})
+  let addresses = network(peer)
+  let p = createPod()
+  let id = mainVm(p)
+  api("start", %*{"pod": peer, "initrd": true})
+  api("start", %*{"pod": p, "initrd": true})
+  let boot = exec(id, "cat /proc/sys/kernel/random/boot_id")
+  for online in [true, false, true]:
+    let updated = updateVm(id, vm(id)["generation"].getInt, %*{"uplink": online})
+    doAssert updated["status"]["running"].bval
+    doAssert updated["spec"]["uplink"].bval == online
+    doAssert updated == vm(id)
+    if online:
+      doAssert network(p).len == 4
+      exec(id, "ping -c1 -W5 " & addresses[0].str & " && ping6 -c3 -W2 " & addresses[2].str)
+    else:
+      doAssert network(p).kind == JNull
+      exec(id, "! ping -c1 -W1 " & addresses[0].str & " && ! ping6 -c1 -W1 " & addresses[2].str)
+    doAssert exec(id, "cat /proc/sys/kernel/random/boot_id") == boot
+  destroy(p)
+  destroy(peer)
+
 # Boot images and checkpoints
 
 if existsEnv("PASIV_IMAGES"):
@@ -296,7 +319,16 @@ if existsEnv("PASIV_IMAGES"):
           if mode == "windows": "TPM 2"
           elif existsEnv("PASIV_TEST_SUBNETS"): "172.29.80.2/29"
           else: ip
-        eventually execCmd("curl --max-time 1 -fs http://" & ip & "/ | grep -q " & quoteShell(expected)) == 0
+        let probe = "curl --max-time 1 -fs http://" & ip & "/ | grep -q " & quoteShell(expected)
+        eventually execCmd(probe) == 0
+        let machine = vm(mainVm(p))
+        let spec = machine["spec"].copy()
+        spec["uplink"] = %false
+        let offline = updateVm(mainVm(p), machine["generation"].getInt, spec)
+        doAssert execCmd(probe) != 0
+        spec["uplink"] = %true
+        updateVm(mainVm(p), offline["generation"].getInt, spec)
+        eventually execCmd(probe) == 0
       api("stop", %*{"pod": p})
       deletePod(p)
 
@@ -567,6 +599,9 @@ example "Validate link endpoints and follow one VM through deletion":
   doAssert vm(sideVm(p))["pod"] == %p
   expectError("update", %*{"kind": "pod", "id": p, "generation": 1, "spec": {"links": []}})
   expectError("update", %*{"kind": "pod", "id": p, "generation": 1, "spec": {"frozen": false, "links": [[[0, 1], [1, 0]]]}})
+  # Even an offline VM reserves interface 0 for a future uplink.
+  expectError("update", %*{"kind": "pod", "id": p, "generation": pod(p)["generation"],
+    "spec": {"frozen": false, "links": [[[mainVm(p), 1], [sideVm(p), 0]]]}})
   updatePod(p, false, links)
   let copy = api("copy", %*{"pod": p})["pod"].str
   expectError("update", %*{"kind": "pod", "id": copy, "generation": 1, "spec": {"frozen": false, "links": links}})
@@ -786,7 +821,11 @@ example "Add a sidecar to a running pod and reboot each VM":
   expectError("update", %*{"kind": "vm", "id": primary, "generation": 1, "spec": {"interfaces": 3}})
   updatePod(pair, false, pairLinks(pair))
   exec(primary, "ip link set eth1 up; ip addr add 192.0.2.1/24 dev eth1")
-  exec(side, "ip link set eth0 up; ip addr add 192.0.2.2/24 dev eth0; ping -c1 -W2 192.0.2.1")
+  exec(side, "ip link set eth1 up; ip addr add 192.0.2.2/24 dev eth1; ping -c1 -W2 192.0.2.1")
+  for online in [false, true]:
+    updateVm(primary, vm(primary)["generation"].getInt, %*{"uplink": online})
+    exec(side, "ping -c1 -W2 192.0.2.1")
+    doAssert first == bootId(primary)
   exec(side, "touch /tmp/kept")
   expectError("kill", %*{"pod": pair, "vm": primary})
   api("kill", %*{"vm": primary})

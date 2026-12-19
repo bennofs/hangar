@@ -6,10 +6,11 @@ or custom guest image are required. Stopping either guest loses its setup,
 including NetBird identity. Use an ephemeral setup key with limited access.
 Avoid copying or checkpointing an enrolled pod.
 
-VM 1 owns the only uplink (eth0). Its eth1 connects to VM 0, the main VM.
-VM 0 names its end wt0, assigns the same IPv4 address as the sidecar's
-WireGuard interface as a /32, and selects it as the source for the overlay
-route. Applications can bind that IP. The main VM has no WireGuard keys.
+Each VM reserves eth0 for the uplink. Only VM 1 has it enabled. Its eth1
+connects to eth1 on VM 0, the main VM. VM 0 renames its end wt0 and assigns
+it the sidecar's WireGuard IPv4 address as a /32. It selects this address
+as the source for the overlay route. Applications can bind that IP.
+The main VM has no WireGuard keys.
 
 The sidecar accepts that local source on eth1 and forwards only packets
 from that address to the overlay via wt0. For inbound packets, an nftables
