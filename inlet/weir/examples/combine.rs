@@ -1,14 +1,13 @@
 use inlet_weir::{Bytes, Session, UpstreamResponse::Data, to_vec};
 
-// Send the same item to both slots, then return their first replies in
-// slot order together with the original input and common subject.
+// Send the same item to both upstreams and return the count reply first.
 pub async fn handle(session: &Session, input: Bytes) {
-    let a = session.open(0);
-    a.send(input.clone());
-    let b = session.open(1);
-    b.send(input.clone());
-    if let Data(first) = a.recv().await
-        && let Data(second) = b.recv().await
+    let count = session.open("count");
+    count.send(input.clone());
+    let pasiv = session.open("pasiv");
+    pasiv.send(input.clone());
+    if let Data(first) = count.recv().await
+        && let Data(second) = pasiv.recv().await
     {
         let user = session.env().user.map(|u| u.sub);
         session.respond(to_vec(&(user, input, first, second)).unwrap());

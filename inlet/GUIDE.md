@@ -178,7 +178,7 @@ response, send a single CBOR item to `POST /call`.
 ## Register a weir
 
 Post a CBOR `inlet_weir::RegisterWeir` to `/weirs`. The body contains
-the Wasm byte string, an ordered array of 1–128 upstream bearer tokens,
+the Wasm byte string, a map of 1–128 nonempty upstream names to bearer tokens,
 the session size in bytes and optional `configuration` and `secrets` values.
 Both accept CBOR, default to `null` and share a 256 KiB encoded limit.
 Inlet stores configuration in plaintext and encrypts secrets with the
@@ -189,7 +189,7 @@ with Python's `cbor2` installed, this issues a count-only token.
 child=$(python3 - <<'PYTHON' | curl -fsS -H 'Content-Type: application/cbor' --data-binary @- "$INLET_URL/weirs" | jq -er .token
 import cbor2, os, pathlib, sys
 wasm = pathlib.Path("target/wasm32-unknown-unknown/release/examples/count.wasm")
-cbor2.dump(dict(wasm=wasm.read_bytes(), upstreams=[os.environ["INLET_TOKEN"]],
+cbor2.dump(dict(wasm=wasm.read_bytes(), upstreams={"pasiv": os.environ["INLET_TOKEN"]},
                 session_size=65536, configuration="default"), sys.stdout.buffer)
 PYTHON
 )
@@ -199,8 +199,10 @@ printf '\366' | curl -fsS -H "Authorization: Bearer $child" \
 
 The JSON result contains `token`. A delegation survives restart, client
 logout, access-token expiry and revocation of its upstream tokens. It
-keeps the original ordered policy chain. Slot numbers start at zero.
-Only the configured root can reach Pasiv directly, through slot zero.
+keeps the original name-to-policy bindings. Names are case-sensitive and
+local to each registration. For example, the combine weir opens `count`
+and `pasiv` using the tokens registered under those names.
+Only the configured root can reach Pasiv directly via `session.open("pasiv")`.
 Changing the configured root policy affects all grants on restart.
 
 Revocation closes operations using that token. Revoke each descendant
@@ -228,7 +230,7 @@ async fn handle(session: &Session, input: Bytes) {
     if session.env().user.is_none() {
         return session.deny(403, "authorization denied");
     }
-    let connection = session.open(0);
+    let connection = session.open("pasiv");
     connection.send(input);
     match connection.recv().await {
         UpstreamResponse::Data(bytes) => session.respond(bytes),
@@ -299,7 +301,7 @@ subject mismatch, client sessions are invalidated and delegated grants
 remain blocked until a new login for that subject.
 
 Unknown CBOR environment fields are ignored. The SDK owns queued payloads
-so they can cross an await. Each `session.open(slot)` returns a distinct
+so they can cross an await. Each `session.open(name)` returns a distinct
 `Connection`. The first `connection.send(bytes)` starts the operation and
 later sends continue it. Use `connection.recv().await` for that stream's
 next response or `session.recv().await` for the next client request.

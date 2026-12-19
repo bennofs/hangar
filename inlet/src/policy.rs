@@ -3,6 +3,7 @@ use hyperlight_wasm::{LoadedWasmSandbox, SandboxBuilder, Snapshot};
 use inlet_weir::{Action, Event, MAX_ACTIONS, MAX_ENV, MAX_EVENT};
 use serde::Serialize;
 use std::{
+    collections::BTreeMap,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -100,7 +101,7 @@ pub struct Runtime {
 
 pub struct Instance {
     pub runtime: Arc<Runtime>,
-    pub upstreams: Vec<Arc<Instance>>,
+    pub upstreams: BTreeMap<String, Arc<Instance>>,
     pub env: Env,
     pub subjects: Vec<Arc<User>>,
 }
@@ -170,7 +171,7 @@ impl Runtime {
 impl Instance {
     pub async fn new(
         module: Module,
-        upstreams: Vec<Arc<Self>>,
+        upstreams: BTreeMap<String, Arc<Self>>,
         env: Env,
         size: usize,
     ) -> Result<Arc<Self>> {
@@ -178,9 +179,13 @@ impl Instance {
         Ok(Self::bind(runtime, upstreams, env))
     }
 
-    pub fn bind(runtime: Arc<Runtime>, upstreams: Vec<Arc<Self>>, env: Env) -> Arc<Self> {
+    pub fn bind(
+        runtime: Arc<Runtime>,
+        upstreams: BTreeMap<String, Arc<Self>>,
+        env: Env,
+    ) -> Arc<Self> {
         let mut subjects = Vec::new();
-        for user in upstreams.iter().flat_map(|p| &p.subjects) {
+        for user in upstreams.values().flat_map(|p| &p.subjects) {
             if !subjects.iter().any(|u| Arc::ptr_eq(u, user)) {
                 subjects.push(user.clone());
             }
@@ -199,7 +204,7 @@ impl Instance {
         assert!(self.upstreams.is_empty());
         Arc::new(Self {
             runtime: self.runtime.clone(),
-            upstreams: vec![],
+            upstreams: BTreeMap::new(),
             subjects: env.user.iter().cloned().collect(),
             env,
         })

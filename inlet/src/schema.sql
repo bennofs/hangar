@@ -33,12 +33,12 @@ CREATE TABLE IF NOT EXISTS weir_secrets (
     weir INTEGER PRIMARY KEY REFERENCES weirs ON DELETE CASCADE,
     sealed BLOB NOT NULL
 );
-CREATE TABLE IF NOT EXISTS slots (
+CREATE TABLE IF NOT EXISTS upstreams (
     child INTEGER NOT NULL REFERENCES weirs ON DELETE CASCADE,
-    slot INTEGER NOT NULL,
+    name TEXT NOT NULL,
     parent INTEGER REFERENCES weirs,
     subject TEXT REFERENCES subjects,
-    PRIMARY KEY(child,slot),
+    PRIMARY KEY(child,name),
     CHECK ((parent IS NULL) != (subject IS NULL)),
     CHECK (parent < child)
 );

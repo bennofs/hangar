@@ -113,7 +113,7 @@ impl Operation {
     fn open(
         &self,
         node: &Instance,
-        upstream: u32,
+        upstream: &str,
         id: RequestId,
         tx: Replies,
         children: &mut JoinSet<()>,
@@ -124,12 +124,12 @@ impl Operation {
         // Registration requires at least one parent. Only the configured
         // root weir can reach the Pasiv socket.
         let parent = if node.upstreams.is_empty() {
-            ensure!(upstream == 0);
+            ensure!(upstream == "pasiv");
             None
         } else {
             Some(
                 node.upstreams
-                    .get(upstream as usize)
+                    .get(upstream)
                     .ok_or_else(|| anyhow::anyhow!("unknown upstream"))?
                     .clone(),
             )
@@ -161,7 +161,7 @@ impl Operation {
             let mut connection = node.connect();
             let (tx, mut rx) = mpsc::channel(8);
             let mut children = JoinSet::new();
-            let mut streams = HashMap::new();
+            let mut streams = HashMap::<RequestId, (String, _)>::new();
             let mut open = true;
             loop {
                 let event = tokio::select! {
@@ -194,14 +194,19 @@ impl Operation {
                         Action::Request { upstream, id, data } => {
                             check(&data)?;
                             let stream = match streams.entry(id) {
-                                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                                std::collections::hash_map::Entry::Occupied(e) => {
+                                    ensure!(
+                                        upstream == e.get().0,
+                                        "ID bound to different upstream"
+                                    );
+                                    e.into_mut()
+                                }
                                 std::collections::hash_map::Entry::Vacant(e) => {
                                     let sender =
-                                        self.open(&node, upstream, id, tx.clone(), &mut children)?;
+                                        self.open(&node, &upstream, id, tx.clone(), &mut children)?;
                                     e.insert((upstream, sender))
                                 }
                             };
-                            ensure!(upstream == stream.0, "ID bound to different upstream");
                             // Apply backpressure to pipelined input. Bound the wait
                             // in case the peer is also blocked sending replies.
                             // A closed channel already has a terminal event in flight.

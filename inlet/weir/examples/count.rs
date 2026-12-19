@@ -1,7 +1,7 @@
 use inlet_weir::{Bytes, Session, UpstreamResponse, Value, from_slice, request, to_vec};
 
 pub async fn handle(session: &Session, _: Bytes) {
-    let connection = session.open(0);
+    let connection = session.open("pasiv");
     let namespace = match session.env().configuration {
         Value::Text(name) => name,
         Value::Null => "default".into(),

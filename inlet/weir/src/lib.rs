@@ -17,7 +17,7 @@ pub const MAX_ACTIONS: usize = 5 << 20;
 
 pub type Bytes = Vec<u8>;
 pub type RequestId = u32;
-pub type Upstream = u32;
+pub type Upstream = String;
 
 #[derive(Serialize, Deserialize)]
 pub struct RegisterWeir {
@@ -29,7 +29,8 @@ pub struct RegisterWeir {
     /// Private CBOR value for this registration, encrypted at rest by Inlet.
     #[serde(default = "null")]
     pub secrets: Value,
-    pub upstreams: Vec<String>,
+    /// Upstream names used by Session::open and their bearer tokens.
+    pub upstreams: BTreeMap<Upstream, String>,
     pub session_size: u32,
 }
 
@@ -156,8 +157,8 @@ impl Session {
         self.env.borrow().clone()
     }
 
-    /// Reserve a stream on this slot. The first send starts the operation.
-    pub fn open(&self, upstream: Upstream) -> Connection<'_> {
+    /// Reserve a stream on the named upstream. The first send starts the operation.
+    pub fn open(&self, upstream: &str) -> Connection<'_> {
         let id = self.next_id.get();
         self.next_id.set(id.checked_add(1).unwrap());
         let responses = Rc::new(Inbox::default());
@@ -167,7 +168,7 @@ impl Session {
         Connection {
             responses,
             session: self,
-            upstream,
+            upstream: upstream.to_owned(),
             id,
         }
     }
@@ -215,7 +216,7 @@ pub struct Connection<'a> {
 impl Connection<'_> {
     pub fn send(&self, data: Bytes) {
         self.session.actions.borrow_mut().push(Action::Request {
-            upstream: self.upstream,
+            upstream: self.upstream.clone(),
             id: self.id,
             data,
         });
@@ -278,12 +279,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn connections_on_one_slot_route_independently() {
+    fn connections_on_one_upstream_route_independently() {
         use std::task::{Context, Waker};
 
         let session = Session::default();
-        let a = session.open(2);
-        let b = session.open(2);
+        let a = session.open("pasiv");
+        let b = session.open("pasiv");
         assert_ne!(a.id, b.id);
         assert!(session.actions.borrow().is_empty());
         for (connection, byte) in [(&a, 1), (&b, 2), (&a, 3)] {
@@ -291,7 +292,7 @@ mod tests {
             assert_eq!(
                 session.actions.take(),
                 [Action::Request {
-                    upstream: 2,
+                    upstream: "pasiv".into(),
                     id: connection.id,
                     data: vec![byte],
                 }]
@@ -335,7 +336,7 @@ mod tests {
     #[test]
     fn dropping_connection_releases_buffer_and_ignores_late_replies() {
         let session = Session::default();
-        let connection = session.open(0);
+        let connection = session.open("pasiv");
         let id = connection.id;
         let inbox = Rc::downgrade(&connection.responses);
         session.dispatch(Event::Response {

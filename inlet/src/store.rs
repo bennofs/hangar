@@ -1,11 +1,11 @@
-//! SQLite stores original WASM, ordered policy edges and hashed Inlet
+//! SQLite stores original WASM, named policy edges and hashed Inlet
 //! credentials. Provider credentials are encrypted per subject, weir secrets per grant.
 use super::{Config, Env, Http, Instance, Status, digest, oauth, policy};
 use anyhow::{Context, Result, ensure};
 use ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     fs::{self, File, OpenOptions},
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     sync::Arc,
@@ -403,22 +403,22 @@ impl Store {
             "SELECT id,token_hash,module,configuration,sealed FROM weirs
                       LEFT JOIN weir_secrets ON weir=id ORDER BY id",
         )?;
-        let mut slots = self
+        let mut upstreams = self
             .db
-            .prepare("SELECT parent,subject FROM slots WHERE child=? ORDER BY slot")?;
+            .prepare("SELECT name,parent,subject FROM upstreams WHERE child=?")?;
         let mut rows = query.query([])?;
         while let Some(row) = rows.next()? {
             let id = row.get(0)?;
-            let mut parents = Vec::new();
-            let mut edges = slots.query([id])?;
+            let mut parents = BTreeMap::new();
+            let mut edges = upstreams.query([id])?;
             while let Some(edge) = edges.next()? {
-                parents.push(match edge.get::<_, Option<i64>>(0)? {
+                let parent = match edge.get::<_, Option<i64>>(1)? {
                     Some(parent) => instances
                         .get(&parent)
                         .ok_or_else(|| anyhow::anyhow!("missing upstream"))?
                         .clone(),
                     None => {
-                        let sub: String = edge.get(1)?;
+                        let sub: String = edge.get(2)?;
                         let subject = self
                             .users
                             .get(&sub)
@@ -428,13 +428,14 @@ impl Store {
                             ..Env::default()
                         })
                     }
-                });
+                };
+                parents.insert(edge.get(0)?, parent);
             }
             ensure!(
                 (1..=128).contains(&parents.len()),
                 "invalid stored upstream count"
             );
-            let mut env = Env::delegated(parents.iter().map(|p| &p.env));
+            let mut env = Env::delegated(parents.values().map(|p| &p.env));
             env.configuration = serde_cbor::from_slice(row.get_ref(3)?.as_blob()?)?;
             if let Some(blob) = row.get(4)? {
                 env.secrets = Some(self.unseal(&weir_aad(id), blob)?);
@@ -486,11 +487,11 @@ impl Store {
         hash: Hash,
         registration: inlet_weir::RegisterWeir,
         runtime: Arc<policy::Runtime>,
-        parents: &[Access],
+        parents: BTreeMap<String, Access>,
         limit: usize,
     ) -> Result<Status> {
         // Recheck inside the same critical section as revocation, after compilation.
-        if !parents.iter().all(|p| p.lifetime.valid()) {
+        if !parents.values().all(|p| p.lifetime.valid()) {
             return Ok(Status::UNAUTHORIZED);
         }
         if self.count()? >= limit {
@@ -531,25 +532,28 @@ impl Store {
                 params![id, sealed],
             )?;
         }
-        for (slot, parent) in parents.iter().enumerate() {
+        for (name, parent) in &parents {
             let (upstream, subject) = match parent.lifetime.parent {
                 None => (None, Some(&parent.instance.env.user.as_ref().unwrap().sub)),
                 Some(id) => (Some(id), None),
             };
             tx.execute(
-                "INSERT INTO slots(child,slot,parent,subject) VALUES (?,?,?,?)",
-                params![id, slot as u32, upstream, subject],
+                "INSERT INTO upstreams(child,name,parent,subject) VALUES (?,?,?,?)",
+                params![id, name, upstream, subject],
             )?;
         }
         tx.commit()?;
         let (_, shared) = self.modules.entry(wasm).or_insert((module, runtime));
         shared.grow(size as usize);
-        let mut env = Env::delegated(parents.iter().map(|p| &p.instance.env));
+        let mut env = Env::delegated(parents.values().map(|p| &p.instance.env));
         env.configuration = Some(configuration);
         env.secrets = secrets;
         let instance = Instance::bind(
             shared.clone(),
-            parents.iter().map(|p| p.instance.clone()).collect(),
+            parents
+                .into_iter()
+                .map(|(name, p)| (name, p.instance))
+                .collect(),
             env,
         );
         self.active.insert(
@@ -576,7 +580,7 @@ impl Store {
         tx.execute_batch(
             "WITH RECURSIVE live(id) AS (
             SELECT id FROM weirs WHERE token_hash IS NOT NULL
-            UNION SELECT parent FROM slots JOIN live ON child=live.id WHERE parent IS NOT NULL
+            UNION SELECT parent FROM upstreams JOIN live ON child=live.id WHERE parent IS NOT NULL
         ) DELETE FROM weirs WHERE id NOT IN (SELECT id FROM live);",
         )?;
         let removed = tx

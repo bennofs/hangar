@@ -23,8 +23,8 @@ use policy::{Env, Instance, LIMIT, Module};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
-    env, fs, net::SocketAddr, os::unix::fs::PermissionsExt, path::PathBuf, sync::Arc,
-    time::Duration,
+    collections::BTreeMap, env, fs, net::SocketAddr, os::unix::fs::PermissionsExt, path::PathBuf,
+    sync::Arc, time::Duration,
 };
 use store::{Access, Store};
 use tokio::{
@@ -94,7 +94,8 @@ impl Server {
         let client = client()?;
         let provider = config.oidc.discover(&client).await?;
         let mut store = Store::open(&config)?;
-        let root = Instance::new(module, vec![], Env::default(), config.session_size).await?;
+        let root =
+            Instance::new(module, BTreeMap::new(), Env::default(), config.session_size).await?;
         store.restore(&root, config.max_instances).await?;
         let app = Arc::new(Self {
             config,
@@ -293,9 +294,12 @@ async fn delegate(State(app): State<App>, body: Bytes) -> Http<impl IntoResponse
     {
         return Err(Status::BAD_REQUEST);
     }
-    let mut parents = Vec::new();
-    for token in registration.upstreams.drain(..) {
-        parents.push(app.authenticate(&token).await?);
+    let mut parents = BTreeMap::new();
+    for (name, token) in std::mem::take(&mut registration.upstreams) {
+        if name.is_empty() {
+            return Err(Status::BAD_REQUEST);
+        }
+        parents.insert(name, app.authenticate(&token).await?);
     }
 
     let permit = app
@@ -332,7 +336,7 @@ async fn delegate(State(app): State<App>, body: Bytes) -> Http<impl IntoResponse
     let hash = digest(&token);
     let limit = app.config.max_instances;
     let status = app
-        .database(move |store| store.insert(hash, registration, runtime, &parents, limit))
+        .database(move |store| store.insert(hash, registration, runtime, parents, limit))
         .await?;
     if status != Status::OK {
         return Err(status);

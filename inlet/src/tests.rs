@@ -311,11 +311,12 @@ fn configuration_and_secrets_are_local_cbor_values() -> Result<()> {
     let registration = RegisterWeir {
         secrets: secrets.clone(),
         wasm: vec![],
-        upstreams: vec![],
+        upstreams: [("pasiv".into(), "token".into())].into(),
         session_size: 1,
         configuration: configuration.clone(),
     };
     let decoded: RegisterWeir = serde_cbor::from_slice(&serde_cbor::to_vec(&registration)?)?;
+    assert_eq!(decoded.upstreams, registration.upstreams);
     let env = Env {
         user: None,
         configuration: Some(decoded.configuration),
@@ -332,7 +333,7 @@ fn configuration_and_secrets_are_local_cbor_values() -> Result<()> {
     assert_eq!(child.configuration, Null);
     assert_eq!(child.secrets, Null);
     let omitted: RegisterWeir = serde_cbor::from_slice(&serde_cbor::to_vec(&json!({
-        "wasm": [], "upstreams": [], "session_size": 1
+        "wasm": [], "upstreams": {}, "session_size": 1
     }))?)?;
     assert_eq!(omitted.secrets, Null);
     Ok(())
@@ -354,6 +355,10 @@ fn example(name: &str) -> Result<Vec<u8>> {
         "{}/wasm32-unknown-unknown/release/examples/{name}.wasm",
         env::var("CARGO_TARGET_DIR").unwrap_or("target".into())
     ))?)
+}
+
+fn pasiv_upstream(token: &str) -> BTreeMap<String, String> {
+    [("pasiv".into(), token.into())].into()
 }
 
 async fn token(response: reqwest::Response) -> Result<String> {
@@ -515,7 +520,7 @@ async fn delegation() -> Result<()> {
             .status(),
         Status::UNAUTHORIZED
     );
-    let register = |name: &str, upstreams: Vec<String>, session_size| {
+    let register = |name: &str, upstreams: BTreeMap<String, String>, session_size| {
         app.client
             .post(format!("{url}/weirs"))
             .body(
@@ -534,7 +539,7 @@ async fn delegation() -> Result<()> {
         wasm: vec![],
         configuration: inlet_weir::Value::Bytes(vec![0; MAX_CONFIGURATION / 2]),
         secrets: inlet_weir::Value::Bytes(vec![0; MAX_CONFIGURATION / 2]),
-        upstreams: vec![root.clone()],
+        upstreams: pasiv_upstream(&root),
         session_size: 1,
     };
     assert_eq!(
@@ -547,23 +552,54 @@ async fn delegation() -> Result<()> {
         Status::BAD_REQUEST
     );
     assert_eq!(
-        register("proxy", vec![], 65536).await?.status(),
+        register("proxy", BTreeMap::new(), 65536).await?.status(),
         Status::BAD_REQUEST
     );
     assert_eq!(
-        register("proxy", vec![root.clone(), "bogus".into()], 65536)
+        register("proxy", [(String::new(), root.clone())].into(), 65536)
             .await?
             .status(),
+        Status::BAD_REQUEST
+    );
+    // A missing name must not fall back to the only registered upstream.
+    let unbound =
+        token(register("proxy", [("Pasiv".into(), root.clone())].into(), 65536).await?).await?;
+    assert_eq!(
+        app.client
+            .post(format!("{url}/call"))
+            .bearer_auth(&unbound)
+            .body(vec![1])
+            .send()
+            .await?
+            .status(),
+        Status::FORBIDDEN
+    );
+    assert_eq!(
+        register(
+            "proxy",
+            [
+                ("pasiv".into(), root.clone()),
+                ("other".into(), "bogus".into())
+            ]
+            .into(),
+            65536
+        )
+        .await?
+        .status(),
         Status::UNAUTHORIZED
     );
     assert_eq!(
-        register("proxy", vec![root.clone()], policy::MAX_SESSION as u32 + 1)
-            .await?
-            .status(),
+        register(
+            "proxy",
+            pasiv_upstream(&root),
+            policy::MAX_SESSION as u32 + 1
+        )
+        .await?
+        .status(),
         Status::BAD_REQUEST
     );
-    let count = token(register("count", vec![root.clone()], 65536).await?).await?;
-    let child = token(register("proxy", vec![count.clone()], 5 << 20).await?).await?;
+    let count = token(register("count", pasiv_upstream(&root), 65536).await?).await?;
+    let child = token(register("proxy", pasiv_upstream(&count), 5 << 20).await?).await?;
     // A maximum-size CBOR byte string must survive both directions of the guest ABI.
     let mut large = vec![0x5a, 0x00, 0x3f, 0xff, 0xfb];
     large.resize(LIMIT, 42);
@@ -574,7 +610,7 @@ async fn delegation() -> Result<()> {
         .invoke(&proxy.env, Event::Request(large.clone()))
         .await?;
     ensure!(
-        matches!(&actions[..], [Action::Request { upstream: 0, id: 0, data }] if *data == large)
+        matches!(&actions[..], [Action::Request { upstream, id: 0, data }] if upstream == "pasiv" && *data == large)
     );
     let invalid = app
         .client
@@ -600,7 +636,7 @@ async fn delegation() -> Result<()> {
     );
 
     // A proxy can relay a policy denial or a sanitized transport error.
-    let relay = token(register("proxy", vec![root.clone()], 65536).await?).await?;
+    let relay = token(register("proxy", pasiv_upstream(&root), 65536).await?).await?;
     for (body, status, message) in [
         (vec![1], Status::BAD_REQUEST, "expected a request map"),
         (
@@ -678,8 +714,19 @@ async fn delegation() -> Result<()> {
         .bytes()
         .await?;
     assert_eq!(&result[..], &[7]);
-    let combined =
-        token(register("combine", vec![count.clone(), root.clone()], 65536).await?).await?;
+    let combined = token(
+        register(
+            "combine",
+            [
+                ("pasiv".into(), root.clone()),
+                ("count".into(), count.clone()),
+            ]
+            .into(),
+            65536,
+        )
+        .await?,
+    )
+    .await?;
     let socket_path = _dir.path().join("bridge.sock");
     let socket = UnixListener::bind(&socket_path)?;
     let bridge = tokio::spawn(run_bridge(url.clone(), relay, socket));
@@ -770,7 +817,7 @@ fn identity_follows_every_root() {
 async fn interleaved_futures() -> Result<()> {
     let instance = Instance::new(
         policy::compile(&example("combine")?)?,
-        vec![],
+        BTreeMap::new(),
         login_env(profile()),
         65536,
     )
@@ -788,12 +835,12 @@ async fn interleaved_futures() -> Result<()> {
                 .await?,
             [
                 Action::Request {
-                    upstream: 0,
+                    upstream: "count".into(),
                     id: 0,
                     data: vec![n]
                 },
                 Action::Request {
-                    upstream: 1,
+                    upstream: "pasiv".into(),
                     id: 1,
                     data: vec![n]
                 },
@@ -843,7 +890,7 @@ async fn interleaved_futures() -> Result<()> {
 async fn grow_one_byte_session_to_maximum() -> Result<()> {
     let instance = Instance::new(
         policy::compile(&example("sequence")?)?,
-        vec![],
+        BTreeMap::new(),
         Env::default(),
         1,
     )
@@ -882,7 +929,7 @@ async fn persisted_delegation() -> Result<()> {
     async fn issue(
         app: &App,
         name: &str,
-        upstreams: Vec<String>,
+        upstreams: BTreeMap<String, String>,
         configuration: inlet_weir::Value,
         secrets: inlet_weir::Value,
         session_size: u32,
@@ -953,7 +1000,7 @@ async fn persisted_delegation() -> Result<()> {
     let count = issue(
         &app,
         "count",
-        vec![root.clone()],
+        pasiv_upstream(&root),
         Text("first".into()),
         Text("first-secret".into()),
         65536,
@@ -972,7 +1019,7 @@ async fn persisted_delegation() -> Result<()> {
     let second = issue(
         &app,
         "count",
-        vec![root.clone()],
+        pasiv_upstream(&root),
         Text("second".into()),
         Text("second-secret".into()),
         262144,
@@ -981,7 +1028,7 @@ async fn persisted_delegation() -> Result<()> {
     let larger = app.store.lock().await.runtime(&example("count")?).unwrap();
     assert_eq!(larger.size(), 262144);
     assert!(Arc::ptr_eq(&original, &larger));
-    let smaller = issue(&app, "count", vec![root.clone()], Null, Null, 1).await?;
+    let smaller = issue(&app, "count", pasiv_upstream(&root), Null, Null, 1).await?;
     assert!(Arc::ptr_eq(
         &larger,
         &app.store.lock().await.runtime(&example("count")?).unwrap()
@@ -1005,7 +1052,11 @@ async fn persisted_delegation() -> Result<()> {
     let combined = issue(
         &app,
         "combine",
-        vec![count.clone(), root.clone()],
+        [
+            ("pasiv".into(), root.clone()),
+            ("count".into(), count.clone()),
+        ]
+        .into(),
         Null,
         Null,
         65536,
@@ -1065,10 +1116,10 @@ async fn persisted_delegation() -> Result<()> {
     assert!(a.is_ok() && b.is_ok());
     assert_eq!(provider.refreshes.load(Ordering::SeqCst), 1);
     assert_eq!(claims(&access.instance.env)?["groups"], json!(["new"]));
-    assert_eq!(access.instance.upstreams[0].upstreams.len(), 1);
-    assert!(access.instance.upstreams[1].upstreams.is_empty());
+    assert_eq!(access.instance.upstreams["count"].upstreams.len(), 1);
+    assert!(access.instance.upstreams["pasiv"].upstreams.is_empty());
     assert_eq!(access.instance.env.secrets, None);
-    let parent = &access.instance.upstreams[0];
+    let parent = &access.instance.upstreams["count"];
     assert_eq!(parent.env.secrets, Some(Text("first-secret".into())));
     let actions = parent
         .connect()
@@ -1153,7 +1204,7 @@ async fn unison_probe() -> Result<()> {
             }
             result => result?,
         };
-        let mut conn = policy::Instance::new(module, vec![], env.clone(), 0)
+        let mut conn = policy::Instance::new(module, BTreeMap::new(), env.clone(), 0)
             .await?
             .connect();
         for (byte, result) in [0, 42, 127, 128, 254, 255].into_iter().zip(expected) {
