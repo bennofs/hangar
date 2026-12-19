@@ -56,7 +56,8 @@ cargo build --locked --manifest-path weir/Cargo.toml --release --target wasm32-u
 
 Set Inlet's root `weir` to the absolute path of
 `weir/target/wasm32-unknown-unknown/release/pasiv_weir.wasm` and set
-`session_size` to 1048576 bytes as in the Inlet example. Follow [Inlet setup](../../inlet/GUIDE.md)
+`session_size` to 1048576 bytes as in the Inlet example. Inlet exposes the
+Pasiv socket to the root weir as `pasiv`. Follow [Inlet setup](../../inlet/GUIDE.md)
 for OIDC and socket permissions. Keep the Pasiv socket private and reserve
 the qualified namespaces for this provider. Check existing namespace
 ownership before enabling the policy.

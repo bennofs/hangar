@@ -39,7 +39,7 @@ pub async fn handle(session: &Session, input: Bytes) {
     }
 
     // Pasiv handles exactly one operation per connection.
-    let connection = session.open(0);
+    let connection = session.open("pasiv");
     connection.send(input);
     loop {
         match select(pin!(session.recv()), pin!(connection.recv())).await {
