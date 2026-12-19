@@ -748,16 +748,14 @@ impl Store {
                 .context("missing module")?;
             let instance = Instance::bind(runtime.clone(), parents, env);
             instances.insert(id, Some(instance.clone()));
-            if let Some(hash) = row.get::<_, Option<Hash>>(1)? {
-                self.active.insert(
-                    hash,
-                    Entry {
-                        parent: Parent::Grant(id),
-                        instance,
-                        cancel: watch::channel(()).0,
-                    },
-                );
-            }
+            self.active.insert(
+                row.get(1)?,
+                Entry {
+                    parent: Parent::Grant(id),
+                    instance,
+                    cancel: watch::channel(()).0,
+                },
+            );
         }
         Ok(())
     }
@@ -877,27 +875,28 @@ impl Store {
 
     pub fn revoke(&mut self, hash: Hash) -> Result<Status> {
         let tx = self.db.transaction()?;
-        if tx.execute(
-            "UPDATE weirs SET token_hash=NULL WHERE token_hash=?",
-            [hash],
-        )? == 0
-        {
+        // UNION visits a descendant only once even if multiple paths reach it.
+        let revoked = tx
+            .prepare(
+                "WITH RECURSIVE revoked(id) AS (
+                    SELECT id FROM weirs WHERE token_hash=?1
+                    UNION SELECT child FROM upstreams JOIN revoked ON parent=revoked.id
+                ) DELETE FROM weirs WHERE id IN (SELECT id FROM revoked) RETURNING token_hash",
+            )?
+            .query_map([hash], |row| row.get::<_, Hash>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if revoked.is_empty() {
             return Ok(Status::UNAUTHORIZED);
         }
-        // Keep all policies reachable from a live token, including revoked parents.
-        tx.execute_batch(
-            "WITH RECURSIVE live(id) AS (
-            SELECT id FROM weirs WHERE token_hash IS NOT NULL
-            UNION SELECT parent FROM upstreams JOIN live ON child=live.id WHERE parent IS NOT NULL
-        ) DELETE FROM weirs WHERE id NOT IN (SELECT id FROM live);",
-        )?;
         let removed = tx
             .prepare("DELETE FROM modules WHERE id NOT IN (SELECT module FROM weirs) RETURNING id")?
             .query_map([], |row| row.get::<_, i64>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         tx.commit()?;
         self.modules.retain(|_, (id, _)| !removed.contains(id));
-        self.active.remove(&hash);
+        for hash in revoked {
+            self.active.remove(&hash);
+        }
         Ok(Status::NO_CONTENT)
     }
 }

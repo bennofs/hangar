@@ -40,7 +40,7 @@ CREATE TABLE IF NOT EXISTS modules (
 );
 CREATE TABLE IF NOT EXISTS weirs (
     id INTEGER PRIMARY KEY,
-    token_hash BLOB UNIQUE,
+    token_hash BLOB NOT NULL UNIQUE,
     module INTEGER NOT NULL REFERENCES modules,
     configuration BLOB NOT NULL
 );

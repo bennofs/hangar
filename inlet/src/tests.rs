@@ -953,23 +953,11 @@ async fn delegation() -> Result<()> {
         Status::UNAUTHORIZED
     );
     assert!(app.authenticate(&root).await.is_err());
-    let access = app.authenticate(&count).await.unwrap();
-    assert_eq!(
-        app.client
-            .delete(format!("{url}/weirs"))
-            .bearer_auth(&count)
-            .send()
-            .await?
-            .status(),
-        Status::NO_CONTENT
-    );
-    timeout(Duration::from_secs(1), access.lifetime.ended()).await?;
-    assert!(app.authenticate(&count).await.is_err());
     let input = request("foreign", "inspect");
     let result = app
         .client
         .post(format!("{url}/call"))
-        .bearer_auth(combined)
+        .bearer_auth(&combined)
         .body(input.clone())
         .send()
         .await?
@@ -982,7 +970,22 @@ async fn delegation() -> Result<()> {
     );
     server.await??;
     bridge.abort();
-    assert!(app.authenticate(&child).await.is_ok());
+    let descendant = app.authenticate(&combined).await.unwrap();
+    let access = app.authenticate(&count).await.unwrap();
+    assert_eq!(
+        app.client
+            .delete(format!("{url}/weirs"))
+            .bearer_auth(&count)
+            .send()
+            .await?
+            .status(),
+        Status::NO_CONTENT
+    );
+    timeout(Duration::from_secs(1), access.lifetime.ended()).await?;
+    assert!(app.authenticate(&count).await.is_err());
+    timeout(Duration::from_secs(1), descendant.lifetime.ended()).await?;
+    assert!(app.authenticate(&combined).await.is_err());
+    assert!(app.authenticate(&child).await.is_err());
     Ok(())
 }
 
@@ -1225,10 +1228,6 @@ async fn persisted_delegation() -> Result<()> {
         65536,
     )
     .await?;
-    assert_eq!(
-        app.store.lock().await.revoke(digest(&count))?,
-        Status::NO_CONTENT
-    );
     drop(app);
     // Simulate an upgrade from the subject/grant-only upstream schema.
     rusqlite::Connection::open(&config.database)?.execute_batch(
@@ -1269,7 +1268,7 @@ async fn persisted_delegation() -> Result<()> {
         matches!(&actions[..], [Action::Request {data,..}] if data == &request("second","metrics"))
     );
     app.store.lock().await.revoke(digest(&second))?;
-    assert!(app.authenticate(&count).await.is_err());
+    assert!(app.authenticate(&count).await.is_ok());
     assert!(app.authenticate(&root).await.is_err());
     let mut headers = HeaderMap::new();
     headers.insert(
@@ -1323,10 +1322,24 @@ async fn persisted_delegation() -> Result<()> {
     provider.invalid.store(false, Ordering::SeqCst);
     login(app.clone()).await;
     assert!(app.authenticate(&combined).await.is_ok());
+    let grandchild = issue(&app, "proxy", pasiv_upstream(&combined), Null, Null, 65536).await?;
+    let access = app.authenticate(&grandchild).await.unwrap();
     assert_eq!(
-        app.store.lock().await.revoke(digest(&combined))?,
+        app.store.lock().await.revoke(digest(&count))?,
         Status::NO_CONTENT
     );
+    assert!(!access.lifetime.valid());
+    assert!(app.authenticate(&combined).await.is_err());
+    assert!(app.authenticate(&grandchild).await.is_err());
+    assert_eq!(
+        app.store.lock().await.revoke(digest(&count))?,
+        Status::UNAUTHORIZED
+    );
+    drop(app);
+    let app = Server::open(config.clone()).await?;
+    for token in [&count, &combined, &grandchild] {
+        assert!(app.authenticate(token).await.is_err());
+    }
     drop(app);
     let db = rusqlite::Connection::open(config.database)?;
     assert_eq!(

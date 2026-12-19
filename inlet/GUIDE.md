@@ -321,7 +321,7 @@ and the CLI keeps the original token pair.
 | `GET /session` | Scoped access token as Bearer | 200 with `{"sub":"alice","weir":"counts"}` |
 | `POST /refresh` | Current Inlet refresh token as Bearer | Replacement pair |
 | `DELETE /session` | Current login access or refresh token as Bearer | 204, invalidates the pair or cancels login |
-| `DELETE /weirs` | Delegated token as Bearer | 204, revokes that token |
+| `DELETE /weirs` | Delegated token as Bearer | 204, revokes that token and all descendant grants |
 
 A pending session cannot access services, delegate or refresh. The access
 lifetime in `expires_in` seconds starts at creation. Complete login before
@@ -398,16 +398,19 @@ printf '\366' | curl -fsS -H "Authorization: Bearer $child" \
 ```
 
 The JSON result contains `token`. A delegation survives restart, client
-logout, access-token expiry and revocation of its upstream tokens. It
-keeps the original name-to-policy bindings. Names are case-sensitive and
-local to each registration. For example, the combine weir opens `count`
-and `pasiv` using the tokens registered under those names.
+logout and access-token expiry. It keeps the original name-to-policy bindings.
+Names are case-sensitive and local to each registration. For example, the
+combine weir opens `count` and `pasiv` with the tokens bound to those names.
 Only deployment roots can reach Pasiv directly via `session.open("pasiv")`.
 Changing a root policy affects its dependent grants on restart.
 
-Revocation closes operations using that token. Revoke each descendant
-separately to remove its access. Inlet reclaims a policy once no live
-grant needs it. At `max_instances` stored policies, issuance returns 503.
+`DELETE /weirs` permanently revokes the supplied token and all grants that
+depend on it, directly or indirectly. Inlet closes active operations for
+all revoked tokens and reclaims their policies. If a grant has multiple
+upstreams, revoking any one of them revokes the entire grant. Unrelated
+grants remain valid.
+
+At `max_instances` stored policies, issuance returns 503.
 Registrations with byte-for-byte identical Wasm share one stored assembly
 and runtime. Each registration still counts toward `max_instances` and
 keeps its own configuration and upstreams. All connections use the largest
