@@ -968,3 +968,99 @@ fn rejects_ambiguous_subjects_and_invalid_upgrade() {
         );
     }
 }
+
+#[test]
+fn saved_login_uses_current_pasiv_assignment_after_refresh() {
+    let dir = tempfile::tempdir().unwrap();
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    l.set_nonblocking(true).unwrap();
+    let start = |op: &str, token: Option<&str>| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_pasiv"));
+        cmd.env_remove("INLET_TOKEN");
+        if let Some(token) = token {
+            cmd.env("INLET_TOKEN", token);
+        }
+        cmd.env("INLET_URL", format!("http://{}", l.local_addr().unwrap()))
+            .env("XDG_STATE_HOME", dir.path())
+            .env_remove("PASIV_NAMESPACE")
+            .arg(op)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let other = r#"{"sub":"alice","weir":"other","weirs":["other"]}"#;
+    let mut login = start("login", None);
+    respond(
+        &l,
+        "POST /session",
+        None,
+        "200 OK",
+        r#"{"access_token":"a","refresh_token":"r","login_url":"https://login.example","expires_in":10}"#,
+    );
+    respond(&l, "GET /session", Some("a"), "200 OK", other);
+    assert!(login.wait().unwrap().success());
+
+    // Never use another weir, even if it is the default.
+    let denied = start("metrics", None);
+    respond(&l, "GET /session", Some("a"), "200 OK", other);
+    let output = denied.wait_with_output().unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("pasiv weir"));
+
+    // An administrator adds pasiv after login. Rotate once and reuse the
+    // renewed login for both commands, keeping the scoped tokens in memory.
+    for scoped in ["first", "second"] {
+        let mut child = start("metrics", None);
+        if scoped == "first" {
+            respond(&l, "GET /session", Some("a"), "401 Unauthorized", "");
+            respond(
+                &l,
+                "POST /refresh",
+                Some("r"),
+                "200 OK",
+                r#"{"access_token":"b","refresh_token":"s"}"#,
+            );
+        }
+        respond(
+            &l,
+            "GET /session",
+            Some("b"),
+            "200 OK",
+            r#"{"sub":"alice","weirs":["other","pasiv"]}"#,
+        );
+        let (mut socket, headers) = http(&l, "POST /session/token", Some("b"));
+        assert!(headers.contains("content-type: application/json"));
+        let mut body = [0; br#"{"weir":"pasiv"}"#.len()];
+        socket.read_exact(&mut body).unwrap();
+        assert_eq!(&body, br#"{"weir":"pasiv"}"#);
+        respond_on(
+            socket,
+            "200 OK",
+            &json!({"access_token":scoped,"expires_in":60}).to_string(),
+        );
+        let (socket, headers) = http(&l, "GET /stream", Some(scoped));
+        let stream = upgrade(socket, &headers);
+        assert_eq!(request_in(&stream, "alice::default")["op"], "metrics");
+        reply(&stream, json!({}));
+        assert!(child.wait().unwrap().success());
+    }
+
+    let mut child = start("metrics", Some("external"));
+    respond(
+        &l,
+        "GET /session",
+        Some("external"),
+        "200 OK",
+        r#"{"sub":"alice","weir":"pasiv"}"#,
+    );
+    let (socket, headers) = http(&l, "GET /stream", Some("external"));
+    let stream = upgrade(socket, &headers);
+    assert_eq!(request_in(&stream, "alice::default")["op"], "metrics");
+    reply(&stream, json!({}));
+    assert!(child.wait().unwrap().success());
+
+    let mut logout = start("logout", None);
+    respond(&l, "DELETE /session", Some("s"), "204 No Content", "");
+    assert!(logout.wait().unwrap().success());
+}

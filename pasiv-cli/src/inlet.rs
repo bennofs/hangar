@@ -10,6 +10,12 @@ struct Pair {
     refresh_token: String,
 }
 
+#[derive(Deserialize)]
+struct Identity {
+    sub: String,
+    weirs: Option<Vec<String>>,
+}
+
 struct Store {
     dir: File,
     path: PathBuf,
@@ -213,23 +219,55 @@ impl Client {
                 "session unavailable ({}), check INLET_TOKEN or run pasiv login",
                 res.status()
             );
-            let sub = Self::subject(res).await?;
+            let identity = Self::identity(res).await?;
+            // Login sessions advertise current assignments. Scoped and legacy
+            // sessions can use their access token directly.
+            if let Some(weirs) = identity.weirs {
+                ensure!(
+                    weirs.iter().any(|name| name == "pasiv"),
+                    "Your Inlet account does not have access to the pasiv weir"
+                );
+                access = self.pasiv_token(&access).await?;
+            }
             *self.token.lock().unwrap() = access;
-            Ok(Some(sub))
+            Ok(Some(identity.sub))
         })
     }
 
-    async fn subject(res: reqwest::Response) -> Result<String> {
+    async fn pasiv_token(&self, login: &str) -> Result<String> {
         #[derive(Deserialize)]
-        struct Identity {
-            sub: String,
+        struct ScopedToken {
+            access_token: String,
         }
-        let Identity { sub } = res.json().await?;
+        let res = self
+            .http
+            .post(self.url.join("session/token")?)
+            .bearer_auth(login)
+            .json(&json!({"weir": "pasiv"}))
+            .send()
+            .await?;
+        check_availability(res.status())?;
+        ensure!(
+            res.status() == Status::OK,
+            "Could not obtain a Pasiv access token ({})",
+            res.status()
+        );
+        let token = res.json::<ScopedToken>().await?.access_token;
+        ensure!(
+            !token.is_empty() && !token.contains(char::is_whitespace),
+            "Invalid Pasiv access token from Inlet"
+        );
+        Ok(token)
+    }
+
+    async fn identity(res: reqwest::Response) -> Result<Identity> {
+        let identity: Identity = res.json().await?;
+        let sub = &identity.sub;
         ensure!(
             !sub.trim().is_empty() && !sub.contains("::") && !sub.ends_with(':'),
             "invalid Inlet subject. Sign in with a valid user account"
         );
-        Ok(sub)
+        Ok(identity)
     }
 
     async fn login(&self, session: Url) -> Result<()> {
@@ -265,7 +303,7 @@ impl Client {
                     .await?;
                 match res.status() {
                     Status::ACCEPTED => tokio::time::sleep(Duration::from_secs(2)).await,
-                    Status::OK => return Self::subject(res).await,
+                    Status::OK => return Ok(Self::identity(res).await?.sub),
                     Status::UNAUTHORIZED => {
                         bail!("login expired or invalid, run pasiv login again")
                     }

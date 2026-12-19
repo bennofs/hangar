@@ -1,5 +1,9 @@
 #!/usr/bin/env bash
 # Run with "bash tests/cli.sh" on a dedicated, signed-in test deployment.
+# Run pasiv login once and approve the link in your browser. Each command
+# requests access to the weir named pasiv using your saved login. If access
+# is granted later, retry the command without signing in again.
+# You can also supply an already scoped Pasiv access token via INLET_TOKEN.
 # Set PASIV_SNAPSHOTS=1 to include the checkpoint examples.
 set -euo pipefail
 

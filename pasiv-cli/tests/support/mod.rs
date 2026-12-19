@@ -190,8 +190,11 @@ pub(super) fn read_http(listener: &TcpListener, token: Option<&str>) -> (TcpStre
         .set_read_timeout(Some(std::time::Duration::from_secs(5)))
         .unwrap();
     let mut headers = vec![];
-    for byte in std::io::BufReader::new(&socket).bytes() {
-        headers.push(byte.unwrap());
+    // Leave the request body on the socket for the caller.
+    loop {
+        let mut byte = [0];
+        (&socket).read_exact(&mut byte).unwrap();
+        headers.push(byte[0]);
         if headers.ends_with(b"\r\n\r\n") {
             break;
         }
