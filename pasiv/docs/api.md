@@ -115,6 +115,8 @@ The second powers off the whole pod.
 | `start`, `stop`, `kill` | Pod | Pod after transition |
 | `kill` | VM | Pod after restarting just that VM |
 | `copy` | Running or stopped pod | Independent stopped, unfrozen pod |
+| `hash` | Stopped pod | Map with the pod content `hash` |
+| `replace` | Stopped target `pod`, stopped source `from`, required `if_hash` | Updated target pod |
 | `checkpoint` | Running pod | Running pod with a new checkpoint |
 | `restore` | Stopped, unfrozen pod with a checkpoint | Running pod restored to its checkpoint |
 | `discard` | Running or stopped pod | Pod without a checkpoint |
@@ -155,6 +157,43 @@ the copied VMs’ new IDs. To freeze a copy, update its pod spec.
 `stop` waits for every VM to shut down without a deadline. The pod remains in
 `stopping` until all VMs exit. A client can enforce its own deadline by sending
 `kill` with the pod ID on another connection. Disconnecting leaves shutdown in progress.
+
+## Applying maintenance changes
+
+Copy the pod and hash the stopped copy before editing it. After maintenance,
+stop the copy and pass its **original** hash as the condition on the target.
+Both pods must be stopped, distinct and in the request namespace.
+
+```json
+{"version":1,"namespace":"build","op":"copy","pod":"A"}
+{"version":1,"namespace":"build","op":"hash","pod":"B"}
+{"version":1,"namespace":"build","op":"replace","pod":"A","from":"B","if_hash":"<original hash of B>"}
+```
+
+Here `B` stands for the pod ID returned by `copy`. The `hash` response is
+`{"hash":"<64 lowercase hex digits>"}`. Treat the value as opaque.
+`replace` compares it to A's current contents and returns
+`{"error":"pod hash mismatch"}` on a conflict. The comparison detects
+content differences, so a change that was fully reverted will match again.
+A busy source may require a retry. The source stays unchanged.
+
+The hash covers exactly the contents transferred by `replace` and `copy`.
+
+- VM membership and machine settings in order, and links with endpoints
+  identified by VM position and interface number.
+- Current disks and optional TPM state, plus the active checkpoint's disks,
+  TPM state, RAM and backend state files. File names, logical sizes and
+  bytes count. Sparse holes and physically stored zeros compare equally.
+
+The target keeps its pod ID, frozen flag, metadata and existing VM identities
+by position. The uplink keeps the target lease if both pods have an uplink.
+IDs, addresses, generations, runtime status, checkpoint slot and storage
+allocation do not affect the hash. Removing a VM that owns metadata fails
+atomically. Move or delete its metadata first.
+
+A successful replacement publishes a single complete pod event. The pod and
+retained VM generations advance, and added VMs start at generation 1.
+A watch on a removed VM ends with its pod and VM IDs and `deleted: true`.
 
 ## Exporting a stopped VM
 
@@ -211,7 +250,7 @@ Pod specs require both fields. VM updates may omit `pod` or repeat the current p
 their defaults. VM configuration changes require a stopped VM without a
 checkpoint. Pod updates can replace links live or set `frozen` while stopped.
 
-Only `update` requires and advances the generation. VM updates publish the full VM to
+`update` requires and advances the generation. VM updates publish the full VM to
 global, pod and VM subscribers without changing the pod generation.
 Status changes also publish events. A watch that falls more than 4096 events
 behind in its namespace can receive an error. Reconnect to get fresh state.

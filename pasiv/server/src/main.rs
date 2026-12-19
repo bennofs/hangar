@@ -152,6 +152,9 @@ fn five() -> u8 {
 }
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Runtime {
+    // A replacement publishes a new storage directory without changing the VM ID.
+    #[serde(default)]
+    storage: Option<String>,
     uid: u32,
     running: bool,
     exit: Option<(i32, u64)>,
@@ -197,8 +200,11 @@ struct Vm {
     index: usize,
 }
 impl Vm {
+    fn storage(&self) -> &str {
+        self.live.storage.as_deref().unwrap_or(&self.id)
+    }
     fn dir(&self) -> PathBuf {
-        root().join(&self.id)
+        root().join(self.storage())
     }
     fn unit(&self) -> String {
         format!("pasiv-{}.service", self.id)
@@ -319,6 +325,8 @@ impl SupervisorOp {
             Start { pod }
             | Restore { pod }
             | Stop { pod }
+            | Hash { pod }
+            | Replace { pod, .. }
             | Copy { pod, .. }
             | Checkpoint { pod }
             | Discard { pod }

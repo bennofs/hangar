@@ -458,10 +458,10 @@ pub fn observe(
                 }
                 if v["vm"] == *id {
                     send(s, &v)?
-                } else if let Some(vm) = v["vms"]
-                    .as_array()
-                    .and_then(|vms| vms.iter().find(|vm| vm["vm"] == *id))
-                {
+                } else if let Some(vms) = v["vms"].as_array() {
+                    let Some(vm) = vms.iter().find(|vm| vm["vm"] == *id) else {
+                        return Ok(json!({"pod":v["pod"],"vm":id,"deleted":true}));
+                    };
                     send(s, vm)?
                 }
             } else {
@@ -497,20 +497,33 @@ pub fn provision(
     first: usize,
     prepare: impl FnOnce(&mut Connection, &mut Pod) -> Result<()>,
 ) -> Result<()> {
+    stage_storage(c, supervisor, p, first, |c, p| {
+        prepare(c, p)?;
+        publish_members(c, p, first)
+    })
+}
+
+fn stage_storage(
+    c: &mut Connection,
+    supervisor: Option<&str>,
+    p: &mut Pod,
+    first: usize,
+    commit: impl FnOnce(&mut Connection, &mut Pod) -> Result<()>,
+) -> Result<()> {
     let t = c.transaction_with_behavior(Immediate)?;
     for v in &p.vms[first..] {
         ensure!(!v.dir().try_exists()?, "VM directory already exists");
         t.execute(
             "INSERT INTO vm_provisioning(vm,supervisor) VALUES(?,?)",
-            params![v.id, supervisor],
+            params![v.storage(), supervisor],
         )?;
     }
     t.commit()?;
 
     // Never hold the catalog write lock while copying disks or booting.
-    if let Err(e) = prepare(c, p).and_then(|()| publish_members(c, p, first)) {
+    if let Err(e) = commit(c, p) {
         for v in &p.vms[first..] {
-            rollback_provisioning(c, &v.id)?;
+            rollback_provisioning(c, v.storage())?;
         }
         return Err(e);
     }
@@ -522,6 +535,41 @@ pub fn blank_disk(dir: &Path) -> Result<()> {
     File::create_new(dir.join("disk"))?.set_len(stat.f_blocks * stat.f_frsize)?;
     checkpoint!("storage.ready");
     Ok(())
+}
+
+impl Pod {
+    pub fn indexed_links(&self) -> Result<Vec<[(usize, u8); 2]>> {
+        let positions: BTreeMap<_, _> = self.vms.iter().map(|vm| (&vm.id, vm.index)).collect();
+        let endpoint = |(id, interface): &(String, u8)| -> Result<_> {
+            Ok((*positions.get(id).context("unknown VM")?, *interface))
+        };
+        self.spec
+            .links
+            .iter()
+            .map(|[a, b]| Ok([endpoint(a)?, endpoint(b)?]))
+            .collect()
+    }
+
+    fn copy_definition(&mut self, src: &Pod, group: u32) -> Result<()> {
+        self.vms.truncate(src.vms.len());
+        for vm in &src.vms {
+            if let Some(existing) = self.vms.get_mut(vm.index) {
+                existing.machine = vm.machine.clone();
+                existing.checkpoint = None;
+                existing.generation += 1;
+                existing.live.storage = Some(random(12)?);
+                existing.lease = None;
+            } else {
+                self.append_vm(group, vm.machine.clone())?;
+            }
+        }
+        self.spec.links = src
+            .indexed_links()?
+            .into_iter()
+            .map(|link| link.map(|(i, interface)| (self.vms[i].id.clone(), interface)))
+            .collect();
+        Ok(())
+    }
 }
 
 pub enum NewPod<'a> {
@@ -545,19 +593,7 @@ pub fn create_pod(c: &mut Connection, ns: &str, new: NewPod<'_>) -> Result<Value
     };
     let source = match new {
         NewPod::Copy(src) => {
-            for vm in &src.vms {
-                p.append_vm(network_group, vm.machine.clone())?;
-            }
-            let ids: BTreeMap<_, _> = src
-                .vms
-                .iter()
-                .zip(&p.vms)
-                .map(|(old, new)| (&old.id, &new.id))
-                .collect();
-            p.spec.links = src.spec.links.clone();
-            for (id, _) in p.spec.links.iter_mut().flatten() {
-                *id = (*ids.get(&*id).context("unknown VM")?).clone();
-            }
+            p.copy_definition(src, network_group)?;
             Some(src)
         }
         NewPod::Blank(spec) => {
@@ -567,7 +603,7 @@ pub fn create_pod(c: &mut Connection, ns: &str, new: NewPod<'_>) -> Result<Value
     };
     p.validate()?;
     provision(c, source.map(|src| src.id.as_str()), &mut p, 0, |_, p| {
-        prepare_storage(p, source)
+        prepare_storage(p, source, None)
     })?;
     Ok(if source.is_some() {
         p.resource()
@@ -576,7 +612,7 @@ pub fn create_pod(c: &mut Connection, ns: &str, new: NewPod<'_>) -> Result<Value
     })
 }
 
-fn prepare_storage(p: &mut Pod, source: Option<&Pod>) -> Result<()> {
+fn prepare_storage(p: &mut Pod, source: Option<&Pod>, destination: Option<Slot>) -> Result<()> {
     for v in &mut p.vms {
         let dir = v.dir();
         fs::create_dir(&dir)?;
@@ -585,6 +621,7 @@ fn prepare_storage(p: &mut Pod, source: Option<&Pod>) -> Result<()> {
             runtime::clone_storage(&from.dir(), &dir)?;
             if let Some(slot) = from.checkpoint {
                 let src = slot.dir(from);
+                let slot = destination.unwrap_or(slot);
                 let dst = slot.dir(v);
                 fs::create_dir(&dst)?;
                 runtime::clone_storage(&src, &dst)?;
@@ -713,11 +750,19 @@ fn publish_members(c: &mut Connection, p: &mut Pod, first: usize) -> Result<()> 
             ],
         )?;
     }
+    finish_members(t, p, first)
+}
+
+fn finish_members(t: rusqlite::Transaction<'_>, p: &mut Pod, first: usize) -> Result<()> {
     assign_lease(&t, p, None)?;
     {
-        let mut insert = t.prepare("INSERT INTO vms VALUES(?,?,?,?,?,?)")?;
+        let mut insert = t.prepare(
+            "INSERT INTO vms VALUES(?,?,?,?,?,?)
+            ON CONFLICT(pod,position) DO UPDATE SET generation=excluded.generation,
+            spec=excluded.spec,status=excluded.status WHERE id=excluded.id",
+        )?;
         for v in &p.vms[first..] {
-            insert.execute(params![
+            let written = insert.execute(params![
                 v.id,
                 p.id,
                 i64::try_from(v.index)?,
@@ -725,14 +770,68 @@ fn publish_members(c: &mut Connection, p: &mut Pod, first: usize) -> Result<()> 
                 pack(&v.machine)?,
                 vm_status(v)?
             ])?;
+            ensure!(written == 1, "stale VM");
         }
     }
     event(&t, &p.namespace, &p.resource())?;
     for v in &p.vms[first..] {
-        t.execute("DELETE FROM vm_provisioning WHERE vm=?", [&v.id])?;
+        t.execute("DELETE FROM vm_provisioning WHERE vm=?", [v.storage()])?;
     }
     t.commit()?;
     Ok(())
+}
+
+// Before the transaction the journal owns the staged directories. At commit
+// it takes ownership of the retired ones instead, including after a crash.
+pub fn replace_contents(
+    c: &mut Connection,
+    target: &Pod,
+    src: &Pod,
+    prepare: impl Fn(&mut Vm) -> Result<()>,
+) -> Result<Pod> {
+    let mut next = target.clone();
+    next.generation += 1;
+    next.copy_definition(src, target.vms[0].network_group)?;
+    next.validate()?;
+    let lease = target.vms.iter().find_map(|v| v.lease);
+    if let Some(vm) = next.vms.iter_mut().find(|v| v.machine.uplink) {
+        vm.lease = lease;
+    }
+    stage_storage(c, Some(&target.id), &mut next, 0, |c, p| {
+        // The physical slot belongs to the target, independent of the source.
+        let slot = target.vms[0].checkpoint.unwrap_or(Slot::A);
+        prepare_storage(p, Some(src), Some(slot))?;
+        for vm in &mut p.vms {
+            prepare(vm)?;
+        }
+        let t = c.transaction_with_behavior(Immediate)?;
+        let written = t.execute(
+            "UPDATE pods SET spec=?,generation=generation+1 WHERE id=? AND generation=?",
+            params![pack(&p.spec)?, p.id, i64::try_from(target.generation)?],
+        )?;
+        ensure!(written == 1, "stale pod");
+        if lease.is_some() && !p.vms.iter().any(|v| v.machine.uplink) {
+            t.execute("DELETE FROM leases WHERE pod=?", [&p.id])?;
+        }
+        // The metadata foreign key protects owners that would disappear.
+        t.execute(
+            "DELETE FROM vms WHERE pod=? AND position>=?",
+            params![p.id, i64::try_from(p.vms.len())?],
+        )
+        .context("cannot remove VMs with owned metadata")?;
+        for vm in &target.vms {
+            t.execute(
+                "INSERT INTO vm_provisioning(vm,supervisor) VALUES(?,?)",
+                params![vm.storage(), p.id],
+            )?;
+        }
+        checkpoint!("replace.staged");
+        finish_members(t, p, 0)
+    })?;
+    if let Err(e) = recover_provisioning(c, Some(&target.id)) {
+        eprintln!("retiring storage for {}: {e:#}", target.id);
+    }
+    Ok(next)
 }
 
 pub fn recover_provisioning(c: &mut Connection, supervisor: Option<&str>) -> Result<()> {

@@ -47,3 +47,8 @@ loss while the host stays up.
 
 Run `cargo test -p pasiv-server no_orphans` for the local storage regressions.
 They use the same fault format in temporary directories without KVM or systemd.
+
+For the replacement and crash recovery test, run
+`cargo test -p pasiv-server atomic_replace -- --ignored` as root with
+`TMPDIR` on a reflink-capable filesystem. The test uses read-only checkpoint
+directories with the same permissions as the daemon.

@@ -98,6 +98,14 @@ pub(crate) enum SupervisorOp {
         pod: String,
     },
     Kill(KillTarget),
+    Hash {
+        pod: String,
+    },
+    Replace {
+        pod: String,
+        from: String,
+        if_hash: String,
+    },
     Copy {
         pod: String,
         #[serde(
@@ -154,6 +162,8 @@ mod tests {
             json!({"op":"metrics"}),
             json!({"op":"metrics","vm":"v"}),
             json!({"op":"export","vm":"v"}),
+            json!({"op":"hash","pod":"p"}),
+            json!({"op":"replace","pod":"p","from":"q","if_hash":"h"}),
             json!({"op":"copy","pod":"p"}),
             json!({"op":"copy","pod":"p","to_namespace":"other"}),
             json!({"op":"checkpoint","pod":"p"}),
@@ -211,6 +221,8 @@ mod tests {
             json!({"op":"start","pod":"p","watch":false}),
             json!({"op":"kill","vm":"v","pod":"p"}),
             json!({"op":"export","pod":"p"}),
+            json!({"op":"replace","pod":"p","from":"q"}),
+            json!({"op":"hash","vm":"v"}),
             json!({"op":"copy","vm":"v"}),
             json!({"op":"copy","pod":"p","to_namespace":null}),
             json!({"op":"copy","pod":"p","to_namespace":1}),

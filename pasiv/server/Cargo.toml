@@ -17,6 +17,7 @@ hex = "0.4"
 socket2.workspace = true
 rustix = { workspace = true, features = ["event", "fs", "net", "process", "thread"] }
 rusqlite = { version = "0.44.0", features = ["bundled"] }
+blake3 = "1"
 
 [[bin]]
 name = "pasivd"

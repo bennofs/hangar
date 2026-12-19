@@ -75,7 +75,7 @@ fn sources(dir: &File, slot: Option<Slot>) -> Result<BTreeMap<String, File>> {
 impl Snapshot {
     pub fn capture(vm: &Vm) -> Result<Self> {
         ensure!(!vm.live.running, "stop first");
-        let dir = directory(&File::open(root())?, &vm.id)?;
+        let dir = directory(&File::open(root())?, vm.storage())?;
         let mut files = sources(&dir, vm.checkpoint)?;
         for file in files.values_mut() {
             let clone = File::from(openat(
@@ -99,27 +99,77 @@ impl Snapshot {
         for (path, file) in self.files {
             let size = file.metadata()?.len();
             send(&mut output, &Item::File { path: &path, size })?;
-            let mut offset = 0;
-            while offset < size {
-                offset = match seek(&file, SeekFrom::Data(offset)) {
-                    Ok(pos) => pos,
-                    Err(rustix::io::Errno::NXIO) => break,
-                    Err(e) => return Err(e.into()),
-                };
-                let end = seek(&file, SeekFrom::Hole(offset))?;
-                ensure!(offset < end && end <= size, "invalid export extent");
-                while offset < end {
-                    let len = (end - offset).min(CHUNK as u64) as usize;
-                    let data = &mut buf[..len];
-                    file.read_exact_at(data, offset)?;
-                    send(&mut output, &Item::Data { offset, data })?;
-                    offset += len as u64;
-                }
-            }
+            for_data(&file, size, 1, &mut buf, |offset, data| {
+                send(&mut output, &Item::Data { offset, data })
+            })?;
             send(&mut output, &Item::EndFile)?;
         }
         send(output, &Item::Done)
     }
+}
+
+// Round extents outwards for hashing so allocation boundaries cannot
+// affect the block stream. Each aligned block is visited at most once.
+fn for_data(
+    file: &File,
+    size: u64,
+    align: u64,
+    buf: &mut [u8],
+    mut visit: impl FnMut(u64, &[u8]) -> Result<()>,
+) -> Result<()> {
+    let mut offset = 0;
+    while offset < size {
+        let start = match seek(file, SeekFrom::Data(offset)) {
+            Ok(pos) => pos,
+            Err(rustix::io::Errno::NXIO) => break,
+            Err(e) => return Err(e.into()),
+        };
+        let end = seek(file, SeekFrom::Hole(start))?;
+        ensure!(start < end && end <= size, "invalid file extent");
+        offset = start / align * align;
+        let end = end.next_multiple_of(align).min(size);
+        while offset < end {
+            let len = (end - offset).min(buf.len() as u64) as usize;
+            file.read_exact_at(&mut buf[..len], offset)?;
+            visit(offset, &buf[..len])?;
+            offset += len as u64;
+        }
+    }
+    Ok(())
+}
+
+fn file_hash(file: &File, buf: &mut [u8]) -> Result<blake3::Hash> {
+    const BLOCK: usize = 4096;
+    let size = file.metadata()?.len();
+    let mut hash = blake3::Hasher::new();
+    hash.update(&size.to_le_bytes());
+    for_data(file, size, BLOCK as u64, buf, |offset, data| {
+        for (i, block) in data.chunks(BLOCK).enumerate() {
+            if block.iter().any(|&b| b != 0) {
+                hash.update(&(offset + (i * BLOCK) as u64).to_le_bytes());
+                hash.update(block);
+            }
+        }
+        Ok(())
+    })?;
+    Ok(hash.finalize())
+}
+
+pub fn pod_hash(p: &Pod) -> Result<String> {
+    ensure!(p.state == "stopped", "stop first");
+    let mut hash = blake3::Hasher::new_derive_key("pasiv pod contents v1");
+    let mut buf = vec![0; CHUNK];
+    hash.update(&serde_cbor::to_vec(&(p.indexed_links()?, p.vms.len()))?);
+    for vm in &p.vms {
+        let dir = directory(&File::open(root())?, vm.storage())?;
+        let files = sources(&dir, vm.checkpoint)?;
+        hash.update(&serde_cbor::to_vec(&(&vm.machine, files.len()))?);
+        for (path, file) in files {
+            hash.update(&serde_cbor::to_vec(&path)?);
+            hash.update(file_hash(&file, &mut buf)?.as_bytes());
+        }
+    }
+    Ok(hash.finalize().to_hex().to_string())
 }
 
 #[cfg(test)]
@@ -128,6 +178,28 @@ mod tests {
     use rustix::fs::{MemfdFlags, memfd_create};
     use serde_cbor::Value as Cbor;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn sparse_hash_is_independent_of_allocation() -> Result<()> {
+        let disk = File::from(memfd_create("disk", MemfdFlags::CLOEXEC)?);
+        let size = (1u64 << 40) + 7;
+        disk.set_len(size)?;
+        let mut buf = vec![0; CHUNK];
+        let empty = file_hash(&disk, &mut buf)?;
+        disk.write_all_at(&[0; 8192], 0)?;
+        assert_eq!(empty, file_hash(&disk, &mut buf)?);
+        disk.write_all_at(&[1], size - 1)?;
+        let last = file_hash(&disk, &mut buf)?;
+        assert_ne!(empty, last);
+        disk.write_all_at(&[0], size - 1)?;
+        disk.write_all_at(&[1], 6)?;
+        assert_ne!(last, file_hash(&disk, &mut buf)?);
+        disk.write_all_at(&[0], 6)?;
+        assert_eq!(empty, file_hash(&disk, &mut buf)?);
+        disk.set_len(size - 1)?;
+        assert_ne!(empty, file_hash(&disk, &mut buf)?);
+        Ok(())
+    }
 
     #[test]
     fn sparse_sequence() -> Result<()> {

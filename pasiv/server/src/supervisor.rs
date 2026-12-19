@@ -328,6 +328,25 @@ impl Pod {
         *self = next;
         Ok(index.map_or_else(|| self.resource(), |i| self.vms[i].resource()))
     }
+    fn replace(&mut self, from: &str, expected: &str) -> Result<Value> {
+        ensure!(from != self.id, "cannot replace a pod from itself");
+        ensure!(export::pod_hash(self)? == expected, "pod hash mismatch");
+        let mut c = db()?;
+        // Never wait on another supervisor while holding our own lock.
+        // Re-read after locking in case a replacement switched directories.
+        let source = load(&c, &self.namespace, from)?;
+        let dir = source.vms[0].dir();
+        let lock = File::open(&dir)?;
+        lock.try_lock_shared().context("source pod busy")?;
+        let source = load(&c, &self.namespace, from)?;
+        ensure!(source.vms[0].dir() == dir, "source pod changed");
+        ensure!(source.state == "stopped", "stop source first");
+        *self = replace_contents(&mut c, self, &source, |vm| {
+            capacity(vm)?;
+            serial(vm)
+        })?;
+        Ok(self.resource())
+    }
     fn handle(
         &mut self,
         r: PodRequest,
@@ -346,6 +365,15 @@ impl Pod {
             self.shutdown()?;
             return Ok(self.resource());
         }
+        // Another pod may be reading our stopped storage for a replacement.
+        // Starting a guest also goes through this lock before publishing starting.
+        let _guard = if self.state == "stopped" {
+            let dir = File::open(self.vms[0].dir())?;
+            dir.lock()?;
+            Some(dir)
+        } else {
+            None
+        };
         let op = match r.command {
             PodCommand::Control(op) => op,
             PodCommand::Add(spec) => return self.add_vm(spec),
@@ -390,6 +418,8 @@ impl Pod {
                     _ => self.stop()?,
                 }
             }
+            Hash { .. } => return Ok(json!({"hash":export::pod_hash(self)?})),
+            Replace { from, if_hash, .. } => return self.replace(&from, &if_hash),
             Copy { to_namespace, .. } => {
                 return self.capture(Some(to_namespace.unwrap_or_else(|| self.namespace.clone())));
             }
@@ -575,6 +605,12 @@ mod crash_tests {
         check_recovery("add")
     }
 
+    #[test]
+    #[ignore = "requires root and reflink-capable TMPDIR"]
+    fn atomic_replace() -> Result<()> {
+        check_recovery("replace")
+    }
+
     fn check_recovery(operation: &str) -> Result<()> {
         let path = env::temp_dir().join(format!("pasiv-{}", random(12)?));
         fs::create_dir(&path)?;
@@ -588,7 +624,9 @@ mod crash_tests {
         };
         let result = (|| -> Result<()> {
             ensure!(run("setup")?.success(), "setup failed");
-            let point = if operation == "copy" {
+            let point = if operation == "replace" {
+                "replace.staged"
+            } else if operation == "copy" {
                 "clone.created"
             } else {
                 "storage.ready"
@@ -621,6 +659,9 @@ mod crash_tests {
             }
         }
         let mut c = db()?;
+        if operation == "replace" {
+            return replacement_worker(&mut c, &phase);
+        }
         match phase.as_str() {
             "setup" => {
                 if operation != "create" {
@@ -672,6 +713,141 @@ mod crash_tests {
                 bail!("operation completed without crashing");
             }
         }
+        Ok(())
+    }
+    fn replacement_worker(c: &mut Connection, phase: &str) -> Result<()> {
+        use export::pod_hash;
+        if phase == "setup" {
+            let machine = Machine {
+                uplink: true,
+                interfaces: 2,
+                ..Default::default()
+            };
+            create_pod(c, "test", NewPod::Blank(machine))?;
+            let mut target = all_pods(c)?.remove(0);
+            target.update(Replacement::Pod {
+                generation: 1,
+                spec: PodSpec {
+                    frozen: true,
+                    links: vec![],
+                },
+            })?;
+            let copy = create_pod(c, "test", NewPod::Copy(&target))?;
+            let mut src = load(c, "test", copy["pod"].as_str().unwrap())?;
+            assert_eq!(pod_hash(&target)?, pod_hash(&src)?);
+            src.add_vm(Machine {
+                interfaces: 1,
+                ..Default::default()
+            })?;
+            src.update(Replacement::Pod {
+                generation: 1,
+                spec: PodSpec {
+                    frozen: false,
+                    links: vec![[(src.vms[0].id.clone(), 1), (src.vms[1].id.clone(), 0)]],
+                },
+            })?;
+            for v in &src.vms {
+                fs::write(v.dir().join("disk"), b"new data")?;
+                fs::write(v.dir().join("tpm-state"), b"tpm")?;
+                let cp = Slot::B.dir(v);
+                fs::create_dir_all(cp.join("state"))?;
+                fs::write(cp.join("disk"), b"saved")?;
+                fs::write(cp.join("state/config"), b"config")?;
+            }
+            return src.publish_checkpoint(Some(Slot::B));
+        }
+        let mut pods = all_pods(c)?;
+        let mut target = pods.remove(pods.iter().position(|p| p.spec.frozen).unwrap());
+        let src = pods.remove(0);
+        let before = pod_hash(&target)?;
+        let after = pod_hash(&src)?;
+        assert_ne!(before, after);
+        let original = target.vms[0].clone();
+        if phase == "operate" {
+            target.replace(&src.id, &before)?;
+            bail!("expected crash");
+        }
+        recover_provisioning(c, Some(&target.id))?;
+        assert_eq!(target.vms.len(), 1);
+        assert!(target.replace(&src.id, &after).is_err());
+        assert_eq!(before, pod_hash(&target)?);
+        let guard = File::open(src.vms[0].dir())?;
+        guard.lock()?;
+        assert!(target.replace(&src.id, &before).is_err());
+        drop(guard);
+        let request = PodRequest {
+            namespace: target.namespace.clone(),
+            pod: target.id.clone(),
+            command: PodCommand::Control(SupervisorOp::Replace {
+                pod: target.id.clone(),
+                from: src.id.clone(),
+                if_hash: before.clone(),
+            }),
+        };
+        let response = target.handle(request, |_| unreachable!())?;
+        assert_eq!(response, target.resource());
+        assert!(target.vms.iter().all(|v| v.checkpoint == Some(Slot::A)));
+        assert_eq!(target.vms[0].id, original.id);
+        assert_eq!(
+            target.vms[0].lease.unwrap().guest,
+            original.lease.unwrap().guest
+        );
+        assert!(target.spec.frozen);
+        assert_eq!(after, pod_hash(&load(c, "test", &target.id)?)?);
+        assert_eq!(after, pod_hash(&src)?);
+        assert!(!original.dir().exists());
+        assert!(target.replace(&src.id, &before).is_err());
+        let mut edited = src.clone();
+        edited.spec.links.clear();
+        assert_ne!(after, pod_hash(&edited)?);
+        edited = src.clone();
+        edited.vms[1].machine.tty = true;
+        assert_ne!(after, pod_hash(&edited)?);
+        for name in [
+            "disk",
+            "tpm-state",
+            "checkpoint-b/disk",
+            "checkpoint-b/state/config",
+        ] {
+            let path = src.vms[0].dir().join(name);
+            let original = fs::read(&path)?;
+            fs::write(&path, b"edited")?;
+            assert_ne!(after, pod_hash(&src)?, "{name}");
+            assert_eq!(after, pod_hash(&target)?);
+            fs::write(path, original)?;
+        }
+        assert_eq!(after, pod_hash(&target)?);
+        let small = create_pod(c, "test", NewPod::Blank(Machine::default()))?;
+        let from = small["pod"].as_str().unwrap();
+        let owned = mutate_metadata(
+            c,
+            "test",
+            MetadataOp::Create(MetadataSpec {
+                owner: Owner::Vm(target.vms[1].id.clone()),
+                extension: "test".into(),
+                name: None,
+                data: Value::Null,
+            }),
+        )?;
+        assert!(target.replace(from, &after).is_err());
+        assert_eq!(after, pod_hash(&load(c, "test", &target.id)?)?);
+        mutate_metadata(
+            c,
+            "test",
+            MetadataOp::Delete {
+                metadata: owned["metadata"].as_str().unwrap().into(),
+            },
+        )?;
+        target.replace(from, &after)?;
+        assert_eq!(target.vms.len(), 1);
+        assert!(target.vms[0].lease.is_none());
+        assert_eq!(
+            fs::read_dir(root())?
+                .flatten()
+                .filter(|e| e.path().is_dir())
+                .count(),
+            4
+        );
         Ok(())
     }
 }
