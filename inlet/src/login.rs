@@ -5,7 +5,7 @@ use axum::{
     Json,
     extract::{Query, State},
     http::{HeaderMap, header},
-    response::{Html, IntoResponse, Redirect, Response},
+    response::{IntoResponse, Redirect, Response},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -32,27 +32,6 @@ pub async fn identity(State(app): State<App>, headers: HeaderMap) -> Http<Respon
     }
 }
 
-// Require an intentional same-origin click before redirecting, even when the
-// provider already has an SSO session. Link previews cannot consume the login.
-pub async fn confirm(Query(_): Query<Link>) -> impl IntoResponse {
-    (
-        [
-            (
-                header::CONTENT_SECURITY_POLICY,
-                "default-src 'none'; frame-ancestors 'none'; base-uri 'none'",
-            ),
-            (header::REFERRER_POLICY, "same-origin"),
-        ],
-        Html(
-            r#"<!doctype html><meta name="viewport" content="width=device-width">
-<title>Authorize Inlet CLI</title><h1>Authorize Inlet CLI</h1>
-<p>Continue only if you started this sign-in in your own terminal.
-If someone sent you this link, close this page. Signing in gives their CLI access to your account.</p>
-<form method="post"><button>Continue to sign in</button></form>"#,
-        ),
-    )
-}
-
 #[derive(Deserialize)]
 pub struct Link {
     request: String,
@@ -77,8 +56,17 @@ pub async fn authorize(
     Query(link): Query<Link>,
 ) -> Http<Response> {
     let origin = &app.config.public_url;
+    // Terminal launches are direct navigations. Reject browser requests
+    // initiated by other sites and prefetches before consuming the link.
     if !link.request.starts_with("login_")
-        || headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) != Some(origin.as_str())
+        || headers
+            .get("sec-fetch-site")
+            .is_some_and(|site| site != "none" && site != "same-origin")
+        || headers
+            .get("sec-fetch-mode")
+            .is_some_and(|mode| mode != "navigate")
+        || headers.contains_key("sec-purpose")
+        || headers.contains_key("purpose")
     {
         return Err(Status::FORBIDDEN);
     }

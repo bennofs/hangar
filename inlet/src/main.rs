@@ -387,7 +387,10 @@ fn router(app: App) -> Router {
             "/session",
             post(login::begin).get(login::identity).delete(logout),
         )
-        .route("/login", get(login::confirm).post(login::authorize))
+        .route(
+            "/login",
+            get(login::authorize).head(|| async { Status::METHOD_NOT_ALLOWED }),
+        )
         .route("/callback", get(login::callback))
         .route("/refresh", post(refresh))
         .route(

@@ -384,12 +384,26 @@ async fn delegation() -> Result<()> {
     assert!(app.authenticate(token_value).await.is_err());
     let link = pair["login_url"].as_str().unwrap();
     assert!(!link.contains(token_value));
-    assert!(app.client.get(link).send().await?.status().is_success());
-    let authorize = || app.client.post(link).header(header::ORIGIN, &url).send();
     assert_eq!(
-        app.client.post(link).send().await?.status(),
-        Status::FORBIDDEN
+        app.client.head(link).send().await?.status(),
+        Status::METHOD_NOT_ALLOWED
     );
+    for (name, value) in [
+        ("sec-fetch-site", "cross-site"),
+        ("sec-fetch-mode", "no-cors"),
+        ("sec-purpose", "prefetch"),
+    ] {
+        assert_eq!(
+            app.client
+                .get(link)
+                .header(name, value)
+                .send()
+                .await?
+                .status(),
+            Status::FORBIDDEN
+        );
+    }
+    let authorize = || app.client.get(link).send();
     let redirect = authorize().await?;
     assert_eq!(redirect.status(), Status::SEE_OTHER);
     assert_eq!(authorize().await?.status(), Status::GONE);

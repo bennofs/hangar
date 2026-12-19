@@ -79,6 +79,14 @@ Register `http://inlet.lan:8080/callback` with a provider that accepts HTTP
 redirects. If the provider also runs over HTTP, set `oidc.issuer` to its
 exact HTTP issuer URL.
 
+If the provider rejects an insecure redirect for a public client, terminate
+TLS at the proxy, use the HTTPS origin for `public_url` and `INLET_URL`, and
+register the matching HTTPS callback. An internal DNS name does not qualify
+for a localhost exception. If the provider allows HTTP for confidential
+clients on an isolated network, register Inlet as confidential with
+`client_secret_basic` and set `oidc.client_secret` to the issued secret.
+Setting a secret in Inlet alone cannot change the provider's registration.
+
 Plain HTTP exposes credentials and session traffic to anyone who can
 observe the connection. Use it only on a trusted, isolated network. For
 other deployments, put Inlet behind HTTPS and forward HTTP/1.1 Upgrade
@@ -115,8 +123,10 @@ pair privately. A typical response looks like this.
 
 Open `login_url` in the user's browser or print it for the user to open on
 another device. Treat the link as private. It contains neither bearer token.
-Only approve links from your own terminal. The confirmation page redirects
-to the configured provider, which redirects the browser back to Inlet.
+Only open links from your own terminal. Opening the link immediately redirects
+to the configured provider. If you are already signed in, the provider may
+authorize the originating CLI without any further interaction. The link is
+single-use, so if a link scanner opens it first, start a new login.
 The browser must accept cookies. Inlet checks the state and browser cookie,
 exchanges the code using PKCE, validates the ID token signature, issuer,
 audience, nonce and lifetime, and checks that UserInfo identifies the same
