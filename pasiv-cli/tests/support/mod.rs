@@ -139,6 +139,25 @@ pub(super) fn export_data(socket: &TcpStream, offset: u64, bytes: Vec<u8>) {
     serde_cbor::to_writer(socket, &item).unwrap();
 }
 
+pub(super) fn frame_bytes(tag: &str, bytes: impl Into<Vec<u8>>) -> serde_cbor::Value {
+    use serde_cbor::Value as Cbor;
+    let mut map = std::collections::BTreeMap::new();
+    map.insert(Cbor::Text(tag.into()), Cbor::Bytes(bytes.into()));
+    Cbor::Map(map)
+}
+
+pub(super) fn frame_data(socket: &TcpStream, bytes: impl Into<Vec<u8>>) {
+    serde_cbor::to_writer(socket, &frame_bytes("Data", bytes)).unwrap();
+}
+
+pub(super) fn frame_error(socket: &TcpStream, bytes: impl Into<Vec<u8>>) {
+    serde_cbor::to_writer(socket, &frame_bytes("Error", bytes)).unwrap();
+}
+
+pub(super) fn recv_frame(socket: &TcpStream) -> serde_cbor::Value {
+    serde::Deserialize::deserialize(&mut serde_cbor::Deserializer::from_reader(socket)).unwrap()
+}
+
 // Inlet handles login and upgrades each operation to a Pasiv stream.
 pub(super) fn upgrade(mut socket: TcpStream, headers: &str) -> TcpStream {
     assert!(headers.contains("upgrade: inlet/1\r\n"));

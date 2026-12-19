@@ -127,12 +127,11 @@ fn pipe_input_and_output_through_exec() {
             json!({"version":1,"op":"exec","vm":"main","args":["cat"],"tty":false,"main":false})
         );
         child.stdin.take().unwrap().write_all(b"hello").unwrap();
-        let mut frames = serde_cbor::Deserializer::from_reader(&s);
-        let input: Value = serde::Deserialize::deserialize(&mut frames).unwrap();
-        assert_eq!(input, json!({"Data":b"hello".as_slice()}));
-        reply(&s, input);
-        let eof: Value = serde::Deserialize::deserialize(&mut frames).unwrap();
-        assert_eq!(eof, "Eof");
+        let input = recv_frame(&s);
+        assert_eq!(input, frame_bytes("Data", b"hello"));
+        frame_data(&s, b"hello");
+        let eof = recv_frame(&s);
+        assert_eq!(eof, serde_cbor::Value::Text("Eof".into()));
         reply(&s, json!({"Exit":0}));
     });
     assert!(output.status.success(), "{:?}", output.stderr);
@@ -199,7 +198,7 @@ fn custom_run_uses_one_time_boot_and_attached_main_exec() {
                 json!({"version":1,"op":"exec","vm":"main","main":true,"args":["sh","-c","echo hello; exit 23"],"tty":false})
             );
             reply(&exec, json!({"Attached":false}));
-            reply(&exec, json!({"Data":b"hello\n".as_slice()}));
+            frame_data(&exec, b"hello\n");
             reply(&exec, json!({"Exit":23}));
             let watch = accept(l);
             assert_eq!(
@@ -394,6 +393,8 @@ fn remove_sidecar_updates_member_names() {
 
 #[test]
 fn import_boots_tools_and_runs_helper_as_secondary_process() {
+    let hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let digest = format!("sha256:{hex}");
     let output = run(
         &["import", "image", "https://example.test/disk", "--raw"],
         |l| {
@@ -415,22 +416,21 @@ fn import_boots_tools_and_runs_helper_as_secondary_process() {
             );
             reply(&s, pod.clone());
             let s = accept(l);
-            assert_eq!(
-                request(&s),
-                json!({"version":1,"op":"exec","vm":"v","main":false,"args":["/bin/pasiv-import","https"]})
-            );
-            let mut input = serde_cbor::Deserializer::from_reader(&s);
-            let data: Value = serde::Deserialize::deserialize(&mut input).unwrap();
-            assert_eq!(
-                data,
-                json!({"Data":b"https://example.test/disk".as_slice()})
-            );
-            let eof: Value = serde::Deserialize::deserialize(&mut input).unwrap();
-            assert_eq!(eof, "Eof");
-            reply(
-                &s,
-                json!({"Data":br#"{"size":512,"digest":"sha256:test"}"#.as_slice()}),
-            );
+            let req = request(&s);
+            assert_eq!(req["op"], "exec");
+            assert_eq!(req["vm"], "v");
+            assert_eq!(req["main"], false);
+            let args = req["args"].as_array().unwrap();
+            assert_eq!(args[0], "sh");
+            assert_eq!(args[1], "-c");
+            assert!(args[2].as_str().unwrap().contains("curl"));
+            assert!(args[2].as_str().unwrap().contains("conv=sparse,fsync"));
+            let data = recv_frame(&s);
+            assert_eq!(data, frame_bytes("Data", b"https://example.test/disk"));
+            let eof = recv_frame(&s);
+            assert_eq!(eof, serde_cbor::Value::Text("Eof".into()));
+            frame_error(&s, b"downloading\n");
+            frame_data(&s, format!("512 {hex}\n"));
             reply(&s, json!({"Exit":0}));
             let s = accept(l);
             assert_eq!(request(&s)["op"], "stop");
@@ -446,7 +446,7 @@ fn import_boots_tools_and_runs_helper_as_secondary_process() {
             reply(&s, pod);
             record(
                 l,
-                json!({"details":{"digest":"sha256:test","size":512,"fs":null,"command":null}}),
+                json!({"details":{"digest":digest,"size":512,"fs":null,"command":null}}),
             );
             let s = accept(l);
             assert_eq!(request(&s)["spec"]["name"], "name/image");
@@ -454,6 +454,236 @@ fn import_boots_tools_and_runs_helper_as_secondary_process() {
         },
     );
     assert!(output.status.success(), "{:?}", output.stderr);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("downloading"));
+}
+
+#[test]
+fn import_oci_archive_verifies_blobs_and_unpacks_defaults() {
+    use sha2::{Digest, Sha256};
+
+    let dir = tempfile::tempdir().unwrap();
+    let archive = dir.path().join("image.tar");
+    std::fs::write(&archive, b"fake-oci-archive").unwrap();
+
+    let layer_bytes = b"layer-content";
+    let layer_hex = format!("{:x}", Sha256::digest(layer_bytes));
+    let config_bytes = serde_json::to_vec(&json!({
+        "config": {
+            "Entrypoint": ["/bin/app"],
+            "Cmd": ["--flag"],
+            "Env": ["FOO=bar"],
+            "WorkingDir": "/app",
+            "User": "1000"
+        }
+    }))
+    .unwrap();
+    let config_hex = format!("{:x}", Sha256::digest(&config_bytes));
+    let manifest_bytes = serde_json::to_vec(&json!({
+        "config": {"digest": format!("sha256:{config_hex}"), "size": config_bytes.len()},
+        "layers": [{"digest": format!("sha256:{layer_hex}"), "size": layer_bytes.len()}]
+    }))
+    .unwrap();
+    let manifest_hex = format!("{:x}", Sha256::digest(&manifest_bytes));
+    let manifest_digest = format!("sha256:{manifest_hex}");
+    let nested_index_bytes = serde_json::to_vec(&json!({
+        "manifests": [{"digest": manifest_digest, "size": manifest_bytes.len()}]
+    }))
+    .unwrap();
+    let nested_index_hex = format!("{:x}", Sha256::digest(&nested_index_bytes));
+    let index_bytes = serde_json::to_vec(&json!({
+        "manifests": [{
+            "mediaType": "application/vnd.oci.image.index.v1+json",
+            "digest": format!("sha256:{nested_index_hex}"),
+            "size": nested_index_bytes.len()
+        }]
+    }))
+    .unwrap();
+
+    let output = run(
+        &[
+            "import",
+            "ociimg",
+            archive.to_str().unwrap(),
+            "--fs",
+            "xfs",
+            "--digest",
+            &manifest_digest,
+        ],
+        |l| {
+            state(l);
+            let s = accept(l);
+            assert_eq!(
+                request(&s),
+                json!({"version":1,"op":"create","kind":"vm","spec":{"uplink":false}})
+            );
+            reply(&s, json!({"pod":"new","vm":"v"}));
+            let s = accept(l);
+            let pod = json!({"pod":"new","generation":1,"spec":{"links":[],"frozen":false},"vms":[{"vm":"v","generation":1}]});
+            reply(&s, pod.clone());
+            let s = accept(l);
+            assert_eq!(
+                request(&s),
+                json!({"version":1,"op":"start","pod":"new","initrd":true})
+            );
+            reply(&s, pod.clone());
+
+            // 1. prepare
+            let s = accept(l);
+            let req = request(&s);
+            let args = req["args"].as_array().unwrap();
+            assert_eq!(args[0], "sh");
+            assert_eq!(args[1], "-c");
+            assert!(args[2].as_str().unwrap().contains("skopeo"));
+            assert_eq!(args[3], "sh");
+            assert_eq!(args[4], "xfs");
+            assert_eq!(args[5], "");
+            assert_eq!(recv_frame(&s), frame_bytes("Data", b"fake-oci-archive"));
+            assert_eq!(recv_frame(&s), serde_cbor::Value::Text("Eof".into()));
+            frame_data(&s, index_bytes.clone());
+            reply(&s, json!({"Exit":0}));
+
+            // 2. nested index blob
+            let s = accept(l);
+            assert_eq!(
+                request(&s)["args"],
+                json!(["cat", format!("/mnt/.pasiv-build/oci/blobs/sha256/{nested_index_hex}")])
+            );
+            assert_eq!(recv_frame(&s), serde_cbor::Value::Text("Eof".into()));
+            frame_data(&s, nested_index_bytes.clone());
+            reply(&s, json!({"Exit":0}));
+
+            // 3. manifest blob
+            let s = accept(l);
+            assert_eq!(
+                request(&s)["args"],
+                json!(["cat", format!("/mnt/.pasiv-build/oci/blobs/sha256/{manifest_hex}")])
+            );
+            assert_eq!(recv_frame(&s), serde_cbor::Value::Text("Eof".into()));
+            frame_data(&s, manifest_bytes.clone());
+            reply(&s, json!({"Exit":0}));
+
+            // 4. config blob
+            let s = accept(l);
+            assert_eq!(
+                request(&s)["args"],
+                json!(["cat", format!("/mnt/.pasiv-build/oci/blobs/sha256/{config_hex}")])
+            );
+            assert_eq!(recv_frame(&s), serde_cbor::Value::Text("Eof".into()));
+            frame_data(&s, config_bytes.clone());
+            reply(&s, json!({"Exit":0}));
+
+            // 5. verify layers
+            let s = accept(l);
+            let req = request(&s);
+            assert!(req["args"][2].as_str().unwrap().contains("sha256sum -c -"));
+            assert!(req["args"][2].as_str().unwrap().contains("stat -c %s"));
+            assert_eq!(
+                recv_frame(&s),
+                frame_bytes("Data", format!("{} {layer_hex}\n", layer_bytes.len()))
+            );
+            assert_eq!(recv_frame(&s), serde_cbor::Value::Text("Eof".into()));
+            reply(&s, json!({"Exit":0}));
+
+            // 6. unpack
+            let s = accept(l);
+            let req = request(&s);
+            assert!(req["args"][2].as_str().unwrap().contains("umoci raw unpack"));
+            let defaults_frame = recv_frame(&s);
+            let serde_cbor::Value::Map(map) = defaults_frame else {
+                panic!("expected Data frame")
+            };
+            let serde_cbor::Value::Bytes(defaults_raw) =
+                map.get(&serde_cbor::Value::Text("Data".into())).unwrap()
+            else {
+                panic!("expected byte string")
+            };
+            let defaults: Value = serde_json::from_slice(defaults_raw).unwrap();
+            assert_eq!(defaults["args"], json!(["/bin/app", "--flag"]));
+            assert_eq!(
+                defaults["env"],
+                json!([
+                    "FOO=bar",
+                    "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+                ])
+            );
+            assert_eq!(defaults["dir"], "/app");
+            assert_eq!(defaults["user"], "1000");
+            assert_eq!(recv_frame(&s), serde_cbor::Value::Text("Eof".into()));
+            reply(&s, json!({"Exit":0}));
+
+            let s = accept(l);
+            assert_eq!(request(&s)["op"], "stop");
+            reply(&s, pod.clone());
+            let s = accept(l);
+            assert_eq!(request(&s)["spec"]["frozen"], true);
+            reply(&s, pod);
+            record(
+                l,
+                json!({"details":{"digest":manifest_digest,"size":null,"fs":"xfs","command":["/bin/app","--flag"]}}),
+            );
+            let s = accept(l);
+            assert_eq!(request(&s)["spec"]["name"], "name/ociimg");
+            reply(&s, json!({}));
+        },
+    );
+    assert!(output.status.success(), "{:?}", String::from_utf8_lossy(&output.stderr));
+}
+
+#[test]
+fn import_rejects_bad_digest_before_creating_vm() {
+    let output = run(
+        &[
+            "import",
+            "bad",
+            "https://example.test/disk",
+            "--raw",
+            "--digest",
+            "not-a-digest",
+        ],
+        state,
+    );
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Invalid SHA-256 digest"));
+
+    let dir = tempfile::tempdir().unwrap();
+    let raw = dir.path().join("disk.raw");
+    std::fs::write(&raw, vec![0u8; 512]).unwrap();
+    let wrong = "sha256:0000000000000000000000000000000000000000000000000000000000000000";
+    let output = run(
+        &[
+            "import",
+            "badraw",
+            raw.to_str().unwrap(),
+            "--raw",
+            "--digest",
+            wrong,
+        ],
+        state,
+    );
+    assert!(!output.status.success());
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert!(err.contains(wrong), "{err}");
+    assert!(
+        err.contains("076a27c79e5ace2a3d47f9dd2e83e4ff6ea8872b3c2218f66c92b89b55f36560"),
+        "{err}"
+    );
+}
+
+#[test]
+fn serial_reads_cbor_byte_strings() {
+    let output = run(&["serial", "builder"], |l| {
+        state(l);
+        let s = accept(l);
+        assert_eq!(request(&s), json!({"version":1,"op":"serial","vm":"main"}));
+        let mut map = std::collections::BTreeMap::new();
+        map.insert(
+            serde_cbor::Value::Text("data".into()),
+            serde_cbor::Value::Bytes(vec![b'o', b'k', 0xff, b'\n']),
+        );
+        serde_cbor::to_writer(&s, &serde_cbor::Value::Map(map)).unwrap();
+    });
+    assert!(output.status.success(), "{:?}", output.stderr);
+    assert_eq!(output.stdout, vec![b'o', b'k', 0xff, b'\n']);
 }
 
 #[test]
@@ -700,7 +930,7 @@ fn reconnects_to_the_same_member_after_a_partial_frame_and_temporary_outage() {
     let output = run_with_input(&["attach", "builder/cache"], Stdio::piped(), |l, child| {
         state(l);
         let mut first = attachment(l);
-        reply(&first, json!({"Data":[65]}));
+        frame_data(&first, [65]);
         first.write_all(&[0xa1, 0x64, b'D']).unwrap();
         drop(first);
         respond(
@@ -711,7 +941,7 @@ fn reconnects_to_the_same_member_after_a_partial_frame_and_temporary_outage() {
             "",
         );
         let second = attachment(l);
-        reply(&second, json!({"Data":[66]}));
+        frame_data(&second, [66]);
         let mut seen = [0; 2];
         child
             .stdout
@@ -721,10 +951,8 @@ fn reconnects_to_the_same_member_after_a_partial_frame_and_temporary_outage() {
             .unwrap();
         assert_eq!(&seen, b"AB");
         child.stdin.as_mut().unwrap().write_all(b"ls\n").unwrap();
-        let data: Value =
-            serde::Deserialize::deserialize(&mut serde_cbor::Deserializer::from_reader(&second))
-                .unwrap();
-        assert_eq!(data, json!({"Data":[108,115,10]}));
+        let data = recv_frame(&second);
+        assert_eq!(data, frame_bytes("Data", [108, 115, 10]));
         reply(&second, json!({"ShellExit":23}));
     });
     let err = String::from_utf8_lossy(&output.stderr);

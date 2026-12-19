@@ -179,8 +179,8 @@ struct Run {
 
 #[derive(Serialize, Deserialize)]
 enum Frame {
-    Data(Vec<u8>),
-    Error(Vec<u8>),
+    Data(#[serde(with = "serde_bytes")] Vec<u8>),
+    Error(#[serde(with = "serde_bytes")] Vec<u8>),
     Eof,
     Attached(bool),
     Detach,
@@ -455,11 +455,13 @@ fn run() -> Result<()> {
         Op::Metrics { pod: Some(ref pod) } | Op::Serial { ref pod } => {
             let req = json!({"vm":c.find_vm(pod)?.1["vm"]});
             if matches!(op, Op::Serial { .. }) {
-                let data = api.call("serial", req)?;
-                io::stdout().write_all(
-                    &serde_json::from_value::<Vec<u8>>(data["data"].clone())
-                        .context("Could not read the serial log from Pasiv")?,
-                )?;
+                #[derive(Deserialize)]
+                struct Serial {
+                    #[serde(with = "serde_bytes")]
+                    data: Vec<u8>,
+                }
+                let serial: Serial = recv(&mut BufReader::new(api.open("serial", req)?))?;
+                io::stdout().write_all(&serial.data)?;
                 Ok(())
             } else {
                 print_json(api.call("metrics", req)?)
