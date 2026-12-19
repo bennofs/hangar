@@ -99,19 +99,72 @@ async fn pasiv(
     }
 }
 
+#[derive(serde::Serialize)]
+struct LogRecord<'a> {
+    timestamp: u64,
+    #[serde(with = "serde_bytes")]
+    weir_id: &'a [u8; 32],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sub: Option<&'a str>,
+    record: &'a inlet_weir::Value,
+}
+
 #[derive(Clone)]
 struct Operation {
+    // Always the caller's token hash, even when running an upstream.
+    weir_id: [u8; 32],
     app: crate::App,
     // Shared across the entire delegation tree, including sequential calls.
     remaining: Arc<AtomicUsize>,
 }
 
 impl Operation {
-    fn new(app: crate::App) -> Self {
+    fn new(app: crate::App, weir_id: [u8; 32]) -> Self {
         Self {
+            weir_id,
             app,
             remaining: Arc::new(AtomicUsize::new(128)),
         }
+    }
+
+    // A single call can finish on the first Respond. Commit the entire log
+    // batch before exposing any response or starting any upstream work.
+    async fn commit_logs(&self, node: &Instance, actions: Vec<Action>) -> Result<Vec<Action>> {
+        let weir_id = self.weir_id;
+        let user = node.env.user.clone();
+        let state_id = node.env.shared.id;
+        let (actions, user, compressed) = tokio::task::spawn_blocking(move || {
+            let timestamp = crate::store::now_ms();
+            let mut bytes = Vec::new();
+            for action in &actions {
+                match action {
+                    Action::End | Action::Deny { .. } => break,
+                    Action::Log(record) => {
+                        serde_cbor::to_writer(
+                            &mut bytes,
+                            &LogRecord {
+                                timestamp,
+                                weir_id: &weir_id,
+                                sub: user.as_ref().map(|u| u.sub.as_str()),
+                                record,
+                            },
+                        )?;
+                        ensure!(
+                            bytes.len() <= 2 * inlet_weir::MAX_ACTIONS,
+                            "log batch too large"
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            anyhow::Ok((actions, user, zstd::bulk::compress(&bytes, 3)?))
+        })
+        .await??;
+        self.app
+            .database(move |store| store.append_logs(state_id, user.as_deref(), compressed))
+            .await
+            .map_err(|_| anyhow::anyhow!("log write failed"))?;
+        Ok(actions)
     }
 
     fn open(
@@ -202,8 +255,20 @@ impl Operation {
                     .ensure_current(&node)
                     .await
                     .map_err(|_| anyhow::anyhow!("identity unavailable"))?;
-                for action in connection.invoke(&node.env, event).await? {
+                let mut actions = connection.invoke(&node.env, event).await?;
+                if actions
+                    .iter()
+                    .take_while(|a| !matches!(a, Action::End | Action::Deny { .. }))
+                    .any(|a| matches!(a, Action::Log(_)))
+                {
+                    actions = match self.commit_logs(&node, actions).await {
+                        Ok(actions) => actions,
+                        Err(_) => return denial(500, "log write failed".into()),
+                    };
+                }
+                for action in actions {
                     match action {
+                        Action::Log(_) => continue,
                         Action::Update(value) => {
                             ensure!(updated.is_none(), "multiple updates in one invocation");
                             let expected = connection.expected_revision.unwrap();
@@ -252,13 +317,18 @@ impl Operation {
     }
 }
 
-pub async fn single(app: crate::App, node: Arc<Instance>, bytes: Vec<u8>) -> Result<Response> {
+pub async fn single(
+    app: crate::App,
+    node: Arc<Instance>,
+    weir_id: [u8; 32],
+    bytes: Vec<u8>,
+) -> Result<Response> {
     check(&bytes)?;
     let (tx, requests) = mpsc::channel(1);
     tx.send(bytes).await?;
     drop(tx);
     let (replies, mut rx) = mpsc::channel(1);
-    let run = Operation::new(app).run(node, requests, replies, 0);
+    let run = Operation::new(app, weir_id).run(node, requests, replies, 0);
     tokio::select! {
         // A weir may emit data and terminate in the same invocation.
         result = run => {
@@ -273,6 +343,7 @@ pub async fn tunnel(
     client: impl AsyncRead + AsyncWrite + Unpin,
     app: crate::App,
     node: Arc<Instance>,
+    weir_id: [u8; 32],
 ) -> Result<()> {
     let (mut reader, mut writer) = tokio::io::split(client);
     let (tx, requests) = mpsc::channel(8);
@@ -294,7 +365,7 @@ pub async fn tunnel(
         }
         anyhow::Ok(())
     };
-    let run = Operation::new(app).run(node, requests, replies, 0);
+    let run = Operation::new(app, weir_id).run(node, requests, replies, 0);
     let drive = async {
         tokio::pin!(run);
         tokio::select! {

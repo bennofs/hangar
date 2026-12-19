@@ -45,3 +45,7 @@ crate-type = ["cdylib"]
 [[example]]
 name = "state"
 crate-type = ["cdylib"]
+
+[[example]]
+name = "log"
+crate-type = ["cdylib"]

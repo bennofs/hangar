@@ -71,3 +71,24 @@ CREATE TABLE IF NOT EXISTS weir_state (
 );
 INSERT INTO weir_state(weir) SELECT id FROM weirs
     WHERE NOT EXISTS (SELECT 1 FROM weir_state WHERE weir=weirs.id);
+-- Use the non-reusable weir_state ID. Revoking a grant must not let
+-- its bearer erase the creator's logs.
+CREATE TABLE IF NOT EXISTS log_readers (
+    token_hash BLOB PRIMARY KEY,
+    state_id INTEGER UNIQUE NOT NULL
+);
+CREATE TABLE IF NOT EXISTS weir_logs (
+    state_id INTEGER NOT NULL,
+    sequence INTEGER NOT NULL,
+    compressed BLOB NOT NULL,
+    PRIMARY KEY(state_id,sequence)
+) WITHOUT ROWID;
+-- Shared roots can serve many users. Attribute each batch independently.
+CREATE TABLE IF NOT EXISTS subject_logs (
+    sub TEXT NOT NULL REFERENCES subjects,
+    position INTEGER NOT NULL,
+    state_id INTEGER NOT NULL,
+    sequence INTEGER NOT NULL,
+    PRIMARY KEY(sub,position),
+    FOREIGN KEY(state_id,sequence) REFERENCES weir_logs ON DELETE CASCADE
+) WITHOUT ROWID;

@@ -1992,8 +1992,13 @@ async fn state_conflicts_across_session_awaits() -> Result<()> {
     let node = app.authenticate(&grant).await.unwrap().instance;
     let (mut a, left) = tokio::io::duplex(1024);
     let (mut b, right) = tokio::io::duplex(1024);
-    let first = tokio::spawn(transport::tunnel(left, app.clone(), node.clone()));
-    let second = tokio::spawn(transport::tunnel(right, app.clone(), node));
+    let first = tokio::spawn(transport::tunnel(
+        left,
+        app.clone(),
+        node.clone(),
+        digest(&grant),
+    ));
+    let second = tokio::spawn(transport::tunnel(right, app.clone(), node, digest(&grant)));
     exchange(&mut a, Null, (0, None, 0, Null)).await?;
     exchange(&mut b, Integer(1), (0, Some(Success), 1, Integer(1))).await?;
     exchange(&mut b, Integer(2), (1, Some(Success), 2, Integer(2))).await?;
@@ -2006,7 +2011,7 @@ async fn state_conflicts_across_session_awaits() -> Result<()> {
     let app = Server::open(config).await?;
     for (token, revision, state) in [(grant, 3u64, Integer(4)), (other, 0, Null)] {
         let node = app.authenticate(&token).await.unwrap().instance;
-        let response = transport::single(app.clone(), node, vec![0xf6]).await?;
+        let response = transport::single(app.clone(), node, digest(&token), vec![0xf6]).await?;
         assert_eq!(
             response,
             UpstreamResponse::Data(serde_cbor::to_vec(&(
@@ -2018,4 +2023,226 @@ async fn state_conflicts_across_session_awaits() -> Result<()> {
         );
     }
     Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires KVM and release wasm examples"]
+async fn private_weir_logs() -> Result<()> {
+    use inlet_weir::Value::Null;
+    let (mut config, _, _dir) = fixture().await?;
+    let spec = config.weirs.get_mut("pasiv").unwrap();
+    fs::write(&spec.weir, example("log")?)?;
+    spec.log_token_sha256 =
+        Some(base64::engine::general_purpose::STANDARD.encode(digest("log_root")));
+    config.static_tokens.insert(
+        "reader".into(),
+        StaticToken {
+            token_sha256: base64::engine::general_purpose::STANDARD.encode(digest("static_reader")),
+            weirs: ["pasiv".into()].into(),
+        },
+    );
+    let app = Server::open(config.clone()).await?;
+    let pair = Pair::new(&config);
+    let (sub, credentials) = app
+        .provider
+        .as_ref()
+        .unwrap()
+        .login(
+            &app.client,
+            "https://inlet.test/callback",
+            "test-code",
+            &secret(""),
+            60,
+        )
+        .await
+        .unwrap();
+    {
+        let mut store = app.store.lock().await;
+        let access = pending(&mut store, &pair)?;
+        let user = store.user(sub);
+        assert!(store.login(&user, credentials, access)?);
+    }
+    let root = scoped(&app, &pair.access_token, "pasiv").await?;
+    let static_root = scoped(&app, "static_reader", "pasiv").await?;
+    let url = start(TcpListener::bind("127.0.0.1:0").await?, router(app.clone())).await;
+    let registration = RegisterWeir {
+        wasm: example("log")?,
+        upstreams: pasiv_upstream(&root),
+        session_size: 65536,
+        configuration: Null,
+        secrets: Null,
+        ttl_seconds: None,
+    };
+    let issued = app
+        .client
+        .post(format!("{url}/weirs"))
+        .body(serde_cbor::to_vec(&registration)?)
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<Value>()
+        .await?;
+    let grant = issued["token"].as_str().unwrap();
+    let reader = issued["log_token"].as_str().unwrap();
+    let leaf = issue(&app, "proxy", pasiv_upstream(grant), Null, Null, 65536).await?;
+    let read = |token: &str, after: u64| {
+        app.client
+            .get(format!("{url}/weirs/logs?after={after}"))
+            .bearer_auth(token)
+            .send()
+    };
+    let record = json!({"sub":"forged", "items":[1,true]});
+    let body = serde_cbor::to_vec(&record)?;
+    let invoke = |token: &str| {
+        app.client
+            .post(format!("{url}/call"))
+            .bearer_auth(token)
+            .body(body.clone())
+            .send()
+    };
+    let before = store::now_ms();
+    assert_eq!(
+        invoke(&leaf).await?.error_for_status()?.bytes().await?,
+        body
+    );
+    for token in [
+        &root[..],
+        grant,
+        &leaf,
+        "log_invalid",
+        &static_root,
+        "static_reader",
+    ] {
+        assert_eq!(read(token, 0).await?.status(), Status::UNAUTHORIZED);
+    }
+    assert_eq!(invoke(reader).await?.status(), Status::UNAUTHORIZED);
+    assert_eq!(read("log_root", 0).await?.status(), Status::NO_CONTENT);
+    assert_eq!(
+        invoke(&static_root)
+            .await?
+            .error_for_status()?
+            .bytes()
+            .await?,
+        body
+    );
+    for (token, caller, expected_sub) in [
+        (reader, &leaf, Some("alice")),
+        ("log_root", &static_root, None),
+    ] {
+        let response = read(token, 0).await?.error_for_status()?;
+        assert_eq!(response.headers()["content-encoding"], "zstd");
+        assert_eq!(response.headers()["inlet-log-sequence"], "1");
+        let bytes = zstd::decode_all(&response.bytes().await?[..])?;
+        let entry: BTreeMap<String, inlet_weir::Value> = serde_cbor::from_slice(&bytes)?;
+        assert_eq!(
+            entry["weir_id"],
+            inlet_weir::Value::Bytes(digest(caller).to_vec())
+        );
+        assert_eq!(
+            entry.get("sub"),
+            expected_sub
+                .map(|s| inlet_weir::Value::Text(s.into()))
+                .as_ref()
+        );
+        assert_eq!(entry["record"], serde_cbor::from_slice(&body)?);
+        assert!(
+            matches!(entry["timestamp"], inlet_weir::Value::Integer(t) if (before..=store::now_ms()).contains(&(t as u64)))
+        );
+        assert_eq!(read(token, 1).await?.status(), Status::NO_CONTENT);
+    }
+    let node = app.authenticate(grant).await.unwrap().instance;
+    let (mut client, server) = tokio::io::duplex(1024);
+    client.write_all(&body).await?;
+    transport::tunnel(server, app.clone(), node.clone(), digest(grant)).await?;
+    let mut reply = Vec::new();
+    client.read_to_end(&mut reply).await?;
+    assert_eq!(reply, body);
+    let response = read(reader, 1).await?.error_for_status()?;
+    assert_eq!(response.headers()["inlet-log-sequence"], "2");
+    let bytes = zstd::decode_all(&response.bytes().await?[..])?;
+    let entry: BTreeMap<String, inlet_weir::Value> = serde_cbor::from_slice(&bytes)?;
+    assert_eq!(
+        entry["weir_id"],
+        inlet_weir::Value::Bytes(digest(grant).to_vec())
+    );
+
+    rusqlite::Connection::open(&config.database)?.execute_batch(
+        "CREATE TRIGGER fail_log BEFORE INSERT ON weir_logs BEGIN SELECT RAISE(ABORT,'full'); END;",
+    )?;
+    // The guest queued Respond before Log. No response may escape on failure.
+    assert_eq!(invoke(grant).await?.status(), Status::INTERNAL_SERVER_ERROR);
+    let (mut client, server) = tokio::io::duplex(1024);
+    client.write_all(&body).await?;
+    transport::tunnel(server, app.clone(), node, digest(grant)).await?;
+    reply.clear();
+    client.read_to_end(&mut reply).await?;
+    assert_eq!(
+        serde_cbor::from_slice::<Value>(&reply)?,
+        json!({"code":500,"error":"log write failed"})
+    );
+    assert_eq!(read(reader, 2).await?.status(), Status::NO_CONTENT);
+    assert_eq!(
+        app.store.lock().await.revoke(digest(grant))?,
+        Status::NO_CONTENT
+    );
+    assert_eq!(read(reader, 0).await?.status(), Status::OK);
+    // The unscoped session retains access after revocation, with its own cursor.
+    for after in 0..2 {
+        let owner = read(&pair.access_token, after).await?.error_for_status()?;
+        assert_eq!(
+            owner.headers()["inlet-log-sequence"],
+            (after + 1).to_string()
+        );
+        assert_eq!(
+            owner.bytes().await?,
+            read(reader, after).await?.bytes().await?
+        );
+    }
+    assert_eq!(
+        read(&pair.access_token, 2).await?.status(),
+        Status::NO_CONTENT
+    );
+    app.store.lock().await.logout(digest(&pair.access_token))?;
+    assert_eq!(
+        read(&pair.access_token, 0).await?.status(),
+        Status::UNAUTHORIZED
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn subject_log_isolation_and_upgrade() -> Result<()> {
+    let (config, _, _dir) = fixture().await?;
+    let mut store = Store::open(&config)?;
+    let mut sessions = Vec::new();
+    let mut batches = Vec::new();
+    for sub in ["alice", "bob"] {
+        let pair = Pair::new(&config);
+        let access = pending(&mut store, &pair)?;
+        assert_eq!(store.subject_logs(access, 0)?, Err(Status::UNAUTHORIZED));
+        let user = store.user(sub.into());
+        let credentials = oauth::Credentials {
+            refresh: "refresh".into(),
+            access: oauth::AccessToken::new("access".into(), None),
+            claims: None,
+        };
+        assert!(store.login(&user, credentials, access)?);
+        let record = serde_cbor::to_vec(&json!({"sub":sub,"record":{"sub":"alice"}}))?;
+        let batch = zstd::bulk::compress(&record, 3)?;
+        store.append_logs(1, Some(&user), batch.clone())?;
+        sessions.push(access);
+        batches.push(batch);
+    }
+    let check = |store: &Store| -> Result<()> {
+        for (&hash, batch) in sessions.iter().zip(&batches) {
+            assert_eq!(store.subject_logs(hash, 0)?, Ok(Some((1, batch.clone()))));
+            assert_eq!(store.subject_logs(hash, 1)?, Ok(None));
+        }
+        Ok(())
+    };
+    check(&store)?;
+    drop(store);
+    // Simulate a database from before subject reads were supported.
+    rusqlite::Connection::open(&config.database)?.execute_batch("DROP TABLE subject_logs")?;
+    check(&Store::open(&config)?)
 }

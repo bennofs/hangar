@@ -123,6 +123,7 @@ pub enum UpdateResult {
 
 #[derive(Serialize, Deserialize, Debug, PartialEq)]
 pub enum Action {
+    Log(Value),
     Update(Value),
     Request {
         upstream: Upstream,
@@ -192,6 +193,12 @@ impl Session {
             upstream: upstream.to_owned(),
             id,
         }
+    }
+
+    /// Queue a structured record. The host commits logs before executing this
+    /// invocation's other actions and aborts the connection on write failure.
+    pub fn log(&self, record: Value) {
+        self.actions.borrow_mut().push(Action::Log(record));
     }
 
     pub fn respond(&self, data: Bytes) {

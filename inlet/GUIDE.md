@@ -407,7 +407,9 @@ printf '\366' | curl -fsS -H "Authorization: Bearer $child" \
   --data-binary @- "$INLET_URL/call" | od -tx1
 ```
 
-The JSON result contains `token`. A delegation survives restart, client
+The JSON result contains the invocation `token` and a separate `log_token`.
+Save the latter privately at registration if you need to read logs. The
+example above discards it. A delegation survives restart, client
 logout and access-token expiry. It keeps the original name-to-policy bindings.
 Names are case-sensitive and local to each registration. For example, the
 combine weir opens `count` and `pasiv` with the tokens bound to those names.
@@ -528,7 +530,44 @@ count and combine examples in `weir/examples/`.
 For explicit state machines use `inlet_weir::export!(sync call)` with
 `fn call(env: Env, state: &mut [u8], event: Event<&[u8]>) -> Vec<Action>`.
 The per-connection byte buffer starts zeroed. Borrowed input lasts for one invocation. Actions
-run in order. An empty list waits for another event.
+run in order after logs commit. An empty list waits for another event.
+
+## Private weir logs
+
+Call `session.log(value)` with an `inlet_weir::Value` or emit
+`Action::Log(value)` from a synchronous handler. See `weir/examples/log.rs`.
+Inlet commits all records from one invocation together before processing
+other actions, even if a response was queued first. Actions after a denial
+or end are ignored. If encoding, compression or storage fails, the weir
+immediately returns a 500 denial and skips its remaining actions.
+
+Each CBOR map contains the guest value under `record`, a host `timestamp`
+in Unix milliseconds and `weir_id`, the 32-byte SHA-256 digest of the token
+presented to `/call` or `/stream`. Every upstream sees that same ID in its
+own logs. Inlet includes `sub` when the logging weir has an OIDC user,
+including through delegation. The same identity rules as `env.user` apply.
+
+Use the creator's `log_token` as the bearer for `GET /weirs/logs`. It reads
+only that registration and cannot invoke or delegate. Never share it with
+callers or put it in guest configuration. For a deployment root, generate a
+private random token prefixed with `log_` and set `log_token_sha256` in its
+configuration to the standard Base64 encoding of the full token's SHA-256
+digest.
+
+An OIDC user can also call `GET /weirs/logs` with their unscoped session
+`access_token`. This returns all batches attributed to their subject across
+roots and delegations, even after expiry or revocation of a weir. Signing
+in again restores access to the same history. Shared roots return only
+that user's batches. Records without a subject are available only through
+the creator's log token. Scoped and static tokens cannot read logs.
+Keep separate cursors for each user and each creator log token.
+
+Each 200 response carries one zstd-compressed CBOR sequence
+(`Content-Type: application/cbor-seq`, `Content-Encoding: zstd`). Pass its
+`Inlet-Log-Sequence` header as `?after=N` to read the next batch. A 204
+means no further records are available. The private SQLite database retains
+compressed logs across restarts, expiry and revocation. Logs have no
+automatic retention limit. Avoid logging secrets and monitor disk usage.
 
 ## Shared weir state
 

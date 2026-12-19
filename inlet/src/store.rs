@@ -72,6 +72,7 @@ struct Entry {
 pub struct Store {
     roots: BTreeMap<String, Arc<Instance>>,
     static_names: HashMap<Hash, String>,
+    root_log_readers: HashMap<Hash, i64>,
     static_lifetime: watch::Sender<()>,
     users: HashMap<String, Arc<policy::User>>,
     db: Connection,
@@ -146,7 +147,32 @@ impl Store {
         if migrate {
             tx.execute_batch("ALTER TABLE upstreams RENAME TO old_upstreams")?;
         }
+        let index_logs =
+            tx.table_exists(None, "weir_logs")? && !tx.table_exists(None, "subject_logs")?;
         tx.execute_batch(include_str!("schema.sql"))?;
+        if index_logs {
+            // Old batches also contain a single host-authenticated subject.
+            // Read only the envelope, never a guest field inside record.
+            #[derive(serde::Deserialize)]
+            struct Envelope {
+                sub: Option<String>,
+            }
+            let mut query = tx.prepare(
+                "SELECT state_id,sequence,compressed FROM weir_logs ORDER BY state_id,sequence",
+            )?;
+            let mut rows = query.query([])?;
+            while let Some(row) = rows.next()? {
+                let bytes = zstd::bulk::decompress(
+                    row.get_ref(2)?.as_blob()?,
+                    2 * inlet_weir::MAX_ACTIONS,
+                )?;
+                let mut de = serde_cbor::Deserializer::from_slice(&bytes);
+                let envelope: Envelope = serde::Deserialize::deserialize(&mut de)?;
+                if let Some(sub) = envelope.sub {
+                    Self::index_log(&tx, &sub, row.get(0)?, row.get(1)?)?;
+                }
+            }
+        }
         if tx.column_exists(None, "upstreams", "oidc_weir")? {
             tx.execute_batch("ALTER TABLE upstreams RENAME COLUMN oidc_weir TO root_weir;")?;
         } else if !tx.column_exists(None, "upstreams", "root_weir")? {
@@ -186,6 +212,7 @@ impl Store {
         }
         let mut store = Self {
             static_names,
+            root_log_readers: HashMap::new(),
             static_lifetime: watch::channel(()).0,
             db,
             identity_scope,
@@ -651,6 +678,20 @@ impl Store {
         roots: BTreeMap<String, Arc<Instance>>,
         config: &Config,
     ) -> Result<()> {
+        for (name, spec) in &config.weirs {
+            if let Some(encoded) = &spec.log_token_sha256 {
+                let hash: Hash = base64::engine::general_purpose::STANDARD
+                    .decode(encoded)?
+                    .try_into()
+                    .map_err(|_| anyhow::anyhow!("expected a 32-byte log token digest"))?;
+                ensure!(
+                    self.root_log_readers
+                        .insert(hash, roots[name].env.shared.id)
+                        .is_none(),
+                    "duplicate root log token"
+                );
+            }
+        }
         self.roots = roots;
         self.expire()?;
         let static_allowed = |hash: &Hash, weir: &str| {
@@ -799,6 +840,7 @@ impl Store {
     pub fn insert(
         &mut self,
         hash: Hash,
+        log_hash: Hash,
         registration: inlet_weir::RegisterWeir,
         runtime: Arc<policy::Runtime>,
         parents: BTreeMap<String, Access>,
@@ -860,6 +902,10 @@ impl Store {
         let id = tx.last_insert_rowid();
         tx.execute("INSERT INTO weir_state(weir) VALUES (?)", [id])?;
         let state_id = tx.last_insert_rowid();
+        tx.execute(
+            "INSERT INTO log_readers(token_hash,state_id) VALUES (?,?)",
+            params![log_hash, state_id],
+        )?;
         let secrets = (secrets != inlet_weir::Value::Null).then_some(secrets);
         if let Some(value) = &secrets {
             let sealed = Self::seal(&self.key, &weir_aad(id), value)?;
@@ -919,6 +965,77 @@ impl Store {
     pub fn expire(&mut self) -> Result<()> {
         self.delete_grants(None, Some(now_ms()))?;
         Ok(())
+    }
+
+    fn index_log(db: &Connection, sub: &str, state_id: i64, sequence: i64) -> Result<()> {
+        let written = db.execute(
+            "INSERT INTO subject_logs(sub,position,state_id,sequence)
+             VALUES (?1, (SELECT coalesce(max(position),0)+1 FROM subject_logs WHERE sub=?1), ?2, ?3)",
+            params![sub, state_id, sequence],
+        )?;
+        ensure!(written == 1, "log index insert skipped");
+        Ok(())
+    }
+
+    pub fn append_logs(
+        &mut self,
+        state_id: i64,
+        user: Option<&policy::User>,
+        compressed: Vec<u8>,
+    ) -> Result<()> {
+        let tx = self.db.transaction()?;
+        let sequence = tx.query_row(
+            "INSERT INTO weir_logs(state_id,sequence,compressed)
+             VALUES (?1, (SELECT coalesce(max(sequence),0)+1 FROM weir_logs WHERE state_id=?1), ?2)
+             RETURNING sequence",
+            params![state_id, compressed],
+            |row| row.get(0),
+        )?;
+        if let Some(user) = user {
+            Self::index_log(&tx, &user.sub, state_id, sequence)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn subject_logs(&self, hash: Hash, after: i64) -> Result<Http<Option<(i64, Vec<u8>)>>> {
+        let Some(Some(Identity {
+            sub,
+            is_static: false,
+            weir: None,
+        })) = self.identity(Credential::Access(hash))?
+        else {
+            return Ok(Err(Status::UNAUTHORIZED));
+        };
+        Ok(Ok(self.db.query_row(
+            "SELECT position,compressed FROM subject_logs JOIN weir_logs USING(state_id,sequence)
+             WHERE sub=? AND position>? ORDER BY position LIMIT 1",
+            params![sub, after], |row| Ok((row.get(0)?, row.get(1)?))
+        ).optional()?))
+    }
+
+    pub fn logs(&self, hash: Hash, after: i64) -> Result<Http<Option<(i64, Vec<u8>)>>> {
+        let state_id = match self.root_log_readers.get(&hash) {
+            Some(id) => *id,
+            None => {
+                let Some(id) = self
+                    .db
+                    .query_row(
+                        "SELECT state_id FROM log_readers WHERE token_hash=?",
+                        [hash],
+                        |row| row.get(0),
+                    )
+                    .optional()?
+                else {
+                    return Ok(Err(Status::UNAUTHORIZED));
+                };
+                id
+            }
+        };
+        Ok(Ok(self.db.query_row(
+            "SELECT sequence,compressed FROM weir_logs WHERE state_id=? AND sequence>? ORDER BY sequence LIMIT 1",
+            params![state_id, after], |row| Ok((row.get(0)?, row.get(1)?))
+        ).optional()?))
     }
 
     pub fn revoke(&mut self, hash: Hash) -> Result<Status> {

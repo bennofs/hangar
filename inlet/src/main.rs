@@ -12,7 +12,7 @@ use anyhow::{Context, Result, ensure};
 use axum::{
     Json, Router,
     body::Bytes,
-    extract::{DefaultBodyLimit, Request, State},
+    extract::{DefaultBodyLimit, Query, Request, State},
     http::{HeaderMap, StatusCode as Status, header},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -44,6 +44,7 @@ struct Weir {
     #[serde(default)]
     upstreams: BTreeMap<String, String>,
     weir: PathBuf,
+    log_token_sha256: Option<String>,
     session_size: usize,
     configuration: Option<serde_cbor::Value>,
     secrets: Option<serde_cbor::Value>,
@@ -510,14 +511,56 @@ async fn delegate(State(app): State<App>, body: Bytes) -> Http<impl IntoResponse
     };
     let token = secret(PREFIX);
     let hash = digest(&token);
+    let log_token = secret("log_");
+    let log_hash = digest(&log_token);
     let limit = app.config.max_instances;
     let status = app
-        .database(move |store| store.insert(hash, registration, runtime, parents, limit))
+        .database(move |store| store.insert(hash, log_hash, registration, runtime, parents, limit))
         .await?;
     if status != Status::OK {
         return Err(status);
     }
-    Ok(Json(serde_json::json!({"token":token})))
+    Ok(Json(
+        serde_json::json!({"token":token, "log_token":log_token}),
+    ))
+}
+
+#[derive(Deserialize)]
+struct LogQuery {
+    #[serde(default)]
+    after: u64,
+}
+
+async fn logs(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Query(query): Query<LogQuery>,
+) -> Http<Response> {
+    let token = bearer(&headers)?;
+    let hash = digest(token);
+    let read = if token.starts_with("log_") {
+        Store::logs
+    } else if token.starts_with("access_") {
+        Store::subject_logs
+    } else {
+        return Err(Status::UNAUTHORIZED);
+    };
+    let after = i64::try_from(query.after).map_err(|_| Status::BAD_REQUEST)?;
+    let Some((sequence, bytes)) = app
+        .database(move |store| read(store, hash, after))
+        .await??
+    else {
+        return Ok(Status::NO_CONTENT.into_response());
+    };
+    Ok((
+        [
+            ("content-type", "application/cbor-seq".to_owned()),
+            ("content-encoding", "zstd".to_owned()),
+            ("inlet-log-sequence", sequence.to_string()),
+        ],
+        bytes,
+    )
+        .into_response())
 }
 
 async fn revoke(State(app): State<App>, headers: HeaderMap) -> Http<Status> {
@@ -531,12 +574,14 @@ async fn revoke(State(app): State<App>, headers: HeaderMap) -> Http<Status> {
 
 async fn call(State(app): State<App>, headers: HeaderMap, body: Bytes) -> Http<Response> {
     use inlet_weir::UpstreamResponse;
-    let access = app.authenticate(bearer(&headers)?).await?;
+    let token = bearer(&headers)?;
+    let access = app.authenticate(token).await?;
+    let weir_id = digest(token);
     let response = tokio::select! {
         biased;
         _ = access.lifetime.ended() => return Err(Status::UNAUTHORIZED),
         result = tokio::time::timeout(Duration::from_secs(30),
-            transport::single(app.clone(), access.instance, body.to_vec())) =>
+            transport::single(app.clone(), access.instance, weir_id, body.to_vec())) =>
             result.map_err(|_| Status::GATEWAY_TIMEOUT)?.map_err(|_| Status::FORBIDDEN)?,
     };
     match response {
@@ -554,7 +599,9 @@ async fn call(State(app): State<App>, headers: HeaderMap, body: Bytes) -> Http<R
 const PROTOCOL: &str = "pasiv/1";
 
 async fn stream(State(app): State<App>, mut req: Request) -> Http<Response> {
-    let access = app.authenticate(bearer(req.headers())?).await?;
+    let token = bearer(req.headers())?;
+    let access = app.authenticate(token).await?;
+    let weir_id = digest(token);
     if req
         .headers()
         .get(header::UPGRADE)
@@ -568,7 +615,7 @@ async fn stream(State(app): State<App>, mut req: Request) -> Http<Response> {
             tokio::select! {
                 biased;
                 _ = access.lifetime.ended() => (),
-                _ = transport::tunnel(TokioIo::new(io), app.clone(), access.instance) => (),
+                _ = transport::tunnel(TokioIo::new(io), app.clone(), access.instance, weir_id) => (),
             }
         }
     });
@@ -600,6 +647,7 @@ fn router(app: App) -> Router {
                 .delete(revoke)
                 .layer(DefaultBodyLimit::max(LIMIT + MAX_CONFIGURATION + 16384)),
         )
+        .route("/weirs/logs", get(logs))
         .route("/call", post(call))
         .route("/stream", get(stream))
         .layer(DefaultBodyLimit::max(LIMIT))
