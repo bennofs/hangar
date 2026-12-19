@@ -572,6 +572,7 @@ impl Pod {
             if let Some(existing) = self.vms.get_mut(vm.index) {
                 existing.machine = vm.machine.clone();
                 existing.checkpoint = None;
+                existing.live.saved_mode = None;
                 existing.generation += 1;
                 existing.live.storage = Some(random(12)?);
                 existing.lease = None;
@@ -1016,6 +1017,22 @@ fn rollback_provisioning(c: &mut Connection, id: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replacement_without_checkpoint_clears_saved_boot_mode() -> Result<()> {
+        let mut source = Pod::default();
+        source.append_vm(1, Machine::default())?;
+        let mut target = Pod::default();
+        target.append_vm(1, Machine::default())?;
+        target.vms[0].checkpoint = Some(Slot::A);
+        target.vms[0].live.saved_mode = Some(BootMode::Initrd);
+
+        target.copy_definition(&source, 1)?;
+
+        assert!(target.vms[0].checkpoint.is_none());
+        assert!(target.vms[0].live.saved_mode.is_none());
+        Ok(())
+    }
 
     #[test]
     fn staged_sidecar_survives_table_rename() -> Result<()> {
