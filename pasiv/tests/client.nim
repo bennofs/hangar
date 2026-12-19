@@ -116,7 +116,7 @@ proc bytes*(data: JsonNode): string =
   for b in data: result.add char(b.getInt)
 
 proc exec*(vm, script: string): string {.discardable.} =
-  let s = request("exec", %*{"vm": vm, "args": ["sh", "-c", script]})
+  let s = request("exec", %*{"vm": vm, "main": false, "args": ["sh", "-c", script]})
   defer: s.close()
   while true:
     let v = check(s.receive())

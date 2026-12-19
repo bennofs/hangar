@@ -2,16 +2,17 @@ use super::*;
 
 // The tools initrd needs room for both the compressed archive and its
 // expanded filesystem before Linux can load the virtio-mem driver.
-pub fn boot_mib(m: &Machine) -> u64 {
-    m.memory.min(match m.mode {
+pub fn boot_mib(v: &Vm) -> u64 {
+    let m = &v.machine;
+    m.memory.min(match v.mode() {
         BootMode::Initrd => 512,
-        BootMode::Container | BootMode::Systemd => 256,
+        BootMode::Exec | BootMode::Container | BootMode::Systemd => 256,
         BootMode::Uefi | BootMode::Windows => m.memory,
     })
 }
 
 pub fn actual_mib(v: &Vm) -> Result<u64> {
-    let base = boot_mib(&v.machine);
+    let base = boot_mib(v);
     if base == v.machine.memory {
         return Ok(base);
     }
@@ -34,7 +35,7 @@ pub fn actual_mib(v: &Vm) -> Result<u64> {
 }
 
 fn resize(v: &Vm, mib: u64) -> Result<()> {
-    let base = boot_mib(&v.machine);
+    let base = boot_mib(v);
     if base == v.machine.memory {
         return Ok(());
     }
@@ -59,10 +60,10 @@ pub fn expand(v: &Vm) -> Result<()> {
     // Cloud Hypervisor rejects a repeated target, including while Linux
     // is still working toward it after a supervisor restart.
     let m = &v.machine;
-    if m.backend == Backend::CloudHypervisor && boot_mib(m) < m.memory {
+    if m.backend == Backend::CloudHypervisor && boot_mib(v) < m.memory {
         let info = api(v, "GET", "/api/v1/vm.info", Value::Null)?;
         if info["config"]["memory"]["hotplugged_size"].as_u64()
-            == Some((m.memory - boot_mib(m)) << 20)
+            == Some((m.memory - boot_mib(v)) << 20)
         {
             return Ok(());
         }
@@ -97,7 +98,7 @@ pub fn compact<'a>(vms: impl Iterator<Item = &'a Vm>) -> Result<()> {
     let mut pending = Vec::new();
     let mut sessions = Vec::new();
     for v in vms {
-        let base = boot_mib(&v.machine);
+        let base = boot_mib(v);
         if base == v.machine.memory {
             continue;
         }

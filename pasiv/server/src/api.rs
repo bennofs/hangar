@@ -68,6 +68,7 @@ pub(crate) enum BrokerOp {
     Exec {
         vm: String,
         args: Vec<String>,
+        main: bool,
         #[serde(default)]
         tty: bool,
     },
@@ -90,6 +91,10 @@ pub(crate) enum SupervisorOp {
     },
     Start {
         pod: String,
+        #[serde(default)]
+        initrd: bool,
+        #[serde(default)]
+        exec: bool,
     },
     Restore {
         pod: String,
@@ -152,7 +157,7 @@ mod tests {
             json!({"op":"get_by_name","extension":"app","name":"key","watch":true}),
             json!({"op":"get","kind":"vm","id":"v"}),
             json!({"op":"create","kind":"vm","spec":{}}),
-            json!({"op":"create","kind":"vm","spec":{"pod":"p"}}),
+            json!({"op":"create","kind":"vm","spec":{"checkpoint":"disk"}}),
             json!({"op":"create","kind":"metadata","spec":{"extension":"app","owner":{"vm":"v"},"data":null}}),
             json!({"op":"update","kind":"metadata","id":"m","generation":1,"spec":{"extension":"app","owner":"global","data":0}}),
             json!({"op":"update","kind":"pod","id":"p","generation":1,"spec":{"links":[],"frozen":false}}),
@@ -169,7 +174,9 @@ mod tests {
             json!({"op":"checkpoint","pod":"p"}),
             json!({"op":"restore","pod":"p"}),
             json!({"op":"discard","pod":"p"}),
-            json!({"op":"exec","vm":"v","args":["sh"]}),
+            json!({"op":"exec","vm":"v","args":["sh"],"main":true}),
+            json!({"op":"start","pod":"p","exec":true}),
+            json!({"op":"start","pod":"p","initrd":true}),
             json!({"op":"delete","kind":"metadata","id":"m"}),
             json!({"op":"delete","kind":"pod","id":"p"}),
         ] {
@@ -231,6 +238,7 @@ mod tests {
             json!({"op":"suspend","pod":"p"}),
             json!({"op":"resume","pod":"p"}),
             json!({"op":"exec","vm":"v"}),
+            json!({"op":"exec","vm":"v","args":["sh"]}),
             json!({"op":"attach","vm":"v","tty":false}),
             json!({"op":"create","spec":{},"generation":null}),
             json!({"op":"create","vm":"v","spec":{}}),

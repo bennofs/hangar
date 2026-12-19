@@ -15,6 +15,7 @@ tests against a production catalog.
 ```sh
 tests/run.sh root@pasiv
 tests/run.sh root@pasiv full
+tests/run.sh root@pasiv faults
 tests/run.sh root@pasiv crashes
 ```
 
@@ -27,14 +28,17 @@ host-sized RAM snapshots. The Windows configuration uses a Linux EFI probe
 with a virtual TPM on x86-64. Actual Windows boot requires a separate
 compatible guest image.
 
-The [functional cases](../tests/functional.nim) use a small [Nim client](../tests/client.nim)
-that reads and writes CBOR sequences over a Unix socket. The runner builds
+The [executable API tutorial](../tests/functional.nim) starts with creating
+a VM and running a command. Later examples cover streams, copies, sidecars,
+checkpoints, conflicts and recovery. Each block prints its title. The
+[Nim client](../tests/client.nim) sends CBOR sequences over a Unix socket. The runner builds
 the executable locally and copies it with the daemon. The test host does
 not need a Nim compiler. To run against an existing test daemon without
 deployment or optional cases, run `"$(./build .#functional)/bin/functional"`
 as root on that host.
 
-The full suite includes the crash tests. Use `crashes` to run them alone.
+The full suite also runs the separate [fault tests](../tests/faults.nim).
+Use `faults` for injected errors and crashes or `crashes` for crashes alone.
 The runner gives fault tests a temporary data directory on the test host
 under `/var/lib`. The fault-injection daemon consumes one matching entry
 in `$PASIV_TEST_ROOT/fault` (default `/var/lib/pasiv/fault`). A checkpoint name
@@ -44,6 +48,11 @@ with status 86 before cleanup guards run. The crash suite waits for systemd
 to restart the affected process, then checks storage and VM recovery.
 The test service needs `Restart=on-failure`. These tests simulate process
 loss while the host stays up.
+
+Lock points run immediately after acquisition. For example, use
+`lock.pod.command` for a stopped pod or `lock.catalog.move` for the move
+transaction. Guest lock points use `/run/pasiv-fault` inside the guest.
+Only fault builds read these markers at runtime.
 
 Run `cargo test -p pasiv-server no_orphans` for the local storage regressions.
 They use the same fault format in temporary directories without KVM or systemd.

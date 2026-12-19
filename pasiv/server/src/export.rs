@@ -163,7 +163,11 @@ pub fn pod_hash(p: &Pod) -> Result<String> {
     for vm in &p.vms {
         let dir = directory(&File::open(root())?, vm.storage())?;
         let files = sources(&dir, vm.checkpoint)?;
-        hash.update(&serde_cbor::to_vec(&(&vm.machine, files.len()))?);
+        hash.update(&serde_cbor::to_vec(&(
+            &vm.machine,
+            vm.live.saved_mode,
+            files.len(),
+        ))?);
         for (path, file) in files {
             hash.update(&serde_cbor::to_vec(&path)?);
             hash.update(file_hash(&file, &mut buf)?.as_bytes());

@@ -24,7 +24,7 @@ use std::{
     process::{Command, Stdio},
     sync::{Arc, Mutex},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 fn mount(src: &str, target: &str, kind: &str, flags: MountFlags) -> Result<()> {
@@ -97,6 +97,28 @@ fn ip_command(args: &str) -> Result<String> {
         String::from_utf8_lossy(&output.stderr)
     );
     Ok(String::from_utf8(output.stdout)?)
+}
+
+fn refresh_macs(macs: &[String]) -> Result<()> {
+    // A copied snapshot resumes with the source NICs in guest memory.
+    for (i, mac) in macs.iter().enumerate() {
+        let dev = format!("eth{i}");
+        let path = format!("/sys/class/net/{dev}");
+        if let Ok(old) = fs::read_to_string(format!("{path}/address"))
+            && old.trim() != mac
+        {
+            let flags = fs::read_to_string(format!("{path}/flags"))?;
+            let up = u32::from_str_radix(flags.trim().trim_start_matches("0x"), 16)? & 1 != 0;
+            if up {
+                ip_command(&format!("link set {dev} down"))?;
+            }
+            ip_command(&format!("link set {dev} address {mac}"))?;
+            if up {
+                ip_command(&format!("link set {dev} up"))?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn identity(host: String, net: [String; 4], bits: u8) -> Result<()> {
@@ -182,7 +204,7 @@ impl Console {
         &self,
         socket: Arc<UnixStream>,
     ) -> Result<(Drain, std::sync::mpsc::Receiver<Frame>)> {
-        let mut state = self.0.lock().unwrap();
+        let mut state = guest_lock!(self.0.lock().unwrap(), "lock.console.subscribe");
         ensure!(state.client.is_none(), "workload already attached");
         let (tx, rx) = std::sync::mpsc::sync_channel(64);
         state.client = Some(Client { socket, tx });
@@ -190,7 +212,7 @@ impl Console {
         Ok((std::mem::take(&mut state.drain), rx))
     }
     fn output(&self, err: bool, bytes: &[u8]) {
-        let mut state = self.0.lock().unwrap();
+        let mut state = guest_lock!(self.0.lock().unwrap(), "lock.console.output", return);
         if let Some(client) = &state.client
             && client
                 .tx
@@ -207,11 +229,13 @@ impl Console {
         }
     }
     fn disconnect(&self, socket: &Arc<UnixStream>) -> Option<Client> {
-        self.0
-            .lock()
-            .unwrap()
-            .client
-            .take_if(|c| Arc::ptr_eq(&c.socket, socket))
+        guest_lock!(
+            self.0.lock().unwrap(),
+            "lock.console.disconnect",
+            return None
+        )
+        .client
+        .take_if(|c| Arc::ptr_eq(&c.socket, socket))
     }
 }
 #[derive(Clone)]
@@ -228,7 +252,12 @@ fn pump(mut r: impl Read + Send + 'static, w: Output, err: bool) -> thread::Join
             }
             match &w {
                 Output::Exec(s) => {
-                    if send(&*s.lock().unwrap(), &output_frame(err, b[..n].to_vec())).is_err() {
+                    if send(
+                        &*guest_lock!(s.lock().unwrap(), "lock.exec.output", break),
+                        &output_frame(err, b[..n].to_vec()),
+                    )
+                    .is_err()
+                    {
                         break;
                     }
                 }
@@ -301,7 +330,9 @@ fn read_input(job: &Workload, mut r: BufReader<UnixStream>, persistent: bool) ->
                 let _ = process::kill_process_group(job.pid, Signal::INT);
             }
             Frame::Size(rows, cols) if job.tty => {
-                if let Some(f) = &*job.input.lock().unwrap() {
+                if let Some(f) =
+                    &*guest_lock!(job.input.lock().unwrap(), "lock.input.size", continue)
+                {
                     let _ = tcsetwinsize(
                         f,
                         Winsize {
@@ -314,12 +345,14 @@ fn read_input(job: &Workload, mut r: BufReader<UnixStream>, persistent: bool) ->
                 }
             }
             Frame::Data(b) => {
-                if let Some(f) = job.input.lock().unwrap().as_mut() {
+                if let Some(f) =
+                    guest_lock!(job.input.lock().unwrap(), "lock.input.data", continue).as_mut()
+                {
                     let _ = f.write_all(&b);
                 }
             }
             Frame::Eof => {
-                let mut input = job.input.lock().unwrap();
+                let mut input = guest_lock!(job.input.lock().unwrap(), "lock.input.eof", continue);
                 if job.tty {
                     if let Some(f) = input.as_mut() {
                         let _ = f.write_all(&[4]);
@@ -335,9 +368,12 @@ fn read_input(job: &Workload, mut r: BufReader<UnixStream>, persistent: bool) ->
     false
 }
 
-fn attach(r: BufReader<UnixStream>, socket: Arc<UnixStream>) -> Result<Frame> {
+fn attach(
+    r: BufReader<UnixStream>,
+    socket: Arc<UnixStream>,
+    mut main: std::sync::MutexGuard<'_, Option<Main>>,
+) -> Result<Frame> {
     let (job, drain, rx) = {
-        let mut main = MAIN.lock().unwrap();
         match main.as_ref().context("no running main workload")? {
             Main::Running(job) => {
                 let (drain, rx) = job.console.subscribe(socket.clone())?;
@@ -354,6 +390,7 @@ fn attach(r: BufReader<UnixStream>, socket: Arc<UnixStream>) -> Result<Frame> {
             }
         }
     };
+    drop(main);
     let console = job.console.clone();
     let result = (|| {
         send(&*socket, &Frame::Attached(job.tty))?;
@@ -385,18 +422,33 @@ fn attach(r: BufReader<UnixStream>, socket: Arc<UnixStream>) -> Result<Frame> {
 type Connection = (BufReader<UnixStream>, UnixStream);
 enum Launch {
     Exec(Connection),
-    Detached,
+    Main(Option<Connection>),
 }
 
 fn launch(job: Job, defaults: &Defaults, mode: Launch) -> Result<Frame> {
+    // Reserve the single main slot before spawning, including concurrent exec requests.
+    let slot = if matches!(mode, Launch::Main(_)) {
+        let main = guest_lock!(MAIN.lock().unwrap(), "lock.main.launch");
+        ensure!(
+            main.is_none() && guest_lock!(EXIT.lock().unwrap(), "lock.exit.launch").is_none(),
+            "main workload already exists"
+        );
+        Some(main)
+    } else {
+        None
+    };
     let console = Arc::new(Console::default());
     let mut exec_input = None;
+    let mut attachment = None;
     let w = match mode {
         Launch::Exec((r, s)) => {
             exec_input = Some(r);
             Output::Exec(Arc::new(Mutex::new(s)))
         }
-        Launch::Detached => Output::Main(console.clone()),
+        Launch::Main(connection) => {
+            attachment = connection;
+            Output::Main(console.clone())
+        }
     };
     let args = if job.args.is_empty() {
         &defaults.args
@@ -463,7 +515,8 @@ fn launch(job: Job, defaults: &Defaults, mode: Launch) -> Result<Frame> {
         });
         return Ok(Frame::Exit(wait()?));
     }
-    *MAIN.lock().unwrap() = Some(Main::Running(job));
+    let mut slot = slot.unwrap();
+    *slot = Some(Main::Running(job));
     thread::spawn(move || {
         let code = wait().unwrap_or(127);
         let exit = if shell {
@@ -471,9 +524,15 @@ fn launch(job: Job, defaults: &Defaults, mode: Launch) -> Result<Frame> {
         } else {
             Frame::Exit(code)
         };
-        let mut main = MAIN.lock().unwrap();
-        let mut state = console.0.lock().unwrap();
-        *EXIT.lock().unwrap() = Some(code);
+        let mut main = guest_lock!(MAIN.lock().unwrap(), "lock.main.exit", return);
+        let mut state = guest_lock!(console.0.lock().unwrap(), "lock.console.exit", return);
+        // Give the attached stream a chance to write its final frame before
+        // the supervisor powers off. A broken client must not delay it forever.
+        let deadline = state
+            .client
+            .as_ref()
+            .map(|_| Instant::now() + Duration::from_secs(2));
+        *guest_lock!(EXIT.lock().unwrap(), "lock.exit.write", return) = Some((code, deadline));
         if let Some(client) = state.client.take() {
             *main = None;
             drop(state);
@@ -489,13 +548,20 @@ fn launch(job: Job, defaults: &Defaults, mode: Launch) -> Result<Frame> {
             });
         }
     });
+    // Register the caller before another attach or the exit handler can take the slot.
+    if let Some((r, s)) = attachment {
+        return attach(r, Arc::new(s), slot);
+    }
     Ok(Frame::Exit(0))
 }
-static EXIT: Mutex<Option<i32>> = Mutex::new(None);
+static EXIT: Mutex<Option<(i32, Option<Instant>)>> = Mutex::new(None);
 fn serve(s: UnixStream, defaults: &Defaults, systemd_error: &str) -> Result<()> {
     let mut r = BufReader::new(s.try_clone()?);
-    let response = match recv(&mut r)? {
-        Guest::Identity(h, n, bits) => {
+    let request = recv(&mut r)?;
+    let attached = matches!(request, Guest::Main(_) | Guest::Attach);
+    let response = match request {
+        Guest::Identity(h, n, bits, macs) => {
+            refresh_macs(&macs)?;
             identity(h, n, bits)?;
             Frame::Exit(0)
         }
@@ -508,10 +574,10 @@ fn serve(s: UnixStream, defaults: &Defaults, systemd_error: &str) -> Result<()> 
             Frame::Exit(0)
         }
         Guest::Status => {
-            send(
-                &s,
-                &Frame::Data(serde_json::to_vec(&*EXIT.lock().unwrap())?),
-            )?;
+            let code = guest_lock!(EXIT.lock().unwrap(), "lock.exit.status").and_then(
+                |(code, deadline)| deadline.is_none_or(|t| Instant::now() >= t).then_some(code),
+            );
+            send(&s, &Frame::Data(serde_json::to_vec(&code)?))?;
             Frame::Exit(0)
         }
         Guest::OfflineMemory(mib) => {
@@ -528,13 +594,21 @@ fn serve(s: UnixStream, defaults: &Defaults, systemd_error: &str) -> Result<()> 
             }
             Frame::Exit(0)
         }
+        Guest::Main(job) => {
+            ensure!(std::process::id() == 1, "Pasiv init required");
+            launch(job, defaults, Launch::Main(Some((r, s.try_clone()?))))?
+        }
         Guest::Run(job) => launch(job, defaults, Launch::Exec((r, s.try_clone()?)))?,
-        Guest::Attach => attach(r, Arc::new(s.try_clone()?))?,
-        Guest::Launch(job) => {
-            if job.args.is_empty() && defaults.args.is_empty() {
+        Guest::Attach => attach(
+            r,
+            Arc::new(s.try_clone()?),
+            guest_lock!(MAIN.lock().unwrap(), "lock.main.attach"),
+        )?,
+        Guest::Launch { tty } => {
+            if defaults.args.is_empty() {
                 return send(&s, &Frame::Exit(0));
             }
-            launch(job, defaults, Launch::Detached)?
+            launch(Job { tty, args: vec![] }, defaults, Launch::Main(None))?
         }
         Guest::Systemd => {
             ensure!(systemd_error.is_empty(), "{systemd_error}");
@@ -545,7 +619,14 @@ fn serve(s: UnixStream, defaults: &Defaults, systemd_error: &str) -> Result<()> 
             Frame::Exit(0)
         }
     };
-    send(&s, &response)
+    let result = send(&s, &response);
+    if attached
+        && matches!(response, Frame::Exit(_) | Frame::ShellExit(_))
+        && let Some((_, deadline)) = &mut *guest_lock!(EXIT.lock().unwrap(), "lock.exit.delivered")
+    {
+        *deadline = None;
+    }
+    result
 }
 fn poweroff() -> Result<()> {
     if std::process::id() != 1 {

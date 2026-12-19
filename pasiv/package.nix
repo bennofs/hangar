@@ -21,7 +21,9 @@ let
       cargoArtifacts = craneLib.buildDepsOnly args;
     } // extra);
   # Explicit binary targets let Cargo load members whose sources are omitted.
-  init = build pkgs.pkgsStatic "pasiv-init" [ ./guest/src ] "-p pasiv-guest --bins" {};
+  init = build pkgs.pkgsStatic "pasiv-init" [ ./guest/src ] "-p pasiv-guest --bins" {
+    cargoBuildExtraArgs = lib.optionalString faultInjection "--features pasiv-guest/fault-injection";
+  };
   guest = import ./guest { inherit pkgs init; };
   host = build pkgs "pasiv" [ ./server/src ./guest/src/lib.rs ] "-p pasiv-server" {
     cargoBuildExtraArgs = lib.optionalString faultInjection "--features pasiv-server/fault-injection";

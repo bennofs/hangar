@@ -20,5 +20,8 @@ serde_json.workspace = true
 name = "pasiv-init"
 path = "src/main.rs"
 
+[features]
+fault-injection = []
+
 [lints]
 workspace = true

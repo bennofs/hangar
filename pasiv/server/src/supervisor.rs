@@ -25,6 +25,7 @@ fn serial(v: &mut Vm) -> Result<()> {
                 break;
             }
             let mut log = ring.lock().unwrap();
+            checkpoint!("lock.serial.write", continue);
             log.extend(&buf[..n]);
             let discard = log.len().saturating_sub(65536);
             log.drain(..discard);
@@ -50,7 +51,11 @@ fn capacity(v: &mut Vm) -> Result<()> {
 // Keep guest-controlled reads off the lifecycle command loop. A report
 // belongs to one boot only, even when the VM is killed and restarted.
 fn monitor(v: &mut Vm) {
-    if !matches!(v.machine.mode, BootMode::Initrd | BootMode::Container) || v.live.exit.is_some() {
+    if !matches!(
+        v.mode(),
+        BootMode::Initrd | BootMode::Exec | BootMode::Container
+    ) || v.live.exit.is_some()
+    {
         return;
     }
     v.live.report = Default::default();
@@ -61,13 +66,17 @@ fn monitor(v: &mut Vm) {
             if let Ok(status) = runtime::guest(&vm, Guest::Status)
                 && let Ok(Some(code)) = serde_json::from_str::<Option<i32>>(&status)
             {
-                *vm.live.report.lock().unwrap() = Some(code);
+                let mut report = vm.live.report.lock().unwrap();
+                checkpoint!("lock.report.write", continue);
+                *report = Some(code);
                 break;
             }
         }
     });
 }
-fn boot(v: &mut Vm, restore: bool) -> Result<()> {
+fn boot(v: &mut Vm, mode: BootMode, restore: bool) -> Result<()> {
+    v.live.active = Some(mode);
+    v.live.retry = None;
     let start = if restore {
         Start::Restore(v.checkpoint.context("no checkpoint")?.dir(v).join("state"))
     } else {
@@ -75,16 +84,11 @@ fn boot(v: &mut Vm, restore: bool) -> Result<()> {
     };
     v.live.exit = None;
     runtime::boot(v, &start, network::tap)?;
+    v.live.booted = Some(Instant::now());
     if !restore {
-        match v.machine.mode {
-            BootMode::Initrd | BootMode::Container => {
-                runtime::guest(
-                    v,
-                    Guest::Launch(Job {
-                        args: v.machine.args.clone(),
-                        tty: v.machine.tty,
-                    }),
-                )?;
+        match v.mode() {
+            BootMode::Container => {
+                runtime::guest(v, Guest::Launch { tty: v.machine.tty })?;
             }
             BootMode::Systemd => {
                 runtime::guest(v, Guest::Systemd)?;
@@ -94,6 +98,27 @@ fn boot(v: &mut Vm, restore: bool) -> Result<()> {
     }
     monitor(v);
     Ok(())
+}
+impl Vm {
+    // Publish the disk-only copy through the inactive slot. A failure leaves
+    // the full checkpoint reachable until the spec and slot commit together.
+    fn downgrade(&mut self) -> Result<()> {
+        self.live.saved_mode = None;
+        self.checkpoint = if self.machine.checkpoint == Checkpoint::Disk {
+            let slot = self.next_slot();
+            let dst = slot.dir(self);
+            fs::create_dir(&dst)?;
+            runtime::clone_storage(
+                &self.checkpoint.context("missing checkpoint")?.dir(self),
+                &dst,
+            )?;
+            fs::create_dir(dst.join("state"))?;
+            Some(slot)
+        } else {
+            None
+        };
+        Ok(())
+    }
 }
 impl Pod {
     fn state(&mut self, state: &str) -> Result<()> {
@@ -109,6 +134,14 @@ impl Pod {
         let mut failure = None;
         for v in &mut self.vms {
             if v.live.running {
+                if v.live
+                    .watch
+                    .as_ref()
+                    .is_some_and(|w| matches!(w.wait_exit(Duration::ZERO), Ok(true)))
+                {
+                    v.live.running = false;
+                    continue;
+                }
                 match runtime::request_poweroff(v) {
                     Ok(stream) => v.live.poweroff = stream.map(Arc::new),
                     Err(e) => failure = Some(e),
@@ -130,6 +163,7 @@ impl Pod {
         for v in &mut self.vms {
             runtime::stop(v)?;
             v.live.running = false;
+            v.live.active = None;
             v.live.watch = None;
             v.live.poweroff = None;
         }
@@ -151,12 +185,15 @@ impl Pod {
         }
         self.state("stopped")
     }
-    fn start(&mut self, restore: bool) -> Result<()> {
+    fn start(&mut self, restore: bool, temporary: Option<BootMode>) -> Result<()> {
         ensure!(!self.spec.frozen, "frozen pod");
         ensure!(self.state == "stopped", "stop first");
         if restore {
+            ensure!(
+                self.vms.iter().any(|v| v.checkpoint.is_some()),
+                "no checkpoint"
+            );
             for v in &self.vms {
-                ensure!(v.checkpoint.is_some(), "no checkpoint");
                 for name in ["disk.before", "tpm-state.before"] {
                     let path = v.dir().join(name);
                     if path.try_exists()? {
@@ -168,8 +205,8 @@ impl Pod {
         self.state(if restore { "restoring" } else { "starting" })?;
         let mut next = self.clone();
         for v in next.vms.iter_mut().rev() {
-            if restore {
-                let src = v.checkpoint.context("no checkpoint")?.dir(v);
+            if restore && let Some(slot) = v.checkpoint {
+                let src = slot.dir(v);
                 for name in ["disk", "tpm-state"] {
                     let path = v.dir().join(name);
                     if path.try_exists()? {
@@ -178,7 +215,12 @@ impl Pod {
                 }
                 runtime::clone_storage(&src, &v.dir())?;
             }
-            boot(v, restore)?;
+            let saved = v.live.saved_mode.filter(|_| restore);
+            let mode = saved
+                .or(temporary.filter(|_| v.index == 0))
+                .unwrap_or(v.machine.mode);
+            v.live.failures = 0;
+            boot(v, mode, saved.is_some())?;
         }
         network::wire(&next.vms, &next.spec.links)?;
         next.state("running")?;
@@ -195,11 +237,11 @@ impl Pod {
         let v = &mut self.vms[i];
         runtime::stop(v)?;
         v.live.running = false;
-        boot(v, false)?;
+        boot(v, v.machine.mode, false)?;
         network::wire(&self.vms, &self.spec.links)?;
         self.state("running")
     }
-    // The catalog selects one slot across all VMs. Abandoned writes and
+    // The catalog selects a slot per VM. Abandoned writes and
     // superseded slots can be reclaimed after a crash without guessing.
     fn prune_checkpoints(&self) {
         for v in &self.vms {
@@ -216,10 +258,16 @@ impl Pod {
             }
         }
     }
-    fn publish_checkpoint(&mut self, slot: Option<Slot>) -> Result<()> {
+    fn publish_checkpoint(&mut self, capture: bool) -> Result<()> {
         let mut next = self.clone();
         for v in &mut next.vms {
-            v.checkpoint = slot;
+            let kind = if capture {
+                v.machine.checkpoint
+            } else {
+                Checkpoint::None
+            };
+            v.checkpoint = (kind != Checkpoint::None).then(|| v.next_slot());
+            v.live.saved_mode = (kind == Checkpoint::Full).then(|| v.mode());
         }
         save(&next, None)?;
         *self = next;
@@ -234,17 +282,25 @@ impl Pod {
         }
         for v in &self.vms {
             runtime::verify(v)?;
-            if !v.machine.mode.firmware() {
+            if !v.mode().firmware() {
                 runtime::guest(v, Guest::Sync)?;
             }
         }
-        let slot = match self.vms[0].checkpoint {
-            Some(Slot::A) => Slot::B,
-            _ => Slot::A,
-        };
+        ensure!(
+            copy_to.is_some()
+                || self
+                    .vms
+                    .iter()
+                    .any(|v| v.machine.checkpoint != Checkpoint::None),
+            "no VM permits checkpoints"
+        );
         let result = (|| -> Result<Value> {
             if copy_to.is_none() {
-                runtime::memory::compact(self.vms.iter())?;
+                runtime::memory::compact(
+                    self.vms
+                        .iter()
+                        .filter(|v| v.machine.checkpoint == Checkpoint::Full),
+                )?;
             }
             for v in &self.vms {
                 runtime::pause(v, true)?;
@@ -254,17 +310,27 @@ impl Pod {
                 return create_pod(&mut db()?, &ns, NewPod::Copy(self));
             }
             for v in &self.vms {
-                let dir = slot.dir(v);
+                if v.machine.checkpoint == Checkpoint::None {
+                    continue;
+                }
+                let dir = v.next_slot().dir(v);
                 fs::create_dir(&dir)?;
-                runtime::snapshot(v, &dir)?;
+                if v.machine.checkpoint == Checkpoint::Full {
+                    runtime::snapshot(v, &dir)?;
+                } else {
+                    runtime::clone_storage(&v.dir(), &dir)?;
+                    fs::create_dir(dir.join("state"))?;
+                }
             }
             for v in &self.vms {
                 runtime::ensure_running(v)?;
             }
             for v in &self.vms {
-                runtime::finish_snapshot(v, &slot.dir(v))?;
+                if v.machine.checkpoint == Checkpoint::Full {
+                    runtime::finish_snapshot(v, &v.next_slot().dir(v))?;
+                }
             }
-            self.publish_checkpoint(Some(slot))?;
+            self.publish_checkpoint(true)?;
             Ok(self.resource())
         })();
         if result.is_ok() {
@@ -283,33 +349,110 @@ impl Pod {
         }
         result
     }
-    fn add_vm(&mut self, machine: Machine) -> Result<Value> {
-        let mut next = self.addition(machine)?;
-        let index = self.vms.len();
+    fn receive_vm(
+        &mut self,
+        source: &str,
+        id: &str,
+        generation: u64,
+        spec: Machine,
+    ) -> Result<Value> {
+        ensure!(
+            source != self.id && !self.spec.frozen,
+            "invalid or frozen destination"
+        );
         let mut c = db()?;
-        provision(&mut c, Some(&self.id), &mut next, index, |c, next| {
-            let vm = &mut next.vms[index];
-            capacity(vm)?;
-            fs::create_dir(vm.dir())?;
-            blank_disk(&vm.dir())?;
-            serial(vm)?;
-            if self.state == "running" {
-                stage_vm(c, next)?;
-                boot(&mut next.vms[index], false)?;
-            }
-            Ok(())
+        let dir = load(&c, &self.namespace, source)?.vms[0].dir();
+        let lock = File::open(&dir)?;
+        lock.try_lock().context("source pod busy")?;
+        checkpoint!("lock.move.source");
+        check_source(&c, source)?;
+        let src = load(&c, &self.namespace, source)?;
+        ensure!(
+            src.state == "stopped" && !src.spec.frozen,
+            "source must be stopped and unfrozen"
+        );
+        ensure!(
+            src.vms.len() == 1 && src.vms[0].dir() == dir,
+            "only a standalone main VM can move"
+        );
+        let mut v = src.vm(id)?.clone();
+        check_generation(generation, v.generation)?;
+        capacity(&mut v)?;
+        let mut spec = spec;
+        (spec.cpus, spec.memory) = (v.machine.cpus, v.machine.memory);
+        ensure!(
+            spec == v.machine,
+            "move and configuration changes must be separate"
+        );
+        v.pod = self.id.clone();
+        v.index = self.vms.len();
+        v.generation += 1;
+        let mut next = self.clone();
+        next.vms.push(v);
+        next.validate()?;
+        if self.state == "stopped" {
+            serial(next.vms.last_mut().unwrap())?;
+        }
+        move_vm(&mut c, &src, &mut next, |v| {
+            serial(v)?;
+            boot(v, v.machine.mode, false)
         })?;
         *self = next;
-        Ok(self.vms[index].resource())
+        Ok(self.vm(id)?.resource())
+    }
+    fn delete_vm(&mut self, id: &str) -> Result<Value> {
+        let i = self.vm(id)?.index;
+        ensure!(
+            i != 0 && !self.spec.frozen,
+            "only sidecars in unfrozen pods can be removed"
+        );
+        ensure!(
+            !self.spec.links.iter().flatten().any(|(vm, _)| vm == id),
+            "remove links to this VM first"
+        );
+        let mut next = self.clone();
+        let v = next.vms.remove(i);
+        for (index, member) in next.vms.iter_mut().enumerate().skip(i) {
+            member.index = index;
+        }
+        next.validate()?;
+        let mut c = db()?;
+        if self.state == "running" {
+            runtime::stop(&v)?;
+        }
+        remove_sidecar(&mut c, &next, &v)?;
+        *self = next;
+        if let Err(e) = recover_provisioning(&mut c, Some(&self.id)) {
+            eprintln!("retiring sidecar: {e}");
+        }
+        Ok(json!({"deleted":true}))
     }
     fn update(&mut self, update: Replacement) -> Result<Value> {
         let (mut next, index) = self.replacement(&update)?;
         if let Some(i) = index {
+            let vm = &mut next.vms[i];
+            let mut original = self.vms[i].machine.clone();
+            // The wire spec omits host capacity. Keep it unchanged for live updates.
+            (vm.machine.cpus, vm.machine.memory) = (original.cpus, original.memory);
+            original.checkpoint = vm.machine.checkpoint;
             ensure!(
-                self.state == "stopped" && next.vms[i].checkpoint.is_none(),
+                original == vm.machine || (self.state == "stopped" && vm.checkpoint.is_none()),
                 "configuration requires cold stopped VM"
             );
-            capacity(&mut next.vms[i])?;
+            if self.state == "stopped" {
+                capacity(vm)?;
+            }
+            if vm.saved() > vm.machine.checkpoint {
+                let result = vm
+                    .downgrade()
+                    .and_then(|_| publish(&mut db()?, &mut next, index));
+                if result.is_ok() {
+                    *self = next;
+                }
+                self.prune_checkpoints();
+                result?;
+                return Ok(self.vms[i].resource());
+            }
         } else {
             ensure!(!next.spec.frozen || self.state != "running", "running pod");
         }
@@ -338,6 +481,7 @@ impl Pod {
         let dir = source.vms[0].dir();
         let lock = File::open(&dir)?;
         lock.try_lock_shared().context("source pod busy")?;
+        checkpoint!("lock.replace.source");
         let source = load(&c, &self.namespace, from)?;
         ensure!(source.vms[0].dir() == dir, "source pod changed");
         ensure!(source.state == "stopped", "stop source first");
@@ -370,13 +514,21 @@ impl Pod {
         let _guard = if self.state == "stopped" {
             let dir = File::open(self.vms[0].dir())?;
             dir.lock()?;
+            checkpoint!("lock.pod.command");
+            check_source(&db()?, &self.id)?;
             Some(dir)
         } else {
             None
         };
         let op = match r.command {
             PodCommand::Control(op) => op,
-            PodCommand::Add(spec) => return self.add_vm(spec),
+            PodCommand::Move {
+                source,
+                vm,
+                generation,
+                spec,
+            } => return self.receive_vm(&source, &vm, generation, spec),
+            PodCommand::DeleteVm(id) => return self.delete_vm(&id),
             PodCommand::Replace(update) => return self.update(update),
             PodCommand::Remove => {
                 ensure!(self.state == "stopped", "stop first");
@@ -392,9 +544,9 @@ impl Pod {
                 return Ok(Value::Null);
             }
             Serial { vm } => {
-                return Ok(
-                    json!({"data":self.vm(&vm)?.live.log.lock().unwrap().iter().copied().collect::<Vec<_>>()}),
-                );
+                let log = self.vm(&vm)?.live.log.lock().unwrap();
+                checkpoint!("lock.serial.read");
+                return Ok(json!({"data":log.iter().copied().collect::<Vec<_>>()}));
             }
             Metrics { vm } => {
                 let v = self.vm(&vm)?;
@@ -408,8 +560,16 @@ impl Pod {
                 m["capacity_bytes"] = json!(meta.len());
                 return Ok(m);
             }
-            Start { .. } => self.start(false)?,
-            Restore { .. } => self.start(true)?,
+            Start { initrd, exec, .. } => {
+                let mode = match (initrd, exec) {
+                    (true, true) => bail!("choose initrd or exec"),
+                    (true, false) => Some(BootMode::Initrd),
+                    (false, true) => Some(BootMode::Exec),
+                    _ => None,
+                };
+                self.start(false, mode)?
+            }
+            Restore { .. } => self.start(true, None)?,
             Stop { .. } | Kill(_) => {
                 ensure!(self.state == "running", "not running");
                 match op {
@@ -424,7 +584,7 @@ impl Pod {
                 return self.capture(Some(to_namespace.unwrap_or_else(|| self.namespace.clone())));
             }
             Checkpoint { .. } => return self.capture(None),
-            Discard { .. } => self.publish_checkpoint(None)?,
+            Discard { .. } => self.publish_checkpoint(false)?,
         }
         Ok(self.resource())
     }
@@ -433,7 +593,11 @@ impl Pod {
             "running" => {
                 for v in &mut self.vms {
                     runtime::recover(v)?;
-                    monitor(v);
+                    if v.live.exit.is_some() && v.index != 0 {
+                        v.live.retry = Some(Instant::now());
+                    } else {
+                        monitor(v);
+                    }
                 }
                 network::wire(&self.vms, &self.spec.links)?;
             }
@@ -452,6 +616,18 @@ impl Pod {
             _ => self.shutdown()?,
         }
         Ok(())
+    }
+    // Delay repeated early sidecar failures without blocking the command loop.
+    fn schedule_restart(&mut self, i: usize) {
+        let live = &mut self.vms[i].live;
+        if live
+            .booted
+            .is_some_and(|t| t.elapsed() >= Duration::from_secs(30))
+        {
+            live.failures = 0;
+        }
+        live.retry = Some(Instant::now() + Duration::from_millis(250 << live.failures.min(7)));
+        live.failures = live.failures.saturating_add(1);
     }
     fn tick(&mut self) -> Result<()> {
         if self.graceful {
@@ -479,18 +655,34 @@ impl Pod {
         if self.state != "running" {
             return Ok(());
         }
+        if self.vms[0].live.exit.is_some() {
+            return self.stop();
+        }
         for i in 0..self.vms.len() {
             let v = &self.vms[i];
+            if let Some(deadline) = v.live.retry {
+                if Instant::now() >= deadline {
+                    return self.restart(i);
+                }
+                continue;
+            }
             let w = v.live.watch.as_ref().context("missing pidfd")?;
             if w.wait_exit(Duration::ZERO)? {
-                if i != 0 || w.reboot_requested() {
+                if i != 0 {
+                    self.schedule_restart(i);
+                    continue;
+                }
+                if w.reboot_requested() {
                     return self.restart(i);
                 }
                 return self.shutdown();
             }
-            let report = v.live.report.lock().unwrap().take();
+            let report = {
+                let mut report = v.live.report.lock().unwrap();
+                checkpoint!("lock.report.read", continue);
+                report.take()
+            };
             if let Some(code) = report {
-                let stop = v.machine.stop_on_exit;
                 self.vms[i].live.exit = Some((
                     code,
                     std::time::SystemTime::now()
@@ -498,20 +690,37 @@ impl Pod {
                         .as_secs(),
                 ));
                 save(self, Some(i))?;
-                if stop {
-                    if i == 0 {
-                        return self.stop();
-                    }
-                    return self.restart(i);
+                if i == 0 {
+                    return self.stop();
                 }
+                self.schedule_restart(i);
             }
         }
         Ok(())
     }
 }
 pub fn serve(id: &str) -> Result<()> {
-    recover_provisioning(&mut db()?, Some(id))?;
-    let mut p = supervisor_pod(&db()?, id)?;
+    let mut catalog = db()?;
+    recover_provisioning(&mut catalog, Some(id))?;
+    // A move commits in the destination supervisor. Keep the ownership
+    // check cheap for idle sources and retire after any in-flight exports.
+    let mut exists = catalog.prepare("SELECT EXISTS(SELECT 1 FROM pods WHERE id=?)")?;
+    let mut owns_pod = || exists.query_row([id], |r| r.get::<_, bool>(0));
+    if !owns_pod()? {
+        return Ok(());
+    }
+    let mut p = supervisor_pod(&catalog, id)?;
+    let startup_lock = if p.state == "stopped" {
+        let lock = File::open(p.vms[0].dir())?;
+        lock.lock()?;
+        checkpoint!("lock.pod.startup");
+        if !owns_pod()? {
+            return Ok(());
+        }
+        Some(lock)
+    } else {
+        None
+    };
     for v in &mut p.vms {
         capacity(v)?;
         serial(v)?;
@@ -526,6 +735,7 @@ pub fn serve(id: &str) -> Result<()> {
             p.shutdown()?;
         }
     }
+    drop(startup_lock);
     let path = root().join(format!("{id}.sock"));
     let listener = bind(&path)?;
     // Defer the stop reply while continuing to accept a client-directed kill.
@@ -563,14 +773,13 @@ pub fn serve(id: &str) -> Result<()> {
             } else if !streaming {
                 let _ = reply(&s, result);
             }
-            if p.state == "deleted" {
-                fs::remove_file(path)?;
-                // Deletion has already replied. Keep anonymous snapshots alive until EOF.
-                for worker in exports {
-                    let _ = worker.join();
-                }
-                return Ok(());
+        }
+        if p.state == "deleted" || (p.state == "stopped" && !owns_pod()?) {
+            let _ = fs::remove_file(&path);
+            for worker in exports {
+                let _ = worker.join();
             }
+            return Ok(());
         }
         if let Err(e) = p.tick() {
             eprintln!("monitor: {e:#}");
@@ -590,6 +799,16 @@ pub fn serve(id: &str) -> Result<()> {
 mod crash_tests {
     use super::*;
 
+    fn add_standalone(p: &mut Pod, machine: Machine) -> Result<()> {
+        let created = create_pod(&mut db()?, &p.namespace, NewPod::Blank(machine.clone()))?;
+        p.receive_vm(
+            created["pod"].as_str().unwrap(),
+            created["vm"].as_str().unwrap(),
+            1,
+            machine,
+        )?;
+        Ok(())
+    }
     #[test]
     fn no_orphans_after_create() -> Result<()> {
         check_recovery("create")
@@ -601,7 +820,7 @@ mod crash_tests {
     }
 
     #[test]
-    fn no_orphans_after_live_add() -> Result<()> {
+    fn no_orphans_after_live_move() -> Result<()> {
         check_recovery("add")
     }
 
@@ -626,7 +845,7 @@ mod crash_tests {
             ensure!(run("setup")?.success(), "setup failed");
             let point = if operation == "replace" {
                 "replace.staged"
-            } else if operation == "copy" {
+            } else if operation == "copy" || operation == "add" {
                 "clone.created"
             } else {
                 "storage.ready"
@@ -668,13 +887,22 @@ mod crash_tests {
                     create_pod(&mut c, "test", NewPod::Blank(Machine::default()))?;
                     if operation == "copy" {
                         // Crash on the first disk, before the second directory exists.
-                        all_pods(&c)?.remove(0).add_vm(Machine::default())?;
+                        add_standalone(&mut all_pods(&c)?.remove(0), Machine::default())?;
+                    } else if operation == "add" {
+                        create_pod(&mut c, "test", NewPod::Blank(Machine::default()))?;
                     }
                 }
             }
             "recover" => {
                 let pods = all_pods(&c)?;
-                assert_eq!(pods.len(), usize::from(operation != "create"));
+                assert_eq!(
+                    pods.len(),
+                    match operation.as_str() {
+                        "create" => 0,
+                        "add" => 2,
+                        _ => 1,
+                    }
+                );
                 let mut expected = BTreeSet::new();
                 for pod in pods {
                     recover_provisioning(&mut c, Some(&pod.id))?;
@@ -707,7 +935,9 @@ mod crash_tests {
                         create_pod(&mut c, "test", NewPod::Copy(&pod))?;
                     } else {
                         pod.state = "running".into();
-                        pod.add_vm(Machine::default())?;
+                        let src = all_pods(&c)?.remove(1);
+                        let vm = &src.vms[0];
+                        pod.receive_vm(&src.id, &vm.id, vm.generation, vm.machine.clone())?;
                     }
                 }
                 bail!("operation completed without crashing");
@@ -735,10 +965,13 @@ mod crash_tests {
             let copy = create_pod(c, "test", NewPod::Copy(&target))?;
             let mut src = load(c, "test", copy["pod"].as_str().unwrap())?;
             assert_eq!(pod_hash(&target)?, pod_hash(&src)?);
-            src.add_vm(Machine {
-                interfaces: 1,
-                ..Default::default()
-            })?;
+            add_standalone(
+                &mut src,
+                Machine {
+                    interfaces: 1,
+                    ..Default::default()
+                },
+            )?;
             src.update(Replacement::Pod {
                 generation: 1,
                 spec: PodSpec {
@@ -754,7 +987,11 @@ mod crash_tests {
                 fs::write(cp.join("disk"), b"saved")?;
                 fs::write(cp.join("state/config"), b"config")?;
             }
-            return src.publish_checkpoint(Some(Slot::B));
+            for v in &mut src.vms {
+                v.checkpoint = Some(Slot::B);
+                v.live.saved_mode = Some(v.machine.mode);
+            }
+            return save(&src, None);
         }
         let mut pods = all_pods(c)?;
         let mut target = pods.remove(pods.iter().position(|p| p.spec.frozen).unwrap());
@@ -773,6 +1010,7 @@ mod crash_tests {
         assert_eq!(before, pod_hash(&target)?);
         let guard = File::open(src.vms[0].dir())?;
         guard.lock()?;
+        checkpoint!("lock.test.source");
         assert!(target.replace(&src.id, &before).is_err());
         drop(guard);
         let request = PodRequest {

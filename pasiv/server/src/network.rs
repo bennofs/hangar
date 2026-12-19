@@ -296,7 +296,7 @@ pub fn tap(v: &Vm) -> Result<()> {
             "tap0",
             "nodad",
         ])?;
-        if v.machine.mode.firmware() {
+        if v.mode().firmware() {
             advertise(v)?;
         }
     }

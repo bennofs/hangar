@@ -45,22 +45,22 @@ use rusqlite::{Connection, params};
 use std::collections::{BTreeSet, VecDeque};
 use std::os::unix::{fs::PermissionsExt, net::UnixListener};
 
+#[cfg(any(test, feature = "fault-injection"))]
+fn checkpoint(name: &str) -> Result<()> {
+    if cfg!(test) && env::var_os("PASIV_TEST_ROOT").is_none() {
+        return Ok(());
+    }
+    inject_fault(&root().join("fault"), name)
+}
 macro_rules! checkpoint {
     ($name:literal) => {
         #[cfg(any(test, feature = "fault-injection"))]
-        if (!cfg!(test) || env::var_os("PASIV_TEST_ROOT").is_some())
-            && let Ok(fault) = fs::read_to_string(root().join("fault"))
-        {
-            let fault = fault.trim();
-            let crash = fault == concat!("crash:", $name);
-            if crash || fault == $name {
-                fs::remove_file(root().join("fault"))?;
-                if crash {
-                    // Skip destructors, just as on unexpected process loss.
-                    std::process::exit(86);
-                }
-                bail!("injected {}", $name);
-            }
+        checkpoint($name)?;
+    };
+    ($name:literal, $on_error:expr) => {
+        #[cfg(any(test, feature = "fault-injection"))]
+        if checkpoint($name).is_err() {
+            $on_error
         }
     };
 }
@@ -106,8 +106,9 @@ impl Backend {
 #[derive(Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum BootMode {
-    #[default]
     Initrd,
+    Exec,
+    #[default]
     Container,
     Systemd,
     Uefi,
@@ -117,6 +118,22 @@ impl BootMode {
     fn firmware(self) -> bool {
         matches!(self, Self::Uefi | Self::Windows)
     }
+}
+fn persistent_mode<'de, D: serde::Deserializer<'de>>(d: D) -> Result<BootMode, D::Error> {
+    match BootMode::deserialize(d)? {
+        BootMode::Initrd | BootMode::Exec => {
+            Err(serde::de::Error::custom("temporary boot requires start"))
+        }
+        mode => Ok(mode),
+    }
+}
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Checkpoint {
+    None,
+    Disk,
+    #[default]
+    Full,
 }
 enum Start {
     Cold,
@@ -135,10 +152,10 @@ struct PodSpec {
 #[serde(default, deny_unknown_fields)]
 struct Machine {
     backend: Backend,
+    #[serde(deserialize_with = "persistent_mode")]
     mode: BootMode,
-    args: Vec<String>,
+    checkpoint: Checkpoint,
     tty: bool,
-    stop_on_exit: bool,
     uplink: bool,
     #[serde(default = "five")]
     interfaces: u8,
@@ -152,6 +169,15 @@ fn five() -> u8 {
 }
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Runtime {
+    active: Option<BootMode>,
+    // Only full snapshots resume the saved boot environment.
+    saved_mode: Option<BootMode>,
+    #[serde(skip)]
+    booted: Option<Instant>,
+    #[serde(skip)]
+    retry: Option<Instant>,
+    #[serde(skip)]
+    failures: u32,
     // A replacement publishes a new storage directory without changing the VM ID.
     #[serde(default)]
     storage: Option<String>,
@@ -200,6 +226,23 @@ struct Vm {
     index: usize,
 }
 impl Vm {
+    fn mode(&self) -> BootMode {
+        self.live.active.unwrap_or(self.machine.mode)
+    }
+    fn saved(&self) -> Checkpoint {
+        match (self.checkpoint, self.live.saved_mode) {
+            (None, _) => Checkpoint::None,
+            (_, None) => Checkpoint::Disk,
+            _ => Checkpoint::Full,
+        }
+    }
+    fn next_slot(&self) -> Slot {
+        if self.checkpoint == Some(Slot::A) {
+            Slot::B
+        } else {
+            Slot::A
+        }
+    }
     fn storage(&self) -> &str {
         self.live.storage.as_deref().unwrap_or(&self.id)
     }
@@ -213,15 +256,30 @@ impl Vm {
         format!("pz{}", &self.id[..12])
     }
     fn mac(&self, i: u8) -> String {
+        let hash = blake3::hash(format!("{}:{i}", self.id).as_bytes());
+        let b = hash.as_bytes();
         format!(
-            "02:50:00:{:02x}:{:02x}:{i:02x}",
-            self.index >> 8,
-            self.index & 255
+            "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+            (b[0] & 0xfc) | 2,
+            b[1],
+            b[2],
+            b[3],
+            b[4],
+            b[5]
         )
     }
     fn resource(&self) -> Value {
-        json!({"pod":self.pod,"vm":self.id,"generation":self.generation,"spec":VmSpec {pod:Some(self.pod.clone()),machine:self.machine.clone()},
-        "status":{"running":self.live.running,"exit":self.live.exit,"checkpoint":self.checkpoint.is_some(),"checkpoint_slot":self.checkpoint,"network":self.lease.map(network::Lease::addresses)}})
+        json!({
+            "pod":self.pod, "vm":self.id, "generation":self.generation,
+            "spec":VmSpec {pod:Some(self.pod.clone()),machine:self.machine.clone()},
+            "status":{
+                "running":self.live.running,"exit":self.live.exit,
+                "checkpoint":self.saved(),"checkpoint_slot":self.checkpoint,
+                "checkpoint_boot":self.live.saved_mode,
+                "boot":self.live.active.filter(|_|self.live.running),
+                "network":self.lease.map(network::Lease::addresses)
+            }
+        })
     }
 }
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -241,7 +299,7 @@ impl Pod {
     }
     fn resource(&self) -> Value {
         json!({"pod":self.id,"generation":self.generation,"spec":self.spec,
-        "status":{"state":self.state,"checkpoint":self.vms.first().is_some_and(|v| v.checkpoint.is_some())},"vms":self.vms.iter().map(Vm::resource).collect::<Vec<_>>()})
+        "status":{"state":self.state,"checkpoint":self.vms.iter().any(|v| v.checkpoint.is_some())},"vms":self.vms.iter().map(Vm::resource).collect::<Vec<_>>()})
     }
     fn validate(&self) -> Result<()> {
         ensure!(
@@ -322,7 +380,7 @@ impl SupervisorOp {
     fn target(&self) -> Resource<'_> {
         use SupervisorOp::*;
         match self {
-            Start { pod }
+            Start { pod, .. }
             | Restore { pod }
             | Stop { pod }
             | Hash { pod }
@@ -355,7 +413,13 @@ enum Replacement {
 #[derive(Serialize, Deserialize)]
 enum PodCommand {
     Control(SupervisorOp),
-    Add(Machine),
+    Move {
+        source: String,
+        vm: String,
+        generation: u64,
+        spec: Machine,
+    },
+    DeleteVm(String),
     Replace(Replacement),
     Remove,
 }
@@ -413,16 +477,6 @@ impl Pod {
         next.validate()?;
         Ok((next, index))
     }
-    fn addition(&self, machine: Machine) -> Result<Pod> {
-        let mut next = self.clone();
-        ensure!(
-            self.vms[0].checkpoint.is_none(),
-            "discard checkpoint before adding a VM"
-        );
-        next.append_vm(self.vms[0].network_group, machine)?;
-        next.validate()?;
-        Ok(next)
-    }
 }
 
 fn create(c: &mut Connection, ns: &str, kind: Kind, spec: serde_cbor::Value) -> Result<Value> {
@@ -431,16 +485,7 @@ fn create(c: &mut Connection, ns: &str, kind: Kind, spec: serde_cbor::Value) -> 
         Kind::Namespace => bail!("cannot create namespace"),
         Kind::Pod => bail!("create a VM without a pod"),
         Kind::Metadata => mutate_metadata(c, ns, MetadataOp::Create(from_value(spec)?)),
-        Kind::Vm => {
-            let VmSpec { pod, machine } = from_value(spec)?;
-            let Some(id) = pod else {
-                return create_pod(c, ns, NewPod::Blank(machine));
-            };
-            Kind::Pod.validate_id(&id)?;
-            let p = load(c, ns, &id)?;
-            p.addition(machine.clone())?;
-            submit(&p, PodCommand::Add(machine))
-        }
+        Kind::Vm => create_pod(c, ns, NewPod::Blank(from_value(spec)?)),
     }
 }
 
@@ -471,7 +516,17 @@ fn update(
             let VmSpec { pod, machine: spec } = from_value(spec)?;
             let vm = id;
             let p = target_pod(c, ns, Resource::Vm(&vm))?;
-            ensure!(pod.is_none_or(|id| id == p.id), "VM pod is immutable");
+            if let Some(id) = pod.filter(|id| *id != p.id) {
+                return submit(
+                    &load(c, ns, &id)?,
+                    PodCommand::Move {
+                        source: p.id,
+                        vm,
+                        generation,
+                        spec,
+                    },
+                );
+            }
             (
                 p,
                 Replacement::Vm {
@@ -603,21 +658,46 @@ fn dispatch_regular(s: &UnixStream, mut input: BufReader<UnixStream>, r: Request
                         mutate_metadata(&mut c, ns, MetadataOp::Delete { metadata: id })
                     }
                     Kind::Pod => submit(&load(&c, ns, &id)?, PodCommand::Remove),
-                    Kind::Vm => bail!("delete the parent pod"),
+                    Kind::Vm => submit(
+                        &target_pod(&c, ns, Resource::Vm(&id))?,
+                        PodCommand::DeleteVm(id),
+                    ),
                     Kind::Namespace => bail!("cannot delete namespace"),
                 };
             }
             BrokerOp::Metrics {} => return metrics::namespace(&list(&c, ns)?),
-            BrokerOp::Exec { vm, args, tty } => (vm, Guest::Run(Job { args, tty })),
+            BrokerOp::Exec {
+                vm,
+                args,
+                tty,
+                main,
+            } => {
+                ensure!(!args.is_empty(), "exec requires a command");
+                let job = Job { args, tty };
+                (
+                    vm,
+                    if main {
+                        Guest::Main(job)
+                    } else {
+                        Guest::Run(job)
+                    },
+                )
+            }
             BrokerOp::Attach { vm } => (vm, Guest::Attach),
         },
     };
     let p = target_pod(&c, ns, Resource::Vm(&vm))?;
     let v = p.vm(&vm)?;
     ensure!(
-        p.state == "running" && !v.machine.mode.firmware(),
+        p.state == "running" && v.live.running && !v.mode().firmware(),
         "agent unavailable"
     );
+    if matches!(msg, Guest::Main(_)) {
+        ensure!(
+            v.index == 0 && v.mode() != BootMode::Systemd,
+            "main exec requires the primary VM with Pasiv init"
+        );
+    }
     runtime::verify(v)?;
     let guest = runtime::stream(v, &msg)?;
     guest.set_read_timeout(None)?;
@@ -676,6 +756,7 @@ fn main() -> Result<()> {
     fs::set_permissions(root(), fs::Permissions::from_mode(0o700))?;
     let lock = File::create(root().join("lock"))?;
     lock.try_lock()?;
+    checkpoint!("lock.daemon");
     POOL.set(pool).unwrap();
     let interrupted = init()?;
     network::reload_firewall()?;
@@ -705,6 +786,21 @@ mod tests {
         let spec: VmSpec = serde_json::from_value(json!({"pod":"p","tty":true})).unwrap();
         assert_eq!(spec.pod.as_deref(), Some("p"));
         assert!(spec.machine.tty);
+        assert!(spec.machine.mode == BootMode::Container);
+        assert!(spec.machine.checkpoint == Checkpoint::Full);
+        for invalid in [
+            json!({"mode":"initrd"}),
+            json!({"mode":"exec"}),
+            json!({"args":[]}),
+            json!({"stop_on_exit":false}),
+            json!({"checkpoint":false}),
+            json!({"pod":"p"}),
+        ] {
+            assert!(
+                serde_json::from_value::<Machine>(invalid.clone()).is_err(),
+                "{invalid}"
+            );
+        }
         assert_eq!(spec.machine.interfaces, 5);
         assert!(serde_json::from_value::<VmSpec>(json!({"pod":"p","extra":0})).is_err());
     }
@@ -756,7 +852,7 @@ mod tests {
                 pod: "p".into(),
                 to_namespace: Some("other".into()),
             }),
-            PodCommand::Add(Machine::default()),
+            PodCommand::DeleteVm("v".into()),
             PodCommand::Replace(Replacement::Pod {
                 generation: 1,
                 spec: PodSpec::default(),

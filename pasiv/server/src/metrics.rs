@@ -27,7 +27,6 @@ pub fn sample(v: &Vm) -> Result<Value> {
         }
     };
 
-    let machine = &v.machine;
     let p = runtime::verify(v)?;
     let cg = fs::read_to_string(p.join("cgroup"))?;
     let group = Path::new("/sys/fs/cgroup").join(
@@ -59,7 +58,7 @@ pub fn sample(v: &Vm) -> Result<Value> {
             },
         );
     }
-    if !machine.mode.firmware() {
+    if !v.mode().firmware() {
         match runtime::guest(v, Guest::Metrics) {
             Ok(s) => data["untrusted_guest"] = json!(s),
             Err(_) => missing.push("untrusted_guest".into()),

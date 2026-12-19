@@ -2,15 +2,22 @@
 # Run from a checkout against a dedicated NixOS test machine.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-host=${1:?usage: tests/run.sh root@host [quick|full]}
+host=${1:?usage: tests/run.sh root@host [quick|full|faults|crashes]}
 mode=${2:-quick}
 case $mode in
   quick) pkg=$(./build --dev);;
-  full|crashes) pkg=$(./build .#fault-injection);;
+  full|faults|crashes) pkg=$(./build .#fault-injection);;
   *) exit 2;;
 esac
-functional=$(./build .#functional)
-paths=("$pkg" "$functional")
+paths=("$pkg")
+if [[ $mode == quick || $mode == full ]]; then
+  functional=$(./build .#functional)
+  paths+=("$functional")
+fi
+if [[ $mode != quick ]]; then
+  faults=$(./build .#faults)
+  paths+=("$faults")
+fi
 if [[ $mode == full ]]; then
   systemd=$(./build .#systemd)
   uefi=$(./build .#uefi)
@@ -18,7 +25,7 @@ if [[ $mode == full ]]; then
 fi
 nix copy --to "ssh://$host" "${paths[@]}"
 dir=$(ssh "$host" mktemp -d)
-ssh "$host" bash -s -- "$dir" "$pkg" "$functional" "$mode" "${systemd:-}" "${uefi:-}" <<'REMOTE'
+ssh "$host" bash -s -- "$dir" "$pkg" "${functional:--}" "$mode" "${systemd:--}" "${uefi:--}" "${faults:--}" <<'REMOTE'
 set -euo pipefail
 cd "$1"
 args=()
@@ -65,16 +72,16 @@ else
   fi
   systemd-run "${service_env[@]}" --collect --unit pasiv --service-type=exec "$2/bin/pasivd" "${args[@]}"
 fi
+if [[ $4 != quick ]]; then fault_daemon=yes; fi
 export PASIV_RESTART=1
 if [[ $4 == full ]]; then
-  fault_daemon=yes
   export PASIV_IMAGES=1 SYSTEMD_IMAGE="$5" UEFI_IMAGE="$6"
-  export PASIV_FAULTS=1 PASIV_SNAPSHOTS=1
+  export PASIV_SNAPSHOTS=1
 fi
 if [[ $4 == crashes ]]; then
-  fault_daemon=yes
   export PASIV_CRASHES_ONLY=1
 fi
 sleep 1
-"$3/bin/functional"
+if [[ $3 != - ]]; then "$3/bin/functional"; fi
+if [[ $7 != - ]]; then "$7/bin/faults"; fi
 REMOTE

@@ -136,7 +136,10 @@ fn prepare(kind: &str, source: Option<&String>) -> Result<()> {
         );
         reference.as_str()
     } else {
-        io::copy(&mut io::stdin().lock(), &mut File::create_new("archive")?)?;
+        io::copy(
+            &mut pasiv_guest::guest_lock!(io::stdin().lock(), "lock.import.archive"),
+            &mut File::create_new("archive")?,
+        )?;
         "oci-archive:archive"
     };
     tool(
@@ -223,7 +226,10 @@ fn unpack() -> Result<Value> {
 fn main() -> Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
     let result = match args.first().map(String::as_str) {
-        Some("raw") => raw(io::stdin().lock())?,
+        Some("raw") => raw(pasiv_guest::guest_lock!(
+            io::stdin().lock(),
+            "lock.import.raw"
+        ))?,
         Some("https") => https()?,
         Some("prepare") => {
             prepare(args.get(1).context("missing filesystem")?, args.get(2))?;

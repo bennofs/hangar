@@ -206,10 +206,6 @@ pub fn stream(v: &Vm, msg: &Guest) -> Result<UnixStream> {
         .with_context(|| format!("VM {} waiting for vsock CONNECT 1024", v.id))?;
     ensure!(line.starts_with("OK "), "vsock not ready");
     send(&s, msg)?;
-    #[cfg(feature = "fault-injection")]
-    if matches!(msg, Guest::Launch(_) | Guest::Systemd) {
-        checkpoint!("guest.sent");
-    }
     Ok(s)
 }
 pub fn guest(v: &Vm, msg: Guest) -> Result<String> {
@@ -251,7 +247,7 @@ pub(super) fn watch(v: &mut Vm, pid: u32) -> Result<()> {
     use rustix::process::{Pid, PidfdFlags, pidfd_open};
     let pid = Pid::from_raw(pid.try_into()?).context("invalid VMM PID")?;
     let pidfd = File::from(pidfd_open(pid, PidfdFlags::empty())?);
-    let reboot = if v.machine.mode.firmware() {
+    let reboot = if v.mode().firmware() {
         None
     } else {
         // Stage outside the VMM-writable directory, then publish the host
@@ -274,7 +270,7 @@ pub(super) fn watch(v: &mut Vm, pid: u32) -> Result<()> {
 pub fn recover(v: &mut Vm) -> Result<()> {
     watch(v, pid(v)?)?;
     verify(v)?;
-    if v.machine.mode == BootMode::Windows {
+    if v.mode() == BootMode::Windows {
         tpm::verify(v)?;
     }
     ensure_running(v)
@@ -297,7 +293,7 @@ pub fn ensure_running(v: &Vm) -> Result<()> {
 // replying, so only the VMM pidfd establishes that shutdown completed.
 pub fn request_poweroff(v: &Vm) -> Result<Option<UnixStream>> {
     verify(v)?;
-    if v.machine.mode.firmware() {
+    if v.mode().firmware() {
         api(v, "PUT", "/api/v1/vm.power-button", Value::Null)?;
         Ok(None)
     } else {
@@ -442,7 +438,7 @@ pub fn boot(v: &mut Vm, start: &Start, attach: impl FnOnce(&Vm) -> Result<()>) -
     ] {
         property(s)
     }
-    if v.machine.mode == BootMode::Windows {
+    if v.mode() == BootMode::Windows {
         tpm::start(v)?;
         property(&format!("BindsTo={}", tpm::unit(v)));
         property(&format!("After={}", tpm::unit(v)));
@@ -456,14 +452,14 @@ pub fn boot(v: &mut Vm, start: &Start, attach: impl FnOnce(&Vm) -> Result<()>) -
     for p in fs::read_to_string(env::var("PASIV_CLOSURE")?)?.lines() {
         property(&format!("BindReadOnlyPaths={p}"))
     }
-    if v.machine.mode.firmware() {
+    if v.mode().firmware() {
         property(&format!(
             "BindReadOnlyPaths={}:/firmware",
             env::var("PASIV_FIRMWARE")?
         ));
     } else {
         for f in ["kernel", "initrd"] {
-            let src = if v.machine.mode == BootMode::Initrd && f == "initrd" {
+            let src = if v.mode() == BootMode::Initrd && f == "initrd" {
                 "tools-initrd"
             } else {
                 f
@@ -489,7 +485,7 @@ pub fn boot(v: &mut Vm, start: &Start, attach: impl FnOnce(&Vm) -> Result<()>) -
         cmd.args(["--seccomp", "true"]);
         // Managed guests need identity, network and workload setup after reset.
         // Firmware guests can reboot directly in Cloud Hypervisor.
-        if !v.machine.mode.firmware() {
+        if !v.mode().firmware() {
             cmd.args(["--guest-reset-action", "exit-vmm"]);
         }
     }
@@ -515,7 +511,7 @@ pub fn boot(v: &mut Vm, start: &Start, attach: impl FnOnce(&Vm) -> Result<()>) -
     for d in [&disk, &jail.join("save")] {
         std::os::unix::fs::chown(d, Some(v.live.uid), Some(v.live.uid))?;
     }
-    if v.machine.mode == BootMode::Windows {
+    if v.mode() == BootMode::Windows {
         tpm::verify(v)?;
     }
     attach(v)?;
@@ -544,7 +540,7 @@ pub fn boot(v: &mut Vm, start: &Start, attach: impl FnOnce(&Vm) -> Result<()>) -
             )?;
         } else {
             // Cloud Hypervisor does not support COW mappings with virtio-mem.
-            let mode = if memory::boot_mib(&v.machine) < v.machine.memory {
+            let mode = if memory::boot_mib(v) < v.machine.memory {
                 "Copy"
             } else {
                 "CopyOnWrite"
@@ -559,7 +555,7 @@ pub fn boot(v: &mut Vm, start: &Start, attach: impl FnOnce(&Vm) -> Result<()>) -
     } else {
         configure(v, 1)?;
     }
-    if !v.machine.mode.firmware() {
+    if !v.mode().firmware() {
         // A single vsock attempt can consume the whole 10s socket timeout
         // while a busy host is still booting the guest. Allow another try.
         let deadline = Instant::now() + Duration::from_secs(30);
@@ -570,6 +566,7 @@ pub fn boot(v: &mut Vm, start: &Start, attach: impl FnOnce(&Vm) -> Result<()>) -
                     format!("p-{}", &v.id[..12]),
                     v.lease.map(network::Lease::addresses).unwrap_or_default(),
                     v.lease.map_or(0, |l| l.bits),
+                    (0..v.machine.interfaces).map(|i| v.mac(i)).collect(),
                 ),
             ) {
                 Ok(_) => break,
@@ -593,6 +590,7 @@ pub fn boot(v: &mut Vm, start: &Start, attach: impl FnOnce(&Vm) -> Result<()>) -
             }
         }
     }
+    checkpoint!("guest.sent");
     // Firecracker accepts resize requests only after driver activation.
     memory::expand(v)?;
     verify(v)?;
@@ -601,15 +599,15 @@ pub fn boot(v: &mut Vm, start: &Start, attach: impl FnOnce(&Vm) -> Result<()>) -
 }
 fn configure(v: &Vm, count: usize) -> Result<()> {
     let machine = &v.machine;
-    let base = memory::boot_mib(machine);
+    let base = memory::boot_mib(v);
     let extra = (machine.memory - base).next_multiple_of(128);
     // Allow some hotplugged blocks to hold kernel allocations (including
     // page metadata) when boot memory is small relative to total RAM.
     let cmdline = format!(
         "console=ttyS0 reboot=k panic=1 quiet random.trust_cpu=on memhp_default_state=online memory_hotplug.online_policy=auto-movable{}",
-        if machine.mode == BootMode::Initrd {
+        if v.mode() == BootMode::Initrd {
             " pasiv.initrd=1"
-        } else if machine.mode == BootMode::Systemd {
+        } else if v.mode() == BootMode::Systemd {
             // Clients use vsock. A generated serial getty can block boot on
             // dev-ttyS0.device when a container image has no udev daemon.
             " pasiv.systemd=1 systemd.getty_auto=no"
@@ -668,9 +666,9 @@ fn configure(v: &Vm, count: usize) -> Result<()> {
             config["memory"]["hotplug_method"] = json!("VirtioMem");
             config["memory"]["hotplug_size"] = json!(extra << 20);
         }
-        if machine.mode.firmware() {
+        if v.mode().firmware() {
             config["payload"] = json!({"firmware":"/firmware"});
-            if machine.mode == BootMode::Windows {
+            if v.mode() == BootMode::Windows {
                 config["cpus"]["kvm_hyperv"] = json!(true);
                 config["tpm"] = json!({"socket":"/tpm/control"});
             }

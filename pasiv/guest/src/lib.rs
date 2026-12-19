@@ -22,9 +22,10 @@ pub const DEFAULT_PATH: &str = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/u
 #[derive(Serialize, Deserialize)]
 pub enum Guest {
     Run(Job),
-    Launch(Job),
+    Main(Job),
+    Launch { tty: bool },
     Attach,
-    Identity(String, [String; 4], u8),
+    Identity(String, [String; 4], u8, Vec<String>),
     Sync,
     OfflineMemory(u64),
     Poweroff,
@@ -59,6 +60,49 @@ pub fn recv<T: serde::de::DeserializeOwned>(r: &mut impl BufRead) -> Result<T> {
 pub fn recv_limited<T: serde::de::DeserializeOwned>(r: &mut impl BufRead, limit: u64) -> Result<T> {
     let mut decoder = serde_cbor::Deserializer::from_reader(r.take(limit));
     Ok(T::deserialize(&mut decoder)?)
+}
+
+// Host and guest markers live in different filesystems. Only the caller
+// that removes a matching marker can trigger its one-shot fault.
+#[cfg(feature = "fault-injection")]
+pub fn inject_fault(path: &std::path::Path, point: &str) -> Result<()> {
+    let Ok(value) = std::fs::read_to_string(path) else {
+        return Ok(());
+    };
+    let value = value.trim();
+    let crash = value.strip_prefix("crash:") == Some(point);
+    if value != point && !crash {
+        return Ok(());
+    }
+    if let Err(e) = std::fs::remove_file(path) {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            return Ok(());
+        }
+        return Err(e.into());
+    }
+    if crash {
+        std::process::exit(86);
+    }
+    anyhow::bail!("injected {point}")
+}
+
+// Return the guard only after checking the guest fault marker.
+#[macro_export]
+macro_rules! guest_lock {
+    ($lock:expr, $point:literal) => {{
+        let guard = $lock;
+        #[cfg(feature = "fault-injection")]
+        $crate::inject_fault(std::path::Path::new("/run/pasiv-fault"), $point)?;
+        guard
+    }};
+    ($lock:expr, $point:literal, $on_error:expr) => {{
+        let guard = $lock;
+        #[cfg(feature = "fault-injection")]
+        if $crate::inject_fault(std::path::Path::new("/run/pasiv-fault"), $point).is_err() {
+            $on_error
+        }
+        guard
+    }};
 }
 
 #[cfg(test)]

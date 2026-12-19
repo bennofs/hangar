@@ -11,19 +11,22 @@
       let
         pkgs = nixpkgs.legacyPackages.${system};
         pasiv = pkgs.lib.makeOverridable (import ./package.nix) { inherit pkgs crane; };
-      in {
-        default = pasiv;
-        inherit pasiv; inherit (pasiv) guest;
-        functional = pkgs.runCommand "pasiv-functional" {
+        testProgram = name: pkgs.runCommand "pasiv-${name}" {
           nativeBuildInputs = [ pkgs.nim pkgs.stdenv.cc ];
         } ''
           mkdir -p $out/bin
           cp ${./tests/client.nim} client.nim
-          cp ${./tests/functional.nim} functional.nim
+          cp ${./tests/support.nim} support.nim
+          cp ${./tests + "/${name}.nim"} ${name}.nim
           # Keep compiler store paths out of assertions and stack traces.
           nim c --filenames:canonical --excessiveStackTrace:off \
-            --nimcache:$TMPDIR/nimcache -o:$out/bin/functional functional.nim
+            --nimcache:$TMPDIR/nimcache -o:$out/bin/${name} ${name}.nim
         '';
+      in {
+        default = pasiv;
+        inherit pasiv; inherit (pasiv) guest;
+        functional = testProgram "functional";
+        faults = testProgram "faults";
         systemd = import ./tests/systemd.nix { inherit pkgs; };
         uefi = import ./tests/uefi.nix { inherit pkgs; inherit (pasiv) guest; };
         fault-injection = pasiv.override { faultInjection = true; };
