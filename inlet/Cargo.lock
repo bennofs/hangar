@@ -1984,7 +1984,6 @@ dependencies = [
  "anyhow",
  "axum",
  "base64 0.22.1",
- "http",
  "hyper",
  "hyper-util",
  "hyperlight-wasm",
@@ -2009,7 +2008,6 @@ dependencies = [
  "tokio-rustls",
  "wasmparser 0.236.1",
  "wasmtime",
- "webpki-roots",
  "zstd",
 ]
 

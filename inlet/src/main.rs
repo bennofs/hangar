@@ -92,8 +92,6 @@ const MAX_CONFIGURATION: usize = 256 << 10;
 const PREFIX: &str = "inlet_";
 
 struct Server {
-    #[cfg(test)]
-    spike: Option<transport::kvm::Backend>,
     config: Config,
     store: Arc<Mutex<Store>>,
     client: reqwest::Client,
@@ -250,8 +248,6 @@ impl Server {
         store.restore(roots, &config).await?;
         let mut expiry = store.expiry_schedule();
         let app = Arc::new(Self {
-            #[cfg(test)]
-            spike: None,
             config,
             store: Arc::new(Mutex::new(store)),
             client,

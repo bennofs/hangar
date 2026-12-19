@@ -43,5 +43,3 @@ debug = 0
 puressh = { version = "=0.2.10", default-features = false, features = ["server"] }
 tempfile = "3"
 rcgen = {version="0.14",default-features=false,features=["crypto","ring"]}
-http = "1"
-webpki-roots = "1"
