@@ -333,9 +333,7 @@ impl Pod {
                 let i = *i;
                 let v = vms.get(id).context("unknown VM")?;
                 ensure!(
-                    i < v.machine.interfaces
-                        && !(i == 0 && v.machine.uplink)
-                        && used.insert((id, i)),
+                    i > 0 && i < v.machine.interfaces && used.insert((id, i)),
                     "unavailable interface"
                 );
             }

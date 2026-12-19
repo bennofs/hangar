@@ -10,7 +10,7 @@ pub struct Pool {
     v6: Ipv6Addr,
     bits6: u8,
 }
-#[derive(Serialize, Deserialize, Debug, Clone, Copy)]
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
 pub struct Lease {
     pub guest: Ipv4Addr,
     pub gateway: Ipv4Addr,

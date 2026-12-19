@@ -26,6 +26,7 @@ pub enum Guest {
     Launch { tty: bool },
     Attach,
     Identity(String, [String; 4], u8, Vec<String>),
+    Uplink([String; 4], u8),
     Sync,
     OfflineMemory(u64),
     Poweroff,

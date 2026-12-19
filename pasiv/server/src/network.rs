@@ -13,7 +13,7 @@ fn ip(args: &[&str]) -> Result<()> {
 }
 mod pool;
 pub use pool::{Lease, Pool};
-pub fn remove(v: &Vm) -> Result<()> {
+fn unlink(v: &Vm) -> Result<()> {
     let h = v.iface();
     // sysfs can be mounted for a different network namespace than the
     // broker's. Query the namespace where ip created the veth instead.
@@ -26,6 +26,11 @@ pub fn remove(v: &Vm) -> Result<()> {
         Err(rustix::io::Errno::NODEV) => (),
         Err(e) => return Err(e).context("looking up VM network interface"),
     }
+    Ok(())
+}
+pub fn remove(v: &Vm) -> Result<()> {
+    unlink(v)?;
+    let h = v.iface();
     if Path::new("/run/netns").join(&h).try_exists()? {
         ip(&["netns", "del", &h])?;
         fault_point!("network.namespace.removed");
@@ -40,6 +45,12 @@ pub fn prepare(v: &Vm) -> Result<()> {
 
     ip(&["netns", "add", &h])?;
     fault_point!("network.namespace");
+    namespace_rules(&h)?;
+    attach(v)
+}
+
+fn attach(v: &Vm) -> Result<()> {
+    let h = v.iface();
     let Some(lease) = v.lease else { return Ok(()) };
     let [guest, ..] = lease.addresses();
     let prefix = lease.prefix();
@@ -217,7 +228,32 @@ fn advertise(v: &Vm) -> Result<()> {
     start_unit(&mut cmd, "starting DHCP router")?;
     Ok(())
 }
+fn namespace_rules(ns: &str) -> Result<()> {
+    apply(
+        Some(ns),
+        r#"table inet pasiv {
+ chain forward { type filter hook forward priority filter; policy drop;
+ iifname "tap0" oifname "uplink" accept
+ iifname "uplink" oifname "tap0" accept
+ }
+ chain input { type filter hook input priority filter; policy accept;
+ # tap0 input is intentionally open so guests can reach DHCP/RA and host services in netns.
+ iifname "br*" drop
+ }
+}"#,
+    )
+}
+
 fn setup(ns: &str) -> Result<()> {
+    // After boot new devices inherit disable_ipv6=1 from tap setup.
+    ip(&[
+        "netns",
+        "exec",
+        ns,
+        "sysctl",
+        "-qw",
+        "net.ipv6.conf.uplink.disable_ipv6=0",
+    ])?;
     ip(&["-n", ns, "link", "set", "uplink", "up"])?;
     ip(&[
         "-n",
@@ -235,20 +271,7 @@ fn setup(ns: &str) -> Result<()> {
     ])?;
     ip(&[
         "-n", ns, "-4", "route", "add", "default", "via", "inet6", "fe80::1", "dev", "uplink",
-    ])?;
-    apply(
-        Some(ns),
-        r#"table inet pasiv {
- chain forward { type filter hook forward priority filter; policy drop;
- iifname "tap0" oifname "uplink" accept
- iifname "uplink" oifname "tap0" accept
- }
- chain input { type filter hook input priority filter; policy accept;
- # tap0 input is intentionally open so guests can reach DHCP/RA and host services in netns.
- iifname "br*" drop
- }
-}"#,
-    )
+    ])
 }
 
 pub fn tap(v: &Vm) -> Result<()> {
@@ -274,13 +297,19 @@ pub fn tap(v: &Vm) -> Result<()> {
             "user",
             &v.live.uid.to_string(),
         ])?;
-        if i != 0 || !v.machine.uplink {
+        if i != 0 {
             let br = format!("br{i}");
             local(&["link", "add", &br, "type", "bridge", "mcast_snooping", "0"])?;
             local(&["link", "set", &br, "up"])?;
             local(&["link", "set", &tap, "master", &br, "up"])?;
         }
     }
+    configure_tap(v)
+}
+
+fn configure_tap(v: &Vm) -> Result<()> {
+    let ns = v.iface();
+    let local = |args: &[&str]| ip(&[&["-n", &ns][..], args].concat());
     if let Some(lease) = v.lease {
         let [guest, gateway, _, gateway6] = lease.addresses();
         local(&["link", "set", "tap0", "address", "02:02:02:02:02:03", "up"])?;
@@ -330,6 +359,24 @@ pub fn tap(v: &Vm) -> Result<()> {
         }
     }
     Ok(())
+}
+
+// Only touch the reserved tap and its routed peer. The VMM keeps its
+// open tap descriptor, and private bridges and links remain in place.
+pub fn connect(v: &Vm) -> Result<()> {
+    attach(v)?;
+    configure_tap(v)
+}
+
+pub fn disconnect(v: &Vm) -> Result<()> {
+    let ns = v.iface();
+    unlink(v)?;
+    apply(None, &remove_rules(&ns))?;
+    if v.mode().firmware() {
+        runtime::release_transient_units(&[format!("pasiv-dhcp-{}.service", v.id)])?;
+    }
+    ip(&["-n", &ns, "link", "set", "tap0", "down"])?;
+    ip(&["-n", &ns, "addr", "flush", "dev", "tap0"])
 }
 
 // The two ends live exclusively inside the VMM namespaces. Deleting either

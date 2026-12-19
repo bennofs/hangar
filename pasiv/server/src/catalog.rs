@@ -680,6 +680,15 @@ fn prepare_storage(p: &mut Pod, source: Option<&Pod>, destination: Option<Slot>)
 // A pod can have only one uplink. Allocate in the same transaction as the
 // spec update, including when a previously isolated VM gets its uplink.
 pub fn publish(c: &mut Connection, p: &mut Pod, index: Option<usize>) -> Result<()> {
+    stage_publish(c, p, index)?.commit()?;
+    Ok(())
+}
+
+pub fn stage_publish<'a>(
+    c: &'a mut Connection,
+    p: &mut Pod,
+    index: Option<usize>,
+) -> Result<rusqlite::Transaction<'a>> {
     let t = c.transaction_with_behavior(Immediate)?;
     fault_point!("lock.catalog.publish");
     assign_lease(&t, p, index)?;
@@ -712,20 +721,23 @@ pub fn publish(c: &mut Connection, p: &mut Pod, index: Option<usize>) -> Result<
         ensure!(written == 1, "stale pod");
         event(&t, &p.namespace, &p.resource())?;
     }
-    t.commit()?;
-    Ok(())
+    Ok(t)
+}
+
+pub fn free_lease(t: &Connection) -> Result<network::Lease> {
+    let pool = startup_pool()?;
+    let used = t
+        .prepare("SELECT guest FROM leases UNION ALL SELECT subnet FROM leases")?
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    pool.allocate(&used)
 }
 
 fn assign_lease(t: &Connection, p: &mut Pod, index: Option<usize>) -> Result<()> {
     let uplink = p.vms.iter_mut().find(|v| v.machine.uplink);
     if let Some(v) = uplink {
         if v.lease.is_none() {
-            let pool = startup_pool()?;
-            let used = t
-                .prepare("SELECT guest FROM leases UNION ALL SELECT subnet FROM leases")?
-                .query_map([], |row| row.get(0))?
-                .collect::<rusqlite::Result<_>>()?;
-            let lease = pool.allocate(&used)?;
+            let lease = free_lease(t)?;
             t.execute(
                 "INSERT INTO leases VALUES(?,?,?)",
                 params![p.id, lease.guest.to_string(), lease.subnet.to_string()],
@@ -1097,6 +1109,17 @@ mod tests {
         let vm = load_vm(&c, "test", &id)?;
         assert_eq!(vm.lease.unwrap().guest.to_string(), "172.20.8.2");
         assert_eq!(vm.generation, 2);
+
+        // A failed live disconnect leaves the lease, generation and watch intact.
+        let mut next = p.clone();
+        next.vms[1].machine.uplink = false;
+        next.vms[1].generation += 1;
+        let staged = stage_publish(&mut c, &mut next, Some(1))?;
+        assert!(next.vms[1].lease.is_none());
+        assert_eq!(free_lease(&staged)?, vm.lease.unwrap());
+        staged.rollback()?;
+        assert_eq!(load_vm(&c, "test", &id)?.resource(), vm.resource());
+        assert_ne!(free_lease(&c)?, vm.lease.unwrap());
         assert!(publish(&mut c, &mut p, Some(1)).is_err());
         assert_eq!(sequence(&c, "test")?, 3);
         p.spec.frozen = true;

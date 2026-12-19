@@ -474,12 +474,78 @@ impl Pod {
         }
         Ok(json!({"deleted":true}))
     }
+    fn update_uplink(&mut self, next: &mut Pod, i: usize) -> Result<()> {
+        let old = &self.vms[i];
+        let mut c = db()?;
+        // Never hold the catalog writer lock while waiting for a guest.
+        // Confirm the candidate is still ours before enabling host routing.
+        let candidate = next.vms[i]
+            .machine
+            .uplink
+            .then(|| free_lease(&c))
+            .transpose()?;
+        let configure = |lease: Option<network::Lease>| -> Result<()> {
+            if !old.mode().firmware() {
+                runtime::guest(
+                    old,
+                    Guest::Uplink(
+                        lease.map(network::Lease::addresses).unwrap_or_default(),
+                        lease.map_or(0, |l| l.bits),
+                    ),
+                )?;
+            }
+            Ok(())
+        };
+        let mut touched = false;
+        let result = (|| -> Result<()> {
+            configure(candidate)?;
+            let t = stage_publish(&mut c, next, Some(i))?;
+            let vm = &next.vms[i];
+            ensure!(
+                vm.lease == candidate,
+                "uplink allocation changed, retry update"
+            );
+            touched = true;
+            if vm.lease.is_some() {
+                network::connect(vm)?;
+            } else {
+                network::disconnect(vm)?;
+            }
+            t.commit()?;
+            Ok(())
+        })();
+        if let Err(e) = result {
+            if touched {
+                let rollback = network::disconnect(old).and_then(|_| {
+                    if old.lease.is_some() {
+                        network::connect(old)?;
+                    }
+                    Ok(())
+                });
+                if let Err(failure) = rollback {
+                    self.shutdown()?;
+                    return Err(e).context(format!("restoring host uplink failed: {failure}"));
+                }
+            }
+            // An unresponsive guest must not force a reboot of the pod.
+            if let Err(failure) = configure(old.lease) {
+                return Err(e).context(format!("restoring guest uplink failed: {failure}"));
+            }
+            return Err(e);
+        }
+        Ok(())
+    }
     fn update(&mut self, update: SpecUpdate) -> Result<Value> {
         let (mut next, index) = self.apply_update(&update)?;
         if let Some(i) = index {
             let vm = &mut next.vms[i];
             let mut original = self.vms[i].machine.clone();
             original.checkpoint = vm.machine.checkpoint;
+            let uplink = self.state == "running" && original.uplink != vm.machine.uplink;
+            if uplink {
+                ensure!(vm.live.running, "VM is restarting");
+                original.uplink = vm.machine.uplink;
+            }
             ensure!(
                 original == vm.machine || (self.state == "stopped" && vm.checkpoint.is_none()),
                 "configuration requires cold stopped VM"
@@ -487,20 +553,27 @@ impl Pod {
             if self.state == "stopped" {
                 capacity(vm)?;
             }
-            if vm.saved() > vm.machine.checkpoint {
-                let result = vm
-                    .downgrade()
-                    .and_then(|_| publish(&mut db()?, &mut next, index));
-                if result.is_ok() {
-                    *self = next;
+            let downgrade = vm.saved() > vm.machine.checkpoint;
+            let result = (|| -> Result<()> {
+                if downgrade {
+                    next.vms[i].downgrade()?;
                 }
-                self.prune_checkpoints();
-                result?;
-                return Ok(self.vms[i].resource());
+                if uplink {
+                    self.update_uplink(&mut next, i)
+                } else {
+                    publish(&mut db()?, &mut next, index)
+                }
+            })();
+            if result.is_ok() {
+                *self = next;
             }
-        } else {
-            ensure!(!next.spec.frozen || self.state != "running", "running pod");
+            if downgrade {
+                self.prune_checkpoints();
+            }
+            result?;
+            return Ok(self.vms[i].resource());
         }
+        ensure!(!next.spec.frozen || self.state != "running", "running pod");
         if self.state == "running" && next.spec.links != self.spec.links {
             let update = network::wire(&self.vms, &next.spec.links)
                 .and_then(|_| publish(&mut db()?, &mut next, index));
@@ -514,7 +587,7 @@ impl Pod {
             publish(&mut db()?, &mut next, index)?;
         }
         *self = next;
-        Ok(index.map_or_else(|| self.resource(), |i| self.vms[i].resource()))
+        Ok(self.resource())
     }
     fn replace(&mut self, from: &str, expected: &str) -> Result<Value> {
         ensure!(from != self.id, "cannot replace a pod from itself");
@@ -1109,7 +1182,7 @@ mod crash_tests {
             add_standalone(
                 &mut src,
                 Machine {
-                    interfaces: 1,
+                    interfaces: 2,
                     ..Default::default()
                 },
             )?;
@@ -1117,7 +1190,7 @@ mod crash_tests {
                 generation: 1,
                 spec: PodSpec {
                     frozen: false,
-                    links: vec![[(src.vms[0].id.clone(), 1), (src.vms[1].id.clone(), 0)]],
+                    links: vec![[(src.vms[0].id.clone(), 1), (src.vms[1].id.clone(), 1)]],
                 },
             })?;
             for v in &src.vms {

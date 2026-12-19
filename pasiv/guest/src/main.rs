@@ -195,18 +195,14 @@ fn refresh_macs(macs: &[String]) -> Result<()> {
     Ok(())
 }
 
-fn identity(host: String, net: [String; 4], bits: u8) -> Result<()> {
-    if net[0].is_empty() {
-        system::sethostname(host.as_bytes())?;
-        ip_command("link set lo up")?;
+fn uplink(net: [String; 4], bits: u8) -> Result<()> {
+    ip_command("link set eth0 down")?;
+    ip_command("addr flush dev eth0")?;
+    let [ip, gw, ip6, gw6] = net;
+    if ip.is_empty() {
         return Ok(());
     }
-    system::sethostname(host.as_bytes())?;
-    let [ip, gw, ip6, gw6] = net;
     for args in [
-        "link set lo up".to_string(),
-        "link set eth0 down".into(),
-        "addr flush dev eth0".into(),
         "link set eth0 up".into(),
         format!("addr add {ip}/{bits} dev eth0"),
         format!("-6 addr add {ip6}/64 dev eth0"),
@@ -666,7 +662,15 @@ fn serve(s: UnixStream, defaults: &Defaults, systemd_error: &str) -> Result<()> 
     let response = match request {
         Guest::Identity(h, n, bits, macs) => {
             refresh_macs(&macs)?;
-            identity(h, n, bits)?;
+            system::sethostname(h.as_bytes())?;
+            ip_command("link set lo up")?;
+            if !macs.is_empty() {
+                uplink(n, bits)?;
+            }
+            Frame::Exit(0)
+        }
+        Guest::Uplink(n, bits) => {
+            uplink(n, bits)?;
             Frame::Exit(0)
         }
         Guest::Poweroff => {
