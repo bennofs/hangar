@@ -623,12 +623,11 @@ fn validate_namespace(ns: &str) -> Result<()> {
     Ok(())
 }
 
-fn dispatch(s: &UnixStream) -> Result<()> {
-    s.set_read_timeout(Some(Duration::from_secs(30)))?;
-    let mut input = BufReader::new(s.try_clone()?);
-    let r: Request = recv(&mut input)?;
+fn validate_request(r: &Request) -> Result<()> {
     ensure!(r.version == 1, "unsupported version");
-    validate_namespace(&r.namespace)?;
+    if !matches!(r.op, Operation::Broker(BrokerOp::ListNamespaces { .. })) {
+        validate_namespace(&r.namespace)?;
+    }
     if let Operation::Supervisor(SupervisorOp::Copy {
         to_namespace: Some(ns),
         ..
@@ -636,6 +635,14 @@ fn dispatch(s: &UnixStream) -> Result<()> {
     {
         validate_namespace(ns)?;
     }
+    Ok(())
+}
+
+fn dispatch(s: &UnixStream) -> Result<()> {
+    s.set_read_timeout(Some(Duration::from_secs(30)))?;
+    let mut input = BufReader::new(s.try_clone()?);
+    let r: Request = recv(&mut input)?;
+    validate_request(&r)?;
     if let Operation::Supervisor(
         op @ (SupervisorOp::Export { .. } | SupervisorOp::Serial { .. }),
     ) = r.op
@@ -675,6 +682,9 @@ fn dispatch_regular(s: &UnixStream, mut input: BufReader<UnixStream>, r: Request
             return submit(&target_pod(&c, ns, op.target())?, PodCommand::Control(op));
         }
         Operation::Broker(op) => match op {
+            BrokerOp::ListNamespaces { prefix } => {
+                return Ok(json!(list_namespaces(&c, prefix.as_deref())?));
+            }
             BrokerOp::Get { kind, id, watch } => {
                 kind.validate_id(&id)?;
                 return observe(&mut c, s, ns, Lookup::Id(kind, id), watch);
@@ -861,6 +871,28 @@ mod tests {
         }
         assert_eq!(spec.machine.interfaces, 5);
         assert!(serde_json::from_value::<VmSpec>(json!({"pod":"p","extra":0})).is_err());
+    }
+
+    #[test]
+    fn list_namespaces_request() -> Result<()> {
+        for (fields, owner) in [
+            (json!({"version":1,"op":"list_namespaces"}), None),
+            (
+                json!({"version":1,"op":"list_namespaces","namespace":"","prefix":"alice"}),
+                Some("alice"),
+            ),
+        ] {
+            let r: Request = serde_cbor::from_slice(&serde_cbor::to_vec(&fields)?)?;
+            validate_request(&r)?;
+            let Operation::Broker(BrokerOp::ListNamespaces { prefix }) = r.op else {
+                panic!()
+            };
+            assert_eq!(prefix.as_deref(), owner);
+        }
+        let fields = json!({"version":1,"op":"metrics"});
+        let r: Request = serde_cbor::from_slice(&serde_cbor::to_vec(&fields)?)?;
+        assert!(validate_request(&r).is_err());
+        Ok(())
     }
 
     #[test]

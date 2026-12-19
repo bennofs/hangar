@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Request {
+    #[serde(default)]
     pub namespace: String,
     pub version: u8,
     #[serde(flatten)]
@@ -38,6 +39,9 @@ impl Kind {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum BrokerOp {
+    ListNamespaces {
+        prefix: Option<String>,
+    },
     Get {
         kind: Kind,
         id: String,

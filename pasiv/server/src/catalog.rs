@@ -128,6 +128,27 @@ fn pods(c: &Connection, ns: Option<&str>, id: Option<&str>) -> Result<Vec<Pod>> 
     }
     Ok(result)
 }
+pub fn list_namespaces(c: &Connection, prefix: Option<&str>) -> Result<Vec<String>> {
+    if let Some(owner) = prefix {
+        validate_namespace(owner)?;
+    }
+    // VMs belong to pods. Namespace rows and events can outlive the last resource.
+    let mut stmt = c.prepare(
+        "SELECT namespace FROM pods UNION SELECT namespace FROM metadata ORDER BY namespace",
+    )?;
+    let mut names = stmt
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<Vec<String>>>()?;
+    if let Some(owner) = prefix {
+        let start = format!("{owner}::");
+        names.retain(|name| {
+            name.strip_prefix(&start)
+                .is_some_and(|suffix| validate_namespace(suffix).is_ok())
+        });
+    }
+    Ok(names)
+}
+
 pub fn list(c: &Connection, ns: &str) -> Result<Vec<Pod>> {
     pods(c, Some(ns), None)
 }
@@ -994,6 +1015,40 @@ fn rollback_provisioning(c: &mut Connection, id: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn list_namespaces_with_resources() -> Result<()> {
+        let c = Connection::open_in_memory()?;
+        schema(&c)?;
+        c.execute_batch(
+            "INSERT INTO namespaces(name) VALUES
+                ('alice::z'),('alice::a'),('alice::empty'),('alice::  '),
+                ('alice2::a'),('al%_::b'),('plain');
+             INSERT INTO pods VALUES ('p','alice::z',1,X'',X''),('q','plain',1,X'',X'');
+             INSERT INTO metadata(id,namespace,extension,generation,data)
+                SELECT name,name,'app',1,X'' FROM namespaces WHERE name != 'alice::empty';",
+        )?;
+        assert_eq!(
+            list_namespaces(&c, None)?,
+            [
+                "al%_::b",
+                "alice2::a",
+                "alice::  ",
+                "alice::a",
+                "alice::z",
+                "plain"
+            ]
+        );
+        assert_eq!(
+            list_namespaces(&c, Some("alice"))?,
+            ["alice::a", "alice::z"]
+        );
+        assert_eq!(list_namespaces(&c, Some("al%_"))?, ["al%_::b"]);
+        assert!(list_namespaces(&c, Some("Alice"))?.is_empty());
+        assert!(list_namespaces(&c, Some(" ")).is_err());
+        assert!(list_namespaces(&c, Some(&"é".repeat(128))).is_err());
+        Ok(())
+    }
 
     #[test]
     fn replacement_without_checkpoint_clears_saved_boot_mode() -> Result<()> {
