@@ -430,7 +430,7 @@ impl Store {
                 let Some(name) = self.static_names.get(&access) else {
                     return Ok(Err(Status::UNAUTHORIZED));
                 };
-                if !config.static_tokens[name].weirs.contains(weir) {
+                if !config.static_tokens[name].weirs.contains_key(weir) {
                     return Ok(Err(Status::FORBIDDEN));
                 }
                 let ttl = u64::from(config.access_ttl_seconds);
@@ -548,12 +548,14 @@ impl Store {
         Ok(true)
     }
 
-    pub fn session(&mut self, hash: Hash) -> Result<Option<Access>> {
+    pub fn session(&mut self, hash: Hash, config: &Config) -> Result<Option<Access>> {
         if let Some((key, weir, exp)) = self.static_scope(hash)? {
+            let token = &config.static_tokens[&self.static_names[&key]];
+            let target = &token.weirs[&weir];
             return Ok(Some(Access {
-                instance: self.roots[&weir].clone(),
+                instance: self.roots[target].clone(),
                 lifetime: Lifetime {
-                    parent: Parent::Static(key, weir),
+                    parent: Parent::Static(key, target.clone()),
                     expires_ms: Some(exp * 1000),
                     revoked: self.static_lifetime.subscribe(),
                 },
@@ -691,10 +693,10 @@ impl Store {
         }
         self.roots = roots;
         self.expire()?;
-        let static_allowed = |hash: &Hash, weir: &str| {
+        let static_weirs = |hash: &Hash| {
             self.static_names
                 .get(hash)
-                .is_some_and(|name| config.static_tokens[name].weirs.contains(weir))
+                .map(|name| &config.static_tokens[name].weirs)
         };
         // Revoke removed assignments permanently, even if later restored.
         let tx = self.db.transaction()?;
@@ -708,7 +710,7 @@ impl Store {
                 let key: Option<Hash> = row.get(1)?;
                 let name = row.get_ref(2)?.as_str()?;
                 let allowed = match &key {
-                    Some(hash) => static_allowed(hash, name),
+                    Some(hash) => static_weirs(hash).is_some_and(|weirs| weirs.contains_key(name)),
                     None => config.oidc_allows(name),
                 };
                 Ok((row.get::<_, Hash>(0)?, key.is_some(), allowed))
@@ -760,9 +762,13 @@ impl Store {
                 let parent = if let Some(parent) = edge.get::<_, Option<i64>>(1)? {
                     instances.get(&parent).context("missing upstream")?.clone()
                 } else if let Some(hash) = edge.get::<_, Option<Hash>>(3)? {
+                    // Delegations pin the deployment, even if its alias is reassigned.
                     edge.get::<_, Option<String>>(4)?
-                        .filter(|name| static_allowed(&hash, name))
-                        .map(|name| self.roots[&name].clone())
+                        .filter(|target| {
+                            static_weirs(&hash)
+                                .is_some_and(|weirs| weirs.values().any(|name| name == target))
+                        })
+                        .map(|target| self.roots[&target].clone())
                 } else {
                     let sub: String = edge.get(2)?;
                     let name: String = edge.get(4)?;

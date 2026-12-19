@@ -126,9 +126,19 @@ filter support. Compilation fails if the sandbox cannot be installed.
 Define each deployment once in the top-level `weirs` object. Names may
 contain ASCII letters, digits, dots, underscores and hyphens. List the
 names available to all signed-in users in `oidc.weirs`. Each static credential
-has its own `weirs` list. Lists may overlap. An empty list grants nothing,
-and an unknown name prevents startup. The Pasiv examples use a
-scoped weir token for the weir named `pasiv`.
+has its own `weirs` list or map. An empty list or map grants nothing,
+and an unknown deployment prevents startup.
+
+To expose a deployment under another name for one static credential, set
+`"weirs": {"pasiv": "pasiv-override"}` in that credential. The client sees
+`pasiv` in `GET /session` and requests `pasiv` at `POST /session/token`.
+Calls run `pasiv-override`. The client can request `pasiv-override` directly
+only if you also include it as a key.
+
+On restart, scoped tokens follow the current mapping for `pasiv`. Delegated
+weirs stay bound to `pasiv-override`, even if `pasiv` now points elsewhere.
+If the credential no longer exposes `pasiv-override` under any name, Inlet
+disables those grants and their descendants until access returns.
 
 For example, add the `counts` deployment below to the first configuration
 and set `oidc.weirs` to `["counts", "pasiv"]` to give all signed-in users
@@ -145,9 +155,10 @@ now contains a versioned state object, and state updates carry an explicit
 revision. Reissue delegations that embed older Wasm.
 
 Restart Inlet to apply changes. A saved login can request newly assigned
-weirs immediately. Removing a name from a list revokes the corresponding
-scoped weir tokens and disables dependent grants. Restoring access reconnects
-unrevoked grants. Replacing the Wasm under an existing name changes the
+weirs immediately. Removing an assigned name revokes the corresponding
+scoped weir tokens. Losing access to a deployment disables dependent grants.
+Restoring access reconnects unrevoked grants.
+Replacing the Wasm under an existing name changes the
 policy for its existing tokens.
 
 ### Configured upstreams

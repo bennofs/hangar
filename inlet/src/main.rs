@@ -51,7 +51,23 @@ const UNIX_SOCKET: &str = "builtin:unixsocket";
 #[serde(deny_unknown_fields)]
 struct StaticToken {
     token_sha256: String,
-    weirs: BTreeSet<String>,
+    #[serde(deserialize_with = "static_weirs")]
+    weirs: BTreeMap<String, String>,
+}
+
+fn static_weirs<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<String, String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Weirs {
+        Names(Vec<String>),
+        Aliases(BTreeMap<String, String>),
+    }
+    Ok(match Weirs::deserialize(deserializer)? {
+        Weirs::Names(names) => names.into_iter().map(|name| (name.clone(), name)).collect(),
+        Weirs::Aliases(aliases) => aliases,
+    })
 }
 
 #[derive(Clone, Deserialize)]
@@ -112,18 +128,19 @@ fn bearer(headers: &HeaderMap) -> Http<&str> {
         .ok_or(Status::UNAUTHORIZED)
 }
 
+fn valid_weir_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+}
+
 // Validate the graph before opening any sandboxes. Resolve leaves first.
 fn root_order(config: &Config) -> Result<Vec<String>> {
     let mut pending = BTreeSet::new();
     for (name, weir) in &config.weirs {
         let spec = &weir.spec;
-        ensure!(
-            !name.is_empty()
-                && name
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)),
-            "invalid weir name {name:?}"
-        );
+        ensure!(valid_weir_name(name), "invalid weir name {name:?}");
         ensure!(spec.upstreams.len() <= 128, "too many upstreams for {name}");
         for (alias, target) in &spec.upstreams {
             ensure!(!alias.is_empty(), "empty upstream name for {name}");
@@ -166,18 +183,24 @@ fn root_order(config: &Config) -> Result<Vec<String>> {
 }
 
 async fn load_roots(config: &mut Config, store: &Store) -> Result<BTreeMap<String, Arc<Instance>>> {
-    for names in config
-        .oidc
-        .iter()
-        .map(|o| &o.weirs)
-        .chain(config.static_tokens.values().map(|token| &token.weirs))
-    {
-        for name in names {
+    for token in config.static_tokens.values() {
+        for alias in token.weirs.keys() {
             ensure!(
-                name == connect::NAME || config.weirs.contains_key(name),
-                "unknown weir {name:?}"
+                alias == connect::NAME || valid_weir_name(alias),
+                "invalid weir name {alias:?}"
             );
         }
+    }
+    for name in config.oidc.iter().flat_map(|o| &o.weirs).chain(
+        config
+            .static_tokens
+            .values()
+            .flat_map(|token| token.weirs.values()),
+    ) {
+        ensure!(
+            name == connect::NAME || config.weirs.contains_key(name),
+            "unknown weir {name:?}"
+        );
     }
     let mut roots = BTreeMap::from([(
         connect::NAME.to_owned(),
@@ -406,7 +429,8 @@ impl Server {
         let access = if token.starts_with(PREFIX) {
             self.store.lock().await.lookup(hash)?
         } else if token.starts_with("access_") {
-            self.database(move |store| store.session(hash))
+            let app = self.clone();
+            self.database(move |store| store.session(hash, &app.config))
                 .await?
                 .ok_or(Status::UNAUTHORIZED)?
         } else {

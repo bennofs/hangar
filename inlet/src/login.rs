@@ -33,12 +33,16 @@ pub async fn identity(State(app): State<App>, headers: HeaderMap) -> Http<Respon
             if let Some(weir) = identity.weir {
                 response["weir"] = json!(weir);
             } else {
-                let names = if identity.is_static {
-                    &app.config.static_tokens[&identity.sub].weirs
+                response["weirs"] = if identity.is_static {
+                    json!(
+                        app.config.static_tokens[&identity.sub]
+                            .weirs
+                            .keys()
+                            .collect::<Vec<_>>()
+                    )
                 } else {
-                    &app.config.oidc.as_ref().ok_or(Status::UNAUTHORIZED)?.weirs
+                    json!(app.config.oidc.as_ref().ok_or(Status::UNAUTHORIZED)?.weirs)
                 };
-                response["weirs"] = json!(names);
             }
             Ok(Json(response).into_response())
         }

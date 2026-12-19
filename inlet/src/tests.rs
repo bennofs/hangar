@@ -1444,7 +1444,7 @@ async fn expiry_fixture() -> Result<(Config, tempfile::TempDir)> {
         "net".into(),
         StaticToken {
             token_sha256: base64::engine::general_purpose::STANDARD.encode(digest("static_client")),
-            weirs: [connect::NAME.into()].into(),
+            weirs: [(connect::NAME.into(), connect::NAME.into())].into(),
         },
     );
     Ok((config, dir))
@@ -1565,10 +1565,10 @@ async fn static_credential_and_scope_expiry() -> Result<()> {
     let key = digest("static_reader");
     config.static_tokens.insert(
         "reader".into(),
-        StaticToken {
-            token_sha256: base64::engine::general_purpose::STANDARD.encode(key),
-            weirs: ["counts".into()].into(),
-        },
+        serde_json::from_value(json!({
+            "token_sha256": base64::engine::general_purpose::STANDARD.encode(key),
+            "weirs": ["counts"]
+        }))?,
     );
     let mut store = Store::open(&config)?;
     assert!(
@@ -1594,7 +1594,7 @@ async fn static_credential_and_scope_expiry() -> Result<()> {
     rusqlite::Connection::open(&config.database)?
         .execute("UPDATE static_scopes SET expires=0", [])?;
     assert_eq!(store.identity(scope())?, None);
-    assert!(store.session(hash)?.is_none());
+    assert!(store.session(hash, &config)?.is_none());
     assert!(store.identity(login())?.is_some());
     Ok(())
 }
@@ -1618,10 +1618,10 @@ async fn static_tokens() -> Result<()> {
         "listen":"127.0.0.1:0","key_file":key,
         "database":dir.path().join("grants.sqlite"),"max_instances":8,
         "access_ttl_seconds":300,
-        "weirs":{"red":entry("red"),"blue":entry("blue"),"socket":{"wasm":"builtin:unixsocket","configuration":pasiv}},
+        "weirs":{"crimson":entry("red"),"blue":entry("blue"),"socket":{"wasm":"builtin:unixsocket","configuration":pasiv}},
         "static_tokens":{
-            "both":{"token_sha256":base64::engine::general_purpose::STANDARD.encode(digest("static_red")), "weirs":["red","blue"]},
-            "reader":{"token_sha256":base64::engine::general_purpose::STANDARD.encode(digest("static_blue")), "weirs":["blue"]}
+            "both":{"token_sha256":base64::engine::general_purpose::STANDARD.encode(digest("static_red")), "weirs":{"red":"crimson","blue":"blue"}},
+            "reader":{"token_sha256":base64::engine::general_purpose::STANDARD.encode(digest("static_blue")), "weirs":{"pasiv":"blue"}}
         }
     }))?;
     let app = Server::open(config.clone()).await?;
@@ -1662,7 +1662,24 @@ async fn static_tokens() -> Result<()> {
     assert!(app.authenticate(&blue_token).await.is_ok());
     drop(app);
 
-    config.weirs.get_mut("red").unwrap().spec.configuration = Text("restored".into());
+    config.weirs.get_mut("crimson").unwrap().spec.configuration = Text("restored".into());
+    config
+        .static_tokens
+        .get_mut("both")
+        .unwrap()
+        .weirs
+        .insert("red".into(), "blue".into());
+    let app = Server::open(config.clone()).await?;
+    assert!(app.authenticate(&child).await.is_err());
+    assert!(app.authenticate(&grandchild).await.is_err());
+    drop(app);
+
+    config
+        .static_tokens
+        .get_mut("both")
+        .unwrap()
+        .weirs
+        .insert("renamed".into(), "crimson".into());
     let app = Server::open(config).await?;
     assert!(app.authenticate(&child).await.is_ok());
     assert!(app.authenticate(&red_token).await.is_err());
@@ -1688,17 +1705,21 @@ async fn static_tokens() -> Result<()> {
     };
     assert_eq!(
         identity("static_red").await?.json::<Value>().await?,
-        json!({"sub":"both","weirs":["blue","red"]})
+        json!({"sub":"both","weirs":["blue","red","renamed"]})
     );
     assert_eq!(
-        mint("static_blue", "red").await?.status(),
+        mint("static_blue", "blue").await?.status(),
         Status::FORBIDDEN
     );
     assert_eq!(
         mint("static_unknown", "blue").await?.status(),
         Status::UNAUTHORIZED
     );
-    let response = mint("static_blue", "blue")
+    assert_eq!(
+        identity("static_blue").await?.json::<Value>().await?,
+        json!({"sub":"reader","weirs":["pasiv"]})
+    );
+    let response = mint("static_blue", "pasiv")
         .await?
         .error_for_status()?
         .json::<Value>()
@@ -1707,10 +1728,10 @@ async fn static_tokens() -> Result<()> {
     let scoped_blue = response["token"].as_str().unwrap();
     assert_eq!(
         identity(scoped_blue).await?.json::<Value>().await?,
-        json!({"sub":"reader","weir":"blue"})
+        json!({"sub":"reader","weir":"pasiv"})
     );
     assert_eq!(
-        mint(scoped_blue, "blue").await?.status(),
+        mint(scoped_blue, "pasiv").await?.status(),
         Status::UNAUTHORIZED
     );
     for (token, name) in [(scoped_blue, "blue"), (grandchild.as_str(), "restored")] {
@@ -1748,7 +1769,8 @@ async fn static_tokens() -> Result<()> {
 async fn unix_socket_requires_operator_binding_and_valid_cbor() -> Result<()> {
     let (mut config, dir) = expiry_fixture().await?;
     let path = dir.path().join("service.sock");
-    config.static_tokens.get_mut("net").unwrap().weirs = ["service".into()].into();
+    config.static_tokens.get_mut("net").unwrap().weirs =
+        [("pasiv".into(), "service".into())].into();
     for invalid in [json!(null), json!(""), json!({"path":path})] {
         config.weirs = serde_json::from_value(json!({
             "service":{"wasm":"builtin:unixsocket","configuration":invalid}
@@ -1760,7 +1782,7 @@ async fn unix_socket_requires_operator_binding_and_valid_cbor() -> Result<()> {
     }))?;
     let listener = UnixListener::bind(&path)?;
     let app = Server::open(config).await?;
-    let token = scoped(&app, "static_client", "service").await?;
+    let token = scoped(&app, "static_client", "pasiv").await?;
     let node = app.authenticate(&token).await.unwrap().instance;
     let call = |input| transport::single(app.clone(), node.clone(), digest(&token), input);
     assert!(call(vec![0xff]).await.is_err());
@@ -1830,7 +1852,7 @@ async fn connect_config() -> Result<()> {
         "net".into(),
         StaticToken {
             token_sha256: base64::engine::general_purpose::STANDARD.encode(digest("static_client")),
-            weirs: [connect::NAME.into()].into(),
+            weirs: [(connect::NAME.into(), connect::NAME.into())].into(),
         },
     );
     let app = Server::open(config).await?;
@@ -1916,7 +1938,11 @@ async fn connect_graph() -> Result<()> {
         "client".into(),
         StaticToken {
             token_sha256: base64::engine::general_purpose::STANDARD.encode(digest("static_client")),
-            weirs: ["entry".into(), "unbound".into()].into(),
+            weirs: [
+                ("entry".into(), "entry".into()),
+                ("unbound".into(), "unbound".into()),
+            ]
+            .into(),
         },
     );
     let app = Server::open(config).await?;
@@ -1990,7 +2016,7 @@ async fn connect_ssh_guest() -> Result<()> {
         "client".into(),
         StaticToken {
             token_sha256: base64::engine::general_purpose::STANDARD.encode(digest("static_client")),
-            weirs: ["ssh".into()].into(),
+            weirs: [("ssh".into(), "ssh".into())].into(),
         },
     );
     let app = Server::open(config).await?;
@@ -2102,7 +2128,7 @@ async fn state_conflicts_across_session_awaits() -> Result<()> {
         "reader".into(),
         StaticToken {
             token_sha256: base64::engine::general_purpose::STANDARD.encode(digest("static_reader")),
-            weirs: ["pasiv".into()].into(),
+            weirs: [("pasiv".into(), "pasiv".into())].into(),
         },
     );
     let app = Server::open(config.clone()).await?;
@@ -2158,7 +2184,7 @@ async fn private_weir_logs() -> Result<()> {
         "reader".into(),
         StaticToken {
             token_sha256: base64::engine::general_purpose::STANDARD.encode(digest("static_reader")),
-            weirs: ["pasiv".into()].into(),
+            weirs: [("pasiv".into(), "pasiv".into())].into(),
         },
     );
     let app = Server::open(config.clone()).await?;
