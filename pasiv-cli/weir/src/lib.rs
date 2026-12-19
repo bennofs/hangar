@@ -30,11 +30,12 @@ fn allowed(sub: &str, input: &[u8]) -> bool {
 }
 
 pub async fn handle(session: &Session, input: Bytes) {
-    let Some(user) = session.env().user else {
-        return;
-    };
-    if !allowed(&user.sub, &input) {
-        return;
+    if !session
+        .env()
+        .user
+        .is_some_and(|user| allowed(&user.sub, &input))
+    {
+        return session.deny(403, "authorization denied");
     }
 
     // Pasiv handles exactly one operation per connection.
@@ -44,7 +45,13 @@ pub async fn handle(session: &Session, input: Bytes) {
         match select(pin!(session.recv()), pin!(connection.recv())).await {
             Either::Left((data, _)) => connection.send(data),
             Either::Right((UpstreamResponse::Data(data), _)) => session.respond(data),
-            Either::Right((UpstreamResponse::End | UpstreamResponse::Error, _)) => return,
+            Either::Right((UpstreamResponse::End, _)) => return,
+            Either::Right((UpstreamResponse::Denied { code, message }, _)) => {
+                return session.deny(code, message);
+            }
+            Either::Right((UpstreamResponse::Error, _)) => {
+                return session.deny(502, "upstream error");
+            }
         }
     }
 }
