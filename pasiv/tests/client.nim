@@ -32,6 +32,15 @@ proc encode*(buf: var string, v: JsonNode) =
       buf.encode(item)
   of JFloat: raise newException(ValueError, "unexpected floating point request")
 
+proc encodeBytes*(buf: var string, data: string) =
+  buf.head(2, uint64(data.len))
+  buf.add data
+
+proc encodeDataFrame*(buf: var string, data: string) =
+  buf.head(5, 1)
+  buf.encode(%"Data")
+  buf.encodeBytes(data)
+
 proc readByte(s: Socket): uint8 =
   if s.recv(addr result, 1) != 1:
     raise newException(IOError, "incomplete CBOR item")
@@ -48,7 +57,13 @@ proc receive*(s: Socket): JsonNode =
   case tag shr 5
   of 0: return %int64(n)
   of 1: return %(-1 - int64(n))
+  of 2:
+    if n == 0: return %""
+    let data = s.recv(int(n))
+    if data.len != int(n): raise newException(IOError, "truncated CBOR bytes")
+    return %data
   of 3:
+    if n == 0: return %""
     let text = s.recv(int(n))
     if text.len != int(n): raise newException(IOError, "truncated CBOR text")
     return %text
@@ -113,6 +128,8 @@ proc expectError*(op: string, fields = newJObject()) =
   doAssert reply.hasKey("error"), op & " unexpectedly succeeded: " & $reply
 
 proc bytes*(data: JsonNode): string =
+  if data.kind == JString:
+    return data.str
   for b in data: result.add char(b.getInt)
 
 proc exec*(vm, script: string): string {.discardable.} =

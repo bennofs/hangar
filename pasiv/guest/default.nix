@@ -13,6 +13,7 @@ let
   '';
 in pkgs.runCommand "pasiv-guest" {
   nativeBuildInputs = with pkgs; [ kmod xz cpio zstd gzip ];
+  passthru = { inherit kernel; };
 } ''
   mkdir -p $out tree/mods
   cp ${init}/bin/pasiv-init tree/init
@@ -20,7 +21,8 @@ in pkgs.runCommand "pasiv-guest" {
   ${if arm then "cp ${kernel}/Image $out/kernel" else ''
     # Linux boot protocol, setup_sects, payload_offset and payload_length.
     image=${kernel}/bzImage
-    setup=$(od -An -tu1 -j 497 -N1 "$image")
+    setup=$(od -An -tu1 -j 497 -N1 "$image" | tr -d ' ')
+    test "$setup" -eq 0 && setup=4
     read -r offset length < <(od -An -tu4 -j 584 -N8 "$image")
     dd if="$image" iflag=skip_bytes,count_bytes bs=1M status=none \
       skip=$(((setup+1)*512+offset)) count=$((length-4)) | zstd -dc > $out/kernel
@@ -59,7 +61,6 @@ in pkgs.runCommand "pasiv-guest" {
     find . | sort | cpio --quiet --reproducible --owner 0:0 -o -H newc | zstd -q -1 -T1
   }
   archive > $out/initrd
-  cp ${init}/bin/pasiv-import bin/
-  gzip -dc ${tools} | cpio -id --quiet
+  gzip -dc ${tools} | cpio -idu --quiet
   archive > $out/tools-initrd
 ''

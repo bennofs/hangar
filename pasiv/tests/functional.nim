@@ -145,10 +145,10 @@ example "Pipe bytes and EOF to a command":
   let s = connect()
   var buf: string
   buf.encode(message("exec", %*{"vm": main, "main": false, "args": ["cat"]}))
-  buf.encode(%*{"Data": [0, 10, 255]})
+  buf.encodeDataFrame("\0\n\255")
   buf.encode(%"Eof")
   s.send(buf)
-  doAssert s.receive()["Data"] == %*[0, 10, 255]
+  doAssert s.receive()["Data"].str == "\0\n\255"
   doAssert s.receive()["Exit"] == %0
   s.close()
   api("stop", %*{"pod": id})
@@ -161,9 +161,9 @@ example "Detach and reconnect to a main terminal":
             else: request("attach", %*{"vm": mainVm(tty)})
     defer: s.close()
     doAssert s.receive()["Attached"].bval
-    let data = newJArray()
-    for c in "echo tty-ok\n": data.add %ord(c)
-    s.send(%*{"Data": data})
+    var buf: string
+    buf.encodeDataFrame("echo tty-ok\n")
+    s.send(buf)
     while not s.receive().hasKey("Data"): discard
     s.send(%"Detach")
     while s.receive() != %"Detached": discard

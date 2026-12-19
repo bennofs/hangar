@@ -28,7 +28,7 @@ in {
     boot.kernel.sysctl = {
       "net.ipv4.ip_forward" = 1;
       "net.ipv6.conf.all.forwarding" = 1;
-      "vm.overcommit_memory" = 1;
+      "vm.overcommit_memory" = lib.mkDefault 1;
     };
     environment.etc."pasiv/incoming.nft".source = incoming;
     systemd.services.pasiv = {

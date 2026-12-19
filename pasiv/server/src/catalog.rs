@@ -24,15 +24,11 @@ pub fn init() -> Result<BTreeSet<String>> {
     recover_provisioning(&mut c, None)?;
     // A stopped source can still own an interrupted copy after a host restart.
     let mut q =
-        c.prepare("SELECT DISTINCT supervisor FROM vm_provisioning WHERE supervisor IS NOT NULL")?;
+        c.prepare("SELECT DISTINCT supervisor FROM storage_journal WHERE supervisor IS NOT NULL")?;
     Ok(q.query_map([], |row| row.get(0))?
         .collect::<rusqlite::Result<_>>()?)
 }
 fn schema(c: &Connection) -> Result<()> {
-    ensure!(
-        !c.table_exists(None, "namespace_pods")?,
-        "legacy catalog detected, start with a fresh Pasiv data directory"
-    );
     c.execute_batch(
         "PRAGMA journal_mode=WAL;
     PRAGMA foreign_keys=ON;
@@ -56,11 +52,11 @@ fn schema(c: &Connection) -> Result<()> {
         FOREIGN KEY(owner_pod,owner_vm) REFERENCES vms(pod,id)
     );
     CREATE INDEX IF NOT EXISTS metadata_owner ON metadata(namespace,owner_pod);
-    CREATE TABLE IF NOT EXISTS vm_provisioning(
+    CREATE TABLE IF NOT EXISTS storage_journal(
         vm TEXT PRIMARY KEY NOT NULL, supervisor TEXT REFERENCES pods(id), boot BLOB
     );
     CREATE TABLE IF NOT EXISTS moving(
-        source TEXT PRIMARY KEY, storage TEXT UNIQUE REFERENCES vm_provisioning(vm) ON DELETE CASCADE
+        source TEXT PRIMARY KEY, storage TEXT UNIQUE REFERENCES storage_journal(vm) ON DELETE CASCADE
     );
     CREATE TABLE IF NOT EXISTS leases(pod TEXT PRIMARY KEY REFERENCES pods(id) ON DELETE CASCADE, guest TEXT UNIQUE, subnet TEXT UNIQUE);
     CREATE TABLE IF NOT EXISTS events(
@@ -68,27 +64,6 @@ fn schema(c: &Connection) -> Result<()> {
         resource_id TEXT NOT NULL, pod TEXT, data BLOB NOT NULL, PRIMARY KEY(namespace,seq)
     ) WITHOUT ROWID;",
     )?;
-    if c.table_exists(None, "pending_vms")? {
-        // Preserve the lease and boot rollback information of staged sidecars.
-        let t = rusqlite::Transaction::new_unchecked(c, Immediate)?;
-        checkpoint!("lock.catalog.migrate");
-        {
-            let mut rows = t.prepare("SELECT pod,data FROM pending_vms")?;
-            for row in rows.query_map([], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
-            })? {
-                let (pod, data) = row?;
-                let vm: Vm = unpack(data)?;
-                ensure!(vm.pod == pod, "inconsistent staged VM");
-                t.execute(
-                    "INSERT INTO vm_provisioning VALUES(?,?,?)",
-                    params![vm.id, pod, pack(&vm)?],
-                )?;
-            }
-        }
-        t.execute("DROP TABLE pending_vms", [])?;
-        t.commit()?;
-    }
     Ok(())
 }
 
@@ -223,7 +198,7 @@ fn save_vm_status(t: &Connection, v: &Vm) -> Result<()> {
 pub fn save(p: &Pod, vm: Option<usize>) -> Result<()> {
     let mut c = db()?;
     let t = c.transaction_with_behavior(Immediate)?;
-    checkpoint!("lock.catalog.save");
+    fault_point!("lock.catalog.save");
     if let Some(i) = vm {
         save_vm_status(&t, &p.vms[i])?;
         event(&t, &p.namespace, &p.vms[i].resource())?;
@@ -251,7 +226,7 @@ pub fn save(p: &Pod, vm: Option<usize>) -> Result<()> {
 pub fn delete(p: &Pod) -> Result<()> {
     let mut c = db()?;
     let t = c.transaction_with_behavior(Immediate)?;
-    checkpoint!("lock.catalog.delete");
+    fault_point!("lock.catalog.delete");
     let owned = t
         .prepare("SELECT id FROM metadata WHERE namespace=? AND owner_pod=?")?
         .query_map([&p.namespace, &p.id], |row| row.get::<_, String>(0))?
@@ -325,7 +300,7 @@ pub(crate) enum MetadataOp {
 
 pub fn mutate_metadata(c: &mut Connection, ns: &str, op: MetadataOp) -> Result<Value> {
     let t = c.transaction_with_behavior(Immediate)?;
-    checkpoint!("lock.catalog.metadata");
+    fault_point!("lock.catalog.metadata");
     let columns = |spec: &MetadataSpec| -> Result<_> {
         // Keep the parent pod for cascading deletes, even for VM owners.
         let (pod, vm) = match &spec.owner {
@@ -397,7 +372,7 @@ pub fn observe(
 ) -> Result<Value> {
     let t = c.transaction()?;
     let mut seq = sequence(&t, ns)?;
-    checkpoint!("lock.catalog.observe");
+    fault_point!("lock.catalog.observe");
     let mut initial = match &target {
         Lookup::Id(Kind::Metadata, id) => metadata(&t, ns, id)?,
         Lookup::Named { extension, name } => {
@@ -419,6 +394,7 @@ pub fn observe(
     if !watch {
         return Ok(initial);
     }
+    s.set_write_timeout(Some(Duration::from_secs(30)))?;
     send(s, &initial)?;
     let mut stmt = c.prepare(
         "SELECT seq,kind,resource_id,pod,data FROM events WHERE namespace=? AND seq>? ORDER BY seq LIMIT 64",
@@ -436,8 +412,8 @@ pub fn observe(
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         if events.is_empty() {
-            let mut fd = [tunnel::readable(s)];
-            if tunnel::poll(&mut fd, Some(Duration::from_millis(80)))? != 0 {
+            let mut fd = [poll::readable(s)];
+            if poll::poll(&mut fd, Some(Duration::from_millis(80)))? != 0 {
                 return Ok(Value::Null);
             }
         }
@@ -469,7 +445,7 @@ pub fn observe(
             }
             if let Lookup::Id(Kind::Vm, id) = &target {
                 if v["deleted"] == true {
-                    return Ok(v);
+                    return Ok(json!({"pod":v["pod"],"vm":id,"deleted":true}));
                 }
                 if v["vm"] == *id {
                     send(s, &v)?
@@ -526,11 +502,11 @@ fn stage_storage(
     commit: impl FnOnce(&mut Connection, &mut Pod) -> Result<()>,
 ) -> Result<()> {
     let t = c.transaction_with_behavior(Immediate)?;
-    checkpoint!("lock.catalog.stage");
+    fault_point!("lock.catalog.stage");
     for v in &p.vms[first..] {
         ensure!(!v.dir().try_exists()?, "VM directory already exists");
         t.execute(
-            "INSERT INTO vm_provisioning(vm,supervisor) VALUES(?,?)",
+            "INSERT INTO storage_journal(vm,supervisor) VALUES(?,?)",
             params![v.storage(), supervisor],
         )?;
     }
@@ -549,7 +525,7 @@ fn stage_storage(
 pub fn blank_disk(dir: &Path) -> Result<()> {
     let stat = rustix::fs::statvfs(root())?;
     File::create_new(dir.join("disk"))?.set_len(stat.f_blocks * stat.f_frsize)?;
-    checkpoint!("storage.ready");
+    fault_point!("storage.ready");
     Ok(())
 }
 
@@ -573,6 +549,7 @@ impl Pod {
                 existing.machine = vm.machine.clone();
                 existing.checkpoint = None;
                 existing.live.saved_mode = None;
+                existing.live.exit = None;
                 existing.generation += 1;
                 existing.live.storage = Some(random(12)?);
                 existing.lease = None;
@@ -664,7 +641,7 @@ fn prepare_storage(p: &mut Pod, source: Option<&Pod>, destination: Option<Slot>)
         if let Some(s) = source {
             let from = &s.vms[v.index];
             copy_files(v, from, destination)?;
-            checkpoint!("storage.ready");
+            fault_point!("storage.ready");
         } else {
             blank_disk(&dir)?;
         }
@@ -683,7 +660,7 @@ fn prepare_storage(p: &mut Pod, source: Option<&Pod>, destination: Option<Slot>)
 // spec update, including when a previously isolated VM gets its uplink.
 pub fn publish(c: &mut Connection, p: &mut Pod, index: Option<usize>) -> Result<()> {
     let t = c.transaction_with_behavior(Immediate)?;
-    checkpoint!("lock.catalog.publish");
+    fault_point!("lock.catalog.publish");
     assign_lease(&t, p, index)?;
     if let Some(i) = index {
         let v = &p.vms[i];
@@ -771,13 +748,13 @@ pub fn move_vm(
         fs::create_dir(v.dir())?;
         copy_files(v, old, None)?;
         let t = c.transaction_with_behavior(Immediate)?;
-        checkpoint!("lock.catalog.stage_move");
+        fault_point!("lock.catalog.stage_move");
         t.execute(
             "INSERT INTO moving VALUES(?,?)",
             params![src.id, v.storage()],
         )?;
         t.execute(
-            "UPDATE vm_provisioning SET boot=? WHERE vm=?",
+            "UPDATE storage_journal SET boot=? WHERE vm=?",
             params![pack(v)?, v.storage()],
         )?;
         t.commit()?;
@@ -792,7 +769,7 @@ pub fn move_vm(
 fn commit_move(c: &mut Connection, src: &Pod, next: &Pod) -> Result<()> {
     let v = next.vms.last().context("missing VM")?;
     let t = c.transaction_with_behavior(Immediate)?;
-    checkpoint!("lock.catalog.move");
+    fault_point!("lock.catalog.move");
     t.pragma_update(None, "defer_foreign_keys", true)?;
     let changed = t.execute(
         "UPDATE vms SET pod=?,position=?,generation=generation+1,status=?
@@ -824,9 +801,9 @@ fn commit_move(c: &mut Connection, src: &Pod, next: &Pod) -> Result<()> {
     }
     t.execute("DELETE FROM pods WHERE id=?", [&src.id])?;
     if v.storage() != src.vms[0].storage() {
-        t.execute("DELETE FROM vm_provisioning WHERE vm=?", [v.storage()])?;
+        t.execute("DELETE FROM storage_journal WHERE vm=?", [v.storage()])?;
         t.execute(
-            "INSERT INTO vm_provisioning(vm,supervisor) VALUES(?,?)",
+            "INSERT INTO storage_journal(vm,supervisor) VALUES(?,?)",
             params![src.vms[0].storage(), next.id],
         )?;
     }
@@ -837,7 +814,7 @@ fn commit_move(c: &mut Connection, src: &Pod, next: &Pod) -> Result<()> {
 }
 pub fn remove_sidecar(c: &mut Connection, next: &Pod, v: &Vm) -> Result<()> {
     let t = c.transaction_with_behavior(Immediate)?;
-    checkpoint!("lock.catalog.remove_sidecar");
+    fault_point!("lock.catalog.remove_sidecar");
     let ids = t
         .prepare("SELECT id FROM metadata WHERE owner_vm=?")?
         .query_map([&v.id], |r| r.get::<_, String>(0))?
@@ -862,7 +839,7 @@ pub fn remove_sidecar(c: &mut Connection, next: &Pod, v: &Vm) -> Result<()> {
         )?;
     }
     t.execute(
-        "INSERT INTO vm_provisioning(vm,supervisor) VALUES(?,?)",
+        "INSERT INTO storage_journal(vm,supervisor) VALUES(?,?)",
         params![v.storage(), next.id],
     )?;
     event(&t, &next.namespace, &next.resource())?;
@@ -873,7 +850,7 @@ pub fn remove_sidecar(c: &mut Connection, next: &Pod, v: &Vm) -> Result<()> {
 // Publish membership and its pod event atomically.
 fn publish_members(c: &mut Connection, p: &mut Pod, first: usize) -> Result<()> {
     let t = c.transaction_with_behavior(Immediate)?;
-    checkpoint!("lock.catalog.members");
+    fault_point!("lock.catalog.members");
     if first == 0 {
         t.execute(
             "INSERT INTO pods VALUES(?,?,?,?,?)",
@@ -911,7 +888,7 @@ fn finish_members(t: rusqlite::Transaction<'_>, p: &mut Pod, first: usize) -> Re
     }
     event(&t, &p.namespace, &p.resource())?;
     for v in &p.vms[first..] {
-        t.execute("DELETE FROM vm_provisioning WHERE vm=?", [v.storage()])?;
+        t.execute("DELETE FROM storage_journal WHERE vm=?", [v.storage()])?;
     }
     t.commit()?;
     Ok(())
@@ -941,7 +918,7 @@ pub fn replace_contents(
             prepare(vm)?;
         }
         let t = c.transaction_with_behavior(Immediate)?;
-        checkpoint!("lock.catalog.replace");
+        fault_point!("lock.catalog.replace");
         let written = t.execute(
             "UPDATE pods SET spec=?,generation=generation+1 WHERE id=? AND generation=?",
             params![pack(&p.spec)?, p.id, i64::try_from(target.generation)?],
@@ -958,11 +935,11 @@ pub fn replace_contents(
         .context("cannot remove VMs with owned metadata")?;
         for vm in &target.vms {
             t.execute(
-                "INSERT INTO vm_provisioning(vm,supervisor) VALUES(?,?)",
+                "INSERT INTO storage_journal(vm,supervisor) VALUES(?,?)",
                 params![vm.storage(), p.id],
             )?;
         }
-        checkpoint!("replace.staged");
+        fault_point!("replace.staged");
         finish_members(t, p, 0)
     })?;
     if let Err(e) = recover_provisioning(c, Some(&target.id)) {
@@ -973,7 +950,7 @@ pub fn replace_contents(
 
 pub fn recover_provisioning(c: &mut Connection, supervisor: Option<&str>) -> Result<()> {
     let ids = c
-        .prepare("SELECT vm FROM vm_provisioning WHERE supervisor IS ?")?
+        .prepare("SELECT vm FROM storage_journal WHERE supervisor IS ?")?
         .query_map([supervisor], |row| row.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for id in ids {
@@ -988,7 +965,7 @@ fn rollback_provisioning(c: &mut Connection, id: &str) -> Result<()> {
         "invalid provisioning VM ID"
     );
     let boot: Option<Vec<u8>> =
-        c.query_row("SELECT boot FROM vm_provisioning WHERE vm=?", [id], |row| {
+        c.query_row("SELECT boot FROM storage_journal WHERE vm=?", [id], |row| {
             row.get(0)
         })?;
     let vm = boot.map(unpack::<Vm>).transpose()?;
@@ -1002,14 +979,14 @@ fn rollback_provisioning(c: &mut Connection, id: &str) -> Result<()> {
         fs::remove_dir_all(dir)?;
     }
     let t = c.transaction_with_behavior(Immediate)?;
-    checkpoint!("lock.catalog.rollback");
+    fault_point!("lock.catalog.rollback");
     if let Some(v) = vm
         && v.live.storage.is_none()
         && v.lease.is_some()
     {
         t.execute("DELETE FROM leases WHERE pod=?", [&v.pod])?;
     }
-    t.execute("DELETE FROM vm_provisioning WHERE vm=?", [id])?;
+    t.execute("DELETE FROM storage_journal WHERE vm=?", [id])?;
     t.commit()?;
     Ok(())
 }
@@ -1026,44 +1003,13 @@ mod tests {
         target.append_vm(1, Machine::default())?;
         target.vms[0].checkpoint = Some(Slot::A);
         target.vms[0].live.saved_mode = Some(BootMode::Initrd);
+        target.vms[0].live.exit = Some((13, 12345));
 
         target.copy_definition(&source, 1)?;
 
         assert!(target.vms[0].checkpoint.is_none());
         assert!(target.vms[0].live.saved_mode.is_none());
-        Ok(())
-    }
-
-    #[test]
-    fn staged_sidecar_survives_table_rename() -> Result<()> {
-        let mut c = Connection::open_in_memory()?;
-        schema(&c)?;
-        c.execute("INSERT INTO namespaces(name) VALUES('test')", [])?;
-        let mut p = Pod {
-            id: "p".into(),
-            namespace: "test".into(),
-            state: "running".into(),
-            ..Default::default()
-        };
-        p.append_vm(1, Machine::default())?;
-        publish_members(&mut c, &mut p, 0)?;
-        p.append_vm(1, Machine::default())?;
-        let staged = &p.vms[1];
-        c.execute_batch("DROP TABLE vm_provisioning;
-            CREATE TABLE pending_vms(pod TEXT PRIMARY KEY REFERENCES pods(id), data BLOB NOT NULL);")?;
-        c.execute(
-            "INSERT INTO pending_vms VALUES(?,?)",
-            params![p.id, pack(staged)?],
-        )?;
-        schema(&c)?;
-        assert!(!c.table_exists(None, "pending_vms")?);
-        let boot: Vm = unpack(c.query_row(
-            "SELECT boot FROM vm_provisioning WHERE supervisor=? AND vm=?",
-            params![p.id, staged.id],
-            |r| r.get(0),
-        )?)?;
-        assert_eq!(boot.id, staged.id);
-        assert_eq!(boot.pod, p.id);
+        assert!(target.vms[0].live.exit.is_none());
         Ok(())
     }
 

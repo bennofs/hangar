@@ -1,12 +1,12 @@
 # A GPT disk with a removable-media EFI loader and no Pasiv agent.
-{ pkgs, guest }:
+{ pkgs, guest, kernel ? guest.kernel }:
 let
   arm = pkgs.stdenv.hostPlatform.isAarch64;
   loader = if arm then "BOOTAA64.EFI" else "BOOTX64.EFI";
   target = if arm then "arm64-efi" else "x86_64-efi";
   # ARM64 uses the uncompressed kernel Image.
   espMiB = if arm then 96 else 48;
-  kernel = if arm then "Image" else "bzImage";
+  kernelFile = if arm then "Image" else "bzImage";
 in pkgs.runCommand "pasiv-uefi.raw" {
   nativeBuildInputs = with pkgs; [ grub2_efi gptfdisk mtools dosfstools cpio gzip zstd xz kmod ];
 } ''
@@ -15,7 +15,7 @@ in pkgs.runCommand "pasiv-uefi.raw" {
   zstd -dc ${guest}/initrd | cpio -id
   rm init
   for mod in button evdev efivarfs; do
-    modprobe -d ${pkgs.linux_6_18.modules} -S ${pkgs.linux_6_18.modDirVersion} --show-depends "$mod"
+    modprobe -d ${kernel.modules} -S ${kernel.modDirVersion} --show-depends "$mod"
   done | awk '$1=="insmod" { print $2 }' | while read -r path; do
     xz -dc "$path" > "mods/$(basename "$path" .xz)"
   done
@@ -83,7 +83,7 @@ in pkgs.runCommand "pasiv-uefi.raw" {
   initrd /initrd
   boot
   GRUB
-  grub-mkstandalone --locales="" --fonts="" --themes="" --install-modules="normal linux boot" -O ${target} -o ${loader} boot/grub/grub.cfg=grub.cfg kernel=${pkgs.linux_6_18}/${kernel} initrd=initrd
+  grub-mkstandalone --locales="" --fonts="" --themes="" --install-modules="normal linux boot" -O ${target} -o ${loader} boot/grub/grub.cfg=grub.cfg kernel=${kernel}/${kernelFile} initrd=initrd
   truncate -s ${toString espMiB}M esp
   mkfs.fat -F32 esp
   mmd -i esp ::EFI ::EFI/BOOT

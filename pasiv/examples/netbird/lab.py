@@ -39,9 +39,8 @@ def request(op, **fields):
         send(stream, dict(version=1, op=op, **fields))
         if op != "exec":
             return receive(stream)
-        # Pasiv expects arrays of integers, not CBOR byte strings.
         while chunk := sys.stdin.buffer.read(32768):
-            send(stream, {"Data": list(chunk)})
+            send(stream, {"Data": list(chunk) if legacy else chunk})
         send(stream, "Eof")
         while True:
             result = receive(stream)
@@ -65,7 +64,10 @@ def create(test):
     pod = main["pod"]
     ids = [main["vm"]]
     for vm in vms[1:]:
-        ids.append(request("create", kind="vm", spec=dict(vm, pod=pod))["vm"])
+        standalone = request("create", kind="vm", spec=vm)
+        moved = request("update", kind="vm", id=standalone["vm"],
+                        generation=standalone["generation"], spec=dict(vm, pod=pod))
+        ids.append(moved["vm"])
     for link in links:
         for endpoint in link:
             endpoint[0] = ids[endpoint[0]]
@@ -79,10 +81,10 @@ if sys.argv[1] == "create":
     print(create(sys.argv[2:] == ["test"]))
 elif sys.argv[1] == "start":
     pod = sys.argv[2]
-    opts = {"generation": request("get", pod=pod)["generation"]} if legacy else {}
+    opts = {"generation": request("get", pod=pod)["generation"]} if legacy else {"initrd": True}
     request("start", pod=pod, **opts)
 else:
     pod, vm, *args = sys.argv[1:]
     target = dict(pod=pod, vm=int(vm)) if legacy else dict(
-        vm=request("get", kind="pod", id=pod)["vms"][int(vm)]["vm"])
+        vm=request("get", kind="pod", id=pod)["vms"][int(vm)]["vm"], main=False)
     request("exec", args=args, tty=False, **target)

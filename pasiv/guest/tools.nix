@@ -9,7 +9,8 @@ pkgs.runCommand "pasiv-initrd-tools" {
   cp ${pkgs.e2fsprogs.out}/etc/mke2fs.conf etc/
   cp ${pkgs.skopeo}/bin/.skopeo-wrapped bin/skopeo
   cp ${pkgs.curl.bin}/bin/curl ${pkgs.umoci}/bin/umoci \
-    ${pkgs.e2fsprogs.bin}/bin/mkfs.ext4 ${pkgs.xfsprogs.bin}/bin/mkfs.xfs bin/
+    ${pkgs.e2fsprogs.bin}/bin/mkfs.ext4 ${pkgs.xfsprogs.bin}/bin/mkfs.xfs \
+    ${pkgs.coreutils}/bin/dd bin/
   chmod u+w bin/*
   for exe in bin/*; do
     ldd "$exe" || true

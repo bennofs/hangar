@@ -18,12 +18,12 @@ pub fn clone_file(src: &Path, dst: &Path, mode: u32) -> Result<()> {
 }
 fn clone_open(input: &File, dst: &Path, mode: u32) -> Result<()> {
     let output = File::create_new(dst)?;
-    checkpoint!("clone.created");
+    fault_point!("clone.created");
     rustix::fs::ioctl_ficlone(&output, input)
         .context("cloning disk or snapshot (store requires reflink support)")?;
     output.set_permissions(fs::Permissions::from_mode(mode))?;
     output.sync_all()?;
-    checkpoint!("disk.cloned");
+    fault_point!("disk.cloned");
     Ok(())
 }
 pub(super) fn pid(v: &Vm) -> Result<u32> {
@@ -157,45 +157,59 @@ fn vmm_request(v: &Vm, method: &str, path: &str, data: Value) -> Result<Value> {
     // Interrupt a mutation while its acknowledgement is outstanding.
     #[cfg(feature = "fault-injection")]
     if method != "GET" {
-        checkpoint!("vmm.sent");
+        fault_point!("vmm.sent");
     }
     let mut r = BufReader::new(s);
     let mut line = String::new();
-    ensure!(
-        r.read_line(&mut line).context("reading VMM status")? > 0,
-        "VMM closed the API socket before responding"
-    );
-    let code: hyper::StatusCode = line
+    let status_len = read_header_line(&mut r, &mut line, 16 << 10).context("reading VMM status")?;
+    ensure!(status_len > 0, "VMM closed the API socket before responding");
+    let code: u16 = line
         .split_whitespace()
         .nth(1)
         .context("missing VMM status")?
         .parse()
         .context("invalid VMM status")?;
     let mut len = 0;
+    let mut headers = 0;
+    let mut header_bytes = status_len;
     loop {
-        line.clear();
-        ensure!(r.read_line(&mut line)? > 0, "incomplete API reply");
+        let remaining = (16usize << 10).saturating_sub(header_bytes);
+        ensure!(remaining > 0, "oversized API headers");
+        let n = read_header_line(&mut r, &mut line, remaining)?;
+        ensure!(n > 0, "incomplete API reply");
         if line == "\r\n" {
             break;
         }
-        if let Some(n) = line.to_lowercase().strip_prefix("content-length:") {
-            len = n.trim().parse()?
+        headers += 1;
+        header_bytes += n;
+        ensure!(headers <= 64, "too many API headers");
+        let lower = line.to_lowercase();
+        if let Some(te) = lower.strip_prefix("transfer-encoding:") {
+            ensure!(!te.contains("chunked"), "unsupported chunked API reply");
+        }
+        if let Some(n) = lower.strip_prefix("content-length:") {
+            len = n.trim().parse()?;
         }
     }
     ensure!(len < 4 << 20, "oversized reply");
     let mut b = vec![0; len];
     r.read_exact(&mut b)?;
-    if !code.is_success() {
+    if !(200..300).contains(&code) {
         let detail = String::from_utf8_lossy(&b);
-        return Err(
-            anyhow::Error::msg(code).context(format!("VMM rejected request ({})", detail.trim()))
-        );
+        return Err(anyhow::Error::msg(format!("HTTP {code}"))
+            .context(format!("VMM rejected request ({})", detail.trim())));
     }
     Ok(if len == 0 {
         Value::Null
     } else {
         serde_json::from_slice(&b)?
     })
+}
+fn read_header_line(r: &mut impl BufRead, line: &mut String, limit: usize) -> Result<usize> {
+    line.clear();
+    let n = r.take(limit as u64 + 1).read_line(line)?;
+    ensure!(n <= limit, "oversized API headers");
+    Ok(n)
 }
 pub fn stream(v: &Vm, msg: &Guest) -> Result<UnixStream> {
     let mut s = socket(v, "vsock").context("connecting to guest vsock")?;
@@ -231,8 +245,8 @@ pub struct Watch {
 }
 impl Watch {
     pub fn wait_exit(&self, timeout: Duration) -> Result<bool> {
-        let mut fd = [tunnel::readable(&self.pidfd)];
-        let n = tunnel::poll(&mut fd, Some(timeout))?;
+        let mut fd = [poll::readable(&self.pidfd)];
+        let n = poll::poll(&mut fd, Some(timeout))?;
         ensure!(
             !fd[0].revents().contains(rustix::event::PollFlags::NVAL),
             "invalid VMM watch"
@@ -355,12 +369,12 @@ pub(super) fn release_transient_units(units: &[String]) -> Result<()> {
             if state == "failed" {
                 eprintln!("pasivd: clearing failed transient unit {unit}");
             }
-            checkpoint!("unit.stop");
+            fault_point!("unit.stop");
             let output = Command::new("systemctl")
                 .args([action, unit])
                 .output()
                 .context("releasing VM systemd unit")?;
-            checkpoint!("unit.stopped");
+            fault_point!("unit.stopped");
             // BindsTo and --collect can remove a worker between show and stop.
             if !output.status.success()
                 && run(Command::new("systemctl").args([
@@ -383,8 +397,16 @@ pub(super) fn release_transient_units(units: &[String]) -> Result<()> {
 
 pub fn stop(v: &Vm) -> Result<()> {
     release_units(v)?;
-    checkpoint!("runtime.units.released");
-    network::remove(v)
+    fault_point!("runtime.units.released");
+    network::remove(v)?;
+    for name in ["jail", "tpm-jail"] {
+        match fs::remove_dir_all(v.dir().join(name)) {
+            Ok(()) => (),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
 }
 pub fn boot(v: &mut Vm, start: &Start, attach: impl FnOnce(&Vm) -> Result<()>) -> Result<()> {
     ensure!(pid(v)? == 0, "already running");
@@ -503,7 +525,7 @@ pub fn boot(v: &mut Vm, start: &Start, attach: impl FnOnce(&Vm) -> Result<()>) -
         }
     }
     network::prepare(v).context("preparing VM network namespace")?;
-    start_unit(&mut cmd, &v.unit(), "starting VMM")?;
+    start_unit(&mut cmd, "starting VMM")?;
     for _ in 0..150 {
         if jail.join("io/api").exists() {
             break;
@@ -517,7 +539,7 @@ pub fn boot(v: &mut Vm, start: &Start, attach: impl FnOnce(&Vm) -> Result<()>) -
         v.machine.backend.exe(),
         v.unit()
     );
-    checkpoint!("vm.vmm.ready");
+    fault_point!("vm.vmm.ready");
     v.live.uid = fs::metadata(format!("/proc/{main_pid}"))?.uid();
     watch(v, main_pid)?;
     let process = verify(v)?;
@@ -528,7 +550,7 @@ pub fn boot(v: &mut Vm, start: &Start, attach: impl FnOnce(&Vm) -> Result<()>) -
         tpm::verify(v)?;
     }
     attach(v)?;
-    checkpoint!("vm.network.ready");
+    fault_point!("vm.network.ready");
     if let Start::Restore(state) = start {
         let mounts = fs::read_to_string(process.join("mountinfo"))?;
         ensure!(
@@ -553,7 +575,7 @@ pub fn boot(v: &mut Vm, start: &Start, attach: impl FnOnce(&Vm) -> Result<()>) -
             )?;
         } else {
             // Cloud Hypervisor does not support COW mappings with virtio-mem.
-            let mode = if memory::boot_mib(v) < v.machine.memory {
+            let mode = if memory::boot_mib(v) < v.live.memory {
                 "Copy"
             } else {
                 "CopyOnWrite"
@@ -566,7 +588,7 @@ pub fn boot(v: &mut Vm, start: &Start, attach: impl FnOnce(&Vm) -> Result<()>) -
             )?;
         }
     } else {
-        configure(v, 1, kvm)?;
+        configure(v, kvm)?;
     }
     if !v.mode().firmware() {
         // A single vsock attempt can consume the whole 10s socket timeout
@@ -595,7 +617,7 @@ pub fn boot(v: &mut Vm, start: &Start, attach: impl FnOnce(&Vm) -> Result<()>) -
                     return Err(e).context(reason).with_context(|| {
                         format!(
                             "guest boot with {} MiB RAM (see journalctl -b -u {})",
-                            v.machine.memory,
+                            v.live.memory,
                             v.unit()
                         )
                     });
@@ -603,17 +625,17 @@ pub fn boot(v: &mut Vm, start: &Start, attach: impl FnOnce(&Vm) -> Result<()>) -
             }
         }
     }
-    checkpoint!("guest.sent");
+    fault_point!("guest.sent");
     // Firecracker accepts resize requests only after driver activation.
     memory::expand(v)?;
     verify(v)?;
     v.live.running = true;
     Ok(())
 }
-fn configure(v: &Vm, count: usize, kvm: Option<&str>) -> Result<()> {
+fn configure(v: &Vm, kvm: Option<&str>) -> Result<()> {
     let machine = &v.machine;
     let base = memory::boot_mib(v);
-    let extra = (machine.memory - base).next_multiple_of(128);
+    let extra = (v.live.memory - base).next_multiple_of(128);
     // Allow some hotplugged blocks to hold kernel allocations (including
     // page metadata) when boot memory is small relative to total RAM.
     let mut cmdline = format!(
@@ -635,7 +657,7 @@ fn configure(v: &Vm, count: usize, kvm: Option<&str>) -> Result<()> {
     if machine.backend == Backend::Firecracker {
         put(
             "/machine-config",
-            json!({"vcpu_count":machine.cpus,"mem_size_mib":base}),
+            json!({"vcpu_count":v.live.cpus,"mem_size_mib":base}),
         )?;
         // Firecracker exposes host KVM features by default. Clear VMX
         // (CPUID.1:ECX[5]) and SVM (CPUID.80000001:ECX[2]) on every vCPU.
@@ -657,19 +679,17 @@ fn configure(v: &Vm, count: usize, kvm: Option<&str>) -> Result<()> {
             "/boot-source",
             json!({"kernel_image_path":"/kernel","initrd_path":"/initrd","boot_args":format!("{cmdline} pci=off")}),
         )?;
-        for i in 0..count {
-            put(
-                &format!("/drives/d{i}"),
-                json!({
-                    "drive_id": format!("d{i}"),
-                    "path_on_host": format!("/disk{i}"),
-                    "is_root_device": false,
-                    "is_read_only": false,
-                    "io_engine": "Sync",
-                    "discard": true,
-                }),
-            )?;
-        }
+        put(
+            "/drives/d0",
+            json!({
+                "drive_id": "d0",
+                "path_on_host": "/disk0",
+                "is_root_device": false,
+                "is_read_only": false,
+                "io_engine": "Sync",
+                "discard": true,
+            }),
+        )?;
         for i in 0..machine.interfaces {
             let name = format!("eth{i}");
             put(
@@ -685,9 +705,9 @@ fn configure(v: &Vm, count: usize, kvm: Option<&str>) -> Result<()> {
         put("/actions", json!({"action_type":"InstanceStart"}))?;
     } else {
         let mut config = json!({
-            "cpus":{"boot_vcpus":machine.cpus,"max_vcpus":machine.cpus,"nested":machine.nested},
+            "cpus":{"boot_vcpus":v.live.cpus,"max_vcpus":v.live.cpus,"nested":machine.nested},
             "memory":{"size":base<<20},
-            "disks":(0..count).map(|i|json!({"path":format!("/disk{i}"),"image_type":"Raw"})).collect::<Vec<_>>(),
+            "disks":[{"path":"/disk0","image_type":"Raw"}],
             "serial":{"mode":"Tty"}, "console":{"mode":"Off"},
             "net":(0..machine.interfaces).map(|i|json!({"tap":format!("tap{i}"),"mac":v.mac(i)})).collect::<Vec<_>>()
         });
@@ -747,7 +767,12 @@ pub fn clear_snapshot_files(v: &Vm) -> Result<()> {
     let save = v.dir().join("jail/save");
     if save.try_exists()? {
         for p in fs::read_dir(save)? {
-            fs::remove_file(p?.path())?;
+            let p = p?;
+            if p.file_type()?.is_dir() {
+                fs::remove_dir_all(p.path())?;
+            } else {
+                fs::remove_file(p.path())?;
+            }
         }
     }
     Ok(())
@@ -757,7 +782,7 @@ pub fn snapshot(v: &Vm, dest: &Path) -> Result<()> {
     verify(v)?;
     clear_snapshot_files(v)?;
     clone_storage(&v.dir(), dest)?;
-    checkpoint!("snapshot.disk");
+    fault_point!("snapshot.disk");
     if v.machine.backend == Backend::Firecracker {
         api(
             v,
@@ -773,7 +798,7 @@ pub fn snapshot(v: &Vm, dest: &Path) -> Result<()> {
             json!({"destination_url":"file:///save"}),
         )?;
     }
-    checkpoint!("snapshot.memory");
+    fault_point!("snapshot.memory");
     Ok(())
 }
 
@@ -791,8 +816,18 @@ pub fn finish_snapshot(v: &Vm, dest: &Path) -> Result<()> {
     };
     for entry in fs::read_dir(&save)? {
         let entry = entry?;
-        let target = state.join(entry.file_name());
-        if entry.file_name() == ram {
+        ensure!(
+            entry.file_type()?.is_file(),
+            "expected regular snapshot file"
+        );
+        let name = entry.file_name();
+        let name_str = name.to_str().context("invalid snapshot filename")?;
+        ensure!(
+            !name_str.contains(['\\', ':']) && !name_str.chars().any(char::is_control),
+            "invalid snapshot filename"
+        );
+        let target = state.join(&name);
+        if name == ram {
             // Pin and unlink the staging file before modifying it. Never punch
             // another link or follow a replacement inside the writable jail.
             let file = File::options()
@@ -807,7 +842,7 @@ pub fn finish_snapshot(v: &Vm, dest: &Path) -> Result<()> {
                 "invalid staged RAM file"
             );
             sparse::punch_zeros(&file, meta.len()).context("sparsifying guest RAM")?;
-            checkpoint!("snapshot.sparse");
+            fault_point!("snapshot.sparse");
             // A VMM could retain writable descriptors to staging. Only share
             // the new, broker-owned read-only inode between saved VMs.
             clone_open(&file, &target, 0o444)?;

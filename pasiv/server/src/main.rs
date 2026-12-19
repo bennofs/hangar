@@ -46,20 +46,20 @@ use std::collections::{BTreeSet, VecDeque};
 use std::os::unix::{fs::PermissionsExt, net::UnixListener};
 
 #[cfg(any(test, feature = "fault-injection"))]
-fn checkpoint(name: &str) -> Result<()> {
+fn fault_point(name: &str) -> Result<()> {
     if cfg!(test) && env::var_os("PASIV_TEST_ROOT").is_none() {
         return Ok(());
     }
     inject_fault(&root().join("fault"), name)
 }
-macro_rules! checkpoint {
+macro_rules! fault_point {
     ($name:literal) => {
         #[cfg(any(test, feature = "fault-injection"))]
-        checkpoint($name)?;
+        fault_point($name)?;
     };
     ($name:literal, $on_error:expr) => {
         #[cfg(any(test, feature = "fault-injection"))]
-        if checkpoint($name).is_err() {
+        if fault_point($name).is_err() {
             $on_error
         }
     };
@@ -68,17 +68,17 @@ mod catalog;
 mod export;
 mod metrics;
 mod network;
+mod poll;
 mod runtime;
 mod supervisor;
-mod tunnel;
 use catalog::*;
 fn diagnostic(e: &anyhow::Error) -> String {
     format!("{e:#}")
 }
-fn start_unit(c: &mut Command, _unit: &str, role: &'static str) -> Result<()> {
-    checkpoint!("unit.start");
+fn start_unit(c: &mut Command, role: &'static str) -> Result<()> {
+    fault_point!("unit.start");
     run(c).context(role)?;
-    checkpoint!("unit.started");
+    fault_point!("unit.started");
     Ok(())
 }
 fn root() -> PathBuf {
@@ -160,10 +160,6 @@ struct Machine {
     uplink: bool,
     #[serde(default = "five")]
     interfaces: u8,
-    #[serde(skip)]
-    cpus: u16,
-    #[serde(skip)]
-    memory: u64,
 }
 fn five() -> u8 {
     5
@@ -173,6 +169,10 @@ struct Runtime {
     active: Option<BootMode>,
     // Only full snapshots resume the saved boot environment.
     saved_mode: Option<BootMode>,
+    #[serde(skip)]
+    cpus: u16,
+    #[serde(skip)]
+    memory: u64,
     #[serde(skip)]
     booted: Option<Instant>,
     #[serde(skip)]
@@ -303,10 +303,8 @@ impl Pod {
         "status":{"state":self.state,"checkpoint":self.vms.iter().any(|v| v.checkpoint.is_some())},"vms":self.vms.iter().map(Vm::resource).collect::<Vec<_>>()})
     }
     fn validate(&self) -> Result<()> {
-        ensure!(
-            !self.vms.is_empty() && self.vms.len() <= 65536,
-            "main VM required"
-        );
+        ensure!(!self.vms.is_empty(), "main VM required");
+        ensure!(self.vms.len() <= 65536, "too many VMs");
         ensure!(
             self.vms.iter().filter(|v| v.machine.uplink).count() <= 1,
             "multiple uplinks"
@@ -402,7 +400,7 @@ impl SupervisorOp {
 }
 
 #[derive(Serialize, Deserialize)]
-enum Replacement {
+enum SpecUpdate {
     Pod {
         generation: u64,
         spec: PodSpec,
@@ -425,7 +423,7 @@ enum PodCommand {
         spec: Machine,
     },
     DeleteVm(String),
-    Replace(Replacement),
+    Update(SpecUpdate),
     Remove,
 }
 
@@ -456,10 +454,10 @@ fn submit(p: &Pod, command: PodCommand) -> Result<Value> {
 impl Pod {
     // The broker checks the catalog snapshot. Repeat against serialized live
     // state because membership and other resources can change independently.
-    fn replacement(&self, update: &Replacement) -> Result<(Pod, Option<usize>)> {
+    fn apply_update(&self, update: &SpecUpdate) -> Result<(Pod, Option<usize>)> {
         let mut next = self.clone();
         let index = match update {
-            Replacement::Vm {
+            SpecUpdate::Vm {
                 vm,
                 generation,
                 spec,
@@ -470,7 +468,7 @@ impl Pod {
                 next.vms[i].generation += 1;
                 Some(i)
             }
-            Replacement::Pod {
+            SpecUpdate::Pod {
                 generation, spec, ..
             } => {
                 check_generation(*generation, self.generation)?;
@@ -534,7 +532,7 @@ fn update(
             }
             (
                 p,
-                Replacement::Vm {
+                SpecUpdate::Vm {
                     vm,
                     generation,
                     spec,
@@ -543,11 +541,11 @@ fn update(
         }
         Kind::Pod => {
             let spec = from_value(spec)?;
-            (load(c, ns, &id)?, Replacement::Pod { generation, spec })
+            (load(c, ns, &id)?, SpecUpdate::Pod { generation, spec })
         }
     };
-    p.replacement(&change)?;
-    submit(&p, PodCommand::Replace(change))
+    p.apply_update(&change)?;
+    submit(&p, PodCommand::Update(change))
 }
 
 fn check_generation(generation: u64, current: u64) -> Result<()> {
@@ -574,31 +572,48 @@ fn connect(p: &Pod) -> Result<UnixStream> {
         return Ok(s);
     }
     let unit = format!("pasiv-pod-{id}");
-    let mut command = Command::new("systemd-run");
-    #[cfg(feature = "fault-injection")]
-    if env::var_os("PASIV_TEST_ROOT").is_some() {
-        command.arg("--setenv=PASIV_TEST_ROOT");
-    }
-    let result = run(command
-        .args([
-            "--collect",
-            "--service-type=exec",
-            "--property=Restart=on-failure",
-            "--unit",
-            &unit,
-            &env::var("PASIV_BIN")?,
-            "supervise",
-            id,
-        ])
-        .args(startup_pool()?.args()));
-    for _ in 0..200 {
+    let bin = env::var("PASIV_BIN")?;
+    let pool_args = startup_pool()?.args();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
         if let Ok(s) = UnixStream::connect(&path) {
             return Ok(s);
         }
-        thread::sleep(Duration::from_millis(25));
+        let mut command = Command::new("systemd-run");
+        #[cfg(feature = "fault-injection")]
+        if env::var_os("PASIV_TEST_ROOT").is_some() {
+            command.arg("--setenv=PASIV_TEST_ROOT");
+        }
+        let result = run(command
+            .args([
+                "--collect",
+                "--service-type=exec",
+                "--property=Restart=on-failure",
+                "--unit",
+                &unit,
+                &bin,
+                "supervise",
+                id,
+            ])
+            .args(&pool_args));
+        match result {
+            Ok(_) => {
+                for _ in 0..200 {
+                    if let Ok(s) = UnixStream::connect(&path) {
+                        return Ok(s);
+                    }
+                    thread::sleep(Duration::from_millis(25));
+                }
+                bail!("supervisor unavailable");
+            }
+            Err(e) => {
+                if Instant::now() >= deadline {
+                    return Err(e);
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+        }
     }
-    result?;
-    bail!("supervisor unavailable")
 }
 fn validate_namespace(ns: &str) -> Result<()> {
     ensure!(
@@ -621,12 +636,32 @@ fn dispatch(s: &UnixStream) -> Result<()> {
     {
         validate_namespace(ns)?;
     }
-    if let Operation::Supervisor(op @ SupervisorOp::Export { .. }) = r.op {
-        let p = target_pod(&db()?, &r.namespace, op.target())?;
-        let mut source = open_command(&p, PodCommand::Control(op))?;
-        // Forward the sequence verbatim. EOF before done signals an incomplete export.
-        s.set_write_timeout(Some(Duration::from_secs(30)))?;
-        std::io::copy(&mut source, &mut &*s)?;
+    if let Operation::Supervisor(
+        op @ (SupervisorOp::Export { .. } | SupervisorOp::Serial { .. }),
+    ) = r.op
+    {
+        let mut sent = false;
+        let result = (|| -> Result<()> {
+            let p = target_pod(&db()?, &r.namespace, op.target())?;
+            let mut source = open_command(&p, PodCommand::Control(op))?;
+            // Forward the sequence verbatim. EOF before done signals an incomplete export.
+            s.set_write_timeout(Some(Duration::from_secs(30)))?;
+            let mut buf = [0u8; 64 * 1024];
+            loop {
+                let n = source.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                (&*s).write_all(&buf[..n])?;
+                sent = true;
+            }
+            Ok(())
+        })();
+        if let Err(e) = result
+            && !sent
+        {
+            return reply(s, Err(e));
+        }
         return Ok(());
     }
     reply(s, dispatch_regular(s, input, r))
@@ -706,6 +741,7 @@ fn dispatch_regular(s: &UnixStream, mut input: BufReader<UnixStream>, r: Request
     runtime::verify(v)?;
     let guest = runtime::stream(v, &msg)?;
     guest.set_read_timeout(None)?;
+    guest.set_write_timeout(None)?;
     s.set_read_timeout(None)?;
     let writer = guest.try_clone()?;
     thread::spawn(move || {
@@ -761,13 +797,25 @@ fn main() -> Result<()> {
     fs::set_permissions(root(), fs::Permissions::from_mode(0o700))?;
     let lock = File::create(root().join("lock"))?;
     lock.try_lock()?;
-    checkpoint!("lock.daemon");
+    fault_point!("lock.daemon");
     POOL.set(pool).unwrap();
     let interrupted = init()?;
     network::reload_firewall()?;
-    for p in all_pods(&db()?)? {
+    let pods = all_pods(&db()?)?;
+    let live_ids: BTreeSet<&str> = pods.iter().map(|p| p.id.as_str()).collect();
+    if let Ok(entries) = fs::read_dir(root()) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if let Some(id) = name.to_str().and_then(|n| n.strip_suffix(".sock"))
+                && !live_ids.contains(id)
+            {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+    for p in &pods {
         if p.state != "stopped" || interrupted.contains(&p.id) {
-            connect(&p)?;
+            connect(p)?;
         }
     }
     for stream in bind(Path::new("/run/pasiv.sock"))?.incoming() {
@@ -863,11 +911,11 @@ mod tests {
                 to_namespace: Some("other".into()),
             }),
             PodCommand::DeleteVm("v".into()),
-            PodCommand::Replace(Replacement::Pod {
+            PodCommand::Update(SpecUpdate::Pod {
                 generation: 1,
                 spec: PodSpec::default(),
             }),
-            PodCommand::Replace(Replacement::Vm {
+            PodCommand::Update(SpecUpdate::Vm {
                 vm: "v".into(),
                 generation: 2,
                 spec: Machine::default(),

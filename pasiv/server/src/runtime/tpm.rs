@@ -97,7 +97,7 @@ pub(super) fn start(v: &Vm) -> Result<()> {
         "--tpmstate",
         "backend-uri=file:///state,mode=0600,lock",
     ]);
-    start_unit(&mut cmd, &unit(v), "starting software TPM")?;
+    start_unit(&mut cmd, "starting software TPM")?;
     // swtpm opens state on the first INIT from Cloud Hypervisor. Assign
     // this boot's dynamic UID before the VMM can connect.
     let uid = verify(v)?;

@@ -19,7 +19,7 @@ tests/run.sh root@pasiv faults
 tests/run.sh root@pasiv crashes
 ```
 
-The quick suite exercises namespace isolation, watches, initrd disk preparation, container
+The quick suite (`tests/run.sh <host> quick`) runs directly against `/var/lib/pasiv` and exercises namespace isolation, watches, initrd disk preparation, container
 startup, both VMMs, point-to-point links, TTYs and daemon restart. The full
 suite uses `172.29.80.0/29` and `fd2a:ba5e::/63` to check lease exhaustion,
 IPv4 and IPv6 routing, and address reuse. It adds live copies, persistent mixed-backend checkpoints, repeated restore, systemd and
@@ -41,7 +41,7 @@ The full suite also runs the separate [fault tests](../tests/faults.nim).
 Use `faults` for injected errors and crashes or `crashes` for crashes alone.
 The runner gives fault tests a temporary data directory on the test host
 under `/var/lib`. The fault-injection daemon consumes one matching entry
-in `$PASIV_TEST_ROOT/fault` (default `/var/lib/pasiv/fault`). A checkpoint name
+in `$PASIV_TEST_ROOT/fault` (default `/var/lib/pasiv/fault`). A fault point
 such as `storage.ready` returns an error. A `crash:` prefix, as in
 `crash:storage.ready`, exits the process
 with status 86 before cleanup guards run. The crash suite waits for systemd

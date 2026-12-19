@@ -35,8 +35,8 @@ pub enum Guest {
 }
 #[derive(Serialize, Deserialize)]
 pub enum Frame {
-    Data(Vec<u8>),
-    Error(Vec<u8>),
+    Data(#[serde(with = "serde_bytes")] Vec<u8>),
+    Error(#[serde(with = "serde_bytes")] Vec<u8>),
     Eof,
     Attached(bool),
     Detach,
@@ -122,6 +122,24 @@ mod tests {
             assert_eq!(recv_limited::<u8>(&mut r, 2)?, 42);
         }
         assert!(recv_limited::<String>(&mut bytes.as_slice(), 3).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn data_and_error_frames_encode_as_cbor_byte_strings() -> Result<()> {
+        for (frame, key) in [
+            (Frame::Data(vec![0, 10, 255]), "Data"),
+            (Frame::Error(vec![1, 2, 3]), "Error"),
+        ] {
+            let mut bytes = vec![];
+            send(&mut bytes, &frame)?;
+            // 1-entry map (0xa1), text key, then value byte string (major type 2).
+            let key_bytes = serde_cbor::to_vec(&key)?;
+            assert_eq!(bytes[0], 0xa1);
+            assert_eq!(&bytes[1..1 + key_bytes.len()], key_bytes.as_slice());
+            let value_tag = bytes[1 + key_bytes.len()];
+            assert_eq!(value_tag >> 5, 2, "{key} value must be CBOR major type 2");
+        }
         Ok(())
     }
 }

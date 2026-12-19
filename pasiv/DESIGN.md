@@ -16,8 +16,8 @@ The pasiv core (without tests or guest agent) should be kept to below 8k lines o
 - Protect the host, API access must never grant host code execution.
 - Minimize attack surface to guests (guests are fully untrusted). VM isolation is key.
 - Resource exhaustion is out of scope.
-- Jail every VMM using Firecracker's jailer or an equivalent mechanism
-  for the selected backend. Verify a unique
+- Jail every VMM using systemd transient service sandboxing (for both
+  Firecracker and Cloud Hypervisor). Verify a unique
   nonroot identity, private filesystem, minimal devices, syscall filtering,
   zero capabilities and blocked privilege gain. Fail closed on start,
   restore and recovery.
@@ -61,34 +61,51 @@ inner VM because the backends may not preserve nested CPU state.
 - Each pod can hold one persistent checkpoint independent of its running or stopped state. Pause all VMs together and capture each according to its checkpoint policy. Continue running after capture. Backend upgrades may invalidate saved state.
 - Frozen pods can be edited, copied or unfrozen. They cannot run while frozen.
 - Pause the source pod during a live copy, then resume it. Copy current storage and any existing checkpoint independently. Leave the copy stopped. Applications handle consistency beyond backend guarantees.
-- Use sparse disks matching host disk capacity. The API offers no explicit sizing, resizing, import or export. Require a reflink-capable filesystem for copy-on-write clones.
+- Use sparse disks matching host disk capacity. The API offers no explicit sizing or resizing. Image import is orchestrated by the CLI inside the tools initrd VM. Provide `export` (sparse CBOR block stream), `hash` (content digest) and `replace` (atomic replacement guarded by `if_hash` CAS). Require a reflink-capable filesystem for copy-on-write clones.
 - Allocate uplink addresses automatically. Give each copy a new address and update it via the guest agent in initrd, container and systemd modes.
 - For agentless UEFI and Windows guests, provide a small Rust DHCP/RA daemon offering each guest its assigned address. Guests apply the configuration themselves.
-- Use CBOR sequences on Pasiv streams. With `watch` enabled on `get`, send initial state first, then deliver changes without a gap. VM changes send only the full VM resource to pod watchers and leave the pod generation unchanged.
+- Use CBOR sequences on Pasiv streams. With `watch` enabled on `get` or `get_by_name`, send initial state first, then deliver changes without a gap. VM changes send only the full VM resource to pod watchers and leave the pod generation unchanged.
 - Record main workload exit codes and timestamps.
-- Initrd mode boots a fixed tools initrd. Clients use it to prepare the disk root filesystem. Container mode boots a separate initrd that launches the main process from disk. The entry point may be fixed.
-- Windows requires Cloud Hypervisor. ARM64 Windows support remains unverified.
+- Persistent VM modes are `container`, `systemd`, `uefi` and `windows`. Temporary `start` flags (`initrd`, `exec`) override only the main VM for one boot: `initrd` boots the fixed tools initrd to prepare the root filesystem, and `exec` boots the installed filesystem with the `/.pasiv.json` default command suppressed. Container mode boots the guest initrd and launches the default command configured in `/.pasiv.json`.
+- Windows requires Cloud Hypervisor on x86-64.
 - Cold start uses current disks. Restore requires a stopped pod and uses writable clones of the checkpoint disks. Preserve the checkpoint until explicitly discarded or replaced. Host reboot recovery is outside the daemon’s scope.
+- Inside each VM network namespace, `tap0` input is intentionally open so guests can reach namespace services (such as DHCP/RA), while bridge input from `br*` is dropped. Host isolation is enforced in a single `table inet pasiv` using `vmap` verdict maps (`vm_input`, `vm_out`, `vm_in`) dispatching to per-VM chains (`in_*`, `out_*`, `fwd_in_*`). VM-to-VM forwarding rules return from `out_*` so `fwd_in_*` also enforces the destination policy.
+
+## CBOR v1 API
+
+- **Envelope**: Unix socket `/run/pasiv.sock`, definite-length CBOR sequence items with no length prefix. Each request carries `{"version": 1, "namespace": "<name>", "op": "<op>", ...}`. Errors return `{"error": "<message>"}`.
+- **Broker ops**: `get` (`kind`: `namespace` | `pod` | `vm` | `metadata`, `id`, optional `watch`), `get_by_name` (`extension`, `name`, optional `watch`), `create` (`kind`: `vm` | `metadata`, `spec`), `update` (`kind`: `pod` | `vm` | `metadata`, `id`, `generation`, `spec`), `delete` (`kind`: `pod` | `vm` | `metadata`, `id`), `metrics` (namespace summary), `exec` (`vm`, `args`, `main`, optional `tty`), `attach` (`vm`).
+- **Supervisor ops**: `metrics` (`vm`), `serial` (`vm`), `export` (`vm`), `start` (`pod`, optional `initrd`, `exec`), `restore` (`pod`), `stop` (`pod`), `kill` (`pod` or `vm`), `hash` (`pod`), `replace` (`pod`, `from`, `if_hash`), `copy` (`pod`, optional `to_namespace`), `checkpoint` (`pod`), `discard` (`pod`).
+- **Binary streams**: `Frame::Data`, `Frame::Error`, `serial` (`{"data": <bytes>}`) and `export` data chunks encode payloads as CBOR major type 2 byte strings (`serde_bytes`). Mid-stream `export` errors close the socket without appending a trailing error map; EOF before `{"type": "done"}` signals an incomplete export.
+- **Watches**: `get` and `get_by_name` with `watch: true` emit the initial object followed by live events. Deletions end the stream; deleting a VM or its pod emits `{"pod": ..., "vm": ..., "deleted": true}` to VM watchers.
+- **Kill & ownership**: `kill` with `{"pod": id}` shuts down the pod without restarting. `kill` with `{"vm": id}` restarts that VM (including the main VM). Moving a standalone VM into another pod preserves `Owner::Vm` metadata (re-parented to the destination pod) and deletes `Owner::Pod` metadata from the retired source pod.
 
 ## Implementation details
 
 - Package Pasiv as a Nix flake.
 - Use lightweight zstd compression wherever practical.
-- Use a persistent per-pod supervisor to manage VM lifetimes, drain TTYs and collect serial logs across Pasiv daemon restarts.
+- The Pasiv daemon brokers API requests and catalog queries, while a per-pod supervisor (`pasivd supervise <pod>`) manages VM lifetimes, drains TTYs and collects serial logs across daemon restarts. Stopped idle supervisors flush up to 64 KiB of serial output to `serial.log` and exit after an idle timeout once pending exports finish, releasing their socket and being respawned on demand.
 - Lifecycle:
     + systemd, uefi, and windows vms run until guest poweroff. Rebooting is supported.
     + Main workload exit stops the pod on the primary VM and restarts a sidecar.
 - Use a simple versioned binary API over a Unix domain socket. Keep it easy to parse from WebAssembly and to extend compatibly.
 - Metadata is stored as CBOR, use sqlite as storage engine
 - Only update requires the expected generation. Reject missing or mismatched generations on update.
-- Where custom nft rules are needed, provide plug in points for deployment that support live reloading (e.g. named extension chains etc)
+- Where custom nft rules are needed, provide plug in points for deployment that support live reloading (`incoming` chain in `table inet pasiv`).
 - Extension metadata should be clearly separated from built-in fields in the schema
 - Enable free page reporting for guests where possible
-- Metrics should give access to actual usage: actual disk usage on host,
+- Metrics should give access to actual usage: actual disk usage on host (including `disk`, `tpm-state` and checkpoints).
 - Pasiv can be restarted without any interruption to running VMs: VMs should keep running, reattaching to VM ttys should be possible, etc
 - Continuously drain the main workload while detached. Replay and clear the latest 64 KiB of terminal or pipe output on attach.
 - API should provide access to VM serial logs, these do not need to be persistent and can be kept in a fixed size ringbuffer, containers/initrd should log stdout/stderr to serial
 - Stop a pod gracefully (shutdown or SIGTERM). Killing a pod powers it off without restarting its VMs.
+
+## NixOS module & operations
+
+- `services.pasiv.enable`, `services.pasiv.ipv4Subnet` (default `10.192.0.0/10`), `services.pasiv.ipv6Subnet` (default `fd84:7061:7370::/44`) and `services.pasiv.incomingRules` (nftables snippet loaded into `chain incoming` of `table inet pasiv`).
+- Store `/var/lib/pasiv` on a reflink-capable filesystem (e.g. XFS with reflink, Btrfs) for copy-on-write disk and snapshot clones.
+- Reload firewall rules live without restarting running VMs using `pasivd reload` (wired to `ExecReload`).
+- The module defaults `boot.kernel.sysctl."vm.overcommit_memory"` to `1` via `lib.mkDefault` so sparse guest RAM mappings and host-sized snapshots succeed without failing on commit accounting.
 
 ## Testing
 

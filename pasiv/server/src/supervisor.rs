@@ -1,5 +1,12 @@
 //! One serialized command loop per pod, independent of the API listener.
 use super::*;
+use std::os::unix::fs::OpenOptionsExt;
+
+#[derive(Serialize)]
+struct SerialData {
+    #[serde(with = "serde_bytes")]
+    data: Vec<u8>,
+}
 
 fn serial(v: &mut Vm) -> Result<()> {
     let path = v.dir().join("serial");
@@ -25,13 +32,39 @@ fn serial(v: &mut Vm) -> Result<()> {
                 break;
             }
             let mut log = ring.lock().unwrap();
-            checkpoint!("lock.serial.write", continue);
+            fault_point!("lock.serial.write", continue);
             log.extend(&buf[..n]);
             let discard = log.len().saturating_sub(65536);
             log.drain(..discard);
         }
     });
     Ok(())
+}
+fn flush_serial(v: &mut Vm) {
+    let path = v.dir().join("serial.log");
+    if let Ok(log) = v.live.log.lock()
+        && !log.is_empty()
+    {
+        let tmp = v.dir().join("serial.log.tmp");
+        let mut bytes = Vec::with_capacity(log.len());
+        let (a, b) = log.as_slices();
+        bytes.extend_from_slice(a);
+        bytes.extend_from_slice(b);
+        drop(log);
+        if let Ok(mut f) = File::options()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)
+            && f.write_all(&bytes).is_ok()
+        {
+            let _ = fs::rename(&tmp, &path);
+        } else {
+            let _ = fs::remove_file(&tmp);
+        }
+    }
+    v.live.serial_writer = None;
 }
 pub fn host_capacity() -> Result<(u16, u64)> {
     let cpus = thread::available_parallelism()?.get().try_into()?;
@@ -45,7 +78,7 @@ pub fn host_capacity() -> Result<(u16, u64)> {
     Ok((cpus, memory))
 }
 fn capacity(v: &mut Vm) -> Result<()> {
-    (v.machine.cpus, v.machine.memory) = host_capacity()?;
+    (v.live.cpus, v.live.memory) = host_capacity()?;
     Ok(())
 }
 // Keep guest-controlled reads off the lifecycle command loop. A report
@@ -67,7 +100,7 @@ fn monitor(v: &mut Vm) {
                 && let Ok(Some(code)) = serde_json::from_str::<Option<i32>>(&status)
             {
                 let mut report = vm.live.report.lock().unwrap();
-                checkpoint!("lock.report.write", continue);
+                fault_point!("lock.report.write", continue);
                 *report = Some(code);
                 break;
             }
@@ -83,6 +116,9 @@ fn boot(v: &mut Vm, mode: BootMode, restore: bool) -> Result<()> {
         Start::Cold
     };
     v.live.exit = None;
+    let _ = fs::remove_file(v.dir().join("serial.log"));
+    v.live.log.lock().unwrap().clear();
+    serial(v)?;
     runtime::boot(v, &start, network::tap)?;
     v.live.booted = Some(Instant::now());
     if !restore {
@@ -162,6 +198,7 @@ impl Pod {
     fn cleanup(&mut self) -> Result<()> {
         for v in &mut self.vms {
             runtime::stop(v)?;
+            flush_serial(v);
             v.live.running = false;
             v.live.active = None;
             v.live.watch = None;
@@ -233,13 +270,30 @@ impl Pod {
         Ok(())
     }
     fn restart(&mut self, i: usize) -> Result<()> {
-        self.state("restarting")?;
-        let v = &mut self.vms[i];
-        runtime::stop(v)?;
-        v.live.running = false;
-        boot(v, v.machine.mode, false)?;
-        network::wire(&self.vms, &self.spec.links)?;
-        self.state("running")
+        if i == 0 {
+            self.state("restarting")?;
+        }
+        let result = (|| -> Result<()> {
+            let v = &mut self.vms[i];
+            runtime::stop(v)?;
+            flush_serial(v);
+            v.live.running = false;
+            v.live.watch = None;
+            boot(v, v.machine.mode, false)?;
+            network::wire(&self.vms, &self.spec.links)
+        })();
+        if let Err(e) = result {
+            if i != 0 {
+                self.vms[i].live.running = false;
+                self.vms[i].live.watch = None;
+                self.schedule_restart(i);
+            }
+            return Err(e);
+        }
+        if i == 0 {
+            self.state("running")?;
+        }
+        Ok(())
     }
     // The catalog selects a slot per VM. Abandoned writes and
     // superseded slots can be reclaimed after a crash without guessing.
@@ -305,7 +359,7 @@ impl Pod {
             for v in &self.vms {
                 runtime::pause(v, true)?;
             }
-            checkpoint!("snapshot.paused");
+            fault_point!("snapshot.paused");
             if let Some(ns) = copy_to {
                 return create_pod(&mut db()?, &ns, NewPod::Copy(self));
             }
@@ -364,7 +418,7 @@ impl Pod {
         let dir = load(&c, &self.namespace, source)?.vms[0].dir();
         let lock = File::open(&dir)?;
         lock.try_lock().context("source pod busy")?;
-        checkpoint!("lock.move.source");
+        fault_point!("lock.move.source");
         check_source(&c, source)?;
         let src = load(&c, &self.namespace, source)?;
         ensure!(
@@ -378,8 +432,6 @@ impl Pod {
         let mut v = src.vm(id)?.clone();
         check_generation(generation, v.generation)?;
         capacity(&mut v)?;
-        let mut spec = spec;
-        (spec.cpus, spec.memory) = (v.machine.cpus, v.machine.memory);
         ensure!(
             spec == v.machine,
             "move and configuration changes must be separate"
@@ -390,13 +442,7 @@ impl Pod {
         let mut next = self.clone();
         next.vms.push(v);
         next.validate()?;
-        if self.state == "stopped" {
-            serial(next.vms.last_mut().unwrap())?;
-        }
-        move_vm(&mut c, &src, &mut next, |v| {
-            serial(v)?;
-            boot(v, v.machine.mode, false)
-        })?;
+        move_vm(&mut c, &src, &mut next, |v| boot(v, v.machine.mode, false))?;
         *self = next;
         Ok(self.vm(id)?.resource())
     }
@@ -411,7 +457,7 @@ impl Pod {
             "remove links to this VM first"
         );
         let mut next = self.clone();
-        let v = next.vms.remove(i);
+        let mut v = next.vms.remove(i);
         for (index, member) in next.vms.iter_mut().enumerate().skip(i) {
             member.index = index;
         }
@@ -419,6 +465,7 @@ impl Pod {
         let mut c = db()?;
         if self.state == "running" {
             runtime::stop(&v)?;
+            flush_serial(&mut v);
         }
         remove_sidecar(&mut c, &next, &v)?;
         *self = next;
@@ -427,13 +474,11 @@ impl Pod {
         }
         Ok(json!({"deleted":true}))
     }
-    fn update(&mut self, update: Replacement) -> Result<Value> {
-        let (mut next, index) = self.replacement(&update)?;
+    fn update(&mut self, update: SpecUpdate) -> Result<Value> {
+        let (mut next, index) = self.apply_update(&update)?;
         if let Some(i) = index {
             let vm = &mut next.vms[i];
             let mut original = self.vms[i].machine.clone();
-            // The wire spec omits host capacity. Keep it unchanged for live updates.
-            (vm.machine.cpus, vm.machine.memory) = (original.cpus, original.memory);
             original.checkpoint = vm.machine.checkpoint;
             ensure!(
                 original == vm.machine || (self.state == "stopped" && vm.checkpoint.is_none()),
@@ -481,20 +526,18 @@ impl Pod {
         let dir = source.vms[0].dir();
         let lock = File::open(&dir)?;
         lock.try_lock_shared().context("source pod busy")?;
-        checkpoint!("lock.replace.source");
+        fault_point!("lock.replace.source");
         let source = load(&c, &self.namespace, from)?;
         ensure!(source.vms[0].dir() == dir, "source pod changed");
         ensure!(source.state == "stopped", "stop source first");
-        *self = replace_contents(&mut c, self, &source, |vm| {
-            capacity(vm)?;
-            serial(vm)
-        })?;
+        *self = replace_contents(&mut c, self, &source, capacity)?;
         Ok(self.resource())
     }
     fn handle(
         &mut self,
         r: PodRequest,
         export: impl FnOnce(export::Snapshot) -> Result<()>,
+        send_serial: impl FnOnce(Vec<u8>) -> Result<()>,
     ) -> Result<Value> {
         use SupervisorOp::*;
         ensure!(
@@ -514,7 +557,7 @@ impl Pod {
         let _guard = if self.state == "stopped" {
             let dir = File::open(self.vms[0].dir())?;
             dir.lock()?;
-            checkpoint!("lock.pod.command");
+            fault_point!("lock.pod.command");
             check_source(&db()?, &self.id)?;
             Some(dir)
         } else {
@@ -529,7 +572,7 @@ impl Pod {
                 spec,
             } => return self.receive_vm(&source, &vm, generation, spec),
             PodCommand::DeleteVm(id) => return self.delete_vm(&id),
-            PodCommand::Replace(update) => return self.update(update),
+            PodCommand::Update(update) => return self.update(update),
             PodCommand::Remove => {
                 ensure!(self.state == "stopped", "stop first");
                 delete(self)?;
@@ -544,9 +587,27 @@ impl Pod {
                 return Ok(Value::Null);
             }
             Serial { vm } => {
-                let log = self.vm(&vm)?.live.log.lock().unwrap();
-                checkpoint!("lock.serial.read");
-                return Ok(json!({"data":log.iter().copied().collect::<Vec<_>>()}));
+                let data = {
+                    let v = self.vm(&vm)?;
+                    let log = v.live.log.lock().unwrap();
+                    fault_point!("lock.serial.read");
+                    if log.is_empty() && !v.live.running {
+                        drop(log);
+                        match File::open(v.dir().join("serial.log")) {
+                            Ok(f) => {
+                                let mut bytes = Vec::new();
+                                f.take(65536).read_to_end(&mut bytes)?;
+                                bytes
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+                            Err(e) => return Err(e.into()),
+                        }
+                    } else {
+                        log.iter().copied().collect::<Vec<_>>()
+                    }
+                };
+                send_serial(data)?;
+                return Ok(Value::Null);
             }
             Metrics { vm } => {
                 let v = self.vm(&vm)?;
@@ -556,7 +617,7 @@ impl Pod {
                     json!({})
                 };
                 let meta = v.dir().join("disk").metadata()?;
-                m["disk_bytes"] = json!(meta.blocks() * 512);
+                m["disk_bytes"] = json!(metrics::disk_usage(&v.dir())?);
                 m["capacity_bytes"] = json!(meta.len());
                 return Ok(m);
             }
@@ -592,6 +653,14 @@ impl Pod {
         match self.state.as_str() {
             "running" => {
                 for v in &mut self.vms {
+                    let p = runtime::pid(v)?;
+                    if v.index != 0 && p == 0 {
+                        v.live.running = false;
+                        v.live.watch = None;
+                        v.live.retry = Some(Instant::now());
+                        continue;
+                    }
+                    serial(v)?;
                     runtime::recover(v)?;
                     if v.live.exit.is_some() && v.index != 0 {
                         v.live.retry = Some(Instant::now());
@@ -606,7 +675,17 @@ impl Pod {
                     let pid = runtime::pid(v)?;
                     v.live.running = pid != 0;
                     if v.live.running {
-                        runtime::watch(v, pid)?;
+                        if let Err(e) = runtime::watch(v, pid) {
+                            if e.downcast_ref::<rustix::io::Errno>()
+                                == Some(&rustix::io::Errno::SRCH)
+                            {
+                                v.live.running = false;
+                                v.live.watch = None;
+                                continue;
+                            }
+                            return Err(e);
+                        }
+                        serial(v)?;
                     }
                 }
                 self.request_poweroff()?;
@@ -661,14 +740,22 @@ impl Pod {
         for i in 0..self.vms.len() {
             let v = &self.vms[i];
             if let Some(deadline) = v.live.retry {
-                if Instant::now() >= deadline {
-                    return self.restart(i);
+                if Instant::now() >= deadline
+                    && let Err(e) = self.restart(i)
+                {
+                    if i != 0 {
+                        eprintln!("sidecar {} restart failed: {e:#}", self.vms[i].id);
+                        return Ok(());
+                    }
+                    return Err(e);
                 }
                 continue;
             }
             let w = v.live.watch.as_ref().context("missing pidfd")?;
             if w.wait_exit(Duration::ZERO)? {
                 if i != 0 {
+                    self.vms[i].live.running = false;
+                    self.vms[i].live.watch = None;
                     self.schedule_restart(i);
                     continue;
                 }
@@ -679,7 +766,7 @@ impl Pod {
             }
             let report = {
                 let mut report = v.live.report.lock().unwrap();
-                checkpoint!("lock.report.read", continue);
+                fault_point!("lock.report.read", continue);
                 report.take()
             };
             if let Some(code) = report {
@@ -700,6 +787,7 @@ impl Pod {
     }
 }
 pub fn serve(id: &str) -> Result<()> {
+    const IDLE_TIMEOUT: Duration = Duration::from_secs(5);
     let mut catalog = db()?;
     recover_provisioning(&mut catalog, Some(id))?;
     // A move commits in the destination supervisor. Keep the ownership
@@ -713,7 +801,7 @@ pub fn serve(id: &str) -> Result<()> {
     let startup_lock = if p.state == "stopped" {
         let lock = File::open(p.vms[0].dir())?;
         lock.lock()?;
-        checkpoint!("lock.pod.startup");
+        fault_point!("lock.pod.startup");
         if !owns_pod()? {
             return Ok(());
         }
@@ -723,7 +811,6 @@ pub fn serve(id: &str) -> Result<()> {
     };
     for v in &mut p.vms {
         capacity(v)?;
-        serial(v)?;
     }
     p.prune_checkpoints();
     if let Err(e) = p.recover() {
@@ -737,23 +824,27 @@ pub fn serve(id: &str) -> Result<()> {
     }
     drop(startup_lock);
     let path = root().join(format!("{id}.sock"));
-    let listener = bind(&path)?;
+    let mut listener = bind(&path)?;
     // Defer the stop reply while continuing to accept a client-directed kill.
     let mut stopping = None;
     let mut exports: Vec<thread::JoinHandle<()>> = Vec::new();
-    loop {
-        let mut fd = [tunnel::readable(&listener)];
-        if tunnel::poll(&mut fd, Some(Duration::from_millis(300)))? != 0 {
-            let (s, _) = listener.accept()?;
-            s.set_read_timeout(Some(Duration::from_secs(5)))?;
-            s.set_write_timeout(Some(Duration::from_secs(5)))?;
-            let Ok(r) = recv_limited::<PodRequest>(&mut BufReader::new(&s), 64 << 20) else {
-                continue;
-            };
-            let stop = matches!(r.command, PodCommand::Control(SupervisorOp::Stop { .. }));
-            exports.retain(|worker| !worker.is_finished());
-            let mut streaming = false;
-            let result = p.handle(r, |snapshot| {
+    let mut idle_since: Option<Instant> = (p.state == "stopped" && !p.graceful).then(Instant::now);
+    let handle_conn = |s: UnixStream,
+                       p: &mut Pod,
+                       stopping: &mut Option<UnixStream>,
+                       exports: &mut Vec<thread::JoinHandle<()>>|
+     -> Result<()> {
+        s.set_read_timeout(Some(Duration::from_secs(5)))?;
+        s.set_write_timeout(Some(Duration::from_secs(5)))?;
+        let Ok(r) = recv_limited::<PodRequest>(&mut BufReader::new(&s), 64 << 20) else {
+            return Ok(());
+        };
+        let stop = matches!(r.command, PodCommand::Control(SupervisorOp::Stop { .. }));
+        exports.retain(|worker| !worker.is_finished());
+        let streaming = std::cell::Cell::new(false);
+        let result = p.handle(
+            r,
+            |snapshot| {
                 let output = s.try_clone()?;
                 output.set_write_timeout(Some(Duration::from_secs(60)))?;
                 exports.push(thread::Builder::new().spawn(move || {
@@ -761,21 +852,71 @@ pub fn serve(id: &str) -> Result<()> {
                         let _ = reply(&output, Err(e));
                     }
                 })?);
-                streaming = true;
+                streaming.set(true);
                 Ok(())
-            });
-            if result.is_err() && !p.graceful && !matches!(p.state.as_str(), "stopped" | "running")
-            {
-                p.recover()?;
-            }
-            if stop && result.is_ok() {
-                stopping = Some(s);
-            } else if !streaming {
-                let _ = reply(&s, result);
-            }
+            },
+            |data| {
+                streaming.set(true);
+                send(&s, &SerialData { data })
+            },
+        );
+        if result.is_err() && !p.graceful && !matches!(p.state.as_str(), "stopped" | "running") {
+            p.recover()?;
         }
-        if p.state == "deleted" || (p.state == "stopped" && !owns_pod()?) {
+        if stop && result.is_ok() {
+            *stopping = Some(s);
+        } else if !streaming.get() {
+            let _ = reply(&s, result);
+        }
+        Ok(())
+    };
+    loop {
+        if p.state == "stopped" && !p.graceful {
+            idle_since.get_or_insert_with(Instant::now);
+        } else {
+            idle_since = None;
+        }
+        exports.retain(|worker| !worker.is_finished());
+        let timeout = match idle_since {
+            Some(since) if exports.is_empty() => IDLE_TIMEOUT.saturating_sub(since.elapsed()),
+            _ => Duration::from_millis(300),
+        };
+        let mut fd = [poll::readable(&listener)];
+        let mut handled_command = false;
+        if poll::poll(&mut fd, Some(timeout))? != 0 {
+            let (s, _) = listener.accept()?;
+            handle_conn(s, &mut p, &mut stopping, &mut exports)?;
+            handled_command = true;
+            idle_since = (p.state == "stopped" && !p.graceful).then(Instant::now);
+        }
+        exports.retain(|worker| !worker.is_finished());
+        let idle_expired = p.state == "stopped"
+            && !p.graceful
+            && idle_since.is_some_and(|s| s.elapsed() >= IDLE_TIMEOUT)
+            && exports.is_empty();
+        if p.state == "deleted"
+            || idle_expired
+            || (handled_command && p.state == "stopped" && !p.graceful && !owns_pod()?)
+        {
             let _ = fs::remove_file(&path);
+            if p.state == "stopped" && !p.graceful {
+                listener.set_nonblocking(true)?;
+                loop {
+                    match listener.accept() {
+                        Ok((s, _)) => {
+                            s.set_nonblocking(false)?;
+                            handle_conn(s, &mut p, &mut stopping, &mut exports)?;
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+                if p.state != "stopped" && p.state != "deleted" {
+                    listener = bind(&path)?;
+                    idle_since = None;
+                    continue;
+                }
+            }
             for worker in exports {
                 let _ = worker.join();
             }
@@ -913,7 +1054,7 @@ mod crash_tests {
                     }
                 }
                 assert_eq!(
-                    c.query_row("SELECT count(*) FROM vm_provisioning", [], |row| row
+                    c.query_row("SELECT count(*) FROM storage_journal", [], |row| row
                         .get::<_, i64>(0))?,
                     0
                 );
@@ -955,7 +1096,7 @@ mod crash_tests {
             };
             create_pod(c, "test", NewPod::Blank(machine))?;
             let mut target = all_pods(c)?.remove(0);
-            target.update(Replacement::Pod {
+            target.update(SpecUpdate::Pod {
                 generation: 1,
                 spec: PodSpec {
                     frozen: true,
@@ -972,7 +1113,7 @@ mod crash_tests {
                     ..Default::default()
                 },
             )?;
-            src.update(Replacement::Pod {
+            src.update(SpecUpdate::Pod {
                 generation: 1,
                 spec: PodSpec {
                     frozen: false,
@@ -1010,7 +1151,7 @@ mod crash_tests {
         assert_eq!(before, pod_hash(&target)?);
         let guard = File::open(src.vms[0].dir())?;
         guard.lock()?;
-        checkpoint!("lock.test.source");
+        fault_point!("lock.test.source");
         assert!(target.replace(&src.id, &before).is_err());
         drop(guard);
         let request = PodRequest {
@@ -1022,7 +1163,7 @@ mod crash_tests {
                 if_hash: before.clone(),
             }),
         };
-        let response = target.handle(request, |_| unreachable!())?;
+        let response = target.handle(request, |_| unreachable!(), |_| unreachable!())?;
         assert_eq!(response, target.resource());
         assert!(target.vms.iter().all(|v| v.checkpoint == Some(Slot::A)));
         assert_eq!(target.vms[0].id, original.id);

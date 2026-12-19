@@ -22,7 +22,10 @@ reserves 192.0.2.1/30 for transit and DNS. Avoid overlapping address pools.
 
 Provide ./python as a Python 3 interpreter with cbor2. Set PASIV_LEGACY=1
 for the older length-prefixed daemon on the lab host. Leave it unset for
-the repository's CBOR sequence API. Only the legacy daemon was exercised.
+the repository's CBOR sequence API (which creates standalone VMs then moves
+sidecars into the pod, passes `initrd=True` on `start`, passes `main=False`
+on `exec`, and sends raw CBOR byte strings for `Data` frames). Only the
+legacy daemon was exercised.
 The scripts expect iproute2, nftables, modprobe, ldd, xz, a matching
 linux-<guest release>-modules Nix output, and a NetBird client in the
 Nix store. NETBIRD and WG can select specific unwrapped ELF binaries.

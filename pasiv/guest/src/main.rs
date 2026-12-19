@@ -9,9 +9,10 @@ use rustix::{
     system::{self, RebootCommand},
     termios::{Winsize, tcsetwinsize},
 };
-use signal_hook::consts::{SIGTERM, SIGUSR2};
+use signal_hook::consts::{SIGCHLD, SIGTERM, SIGUSR2};
 use socket2::{Domain, SockAddr, Socket, Type};
 use std::{
+    collections::BTreeSet,
     fs::{self, File},
     io::{BufReader, Read, Write},
     os::{
@@ -93,15 +94,76 @@ fn mount_disk(device: &str, target: &str, flags: MountFlags) -> Result<()> {
 }
 fn mount_root() -> Result<()> {
     mount_disk("/dev/vda", "/root", MountFlags::empty())?;
-    mount("tmpfs", "/root/run", "tmpfs", MountFlags::empty())?;
+    fs::create_dir_all("/root/run")?;
+    mount::mount(
+        "tmpfs",
+        "/root/run",
+        "tmpfs",
+        MountFlags::empty(),
+        Some(c"mode=0755"),
+    )?;
     fs::copy("/bin/busybox", "/root/run/busybox")?;
     Ok(())
 }
+static DIRECT_CHILDREN: Mutex<BTreeSet<i32>> = Mutex::new(BTreeSet::new());
+
+fn is_orphan_zombie(status: &str) -> bool {
+    let mut zombie = false;
+    let mut ppid1 = false;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("State:") {
+            zombie = rest.trim_start().starts_with('Z');
+        } else if let Some(rest) = line.strip_prefix("PPid:") {
+            ppid1 = rest.trim() == "1";
+        }
+    }
+    zombie && ppid1
+}
+
+fn reap_orphans() {
+    let direct = DIRECT_CHILDREN.lock().unwrap();
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(raw_pid) = entry.file_name().to_string_lossy().parse::<i32>() else {
+            continue;
+        };
+        if raw_pid <= 1 || direct.contains(&raw_pid) {
+            continue;
+        }
+        let Ok(status) = fs::read_to_string(entry.path().join("status")) else {
+            continue;
+        };
+        if is_orphan_zombie(&status)
+            && let Some(pid) = Pid::from_raw(raw_pid)
+        {
+            let _ = process::waitpid(Some(pid), process::WaitOptions::NOHANG);
+        }
+    }
+}
+
 fn ip_command(args: &str) -> Result<String> {
-    let output = Command::new("/run/busybox")
-        .arg("ip")
-        .args(args.split_whitespace())
-        .output()?;
+    let output = if std::process::id() == 1 {
+        let mut children = DIRECT_CHILDREN.lock().unwrap();
+        let child = Command::new("/run/busybox")
+            .arg("ip")
+            .args(args.split_whitespace())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let pid = child.id() as i32;
+        children.insert(pid);
+        drop(children);
+        let output = child.wait_with_output();
+        DIRECT_CHILDREN.lock().unwrap().remove(&pid);
+        output?
+    } else {
+        Command::new("/run/busybox")
+            .arg("ip")
+            .args(args.split_whitespace())
+            .output()?
+    };
     ensure!(
         output.status.success(),
         "ip {args} failed ({}): {}",
@@ -144,8 +206,8 @@ fn identity(host: String, net: [String; 4], bits: u8) -> Result<()> {
     for args in [
         "link set lo up".to_string(),
         "link set eth0 down".into(),
-        "link set eth0 up".into(),
         "addr flush dev eth0".into(),
+        "link set eth0 up".into(),
         format!("addr add {ip}/{bits} dev eth0"),
         format!("-6 addr add {ip6}/64 dev eth0"),
     ] {
@@ -154,7 +216,7 @@ fn identity(host: String, net: [String; 4], bits: u8) -> Result<()> {
     ip_command(&format!("-4 route replace default via {gw}"))?;
     ip_command(&format!("-6 route replace default via {gw6} dev eth0"))?;
     let _ = fs::create_dir_all("/etc");
-    if !std::path::Path::new("/etc/resolv.conf").exists() {
+    if fs::symlink_metadata("/etc/resolv.conf").is_err() {
         let _ = fs::write("/etc/resolv.conf", "nameserver 1.1.1.1\n");
     }
     Ok(())
@@ -166,7 +228,7 @@ fn ids(name: &str, file: &str) -> Result<(u32, u32)> {
     for line in fs::read_to_string(file).unwrap_or_default().lines() {
         let a: Vec<_> = line.split(':').collect();
         if a.len() >= 4 && (a[0] == name || a[2] == name) {
-            return Ok((a[2].parse()?, a[3].parse().unwrap_or(0)));
+            return Ok((a[2].parse()?, a[3].parse()?));
         }
     }
     Ok((name.parse()?, 0))
@@ -493,9 +555,20 @@ fn launch(job: Job, defaults: &Defaults, mode: Launch) -> Result<Frame> {
             .stderr(Stdio::piped());
     }
     let tty = job.tty;
-    let mut child = cmd.spawn().context("starting guest workload")?;
+    let (mut child, pid) = if std::process::id() == 1 {
+        let mut children = DIRECT_CHILDREN.lock().unwrap();
+        let child = cmd.spawn().context("starting guest workload")?;
+        let pid = Pid::from_child(&child);
+        children.insert(pid.as_raw_nonzero().get());
+        (child, pid)
+    } else {
+        let child = cmd.spawn().context("starting guest workload")?;
+        let pid = Pid::from_child(&child);
+        (child, pid)
+    };
     drop(cmd);
-    let pid = Pid::from_child(&child);
+    let pidfd = process::pidfd_open(pid, process::PidfdFlags::empty()).ok();
+    let reaped = Arc::new(Mutex::new(false));
     let mut pumps = vec![];
     let input: Option<File> = Some(if let Some(m) = master {
         pumps.push(pump(m.try_clone()?, w, false));
@@ -511,8 +584,24 @@ fn launch(job: Job, defaults: &Defaults, mode: Launch) -> Result<Frame> {
         input: Mutex::new(input),
         console: console.clone(),
     });
+    let wait_reaped = reaped.clone();
     let wait = move || -> Result<i32> {
-        let status = child.wait()?;
+        if let Some(fd) = pidfd {
+            let mut fds = [rustix::event::PollFd::new(
+                &fd,
+                rustix::event::PollFlags::IN,
+            )];
+            while let Err(rustix::io::Errno::INTR) = rustix::event::poll(&mut fds, None) {}
+        }
+        *wait_reaped.lock().unwrap() = true;
+        let status = child.wait();
+        if std::process::id() == 1 {
+            DIRECT_CHILDREN
+                .lock()
+                .unwrap()
+                .remove(&pid.as_raw_nonzero().get());
+        }
+        let status = status?;
         for t in pumps {
             let _ = t.join();
         }
@@ -523,7 +612,10 @@ fn launch(job: Job, defaults: &Defaults, mode: Launch) -> Result<Frame> {
     if let Some(r) = exec_input {
         thread::spawn(move || {
             read_input(&job, r, false);
-            let _ = process::kill_process_group(pid, Signal::HUP);
+            let reaped = reaped.lock().unwrap();
+            if !*reaped {
+                let _ = process::kill_process_group(pid, Signal::HUP);
+            }
         });
         return Ok(Frame::Exit(wait()?));
     }
@@ -748,6 +840,14 @@ fn main() -> Result<()> {
                 });
             }
         });
+        if std::process::id() == 1 {
+            let mut chld = signal_hook::iterator::Signals::new([SIGCHLD])?;
+            thread::spawn(move || {
+                for _ in chld.forever() {
+                    reap_orphans();
+                }
+            });
+        }
         initrd
     };
     let defaults = Arc::new(if initrd {
@@ -844,5 +944,23 @@ mod tests {
         console.disconnect(&socket);
         assert!(console.subscribe(socket)?.0.0.is_empty());
         Ok(())
+    }
+
+    #[test]
+    fn ids_rejects_invalid_gid() -> Result<()> {
+        let path = std::env::temp_dir().join(format!("pasiv-ids-{}", std::process::id()));
+        fs::write(&path, "good:x:1000:1001\nbad:x:1002:notanumber\n")?;
+        let file = path.to_str().unwrap();
+        assert_eq!(ids("good", file)?, (1000, 1001));
+        assert!(ids("bad", file).is_err());
+        let _ = fs::remove_file(&path);
+        Ok(())
+    }
+
+    #[test]
+    fn orphan_zombie_detection() {
+        assert!(is_orphan_zombie("Name:\tsh\nState:\tZ (zombie)\nPPid:\t1\n"));
+        assert!(!is_orphan_zombie("Name:\tsh\nState:\tS (sleeping)\nPPid:\t1\n"));
+        assert!(!is_orphan_zombie("Name:\tsh\nState:\tZ (zombie)\nPPid:\t42\n"));
     }
 }

@@ -1,4 +1,32 @@
 use super::*;
+pub fn disk_usage(dir: &Path) -> Result<u64> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e.into()),
+    };
+    let mut total = 0u64;
+    for entry in entries {
+        let entry = entry?;
+        let meta = match entry.metadata() {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+        };
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if meta.is_file() {
+            total += meta.blocks() * 512;
+        } else if meta.is_dir() && name.starts_with("checkpoint-") {
+            total += disk_usage(&entry.path())?;
+        } else if meta.is_dir() && name == "state" {
+            total += disk_usage(&entry.path())?;
+        }
+    }
+    Ok(total)
+}
 pub fn namespace(pods: &[Pod]) -> Result<Value> {
     let mut running = 0;
     let mut vms = 0;
@@ -6,7 +34,7 @@ pub fn namespace(pods: &[Pod]) -> Result<Value> {
     for v in pods.iter().flat_map(|p| &p.vms) {
         vms += 1;
         running += usize::from(v.live.running);
-        disk_bytes += v.dir().join("disk").metadata()?.blocks() * 512;
+        disk_bytes += disk_usage(&v.dir())?;
     }
     Ok(json!({"pods": pods.len(), "vms": vms, "running_vms": running, "disk_bytes": disk_bytes}))
 }

@@ -3,17 +3,17 @@ use super::*;
 // The tools initrd needs room for both the compressed archive and its
 // expanded filesystem before Linux can load the virtio-mem driver.
 pub fn boot_mib(v: &Vm) -> u64 {
-    let m = &v.machine;
-    m.memory.min(match v.mode() {
+    let memory = v.live.memory;
+    memory.min(match v.mode() {
         BootMode::Initrd => 512,
         BootMode::Exec | BootMode::Container | BootMode::Systemd => 256,
-        BootMode::Uefi | BootMode::Windows => m.memory,
+        BootMode::Uefi | BootMode::Windows => memory,
     })
 }
 
 pub fn actual_mib(v: &Vm) -> Result<u64> {
     let base = boot_mib(v);
-    if base == v.machine.memory {
+    if base == v.live.memory {
         return Ok(base);
     }
     match v.machine.backend {
@@ -36,7 +36,7 @@ pub fn actual_mib(v: &Vm) -> Result<u64> {
 
 fn resize(v: &Vm, mib: u64) -> Result<()> {
     let base = boot_mib(v);
-    if base == v.machine.memory {
+    if base == v.live.memory {
         return Ok(());
     }
     match v.machine.backend {
@@ -59,16 +59,16 @@ fn resize(v: &Vm, mib: u64) -> Result<()> {
 pub fn expand(v: &Vm) -> Result<()> {
     // Cloud Hypervisor rejects a repeated target, including while Linux
     // is still working toward it after a supervisor restart.
-    let m = &v.machine;
-    if m.backend == Backend::CloudHypervisor && boot_mib(v) < m.memory {
+    let memory = v.live.memory;
+    if v.machine.backend == Backend::CloudHypervisor && boot_mib(v) < memory {
         let info = api(v, "GET", "/api/v1/vm.info", Value::Null)?;
         if info["config"]["memory"]["hotplugged_size"].as_u64()
-            == Some((m.memory - boot_mib(v)) << 20)
+            == Some((memory - boot_mib(v)) << 20)
         {
             return Ok(());
         }
     }
-    resize(v, m.memory)
+    resize(v, memory)
 }
 
 fn target_mib(stats: &str, actual: u64, base: u64) -> Option<u64> {
@@ -99,7 +99,7 @@ pub fn compact<'a>(vms: impl Iterator<Item = &'a Vm>) -> Result<()> {
     let mut sessions = Vec::new();
     for v in vms {
         let base = boot_mib(v);
-        if base == v.machine.memory {
+        if base == v.live.memory {
             continue;
         }
         let actual = actual_mib(v)?;
@@ -110,7 +110,7 @@ pub fn compact<'a>(vms: impl Iterator<Item = &'a Vm>) -> Result<()> {
                 recv::<u64>(&mut session).context("preparing guest memory for unplug")?;
             sessions.push(session);
             if prepared > 0 {
-                checkpoint!("snapshot.offline");
+                fault_point!("snapshot.offline");
             }
             resize(v, target)?;
             pending.push((v, target, actual, Instant::now()));

@@ -32,7 +32,8 @@ fn dhcp(packet: &[u8], guest: Ipv4Addr, gateway: Ipv4Addr, bits: u8) -> Option<V
             53 if len == 1 => kind = Some(value[0]),
             50 if len == 4 => requested = value,
             54 if value != gateway.octets() => return None,
-            61 => client = Some(value),
+            61 if len > 0 => client = Some(value),
+            61 => return None,
             50 | 53 => return None,
             _ => {}
         }
@@ -107,7 +108,7 @@ pub fn serve(lease: Lease) -> Result<()> {
     let v6 = UdpSocket::from(v6);
     let all_nodes = SocketAddrV6::new("ff02::1".parse()?, 0, 0, index);
     let ra = advertisement(subnet);
-    let mut fds = [tunnel::readable(&v4), tunnel::readable(&v6)];
+    let mut fds = [poll::readable(&v4), poll::readable(&v6)];
     let mut buf = [0; 2048];
     let mut next = Instant::now();
     let mut earliest = next;
@@ -116,7 +117,7 @@ pub fn serve(lease: Lease) -> Result<()> {
     }
     loop {
         let timeout = next.saturating_duration_since(Instant::now());
-        tunnel::poll(&mut fds, Some(timeout))?;
+        poll::poll(&mut fds, Some(timeout))?;
         if !fds[0].revents().is_empty() {
             let (n, src) = v4.recv_from(&mut buf)?;
             if src.port() == 68
@@ -200,5 +201,11 @@ mod tests {
         }
         let other = request(&[53, 1, 3, 54, 4, 10, 192, 0, 9, 255]);
         assert!(dhcp(&other, GUEST, GATEWAY, 10).is_none());
+    }
+
+    #[test]
+    fn zero_length_client_id_is_rejected() {
+        let req = request(&[53, 1, 1, 61, 0, 255]);
+        assert!(dhcp(&req, GUEST, GATEWAY, 10).is_none());
     }
 }
