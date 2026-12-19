@@ -36,6 +36,9 @@ pub struct RegisterWeir {
     /// Optional lifetime from registration. A delegated upstream can expire sooner.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ttl_seconds: Option<std::num::NonZeroU32>,
+    /// Maximum time from registration or the last explicit keepalive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keepalive_seconds: Option<std::num::NonZeroU32>,
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]

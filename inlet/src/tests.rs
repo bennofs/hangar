@@ -319,6 +319,7 @@ fn configuration_and_secrets_are_local_cbor_values() -> Result<()> {
     let configuration = Map([(Integer(7), Bytes(vec![0, 255]))].into());
     let secrets = Map([(Integer(1), inlet_weir::Value::Text("private-key".into()))].into());
     let registration = RegisterWeir {
+        keepalive_seconds: None,
         ttl_seconds: None,
         secrets: secrets.clone(),
         wasm: vec![],
@@ -349,6 +350,13 @@ fn configuration_and_secrets_are_local_cbor_values() -> Result<()> {
     }))?)?;
     assert_eq!(omitted.secrets, Null);
     assert_eq!(omitted.ttl_seconds, None);
+    assert_eq!(omitted.keepalive_seconds, None);
+    assert!(
+        serde_cbor::from_slice::<RegisterWeir>(&serde_cbor::to_vec(&json!({
+            "wasm": [], "upstreams": {}, "session_size": 1, "keepalive_seconds": 0
+        }))?)
+        .is_err()
+    );
     assert!(
         serde_cbor::from_slice::<RegisterWeir>(&serde_cbor::to_vec(&json!({
             "wasm": [], "upstreams": {}, "session_size": 1, "ttl_seconds": 0
@@ -722,6 +730,7 @@ async fn delegation() -> Result<()> {
             .post(format!("{url}/weirs"))
             .body(
                 serde_cbor::to_vec(&RegisterWeir {
+                    keepalive_seconds: None,
                     ttl_seconds: None,
                     wasm: example(name).unwrap(),
                     configuration: inlet_weir::Value::Null,
@@ -734,6 +743,7 @@ async fn delegation() -> Result<()> {
             .send()
     };
     let oversized = RegisterWeir {
+        keepalive_seconds: None,
         ttl_seconds: None,
         wasm: vec![],
         configuration: inlet_weir::Value::Bytes(vec![0; MAX_CONFIGURATION / 2]),
@@ -1380,6 +1390,7 @@ async fn issue(
     register_weir(
         app,
         RegisterWeir {
+            keepalive_seconds: None,
             ttl_seconds: None,
             wasm: example(name)?,
             configuration,
@@ -1406,11 +1417,8 @@ async fn register_weir(app: &App, registration: RegisterWeir) -> Result<String> 
         .into())
 }
 
-#[tokio::test]
-#[ignore = "requires KVM and release wasm examples"]
-async fn delegation_expiry() -> Result<()> {
-    use inlet_weir::Value::Null;
-    let (mut config, _, _dir) = fixture().await?;
+async fn expiry_fixture() -> Result<(Config, tempfile::TempDir)> {
+    let (mut config, _, dir) = fixture().await?;
     config.oidc = None;
     config.weirs.clear();
     config.static_tokens.insert(
@@ -1420,6 +1428,62 @@ async fn delegation_expiry() -> Result<()> {
             weirs: [connect::NAME.into()].into(),
         },
     );
+    Ok((config, dir))
+}
+
+#[tokio::test]
+#[ignore = "requires KVM and release wasm examples"]
+async fn delegation_keepalive() -> Result<()> {
+    use inlet_weir::Value::Null;
+    use std::num::NonZeroU32;
+    let (config, _dir) = expiry_fixture().await?;
+    let app = Server::open(config.clone()).await?;
+    let root = scoped(&app, "static_client", connect::NAME).await?;
+    let url = start(TcpListener::bind("127.0.0.1:0").await?, router(app.clone())).await;
+    let ping = |token: &str| {
+        app.client
+            .post(format!("{url}/weirs/keepalive"))
+            .bearer_auth(token)
+            .send()
+    };
+    let registration = |ttl_seconds, keepalive_seconds| RegisterWeir {
+        wasm: example("proxy").unwrap(),
+        configuration: Null,
+        secrets: Null,
+        upstreams: pasiv_upstream(&root),
+        session_size: 65536,
+        ttl_seconds,
+        keepalive_seconds,
+    };
+    assert_eq!(ping(&root).await?.status(), Status::UNAUTHORIZED);
+    let parent = register_weir(&app, registration(None, NonZeroU32::new(2))).await?;
+    let child = issue(&app, "proxy", pasiv_upstream(&parent), Null, Null, 65536).await?;
+    let access = app.authenticate(&child).await.unwrap();
+    assert_eq!(ping(&child).await?.status(), Status::BAD_REQUEST);
+    let capped = register_weir(&app, registration(NonZeroU32::new(2), NonZeroU32::new(3))).await?;
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert_eq!(ping(&parent).await?.status(), Status::NO_CONTENT);
+    assert_eq!(ping(&capped).await?.status(), Status::NO_CONTENT);
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    // The parent's original deadline has passed, but its renewal protects the child.
+    assert!(app.authenticate(&child).await.is_ok());
+    assert_eq!(ping(&capped).await?.status(), Status::UNAUTHORIZED);
+    timeout(Duration::from_secs(3), access.lifetime.ended()).await?;
+    assert_eq!(ping(&parent).await?.status(), Status::UNAUTHORIZED);
+    assert!(app.authenticate(&child).await.is_err());
+    let db = rusqlite::Connection::open(config.database)?;
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM weirs", [], |row| row.get::<_, i64>(0))?,
+        0
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires KVM and release wasm examples"]
+async fn delegation_expiry() -> Result<()> {
+    use inlet_weir::Value::Null;
+    let (config, _dir) = expiry_fixture().await?;
     let app = Server::open(config.clone()).await?;
     let root = scoped(&app, "static_client", connect::NAME).await?;
     let registration = |seconds| RegisterWeir {
@@ -1428,6 +1492,7 @@ async fn delegation_expiry() -> Result<()> {
         secrets: Null,
         upstreams: pasiv_upstream(&root),
         session_size: 65536,
+        keepalive_seconds: None,
         ttl_seconds: std::num::NonZeroU32::new(seconds),
     };
     let later = register_weir(&app, registration(3600)).await?;
@@ -2031,6 +2096,7 @@ async fn private_weir_logs() -> Result<()> {
         session_size: 65536,
         configuration: Null,
         secrets: Null,
+        keepalive_seconds: None,
         ttl_seconds: None,
     };
     let issued = app

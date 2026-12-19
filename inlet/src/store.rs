@@ -846,7 +846,7 @@ impl Store {
         parents: BTreeMap<String, Access>,
         limit: usize,
     ) -> Result<Status> {
-        if self.next_expiry.borrow().is_some_and(|t| t <= now_ms()) {
+        if self.expiry_due() {
             self.expire()?;
         }
         // Recheck inside the same critical section as revocation, after compilation.
@@ -858,6 +858,10 @@ impl Store {
         }
         // Scoped login tokens authorize issuance only. Delegated parents bound
         // the grant's lifetime even when it has no explicit TTL.
+        let now = now_ms();
+        let keepalive_ms = registration
+            .keepalive_seconds
+            .map(|interval| u64::from(interval.get()) * 1000);
         let expires_ms = parents
             .values()
             .filter(|p| matches!(p.lifetime.parent, Parent::Grant(_)))
@@ -865,7 +869,7 @@ impl Store {
             .chain(
                 registration
                     .ttl_seconds
-                    .map(|ttl| now_ms() + u64::from(ttl.get()) * 1000),
+                    .map(|ttl| now + u64::from(ttl.get()) * 1000),
             )
             .min();
         let tx = self.db.transaction()?;
@@ -891,12 +895,15 @@ impl Store {
             tx.last_insert_rowid()
         };
         tx.execute(
-            "INSERT INTO weirs(token_hash,module,configuration,expires_ms) VALUES (?,?,?,?)",
+            "INSERT INTO weirs(token_hash,module,configuration,expires_ms,keepalive_ms,keepalive_until_ms)
+             VALUES (?,?,?,?,?,?)",
             params![
                 hash,
                 module,
                 serde_cbor::to_vec(&configuration)?,
-                expires_ms
+                expires_ms,
+                keepalive_ms,
+                keepalive_ms.map(|interval| now + interval)
             ],
         )?;
         let id = tx.last_insert_rowid();
@@ -925,12 +932,9 @@ impl Store {
                 params![id, name, upstream, subject, static_hash, weir],
             )?;
         }
+        let next = Self::next_deadline(&tx)?;
         tx.commit()?;
-        if let Some(deadline) = expires_ms
-            && self.next_expiry.borrow().is_none_or(|t| deadline < t)
-        {
-            self.next_expiry.send_replace(Some(deadline));
-        }
+        self.schedule(next);
         let state = self.load_state(state_id, None)?;
         let (_, shared) = self.modules.entry(wasm).or_insert((module, runtime));
         shared.grow(size as usize);
@@ -956,6 +960,44 @@ impl Store {
             },
         );
         Ok(Status::OK)
+    }
+
+    fn next_deadline(db: &Connection) -> Result<Option<u64>> {
+        Ok(db.query_row("SELECT min(deadline_ms) FROM weirs", [], |row| row.get(0))?)
+    }
+
+    fn schedule(&self, next: Option<u64>) {
+        if *self.next_expiry.borrow() != next {
+            self.next_expiry.send_replace(next);
+        }
+    }
+
+    pub fn expiry_due(&self) -> bool {
+        self.next_expiry.borrow().is_some_and(|t| t <= now_ms())
+    }
+
+    pub fn keepalive(&mut self, hash: Hash) -> Result<Status> {
+        // Expire ancestors too, even if the timer is still waiting for the store.
+        let now = now_ms();
+        if self.next_expiry.borrow().is_some_and(|t| t <= now) {
+            self.delete_grants(None, Some(now))?;
+        }
+        if !self.active.contains_key(&hash) {
+            return Ok(Status::UNAUTHORIZED);
+        }
+        let tx = self.db.transaction()?;
+        if tx.execute(
+            "UPDATE weirs SET keepalive_until_ms=?1+keepalive_ms
+             WHERE token_hash=?2 AND keepalive_ms IS NOT NULL",
+            params![now, hash],
+        )? == 0
+        {
+            return Ok(Status::BAD_REQUEST);
+        }
+        let next = Self::next_deadline(&tx)?;
+        tx.commit()?;
+        self.schedule(next);
+        Ok(Status::NO_CONTENT)
     }
 
     pub fn expiry_schedule(&self) -> watch::Receiver<Option<u64>> {
@@ -1052,15 +1094,16 @@ impl Store {
         let revoked = tx
             .prepare(
                 "WITH RECURSIVE revoked(id) AS (
-                    SELECT id FROM weirs WHERE token_hash=?1 OR expires_ms<=?2
+                    SELECT id FROM weirs WHERE token_hash=?1 OR deadline_ms<=?2
                     UNION SELECT child FROM upstreams JOIN revoked ON parent=revoked.id
                 ) DELETE FROM weirs WHERE id IN (SELECT id FROM revoked) RETURNING token_hash",
             )?
             .query_map(params![hash, cutoff], |row| row.get::<_, Hash>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        let next = tx.query_row("SELECT min(expires_ms) FROM weirs", [], |row| row.get(0))?;
+        let next = Self::next_deadline(&tx)?;
         if revoked.is_empty() {
-            self.next_expiry.send_replace(next);
+            drop(tx);
+            self.schedule(next);
             return Ok(false);
         }
         let removed = tx
@@ -1068,7 +1111,7 @@ impl Store {
             .query_map([], |row| row.get::<_, i64>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         tx.commit()?;
-        self.next_expiry.send_replace(next);
+        self.schedule(next);
         self.modules.retain(|_, (id, _)| !removed.contains(id));
         for hash in revoked {
             self.active.remove(&hash);

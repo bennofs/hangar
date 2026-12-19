@@ -389,6 +389,10 @@ impl Server {
             return Err(Status::UNAUTHORIZED);
         };
         self.ensure_current(&access.instance).await?;
+        // A renewable deadline can belong to any ancestor of this grant.
+        if token.starts_with(PREFIX) && self.store.lock().await.expiry_due() {
+            self.database(Store::expire).await?;
+        }
         if !access.lifetime.valid() {
             return Err(Status::UNAUTHORIZED);
         }
@@ -559,12 +563,21 @@ async fn logs(
         .into_response())
 }
 
-async fn revoke(State(app): State<App>, headers: HeaderMap) -> Http<Status> {
-    let token = bearer(&headers)?;
+fn weir_hash(headers: &HeaderMap) -> Http<[u8; 32]> {
+    let token = bearer(headers)?;
     if !token.starts_with(PREFIX) {
         return Err(Status::UNAUTHORIZED);
     }
-    let hash = digest(token);
+    Ok(digest(token))
+}
+
+async fn keepalive(State(app): State<App>, headers: HeaderMap) -> Http<Status> {
+    let hash = weir_hash(&headers)?;
+    app.database(move |store| store.keepalive(hash)).await
+}
+
+async fn revoke(State(app): State<App>, headers: HeaderMap) -> Http<Status> {
+    let hash = weir_hash(&headers)?;
     app.database(move |store| store.revoke(hash)).await
 }
 
@@ -644,6 +657,7 @@ fn router(app: App) -> Router {
                 .layer(DefaultBodyLimit::max(LIMIT + MAX_CONFIGURATION + 16384)),
         )
         .route("/weirs/logs", get(logs))
+        .route("/weirs/keepalive", post(keepalive))
         .route("/call", post(call))
         .route("/stream", get(stream))
         .layer(DefaultBodyLimit::max(LIMIT))

@@ -321,6 +321,7 @@ and the CLI keeps the original token pair.
 | `GET /session` | Scoped access token as Bearer | 200 with `{"sub":"alice","weir":"counts"}` |
 | `POST /refresh` | Current Inlet refresh token as Bearer | Replacement pair |
 | `DELETE /session` | Current login access or refresh token as Bearer | 204, invalidates the pair or cancels login |
+| `POST /weirs/keepalive` | Delegated token as Bearer, empty body | 204, resets that grant's keepalive interval |
 | `DELETE /weirs` | Delegated token as Bearer | 204, revokes that token and all descendant grants |
 
 A pending session cannot access services, delegate or refresh. The access
@@ -384,27 +385,39 @@ Both accept CBOR, default to `null` and share a 256 KiB encoded limit.
 Inlet stores configuration in plaintext and encrypts secrets with the
 database key. Treat the whole body as secret.
 
-Set `ttl_seconds` to a positive integer (1–4294967295) to limit the grant's
-lifetime from registration. Omit it for no time limit of its own. A grant
-always expires by the earliest deadline of its delegated upstreams. Inlet
-persists deadlines across restarts. At expiry it deletes the grant and
-all descendants, closes their active operations and frees their slots
-under `max_instances`. If Inlet is offline, it removes expired grants at
-startup.
+Two optional fields control expiry. Each accepts a positive integer in seconds
+(1–4294967295). Omit both to give the grant no deadline of its own.
 
-With Python's `cbor2` installed, this issues a count-only token for one hour.
+- `ttl_seconds` sets a fixed lifetime from registration. Keepalives never extend it.
+- `keepalive_seconds` sets the maximum gap between explicit keepalives. The
+  first interval starts at registration. Send `POST /weirs/keepalive` with
+  the grant's invocation token as Bearer before each deadline. A successful request starts
+  a fresh interval for that grant alone. Calls, streams and keepalives for
+  descendants do not reset it.
+
+The first deadline reached deletes the grant and all descendants, closes
+their active operations and frees their slots under `max_instances`.
+Deadlines persist across restarts. Inlet removes grants that expired
+while it was offline at startup. A late keepalive returns 401 and cannot
+restore the grant. A live grant without `keepalive_seconds` returns 400.
+
+With Python's `cbor2` installed, this issues a count-only token for up to
+one hour. Send the keepalive request regularly, for example every 30 seconds
+for the 60-second interval below.
 
 ```sh
 child=$(python3 - <<'PYTHON' | curl -fsS -H 'Content-Type: application/cbor' --data-binary @- "$INLET_URL/weirs" | jq -er .token
 import cbor2, os, pathlib, sys
 wasm = pathlib.Path("target/wasm32-unknown-unknown/release/examples/count.wasm")
 cbor2.dump(dict(wasm=wasm.read_bytes(), upstreams={"pasiv": os.environ["INLET_TOKEN"]},
-                session_size=65536, configuration="default", ttl_seconds=3600),
+                session_size=65536, configuration="default",
+                ttl_seconds=3600, keepalive_seconds=60),
            sys.stdout.buffer)
 PYTHON
 )
 printf '\366' | curl -fsS -H "Authorization: Bearer $child" \
   --data-binary @- "$INLET_URL/call" | od -tx1
+curl -fsS -X POST -H "Authorization: Bearer $child" "$INLET_URL/weirs/keepalive"
 ```
 
 The JSON result contains the invocation `token` and a separate `log_token`.
