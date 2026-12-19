@@ -225,12 +225,15 @@ use inlet_weir::{Bytes, Session, UpstreamResponse};
 
 async fn handle(session: &Session, input: Bytes) {
     if session.env().user.is_none() {
-        return;
+        return session.deny(403, "authorization denied");
     }
     let connection = session.open(0);
     connection.send(input);
-    if let UpstreamResponse::Data(bytes) = connection.recv().await {
-        session.respond(bytes);
+    match connection.recv().await {
+        UpstreamResponse::Data(bytes) => session.respond(bytes),
+        UpstreamResponse::Denied { code, message } => session.deny(code, message),
+        UpstreamResponse::Error => session.deny(502, "upstream error"),
+        UpstreamResponse::End => (),
     }
 }
 
@@ -241,6 +244,23 @@ The SDK calls `handle` once per client connection with the first request.
 Rust compiles the async function into a future. The SDK polls the same
 future on each subsequent client message or upstream response. Returning
 from `handle` ends the connection and cancels outstanding work.
+
+Use `session.deny(code, message)` or `Action::Deny { code, message }` to
+end the operation. Return immediately after calling `deny`. The host ignores
+later actions. Codes must be in 400–599 and messages may contain up to
+4096 UTF-8 bytes. Invalid denials fail without exposing their contents.
+Messages are public, so keep credentials and internal diagnostics out of them.
+
+`POST /call` returns the first response. A denial before any data sets the
+HTTP status and sends the message as UTF-8 plain text. Ending without a
+response still gives an empty 403. On an upgraded `/stream`, Inlet sends
+any earlier data, then a final CBOR map such as
+`{"code": 403, "error": "authorization denied"}` and closes the stream.
+
+A delegated weir receives a denial as a terminal `UpstreamResponse::Denied`.
+It can forward the denial as shown above or replace it with its own message.
+Transport and execution failures yield `UpstreamResponse::Error` without
+internal details.
 
 The host supplies an environment with
 each event. `session.env()` returns an owned copy for the current invocation.
@@ -281,9 +301,8 @@ next response or `session.recv().await` for the next client request.
 The session buffers client requests. Each connection buffers its own replies
 in arrival order. Dropping a connection discards its buffered replies and
 ignores later replies for that ID. To relay in both directions, wait on
-both receives with `futures_util::future::select`. Upstream responses carry
-data, end or error. See the proxy, namespace, count and combine
-examples in `weir/examples/`.
+both receives with `futures_util::future::select`. See the proxy, namespace,
+count and combine examples in `weir/examples/`.
 
 For explicit state machines use `inlet_weir::export!(sync call)` with
 `fn call(env: Env, state: &mut [u8], event: Event<&[u8]>) -> Vec<Action>`.

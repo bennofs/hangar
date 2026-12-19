@@ -56,6 +56,14 @@ impl Items {
     }
 }
 
+fn denial(code: u16, message: String) -> Result<Response> {
+    ensure!(
+        (400..=599).contains(&code) && message.len() <= 4096,
+        "invalid weir denial"
+    );
+    Ok(Response::Denied { code, message })
+}
+
 type Replies = mpsc::Sender<(RequestId, Response)>;
 type Requests = mpsc::Receiver<Vec<u8>>;
 
@@ -131,14 +139,11 @@ impl Operation {
         children.spawn(async move {
             let result = match parent {
                 Some(parent) => op.run(parent, receiver, tx.clone(), id).await,
-                None => pasiv(&op.app.config.pasiv, receiver, tx.clone(), id).await,
+                None => pasiv(&op.app.config.pasiv, receiver, tx.clone(), id)
+                    .await
+                    .map(|()| Response::End),
             };
-            let end = if result.is_ok() {
-                Response::End
-            } else {
-                Response::Error
-            };
-            let _ = tx.send((id, end)).await;
+            let _ = tx.send((id, result.unwrap_or(Response::Error))).await;
         });
         Ok(sender)
     }
@@ -151,7 +156,7 @@ impl Operation {
         mut requests: Requests,
         replies: Replies,
         id: RequestId,
-    ) -> Pin<Box<dyn Future<Output = Result<()>> + Send>> {
+    ) -> Pin<Box<dyn Future<Output = Result<Response>> + Send>> {
         Box::pin(async move {
             let mut connection = node.connect();
             let (tx, mut rx) = mpsc::channel(8);
@@ -172,7 +177,7 @@ impl Operation {
                         result?;
                         continue
                     }
-                    else => return Ok(()),
+                    else => return Ok(Response::End),
                 };
                 self.app
                     .ensure_current(&node)
@@ -180,7 +185,8 @@ impl Operation {
                     .map_err(|_| anyhow::anyhow!("identity unavailable"))?;
                 for action in connection.invoke(&node.env, event).await? {
                     match action {
-                        Action::End => return Ok(()),
+                        Action::End => return Ok(Response::End),
+                        Action::Deny { code, message } => return denial(code, message),
                         Action::Respond(bytes) => {
                             check(&bytes)?;
                             replies.send((id, Response::Data(bytes))).await?;
@@ -208,21 +214,21 @@ impl Operation {
     }
 }
 
-pub async fn single(app: crate::App, node: Arc<Instance>, bytes: Vec<u8>) -> Result<Vec<u8>> {
+pub async fn single(app: crate::App, node: Arc<Instance>, bytes: Vec<u8>) -> Result<Response> {
     check(&bytes)?;
     let (tx, requests) = mpsc::channel(1);
     tx.send(bytes).await?;
     drop(tx);
     let (replies, mut rx) = mpsc::channel(1);
     let run = Operation::new(app).run(node, requests, replies, 0);
-    let response = tokio::select! {
-        result = run => { result?; rx.recv().await }
-        item = rx.recv() => item,
-    };
-    let Some((_, Response::Data(bytes))) = response else {
-        anyhow::bail!("denied")
-    };
-    Ok(bytes)
+    tokio::select! {
+        // A weir may emit data and terminate in the same invocation.
+        result = run => {
+            let end = result?;
+            Ok(rx.try_recv().map(|(_, data)| data).unwrap_or(end))
+        }
+        Some((_, data)) = rx.recv() => Ok(data),
+    }
 }
 
 pub async fn tunnel(
@@ -258,7 +264,19 @@ pub async fn tunnel(
             result = read => { result?; run.await }
         }
     };
-    tokio::try_join!(drive, write)?;
+    let (end, ()) = tokio::try_join!(drive, write)?;
+    if let Response::Denied { code, message } = end {
+        #[derive(serde::Serialize)]
+        struct StreamError {
+            code: u16,
+            error: String,
+        }
+        let item = StreamError {
+            code,
+            error: message,
+        };
+        writer.write_all(&serde_cbor::to_vec(&item)?).await?;
+    }
     Ok(())
 }
 
@@ -286,6 +304,15 @@ pub async fn relay(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn denial_limits() {
+        assert!(denial(399, "private".into()).is_err());
+        assert!(denial(400, "é".repeat(2048)).is_ok());
+        assert!(denial(599, "error".into()).is_ok());
+        assert!(denial(600, "private".into()).is_err());
+        assert!(denial(403, "é".repeat(2049)).is_err());
+    }
+
     #[tokio::test]
     async fn item_boundary() {
         let data = b"\x82\x01\x02\x63Eof";

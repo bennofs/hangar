@@ -363,7 +363,6 @@ async fn delegation() -> Result<()> {
     config.public_url = format!("http://{}", http.local_addr()?);
     let app = Server::open(config, policy::compile(&example("namespace")?)?).await?;
     let url = start(http, router(app.clone())).await;
-    let listener = UnixListener::bind(&app.config.pasiv)?;
     let login = app
         .client
         .post(format!("{url}/session"))
@@ -559,6 +558,47 @@ async fn delegation() -> Result<()> {
         .send()
         .await?;
     assert_eq!(invalid.status(), Status::FORBIDDEN);
+    assert!(invalid.bytes().await?.is_empty());
+
+    let policy = app.authenticate(&root).await.unwrap().instance;
+    let actions = policy
+        .connect()
+        .invoke(&Env::default(), Event::Request(vec![1]))
+        .await?;
+    assert_eq!(
+        actions.first(),
+        Some(&Action::Deny {
+            code: 403,
+            message: "authorization denied".into(),
+        })
+    );
+
+    // A proxy can relay a policy denial or a sanitized transport error.
+    let relay = token(register("proxy", vec![root.clone()], 65536).await?).await?;
+    for (body, status, message) in [
+        (vec![1], Status::BAD_REQUEST, "expected a request map"),
+        (
+            request("foreign", "metrics"),
+            Status::BAD_GATEWAY,
+            "upstream error",
+        ),
+    ] {
+        let response = app
+            .client
+            .post(format!("{url}/call"))
+            .bearer_auth(&relay)
+            .body(body)
+            .send()
+            .await?;
+        assert_eq!(response.status(), status);
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "text/plain; charset=utf-8"
+        );
+        assert_eq!(response.text().await?, message);
+    }
+
+    let listener = UnixListener::bind(&app.config.pasiv)?;
     let server = tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await?;
         let expected = request("user-alice", "metrics");
@@ -616,7 +656,15 @@ async fn delegation() -> Result<()> {
         token(register("combine", vec![count.clone(), root.clone()], 65536).await?).await?;
     let socket_path = _dir.path().join("bridge.sock");
     let socket = UnixListener::bind(&socket_path)?;
-    let bridge = tokio::spawn(run_bridge(url.clone(), root.clone(), socket));
+    let bridge = tokio::spawn(run_bridge(url.clone(), relay, socket));
+    let mut stream = tokio::net::UnixStream::connect(&socket_path).await?;
+    stream.write_all(&[1]).await?;
+    let mut denial = Vec::new();
+    timeout(Duration::from_secs(5), stream.read_to_end(&mut denial)).await??;
+    assert_eq!(
+        serde_cbor::from_slice::<Value>(&denial)?,
+        json!({"code": 400, "error": "expected a request map"})
+    );
     let mut stream = tokio::net::UnixStream::connect(&socket_path).await?;
     let mut bytes = request("foreign", "attach");
     bytes.extend_from_slice(b"\x63Eof");

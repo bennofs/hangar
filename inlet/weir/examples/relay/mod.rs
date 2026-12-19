@@ -10,7 +10,13 @@ pub async fn run(session: &Session, first: Bytes) {
         match select(pin!(session.recv()), pin!(connection.recv())).await {
             Either::Left((data, _)) => connection.send(data),
             Either::Right((UpstreamResponse::Data(data), _)) => session.respond(data),
-            Either::Right((UpstreamResponse::End | UpstreamResponse::Error, _)) => return,
+            Either::Right((UpstreamResponse::Denied { code, message }, _)) => {
+                return session.deny(code, message);
+            }
+            Either::Right((UpstreamResponse::Error, _)) => {
+                return session.deny(502, "upstream error");
+            }
+            Either::Right((UpstreamResponse::End, _)) => return,
         }
     }
 }

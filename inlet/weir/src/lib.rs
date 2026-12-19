@@ -82,6 +82,7 @@ pub enum UpstreamResponse<B = Bytes> {
     Data(#[serde(with = "serde_bytes")] B),
     End,
     Error,
+    Denied { code: u16, message: String },
 }
 
 #[derive(Serialize, Deserialize, Debug, PartialEq)]
@@ -93,6 +94,10 @@ pub enum Action {
         data: Bytes,
     },
     Respond(#[serde(with = "serde_bytes")] Bytes),
+    Deny {
+        code: u16,
+        message: String,
+    },
     End,
 }
 
@@ -153,6 +158,15 @@ impl Session {
 
     pub fn respond(&self, data: Bytes) {
         self.actions.borrow_mut().push(Action::Respond(data));
+    }
+
+    /// End the operation with a public HTTP error (400–599, at most 4096 UTF-8 bytes).
+    /// Return from the handler after calling this. The host ignores later actions.
+    pub fn deny(&self, code: u16, message: impl Into<String>) {
+        self.actions.borrow_mut().push(Action::Deny {
+            code,
+            message: message.into(),
+        });
     }
 
     #[cfg(any(target_arch = "wasm32", test))]

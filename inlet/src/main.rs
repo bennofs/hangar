@@ -341,16 +341,26 @@ async fn revoke(State(app): State<App>, headers: HeaderMap) -> Http<Status> {
     app.database(move |store| store.revoke(hash)).await
 }
 
-async fn call(State(app): State<App>, headers: HeaderMap, body: Bytes) -> Http<impl IntoResponse> {
+async fn call(State(app): State<App>, headers: HeaderMap, body: Bytes) -> Http<Response> {
+    use inlet_weir::UpstreamResponse;
     let access = app.authenticate(bearer(&headers)?).await?;
-    let bytes = tokio::select! {
+    let response = tokio::select! {
         biased;
         _ = access.lifetime.ended() => return Err(Status::UNAUTHORIZED),
         result = tokio::time::timeout(Duration::from_secs(30),
             transport::single(app.clone(), access.instance, body.to_vec())) =>
             result.map_err(|_| Status::GATEWAY_TIMEOUT)?.map_err(|_| Status::FORBIDDEN)?,
     };
-    Ok(([(header::CONTENT_TYPE, "application/cbor")], bytes))
+    match response {
+        UpstreamResponse::Data(bytes) => {
+            Ok(([(header::CONTENT_TYPE, "application/cbor")], bytes).into_response())
+        }
+        UpstreamResponse::Denied { code, message } => {
+            let status = Status::from_u16(code).map_err(|_| Status::FORBIDDEN)?;
+            Ok((status, message).into_response())
+        }
+        UpstreamResponse::End | UpstreamResponse::Error => Err(Status::FORBIDDEN),
+    }
 }
 
 const PROTOCOL: &str = "pasiv/1";
