@@ -31,19 +31,22 @@ routes. For two clients, use this machine spec with the prepared disk:
 }
 ```
 
-Connect gateway interface 1 to the first client's interface 0 and gateway
-interface 2 to the second client's interface 0 using Pasiv pod links.
-Leave both clients' uplinks off. Supply one interface and config pair per
-link. Relai reserves `eth0`, brings up the named private links in promiscuous
-mode and disables kernel ARP and IPv6 on them. Run as root with Pasiv's
-`/run/busybox` available. Dedicate these links to Relai, with no kernel
-addresses, forwarding or bridge on them. No host descriptors are needed.
+Pasiv reserves interface 0 for the uplink even when it is offline. Give
+each client at least two interfaces and leave its uplink off. Use Pasiv
+pod links to connect gateway interface 1 to the first client's interface 1
+and gateway interface 2 to the second client's interface 1.
+
+Supply one interface and config pair per link. Relai brings up the named
+private links in promiscuous mode and disables kernel ARP and IPv6 on them.
+Run as root with Pasiv's `/run/busybox` available. Dedicate these links to
+Relai, with no kernel addresses, forwarding or bridge on them. No host
+descriptors are needed.
 
 On each managed Linux client with the default example addresses, run as root:
 
 ```sh
-/run/busybox ip link set eth0 up
-/run/busybox ip addr add 10.0.2.15/24 dev eth0
+/run/busybox ip link set eth1 up
+/run/busybox ip addr add 10.0.2.15/24 dev eth1
 /run/busybox ip route replace default via 10.0.2.2
 /run/busybox mkdir -p /etc
 echo 'nameserver 10.0.2.2' > /etc/resolv.conf
