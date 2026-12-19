@@ -1,0 +1,1 @@
+- The executable functional test suite in `tests/cli.sh` serves as the Pasiv CLI documentation. Write the tests as a step-by-step tutorial and update them when CLI behavior changes.
