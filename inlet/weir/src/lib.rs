@@ -33,6 +33,9 @@ pub struct RegisterWeir {
     /// Upstream names used by Session::open and their bearer tokens.
     pub upstreams: BTreeMap<Upstream, String>,
     pub session_size: u32,
+    /// Optional lifetime from registration. A delegated upstream can expire sooner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_seconds: Option<std::num::NonZeroU32>,
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]

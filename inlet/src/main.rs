@@ -247,6 +247,7 @@ impl Server {
         let mut store = Store::open(&config)?;
         let roots = load_roots(&mut config, &store).await?;
         store.restore(roots, &config).await?;
+        let mut expiry = store.expiry_schedule();
         let app = Arc::new(Self {
             #[cfg(test)]
             spike: None,
@@ -256,6 +257,31 @@ impl Server {
             provider,
             builds: Arc::new(Semaphore::new(2)),
             building: Mutex::default(),
+        });
+        // Sleep until the earliest deadline or a schedule change. A sleeping
+        // task must not keep the server or its database lock alive.
+        let weak = Arc::downgrade(&app);
+        tokio::spawn(async move {
+            loop {
+                let deadline = *expiry.borrow_and_update();
+                let Some(t) = deadline else {
+                    if expiry.changed().await.is_err() {
+                        break;
+                    }
+                    continue;
+                };
+                let delay = Duration::from_millis(t.saturating_sub(store::now_ms()));
+                match tokio::time::timeout(delay, expiry.changed()).await {
+                    Ok(Ok(())) => continue,
+                    Ok(Err(_)) => break,
+                    Err(_) => {
+                        let Some(server) = weak.upgrade() else { break };
+                        if server.database(Store::expire).await.is_err() {
+                            tokio::time::sleep(Duration::from_secs(1)).await;
+                        }
+                    }
+                }
+            }
         });
         Ok(app)
     }

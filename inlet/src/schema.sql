@@ -42,8 +42,10 @@ CREATE TABLE IF NOT EXISTS weirs (
     id INTEGER PRIMARY KEY,
     token_hash BLOB NOT NULL UNIQUE,
     module INTEGER NOT NULL REFERENCES modules,
-    configuration BLOB NOT NULL
+    configuration BLOB NOT NULL,
+    expires_ms INTEGER
 );
+CREATE INDEX IF NOT EXISTS weir_expiry ON weirs(expires_ms) WHERE expires_ms IS NOT NULL;
 CREATE TABLE IF NOT EXISTS weir_secrets (
     weir INTEGER PRIMARY KEY REFERENCES weirs ON DELETE CASCADE,
     sealed BLOB NOT NULL

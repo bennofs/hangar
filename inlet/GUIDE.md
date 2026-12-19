@@ -382,15 +382,25 @@ the Wasm byte string, a map of 1–128 nonempty upstream names to bearer tokens,
 the session size in bytes and optional `configuration` and `secrets` values.
 Both accept CBOR, default to `null` and share a 256 KiB encoded limit.
 Inlet stores configuration in plaintext and encrypts secrets with the
-database key. Treat the whole body as secret. For example,
-with Python's `cbor2` installed, this issues a count-only token.
+database key. Treat the whole body as secret.
+
+Set `ttl_seconds` to a positive integer (1–4294967295) to limit the grant's
+lifetime from registration. Omit it for no time limit of its own. A grant
+always expires by the earliest deadline of its delegated upstreams. Inlet
+persists deadlines across restarts. At expiry it deletes the grant and
+all descendants, closes their active operations and frees their slots
+under `max_instances`. If Inlet is offline, it removes expired grants at
+startup.
+
+With Python's `cbor2` installed, this issues a count-only token for one hour.
 
 ```sh
 child=$(python3 - <<'PYTHON' | curl -fsS -H 'Content-Type: application/cbor' --data-binary @- "$INLET_URL/weirs" | jq -er .token
 import cbor2, os, pathlib, sys
 wasm = pathlib.Path("target/wasm32-unknown-unknown/release/examples/count.wasm")
 cbor2.dump(dict(wasm=wasm.read_bytes(), upstreams={"pasiv": os.environ["INLET_TOKEN"]},
-                session_size=65536, configuration="default"), sys.stdout.buffer)
+                session_size=65536, configuration="default", ttl_seconds=3600),
+           sys.stdout.buffer)
 PYTHON
 )
 printf '\366' | curl -fsS -H "Authorization: Bearer $child" \

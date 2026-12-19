@@ -319,6 +319,7 @@ fn configuration_and_secrets_are_local_cbor_values() -> Result<()> {
     let configuration = Map([(Integer(7), Bytes(vec![0, 255]))].into());
     let secrets = Map([(Integer(1), inlet_weir::Value::Text("private-key".into()))].into());
     let registration = RegisterWeir {
+        ttl_seconds: None,
         secrets: secrets.clone(),
         wasm: vec![],
         upstreams: [("pasiv".into(), "token".into())].into(),
@@ -347,6 +348,13 @@ fn configuration_and_secrets_are_local_cbor_values() -> Result<()> {
         "wasm": [], "upstreams": {}, "session_size": 1
     }))?)?;
     assert_eq!(omitted.secrets, Null);
+    assert_eq!(omitted.ttl_seconds, None);
+    assert!(
+        serde_cbor::from_slice::<RegisterWeir>(&serde_cbor::to_vec(&json!({
+            "wasm": [], "upstreams": {}, "session_size": 1, "ttl_seconds": 0
+        }))?)
+        .is_err()
+    );
     Ok(())
 }
 
@@ -714,6 +722,7 @@ async fn delegation() -> Result<()> {
             .post(format!("{url}/weirs"))
             .body(
                 serde_cbor::to_vec(&RegisterWeir {
+                    ttl_seconds: None,
                     wasm: example(name).unwrap(),
                     configuration: inlet_weir::Value::Null,
                     secrets: inlet_weir::Value::Null,
@@ -725,6 +734,7 @@ async fn delegation() -> Result<()> {
             .send()
     };
     let oversized = RegisterWeir {
+        ttl_seconds: None,
         wasm: vec![],
         configuration: inlet_weir::Value::Bytes(vec![0; MAX_CONFIGURATION / 2]),
         secrets: inlet_weir::Value::Bytes(vec![0; MAX_CONFIGURATION / 2]),
@@ -1407,13 +1417,21 @@ async fn issue(
     secrets: inlet_weir::Value,
     session_size: u32,
 ) -> Result<String> {
-    let registration = RegisterWeir {
-        wasm: example(name)?,
-        configuration,
-        secrets,
-        upstreams,
-        session_size,
-    };
+    register_weir(
+        app,
+        RegisterWeir {
+            ttl_seconds: None,
+            wasm: example(name)?,
+            configuration,
+            secrets,
+            upstreams,
+            session_size,
+        },
+    )
+    .await
+}
+
+async fn register_weir(app: &App, registration: RegisterWeir) -> Result<String> {
     let response = delegate(
         State(app.clone()),
         serde_cbor::to_vec(&registration)?.into(),
@@ -1426,6 +1444,63 @@ async fn issue(
         .as_str()
         .unwrap()
         .into())
+}
+
+#[tokio::test]
+#[ignore = "requires KVM and release wasm examples"]
+async fn delegation_expiry() -> Result<()> {
+    use inlet_weir::Value::Null;
+    let (mut config, _, _dir) = fixture().await?;
+    config.oidc = None;
+    config.weirs.clear();
+    config.static_tokens.insert(
+        "net".into(),
+        StaticToken {
+            token_sha256: base64::engine::general_purpose::STANDARD.encode(digest("static_client")),
+            weirs: [connect::NAME.into()].into(),
+        },
+    );
+    let app = Server::open(config.clone()).await?;
+    let root = scoped(&app, "static_client", connect::NAME).await?;
+    let registration = |seconds| RegisterWeir {
+        wasm: example("proxy").unwrap(),
+        configuration: Null,
+        secrets: Null,
+        upstreams: pasiv_upstream(&root),
+        session_size: 65536,
+        ttl_seconds: std::num::NonZeroU32::new(seconds),
+    };
+    let later = register_weir(&app, registration(3600)).await?;
+    let parent = register_weir(&app, registration(1)).await?;
+    let child = issue(&app, "proxy", pasiv_upstream(&parent), Null, Null, 65536).await?;
+    let access = app.authenticate(&child).await.unwrap();
+    timeout(Duration::from_secs(3), access.lifetime.ended()).await?;
+    // Check SQLite directly so no request can trigger lazy cleanup.
+    let db = rusqlite::Connection::open(&config.database)?;
+    timeout(Duration::from_secs(3), async {
+        while db
+            .query_row("SELECT count(*) FROM weirs", [], |row| row.get::<_, i64>(0))
+            .unwrap()
+            != 1
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    assert!(app.authenticate(&parent).await.is_err());
+    assert!(app.authenticate(&child).await.is_err());
+    assert!(app.authenticate(&later).await.is_ok());
+    drop(app);
+    // Simulate the remaining deadline passing while Inlet is offline.
+    db.execute("UPDATE weirs SET expires_ms=0", [])?;
+    let app = Server::open(config).await?;
+    assert!(app.authenticate(&later).await.is_err());
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM modules", [], |row| row
+            .get::<_, i64>(0))?,
+        0
+    );
+    Ok(())
 }
 
 #[tokio::test]

@@ -12,6 +12,7 @@ use std::{
     fs::{self, File, OpenOptions},
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::watch;
 
@@ -54,7 +55,15 @@ enum Parent {
     Static(Hash, String),
 }
 
+pub fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+
 struct Entry {
+    expires_ms: Option<u64>,
     parent: Parent,
     instance: Arc<Instance>,
     cancel: watch::Sender<()>,
@@ -69,6 +78,7 @@ pub struct Store {
     key: LessSafeKey,
     identity_scope: Option<Hash>,
     active: HashMap<Hash, Entry>,
+    next_expiry: watch::Sender<Option<u64>>,
     modules: HashMap<Vec<u8>, (i64, Arc<policy::Runtime>)>,
     sessions: HashMap<i64, watch::Sender<()>>,
     // A second server could otherwise retain a stale cache after revocation.
@@ -89,18 +99,18 @@ pub struct Access {
 
 pub struct Lifetime {
     parent: Parent,
-    expires: Option<u64>,
+    expires_ms: Option<u64>,
     revoked: watch::Receiver<()>,
 }
 
 impl Lifetime {
     pub fn valid(&self) -> bool {
-        self.revoked.has_changed().is_ok() && self.expires.is_none_or(|t| t > oauth::now())
+        self.revoked.has_changed().is_ok() && self.expires_ms.is_none_or(|t| t > now_ms())
     }
 
     pub async fn ended(mut self) {
-        if let Some(exp) = self.expires {
-            let duration = std::time::Duration::from_secs(exp.saturating_sub(oauth::now()));
+        if let Some(exp) = self.expires_ms {
+            let duration = Duration::from_millis(exp.saturating_sub(now_ms()));
             let _ = tokio::time::timeout(duration, self.revoked.changed()).await;
         } else {
             let _ = self.revoked.changed().await;
@@ -183,6 +193,7 @@ impl Store {
             users: HashMap::new(),
             key: LessSafeKey::new(key),
             active: HashMap::new(),
+            next_expiry: watch::channel(None).0,
             modules: HashMap::new(),
             sessions: HashMap::new(),
             _lock: lock,
@@ -519,7 +530,7 @@ impl Store {
                 instance: self.roots[&weir].clone(),
                 lifetime: Lifetime {
                     parent: Parent::Static(key, weir),
-                    expires: Some(exp),
+                    expires_ms: Some(exp * 1000),
                     revoked: self.static_lifetime.subscribe(),
                 },
             }));
@@ -558,7 +569,7 @@ impl Store {
             instance: root.bind_root(self.users[&sub].clone()),
             lifetime: Lifetime {
                 parent: Parent::Subject(sub, weir),
-                expires: Some(exp),
+                expires_ms: Some(exp * 1000),
                 revoked,
             },
         }))
@@ -641,6 +652,7 @@ impl Store {
         config: &Config,
     ) -> Result<()> {
         self.roots = roots;
+        self.expire()?;
         let static_allowed = |hash: &Hash, weir: &str| {
             self.static_names
                 .get(hash)
@@ -696,7 +708,7 @@ impl Store {
         let mut instances = HashMap::<i64, Option<Arc<Instance>>>::new();
         // IDs are topological: a grant can reference only earlier grants.
         let mut query = self.db.prepare(
-            "SELECT w.id,token_hash,module,configuration,s.sealed,t.id,t.sealed FROM weirs w
+            "SELECT w.id,token_hash,module,configuration,s.sealed,t.id,t.sealed,w.expires_ms FROM weirs w
                       LEFT JOIN weir_secrets s ON s.weir=w.id
                       JOIN weir_state t ON t.weir=w.id ORDER BY w.id",
         )?;
@@ -751,6 +763,7 @@ impl Store {
             self.active.insert(
                 row.get(1)?,
                 Entry {
+                    expires_ms: row.get(7)?,
                     parent: Parent::Grant(id),
                     instance,
                     cancel: watch::channel(()).0,
@@ -773,7 +786,7 @@ impl Store {
             instance: entry.instance.clone(),
             lifetime: Lifetime {
                 parent: entry.parent.clone(),
-                expires: None,
+                expires_ms: entry.expires_ms,
                 revoked: entry.cancel.subscribe(),
             },
         })
@@ -791,6 +804,9 @@ impl Store {
         parents: BTreeMap<String, Access>,
         limit: usize,
     ) -> Result<Status> {
+        if self.next_expiry.borrow().is_some_and(|t| t <= now_ms()) {
+            self.expire()?;
+        }
         // Recheck inside the same critical section as revocation, after compilation.
         if !parents.values().all(|p| p.lifetime.valid()) {
             return Ok(Status::UNAUTHORIZED);
@@ -798,6 +814,18 @@ impl Store {
         if self.count()? >= limit {
             return Ok(Status::SERVICE_UNAVAILABLE);
         }
+        // Scoped login tokens authorize issuance only. Delegated parents bound
+        // the grant's lifetime even when it has no explicit TTL.
+        let expires_ms = parents
+            .values()
+            .filter(|p| matches!(p.lifetime.parent, Parent::Grant(_)))
+            .filter_map(|p| p.lifetime.expires_ms)
+            .chain(
+                registration
+                    .ttl_seconds
+                    .map(|ttl| now_ms() + u64::from(ttl.get()) * 1000),
+            )
+            .min();
         let tx = self.db.transaction()?;
         let inlet_weir::RegisterWeir {
             wasm,
@@ -821,8 +849,13 @@ impl Store {
             tx.last_insert_rowid()
         };
         tx.execute(
-            "INSERT INTO weirs(token_hash,module,configuration) VALUES (?,?,?)",
-            params![hash, module, serde_cbor::to_vec(&configuration)?],
+            "INSERT INTO weirs(token_hash,module,configuration,expires_ms) VALUES (?,?,?,?)",
+            params![
+                hash,
+                module,
+                serde_cbor::to_vec(&configuration)?,
+                expires_ms
+            ],
         )?;
         let id = tx.last_insert_rowid();
         tx.execute("INSERT INTO weir_state(weir) VALUES (?)", [id])?;
@@ -847,6 +880,11 @@ impl Store {
             )?;
         }
         tx.commit()?;
+        if let Some(deadline) = expires_ms
+            && self.next_expiry.borrow().is_none_or(|t| deadline < t)
+        {
+            self.next_expiry.send_replace(Some(deadline));
+        }
         let state = self.load_state(state_id, None)?;
         let (_, shared) = self.modules.entry(wasm).or_insert((module, runtime));
         shared.grow(size as usize);
@@ -865,6 +903,7 @@ impl Store {
         self.active.insert(
             hash,
             Entry {
+                expires_ms,
                 parent: Parent::Grant(id),
                 instance,
                 cancel: watch::channel(()).0,
@@ -873,30 +912,50 @@ impl Store {
         Ok(Status::OK)
     }
 
+    pub fn expiry_schedule(&self) -> watch::Receiver<Option<u64>> {
+        self.next_expiry.subscribe()
+    }
+
+    pub fn expire(&mut self) -> Result<()> {
+        self.delete_grants(None, Some(now_ms()))?;
+        Ok(())
+    }
+
     pub fn revoke(&mut self, hash: Hash) -> Result<Status> {
+        Ok(if self.delete_grants(Some(hash), None)? {
+            Status::NO_CONTENT
+        } else {
+            Status::UNAUTHORIZED
+        })
+    }
+
+    fn delete_grants(&mut self, hash: Option<Hash>, cutoff: Option<u64>) -> Result<bool> {
         let tx = self.db.transaction()?;
         // UNION visits a descendant only once even if multiple paths reach it.
         let revoked = tx
             .prepare(
                 "WITH RECURSIVE revoked(id) AS (
-                    SELECT id FROM weirs WHERE token_hash=?1
+                    SELECT id FROM weirs WHERE token_hash=?1 OR expires_ms<=?2
                     UNION SELECT child FROM upstreams JOIN revoked ON parent=revoked.id
                 ) DELETE FROM weirs WHERE id IN (SELECT id FROM revoked) RETURNING token_hash",
             )?
-            .query_map([hash], |row| row.get::<_, Hash>(0))?
+            .query_map(params![hash, cutoff], |row| row.get::<_, Hash>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
+        let next = tx.query_row("SELECT min(expires_ms) FROM weirs", [], |row| row.get(0))?;
         if revoked.is_empty() {
-            return Ok(Status::UNAUTHORIZED);
+            self.next_expiry.send_replace(next);
+            return Ok(false);
         }
         let removed = tx
             .prepare("DELETE FROM modules WHERE id NOT IN (SELECT module FROM weirs) RETURNING id")?
             .query_map([], |row| row.get::<_, i64>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         tx.commit()?;
+        self.next_expiry.send_replace(next);
         self.modules.retain(|_, (id, _)| !removed.contains(id));
         for hash in revoked {
             self.active.remove(&hash);
         }
-        Ok(Status::NO_CONTENT)
+        Ok(true)
     }
 }
