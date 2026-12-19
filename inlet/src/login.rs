@@ -24,27 +24,21 @@ pub async fn begin(State(app): State<App>) -> Http<Json<Value>> {
 }
 
 pub async fn identity(State(app): State<App>, headers: HeaderMap) -> Http<Response> {
-    let access = digest(bearer(&headers)?);
+    let access = super::store::Credential::parse(bearer(&headers)?)?;
     match app.database(move |store| store.identity(access)).await? {
         None => Err(Status::UNAUTHORIZED),
         Some(None) => Ok(Status::ACCEPTED.into_response()),
         Some(Some(identity)) => {
-            let sub = identity.sub;
-            let mut response = json!({"sub": sub});
+            let mut response = json!({"sub": identity.sub});
             if let Some(weir) = identity.weir {
                 response["weir"] = json!(weir);
             } else {
-                let names: Vec<_> = app
-                    .config
-                    .oidc_weirs
-                    .iter()
-                    .filter(|(_, spec)| spec.allows(&sub))
-                    .map(|(name, _)| name)
-                    .collect();
+                let names = if identity.is_static {
+                    &app.config.static_tokens[&identity.sub].weirs
+                } else {
+                    &app.config.oidc.as_ref().ok_or(Status::UNAUTHORIZED)?.weirs
+                };
                 response["weirs"] = json!(names);
-                if let Some(name) = app.config.direct_weir() {
-                    response["weir"] = json!(name);
-                }
             }
             Ok(Json(response).into_response())
         }
@@ -61,7 +55,7 @@ pub async fn token(
     headers: HeaderMap,
     Json(request): Json<TokenRequest>,
 ) -> Http<Json<Value>> {
-    let access = digest(bearer(&headers)?);
+    let access = super::store::Credential::parse(bearer(&headers)?)?;
     let token = secret("access_");
     let hash = digest(&token);
     let server = app.clone();
@@ -191,7 +185,7 @@ pub async fn callback(
                 app.config.claims_ttl_seconds,
             )
             .await?;
-        if !app.config.oidc_weirs.values().any(|spec| spec.allows(&sub)) {
+        if oidc.weirs.is_empty() {
             return Err(Status::FORBIDDEN);
         }
         let subject = app.store.lock().await.user(sub);

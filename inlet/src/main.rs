@@ -39,28 +39,18 @@ use tokio::{
 
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct OidcWeir {
+struct Weir {
     weir: PathBuf,
     session_size: usize,
-    subjects: Option<BTreeSet<String>>,
-}
-
-impl OidcWeir {
-    fn allows(&self, sub: &str) -> bool {
-        self.subjects
-            .as_ref()
-            .is_none_or(|subjects| subjects.contains(sub))
-    }
+    configuration: Option<serde_cbor::Value>,
+    secrets: Option<serde_cbor::Value>,
 }
 
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StaticToken {
     token_sha256: String,
-    weir: PathBuf,
-    session_size: usize,
-    configuration: Option<serde_cbor::Value>,
-    secrets: Option<serde_cbor::Value>,
+    weirs: BTreeSet<String>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -70,15 +60,10 @@ struct Config {
     #[serde(default)]
     public_url: String,
     pasiv: PathBuf,
-    #[serde(default)]
-    weir: PathBuf,
-    #[serde(default)]
-    session_size: usize,
     oidc: Option<oauth::Config>,
+    weirs: BTreeMap<String, Weir>,
     #[serde(default)]
-    oidc_weirs: BTreeMap<String, OidcWeir>,
-    #[serde(default)]
-    static_tokens: Vec<StaticToken>,
+    static_tokens: BTreeMap<String, StaticToken>,
     database: PathBuf,
     key_file: PathBuf,
     #[serde(default)]
@@ -91,14 +76,10 @@ struct Config {
 }
 
 impl Config {
-    fn direct_weir(&self) -> Option<&'static str> {
-        (!self.weir.as_os_str().is_empty()).then_some("pasiv")
-    }
-
-    fn assigned(&self, sub: &str, name: &str) -> bool {
-        self.oidc_weirs
-            .get(name)
-            .is_some_and(|spec| spec.allows(sub))
+    fn oidc_allows(&self, name: &str) -> bool {
+        self.oidc
+            .as_ref()
+            .is_some_and(|oidc| oidc.weirs.contains(name))
     }
 }
 
@@ -132,25 +113,37 @@ fn bearer(headers: &HeaderMap) -> Http<&str> {
         .ok_or(Status::UNAUTHORIZED)
 }
 
-async fn load_static_roots(tokens: Vec<StaticToken>) -> Result<BTreeMap<[u8; 32], Arc<Instance>>> {
-    let mut static_roots = BTreeMap::new();
+async fn load_roots(config: &mut Config) -> Result<BTreeMap<String, Arc<Instance>>> {
+    for names in config
+        .oidc
+        .iter()
+        .map(|o| &o.weirs)
+        .chain(config.static_tokens.values().map(|token| &token.weirs))
+    {
+        for name in names {
+            ensure!(config.weirs.contains_key(name), "unknown weir {name:?}");
+        }
+    }
+    let mut roots = BTreeMap::new();
     let mut runtimes = BTreeMap::<_, Arc<policy::Runtime>>::new();
-    for token in tokens {
-        let hash: [u8; 32] = base64::engine::general_purpose::STANDARD
-            .decode(&token.token_sha256)?
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("expected a 32-byte token digest"))?;
-        ensure!(!static_roots.contains_key(&hash), "duplicate static token");
+    for (name, spec) in &mut config.weirs {
+        ensure!(
+            !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)),
+            "invalid weir name {name:?}"
+        );
         let env = Env {
             user: None,
-            configuration: token.configuration,
-            secrets: token.secrets,
+            configuration: spec.configuration.take(),
+            secrets: spec.secrets.take(),
         };
         ensure!(
             serde_cbor::to_vec(&env)?.len() <= inlet_weir::MAX_ENV,
             "static weir environment too large"
         );
-        let key = (token.weir, token.session_size);
+        let key = (spec.weir.clone(), spec.session_size);
         let runtime = match runtimes.entry(key) {
             std::collections::btree_map::Entry::Occupied(entry) => entry.get().clone(),
             std::collections::btree_map::Entry::Vacant(entry) => {
@@ -161,20 +154,22 @@ async fn load_static_roots(tokens: Vec<StaticToken>) -> Result<BTreeMap<[u8; 32]
                 runtime
             }
         };
-        static_roots.insert(hash, Instance::bind(runtime, BTreeMap::new(), env));
+        roots.insert(name.clone(), Instance::bind(runtime, BTreeMap::new(), env));
     }
-    Ok(static_roots)
+    Ok(roots)
 }
 
 impl Server {
     async fn open(mut config: Config) -> Result<App> {
         ensure!(config.max_instances > 0);
         let client = client()?;
-        let mut roots = BTreeMap::new();
+        ensure!(
+            config.access_ttl_seconds > 0,
+            "access_ttl_seconds must be positive"
+        );
         let provider = if let Some(oidc) = &config.oidc {
             ensure!(
                 config.claims_ttl_seconds > 0
-                    && config.access_ttl_seconds > 0
                     && config.refresh_ttl_seconds > config.access_ttl_seconds
             );
             let public_url = oauth::validate_url(&config.public_url)?;
@@ -182,49 +177,13 @@ impl Server {
                 public_url.origin().ascii_serialization() == config.public_url,
                 "public_url must be an origin without a trailing slash"
             );
-            if config.oidc_weirs.is_empty() {
-                ensure!(!config.weir.as_os_str().is_empty(), "missing OIDC weir");
-                config.oidc_weirs.insert(
-                    "pasiv".into(),
-                    OidcWeir {
-                        weir: config.weir.clone(),
-                        session_size: config.session_size,
-                        subjects: None,
-                    },
-                );
-            } else {
-                ensure!(
-                    config.weir.as_os_str().is_empty() && config.session_size == 0,
-                    "use either oidc_weirs or a single weir"
-                );
-            }
-            for (name, spec) in &config.oidc_weirs {
-                ensure!(
-                    !name.is_empty()
-                        && name
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)),
-                    "invalid OIDC weir name {name:?}"
-                );
-                let wasm =
-                    fs::read(&spec.weir).with_context(|| format!("reading OIDC weir {name}"))?;
-                let root = Instance::new(
-                    policy::compile(&wasm)?,
-                    BTreeMap::new(),
-                    Env::default(),
-                    spec.session_size,
-                )
-                .await?;
-                roots.insert(name.clone(), root);
-            }
             Some(oidc.discover(&client).await?)
         } else {
-            ensure!(config.oidc_weirs.is_empty(), "oidc_weirs requires oidc");
             None
         };
+        let roots = load_roots(&mut config).await?;
         let mut store = Store::open(&config)?;
-        let static_roots = load_static_roots(std::mem::take(&mut config.static_tokens)).await?;
-        store.restore(roots, static_roots, &config).await?;
+        store.restore(roots, &config).await?;
         let app = Arc::new(Self {
             #[cfg(test)]
             spike: None,
@@ -334,14 +293,10 @@ impl Server {
 
     async fn authenticate(self: &App, token: &str) -> Http<Access> {
         let hash = digest(token);
-        let access = if token.starts_with(PREFIX) || token.starts_with("static_") {
-            self.store
-                .lock()
-                .await
-                .lookup(hash, token.starts_with("static_"))?
+        let access = if token.starts_with(PREFIX) {
+            self.store.lock().await.lookup(hash)?
         } else if token.starts_with("access_") {
-            let direct = self.config.direct_weir();
-            self.database(move |store| store.session(hash, direct))
+            self.database(move |store| store.session(hash))
                 .await?
                 .ok_or(Status::UNAUTHORIZED)?
         } else {
@@ -536,19 +491,17 @@ async fn stream(State(app): State<App>, mut req: Request) -> Http<Response> {
 }
 
 fn router(app: App) -> Router {
-    let mut routes = Router::new();
+    let mut routes = Router::new()
+        .route("/session", get(login::identity))
+        .route("/session/token", post(login::token));
     if app.provider.is_some() {
         routes = routes
-            .route(
-                "/session",
-                post(login::begin).get(login::identity).delete(logout),
-            )
+            .route("/session", post(login::begin).delete(logout))
             .route(
                 "/login",
                 get(login::authorize).head(|| async { Status::METHOD_NOT_ALLOWED }),
             )
             .route("/callback", get(login::callback))
-            .route("/session/token", post(login::token))
             .route("/refresh", post(refresh));
     }
     routes

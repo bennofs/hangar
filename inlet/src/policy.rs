@@ -169,6 +169,7 @@ impl Runtime {
 }
 
 impl Instance {
+    #[cfg(test)]
     pub async fn new(
         module: Module,
         upstreams: BTreeMap<String, Arc<Self>>,
@@ -200,7 +201,11 @@ impl Instance {
 
     // A snapshot contains no identity or session data. All roots can
     // share the configured sandbox while passing separate environments.
-    pub fn bind_root(&self, env: Env) -> Arc<Self> {
+    pub fn bind_root(&self, user: Arc<User>) -> Arc<Self> {
+        let env = Env {
+            user: Some(user),
+            ..self.env.clone()
+        };
         assert!(self.upstreams.is_empty());
         Arc::new(Self {
             runtime: self.runtime.clone(),

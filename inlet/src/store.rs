@@ -2,6 +2,7 @@
 //! credentials. Provider credentials are encrypted per subject, weir secrets per grant.
 use super::{Config, Env, Http, Instance, Status, digest, oauth, policy};
 use anyhow::{Context, Result, ensure};
+use base64::Engine;
 use ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::{
@@ -14,6 +15,23 @@ use tokio::sync::watch;
 
 type Hash = [u8; 32];
 
+pub enum Credential {
+    Static(Hash),
+    Access(Hash),
+}
+
+impl Credential {
+    pub fn parse(token: &str) -> Http<Self> {
+        if token.starts_with("static_") {
+            Ok(Self::Static(digest(token)))
+        } else if token.starts_with("access_") {
+            Ok(Self::Access(digest(token)))
+        } else {
+            Err(Status::UNAUTHORIZED)
+        }
+    }
+}
+
 // The leading byte cannot occur in a UTF-8 subject used for provider credentials.
 fn weir_aad(id: i64) -> [u8; 9] {
     let mut aad = [0xff; 9];
@@ -25,7 +43,7 @@ fn weir_aad(id: i64) -> [u8; 9] {
 enum Parent {
     Subject(String, String),
     Grant(i64),
-    Static(Hash),
+    Static(Hash, String),
 }
 
 struct Entry {
@@ -36,6 +54,8 @@ struct Entry {
 
 pub struct Store {
     roots: BTreeMap<String, Arc<Instance>>,
+    static_names: HashMap<Hash, String>,
+    static_lifetime: watch::Sender<()>,
     users: HashMap<String, Arc<policy::User>>,
     db: Connection,
     key: LessSafeKey,
@@ -50,6 +70,7 @@ pub struct Store {
 #[derive(Debug, PartialEq)]
 pub struct Identity {
     pub sub: String,
+    pub is_static: bool,
     pub weir: Option<String>,
 }
 
@@ -108,13 +129,18 @@ impl Store {
             tx.execute_batch("ALTER TABLE upstreams RENAME TO old_upstreams")?;
         }
         tx.execute_batch(include_str!("schema.sql"))?;
-        if !tx.column_exists(None, "upstreams", "oidc_weir")? {
-            tx.execute_batch("ALTER TABLE upstreams ADD COLUMN oidc_weir TEXT DEFAULT 'pasiv';")?;
+        if tx.column_exists(None, "upstreams", "oidc_weir")? {
+            tx.execute_batch("ALTER TABLE upstreams RENAME COLUMN oidc_weir TO root_weir;")?;
+        } else if !tx.column_exists(None, "upstreams", "root_weir")? {
+            tx.execute_batch(
+                "ALTER TABLE upstreams ADD COLUMN root_weir TEXT;
+                              UPDATE upstreams SET root_weir='pasiv' WHERE subject IS NOT NULL;",
+            )?;
         }
         if migrate {
             tx.execute_batch(
-                "INSERT INTO upstreams(child,name,parent,subject)
-                SELECT child,name,parent,subject FROM old_upstreams;
+                "INSERT INTO upstreams(child,name,parent,subject,root_weir)
+                SELECT child,name,parent,subject,'pasiv' FROM old_upstreams;
                 DROP TABLE old_upstreams;",
             )?;
         }
@@ -128,7 +154,21 @@ impl Store {
             .transpose()?
             .as_deref()
             .map(digest);
+        let mut static_names = HashMap::new();
+        for (name, token) in &config.static_tokens {
+            ensure!(!name.trim().is_empty(), "empty static token name");
+            let hash: Hash = base64::engine::general_purpose::STANDARD
+                .decode(&token.token_sha256)?
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("expected a 32-byte token digest"))?;
+            ensure!(
+                static_names.insert(hash, name.clone()).is_none(),
+                "duplicate static token"
+            );
+        }
         let mut store = Self {
+            static_names,
+            static_lifetime: watch::channel(()).0,
             db,
             identity_scope,
             roots: BTreeMap::new(),
@@ -276,28 +316,50 @@ impl Store {
             .optional()?)
     }
 
-    pub fn mint(&self, access: Hash, weir: &str, hash: Hash, config: &Config) -> Result<Http<u64>> {
+    pub fn mint(
+        &self,
+        credential: Credential,
+        weir: &str,
+        hash: Hash,
+        config: &Config,
+    ) -> Result<Http<u64>> {
         let now = oauth::now();
+        let access = match credential {
+            Credential::Access(hash) => hash,
+            Credential::Static(access) => {
+                let Some(name) = self.static_names.get(&access) else {
+                    return Ok(Err(Status::UNAUTHORIZED));
+                };
+                if !config.static_tokens[name].weirs.contains(weir) {
+                    return Ok(Err(Status::FORBIDDEN));
+                }
+                let ttl = u64::from(config.access_ttl_seconds);
+                self.db
+                    .execute("DELETE FROM static_scopes WHERE expires<=?", [now])?;
+                self.db.execute(
+                    "INSERT INTO static_scopes(hash,static_hash,weir,expires) VALUES (?,?,?,?)",
+                    params![hash, access, weir, now + ttl],
+                )?;
+                return Ok(Ok(ttl));
+            }
+        };
+        if self.identity_scope.is_none() {
+            return Ok(Err(Status::UNAUTHORIZED));
+        }
         // Only the login credential appears in sessions. Scoped tokens cannot mint.
         let row = self
             .db
             .query_row(
-                "SELECT id,sub,access_exp FROM sessions
+                "SELECT id,access_exp FROM sessions
              WHERE access_hash=? AND sub IS NOT NULL AND access_exp>?",
                 params![access, now],
-                |r| {
-                    Ok((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, u64>(2)?,
-                    ))
-                },
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, u64>(1)?)),
             )
             .optional()?;
-        let Some((id, sub, exp)) = row else {
+        let Some((id, exp)) = row else {
             return Ok(Err(Status::UNAUTHORIZED));
         };
-        if !config.assigned(&sub, weir) {
+        if !config.oidc_allows(weir) {
             return Ok(Err(Status::FORBIDDEN));
         }
         self.db.execute(
@@ -307,7 +369,40 @@ impl Store {
         Ok(Ok(exp - now))
     }
 
-    pub fn identity(&self, access: Hash) -> Result<Option<Option<Identity>>> {
+    fn static_scope(&self, hash: Hash) -> Result<Option<(Hash, String, u64)>> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT static_hash,weir,expires FROM static_scopes WHERE hash=? AND expires>?",
+                params![hash, oauth::now()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?)
+    }
+
+    pub fn identity(&self, credential: Credential) -> Result<Option<Option<Identity>>> {
+        let access = match credential {
+            Credential::Access(hash) => hash,
+            Credential::Static(hash) => {
+                return Ok(self.static_names.get(&hash).map(|name| {
+                    Some(Identity {
+                        sub: name.clone(),
+                        is_static: true,
+                        weir: None,
+                    })
+                }));
+            }
+        };
+        if let Some((hash, weir, _)) = self.static_scope(access)? {
+            return Ok(Some(Some(Identity {
+                sub: self.static_names[&hash].clone(),
+                is_static: true,
+                weir: Some(weir),
+            })));
+        }
+        if self.identity_scope.is_none() {
+            return Ok(None);
+        }
         Ok(self
             .db
             .query_row(
@@ -316,7 +411,11 @@ impl Store {
                 |r| {
                     let sub: Option<String> = r.get(0)?;
                     let weir = r.get(1)?;
-                    Ok(sub.map(|sub| Identity { sub, weir }))
+                    Ok(sub.map(|sub| Identity {
+                        sub,
+                        is_static: false,
+                        weir,
+                    }))
                 },
             )
             .optional()?)
@@ -349,14 +448,26 @@ impl Store {
         Ok(true)
     }
 
-    pub fn session(&mut self, hash: Hash, direct: Option<&str>) -> Result<Option<Access>> {
+    pub fn session(&mut self, hash: Hash) -> Result<Option<Access>> {
+        if let Some((key, weir, exp)) = self.static_scope(hash)? {
+            return Ok(Some(Access {
+                instance: self.roots[&weir].clone(),
+                lifetime: Lifetime {
+                    parent: Parent::Static(key, weir),
+                    expires: Some(exp),
+                    revoked: self.static_lifetime.subscribe(),
+                },
+            }));
+        }
+        if self.identity_scope.is_none() {
+            return Ok(None);
+        }
         let row = self
             .db
             .query_row(
-                "SELECT id,sub,access_exp,coalesce(weir,?3) FROM session_access
-                 WHERE sub IS NOT NULL AND access_hash=?1 AND access_exp>?2
-                 AND (weir IS NOT NULL OR ?3 IS NOT NULL)",
-                params![hash, oauth::now(), direct],
+                "SELECT id,sub,access_exp,weir FROM scoped_tokens JOIN sessions ON session=id
+                 WHERE sub IS NOT NULL AND hash=? AND access_exp>?",
+                params![hash, oauth::now()],
                 |r| {
                     Ok((
                         r.get::<_, i64>(0)?,
@@ -379,10 +490,7 @@ impl Store {
             .or_insert_with(|| watch::channel(()).0)
             .subscribe();
         Ok(Some(Access {
-            instance: root.bind_root(Env {
-                user: Some(self.users[&sub].clone()),
-                ..Env::default()
-            }),
+            instance: root.bind_root(self.users[&sub].clone()),
             lifetime: Lifetime {
                 parent: Parent::Subject(sub, weir),
                 expires: Some(exp),
@@ -465,28 +573,43 @@ impl Store {
     pub async fn restore(
         &mut self,
         roots: BTreeMap<String, Arc<Instance>>,
-        static_roots: BTreeMap<Hash, Arc<Instance>>,
         config: &Config,
     ) -> Result<()> {
         self.roots = roots;
-        if config.oidc.is_some() {
-            // A login follows current assignments. Only scoped tokens pin a name.
-            let tx = self.db.transaction()?;
-            let tokens = tx
-                .prepare("SELECT hash,sub,weir FROM scoped_tokens JOIN sessions ON session=id")?
-                .query_map([], |row| {
-                    let sub: String = row.get(1)?;
-                    let name: String = row.get(2)?;
-                    Ok((row.get::<_, Hash>(0)?, config.assigned(&sub, &name)))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            for (hash, assigned) in tokens {
-                if !assigned {
-                    tx.execute("DELETE FROM scoped_tokens WHERE hash=?", [hash])?;
-                }
+        let static_allowed = |hash: &Hash, weir: &str| {
+            self.static_names
+                .get(hash)
+                .is_some_and(|name| config.static_tokens[name].weirs.contains(weir))
+        };
+        // Revoke removed assignments permanently, even if later restored.
+        let tx = self.db.transaction()?;
+        tx.execute("DELETE FROM static_scopes WHERE expires<=?", [oauth::now()])?;
+        let scopes = tx
+            .prepare(
+                "SELECT hash,static_hash,weir FROM static_scopes
+             UNION ALL SELECT hash,NULL,weir FROM scoped_tokens",
+            )?
+            .query_map([], |row| {
+                let key: Option<Hash> = row.get(1)?;
+                let name = row.get_ref(2)?.as_str()?;
+                let allowed = match &key {
+                    Some(hash) => static_allowed(hash, name),
+                    None => config.oidc_allows(name),
+                };
+                Ok((row.get::<_, Hash>(0)?, key.is_some(), allowed))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (hash, is_static, allowed) in scopes {
+            if !allowed {
+                let sql = if is_static {
+                    "DELETE FROM static_scopes WHERE hash=?"
+                } else {
+                    "DELETE FROM scoped_tokens WHERE hash=?"
+                };
+                tx.execute(sql, [hash])?;
             }
-            tx.commit()?;
         }
+        tx.commit()?;
         ensure!(
             self.count()? <= config.max_instances,
             "stored weirs exceed max_instances"
@@ -512,7 +635,7 @@ impl Store {
                       LEFT JOIN weir_secrets ON weir=id ORDER BY id",
         )?;
         let mut upstreams = self.db.prepare(
-            "SELECT name,parent,subject,static_hash,oidc_weir FROM upstreams WHERE child=?",
+            "SELECT name,parent,subject,static_hash,root_weir FROM upstreams WHERE child=?",
         )?;
         let mut rows = query.query([])?;
         'grants: while let Some(row) = rows.next()? {
@@ -523,16 +646,15 @@ impl Store {
                 let parent = if let Some(parent) = edge.get::<_, Option<i64>>(1)? {
                     instances.get(&parent).context("missing upstream")?.clone()
                 } else if let Some(hash) = edge.get::<_, Option<Hash>>(3)? {
-                    static_roots.get(&hash).cloned()
+                    edge.get::<_, Option<String>>(4)?
+                        .filter(|name| static_allowed(&hash, name))
+                        .map(|name| self.roots[&name].clone())
                 } else {
                     let sub: String = edge.get(2)?;
                     let name: String = edge.get(4)?;
-                    if config.assigned(&sub, &name) {
+                    if config.oidc_allows(&name) {
                         let subject = self.users.get(&sub).context("unknown subject")?;
-                        Some(self.roots[&name].bind_root(Env {
-                            user: Some(subject.clone()),
-                            ..Env::default()
-                        }))
+                        Some(self.roots[&name].bind_root(subject.clone()))
                     } else {
                         None
                     }
@@ -570,20 +692,6 @@ impl Store {
                 );
             }
         }
-        for (hash, instance) in static_roots {
-            ensure!(
-                !self.active.contains_key(&hash),
-                "static token conflicts with a stored grant"
-            );
-            self.active.insert(
-                hash,
-                Entry {
-                    parent: Parent::Static(hash),
-                    instance,
-                    cancel: watch::channel(()).0,
-                },
-            );
-        }
         Ok(())
     }
 
@@ -594,11 +702,8 @@ impl Store {
             as usize)
     }
 
-    pub fn lookup(&self, hash: Hash, is_static: bool) -> Http<Access> {
+    pub fn lookup(&self, hash: Hash) -> Http<Access> {
         let entry = self.active.get(&hash).ok_or(Status::UNAUTHORIZED)?;
-        if matches!(entry.parent, Parent::Static(_)) != is_static {
-            return Err(Status::UNAUTHORIZED);
-        }
         Ok(Access {
             instance: entry.instance.clone(),
             lifetime: Lifetime {
@@ -667,10 +772,10 @@ impl Store {
             let (upstream, subject, static_hash, weir) = match &parent.lifetime.parent {
                 Parent::Subject(sub, weir) => (None, Some(sub), None, Some(weir)),
                 Parent::Grant(id) => (Some(id), None, None, None),
-                Parent::Static(hash) => (None, None, Some(hash), None),
+                Parent::Static(hash, weir) => (None, None, Some(hash), Some(weir)),
             };
             tx.execute(
-                "INSERT INTO upstreams(child,name,parent,subject,static_hash,oidc_weir) VALUES (?,?,?,?,?,?)",
+                "INSERT INTO upstreams(child,name,parent,subject,static_hash,root_weir) VALUES (?,?,?,?,?,?)",
                 params![id, name, upstream, subject, static_hash, weir],
             )?;
         }

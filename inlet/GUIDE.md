@@ -40,8 +40,12 @@ Inlet authenticates with HTTP Basic at the token endpoint.
   "listen": "127.0.0.1:8080",
   "public_url": "https://inlet.example",
   "pasiv": "/run/pasiv.sock",
-  "weir": "target/wasm32-unknown-unknown/release/examples/namespace.wasm",
-  "session_size": 1048576,
+  "weirs": {
+    "pasiv": {
+      "weir": "target/wasm32-unknown-unknown/release/examples/namespace.wasm",
+      "session_size": 1048576
+    }
+  },
   "database": "/var/lib/inlet/grants.sqlite",
   "key_file": "/etc/inlet/identity.key",
   "claims_ttl_seconds": 60,
@@ -49,6 +53,7 @@ Inlet authenticates with HTTP Basic at the token endpoint.
   "refresh_ttl_seconds": 2592000,
   "max_instances": 16,
   "oidc": {
+    "weirs": ["pasiv"],
     "issuer": "https://id.example",
     "client_id": "inlet",
     "client_secret": "replace-me",
@@ -109,58 +114,44 @@ to 16 MiB. Only Hyperlight loads the compiled code.
 The service needs Linux with `memfd_create`, `close_range` and seccomp
 filter support. Compilation fails if the sandbox cannot be installed.
 
-## Assign OIDC weirs
+## Deploy named weirs
 
-For a single weir available to everyone, keep the configuration above.
-To allow several weirs per login, replace the top-level `weir` and `session_size` fields
-with an `oidc_weirs` object. For example, Alice can use both weirs,
-Bob gets only `pasiv`, and everyone else is denied.
+Define each deployment once in the top-level `weirs` object. Names may
+contain ASCII letters, digits, dots, underscores and hyphens. List the
+names available to all signed-in users in `oidc.weirs`. Each static token
+has its own `weirs` list. Lists may overlap. An empty list grants nothing,
+and an unknown name prevents startup. The Pasiv CLI automatically requests
+a scoped token for the weir named `pasiv`.
 
-```json
-{
-  "oidc_weirs": {
-    "pasiv": {
-      "weir": "target/wasm32-unknown-unknown/release/examples/namespace.wasm",
-      "session_size": 1048576,
-      "subjects": ["alice", "bob"]
-    },
-    "operations": {
-      "weir": "/etc/inlet/operations.wasm",
-      "session_size": 65536,
-      "subjects": ["alice"]
-    }
-  }
-}
-```
+For example, add the `counts` deployment below to the first configuration
+and set `oidc.weirs` to `["counts", "pasiv"]` to give all signed-in users
+both deployments. The `monitor` token below can only request `counts`.
 
-Use exact, case-sensitive provider `sub` values. Omitting `subjects` grants
-that weir to **every signed-in user**. An empty list grants it to nobody.
-Weir names can contain ASCII letters, digits, dots, underscores and hyphens.
-The Pasiv CLI automatically requests a token for the weir named `pasiv`.
-The original single-weir configuration uses this name too.
+When upgrading, move the old top-level `weir` and `session_size` into
+`weirs.pasiv` and set `oidc.weirs` to `["pasiv"]`. For an old `oidc_weirs`
+map, include only deployments that every signed-in user may access.
+Subject-specific lists are no longer supported.
 
-Restart Inlet to apply changes. A saved login can list and use newly assigned
-weirs immediately, even when replacing the single weir with different names.
-Keep names stable for scoped tokens and delegations. Removing an assignment
-revokes its scoped tokens and disables dependent grants. Restoring it
-reconnects unrevoked grants. Replacing the Wasm under an existing name
-changes the policy for its existing tokens.
+Restart Inlet to apply changes. A saved login can request newly assigned
+weirs immediately. Removing a name from a list revokes the corresponding
+scoped tokens and disables dependent grants. Restoring access reconnects
+unrevoked grants. Replacing the Wasm under an existing name changes the
+policy for its existing tokens.
 
 ## Static tokens
 
-Add a `static_tokens` array to the login configuration above, or use the
-following configuration on its own. Both modes use the database and key
-for persistent delegations. Without `oidc`, Inlet disables login, session
-and refresh routes.
+Use `static_tokens` alongside OIDC or on its own. Without `oidc`, Inlet
+still serves `GET /session` and `POST /session/token`. Browser login,
+refresh and logout are unavailable.
 
 Generate a separate bearer token for each entry in a private shell. Give
-the client the full `INLET_TOKEN` value. Put only the command's output
+the client the full `LOGIN_ACCESS` value. Put only the command's output
 in `token_sha256` (standard Base64 of the SHA-256 digest, including the
 `static_` prefix in the input and no newline).
 
 ```sh
-export INLET_TOKEN="static_$(openssl rand -hex 32)"
-printf '%s' "$INLET_TOKEN" | openssl dgst -sha256 -binary | openssl base64 -A
+export LOGIN_ACCESS="static_$(openssl rand -hex 32)"
+printf '%s' "$LOGIN_ACCESS" | openssl dgst -sha256 -binary | openssl base64 -A
 ```
 
 ```json
@@ -170,32 +161,34 @@ printf '%s' "$INLET_TOKEN" | openssl dgst -sha256 -binary | openssl base64 -A
   "database": "/var/lib/inlet/grants.sqlite",
   "key_file": "/etc/inlet/identity.key",
   "max_instances": 16,
-  "static_tokens": [
-    {
-      "token_sha256": "REPLACE_WITH_BASE64_DIGEST",
+  "access_ttl_seconds": 300,
+  "weirs": {
+    "counts": {
       "weir": "target/wasm32-unknown-unknown/release/examples/count.wasm",
       "session_size": 65536,
       "configuration": "production"
     }
-  ]
+  },
+  "static_tokens": {
+    "monitor": {
+      "token_sha256": "REPLACE_WITH_BASE64_DIGEST",
+      "weirs": ["counts"]
+    }
+  }
 }
 ```
 
-Each entry is a root weir with direct access to the Pasiv socket and no
-OIDC user. The example grants only the VM count in `production`. The proxy
-example would grant unrestricted socket access. Optional `configuration`
-and `secrets` accept JSON values and default to null. Both are plaintext
-in the private deployment file. Entries sharing a weir path and session
-size share a runtime and receive separate environments.
+The example grants only the VM count in `production`. The session reports
+`{"sub":"monitor","weirs":["counts"]}`. The static token name identifies
+the client in session responses. The weir receives no OIDC user.
 
-Static tokens can call, stream and delegate. They have no expiry. Edit the
-file and restart Inlet to change or remove them. Removing a token disables
-every grant that depends on it, even indirectly or through just one of
-several upstreams. Inlet keeps these grants in SQLite and counts them
-toward `max_instances`. Restoring the same token digest reconnects unrevoked
-grants to the currently configured weir. A new token digest starts a
-separate chain. Use `DELETE /weirs` to revoke individual delegated tokens,
-including while their static upstream is absent.
+Static credentials have no expiry. Exchange one for a scoped token using
+the commands below. Request a new token
+after `access_ttl_seconds`. Removing the credential or changing its digest
+invalidates its scoped tokens and disables dependent grants on restart.
+Restoring the same digest and assignment reconnects unrevoked grants.
+Disabled grants count toward `max_instances` and can still be revoked
+with `DELETE /weirs`. Old static grants without a weir name must be reissued.
 
 ## Authenticate and renew
 
@@ -227,9 +220,9 @@ and the CLI keeps the original token pair.
 | Request | Input | Result |
 | --- | --- | --- |
 | `POST /session` | Empty | Pending Inlet token pair and login URL |
-| `GET /session` | Login access token as Bearer | 202 while pending, then 200 with `{"sub":"alice","weirs":["operations","pasiv"]}` |
-| `POST /session/token` | Login access token as Bearer and JSON `{"weir":"operations"}` | 200 with `{"access_token":"access_…","expires_in":240}`, or 403 for an unavailable name |
-| `GET /session` | Scoped access token as Bearer | 200 with `{"sub":"alice","weir":"operations"}` |
+| `GET /session` | Login access token or static credential as Bearer | 202 while pending, then 200 with `{"sub":"alice","weirs":["counts","pasiv"]}` |
+| `POST /session/token` | Login access token or static credential as Bearer and JSON `{"weir":"counts"}` | 200 with `{"access_token":"access_…","expires_in":240}`, or 403 for an unavailable name |
+| `GET /session` | Scoped access token as Bearer | 200 with `{"sub":"alice","weir":"counts"}` |
 | `POST /refresh` | Current Inlet refresh token as Bearer | Replacement pair |
 | `DELETE /session` | Current login access or refresh token as Bearer | 204, invalidates the pair or cancels login |
 | `DELETE /weirs` | Delegated token as Bearer | 204, revokes that token |
@@ -240,24 +233,23 @@ it expires. Pending sessions are discarded on restart. If the callback
 fails, start a new session. For an expired login access token, use the
 refresh token to renew the pair.
 
-Use the saved login access token to list assignments and request a separate
-token for each weir. For example, with `INLET_URL` and `LOGIN_ACCESS` set
-in a private shell, Alice can request an operations token.
+Use a login access token or static credential to list assignments and
+request a separate token for each weir. In a private shell, set `INLET_URL`
+and `LOGIN_ACCESS` to request a token for the `counts` deployment.
 
 ```sh
 curl -fsS -H "Authorization: Bearer $LOGIN_ACCESS" "$INLET_URL/session"
 INLET_TOKEN=$(curl -fsS -H "Authorization: Bearer $LOGIN_ACCESS" \
-  -H 'Content-Type: application/json' -d '{"weir":"operations"}' \
+  -H 'Content-Type: application/json' -d '{"weir":"counts"}' \
   "$INLET_URL/session/token" | jq -er .access_token)
 export INLET_TOKEN
 ```
 
 Use the scoped token for `/call`, `/stream` and delegation. It cannot
-issue session tokens or refresh the login. It expires with the login access
-token and is invalidated on rotation or logout. Request fresh scoped tokens
-after rotation. Only the original single-weir configuration also accepts
-the login access token directly for operations and includes `"weir":"pasiv"`
-alongside `weirs` in the login response to `GET /session`.
+issue session tokens or refresh a login. Both login and static credentials
+require this exchange, even with a single deployment. OIDC scoped tokens
+expire with the login access token and are invalidated on rotation or logout.
+Request fresh scoped tokens after rotation.
 
 Serialize client refreshes and replace both tokens together. Each rotation
 starts a new refresh lifetime and invalidates the previous access token,
@@ -272,7 +264,7 @@ proxy example as a root grants full socket access.
 
 ## Use a token
 
-Set `INLET_TOKEN` to an Inlet access, static or delegated token in a private shell.
+Set `INLET_TOKEN` to a scoped access token or delegated token in a private shell.
 
 ```sh
 export INLET_URL=https://inlet.example
@@ -387,7 +379,8 @@ Read `session.env().configuration` and `session.env().secrets` as
 configuration. A weir that needs a private value can register with, for
 example, `secrets={"api_key": os.environ["API_KEY"]}` in the Python call
 above. Only give secrets to trusted weir code, which can read and forward
-them. The OIDC root receives `Value::Null` for both fields. Delegations never
+them. Named deployments read both fields from the private JSON file as plaintext.
+Omitted values default to `Value::Null`. Delegations never
 inherit either value from their upstreams.
 
 The environment contains a user only when all roots have the same

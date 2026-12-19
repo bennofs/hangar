@@ -9,7 +9,7 @@ mod upstream;
 mod wire;
 
 use super::{Replies, Requests, Response};
-use crate::{Config, Server, StaticToken, digest, router};
+use crate::{Config, Server, digest, router};
 use anyhow::{Context, Result, ensure};
 use base64::Engine;
 use inlet_weir::{Action, Event, RequestId, from_slice, to_vec};
@@ -121,24 +121,26 @@ async fn probe(file: &str, backend: Backend) -> Result<()> {
     let key = dir.path().join("key");
     fs::write(&key, rand::random::<[u8; 32]>())?;
     fs::set_permissions(&key, fs::Permissions::from_mode(0o600))?;
-    let mut config: Config = serde_json::from_value(serde_json::json!({
+    let config: Config = serde_json::from_value(serde_json::json!({
         "listen":"127.0.0.1:0","pasiv":dir.path().join("unused"),"key_file":key,
-        "database":dir.path().join("grants.sqlite"),"max_instances":8
+        "database":dir.path().join("grants.sqlite"),"max_instances":8,
+        "access_ttl_seconds":300,
+        "weirs":{"probe":{
+            "weir": format!("spikes/http/target/wasm32-unknown-unknown/release/{file}.wasm"),
+            "session_size":32768
+        }},
+        "static_tokens":{"probe":{
+            "token_sha256":base64::engine::general_purpose::STANDARD.encode(digest("static_probe")),
+            "weirs":["probe"]
+        }}
     }))?;
-    let token = "static_probe";
-    config.static_tokens.push(StaticToken {
-        token_sha256: base64::engine::general_purpose::STANDARD.encode(digest(token)),
-        weir: format!("spikes/http/target/wasm32-unknown-unknown/release/{file}.wasm").into(),
-        session_size: 32768,
-        configuration: None,
-        secrets: None,
-    });
     memory("before load")?;
     let start = Instant::now();
     let mut app = Server::open(config).await?;
     let tls = matches!(backend, Backend::Tls(_));
     Arc::get_mut(&mut app).unwrap().spike = Some(backend);
-    let instance = app.authenticate(token).await.unwrap().instance;
+    let token = crate::tests::scoped(&app, "static_probe", "probe").await?;
+    let instance = app.authenticate(&token).await.unwrap().instance;
     eprintln!("loaded {file} in {:?}", start.elapsed());
     memory("loaded")?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -152,7 +154,7 @@ async fn probe(file: &str, backend: Backend) -> Result<()> {
         for _ in 0..count {
             let request = client
                 .post(&url)
-                .bearer_auth(token)
+                .bearer_auth(&token)
                 .body(to_vec(&"https://example.com/")?);
             tasks.spawn(async move {
                 let bytes = request.send().await?.error_for_status()?.bytes().await?;

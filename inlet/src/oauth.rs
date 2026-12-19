@@ -14,6 +14,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub issuer: String,
+    pub weirs: std::collections::BTreeSet<String>,
     pub client_id: String,
     client_secret: Option<String>,
     scopes: Vec<String>,
