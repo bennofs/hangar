@@ -71,6 +71,8 @@ const MAX_CONFIGURATION: usize = 256 << 10;
 const PREFIX: &str = "inlet_";
 
 struct Server {
+    #[cfg(test)]
+    spike: Option<transport::kvm::Backend>,
     config: Config,
     root: Option<Arc<Instance>>,
     store: Arc<Mutex<Store>>,
@@ -163,6 +165,8 @@ impl Server {
             .restore(root.as_ref(), static_roots, config.max_instances)
             .await?;
         let app = Arc::new(Self {
+            #[cfg(test)]
+            spike: None,
             config,
             root,
             store: Arc::new(Mutex::new(store)),

@@ -21,6 +21,10 @@ use tokio::{
     time::timeout,
 };
 
+#[cfg(test)]
+#[path = "../spikes/http/kvm.rs"]
+pub(crate) mod kvm;
+
 fn check(bytes: &[u8]) -> Result<()> {
     ensure!(bytes.len() <= LIMIT);
     serde_cbor::from_slice::<IgnoredAny>(bytes)?;
@@ -121,6 +125,12 @@ impl Operation {
         self.remaining
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
             .map_err(|_| anyhow::anyhow!("operation budget exceeded"))?;
+        #[cfg(test)]
+        if node.upstreams.is_empty()
+            && let Some(backend) = &self.app.spike
+        {
+            return backend.open(upstream, id, tx, children);
+        }
         // Registration requires at least one parent. Only configured
         // root weirs can reach the Pasiv socket.
         let parent = if node.upstreams.is_empty() {

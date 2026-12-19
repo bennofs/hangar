@@ -36,3 +36,6 @@ debug = 0
 
 [dev-dependencies]
 tempfile = "3"
+http = "1"
+tokio-rustls = {version="0.26",default-features=false,features=["ring","tls12"]}
+webpki-roots = "1"

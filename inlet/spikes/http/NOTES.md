@@ -173,3 +173,61 @@ body using a 64 KiB session, consuming two fragments for the headers, eight
 12 polls and 1,536 KiB of session copies. The copy calculation counts input
 and output images, excluding event and action data. Fragmentation, session
 size and whether the guest retains the body all affect this tradeoff.
+
+## Inlet on KVM
+
+The ignored tests in `kvm.rs` run each guest as a static root using the real
+Inlet compiler worker, Hyperlight sandbox, snapshot restore, authentication,
+HTTP router and operation dispatcher. A test-only binding supplies the selected
+root upstream. No production token gains network access. The TLS binding
+forwards each read of up to 8192 bytes as one event.
+
+From the Inlet directory, with normal Inlet build prerequisites, public HTTPS
+access and permission to open /dev/kvm, run each test in a separate process.
+
+```sh
+(cd spikes/http && cargo build --locked --target-dir target --release --lib --example connect --target wasm32-unknown-unknown)
+cargo test --locked -- --ignored --exact transport::kvm::guest_http --nocapture
+cargo test --locked -- --ignored --exact transport::kvm::host_http --nocapture
+```
+
+On this x86-64 machine the tests ran as the regular user with group kvm.
+The Wasm guests used the release profile. The native Inlet test executable
+used Cargo's unoptimized test profile. These timings describe this setup.
+They cannot predict release throughput.
+
+### Live HTTPS
+
+Each test sent one authenticated POST to /call, then eight concurrent POSTs
+sharing the same runtime. All 18 returned the expected CBOR summary of status
+200 and 577 bytes from example.com. Both guests used 32 KiB sessions.
+
+| HTTP implementation | Load | Single wall | Eight wall | Eight CPU | RSS after eight | Peak RSS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Host reqwest | 4.80 s | 50.9 ms | 308 ms | 81 ms | 90.6 MiB | 120.8 MiB |
+| Guest Hyper | 5.38 s | 47.6 ms | 322 ms | 91 ms | 90.8 MiB | 120.8 MiB |
+
+Load includes Server::open, compilation and sandbox initialization. Peak RSS
+occurred during startup. Memory and CPU refer to the whole test process,
+including the loopback client. One sample per batch, with connection reuse
+possible for reqwest. Different sessions can wait for network I/O concurrently
+but calls into one runtime share its sandbox mutex.
+
+### Replay without network I/O
+
+Each test then drives the loaded instance through Connection::invoke on a
+fresh session seven times per case. Medians include snapshot restore, session
+and event transfers, guest execution and action decoding. They exclude the
+HTTP router, authentication and outbound I/O.
+
+| Body | HTTP implementation | Session | Polls | Wall | Process CPU |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 577 B | Host reqwest | 32 KiB | 2 | 36.1 ms | 7.93 ms |
+| 577 B | Guest Hyper | 32 KiB | 2 | 35.9 ms | 7.85 ms |
+| 64 KiB | Host reqwest | 192 KiB | 2 | 39.9 ms | 12.51 ms |
+| 64 KiB | Guest Hyper | 64 KiB | 12 | 239.5 ms | 51.15 ms |
+
+The large Hyper case deliberately splits the headers across two events,
+delivers eight 8 KiB fragments, then a chunk terminator. The host HTTP case
+delivers one complete reply. This compares two buffering strategies, with
+different session sizes. A 64 KiB response need not take exactly 12 polls.
