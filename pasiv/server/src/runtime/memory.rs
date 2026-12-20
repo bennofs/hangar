@@ -51,7 +51,7 @@ pub fn target_mib(v: &Vm) -> u64 {
     }
 }
 
-pub(super) fn request(v: &Vm) -> Result<()> {
+fn request(v: &Vm) -> Result<()> {
     let base = boot_mib(v);
     if base != v.live.memory {
         api(

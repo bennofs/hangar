@@ -7,13 +7,24 @@ pub(super) struct Template {
     _lock: File,
 }
 
-fn slot(backend: Backend, nested: bool, tools: bool) -> String {
-    format!(
-        "{}-{}-{}",
-        backend.exe(),
-        if nested { "nested" } else { "plain" },
-        if tools { "tools" } else { "linux" }
-    )
+fn slot(v: &Vm) -> String {
+    let machine = &v.machine;
+    let mut name = format!(
+        "{}-{}-{}-{}nic",
+        machine.backend.exe(),
+        if machine.nested { "nested" } else { "plain" },
+        if v.mode() == BootMode::Initrd {
+            "tools"
+        } else {
+            "linux"
+        },
+        machine.interfaces,
+    );
+    // Cloud Hypervisor's copy-on-write restore requires fixed RAM.
+    if machine.backend == Backend::CloudHypervisor {
+        name.push_str(&format!("-{}mib", v.live.memory));
+    }
+    name
 }
 
 fn fingerprint(v: &Vm, kvm: Option<&str>) -> Result<String> {
@@ -43,7 +54,7 @@ fn fingerprint(v: &Vm, kvm: Option<&str>) -> Result<String> {
         })
         .collect();
     let inputs = (
-        "pasiv-boot-v3",
+        "pasiv-boot-v4",
         env::var("PASIV_GUEST")?,
         binary(v)?.canonicalize()?,
         fs::read_to_string("/proc/version")?,
@@ -52,7 +63,6 @@ fn fingerprint(v: &Vm, kvm: Option<&str>) -> Result<String> {
         v.live.cpus,
         v.live.memory,
         memory::boot_mib(v),
-        memory::target_mib(v),
         v.machine.interfaces,
         v.dir().join("disk").metadata()?.len(),
     );
@@ -78,11 +88,7 @@ fn valid_files(dir: &Path, backend: Backend) -> bool {
 }
 
 pub(super) fn acquire(v: &Vm, kvm: Option<&str>) -> Result<Template> {
-    let dir = root().join("templates").join(slot(
-        v.machine.backend,
-        v.machine.nested,
-        v.mode() == BootMode::Initrd,
-    ));
+    let dir = root().join("templates").join(slot(v));
     fs::create_dir_all(&dir)?;
     let hash = fingerprint(v, kvm)?;
     let lock = File::open(&dir)?;
@@ -157,13 +163,8 @@ fn generate(v: &mut Vm, kvm: Option<&str>, dir: &Path) -> Result<()> {
             "guest did not reach pre-disk checkpoint"
         );
     }
-    memory::request(v)?;
-    while memory::actual_mib(v)? < memory::target_mib(v) {
-        ensure!(
-            Instant::now() < deadline && !watch.wait_exit(Duration::from_millis(100))?,
-            "guest did not finish memory hotplug"
-        );
-    }
+    // Capture only boot RAM. After restore, memory::apply grows each clone
+    // to its own target without needing to unplug pinned guest pages.
     pause(v, true)?;
     save_memory(v)?;
     // Close all staging writers before publishing shared, root-owned files.

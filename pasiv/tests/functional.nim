@@ -137,6 +137,24 @@ example "Sync explicitly and resize plugged RAM":
         expectError("update", %*{"kind": "vm", "id": main, "generation": 2, "spec": spec})
       destroy(id)
 
+example "Reuse boot RAM across targets and retain distinct hardware templates":
+  if hostMiB() >= 1024:
+    let templates = store / "templates"
+    let marker = templates / "firecracker-plain-tools-10nic" / "hash"
+    let id = createPod()
+    let main = mainVm(id)
+    api("start", %*{"pod": id, "initrd": true})
+    let built = getLastModificationTime(marker)
+    api("stop", %*{"pod": id})
+    for count in [10, 2, 10]:
+      updateVm(main, vm(main)["generation"].getInt, %*{"interfaces": count, "memory_mib": 768})
+      api("start", %*{"pod": id, "initrd": true})
+      doAssert status(main)["memory_mib"] == %768
+      doAssert getLastModificationTime(marker) == built
+      doAssert fileExists(templates / ("firecracker-plain-tools-" & $count & "nic") / "hash")
+      api("stop", %*{"pod": id})
+    deletePod(id)
+
 example "Watch the guest inflate and release its balloon":
   for backend in ["firecracker", "cloud-hypervisor"]:
     let id = createPod(%*{"backend": backend, "balloon_mib": 32})
@@ -188,7 +206,8 @@ example "Reuse the pre-disk checkpoint and keep late module loading available":
       echo updated >/marker
     """)
     let boot = exec(main, "cat /proc/sys/kernel/random/boot_id")
-    let slot = store / "templates" / (backend & "-plain-linux")
+    let fixed = if backend == "firecracker": "" else: "-" & $hostMiB() & "mib"
+    let slot = store / "templates" / (backend & "-plain-linux-10nic" & fixed)
     let backing = slot / "state" / (if backend == "firecracker": "ram" else: "memory-ranges")
     let before = getFileInfo(backing).id
     api("stop", %*{"pod": id})

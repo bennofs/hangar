@@ -66,13 +66,16 @@ systemd choice on each restore. Only then does Linux discover the current
 disk. UEFI, Windows and explicit full checkpoint restores bypass this path.
 
 Each backend has one slot under `/var/lib/pasiv/templates` per nested KVM
-setting and initrd (tools or installed Linux). A hash inside the slot covers
+setting, initrd (tools or installed Linux), and interface count. Cloud
+Hypervisor also has a slot per fixed RAM size because copy-on-write restore
+requires fixed RAM. A hash inside the slot covers
 the guest and VMM store paths, host kernel and CPU features, and virtual
 hardware including interface count and disk capacity. Supervisors share
 a read lock during restore. On a mismatch one supervisor rebuilds the same
 slot under an exclusive lock and writes the hash last. Allow temporary disk
-space for a full guest RAM image during generation. Firecracker plugs RAM
-before capture. Cloud Hypervisor uses fixed RAM for copy-on-write restore.
+space for a full guest RAM image during generation. Firecracker captures only
+boot RAM and plugs additional memory after restore, so different targets
+share one template.
 Both enable balloon free-page reporting and deflation on OOM.
 
 Set `spec.memory_mib` to the desired plugged RAM in MiB. Zero (the default)
@@ -80,7 +83,7 @@ uses host capacity. Explicit targets range from 256 MiB to host capacity.
 Firecracker accepts multiples of 2 MiB and keeps at least 512 MiB plugged
 during a tools initrd boot. Cloud Hypervisor uses fixed RAM, so change it
 only while stopped without a full checkpoint and provide at least 512 MiB
-for a tools boot. The boot template hash includes the initial RAM target.
+for a tools boot.
 
 Firecracker applies the target at boot, restore, supervisor recovery and live
 update. Before shrinking, the guest tries to offline movable memory blocks.
