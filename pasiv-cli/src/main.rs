@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     fs::{self, File},
-    io::{self, BufReader, IsTerminal, Read, Write},
+    io::{self, BufReader, Read, Write},
     os::unix::net::UnixStream,
     path::{Path, PathBuf},
     process::Command,
@@ -26,7 +26,7 @@ use catalog::Catalog;
 #[command(
     version,
     about = "Run isolated virtual machines",
-    after_help = "Use POD/NAME to select a member for VM operations. POD alone selects the main VM."
+    after_help = "POD_OR_VM accepts POD or POD/NAME. For VM operations, POD selects the main VM."
 )]
 struct Cli {
     /// Weirwall origin (overrides weirwall_url in $XDG_CONFIG_HOME/pasiv/config.json)
@@ -46,19 +46,35 @@ struct Cli {
 enum Op {
     /// Print the private login link and wait for browser approval
     Login,
-    /// Revoke the current session
+    #[command(about = "Revoke the current session\n")]
     Logout,
-    /// Boot an existing pod or create one from another pod
-    Run(Run),
-    /// Change a VM's settings
-    Update {
+
+    /// Create a frozen pod from an OCI archive, registry, raw file or HTTPS URL
+    Import(import::Import),
+    #[command(about = "Export a VM from a stopped or frozen pod as a sparse disk or state directory\n")]
+    Export {
+        #[arg(value_name = "POD_OR_VM")]
         pod: String,
-        /// Allow the guest to request checkpoints of the whole pod (requires full checkpoints)
-        #[arg(long, action=clap::ArgAction::Set, num_args=0..=1, require_equals=true, default_missing_value="true", required_unless_present="memory_mib")]
-        guest_checkpoint: Option<bool>,
-        /// Memory in MiB (0 = host capacity). Live on Firecracker, cold boot only on Cloud Hypervisor
+        path: PathBuf,
+    },
+
+    /// Boot a pod or execute a command in a running pod
+    Run(Run),
+    /// Request graceful shutdown
+    Stop { pod: String },
+    /// Power off a pod, or restart one member with POD/NAME
+    Kill {
+        #[arg(value_name = "POD_OR_VM")]
+        pod: String,
+    },
+    /// List pods, frozen first
+    #[command(visible_alias = "list")]
+    Ls {
+        /// List pods from all accessible namespaces
         #[arg(long)]
-        memory_mib: Option<u64>,
+        all: bool,
+        #[arg(long)]
+        json: bool,
     },
     /// Copy a pod and its existing checkpoint into a stopped pod
     #[command(visible_alias = "copy")]
@@ -69,37 +85,78 @@ enum Op {
         #[arg(long, value_name = "NAME")]
         to_namespace: Option<String>,
     },
+    /// Delete a stopped or frozen pod, or remove a sidecar with POD/NAME
+    #[command(visible_aliases = ["delete", "remove"])]
+    Rm {
+        #[arg(value_name = "POD_OR_VM")]
+        pod: String,
+    },
+    #[command(about = "Execute a command over vsock\n")]
+    Exec {
+        #[arg(value_name = "POD_OR_VM")]
+        pod: String,
+        /// Launch the primary workload and stop the pod when it exits
+        #[arg(long)]
+        main: bool,
+        /// Allocate a terminal (use --tty=false for pipes or binary data)
+        #[arg(short, long, action = clap::ArgAction::Set, num_args = 0..=1, require_equals = true, default_missing_value = "true", default_value_t = true)]
+        tty: bool,
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        command: Vec<String>,
+    },
+
+    /// Connect to the selected workload (Ctrl-P Ctrl-Q to detach)
+    Attach {
+        #[arg(value_name = "POD_OR_VM")]
+        pod: String,
+    },
+    /// Change a VM's settings
+    Update {
+        #[arg(value_name = "POD_OR_VM")]
+        pod: String,
+        /// Allow this VM to request checkpoints of the whole pod (requires full checkpoints)
+        #[arg(long, action=clap::ArgAction::Set, num_args=0..=1, require_equals=true, default_missing_value="true", required_unless_present="memory_mib")]
+        guest_checkpoint: Option<bool>,
+        /// Memory in MiB (0 = host capacity). Live on Firecracker, cold boot only on Cloud Hypervisor
+        #[arg(long)]
+        memory_mib: Option<u64>,
+    },
+    #[command(about = "Show a pod or a specific member (POD/NAME)\n")]
+    Inspect {
+        #[arg(value_name = "POD_OR_VM")]
+        pod: String,
+    },
+
+    /// Sync managed guests, save the pod checkpoint and continue running
+    Checkpoint {
+        pod: String,
+        /// Temporarily reduce memory for full Firecracker checkpoints. Interruption can leave targets reduced.
+        #[arg(long)]
+        compact: bool,
+    },
+    /// Roll a stopped pod back to its checkpoint and run it
+    Restore { pod: String },
+    #[command(about = "Discard the checkpoint without changing the current disk or runtime\n")]
+    Discard { pod: String },
+
     /// Freeze a stopped pod in place
     Freeze { pod: String },
-    /// Create a frozen pod from an OCI archive, registry, raw file or HTTPS URL
-    Import(import::Import),
-    /// Export a stopped or frozen pod as a sparse disk or state directory
-    Export { pod: String, path: PathBuf },
-    /// List pods, frozen first
-    Ls {
-        /// List pods from all accessible namespaces
-        #[arg(long)]
-        all: bool,
-        #[arg(long)]
-        json: bool,
-    },
-    /// Show a pod or a specific member (POD/NAME)
-    Inspect { pod: String },
-    /// Request graceful shutdown
-    Stop { pod: String },
-    /// Power off a pod, or restart one member with POD/NAME
-    Kill { pod: String },
-    /// Delete a stopped or frozen pod, or remove a sidecar with POD/NAME
-    Rm { pod: String },
-    /// Cold boot a stopped pod from its current disk
-    Start {
+    /// Enable or disable the direct uplink on a running or stopped VM
+    Network {
+        #[arg(value_name = "POD_OR_VM")]
         pod: String,
-        /// Boot the tools initrd once
-        #[arg(long, conflicts_with = "exec")]
-        initrd: bool,
-        /// Boot the installed filesystem once without its default command
-        #[arg(long)]
-        exec: bool,
+        #[arg(value_parser=["online","offline"])]
+        mode: String,
+    },
+    /// Read host or VM usage
+    Metrics {
+        #[arg(value_name = "POD_OR_VM")]
+        pod: Option<String>,
+    },
+    /// Print the recent serial log
+    Serial {
+        #[arg(value_name = "POD_OR_VM")]
+        pod: String,
     },
     /// Print the content hash of a stopped pod
     Hash { pod: String },
@@ -111,98 +168,72 @@ enum Op {
         #[arg(long)]
         if_hash: String,
     },
-    /// Sync managed guests, save the pod checkpoint and continue running
-    Checkpoint {
-        pod: String,
-        /// Temporarily reduce memory for full Firecracker checkpoints. Interruption can leave targets reduced.
-        #[arg(long)]
-        compact: bool,
-    },
-    /// Discard the checkpoint without changing the current disk or runtime
-    Discard { pod: String },
-    /// Roll a stopped pod back to its checkpoint and run it
-    Restore { pod: String },
-    /// Connect to the selected workload (Ctrl-P Ctrl-Q to detach)
-    Attach { pod: String },
-    /// Execute a command over vsock
-    Exec {
-        pod: String,
-        /// Launch the primary workload and stop the pod when it exits
-        #[arg(long)]
-        main: bool,
-        /// Allocate a terminal
-        #[arg(short, long)]
-        tty: bool,
-        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
-        command: Vec<String>,
-    },
-    /// Read host or VM usage
-    Metrics { pod: Option<String> },
-    /// Print the recent serial log
-    Serial { pod: String },
-    /// Set direct networking on a stopped VM
-    Network {
-        pod: String,
-        #[arg(value_parser=["online","offline"])]
-        mode: String,
-    },
 }
 
 #[derive(Args)]
 #[group(multiple = true)]
 struct Run {
     pod: String,
-    /// Append a named copy of a standalone VM from --from
-    #[arg(long, value_name="NAME", requires="from", conflicts_with_all=["initrd","command"])]
-    sidecar: Option<String>,
-    /// Fail if the pod does not exist
-    #[arg(long, conflicts_with = "from")]
-    no_create: bool,
+
     /// Copy a pod, including any existing checkpoint
-    #[arg(short, long)]
+    #[arg(help_heading = "Pod creation", short, long)]
     from: Option<String>,
+    /// Fail if the pod does not exist
+    #[arg(help_heading = "Pod creation", long, conflicts_with = "from")]
+    no_create: bool,
+    /// Append a named copy of a standalone VM from --from
+    #[arg(help_heading = "Pod creation", long, value_name="NAME", requires="from", conflicts_with_all=["initrd","command"])]
+    sidecar: Option<String>,
     /// Start with an empty host-sized disk
-    #[arg(long,requires="initrd",conflicts_with_all=["from","no_create"])]
+    #[arg(help_heading = "Pod creation", long,requires="initrd",conflicts_with_all=["from","no_create"])]
     blank: bool,
+
     /// Boot a tools VM with the disk unmounted
-    #[arg(long, group = "boot")]
+    #[arg(help_heading = "Boot mode", long, group = "boot")]
     initrd: bool,
+    /// Boot the installed filesystem in the background without launching a command
+    #[arg(help_heading = "Boot mode", long, group = "boot", conflicts_with_all = ["command", "sidecar"])]
+    no_command: bool,
     /// Run the installed Linux workload without systemd
-    #[arg(long, group = "boot")]
+    #[arg(help_heading = "Boot mode", long, group = "boot")]
     linux: bool,
     /// Boot the installed systemd in the background
-    #[arg(long, group = "boot")]
+    #[arg(help_heading = "Boot mode", long, group = "boot")]
     systemd: bool,
     /// Start a firmware guest with Cloud Hypervisor
-    #[arg(long, group = "boot")]
+    #[arg(help_heading = "Boot mode", long, group = "boot")]
     uefi: bool,
     /// Start an x86-64 firmware guest with Hyper-V support and TPM 2.0
-    #[arg(long, group = "boot")]
+    #[arg(help_heading = "Boot mode", long, group = "boot")]
     windows: bool,
-    #[arg(long,value_parser=["firecracker","cloud-hypervisor"])]
+
+    #[arg(help_heading = "VM settings", long,value_parser=["firecracker","cloud-hypervisor"])]
     backend: Option<String>,
-    /// Enable or disable nested virtualization on x86-64
-    #[arg(long,num_args=0..=1,require_equals=true,default_missing_value="true")]
-    nested: Option<bool>,
-    /// Select what to save for this VM during a pod checkpoint
-    #[arg(long,value_parser=["none","disk","full"])]
-    checkpoint: Option<String>,
-    /// Allow the guest to request checkpoints of the whole pod (off by default, requires --checkpoint full)
-    #[arg(long,num_args=0..=1,require_equals=true,default_missing_value="true")]
-    guest_checkpoint: Option<bool>,
     /// Set guest memory in MiB (0 = host capacity)
-    #[arg(long)]
+    #[arg(help_heading = "VM settings", long)]
     memory_mib: Option<u64>,
+    /// Enable or disable nested virtualization on x86-64
+    #[arg(help_heading = "VM settings", long,num_args=0..=1,require_equals=true,default_missing_value="true")]
+    nested: Option<bool>,
     /// Give the VM a direct uplink
-    #[arg(long)]
+    #[arg(help_heading = "VM settings", long)]
     online: bool,
+
+    /// Select what to save for this VM during a pod checkpoint
+    #[arg(help_heading = "Checkpoints", long,value_parser=["none","disk","full"])]
+    checkpoint: Option<String>,
+    /// Allow this VM to request checkpoints of the whole pod (off by default, requires --checkpoint full)
+    #[arg(help_heading = "Checkpoints", long,num_args=0..=1,require_equals=true,default_missing_value="true")]
+    guest_checkpoint: Option<bool>,
+
     /// Run in the background and print the pod ID
-    #[arg(short, long)]
+    #[arg(help_heading = "Session", short, long)]
     detach: bool,
-    /// Allocate a terminal (Ctrl-P Ctrl-Q to detach)
-    #[arg(short,long,num_args=0..=1,require_equals=true,default_missing_value="true")]
+    /// Allocate a terminal for managed workloads (default true, Ctrl-P Ctrl-Q to detach)
+    #[arg(help_heading = "Session", short,long,num_args=0..=1,require_equals=true,default_missing_value="true")]
     tty: Option<bool>,
-    #[arg(last = true)]
+    /// Replace the default command for this boot, or run separately if the pod is running
+    #[arg(trailing_var_arg = true)]
     command: Vec<String>,
 }
 
@@ -563,10 +594,6 @@ fn run() -> Result<()> {
             api.process(c.find_vm(&pod)?, process)
         }
         Op::Kill { pod } => c.kill(&pod),
-        Op::Start { pod, initrd, exec } => {
-            api.start(c.find(&pod)?, initrd, exec)?;
-            Ok(())
-        }
         Op::Hash { pod } => {
             let result = api.mutate("hash", c.find(&pod)?, json!({}))?;
             println!("{}", result["hash"].as_str().context("Missing pod hash")?);

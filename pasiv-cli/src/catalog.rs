@@ -440,26 +440,36 @@ impl<'a> Catalog<'a> {
                     self.record(p)["source"].as_str() == Some(from.as_str()),
                     "existing pod has a different source"
                 );
-                if p["status"]["state"] == "running" {
-                    ensure!(
-                        r.command.is_empty()
-                            && !r.initrd
-                            && !r.linux
-                            && !r.systemd
-                            && !r.uefi
-                            && !r.windows
-                            && r.backend.is_none()
-                            && r.nested.is_none()
-                            && r.checkpoint.is_none()
-                            && r.guest_checkpoint.is_none()
-                            && r.memory_mib.is_none()
-                            && !r.online
-                            && r.tty.is_none(),
-                        "cannot reconfigure a running pod"
-                    );
+            }
+            if p["status"]["state"] == "running" && (r.from.is_some() || !r.command.is_empty()) {
+                ensure!(
+                    !r.initrd
+                        && !r.no_command
+                        && !r.linux
+                        && !r.systemd
+                        && !r.uefi
+                        && !r.windows
+                        && r.backend.is_none()
+                        && r.nested.is_none()
+                        && r.checkpoint.is_none()
+                        && r.guest_checkpoint.is_none()
+                        && r.memory_mib.is_none()
+                        && !r.online
+                        && (r.tty.is_none() || !r.command.is_empty()),
+                    "cannot reconfigure a running pod"
+                );
+                if r.command.is_empty() {
                     println!("{}", id(p));
                     return Ok(());
                 }
+                ensure!(!r.detach, "Cannot detach a secondary command in a running pod");
+                return self.api.process(
+                    (p, &p["vms"][0]),
+                    Process::Exec {
+                        args: r.command,
+                        tty: r.tty.unwrap_or(true),
+                    },
+                );
             }
             ensure!(
                 p["status"]["state"] == "stopped",
@@ -509,6 +519,7 @@ impl<'a> Catalog<'a> {
         }
         let firmware = matches!(cfg["mode"].as_str(), Some("uefi" | "windows"));
         let temporary = r.initrd
+            || r.no_command
             || !r.command.is_empty()
             || (r.sidecar.is_none()
                 && r.tty == Some(true)
@@ -536,26 +547,21 @@ impl<'a> Catalog<'a> {
                 && (managed || r.tty != Some(true)),
             "This boot mode does not support a foreground command or terminal"
         );
-        let shell = temporary && r.command.is_empty() && !r.detach;
+        let detach = r.detach || r.no_command;
+        let shell = temporary && r.command.is_empty() && !detach;
         let command = if shell {
             vec!["/bin/sh".into()]
         } else {
             r.command
         };
-        let tty = r.tty.unwrap_or_else(|| {
-            if shell {
-                io::stdin().is_terminal()
-            } else {
-                cfg["tty"] == true
-            }
-        });
-        if managed && !temporary && r.tty.is_some() {
+        let tty = r.tty.unwrap_or(true);
+        if managed && !temporary && !(r.no_create && detach && r.tty.is_none()) {
             cfg["tty"] = json!(tty);
         }
         if r.online {
             cfg["uplink"] = json!(true);
         }
-        let foreground = managed && !r.detach;
+        let foreground = managed && !detach;
         let p = match source {
             None => self.api.create(&cfg)?,
             Some(p) if new => self.api.mutate("copy", p, json!({}))?,
@@ -597,7 +603,7 @@ impl<'a> Catalog<'a> {
                 Process::Main {
                     args: command,
                     tty,
-                    detach: r.detach,
+                    detach,
                 }
             };
             self.api.process((&p, &p["vms"][0]), process)?;

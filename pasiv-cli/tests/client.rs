@@ -306,28 +306,32 @@ fn inspect_shows_member_names_and_source() {
 
 #[test]
 fn pipe_input_and_output_through_exec() {
-    let output = run_with_input(&["exec", "builder", "cat"], Stdio::piped(), |l, child| {
-        state(l);
-        let s = accept(l);
-        assert_eq!(
-            request(&s),
-            json!({"version":1,"op":"exec","vm":"main","args":["cat"],"tty":false,"main":false})
-        );
-        child.stdin.take().unwrap().write_all(b"hello").unwrap();
-        let input = recv_frame(&s);
-        assert_eq!(input, frame_bytes("Data", b"hello"));
-        frame_data(&s, b"hello");
-        let eof = recv_frame(&s);
-        assert_eq!(eof, serde_cbor::Value::Text("Eof".into()));
-        reply(&s, json!({"Exit":0}));
-    });
+    let output = run_with_input(
+        &["exec", "--tty=false", "builder", "cat"],
+        Stdio::piped(),
+        |l, child| {
+            state(l);
+            let s = accept(l);
+            assert_eq!(
+                request(&s),
+                json!({"version":1,"op":"exec","vm":"main","args":["cat"],"tty":false,"main":false})
+            );
+            child.stdin.take().unwrap().write_all(b"hello").unwrap();
+            let input = recv_frame(&s);
+            assert_eq!(input, frame_bytes("Data", b"hello"));
+            frame_data(&s, b"hello");
+            let eof = recv_frame(&s);
+            assert_eq!(eof, serde_cbor::Value::Text("Eof".into()));
+            reply(&s, json!({"Exit":0}));
+        },
+    );
     assert!(output.status.success(), "{:?}", output.stderr);
     assert_eq!(output.stdout, b"hello");
 }
 
 #[test]
 fn lifecycle_commands_omit_generation() {
-    for op in ["start", "stop", "kill", "checkpoint", "discard", "restore"] {
+    for op in ["stop", "kill", "checkpoint", "discard", "restore"] {
         let output = run(&[op, "builder"], |listener| {
             state(listener);
             let socket = accept(listener);
@@ -477,6 +481,11 @@ fn run_records_the_source_before_starting_the_copy() {
             &s,
             json!({"pod":"new","vms":[{"vm":"v","spec":{"mode":"container"}}]}),
         );
+        let update = accept(l);
+        let req = request(&update);
+        assert_eq!(req["op"], "update");
+        assert_eq!(req["spec"]["tty"], true);
+        reply(&update, json!({"vm":"v"}));
         record(l, json!({"source":"base"}));
         let s = accept(l);
         assert_eq!(request(&s)["spec"]["name"], "name/test");
@@ -490,12 +499,15 @@ fn run_records_the_source_before_starting_the_copy() {
 
 #[test]
 fn custom_run_uses_one_time_boot_and_attached_main_exec() {
-    for initrd in [false, true] {
+    for (initrd, tty) in [(false, true), (true, true), (true, false)] {
         let mut args = vec!["run", "builder"];
         if initrd {
             args.push("--initrd");
         }
-        args.extend(["--", "sh", "-c", "echo hello; exit 23"]);
+        if !tty {
+            args.push("--tty=false");
+        }
+        args.extend(["sh", "-c", "echo hello; exit 23"]);
         let out = run(&args, |l| {
             state(l);
             let start = accept(l);
@@ -508,9 +520,9 @@ fn custom_run_uses_one_time_boot_and_attached_main_exec() {
             let exec = accept(l);
             assert_eq!(
                 request(&exec),
-                json!({"version":1,"op":"exec","vm":"main","main":true,"args":["sh","-c","echo hello; exit 23"],"tty":false})
+                json!({"version":1,"op":"exec","vm":"main","main":true,"args":["sh","-c","echo hello; exit 23"],"tty":tty})
             );
-            reply(&exec, json!({"Attached":false}));
+            reply(&exec, json!({"Attached":tty}));
             frame_data(&exec, b"hello\n");
             reply(&exec, json!({"Exit":23}));
             let watch = accept(l);
@@ -523,6 +535,39 @@ fn custom_run_uses_one_time_boot_and_attached_main_exec() {
         assert_eq!(out.status.code(), Some(23));
         assert_eq!(out.stdout, b"hello\n");
     }
+}
+
+#[test]
+fn boot_without_a_command_or_with_saved_settings_does_not_attach() {
+    for (flags, expected) in [
+        (&["--no-command"][..], json!({"op":"start","version":1,"pod":"src","exec":true})),
+        (&["--no-create", "-d"], json!({"op":"start","version":1,"pod":"src"})),
+    ] {
+        let mut args = vec!["run", "builder"];
+        args.extend_from_slice(flags);
+        let out = run(&args, |l| {
+            state(l);
+            let start = accept(l);
+            assert_eq!(request(&start), expected);
+            reply(&start, json!({"pod":"src"}));
+        });
+        assert!(out.status.success());
+        assert_eq!(out.stdout, b"src\n");
+    }
+}
+
+#[test]
+fn run_on_running_pod_executes_a_secondary_command() {
+    let out = run(&["run", "test", "bash", "-l", "--help"], |l| {
+        running_pod(l);
+        let exec = accept(l);
+        assert_eq!(
+            request(&exec),
+            json!({"version":1,"op":"exec","vm":"v","main":false,"args":["bash","-l","--help"],"tty":true})
+        );
+        reply(&exec, json!({"Exit":23}));
+    });
+    assert_eq!(out.status.code(), Some(23));
 }
 
 #[test]
@@ -552,6 +597,12 @@ fn detached_main_waits_for_confirmation_without_sending_eof() {
 fn run_cold_boots_even_when_a_checkpoint_exists() {
     let output = run(&["run", "builder", "-f", "base", "-d"], |l| {
         state(l);
+        let update = accept(l);
+        let req = request(&update);
+        assert_eq!(req["op"], "update");
+        assert_eq!(req["id"], "main");
+        assert_eq!(req["spec"]["tty"], true);
+        reply(&update, json!({"vm":"main"}));
         let s = accept(l);
         assert_eq!(request(&s), json!({"op":"start","version":1,"pod":"src"}));
         reply(&s, json!({"pod":"src"}));
@@ -622,12 +673,12 @@ fn sidecar_appends_to_the_running_pod_and_preserves_its_source() {
             assert_eq!(request(&s), json!({"version":1,"op":"copy","pod":"image"}));
             reply(
                 &s,
-                json!({"pod":"temp","vms":[{"vm":"child","generation":1,"spec":{"pod":"temp","mode":"container"}}]}),
+                json!({"pod":"temp","vms":[{"vm":"child","generation":1,"spec":{"pod":"temp","mode":"container","tty":true}}]}),
             );
             let s = accept(l);
             assert_eq!(
                 request(&s),
-                json!({"version":1,"op":"update","kind":"vm","id":"child","generation":1,"spec":{"pod":"p","mode":"container"}})
+                json!({"version":1,"op":"update","kind":"vm","id":"child","generation":1,"spec":{"pod":"p","mode":"container","tty":true}})
             );
             reply(&s, json!({"vm":"child","pod":"p"}));
             let s = accept(l);
@@ -1294,7 +1345,8 @@ fn detach_works_during_reconnect() {
 #[test]
 fn disconnect_outside_interactive_attach_is_a_readable_failure() {
     for args in [
-        &["exec", "-t", "builder", "cat"][..],
+        &["exec", "builder", "cat"][..],
+        &["exec", "-t", "builder", "cat"],
         &["attach", "builder"],
     ] {
         let output = run(args, |l| {
@@ -1303,6 +1355,8 @@ fn disconnect_outside_interactive_attach_is_a_readable_failure() {
             let req = request(&s);
             if req["op"] == "attach" {
                 reply(&s, json!({"Attached":false}));
+            } else {
+                assert_eq!(req["tty"], true);
             }
             let _: Value =
                 serde::Deserialize::deserialize(&mut serde_cbor::Deserializer::from_reader(&s))
