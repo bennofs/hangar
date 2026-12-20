@@ -43,8 +43,7 @@ pub(super) fn start(v: &Vm) -> Result<()> {
         .open(&state)?;
     ensure!(file.metadata()?.is_file(), "invalid TPM state");
 
-    let mut cmd = Command::new("systemd-run");
-    cmd.args(["--collect", "--service-type=exec", "--unit", &unit(v)]);
+    let mut cmd = exec_unit(&unit(v));
     for prop in [
         "DynamicUser=yes",
         "PrivatePIDs=yes",

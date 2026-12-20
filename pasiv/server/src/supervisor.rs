@@ -9,6 +9,165 @@ struct SerialData {
     data: Vec<u8>,
 }
 
+pub fn serve(id: &str) -> Result<()> {
+    const IDLE_TIMEOUT: Duration = Duration::from_secs(5);
+    let mut catalog = db()?;
+    recover_provisioning(&mut catalog, Some(id))?;
+    // A move commits in the destination supervisor. Keep the ownership
+    // check cheap for idle sources and retire after any in-flight exports.
+    let mut exists = catalog.prepare("SELECT EXISTS(SELECT 1 FROM pods WHERE id=?)")?;
+    let mut owns_pod = || exists.query_row([id], |r| r.get::<_, bool>(0));
+    if !owns_pod()? {
+        return Ok(());
+    }
+    let mut p = supervisor_pod(&catalog, id)?;
+    let startup_lock = if p.state == "stopped" {
+        let lock = File::open(p.vms[0].dir())?;
+        lock.lock()?;
+        fault_point!("lock.pod.startup");
+        if !owns_pod()? {
+            return Ok(());
+        }
+        Some(lock)
+    } else {
+        None
+    };
+    for v in &mut p.vms {
+        capacity(v)?;
+    }
+    p.prune_checkpoints();
+    if let Err(e) = p.recover() {
+        if p.state == "restoring" {
+            return Err(e);
+        }
+        eprintln!("recovery: {e:#}");
+        if !p.graceful {
+            p.shutdown()?;
+        }
+    }
+    drop(startup_lock);
+    let path = root().join(format!("{id}.sock"));
+    let mut listener = bind(&path)?;
+    // Defer the stop reply while continuing to accept a client-directed kill.
+    let mut stopping = None;
+    let mut exports: Vec<thread::JoinHandle<()>> = Vec::new();
+    let mut idle_since = p.is_idle().then(Instant::now);
+
+    loop {
+        if p.is_idle() {
+            idle_since.get_or_insert_with(Instant::now);
+        } else {
+            idle_since = None;
+        }
+        exports.retain(|worker| !worker.is_finished());
+        let timeout = match idle_since {
+            Some(since) if exports.is_empty() => IDLE_TIMEOUT.saturating_sub(since.elapsed()),
+            _ => Duration::from_millis(300),
+        };
+        let mut fd = [poll::readable(&listener)];
+        let handled_command = poll::poll(&mut fd, Some(timeout))? != 0;
+        if handled_command {
+            let (s, _) = listener.accept()?;
+            handle_connection(s, &mut p, &mut stopping, &mut exports)?;
+            idle_since = p.is_idle().then(Instant::now);
+        }
+        exports.retain(|worker| !worker.is_finished());
+        let idle_expired = p.is_idle()
+            && idle_since.is_some_and(|s| s.elapsed() >= IDLE_TIMEOUT)
+            && exports.is_empty();
+        if p.state == "deleted" || idle_expired || (handled_command && p.is_idle() && !owns_pod()?)
+        {
+            let _ = fs::remove_file(&path);
+            if p.is_idle() {
+                drain_pending_commands(&listener, &mut p, &mut stopping, &mut exports)?;
+                if p.state != "stopped" && p.state != "deleted" {
+                    listener = bind(&path)?;
+                    idle_since = None;
+                    continue;
+                }
+            }
+            for worker in exports {
+                let _ = worker.join();
+            }
+            return Ok(());
+        }
+        if let Err(e) = p.tick() {
+            eprintln!("monitor: {e:#}");
+            if !p.graceful {
+                p.shutdown()?;
+            }
+        }
+        if p.state == "stopped"
+            && let Some(s) = stopping.take()
+        {
+            let _ = reply(&s, Ok(p.resource()));
+        }
+    }
+}
+
+fn drain_pending_commands(
+    listener: &UnixListener,
+    p: &mut Pod,
+    stopping: &mut Option<UnixStream>,
+    exports: &mut Vec<thread::JoinHandle<()>>,
+) -> Result<()> {
+    listener.set_nonblocking(true)?;
+    loop {
+        match listener.accept() {
+            Ok((s, _)) => {
+                s.set_nonblocking(false)?;
+                handle_connection(s, p, stopping, exports)?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
+fn handle_connection(
+    s: UnixStream,
+    p: &mut Pod,
+    stopping: &mut Option<UnixStream>,
+    exports: &mut Vec<thread::JoinHandle<()>>,
+) -> Result<()> {
+    s.set_read_timeout(Some(Duration::from_secs(5)))?;
+    s.set_write_timeout(Some(Duration::from_secs(5)))?;
+    let Ok(r) = recv_limited::<PodRequest>(&mut BufReader::new(&s), 64 << 20) else {
+        return Ok(());
+    };
+    let stop = matches!(r.command, PodCommand::Control(SupervisorOp::Stop { .. }));
+    exports.retain(|worker| !worker.is_finished());
+    let streaming = std::cell::Cell::new(false);
+    let result = p.handle(
+        r,
+        |snapshot| {
+            let output = s.try_clone()?;
+            output.set_write_timeout(Some(Duration::from_secs(60)))?;
+            exports.push(thread::Builder::new().spawn(move || {
+                if let Err(e) = snapshot.stream(&output) {
+                    let _ = reply(&output, Err(e));
+                }
+            })?);
+            streaming.set(true);
+            Ok(())
+        },
+        |data| {
+            streaming.set(true);
+            send(&s, &SerialData { data })
+        },
+    );
+    if result.is_err() && !p.graceful && !matches!(p.state.as_str(), "stopped" | "running") {
+        p.recover()?;
+    }
+    if stop && result.is_ok() {
+        *stopping = Some(s);
+    } else if !streaming.get() {
+        let _ = reply(&s, result);
+    }
+    Ok(())
+}
+
 fn serial(v: &mut Vm) -> Result<()> {
     let path = v.dir().join("serial");
     if !path.try_exists()? {
@@ -165,6 +324,10 @@ impl Vm {
     }
 }
 impl Pod {
+    fn is_idle(&self) -> bool {
+        self.state == "stopped" && !self.graceful
+    }
+
     fn state(&mut self, state: &str) -> Result<()> {
         self.state = state.into();
         save(self, None)
@@ -950,156 +1113,6 @@ impl Pod {
         self.guest_requests()
     }
 }
-pub fn serve(id: &str) -> Result<()> {
-    const IDLE_TIMEOUT: Duration = Duration::from_secs(5);
-    let mut catalog = db()?;
-    recover_provisioning(&mut catalog, Some(id))?;
-    // A move commits in the destination supervisor. Keep the ownership
-    // check cheap for idle sources and retire after any in-flight exports.
-    let mut exists = catalog.prepare("SELECT EXISTS(SELECT 1 FROM pods WHERE id=?)")?;
-    let mut owns_pod = || exists.query_row([id], |r| r.get::<_, bool>(0));
-    if !owns_pod()? {
-        return Ok(());
-    }
-    let mut p = supervisor_pod(&catalog, id)?;
-    let startup_lock = if p.state == "stopped" {
-        let lock = File::open(p.vms[0].dir())?;
-        lock.lock()?;
-        fault_point!("lock.pod.startup");
-        if !owns_pod()? {
-            return Ok(());
-        }
-        Some(lock)
-    } else {
-        None
-    };
-    for v in &mut p.vms {
-        capacity(v)?;
-    }
-    p.prune_checkpoints();
-    if let Err(e) = p.recover() {
-        if p.state == "restoring" {
-            return Err(e);
-        }
-        eprintln!("recovery: {e:#}");
-        if !p.graceful {
-            p.shutdown()?;
-        }
-    }
-    drop(startup_lock);
-    let path = root().join(format!("{id}.sock"));
-    let mut listener = bind(&path)?;
-    // Defer the stop reply while continuing to accept a client-directed kill.
-    let mut stopping = None;
-    let mut exports: Vec<thread::JoinHandle<()>> = Vec::new();
-    let mut idle_since: Option<Instant> = (p.state == "stopped" && !p.graceful).then(Instant::now);
-    let handle_conn = |s: UnixStream,
-                       p: &mut Pod,
-                       stopping: &mut Option<UnixStream>,
-                       exports: &mut Vec<thread::JoinHandle<()>>|
-     -> Result<()> {
-        s.set_read_timeout(Some(Duration::from_secs(5)))?;
-        s.set_write_timeout(Some(Duration::from_secs(5)))?;
-        let Ok(r) = recv_limited::<PodRequest>(&mut BufReader::new(&s), 64 << 20) else {
-            return Ok(());
-        };
-        let stop = matches!(r.command, PodCommand::Control(SupervisorOp::Stop { .. }));
-        exports.retain(|worker| !worker.is_finished());
-        let streaming = std::cell::Cell::new(false);
-        let result = p.handle(
-            r,
-            |snapshot| {
-                let output = s.try_clone()?;
-                output.set_write_timeout(Some(Duration::from_secs(60)))?;
-                exports.push(thread::Builder::new().spawn(move || {
-                    if let Err(e) = snapshot.stream(&output) {
-                        let _ = reply(&output, Err(e));
-                    }
-                })?);
-                streaming.set(true);
-                Ok(())
-            },
-            |data| {
-                streaming.set(true);
-                send(&s, &SerialData { data })
-            },
-        );
-        if result.is_err() && !p.graceful && !matches!(p.state.as_str(), "stopped" | "running") {
-            p.recover()?;
-        }
-        if stop && result.is_ok() {
-            *stopping = Some(s);
-        } else if !streaming.get() {
-            let _ = reply(&s, result);
-        }
-        Ok(())
-    };
-    loop {
-        if p.state == "stopped" && !p.graceful {
-            idle_since.get_or_insert_with(Instant::now);
-        } else {
-            idle_since = None;
-        }
-        exports.retain(|worker| !worker.is_finished());
-        let timeout = match idle_since {
-            Some(since) if exports.is_empty() => IDLE_TIMEOUT.saturating_sub(since.elapsed()),
-            _ => Duration::from_millis(300),
-        };
-        let mut fd = [poll::readable(&listener)];
-        let mut handled_command = false;
-        if poll::poll(&mut fd, Some(timeout))? != 0 {
-            let (s, _) = listener.accept()?;
-            handle_conn(s, &mut p, &mut stopping, &mut exports)?;
-            handled_command = true;
-            idle_since = (p.state == "stopped" && !p.graceful).then(Instant::now);
-        }
-        exports.retain(|worker| !worker.is_finished());
-        let idle_expired = p.state == "stopped"
-            && !p.graceful
-            && idle_since.is_some_and(|s| s.elapsed() >= IDLE_TIMEOUT)
-            && exports.is_empty();
-        if p.state == "deleted"
-            || idle_expired
-            || (handled_command && p.state == "stopped" && !p.graceful && !owns_pod()?)
-        {
-            let _ = fs::remove_file(&path);
-            if p.state == "stopped" && !p.graceful {
-                listener.set_nonblocking(true)?;
-                loop {
-                    match listener.accept() {
-                        Ok((s, _)) => {
-                            s.set_nonblocking(false)?;
-                            handle_conn(s, &mut p, &mut stopping, &mut exports)?;
-                        }
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                        Err(e) => return Err(e.into()),
-                    }
-                }
-                if p.state != "stopped" && p.state != "deleted" {
-                    listener = bind(&path)?;
-                    idle_since = None;
-                    continue;
-                }
-            }
-            for worker in exports {
-                let _ = worker.join();
-            }
-            return Ok(());
-        }
-        if let Err(e) = p.tick() {
-            eprintln!("monitor: {e:#}");
-            if !p.graceful {
-                p.shutdown()?;
-            }
-        }
-        if p.state == "stopped"
-            && let Some(s) = stopping.take()
-        {
-            let _ = reply(&s, Ok(p.resource()));
-        }
-    }
-}
-
 #[cfg(test)]
 mod crash_tests {
     use super::*;

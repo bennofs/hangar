@@ -477,8 +477,7 @@ fn launch(v: &mut Vm, state: Option<&Path>, building: bool) -> Result<PathBuf> {
     fs::create_dir_all(jail.join("io"))?;
     fs::create_dir(jail.join("save"))?;
     fs::set_permissions(jail.join("io"), fs::Permissions::from_mode(0o777))?;
-    let mut cmd = Command::new("systemd-run");
-    cmd.args(["--collect", "--service-type=exec", "--unit", &v.unit()]);
+    let mut cmd = exec_unit(&v.unit());
     let mut property = |s: &str| {
         cmd.arg(format!("--property={s}"));
     };
@@ -541,17 +540,14 @@ fn launch(v: &mut Vm, state: Option<&Path>, building: bool) -> Result<PathBuf> {
             env::var("PASIV_FIRMWARE")?
         ));
     } else {
-        for f in ["kernel", "initrd"] {
-            let src = if v.mode() == BootMode::Initrd && f == "initrd" {
-                "tools-initrd"
-            } else {
-                f
-            };
-            property(&format!(
-                "BindReadOnlyPaths={}/{src}:/{f}",
-                env::var("PASIV_GUEST")?
-            ))
-        }
+        let guest = env::var("PASIV_GUEST")?;
+        let initrd = if v.mode() == BootMode::Initrd {
+            "tools-initrd"
+        } else {
+            "initrd"
+        };
+        property(&format!("BindReadOnlyPaths={guest}/kernel:/kernel"));
+        property(&format!("BindReadOnlyPaths={guest}/{initrd}:/initrd"));
     }
     let disk = if building {
         // Never expose tenant data to a VM whose RAM will be shared.

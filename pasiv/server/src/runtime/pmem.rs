@@ -45,9 +45,8 @@ pub(super) fn start(v: &Vm, state: Option<&Path>) -> Result<()> {
         None => "-E".into(),
     };
     fs::create_dir(v.dir().join("pmem"))?;
-    let mut cmd = Command::new("systemd-run");
-    cmd.args(["--collect", "--service-type=exec", "--unit", &unit(v)])
-        .arg(format!("--working-directory={}", v.dir().display()))
+    let mut cmd = exec_unit(&unit(v));
+    cmd.arg(format!("--working-directory={}", v.dir().display()))
         .arg("--property=UMask=0077")
         .arg("--property=TimeoutStopSec=2s")
         .arg(env::current_exe()?)

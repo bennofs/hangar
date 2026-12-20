@@ -1,6 +1,6 @@
 //! Commit each materialized object and its watch notification together.
 use super::*;
-use rusqlite::TransactionBehavior::Immediate;
+use rusqlite::{Transaction, TransactionBehavior::Immediate};
 pub fn db() -> Result<Connection> {
     let c = Connection::open(root().join("catalog.db"))?;
     c.busy_timeout(Duration::from_secs(30))?;
@@ -73,8 +73,8 @@ fn read_vm(row: &rusqlite::Row) -> Result<Vm> {
     Ok(Vm {
         id: row.get(0)?,
         pod: row.get(1)?,
-        index: row.get::<_, i64>(2)?.try_into()?,
-        generation: row.get::<_, i64>(3)?.try_into()?,
+        index: row.get(2)?,
+        generation: row.get(3)?,
         machine: unpack(row.get(4)?)?,
         live,
         checkpoint,
@@ -119,7 +119,7 @@ fn pods(c: &Connection, ns: Option<&str>, id: Option<&str>) -> Result<Vec<Pod>> 
         result.push(Pod {
             id,
             namespace,
-            generation: row.get::<_, i64>(2)?.try_into()?,
+            generation: row.get(2)?,
             spec: unpack(row.get(3)?)?,
             state,
             graceful,
@@ -210,7 +210,7 @@ fn save_vm_status(t: &Connection, v: &Vm) -> Result<()> {
     ensure!(
         t.execute(
             "UPDATE vms SET status=? WHERE id=? AND pod=? AND generation=?",
-            params![vm_status(v)?, v.id, v.pod, i64::try_from(v.generation)?]
+            params![vm_status(v)?, v.id, v.pod, v.generation]
         )? == 1,
         "stale VM"
     );
@@ -227,12 +227,7 @@ pub fn save(p: &Pod, vm: Option<usize>) -> Result<()> {
         ensure!(
             t.execute(
                 "UPDATE pods SET status=? WHERE namespace=? AND id=? AND generation=?",
-                params![
-                    pod_status(p)?,
-                    p.namespace,
-                    p.id,
-                    i64::try_from(p.generation)?
-                ]
+                params![pod_status(p)?, p.namespace, p.id, p.generation]
             )? == 1,
             "stale pod"
         );
@@ -248,13 +243,7 @@ pub fn delete(p: &Pod) -> Result<()> {
     let mut c = db()?;
     let t = c.transaction_with_behavior(Immediate)?;
     fault_point!("lock.catalog.delete");
-    let owned = t
-        .prepare("SELECT id FROM metadata WHERE namespace=? AND owner_pod=?")?
-        .query_map([&p.namespace, &p.id], |row| row.get::<_, String>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    for id in owned {
-        delete_metadata(&t, &p.namespace, &id)?;
-    }
+    delete_owned_metadata(&t, &p.namespace, Resource::Pod(&p.id))?;
     ensure!(
         t.execute(
             "DELETE FROM pods WHERE namespace=? AND id=?",
@@ -297,6 +286,22 @@ fn metadata(c: &Connection, ns: &str, id: &str) -> Result<Value> {
 fn lookup_metadata(c: &Connection, filter: &str, args: &[&dyn rusqlite::ToSql]) -> Result<Value> {
     let mut stmt = c.prepare(&format!("{METADATA} AND {filter}"))?;
     metadata_resource(stmt.query(args)?.next()?.context("unknown metadata")?)
+}
+
+fn delete_owned_metadata(t: &Transaction, ns: &str, owner: Resource<'_>) -> Result<()> {
+    let (column, id) = match owner {
+        Resource::Pod(id) => ("owner_pod", id),
+        Resource::Vm(id) => ("owner_vm", id),
+    };
+    let query = format!("SELECT id FROM metadata WHERE namespace=? AND {column}=?");
+    let ids = t
+        .prepare(&query)?
+        .query_map([ns, id], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for id in ids {
+        delete_metadata(t, ns, &id)?;
+    }
+    Ok(())
 }
 
 fn delete_metadata(c: &Connection, ns: &str, id: &str) -> Result<Value> {
@@ -347,8 +352,9 @@ pub fn mutate_metadata(c: &mut Connection, ns: &str, op: MetadataOp) -> Result<V
             ensure!(name.as_deref() != Some(""), "empty metadata name");
             let id = random(12)?;
             let inserted = t.execute(
-                "INSERT INTO metadata(namespace,id,extension,name,owner_pod,owner_vm,generation,data) VALUES(?,?,?,?,?,?,1,?) ON CONFLICT(namespace,extension,name) DO NOTHING",
-                params![ns,id,extension,name,pod,vm,data],
+                "INSERT INTO metadata(namespace,id,extension,name,owner_pod,owner_vm,generation,data)
+                 VALUES(?,?,?,?,?,?,1,?) ON CONFLICT(namespace,extension,name) DO NOTHING",
+                params![ns, id, extension, name, pod, vm, data],
             )?;
             ensure!(inserted == 1, "metadata name already exists");
             id
@@ -365,9 +371,10 @@ pub fn mutate_metadata(c: &mut Connection, ns: &str, op: MetadataOp) -> Result<V
                 "metadata extension and name are immutable"
             );
             check_generation(generation, current["generation"].as_u64().unwrap())?;
-            let written=t.execute(
-                "UPDATE metadata SET generation=generation+1,owner_pod=?,owner_vm=?,data=? WHERE namespace=? AND id=? AND generation=?",
-                params![pod,vm,data,ns,id,i64::try_from(generation)?],
+            let written = t.execute(
+                "UPDATE metadata SET generation=generation+1,owner_pod=?,owner_vm=?,data=?
+                 WHERE namespace=? AND id=? AND generation=?",
+                params![pod, vm, data, ns, id, generation],
             )?;
             ensure!(written == 1, "stale metadata");
             id
@@ -392,15 +399,24 @@ pub fn observe(
     watch: bool,
 ) -> Result<Value> {
     let t = c.transaction()?;
-    let mut seq = sequence(&t, ns)?;
+    let seq = sequence(&t, ns)?;
     fault_point!("lock.catalog.observe");
-    let mut initial = match &target {
-        Lookup::Id(Kind::Metadata, id) => metadata(&t, ns, id)?,
+    let initial = snapshot(&t, ns, &target)?;
+    t.commit()?;
+    if !watch {
+        return Ok(initial);
+    }
+    watch_events(c, s, ns, target, initial, seq)
+}
+
+fn snapshot(t: &Transaction, ns: &str, target: &Lookup) -> Result<Value> {
+    Ok(match target {
+        Lookup::Id(Kind::Metadata, id) => metadata(t, ns, id)?,
         Lookup::Named { extension, name } => {
-            lookup_metadata(&t, "extension=? AND name=?", &[&ns, extension, name])?
+            lookup_metadata(t, "extension=? AND name=?", &[&ns, extension, name])?
         }
-        Lookup::Id(Kind::Pod, pod) => load(&t, ns, pod)?.resource(),
-        Lookup::Id(Kind::Vm, vm) => load_vm(&t, ns, vm)?.resource(),
+        Lookup::Id(Kind::Pod, pod) => load(t, ns, pod)?.resource(),
+        Lookup::Id(Kind::Vm, vm) => load_vm(t, ns, vm)?.resource(),
         Lookup::Id(Kind::Namespace, _) => {
             let objects = t
                 .prepare(&format!("{METADATA} ORDER BY id"))?
@@ -408,13 +424,24 @@ pub fn observe(
                 .and_then(metadata_resource)
                 .collect::<Result<Vec<_>>>()?;
             let (cpus, memory_mib) = supervisor::host_capacity()?;
-            json!({"global":{"cpus":cpus,"memory_mib":memory_mib},"metadata":objects,"pods":list(&t,ns)?.iter().map(Pod::resource).collect::<Vec<_>>()})
+            let pods = list(t, ns)?;
+            json!({
+                "global": {"cpus": cpus, "memory_mib": memory_mib},
+                "metadata": objects,
+                "pods": pods.iter().map(Pod::resource).collect::<Vec<_>>(),
+            })
         }
-    };
-    t.commit()?;
-    if !watch {
-        return Ok(initial);
-    }
+    })
+}
+
+fn watch_events(
+    c: &Connection,
+    s: &UnixStream,
+    ns: &str,
+    target: Lookup,
+    mut initial: Value,
+    mut seq: i64,
+) -> Result<Value> {
     s.set_write_timeout(Some(Duration::from_secs(30)))?;
     send(s, &initial)?;
     let mut stmt = c.prepare(
@@ -515,6 +542,14 @@ pub fn provision(
     })
 }
 
+fn journal_storage(t: &Transaction, vm: &Vm, supervisor: Option<&str>) -> Result<()> {
+    t.execute(
+        "INSERT INTO storage_journal(vm,supervisor) VALUES(?,?)",
+        params![vm.storage(), supervisor],
+    )?;
+    Ok(())
+}
+
 fn stage_storage(
     c: &mut Connection,
     supervisor: Option<&str>,
@@ -526,10 +561,7 @@ fn stage_storage(
     fault_point!("lock.catalog.stage");
     for v in &p.vms[first..] {
         ensure!(!v.dir().try_exists()?, "VM directory already exists");
-        t.execute(
-            "INSERT INTO storage_journal(vm,supervisor) VALUES(?,?)",
-            params![v.storage(), supervisor],
-        )?;
+        journal_storage(&t, v, supervisor)?;
     }
     t.commit()?;
 
@@ -688,7 +720,7 @@ pub fn stage_publish<'a>(
     c: &'a mut Connection,
     p: &mut Pod,
     index: Option<usize>,
-) -> Result<rusqlite::Transaction<'a>> {
+) -> Result<Transaction<'a>> {
     let t = c.transaction_with_behavior(Immediate)?;
     fault_point!("lock.catalog.publish");
     assign_lease(&t, p, index)?;
@@ -809,7 +841,7 @@ fn commit_move(c: &mut Connection, src: &Pod, next: &Pod) -> Result<()> {
          WHERE id=? AND pod=? AND generation=?",
         params![
             next.id,
-            i64::try_from(v.index)?,
+            v.index,
             vm_status(v)?,
             v.id,
             src.id,
@@ -825,20 +857,11 @@ fn commit_move(c: &mut Connection, src: &Pod, next: &Pod) -> Result<()> {
         "UPDATE leases SET pod=? WHERE pod=?",
         params![next.id, src.id],
     )?;
-    let ids = t
-        .prepare("SELECT id FROM metadata WHERE owner_pod=?")?
-        .query_map([&src.id], |r| r.get::<_, String>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    for id in ids {
-        delete_metadata(&t, &src.namespace, &id)?;
-    }
+    delete_owned_metadata(&t, &src.namespace, Resource::Pod(&src.id))?;
     t.execute("DELETE FROM pods WHERE id=?", [&src.id])?;
     if v.storage() != src.vms[0].storage() {
         t.execute("DELETE FROM storage_journal WHERE vm=?", [v.storage()])?;
-        t.execute(
-            "INSERT INTO storage_journal(vm,supervisor) VALUES(?,?)",
-            params![src.vms[0].storage(), next.id],
-        )?;
+        journal_storage(&t, &src.vms[0], Some(&next.id))?;
     }
     event(&t, &next.namespace, &next.resource())?;
     event(&t, &src.namespace, &json!({"deleted":true,"pod":src.id}))?;
@@ -848,13 +871,7 @@ fn commit_move(c: &mut Connection, src: &Pod, next: &Pod) -> Result<()> {
 pub fn remove_sidecar(c: &mut Connection, next: &Pod, v: &Vm) -> Result<()> {
     let t = c.transaction_with_behavior(Immediate)?;
     fault_point!("lock.catalog.remove_sidecar");
-    let ids = t
-        .prepare("SELECT id FROM metadata WHERE owner_vm=?")?
-        .query_map([&v.id], |r| r.get::<_, String>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    for id in ids {
-        delete_metadata(&t, &next.namespace, &id)?;
-    }
+    delete_owned_metadata(&t, &next.namespace, Resource::Vm(&v.id))?;
     if v.lease.is_some() {
         t.execute("DELETE FROM leases WHERE pod=?", [&next.id])?;
     }
@@ -868,13 +885,10 @@ pub fn remove_sidecar(c: &mut Connection, next: &Pod, v: &Vm) -> Result<()> {
     for member in &next.vms[v.index..] {
         t.execute(
             "UPDATE vms SET position=? WHERE id=?",
-            params![i64::try_from(member.index)?, member.id],
+            params![member.index, member.id],
         )?;
     }
-    t.execute(
-        "INSERT INTO storage_journal(vm,supervisor) VALUES(?,?)",
-        params![v.storage(), next.id],
-    )?;
+    journal_storage(&t, v, Some(&next.id))?;
     event(&t, &next.namespace, &next.resource())?;
     t.commit()?;
     Ok(())
@@ -890,7 +904,7 @@ fn publish_members(c: &mut Connection, p: &mut Pod, first: usize) -> Result<()> 
             params![
                 p.id,
                 p.namespace,
-                i64::try_from(p.generation)?,
+                p.generation,
                 pack(&p.spec)?,
                 pod_status(p)?
             ],
@@ -899,7 +913,7 @@ fn publish_members(c: &mut Connection, p: &mut Pod, first: usize) -> Result<()> 
     finish_members(t, p, first)
 }
 
-fn finish_members(t: rusqlite::Transaction<'_>, p: &mut Pod, first: usize) -> Result<()> {
+fn finish_members(t: Transaction<'_>, p: &mut Pod, first: usize) -> Result<()> {
     assign_lease(&t, p, None)?;
     {
         let mut insert = t.prepare(
@@ -911,8 +925,8 @@ fn finish_members(t: rusqlite::Transaction<'_>, p: &mut Pod, first: usize) -> Re
             let written = insert.execute(params![
                 v.id,
                 p.id,
-                i64::try_from(v.index)?,
-                i64::try_from(v.generation)?,
+                v.index,
+                v.generation,
                 pack(&v.machine)?,
                 vm_status(v)?
             ])?;
@@ -954,7 +968,7 @@ pub fn replace_contents(
         fault_point!("lock.catalog.replace");
         let written = t.execute(
             "UPDATE pods SET spec=?,generation=generation+1 WHERE id=? AND generation=?",
-            params![pack(&p.spec)?, p.id, i64::try_from(target.generation)?],
+            params![pack(&p.spec)?, p.id, target.generation],
         )?;
         ensure!(written == 1, "stale pod");
         if lease.is_some() && !p.vms.iter().any(|v| v.machine.uplink) {
@@ -963,14 +977,11 @@ pub fn replace_contents(
         // The metadata foreign key protects owners that would disappear.
         t.execute(
             "DELETE FROM vms WHERE pod=? AND position>=?",
-            params![p.id, i64::try_from(p.vms.len())?],
+            params![p.id, p.vms.len()],
         )
         .context("cannot remove VMs with owned metadata")?;
         for vm in &target.vms {
-            t.execute(
-                "INSERT INTO storage_journal(vm,supervisor) VALUES(?,?)",
-                params![vm.storage(), p.id],
-            )?;
+            journal_storage(&t, vm, Some(&p.id))?;
         }
         fault_point!("replace.staged");
         finish_members(t, p, 0)
@@ -1204,7 +1215,7 @@ mod tests {
         let mut c = Connection::open_in_memory()?;
         schema(&c)?;
         let spec = json!({"extension":"app","name":"key","owner":"global","data":{}});
-        let object = create(
+        let object = broker::create(
             &mut c,
             "test",
             Kind::Metadata,
@@ -1213,7 +1224,7 @@ mod tests {
         assert_eq!(object["spec"], spec);
         let id = object["metadata"].as_str().unwrap();
         let mut replace = |spec: Value| {
-            update(
+            broker::update(
                 &mut c,
                 "test",
                 Kind::Metadata,
