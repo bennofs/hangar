@@ -1,0 +1,764 @@
+diff --git a/Documentation/filesystems/overlayfs.rst b/Documentation/filesystems/overlayfs.rst
+index a478f69..7a3bda0 100644
+--- a/Documentation/filesystems/overlayfs.rst
++++ b/Documentation/filesystems/overlayfs.rst
+@@ -163,6 +163,38 @@ serve any purpose.  A merge directory containing regular files with the xattr
+ This is needed to avoid the overhead of checking the "trusted.overlay.whiteout"
+ on all entries during readdir in the common case.
+ 
++Lower root lookup and readdir cache
++-----------------------------------
++
++For a large number of static layers with mostly disjoint root names,
++specify "lower_root_cache=on" at mount time.  The default is off.  Before
++publishing the mount, overlayfs reads each lower root directory and builds
++a table of name fingerprints and layer numbers together with a merged
++lower listing.  This costs mount time and memory proportional to the
++number of root entries.  No subdirectories are scanned.  Both structures
++are shared until superblock teardown.
++
++Without an upper directory, readdir walks the saved root listing directly.
++With an upper directory, a new root listing reads only the upper and
++combines its entries with pointers to the saved lower records.  The
++pointers follow the usual merge order and live as long as that version
++of the listing has open readers.  Inode translation and xattr whiteout
++checks may still require individual lookups.  Rewinding an open directory
++after a change refreshes its view.  Subdirectory readdir is unchanged.
++
++Upper lookup still runs first.  For a unique fingerprint, overlayfs checks
++the actual name on that layer.  A miss skips lower lookup.  Duplicate
++fingerprints use the ordinary layer walk.  A redirect invalidates the
++original search range.  Directory enumeration, copy-up and whiteouts
++retain their usual semantics.  This option is independent of "index".
++
++Use only stable, complete, bytewise directory listings.  Changing lower
++names or access policy while mounted can invalidate negative results.
++The mounting credentials need read and search access on each lower root.
++Supported lower filesystems are tmpfs, ext4, EROFS and SquashFS.  Encrypted
++and casefolded roots, metacopy and data-only layers are unsupported.
++A reported scan or allocation failure aborts the mount.
++
+ readdir
+ -------
+ 
+diff --git a/fs/overlayfs/Makefile b/fs/overlayfs/Makefile
+index 5648954..2f6dffe 100644
+--- a/fs/overlayfs/Makefile
++++ b/fs/overlayfs/Makefile
+@@ -6,4 +6,4 @@
+ obj-$(CONFIG_OVERLAY_FS) += overlay.o
+ 
+ overlay-objs := super.o namei.o util.o inode.o file.o dir.o readdir.o \
+-		copy_up.o export.o params.o xattrs.o
++		copy_up.o export.o params.o xattrs.o root_cache.o
+diff --git a/fs/overlayfs/namei.c b/fs/overlayfs/namei.c
+index a101fa1..f94ff6f 100644
+--- a/fs/overlayfs/namei.c
++++ b/fs/overlayfs/namei.c
+@@ -1133,7 +1133,7 @@ static int ovl_lookup_layers(struct ovl_lookup_ctx *ctx, struct ovl_lookup_data
+ 	bool upperopaque = false;
+ 	bool uppermetacopy = false;
+ 	int metacopy_size = 0;
+-	unsigned int i;
++	unsigned int first = 0, end, i;
+ 	int err;
+ 
+ 	upperdir = ovl_dentry_upper(dentry->d_parent);
+@@ -1177,14 +1177,24 @@ static int ovl_lookup_layers(struct ovl_lookup_ctx *ctx, struct ovl_lookup_data
+ 		upperopaque = d->opaque;
+ 	}
+ 
+-	if (!d->stop && ovl_numlower(poe)) {
++	end = ovl_numlower(poe);
++	if (ofs->root_cache && !d->stop && !d->redirect && poe == roe)
++		ovl_root_range(ofs->root_cache, &d->name, &first, &end);
++
++	if (!d->stop && end) {
++		unsigned int capacity = ofs->numlayer - 1;
++
++		/* A redirect can resume the walk on a different stack. */
++		if (ofs->root_cache && !check_redirect && !d->redirect)
++			capacity = end - first;
+ 		err = -ENOMEM;
+-		ctx->stack = ovl_stack_alloc(ofs->numlayer - 1);
++		ctx->stack = ovl_stack_alloc(capacity);
+ 		if (!ctx->stack)
+ 			return err;
+ 	}
+ 
+-	for (i = 0; !d->stop && i < ovl_numlower(poe); i++) {
++	/* Keep d->last relative to the real stack for xattrs and whiteouts. */
++	for (i = first; !d->stop && i < end; i++) {
+ 		struct ovl_path lower = ovl_lowerstack(poe)[i];
+ 
+ 		if (!ovl_check_follow_redirect(d)) {
+@@ -1269,6 +1279,9 @@ static int ovl_lookup_layers(struct ovl_lookup_ctx *ctx, struct ovl_lookup_data
+ 			/* Find the current layer on the root dentry */
+ 			i = lower.layer->idx - 1;
+ 		}
++		/* The cached range applies only to the original name. */
++		if (d->redirect)
++			end = ovl_numlower(poe);
+ 	}
+ 
+ 	/*
+@@ -1473,6 +1486,8 @@ struct dentry *ovl_lookup(struct inode *dir, struct dentry *dentry,
+ 
+ bool ovl_lower_positive(struct dentry *dentry)
+ {
++	struct ovl_fs *ofs = OVL_FS(dentry->d_sb);
++	unsigned int first = 0, end;
+ 	struct ovl_entry *poe = OVL_E(dentry->d_parent);
+ 	const struct qstr *name = &dentry->d_name;
+ 	const struct cred *old_cred;
+@@ -1493,7 +1508,11 @@ bool ovl_lower_positive(struct dentry *dentry)
+ 
+ 	old_cred = ovl_override_creds(dentry->d_sb);
+ 	/* Positive upper -> have to look up lower to see whether it exists */
+-	for (i = 0; !done && !positive && i < ovl_numlower(poe); i++) {
++	end = ovl_numlower(poe);
++	if (ofs->root_cache && dentry->d_parent == dentry->d_sb->s_root)
++		ovl_root_range(ofs->root_cache, name, &first, &end);
++
++	for (i = first; !done && !positive && i < end; i++) {
+ 		struct dentry *this;
+ 		struct ovl_path *parentpath = &ovl_lowerstack(poe)[i];
+ 
+diff --git a/fs/overlayfs/overlayfs.h b/fs/overlayfs/overlayfs.h
+index f0a6166..3c1e23c 100644
+--- a/fs/overlayfs/overlayfs.h
++++ b/fs/overlayfs/overlayfs.h
+@@ -732,6 +732,16 @@ static inline void ovl_inode_unlock(struct inode *inode)
+ }
+ 
+ 
++/* root_cache.c */
++int ovl_build_root_cache(struct dentry *root);
++int ovl_root_index_name(struct ovl_root_cache *cache, unsigned int layer,
++			const char *name, int len);
++int ovl_read_root_lower(struct dentry *root);
++void ovl_destroy_dir_cache(struct ovl_dir_cache *cache);
++void ovl_free_root_cache(struct ovl_root_cache *cache);
++void ovl_root_range(const struct ovl_root_cache *cache, const struct qstr *name,
++		    unsigned int *first, unsigned int *end);
++
+ /* namei.c */
+ int ovl_check_fb_len(struct ovl_fb *fb, int fb_len);
+ 
+diff --git a/fs/overlayfs/ovl_entry.h b/fs/overlayfs/ovl_entry.h
+index 04c9ddf..62a24f5 100644
+--- a/fs/overlayfs/ovl_entry.h
++++ b/fs/overlayfs/ovl_entry.h
+@@ -10,6 +10,7 @@ struct ovl_config {
+ 	char *workdir;
+ 	char **lowerdirs;
+ 	bool default_permissions;
++	bool lower_root_cache;
+ 	int redirect_mode;
+ 	int verity_mode;
+ 	bool index;
+@@ -58,6 +59,8 @@ struct ovl_entry {
+ 
+ /* private information held for overlayfs's superblock */
+ struct ovl_fs {
++	struct ovl_root_cache *root_cache;
++	struct ovl_dir_cache *root_listing;
+ 	unsigned int numlayer;
+ 	/* Number of unique fs among layers including upper fs */
+ 	unsigned int numfs;
+diff --git a/fs/overlayfs/params.c b/fs/overlayfs/params.c
+index 486e10c..cbcc10a 100644
+--- a/fs/overlayfs/params.c
++++ b/fs/overlayfs/params.c
+@@ -56,6 +56,7 @@ enum ovl_opt {
+ 	Opt_nfs_export,
+ 	Opt_userxattr,
+ 	Opt_xino,
++	Opt_lower_root_cache,
+ 	Opt_metacopy,
+ 	Opt_verity,
+ 	Opt_fsync,
+@@ -190,6 +191,7 @@ const struct fs_parameter_spec ovl_parameter_spec[] = {
+ 	fsparam_enum("nfs_export",          Opt_nfs_export, ovl_parameter_bool),
+ 	fsparam_flag("userxattr",           Opt_userxattr),
+ 	fsparam_enum("xino",                Opt_xino, ovl_parameter_xino),
++	fsparam_enum("lower_root_cache",    Opt_lower_root_cache, ovl_parameter_bool),
+ 	fsparam_enum("metacopy",            Opt_metacopy, ovl_parameter_bool),
+ 	fsparam_enum("verity",              Opt_verity, ovl_parameter_verity),
+ 	fsparam_enum("fsync",               Opt_fsync, ovl_parameter_fsync),
+@@ -691,6 +693,9 @@ static int ovl_parse_param(struct fs_context *fc, struct fs_parameter *param)
+ 	case Opt_xino:
+ 		config->xino = result.uint_32;
+ 		break;
++	case Opt_lower_root_cache:
++		config->lower_root_cache = result.uint_32;
++		break;
+ 	case Opt_metacopy:
+ 		config->metacopy = result.uint_32;
+ 		ctx->set.metacopy = true;
+@@ -862,6 +867,8 @@ void ovl_free_fs(struct ovl_fs *ofs)
+ 	struct vfsmount **mounts;
+ 	unsigned i;
+ 
++	ovl_destroy_dir_cache(ofs->root_listing);
++	ovl_free_root_cache(ofs->root_cache);
+ 	ovl_inuse_unlock_all(ofs);
+ 	iput(ofs->workbasedir_trap);
+ 	iput(ofs->workdir_trap);
+@@ -1086,6 +1093,11 @@ int ovl_fs_params_verify(const struct ovl_fs_context *ctx,
+ 		 */
+ 	}
+ 
++	if (config->lower_root_cache && (config->metacopy || ctx->nr_data)) {
++		pr_err("lower_root_cache does not support metacopy or data-only layers\n");
++		return -EINVAL;
++	}
++
+ 	return 0;
+ }
+ 
+@@ -1128,6 +1140,8 @@ int ovl_show_options(struct seq_file *m, struct dentry *dentry)
+ 		seq_show_option(m, "upperdir", ofs->config.upperdir);
+ 		seq_show_option(m, "workdir", ofs->config.workdir);
+ 	}
++	if (ofs->config.lower_root_cache)
++		seq_puts(m, ",lower_root_cache=on");
+ 	if (ofs->config.default_permissions)
+ 		seq_puts(m, ",default_permissions");
+ 	if (ofs->config.redirect_mode != ovl_redirect_mode_def())
+diff --git a/fs/overlayfs/readdir.c b/fs/overlayfs/readdir.c
+index efa3964..f0f0e83 100644
+--- a/fs/overlayfs/readdir.c
++++ b/fs/overlayfs/readdir.c
+@@ -27,12 +27,16 @@ struct ovl_cache_entry {
+ 	bool is_upper;
+ 	bool is_whiteout;
+ 	bool check_xwhiteout;
++	bool in_lowest;
+ 	const char *c_name;
+ 	int c_len;
+ 	char name[];
+ };
+ 
+ struct ovl_dir_cache {
++	/* Snapshot of upper entries interleaved with borrowed lower entries. */
++	struct ovl_cache_entry **view;
++	size_t nr;
+ 	long refcount;
+ 	u64 version;
+ 	struct list_head entries;
+@@ -40,6 +44,8 @@ struct ovl_dir_cache {
+ };
+ 
+ struct ovl_readdir_data {
++	struct ovl_root_cache *index;
++	unsigned int layer;
+ 	struct dir_context ctx;
+ 	const struct file *user_file;
+ 	struct dentry *dentry;
+@@ -179,7 +185,8 @@ static struct ovl_cache_entry *ovl_cache_entry_new(struct ovl_readdir_data *rdd,
+ {
+ 	struct ovl_cache_entry *p;
+ 
+-	p = kmalloc(struct_size(p, name, len + 1), GFP_KERNEL);
++	p = kmalloc(struct_size(p, name, len + 1),
++		    rdd->index ? GFP_KERNEL_ACCOUNT : GFP_KERNEL);
+ 	if (!p)
+ 		return NULL;
+ 
+@@ -192,6 +199,7 @@ static struct ovl_cache_entry *ovl_cache_entry_new(struct ovl_readdir_data *rdd,
+ 	/* Defer setting d_ino for upper entry to ovl_iterate() */
+ 	if (ovl_calc_d_ino(rdd, p))
+ 		p->ino = 0;
++	p->in_lowest = rdd->is_lowest;
+ 	p->is_upper = rdd->is_upper;
+ 	p->is_whiteout = false;
+ 	/* Defer check for overlay.whiteout to ovl_iterate() */
+@@ -249,6 +257,7 @@ static int ovl_fill_lowest(struct ovl_readdir_data *rdd,
+ 
+ 	p = ovl_cache_entry_find(rdd->root, c_name, c_len);
+ 	if (p) {
++		p->in_lowest = true;
+ 		list_move_tail(&p->l_node, &rdd->middle);
+ 		return 0;
+ 	} else {
+@@ -281,16 +290,20 @@ void ovl_cache_free(struct list_head *list)
+ 	INIT_LIST_HEAD(list);
+ }
+ 
+-void ovl_dir_cache_free(struct inode *inode)
++void ovl_destroy_dir_cache(struct ovl_dir_cache *cache)
+ {
+-	struct ovl_dir_cache *cache = ovl_dir_cache(inode);
+-
+ 	if (cache) {
++		kvfree(cache->view);
+ 		ovl_cache_free(&cache->entries);
+ 		kfree(cache);
+ 	}
+ }
+ 
++void ovl_dir_cache_free(struct inode *inode)
++{
++	ovl_destroy_dir_cache(ovl_dir_cache(inode));
++}
++
+ static void ovl_cache_put(struct ovl_dir_file *od, struct inode *inode)
+ {
+ 	struct ovl_dir_cache *cache = od->cache;
+@@ -301,8 +314,7 @@ static void ovl_cache_put(struct ovl_dir_file *od, struct inode *inode)
+ 		if (ovl_dir_cache(inode) == cache)
+ 			ovl_set_dir_cache(inode, NULL);
+ 
+-		ovl_cache_free(&cache->entries);
+-		kfree(cache);
++		ovl_destroy_dir_cache(cache);
+ 	}
+ }
+ 
+@@ -317,6 +329,12 @@ static bool ovl_fill_merge(struct dir_context *ctx, const char *name,
+ 	char *cf_name = NULL;
+ 	int c_len = 0, ret;
+ 
++	/* Index even entries hidden by another layer, before deduplication. */
++	if (rdd->index) {
++		rdd->err = ovl_root_index_name(rdd->index, rdd->layer, name, namelen);
++		if (rdd->err)
++			return false;
++	}
+ 	if (ofs->casefold)
+ 		c_len = ovl_casefold(rdd, name, namelen, &cf_name);
+ 
+@@ -365,8 +383,8 @@ static int ovl_check_whiteouts(const struct path *path, struct ovl_readdir_data
+ 		if (!IS_ERR(dentry)) {
+ 			p->is_whiteout = ovl_is_whiteout(dentry);
+ 			dput(dentry);
+-		} else if (PTR_ERR(dentry) == -EINTR) {
+-			err = -EINTR;
++		} else if (rdd->index || PTR_ERR(dentry) == -EINTR) {
++			err = PTR_ERR(dentry);
+ 			break;
+ 		}
+ 	}
+@@ -426,7 +444,8 @@ static void ovl_dir_reset(struct file *file)
+ }
+ 
+ static int ovl_dir_read_merged(struct dentry *dentry, struct list_head *list,
+-	struct rb_root *root, const struct file *user_file)
++			       struct rb_root *root, const struct file *user_file,
++			       struct ovl_root_cache *index)
+ {
+ 	int err;
+ 	struct path realpath;
+@@ -444,8 +463,11 @@ static int ovl_dir_read_merged(struct dentry *dentry, struct list_head *list,
+ 	const struct ovl_layer *layer;
+ 	struct ovl_fs *ofs = OVL_FS(dentry->d_sb);
+ 
+-	for (idx = 0; idx != -1; idx = next) {
++	/* At mount time skip the upper, which can change independently. */
++	rdd.index = index;
++	for (idx = index ? 1 : 0; idx != -1; idx = next) {
+ 		next = ovl_path_next(idx, dentry, &realpath, &layer);
++		rdd.layer = layer->idx;
+ 
+ 		if (ofs->casefold)
+ 			rdd.map = sb_encoding(realpath.dentry->d_sb);
+@@ -472,11 +494,88 @@ static int ovl_dir_read_merged(struct dentry *dentry, struct list_head *list,
+ 	return err;
+ }
+ 
++/* Root dentry and xwhiteout flags are initialized, but not yet published. */
++int ovl_read_root_lower(struct dentry *root)
++{
++	struct ovl_fs *ofs = OVL_FS(root->d_sb);
++	struct ovl_dir_cache *lower;
++	int err;
++
++	lower = kzalloc(sizeof(*lower), GFP_KERNEL_ACCOUNT);
++	if (!lower)
++		return -ENOMEM;
++	INIT_LIST_HEAD(&lower->entries);
++	lower->refcount = 1; /* Held until superblock teardown. */
++	ofs->root_listing = lower;
++	err = ovl_dir_read_merged(root, &lower->entries, &lower->root, NULL,
++				  ofs->root_cache);
++	if (!err)
++		lower->nr = list_count_nodes(&lower->entries);
++	return err;
++}
++
++/*
++ * Keep the same offsets as ovl_fill_lowest(): lowest names first, even
++ * when shadowed, then remaining upper names, then the remaining lowers.
++ * Only upper entries belong to this version. Lower records are borrowed
++ * from the superblock and must survive concurrent readers and rewind.
++ */
++static int ovl_root_view(struct file *file, struct ovl_dir_cache *cache,
++			 struct ovl_dir_cache *lower)
++{
++	struct dentry *root = file->f_path.dentry;
++	struct ovl_readdir_data rdd = {
++		.ctx.actor = ovl_fill_merge,
++		.ctx.count = INT_MAX,
++		.user_file = file,
++		.dentry = root,
++		.list = &cache->entries,
++		.root = &cache->root,
++		.is_upper = true,
++	};
++	struct ovl_cache_entry *p, *upper;
++	struct path path;
++	size_t capacity;
++	int err;
++
++	ovl_path_upper(root, &path);
++	rdd.in_xwhiteouts_dir = OVL_FS(root->d_sb)->layers[0].has_xwhiteouts &&
++				ovl_dentry_has_xwhiteouts(root);
++	err = ovl_dir_read(&path, &rdd);
++	if (err)
++		return err;
++
++	capacity = size_add(lower->nr, list_count_nodes(&cache->entries));
++	cache->view = kvcalloc(capacity, sizeof(*cache->view), GFP_KERNEL_ACCOUNT);
++	if (!cache->view)
++		return -ENOMEM;
++
++	list_for_each_entry(p, &lower->entries, l_node) {
++		if (!p->in_lowest)
++			break;
++		upper = ovl_cache_entry_find(&cache->root, p->name, p->len);
++		if (upper)
++			upper->in_lowest = true;
++		cache->view[cache->nr++] = upper ?: p;
++	}
++	list_for_each_entry(upper, &cache->entries, l_node) {
++		if (!upper->in_lowest)
++			cache->view[cache->nr++] = upper;
++	}
++	list_for_each_entry_from(p, &lower->entries, l_node) {
++		if (!ovl_cache_entry_find(&cache->root, p->name, p->len))
++			cache->view[cache->nr++] = p;
++	}
++	return 0;
++}
++
+ static void ovl_seek_cursor(struct ovl_dir_file *od, loff_t pos)
+ {
+ 	struct list_head *p;
+ 	loff_t off = 0;
+ 
++	if (od->cache->view)
++		return;
+ 	list_for_each(p, &od->cache->entries) {
+ 		if (off >= pos)
+ 			break;
+@@ -492,7 +591,14 @@ static struct ovl_dir_cache *ovl_dir_cache_get(struct file *file)
+ 	struct dentry *dentry = file->f_path.dentry;
+ 	struct ovl_dir_cache *cache;
+ 	struct inode *inode = d_inode(dentry);
++	struct ovl_dir_cache *lower = NULL;
+ 
++	if (dentry == dentry->d_sb->s_root)
++		lower = OVL_FS(dentry->d_sb)->root_listing;
++	if (lower && !ovl_dentry_upper(dentry)) {
++		lower->refcount++;
++		return lower;
++	}
+ 	cache = ovl_dir_cache(inode);
+ 	if (cache && ovl_inode_version_get(inode) == cache->version) {
+ 		WARN_ON(!cache->refcount);
+@@ -509,10 +615,12 @@ static struct ovl_dir_cache *ovl_dir_cache_get(struct file *file)
+ 	INIT_LIST_HEAD(&cache->entries);
+ 	cache->root = RB_ROOT;
+ 
+-	res = ovl_dir_read_merged(dentry, &cache->entries, &cache->root, file);
++	if (lower)
++		res = ovl_root_view(file, cache, lower);
++	else
++		res = ovl_dir_read_merged(dentry, &cache->entries, &cache->root, file, NULL);
+ 	if (res) {
+-		ovl_cache_free(&cache->entries);
+-		kfree(cache);
++		ovl_destroy_dir_cache(cache);
+ 		return ERR_PTR(res);
+ 	}
+ 
+@@ -556,8 +664,8 @@ static u64 ovl_remap_lower_ino(u64 ino, int xinobits, int fsid,
+  * Also checks the overlay.whiteout xattr by doing a full lookup which will return
+  * negative in this case.
+  */
+-static int ovl_cache_update(const struct path *path, struct ovl_cache_entry *p, bool update_ino)
+-
++static int ovl_cache_resolve(const struct path *path, const struct ovl_cache_entry *p,
++			     bool update_ino, u64 *result, bool *whiteout)
+ {
+ 	struct dentry *dir = path->dentry;
+ 	struct ovl_fs *ofs = OVL_FS(dir->d_sb);
+@@ -585,7 +693,7 @@ static int ovl_cache_update(const struct path *path, struct ovl_cache_entry *p,
+ 	this = lookup_one(mnt_idmap(path->mnt), &QSTR_LEN(p->name, p->len), dir);
+ 	if (IS_ERR_OR_NULL(this) || !this->d_inode) {
+ 		/* Mark a stale entry */
+-		p->is_whiteout = true;
++		*whiteout = true;
+ 		if (IS_ERR(this)) {
+ 			err = PTR_ERR(this);
+ 			this = NULL;
+@@ -624,7 +732,7 @@ get:
+ 	}
+ 
+ out:
+-	p->ino = ino;
++	*result = ino;
+ 	dput(this);
+ 	return err;
+ 
+@@ -634,6 +742,12 @@ fail:
+ 	goto out;
+ }
+ 
++static int ovl_cache_update(const struct path *path, struct ovl_cache_entry *p,
++			    bool update_ino)
++{
++	return ovl_cache_resolve(path, p, update_ino, &p->ino, &p->is_whiteout);
++}
++
+ static bool ovl_fill_plain(struct dir_context *ctx, const char *name,
+ 			  int namelen, loff_t offset, u64 ino,
+ 			  unsigned int d_type)
+@@ -899,21 +1013,36 @@ static int ovl_iterate(struct file *file, struct dir_context *ctx)
+ 		ovl_seek_cursor(od, ctx->pos);
+ 	}
+ 
+-	while (od->cursor != &od->cache->entries) {
+-		p = list_entry(od->cursor, struct ovl_cache_entry, l_node);
+-		if (!p->is_whiteout) {
+-			if (!p->ino || p->check_xwhiteout) {
+-				err = ovl_cache_update(&file->f_path, p, !p->ino);
+-				if (err)
+-					goto out;
+-			}
+-		}
+-		/* ovl_cache_update() sets is_whiteout on stale entry */
+-		if (!p->is_whiteout) {
+-			if (!dir_emit(ctx, p->name, p->len, p->ino, p->type))
++	for (;;) {
++		u64 ino;
++		bool whiteout;
++
++		if (od->cache->view) {
++			if ((u64)ctx->pos >= od->cache->nr)
++				break;
++			p = od->cache->view[ctx->pos];
++		} else {
++			if (od->cursor == &od->cache->entries)
+ 				break;
++			p = list_entry(od->cursor, struct ovl_cache_entry, l_node);
+ 		}
+-		od->cursor = p->l_node.next;
++		ino = p->ino;
++		whiteout = p->is_whiteout;
++		if (!whiteout && (!ino || p->check_xwhiteout)) {
++			/* Never write a transient lookup result to a shared lower. */
++			err = ovl_cache_resolve(&file->f_path, p, !ino, &ino, &whiteout);
++			if (p->is_upper || !ofs->root_listing ||
++			    dentry != dentry->d_sb->s_root) {
++				p->ino = ino;
++				p->is_whiteout = whiteout;
++			}
++			if (err)
++				goto out;
++		}
++		if (!whiteout && !dir_emit(ctx, p->name, p->len, ino, p->type))
++			break;
++		if (!od->cache->view)
++			od->cursor = p->l_node.next;
+ 		ctx->pos++;
+ 	}
+ 	err = 0;
+@@ -1092,7 +1221,7 @@ int ovl_check_empty_dir(struct dentry *dentry, struct list_head *list)
+ 	const struct cred *old_cred;
+ 
+ 	old_cred = ovl_override_creds(dentry->d_sb);
+-	err = ovl_dir_read_merged(dentry, list, &root, NULL);
++	err = ovl_dir_read_merged(dentry, list, &root, NULL, NULL);
+ 	ovl_revert_creds(old_cred);
+ 	if (err)
+ 		return err;
+diff --git a/fs/overlayfs/root_cache.c b/fs/overlayfs/root_cache.c
+new file mode 100644
+index 0000000..6a3aa61
+--- /dev/null
++++ b/fs/overlayfs/root_cache.c
+@@ -0,0 +1,156 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Immutable lookup hints for disjoint OverlayFS lower roots. */
++#include <linux/magic.h>
++#include <linux/mount.h>
++#include <linux/random.h>
++#include <linux/siphash.h>
++#include <linux/slab.h>
++#include <linux/xattr.h>
++#include "overlayfs.h"
++
++/*
++ * Zero denotes an empty slot. A repeated fingerprint (including a genuine
++ * hash collision) needs the normal layer walk. A false hit for an absent
++ * name is harmless because we always do a real lookup in the chosen layer.
++ */
++struct ovl_root_slot {
++	u64 hash;
++	unsigned int layer;
++};
++
++struct ovl_root_cache {
++	siphash_key_t key;
++	struct ovl_root_slot *slots;
++	unsigned int size;
++	unsigned int used;
++};
++
++static struct ovl_root_slot *ovl_root_slot(const struct ovl_root_cache *cache,
++					   u64 hash)
++{
++	unsigned int mask = cache->size - 1;
++	unsigned int i = hash & mask;
++
++	while (cache->slots[i].layer && cache->slots[i].hash != hash)
++		i = (i + 1) & mask;
++	return &cache->slots[i];
++}
++
++/* Keep at least half the slots free. Only the mounting task can resize. */
++static int ovl_root_grow(struct ovl_root_cache *cache)
++{
++	struct ovl_root_slot *old = cache->slots, *slots;
++	unsigned int i, size = cache->size;
++
++	if (size > UINT_MAX / 2)
++		return -EOVERFLOW;
++	slots = kvcalloc(size ? size * 2 : 256, sizeof(*slots),
++			 GFP_KERNEL_ACCOUNT);
++	if (!slots)
++		return -ENOMEM;
++	cache->slots = slots;
++	cache->size = size ? size * 2 : 256;
++	for (i = 0; i < size; i++) {
++		if (old[i].layer)
++			*ovl_root_slot(cache, old[i].hash) = old[i];
++		cond_resched();
++	}
++	kvfree(old);
++	return 0;
++}
++
++int ovl_root_index_name(struct ovl_root_cache *cache, unsigned int layer,
++			const char *name, int len)
++{
++	struct ovl_root_slot *slot;
++	u64 hash;
++	int err;
++
++	if (is_dot_dotdot(name, len))
++		return 0;
++	if (fatal_signal_pending(current))
++		return -EINTR;
++	if (cache->used >= cache->size / 2) {
++		err = ovl_root_grow(cache);
++		if (err)
++			return err;
++	}
++	hash = siphash(name, len, &cache->key);
++	slot = ovl_root_slot(cache, hash);
++	if (slot->layer) {
++		slot->layer = UINT_MAX;
++	} else {
++		slot->hash = hash;
++		slot->layer = layer;
++		cache->used++;
++	}
++	return 0;
++}
++
++static int ovl_check_root_layer(struct ovl_path *lower)
++{
++	struct inode *inode = d_inode(lower->dentry);
++
++	/* Negative hints require complete, stable, bytewise directory listings. */
++	switch (inode->i_sb->s_magic) {
++	case TMPFS_MAGIC:
++	case EROFS_SUPER_MAGIC_V1:
++	case SQUASHFS_MAGIC:
++	case EXT4_SUPER_MAGIC:
++		break;
++	default:
++		return -EOPNOTSUPP;
++	}
++	if (IS_CASEFOLDED(inode) || IS_ENCRYPTED(inode))
++		return -EOPNOTSUPP;
++
++	return inode_permission(mnt_idmap(lower->layer->mnt), inode, MAY_EXEC);
++}
++
++int ovl_build_root_cache(struct dentry *root)
++{
++	struct ovl_fs *ofs = OVL_FS(root->d_sb);
++	struct ovl_entry *oe = OVL_E(root);
++	struct ovl_root_cache *cache;
++	unsigned int i;
++	int err = 0;
++
++	if (ofs->casefold)
++		return -EOPNOTSUPP;
++	cache = kzalloc(sizeof(*cache), GFP_KERNEL_ACCOUNT);
++	if (!cache)
++		return -ENOMEM;
++	ofs->root_cache = cache;
++	get_random_bytes(&cache->key, sizeof(cache->key));
++	for (i = 0; i < ovl_numlower(oe); i++) {
++		err = ovl_check_root_layer(&ovl_lowerstack(oe)[i]);
++		if (err)
++			break;
++	}
++	if (!err)
++		err = ovl_read_root_lower(root);
++	return err;
++}
++
++void ovl_free_root_cache(struct ovl_root_cache *cache)
++{
++	if (cache) {
++		kvfree(cache->slots);
++		kfree(cache);
++	}
++}
++
++/* Narrow the caller's zero-based, half-open range of lower stack indices. */
++void ovl_root_range(const struct ovl_root_cache *cache, const struct qstr *name,
++		    unsigned int *first, unsigned int *end)
++{
++	unsigned int layer = 0;
++
++	if (cache->size)
++		layer = ovl_root_slot(cache, siphash(name->name, name->len,
++						    &cache->key))->layer;
++	if (layer != UINT_MAX) {
++		*first = layer ? layer - 1 : 0;
++		*end = layer;
++	}
++}
+diff --git a/fs/overlayfs/super.c b/fs/overlayfs/super.c
+index be78cb8..1d33eb4 100644
+--- a/fs/overlayfs/super.c
++++ b/fs/overlayfs/super.c
+@@ -1614,8 +1614,10 @@ int ovl_fill_super(struct super_block *sb, struct fs_context *fc)
+ 
+ 	sb->s_root = root_dentry;
+ 
++	/* From here on, shutdown of the rooted superblock owns cleanup. */
++	err = ofs->config.lower_root_cache ? ovl_build_root_cache(root_dentry) : 0;
+ 	ovl_revert_creds(old_cred);
+-	return 0;
++	return err;
+ 
+ out_free_oe:
+ 	ovl_free_entry(oe);
