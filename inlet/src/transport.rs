@@ -120,6 +120,7 @@ struct Operation {
     // Always the caller's token hash, even when running an upstream.
     weir_id: [u8; 32],
     app: crate::App,
+    path: Vec<String>,
     // Shared across the entire delegation tree, including sequential calls.
     remaining: Arc<AtomicUsize>,
 }
@@ -129,6 +130,7 @@ impl Operation {
         Self {
             weir_id,
             app,
+            path: Vec::new(),
             remaining: Arc::new(AtomicUsize::new(128)),
         }
     }
@@ -190,7 +192,8 @@ impl Operation {
             .ok_or_else(|| anyhow::anyhow!("unknown upstream"))?
             .clone();
         let (sender, receiver) = mpsc::channel(8);
-        let op = self.clone();
+        let mut op = self.clone();
+        op.path.push(upstream.to_owned());
         children.spawn(async move {
             let result = op.run(parent, receiver, tx.clone(), id).await;
             let _ = tx.send((id, result.unwrap_or(Response::Error))).await;
@@ -222,8 +225,11 @@ impl Operation {
             let mut streams = HashMap::<RequestId, (String, _)>::new();
             let mut open = true;
             let mut updated = None;
+            let mut forked = None;
             loop {
-                let event = if let Some(result) = updated.take() {
+                let event = if let Some(result) = forked.take() {
+                    Event::Forked(result)
+                } else if let Some(result) = updated.take() {
                     Event::Updated(result)
                 } else {
                     tokio::select! {
@@ -260,6 +266,23 @@ impl Operation {
                 for action in actions {
                     match action {
                         Action::Log(_) => continue,
+                        Action::Fork { state } => {
+                            ensure!(forked.is_none(), "multiple forks in one invocation");
+                            let source = node.clone();
+                            let app = self.app.clone();
+                            let caller = self.weir_id;
+                            let path = self.path.clone();
+                            forked = Some(
+                                self.app
+                                    .database(move |store| {
+                                        store.fork(caller, &path, &source, state, &app.config)
+                                    })
+                                    .await
+                                    .unwrap_or_else(|_| {
+                                        Err(inlet_weir::Denial::new(500, "fork failed"))
+                                    }),
+                            );
+                        }
                         Action::Update { revision, value } => {
                             ensure!(updated.is_none(), "multiple updates in one invocation");
                             let instance = node.clone();

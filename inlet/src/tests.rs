@@ -1156,28 +1156,7 @@ async fn persisted_delegation() -> Result<()> {
     fs::write(&config.weirs["pasiv"].spec.wasm, example("namespace")?)?;
 
     let app = Server::open(config.clone()).await?;
-    let login = |app: App| async move {
-        let pair = Pair::new(&app.config);
-        let (sub, credentials) = app
-            .provider
-            .as_ref()
-            .unwrap()
-            .login(
-                &app.client,
-                "https://inlet.test/callback",
-                "test-code",
-                &secret(""),
-                60,
-            )
-            .await
-            .unwrap();
-        let mut store = app.store.lock().await;
-        let access = pending(&mut store, &pair).unwrap();
-        let user = store.user(sub);
-        assert!(store.login(&user, credentials, access).unwrap());
-        pair
-    };
-    let pair = login(app.clone()).await;
+    let pair = test_login(&app).await;
     let root = scoped(&app, &pair.access_token, "pasiv").await?;
     {
         let policy = app.authenticate(&root).await.unwrap().instance;
@@ -1357,7 +1336,7 @@ async fn persisted_delegation() -> Result<()> {
     assert!(app.authenticate(&combined).await.is_err());
     assert_eq!(provider.refreshes.load(Ordering::SeqCst), 3);
     provider.invalid.store(false, Ordering::SeqCst);
-    login(app.clone()).await;
+    test_login(&app).await;
     assert!(app.authenticate(&combined).await.is_ok());
     let grandchild = issue(&app, "proxy", pasiv_upstream(&combined), Null, Null, 65536).await?;
     let access = app.authenticate(&grandchild).await.unwrap();
@@ -2394,4 +2373,155 @@ async fn subject_log_isolation_and_upgrade() -> Result<()> {
     // Simulate a database from before subject reads were supported.
     rusqlite::Connection::open(&config.database)?.execute_batch("DROP TABLE subject_logs")?;
     check(&Store::open(&config)?)
+}
+
+async fn test_login(app: &App) -> Pair {
+    let pair = Pair::new(&app.config);
+    let (sub, credentials) = app
+        .provider
+        .as_ref()
+        .unwrap()
+        .login(
+            &app.client,
+            "https://inlet.test/callback",
+            "test-code",
+            &secret(""),
+            60,
+        )
+        .await
+        .unwrap();
+    let mut store = app.store.lock().await;
+    let access = pending(&mut store, &pair).unwrap();
+    let user = store.user(sub);
+    assert!(store.login(&user, credentials, access).unwrap());
+    pair
+}
+
+#[tokio::test]
+#[ignore = "requires KVM and release wasm examples"]
+async fn fork_registrations() -> Result<()> {
+    use inlet_weir::Value::{Null, Text};
+    async fn call(app: &App, token: &str, id: &str) -> Result<UpstreamResponse> {
+        let node = app.authenticate(token).await.unwrap().instance;
+        transport::single(app.clone(), node, digest(token), serde_cbor::to_vec(&id)?).await
+    }
+    async fn provision(app: &App, token: &str, id: &str) -> Result<String> {
+        let UpstreamResponse::Data(bytes) = call(app, token, id).await? else {
+            anyhow::bail!("fork failed")
+        };
+        Ok(serde_cbor::from_slice(&bytes)?)
+    }
+
+    let (mut config, _, _dir) = fixture().await?;
+    fs::write(&config.weirs["pasiv"].spec.wasm, example("fork")?)?;
+    config.weirs.get_mut("pasiv").unwrap().spec.configuration = Text("config".into());
+    config.weirs.get_mut("pasiv").unwrap().spec.secrets = Text("secret".into());
+    let app = Server::open(config.clone()).await?;
+    let pair = test_login(&app).await;
+    let root = scoped(&app, &pair.access_token, "pasiv").await?;
+    let first = provision(&app, &root, "a").await?;
+    let second = provision(&app, &root, "b").await?;
+    assert_ne!(first, second);
+    let proxy = issue(&app, "proxy", pasiv_upstream(&root), Null, Null, 65536).await?;
+    let nested = provision(&app, &proxy, "c").await?;
+    let grant = issue(&app, "fork", pasiv_upstream(&first), Null, Null, 65536).await?;
+    let descendant = provision(&app, &grant, "d").await?;
+    drop(app);
+    let app = Server::open(config.clone()).await?;
+    let parent = app.authenticate(&root).await.unwrap().instance;
+    let child = app.authenticate(&first).await.unwrap().instance;
+    assert_eq!(child.env.configuration, parent.env.configuration);
+    assert_eq!(child.env.secrets, parent.env.secrets);
+    assert_eq!(
+        child.env.user.as_ref().unwrap().sub,
+        parent.env.user.as_ref().unwrap().sub
+    );
+    assert_eq!(parent.env.shared.current.read().unwrap().value, Null);
+    assert_eq!(child.env.shared.current.read().unwrap().revision, 0);
+    for (token, id) in [
+        (&first, "a"),
+        (&second, "b"),
+        (&nested, "c"),
+        (&descendant, "d"),
+    ] {
+        assert_eq!(
+            call(&app, token, id).await?,
+            UpstreamResponse::Data(serde_cbor::to_vec(&id)?)
+        );
+        assert!(matches!(
+            call(&app, token, "other").await?,
+            UpstreamResponse::Denied { code: 403, .. }
+        ));
+    }
+    let live = app.authenticate(&descendant).await.unwrap();
+    let next = Pair::new(&config);
+    assert!(
+        app.store
+            .lock()
+            .await
+            .rotate(digest(&pair.refresh_token), &next)?
+    );
+    assert!(!live.lifetime.valid());
+    for token in [&first, &second, &grant, &descendant] {
+        assert!(app.authenticate(token).await.is_err());
+    }
+    // A configured upstream called through a grant follows that grant.
+    assert!(app.authenticate(&nested).await.is_ok());
+    assert_eq!(
+        app.store.lock().await.revoke(digest(&proxy))?,
+        Status::NO_CONTENT
+    );
+    assert!(app.authenticate(&nested).await.is_err());
+    let renewed = scoped(&app, &next.access_token, "pasiv").await?;
+    let last = provision(&app, &renewed, "e").await?;
+    app.store.lock().await.logout(digest(&next.access_token))?;
+    assert!(app.authenticate(&last).await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn fork_scope_expiry_and_limits() -> Result<()> {
+    use inlet_weir::Value::{Bytes, Null};
+    let (mut config, _dir) = expiry_fixture().await?;
+    config.max_instances = 1;
+    // Reopen a database with the pre-fork module constraint.
+    drop(Store::open(&config)?);
+    let db = rusqlite::Connection::open(&config.database)?;
+    db.execute_batch("DROP TABLE forks; ALTER TABLE weirs ALTER COLUMN module SET NOT NULL")?;
+    let app = Server::open(config.clone()).await?;
+    let caller = scoped(&app, "static_client", connect::NAME).await?;
+    let source = app.authenticate(&caller).await.unwrap().instance;
+    let mut store = app.store.lock().await;
+    let fork = |store: &mut Store, state| store.fork(digest(&caller), &[], &source, state, &config);
+    assert_eq!(
+        fork(&mut store, Bytes(vec![0; inlet_weir::MAX_ENV]))?
+            .unwrap_err()
+            .code,
+        400
+    );
+    let token = fork(&mut store, Null)?.unwrap();
+    let access = store.lookup(digest(&token)).unwrap();
+    assert_eq!(fork(&mut store, Null)?.unwrap_err().code, 503);
+    assert!(db.query_row(
+        "SELECT expires_ms = expires * 1000 FROM weirs JOIN static_scopes
+        WHERE token_hash=? AND hash=?",
+        rusqlite::params![digest(&token), digest(&caller)],
+        |row| row.get::<_, bool>(0)
+    )?);
+    db.execute("UPDATE weirs SET expires_ms=0", [])?;
+    store.expire()?;
+    assert!(!access.lifetime.valid());
+    assert!(store.lookup(digest(&token)).is_err());
+    let replacement = fork(&mut store, Null)?.unwrap();
+    drop(store);
+    drop(app);
+    config.static_tokens.clear();
+    let app = Server::open(config).await?;
+    assert!(app.authenticate(&replacement).await.is_err());
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM weirs", [], |row| row
+            .get::<_, usize>(0))?,
+        0
+    );
+    Ok(())
 }

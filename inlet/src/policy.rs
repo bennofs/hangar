@@ -235,6 +235,18 @@ impl Instance {
         })
     }
 
+    pub fn fork(&self, shared: Arc<WeirState>) -> Arc<Self> {
+        Arc::new(Self {
+            runtime: self.runtime.clone(),
+            upstreams: self.upstreams.clone(),
+            subjects: self.subjects.clone(),
+            env: Env {
+                shared,
+                ..self.env.clone()
+            },
+        })
+    }
+
     // Bind the subject throughout a configured graph. Share repeated ancestors
     // without modifying the templates used by other logins or static grants.
     pub fn bind_root(&self, user: Arc<User>) -> Arc<Self> {

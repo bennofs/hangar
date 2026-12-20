@@ -49,3 +49,7 @@ crate-type = ["cdylib"]
 [[example]]
 name = "log"
 crate-type = ["cdylib"]
+
+[[example]]
+name = "fork"
+crate-type = ["cdylib"]

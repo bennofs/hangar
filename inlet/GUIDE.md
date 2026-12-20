@@ -616,7 +616,7 @@ automatic retention limit. Avoid logging secrets and monitor disk usage.
 
 ## Shared weir state
 
-Each registration starts with `env.state = State { revision: 0, value: Value::Null }`.
+A configured or delegated registration starts with `env.state = State { revision: 0, value: Value::Null }`.
 Inlet encrypts the CBOR state in SQLite and restores it on restart.
 Registrations using the same Wasm have independent state. All users and
 delegations reaching a configured weir share its state by name. Reusing the
@@ -638,6 +638,35 @@ For synchronous handlers, emit `Action::Update { revision, value }` and wait for
 whole environment within 1 MiB, allowing room for varying user claims.
 An oversized write fails the operation without committing. See
 `weir/examples/state.rs` for a read and update loop.
+
+## Forking a weir
+
+A provisioning handler can give a client a token scoped to one instance.
+After authorizing the request and provisioning the instance, use the ID
+returned by the trusted upstream.
+
+```rust
+let token = ctx.fork(Value::Text(instance_id)).await?;
+ctx.respond(to_vec(&token).unwrap());
+```
+
+Only the invoking handler receives the new bearer token. The second line
+explicitly shares it with the client. The child runs the same code with
+the same configuration, secrets, upstreams and identity. Its independent
+encrypted state starts at revision zero with the value passed to `fork`.
+The handler must check that state on every request and reject attempts
+to provision again or access another instance. See `weir/examples/fork.rs`.
+
+The fork follows the token that initiated the operation, including when
+an upstream performs the fork. A scoped token's expiry, logout or rotation
+invalidates its forks. A delegated token's deadlines, keepalive and
+revocation govern its forks. A fork has no independent keepalive.
+Use `DELETE /weir` with the fork token to revoke just that branch.
+Forks persist across restarts and count toward `max_instances`.
+
+Synchronous handlers emit `Action::Fork { state }` and receive
+`Event::Forked(result)`. Only one fork may be outstanding per connection.
+The complete child environment must fit within 1 MiB.
 
 ## Memory and limits
 

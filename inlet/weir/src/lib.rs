@@ -94,7 +94,7 @@ impl Default for State {
 }
 
 /// Public error returned by a handler. Use HTTP 400–599 and at most 4096 UTF-8 bytes.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Debug, PartialEq, Eq)]
 pub struct Denial {
     pub code: u16,
     pub message: String,
@@ -151,6 +151,7 @@ impl Default for Env {
 ))]
 pub enum Event<B = Bytes> {
     Updated(UpdateResult),
+    Forked(Result<String, Denial>),
     Request(#[serde(with = "serde_bytes")] B),
     Response {
         id: RequestId,
@@ -179,6 +180,9 @@ pub enum UpdateResult {
 #[derive(Serialize, Deserialize, Debug, PartialEq)]
 pub enum Action {
     Log(Value),
+    Fork {
+        state: Value,
+    },
     Update {
         revision: u64,
         value: Value,
@@ -225,6 +229,7 @@ pub struct Context {
     env: RefCell<Env>,
     next_id: Cell<RequestId>,
     requests: Inbox<Bytes>,
+    fork_reply: RefCell<Option<Weak<Inbox<Result<String, Denial>>>>>,
     update_reply: RefCell<Option<Weak<Inbox<UpdateResult>>>>,
     connections: RefCell<BTreeMap<RequestId, Weak<Inbox<UpstreamResponse>>>>,
     actions: RefCell<Vec<Action>>,
@@ -266,6 +271,11 @@ impl Context {
     #[cfg(any(target_arch = "wasm32", test))]
     fn dispatch(&self, event: Event) {
         match event {
+            Event::Forked(result) => {
+                if let Some(reply) = self.fork_reply.take().and_then(|w| w.upgrade()) {
+                    reply.push(result);
+                }
+            }
             Event::Updated(result) => {
                 if let Some(reply) = self.update_reply.take().and_then(|w| w.upgrade()) {
                     reply.push(result);
@@ -279,6 +289,16 @@ impl Context {
                 }
             }
         }
+    }
+
+    /// Register this weir with its existing configuration and new state. The bearer
+    /// token is returned only to this handler. Only one fork may be pending.
+    pub async fn fork(&self, state: Value) -> Result<String, Denial> {
+        let reply = Rc::new(Inbox::default());
+        assert!(self.fork_reply.borrow().is_none(), "fork already pending");
+        self.fork_reply.replace(Some(Rc::downgrade(&reply)));
+        self.actions.borrow_mut().push(Action::Fork { state });
+        reply.recv().await
     }
 
     /// Replace the shared state at the supplied revision.

@@ -41,7 +41,7 @@ CREATE TABLE IF NOT EXISTS modules (
 CREATE TABLE IF NOT EXISTS weirs (
     id INTEGER PRIMARY KEY,
     token_hash BLOB NOT NULL UNIQUE,
-    module INTEGER NOT NULL REFERENCES modules,
+    module INTEGER REFERENCES modules,
     configuration BLOB NOT NULL,
     expires_ms INTEGER,
     keepalive_ms INTEGER,
@@ -52,6 +52,17 @@ CREATE TABLE IF NOT EXISTS weirs (
     )
 );
 CREATE INDEX IF NOT EXISTS weir_expiry ON weirs(deadline_ms);
+-- Forks reuse the invoking instance through the caller's graph. The source
+-- state ID pins the registration even if an upstream alias is reassigned.
+CREATE TABLE IF NOT EXISTS forks (
+    child INTEGER PRIMARY KEY REFERENCES weirs ON DELETE CASCADE,
+    parent INTEGER REFERENCES weirs,
+    scope BLOB,
+    path BLOB NOT NULL,
+    source INTEGER NOT NULL,
+    CHECK ((parent IS NULL) != (scope IS NULL)),
+    CHECK (parent < child)
+);
 CREATE TABLE IF NOT EXISTS weir_secrets (
     weir INTEGER PRIMARY KEY REFERENCES weirs ON DELETE CASCADE,
     sealed BLOB NOT NULL

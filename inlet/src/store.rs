@@ -62,6 +62,12 @@ pub fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
+struct Pruned {
+    revoked: Vec<Hash>,
+    removed: Vec<i64>,
+    next: Option<u64>,
+}
+
 struct Entry {
     expires_ms: Option<u64>,
     parent: Parent,
@@ -149,7 +155,11 @@ impl Store {
         }
         let index_logs =
             tx.table_exists(None, "weir_logs")? && !tx.table_exists(None, "subject_logs")?;
+        let upgrade = tx.table_exists(None, "weirs")? && !tx.table_exists(None, "forks")?;
         tx.execute_batch(include_str!("schema.sql"))?;
+        if upgrade {
+            tx.execute_batch("ALTER TABLE weirs ALTER COLUMN module DROP NOT NULL")?;
+        }
         if tx.column_exists(None, "modules", "session_size")? {
             tx.execute_batch("ALTER TABLE modules RENAME COLUMN session_size TO memory_size")?;
         }
@@ -372,7 +382,8 @@ impl Store {
             .prepare("DELETE FROM sessions WHERE sub=? RETURNING id")?
             .query_map([&user.sub], |row| row.get::<_, i64>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        tx.commit()?;
+        let pruned = Self::prune(tx, None, None)?;
+        self.apply(pruned);
         for id in ids {
             self.sessions.remove(&id);
         }
@@ -396,7 +407,8 @@ impl Store {
                 pair.refresh_exp
             ],
         )?;
-        tx.commit()?;
+        let pruned = Self::prune(tx, None, None)?;
+        self.apply(pruned);
         for id in expired {
             self.sessions.remove(&id);
         }
@@ -602,7 +614,10 @@ impl Store {
     }
 
     fn remove_session(&mut self, id: i64) -> Result<()> {
-        self.db.execute("DELETE FROM sessions WHERE id=?", [id])?;
+        let tx = self.db.transaction()?;
+        tx.execute("DELETE FROM sessions WHERE id=?", [id])?;
+        let pruned = Self::prune(tx, None, None)?;
+        self.apply(pruned);
         self.sessions.remove(&id);
         Ok(())
     }
@@ -667,7 +682,8 @@ impl Store {
             "UPDATE sessions SET access_hash=?,access_exp=?,refresh_hash=?,refresh_exp=? WHERE id=?",
             params![digest(&pair.access_token), pair.access_exp, digest(&pair.refresh_token),
                     pair.refresh_exp, id])?;
-        tx.commit()?;
+        let pruned = Self::prune(tx, None, None)?;
+        self.apply(pruned);
         self.sessions.remove(&id);
         Ok(true)
     }
@@ -693,8 +709,8 @@ impl Store {
         }
         self.roots = roots;
         self.expire()?;
-        let static_weirs = |hash: &Hash| {
-            self.static_names
+        let static_weirs = |names: &HashMap<Hash, String>, hash: &Hash| {
+            names
                 .get(hash)
                 .map(|name| &config.static_tokens[name].weirs)
         };
@@ -710,7 +726,8 @@ impl Store {
                 let key: Option<Hash> = row.get(1)?;
                 let name = row.get_ref(2)?.as_str()?;
                 let allowed = match &key {
-                    Some(hash) => static_weirs(hash).is_some_and(|weirs| weirs.contains_key(name)),
+                    Some(hash) => static_weirs(&self.static_names, hash)
+                        .is_some_and(|weirs| weirs.contains_key(name)),
                     None => config.oidc_allows(name),
                 };
                 Ok((row.get::<_, Hash>(0)?, key.is_some(), allowed))
@@ -726,11 +743,23 @@ impl Store {
                 tx.execute(sql, [hash])?;
             }
         }
-        tx.commit()?;
+        let pruned = Self::prune(tx, None, None)?;
+        self.apply(pruned);
         ensure!(
             self.count()? <= config.max_instances,
             "stored weirs exceed max_instances"
         );
+        let scopes = self
+            .db
+            .prepare("SELECT DISTINCT scope FROM forks WHERE scope IS NOT NULL")?
+            .query_map([], |r| r.get::<_, Hash>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut callers = HashMap::new();
+        for hash in scopes {
+            if let Some(access) = self.session(hash, config)? {
+                callers.insert(hash, access.instance);
+            }
+        }
         let mut modules = HashMap::new();
         let mut query = self.db.prepare("SELECT id,wasm,memory_size FROM modules")?;
         let mut rows = query.query([])?;
@@ -746,7 +775,9 @@ impl Store {
         let mut instances = HashMap::<i64, Option<Arc<Instance>>>::new();
         // IDs are topological: a grant can reference only earlier grants.
         let mut query = self.db.prepare(
-            "SELECT w.id,token_hash,module,configuration,s.sealed,t.id,t.sealed,w.expires_ms FROM weirs w
+            "SELECT w.id,token_hash,module,configuration,s.sealed,t.id,t.sealed,w.expires_ms,
+                      f.parent,f.scope,f.path,f.source FROM weirs w
+                      LEFT JOIN forks f ON f.child=w.id
                       LEFT JOIN weir_secrets s ON s.weir=w.id
                       JOIN weir_state t ON t.weir=w.id ORDER BY w.id",
         )?;
@@ -756,51 +787,68 @@ impl Store {
         let mut rows = query.query([])?;
         'grants: while let Some(row) = rows.next()? {
             let id = row.get(0)?;
-            let mut parents = BTreeMap::new();
-            let mut edges = upstreams.query([id])?;
-            while let Some(edge) = edges.next()? {
-                let parent = if let Some(parent) = edge.get::<_, Option<i64>>(1)? {
-                    instances.get(&parent).context("missing upstream")?.clone()
-                } else if let Some(hash) = edge.get::<_, Option<Hash>>(3)? {
-                    // Delegations pin the deployment, even if its alias is reassigned.
-                    edge.get::<_, Option<String>>(4)?
-                        .filter(|target| {
-                            static_weirs(&hash)
-                                .is_some_and(|weirs| weirs.values().any(|name| name == target))
-                        })
-                        .map(|target| self.roots[&target].clone())
+            let instance = if let Some(source) = row.get::<_, Option<i64>>(11)? {
+                let caller = if let Some(parent) = row.get::<_, Option<i64>>(8)? {
+                    instances.get(&parent).and_then(Option::as_ref)
                 } else {
-                    let sub: String = edge.get(2)?;
-                    let name: String = edge.get(4)?;
-                    if config.oidc_allows(&name) {
-                        let subject = self.users.get(&sub).context("unknown subject")?;
-                        Some(self.roots[&name].bind_root(subject.clone()))
-                    } else {
-                        None
-                    }
+                    callers.get(&row.get::<_, Hash>(9)?)
                 };
-                // A missing deployment root disables the whole grant and its
-                // descendants. Keep every edge for the next restart.
-                let Some(parent) = parent else {
+                let path: Vec<String> = serde_cbor::from_slice(row.get_ref(10)?.as_blob()?)?;
+                let node = caller
+                    .and_then(|c| Self::resolve(c, &path))
+                    .filter(|node| node.env.shared.id == source);
+                let Some(node) = node else {
                     instances.insert(id, None);
-                    continue 'grants;
+                    continue;
                 };
-                parents.insert(edge.get(0)?, parent);
-            }
-            ensure!(
-                (1..=128).contains(&parents.len()),
-                "invalid stored upstream count"
-            );
-            let mut env = Env::delegated(parents.values().map(|p| &p.env));
-            env.shared = self.load_state(row.get(5)?, row.get(6)?)?;
-            env.configuration = serde_cbor::from_slice(row.get_ref(3)?.as_blob()?)?;
-            if let Some(blob) = row.get(4)? {
-                env.secrets = Some(self.unseal(&weir_aad(id), blob)?);
-            }
-            let runtime = modules
-                .get(&row.get::<_, i64>(2)?)
-                .context("missing module")?;
-            let instance = Instance::bind(runtime.clone(), parents, env);
+                node.fork(self.load_state(row.get(5)?, row.get(6)?)?)
+            } else {
+                let mut parents = BTreeMap::new();
+                let mut edges = upstreams.query([id])?;
+                while let Some(edge) = edges.next()? {
+                    let parent = if let Some(parent) = edge.get::<_, Option<i64>>(1)? {
+                        instances.get(&parent).context("missing upstream")?.clone()
+                    } else if let Some(hash) = edge.get::<_, Option<Hash>>(3)? {
+                        // Delegations pin the deployment, even if its alias is reassigned.
+                        edge.get::<_, Option<String>>(4)?
+                            .filter(|target| {
+                                static_weirs(&self.static_names, &hash)
+                                    .is_some_and(|weirs| weirs.values().any(|name| name == target))
+                            })
+                            .map(|target| self.roots[&target].clone())
+                    } else {
+                        let sub: String = edge.get(2)?;
+                        let name: String = edge.get(4)?;
+                        if config.oidc_allows(&name) {
+                            let subject = self.users.get(&sub).context("unknown subject")?;
+                            Some(self.roots[&name].bind_root(subject.clone()))
+                        } else {
+                            None
+                        }
+                    };
+                    // A missing deployment root disables the whole grant and its
+                    // descendants. Keep every edge for the next restart.
+                    let Some(parent) = parent else {
+                        instances.insert(id, None);
+                        continue 'grants;
+                    };
+                    parents.insert(edge.get(0)?, parent);
+                }
+                ensure!(
+                    (1..=128).contains(&parents.len()),
+                    "invalid stored upstream count"
+                );
+                let mut env = Env::delegated(parents.values().map(|p| &p.env));
+                env.shared = self.load_state(row.get(5)?, row.get(6)?)?;
+                env.configuration = serde_cbor::from_slice(row.get_ref(3)?.as_blob()?)?;
+                if let Some(blob) = row.get(4)? {
+                    env.secrets = Some(self.unseal(&weir_aad(id), blob)?);
+                }
+                let runtime = modules
+                    .get(&row.get::<_, i64>(2)?)
+                    .context("missing module")?;
+                Instance::bind(runtime.clone(), parents, env)
+            };
             instances.insert(id, Some(instance.clone()));
             self.active.insert(
                 row.get(1)?,
@@ -813,6 +861,94 @@ impl Store {
             );
         }
         Ok(())
+    }
+
+    fn resolve<'a>(caller: &'a Instance, path: &[String]) -> Option<&'a Instance> {
+        path.iter().try_fold(caller, |node, alias| {
+            node.upstreams.get(alias).map(Arc::as_ref)
+        })
+    }
+
+    pub fn fork(
+        &mut self,
+        caller: Hash,
+        path: &[String],
+        source: &Instance,
+        value: Value,
+        config: &Config,
+    ) -> Result<Result<String, inlet_weir::Denial>> {
+        use inlet_weir::Denial;
+        if self.expiry_due() {
+            self.expire()?;
+        }
+        let access = match self.lookup(caller) {
+            Ok(access) => access,
+            Err(_) => match self.session(caller, config)? {
+                Some(access) => access,
+                None => return Ok(Err(Denial::new(401, "caller expired"))),
+            },
+        };
+        // Recheck the caller and source under the same lock as revocation.
+        if !access.lifetime.valid()
+            || Self::resolve(&access.instance, path)
+                .is_none_or(|node| node.env.shared.id != source.env.shared.id)
+        {
+            return Ok(Err(Denial::new(401, "caller expired")));
+        }
+        if self.count()? >= config.max_instances {
+            return Ok(Err(Denial::new(503, "weir limit reached")));
+        }
+        let snapshot = StateSnapshot { revision: 0, value };
+        if source.env.encode(&snapshot).is_err() {
+            return Ok(Err(Denial::new(400, "fork environment too large")));
+        }
+        let (parent, scope) = match access.lifetime.parent {
+            Parent::Grant(id) => (Some(id), None),
+            _ => (None, Some(caller)),
+        };
+        let expires_ms = access.lifetime.expires_ms;
+        let token = super::secret(super::PREFIX);
+        let hash = digest(&token);
+        let tx = self.db.transaction()?;
+        tx.execute(
+            "INSERT INTO weirs(token_hash,configuration,expires_ms) VALUES (?,?,?)",
+            params![hash, serde_cbor::to_vec(&Value::Null)?, expires_ms],
+        )?;
+        let id = tx.last_insert_rowid();
+        tx.execute(
+            "INSERT INTO forks(child,parent,scope,path,source) VALUES (?,?,?,?,?)",
+            params![
+                id,
+                parent,
+                scope,
+                serde_cbor::to_vec(&path)?,
+                source.env.shared.id
+            ],
+        )?;
+        tx.execute("INSERT INTO weir_state(weir) VALUES (?)", [id])?;
+        let state_id = tx.last_insert_rowid();
+        let sealed = Self::seal(&self.key, &state_aad(state_id), &snapshot)?;
+        tx.execute(
+            "UPDATE weir_state SET sealed=? WHERE id=?",
+            params![sealed, state_id],
+        )?;
+        let next = Self::next_deadline(&tx)?;
+        tx.commit()?;
+        self.schedule(next);
+        let shared = Arc::new(WeirState {
+            id: state_id,
+            current: Arc::new(snapshot).into(),
+        });
+        self.active.insert(
+            hash,
+            Entry {
+                expires_ms,
+                parent: Parent::Grant(id),
+                instance: source.fork(shared),
+                cancel: watch::channel(()).0,
+            },
+        );
+        Ok(Ok(token))
     }
 
     fn count(&self) -> Result<usize> {
@@ -1092,32 +1228,67 @@ impl Store {
 
     fn delete_grants(&mut self, hash: Option<Hash>, cutoff: Option<u64>) -> Result<bool> {
         let tx = self.db.transaction()?;
+        let pruned = Self::prune(tx, hash, cutoff)?;
+        let deleted = !pruned.revoked.is_empty();
+        self.apply(pruned);
+        Ok(deleted)
+    }
+
+    // Commit session invalidation and deletion of all dependent grants together.
+    fn prune(
+        tx: rusqlite::Transaction<'_>,
+        hash: Option<Hash>,
+        cutoff: Option<u64>,
+    ) -> Result<Pruned> {
         // UNION visits a descendant only once even if multiple paths reach it.
         let revoked = tx
             .prepare(
                 "WITH RECURSIVE revoked(id) AS (
                     SELECT id FROM weirs WHERE token_hash=?1 OR deadline_ms<=?2
+                    UNION SELECT child FROM forks WHERE ?1 IS NULL AND scope IS NOT NULL
+                        AND NOT EXISTS (SELECT 1 FROM scoped_tokens WHERE hash=scope)
+                        AND NOT EXISTS (SELECT 1 FROM static_scopes WHERE hash=scope)
                     UNION SELECT child FROM upstreams JOIN revoked ON parent=revoked.id
+                    UNION SELECT child FROM forks JOIN revoked ON parent=revoked.id
                 ) DELETE FROM weirs WHERE id IN (SELECT id FROM revoked) RETURNING token_hash",
             )?
             .query_map(params![hash, cutoff], |row| row.get::<_, Hash>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let next = Self::next_deadline(&tx)?;
         if revoked.is_empty() {
-            drop(tx);
-            self.schedule(next);
-            return Ok(false);
+            tx.commit()?;
+            return Ok(Pruned {
+                revoked,
+                removed: Vec::new(),
+                next,
+            });
         }
         let removed = tx
-            .prepare("DELETE FROM modules WHERE id NOT IN (SELECT module FROM weirs) RETURNING id")?
+            .prepare("DELETE FROM modules WHERE id NOT IN (SELECT module FROM weirs WHERE module IS NOT NULL) RETURNING id")?
             .query_map([], |row| row.get::<_, i64>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         tx.commit()?;
+        Ok(Pruned {
+            revoked,
+            removed,
+            next,
+        })
+    }
+
+    fn apply(
+        &mut self,
+        Pruned {
+            revoked,
+            removed,
+            next,
+        }: Pruned,
+    ) {
         self.schedule(next);
-        self.modules.retain(|_, (id, _)| !removed.contains(id));
+        if !removed.is_empty() {
+            self.modules.retain(|_, (id, _)| !removed.contains(id));
+        }
         for hash in revoked {
             self.active.remove(&hash);
         }
-        Ok(true)
     }
 }
