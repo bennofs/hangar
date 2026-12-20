@@ -1,3 +1,5 @@
+#![cfg(feature = "fault-injection")]
+
 //! Read persisted state independently of the broker, before a retry can repair it.
 use super::*;
 

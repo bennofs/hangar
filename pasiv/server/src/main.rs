@@ -52,7 +52,6 @@ mod api;
 mod broker;
 mod catalog;
 mod export;
-#[cfg(feature = "fault-injection")]
 mod invariants;
 mod metrics;
 mod network;
