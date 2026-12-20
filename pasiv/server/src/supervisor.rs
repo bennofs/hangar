@@ -235,6 +235,12 @@ pub fn host_capacity() -> Result<(u16, u64)> {
         .parse::<u64>()?
         / 2048
         * 2;
+    // Bound the size of each full RAM image in the repeated fault sweep.
+    #[cfg(feature = "fault-injection")]
+    let memory = match env::var("PASIV_TEST_MEMORY_MIB") {
+        Ok(limit) => memory.min(limit.parse()?),
+        Err(_) => memory,
+    };
     Ok((cpus, memory))
 }
 fn capacity(v: &mut Vm) -> Result<()> {

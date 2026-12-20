@@ -14,7 +14,13 @@
         testProgram = name: pkgs.runCommand "pasiv-${name}" {
           nativeBuildInputs = [ pkgs.nim pkgs.stdenv.cc ];
         } ''
-          mkdir -p $out/bin
+          mkdir -p $out/bin tests
+          ${pkgs.lib.optionalString (name == "faults") ''
+            mkdir server guest
+            cp -r ${./server/src} server/src
+            cp -r ${./guest/src} guest/src
+          ''}
+          cd tests
           cp ${./tests/client.nim} client.nim
           cp ${./tests/support.nim} support.nim
           cp ${./tests + "/${name}.nim"} ${name}.nim

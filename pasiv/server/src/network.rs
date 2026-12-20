@@ -198,6 +198,22 @@ fn apply(ns: Option<&str>, rules: &str) -> Result<()> {
         .stderr(Stdio::piped())
         .spawn()
         .context("starting nft")?;
+    #[cfg(feature = "fault-injection")]
+    let rules = if ns.is_none()
+        && let Ok(table) = env::var("PASIV_TEST_TABLE")
+    {
+        ensure!(
+            table
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_'),
+            "invalid test table"
+        );
+        rules
+            .replace("inet pasiv", &format!("inet {table}"))
+            .replace(r#"iifname "pz*" oifname != "pz*" masquerade"#, "")
+    } else {
+        rules.to_owned()
+    };
     let write = child.stdin.take().unwrap().write_all(rules.as_bytes());
     check_output("nft", &child.wait_with_output()?).context("applying network policy")?;
     write.context("writing nft rules")

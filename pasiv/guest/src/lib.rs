@@ -91,6 +91,11 @@ pub fn inject_fault(path: &std::path::Path, point: &str) -> Result<()> {
         }
         return Err(e.into());
     }
+    // PID 1 may exit before it can reply. Leave an observable receipt on
+    // the serial console, outside the lifetime of the guest.
+    if path == std::path::Path::new("/run/pasiv-fault") {
+        println!("pasiv-fault: {value}");
+    }
     if crash {
         std::process::exit(86);
     }

@@ -20,20 +20,29 @@ use std::{
 };
 
 #[cfg(any(test, feature = "fault-injection"))]
-fn fault_point(name: &str) -> Result<()> {
+fn fault_point(name: &str, trace: bool) -> Result<()> {
     if cfg!(test) && env::var_os("PASIV_TEST_ROOT").is_none() {
         return Ok(());
+    }
+    // A trace exists only during a successful discovery request. Background
+    // monitor hooks (the two-argument macro) run independently of requests.
+    if trace {
+        match File::options().append(true).open(root().join("trace")) {
+            Ok(mut f) => f.write_all(format!("{name}\n").as_bytes())?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e.into()),
+        }
     }
     inject_fault(&root().join("fault"), name)
 }
 macro_rules! fault_point {
     ($name:literal) => {
         #[cfg(any(test, feature = "fault-injection"))]
-        fault_point($name)?;
+        fault_point($name, true)?;
     };
     ($name:literal, $on_error:expr) => {
         #[cfg(any(test, feature = "fault-injection"))]
-        if fault_point($name).is_err() {
+        if fault_point($name, false).is_err() {
             $on_error
         }
     };
@@ -43,6 +52,8 @@ mod api;
 mod broker;
 mod catalog;
 mod export;
+#[cfg(feature = "fault-injection")]
+mod invariants;
 mod metrics;
 mod network;
 mod poll;
@@ -63,6 +74,8 @@ fn main() -> Result<()> {
     let mut args = env::args().skip(1);
     let first = args.next();
     match first.as_deref() {
+        #[cfg(feature = "fault-injection")]
+        Some("check-invariants") => return invariants::check(),
         Some("pmem") => return runtime::pmem::serve(&args.next().context("pmem state")?),
         Some("router") => {
             return network::advertisements::serve(serde_json::from_str(

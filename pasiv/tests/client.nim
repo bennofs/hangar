@@ -1,5 +1,5 @@
 ## Pasiv API v1 uses a sequence of definite-length CBOR items on a Unix socket.
-import std/[json, net]
+import std/[json, net, os]
 export json, net
 
 proc head(buf: var string, kind: int, n: uint64) =
@@ -84,9 +84,11 @@ proc receive*(s: Socket): JsonNode =
     else: raise newException(ValueError, "unsupported CBOR value " & $tag)
   else: raise newException(ValueError, "unsupported CBOR tag " & $tag)
 
+let brokerSocket* = getEnv("PASIV_TEST_SOCKET", "/run/pasiv.sock")
+
 proc connect*(): Socket =
   result = newSocket(AF_UNIX, SOCK_STREAM, IPPROTO_IP)
-  result.connectUnix("/run/pasiv.sock")
+  result.connectUnix(brokerSocket)
 
 proc send*(s: Socket, v: JsonNode) =
   var buf: string

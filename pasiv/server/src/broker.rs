@@ -11,7 +11,12 @@ pub(super) fn serve(pool: network::Pool) -> Result<()> {
     network::reload_firewall()?;
     reconnect_supervisors(&interrupted)?;
 
-    for stream in bind(Path::new("/run/pasiv.sock"))?.incoming() {
+    let socket = PathBuf::from("/run/pasiv.sock");
+    #[cfg(feature = "fault-injection")]
+    let socket = env::var_os("PASIV_TEST_SOCKET")
+        .map(PathBuf::from)
+        .unwrap_or(socket);
+    for stream in bind(&socket)?.incoming() {
         let s = stream?;
         thread::spawn(move || {
             if let Err(e) = dispatch(&s) {
@@ -312,6 +317,11 @@ fn connect_supervisor(p: &Pod) -> Result<UnixStream> {
     #[cfg(feature = "fault-injection")]
     if env::var_os("PASIV_TEST_ROOT").is_some() {
         command.arg("--setenv=PASIV_TEST_ROOT");
+        for key in ["PASIV_TEST_TABLE", "PASIV_TEST_MEMORY_MIB"] {
+            if env::var_os(key).is_some() {
+                command.arg(format!("--setenv={key}"));
+            }
+        }
     }
     command
         .arg("--property=Restart=on-failure")

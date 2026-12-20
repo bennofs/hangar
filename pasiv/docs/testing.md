@@ -7,10 +7,15 @@ The wrapper serializes builds across worktrees. Run
 
 Use a dedicated NixOS test machine with root SSH access, KVM, systemd,
 IP forwarding, nftables and reflink storage. The test runner copies the Nix
-closure and runs a transient `pasiv.service`. It replaces a previous transient
-test daemon. On a host with a runtime unit marked `Pasiv test deployment`,
-it temporarily replaces the command and restores it on exit. Do not run these
-tests against a production catalog.
+closure. Standalone `faults`, `crashes` and `pmem` runs use a transient
+`pasiv-faults.service`, a private broker socket and catalog, and the
+`pasiv_faults` nftables table. Reserve `172.29.80.0/24` and `fd2a:ba5e::/56`
+for these runs. They cap reported capacity at 2048 MiB to bound snapshot
+I/O while retaining the hotplug tests. Quick and full runs use
+`pasiv.service` and replace a previous transient test daemon. On a host with
+a runtime unit marked `Pasiv test deployment`, the runner temporarily
+replaces the command and restores it on exit. Do not run these tests
+against a production catalog.
 
 ```sh
 tests/run.sh root@pasiv
@@ -51,6 +56,26 @@ with status 86 before cleanup guards run. The crash suite waits for systemd
 to restart the affected process, then checks storage and VM recovery.
 The test service needs `Restart=on-failure`. These tests simulate process
 loss while the host stays up.
+
+The fault binary inventories server and guest hook names at compile time.
+For each request scenario it traces a successful operation, then rebuilds
+the fixture for each distinct name and injection mode. Repeated calls with
+the same name exercise the first match. Startup, background threads, guest
+locks and the guest checkpoint protocol have separate drivers. The sweep
+fails if any inventoried hook is missed in a requested mode. Hosts below
+2048 MiB skip live resize. Coverage is by hook name. Other
+execution orders, later occurrences, combinations of faults and host power
+loss are outside this sweep.
+
+Before retrying a request, `pasivd check-invariants` checks SQLite integrity
+and foreign keys, empty provisioning journals, VM membership and disks,
+leases, checkpoint disks, VMM processes and network namespaces. The tests
+also compare pre- and post-operation state. After a crash they exercise
+every pod in the recovered catalog. They boot stopped pods with the tools
+initrd, run a command in each VM, kill the pod, verify every member
+stopped and repeat the storage and runtime checks. After an interrupted
+restore they also retry the restore and verify the guest still responds.
+The checker is available only in
 
 Lock points run immediately after acquisition. For example, use
 `lock.pod.command` for a stopped pod or `lock.catalog.move` for the move

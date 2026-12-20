@@ -37,7 +37,10 @@ fi
 # definition on disk. Restore its original command at the end of the run.
 unit=/run/systemd/system.control/pasiv.service
 cleanup() {
-  if [[ -f original ]]; then
+  if [[ ${isolated:-} == yes ]]; then
+    systemctl stop "$PASIV_TEST_UNIT"
+    nft destroy table inet "$PASIV_TEST_TABLE"
+  elif [[ -f original ]]; then
     systemctl stop pasiv
     mv original "$unit"
     systemctl daemon-reload
@@ -54,10 +57,22 @@ service_env=()
 if [[ $4 != quick ]]; then
   # Use a fresh catalog on the host's reflink filesystem for each fault run.
   storage=$(mktemp -d /var/lib/pasiv-test.XXXXXXXX)
-  export PASIV_TEST_ROOT=$storage
+  export PASIV_TEST_ROOT=$storage PASIV_TEST_BIN=$2/bin/pasivd
   service_env=(--setenv=PASIV_TEST_ROOT --property=Restart=on-failure)
 fi
-if [[ -f $unit ]] && grep -qx 'Description=Pasiv test deployment' "$unit"; then
+if [[ $4 == faults || $4 == crashes || $4 == pmem ]]; then
+  # The broker itself is killed during the suite. Keep it independent of
+  # any installed Pasiv service and its network configuration.
+  export PASIV_TEST_UNIT=pasiv-faults.service PASIV_TEST_SOCKET=$storage/broker.sock
+  export PASIV_TEST_TABLE=pasiv_faults
+  exec 8>/run/pasiv-faults.lock
+  flock -n 8
+  if systemctl is-active --quiet "$PASIV_TEST_UNIT" || nft list table inet "$PASIV_TEST_TABLE" &>/dev/null; then exit 1; fi
+  isolated=yes
+  systemd-run "${service_env[@]}" --setenv=PASIV_TEST_SOCKET --setenv=PASIV_TEST_TABLE --setenv=PASIV_TEST_MEMORY_MIB=2048 \
+    --collect --unit "$PASIV_TEST_UNIT" --service-type=exec --property=StartLimitIntervalSec=0 \
+    "$2/bin/pasivd" --ipv4-subnet 172.29.80.0/24 --ipv6-subnet fd2a:ba5e::/56
+elif [[ -f $unit ]] && grep -qx 'Description=Pasiv test deployment' "$unit"; then
   cp "$unit" original
   sed -i "s|^ExecStart=.*|ExecStart=$2/bin/pasivd ${args[*]}|;s|^ExecReload=.*|ExecReload=$2/bin/pasivd reload|" "$unit"
   if [[ -n ${storage:-} ]]; then
