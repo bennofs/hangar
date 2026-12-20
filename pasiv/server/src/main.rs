@@ -165,6 +165,7 @@ struct PodSpec {
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 struct Machine {
+    extensions: BTreeMap<String, Value>,
     backend: Backend,
     nested: bool,
     memory_mib: u64,
@@ -179,9 +180,41 @@ struct Machine {
     interfaces: u8,
 }
 
+fn require_extension(identifier: &str, allowed: &[String]) -> Result<()> {
+    let name = identifier.split('/').next().unwrap();
+    ensure!(!name.is_empty(), "missing extension name");
+    ensure!(
+        allowed.iter().any(|a| a == name),
+        "extension {name} is not allowed"
+    );
+    Ok(())
+}
+
+impl Machine {
+    fn check_extensions(&self, next: &Self, allowed: &[String]) -> Result<()> {
+        for (key, value) in &next.extensions {
+            ensure!(
+                key.split_once('/')
+                    .is_some_and(|(name, path)| !name.is_empty() && !path.is_empty()),
+                "expected extension/path, got {key}"
+            );
+            if self.extensions.get(key) != Some(value) {
+                require_extension(key, allowed)?;
+            }
+        }
+        for key in self.extensions.keys() {
+            if !next.extensions.contains_key(key) {
+                require_extension(key, allowed)?;
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Default for Machine {
     fn default() -> Self {
         Self {
+            extensions: BTreeMap::new(),
             backend: Backend::default(),
             nested: false,
             memory_mib: 0,
@@ -467,6 +500,7 @@ enum SpecUpdate {
         vm: String,
         generation: u64,
         spec: Machine,
+        allowed_extensions: Vec<String>,
     },
 }
 
@@ -479,6 +513,7 @@ enum PodCommand {
         vm: String,
         generation: u64,
         spec: Machine,
+        allowed_extensions: Vec<String>,
     },
     DeleteVm(String),
     Update(SpecUpdate),
@@ -502,9 +537,13 @@ impl Pod {
                 vm,
                 generation,
                 spec,
+                allowed_extensions,
             } => {
                 let i = self.vm(vm)?.index;
                 check_generation(*generation, self.vms[i].generation)?;
+                self.vms[i]
+                    .machine
+                    .check_extensions(spec, allowed_extensions)?;
                 next.vms[i].machine = spec.clone();
                 next.vms[i].generation += 1;
                 Some(i)
@@ -657,6 +696,7 @@ mod tests {
                 vm: "v".into(),
                 generation: 2,
                 spec: Machine::default(),
+                allowed_extensions: vec![],
             }),
             PodCommand::Remove,
         ] {

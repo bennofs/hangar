@@ -596,6 +596,7 @@ impl Pod {
         id: &str,
         generation: u64,
         spec: Machine,
+        allowed: &[String],
     ) -> Result<Value> {
         ensure!(
             source != self.id && !self.spec.frozen,
@@ -618,6 +619,8 @@ impl Pod {
         );
         let mut v = src.vm(id)?.clone();
         check_generation(generation, v.generation)?;
+        v.machine.check_extensions(&spec, allowed)?;
+        v.machine.extensions.clone_from(&spec.extensions);
         capacity(&mut v)?;
         ensure!(
             spec == v.machine,
@@ -727,6 +730,7 @@ impl Pod {
         if let Some(i) = index {
             let vm = &mut next.vms[i];
             let mut original = self.vms[i].machine.clone();
+            original.extensions.clone_from(&vm.machine.extensions);
             original.checkpoint = vm.machine.checkpoint;
             original.guest_checkpoint = vm.machine.guest_checkpoint;
             original.exportable = vm.machine.exportable;
@@ -808,7 +812,7 @@ impl Pod {
         *self = next;
         Ok(self.resource())
     }
-    fn replace(&mut self, from: &str, expected: &str) -> Result<Value> {
+    fn replace(&mut self, from: &str, expected: &str, allowed: &[String]) -> Result<Value> {
         ensure!(from != self.id, "cannot replace a pod from itself");
         ensure!(export::pod_hash(self)? == expected, "pod hash mismatch");
         let mut c = db()?;
@@ -822,7 +826,7 @@ impl Pod {
         let source = load(&c, &self.namespace, from)?;
         ensure!(source.vms[0].dir() == dir, "source pod changed");
         ensure!(source.state == "stopped", "stop source first");
-        *self = replace_contents(&mut c, self, &source, capacity)?;
+        *self = replace_contents(&mut c, self, &source, allowed, capacity)?;
         Ok(self.resource())
     }
     fn handle(
@@ -862,7 +866,8 @@ impl Pod {
                 vm,
                 generation,
                 spec,
-            } => return self.receive_vm(&source, &vm, generation, spec),
+                allowed_extensions,
+            } => return self.receive_vm(&source, &vm, generation, spec, &allowed_extensions),
             PodCommand::DeleteVm(id) => return self.delete_vm(&id),
             PodCommand::Update(update) => return self.update(update),
             PodCommand::Remove => {
@@ -941,7 +946,12 @@ impl Pod {
                 }
             }
             Hash { .. } => return Ok(json!({"hash":export::pod_hash(self)?})),
-            Replace { from, if_hash, .. } => return self.replace(&from, &if_hash),
+            Replace {
+                from,
+                if_hash,
+                allowed_extensions,
+                ..
+            } => return self.replace(&from, &if_hash, &allowed_extensions),
             Copy { to_namespace, .. } => {
                 return self.capture(
                     Some(to_namespace.unwrap_or_else(|| self.namespace.clone())),

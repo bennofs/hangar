@@ -242,11 +242,11 @@ proc atomicReplace() =
   let smaller = createPod()
   let shrink = %*{"pod": target, "from": smaller, "if_hash": after}
   let owner = replaced["vms"][1]["vm"]
-  let owned = api("create", %*{"kind": "metadata", "spec": {
+  let owned = api("create", %*{"kind": "metadata", "allowed_extensions": ["fault"], "spec": {
     "owner": {"vm": owner}, "extension": "fault", "data": 0}})
   expectError("replace", shrink)
   doAssert podHash(target) == after
-  api("delete", %*{"kind": "metadata", "id": owned["metadata"]})
+  api("delete", %*{"kind": "metadata", "allowed_extensions": ["fault"], "id": owned["metadata"]})
   api("replace", shrink)
   doAssert vmIds(target) == @[original] and status(original)["network"].kind == JNull
   doAssert podHash(target) == podHash(smaller)
@@ -266,7 +266,7 @@ proc scenario(op: string, point = "", mode = discover): seq[string] =
   defer: clearFixtures()
   if op == "metadata":
     action = "create"
-    fields = %*{"kind": "metadata", "spec": {"extension": "fault", "owner": "global", "data": 0}}
+    fields = %*{"kind": "metadata", "allowed_extensions": ["fault"], "spec": {"extension": "fault", "owner": "global", "data": 0}}
   elif op == "get":
     fields = %*{"kind": "namespace", "id": ""}
   elif op != "create":
@@ -319,7 +319,7 @@ proc scenario(op: string, point = "", mode = discover): seq[string] =
     doAssert result.len > 0, "empty trace for " & op
     echo "discovered ", op, " ", result
     if op == "metadata":
-      api("delete", %*{"kind": "metadata", "id": reply["metadata"]})
+      api("delete", %*{"kind": "metadata", "allowed_extensions": ["fault"], "id": reply["metadata"]})
     return
 
   let before = invariants()

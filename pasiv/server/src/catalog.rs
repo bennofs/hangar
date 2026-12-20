@@ -329,7 +329,12 @@ pub(crate) enum MetadataOp {
     },
 }
 
-pub fn mutate_metadata(c: &mut Connection, ns: &str, op: MetadataOp) -> Result<Value> {
+pub fn mutate_metadata(
+    c: &mut Connection,
+    ns: &str,
+    op: MetadataOp,
+    allowed: &[String],
+) -> Result<Value> {
     let t = c.transaction_with_behavior(Immediate)?;
     fault_point!("lock.catalog.metadata");
     let columns = |spec: &MetadataSpec| -> Result<_> {
@@ -342,18 +347,26 @@ pub fn mutate_metadata(c: &mut Connection, ns: &str, op: MetadataOp) -> Result<V
         Ok((pod, vm, pack(&spec.data)?))
     };
     let id = match op {
-        MetadataOp::Delete { metadata } => {
-            let v = delete_metadata(&t, ns, &metadata)?;
+        MetadataOp::Delete { metadata: id } => {
+            let extension: String = t
+                .query_row(
+                    "SELECT extension FROM metadata WHERE namespace=? AND id=?",
+                    [ns, &id],
+                    |row| row.get(0),
+                )
+                .context("unknown metadata")?;
+            require_extension(&extension, allowed)?;
+            let v = delete_metadata(&t, ns, &id)?;
             t.commit()?;
             return Ok(v);
         }
         MetadataOp::Create(spec) => {
+            require_extension(&spec.extension, allowed)?;
             t.execute("INSERT OR IGNORE INTO namespaces(name) VALUES(?)", [ns])?;
             let MetadataSpec {
                 extension, name, ..
             } = &spec;
             let (pod, vm, data) = columns(&spec)?;
-            ensure!(!extension.is_empty(), "missing extension");
             ensure!(name.as_deref() != Some(""), "empty metadata name");
             let id = random(12)?;
             let inserted = t.execute(
@@ -375,6 +388,7 @@ pub fn mutate_metadata(c: &mut Connection, ns: &str, op: MetadataOp) -> Result<V
                 current["extension"] == spec.extension && current["name"] == json!(spec.name),
                 "metadata extension and name are immutable"
             );
+            require_extension(&spec.extension, allowed)?;
             check_generation(generation, current["generation"].as_u64().unwrap())?;
             let written = t.execute(
                 "UPDATE metadata SET generation=generation+1,owner_pod=?,owner_vm=?,data=?
@@ -598,6 +612,18 @@ impl Pod {
             .iter()
             .map(|[a, b]| Ok([endpoint(a)?, endpoint(b)?]))
             .collect()
+    }
+
+    // Replacement retains VM identities by position. Missing slots on either
+    // side represent additions or removals of every key in the other slot.
+    pub(super) fn check_member_extensions(&self, next: &[Vm], allowed: &[String]) -> Result<()> {
+        let empty = Machine::default();
+        for i in 0..self.vms.len().max(next.len()) {
+            let before = self.vms.get(i).map_or(&empty, |v| &v.machine);
+            let after = next.get(i).map_or(&empty, |v| &v.machine);
+            before.check_extensions(after, allowed)?;
+        }
+        Ok(())
     }
 
     fn copy_definition(&mut self, src: &Pod, group: u32) -> Result<()> {
@@ -842,11 +868,12 @@ fn commit_move(c: &mut Connection, src: &Pod, next: &Pod) -> Result<()> {
     fault_point!("lock.catalog.move");
     t.pragma_update(None, "defer_foreign_keys", true)?;
     let changed = t.execute(
-        "UPDATE vms SET pod=?,position=?,generation=generation+1,status=?
+        "UPDATE vms SET pod=?,position=?,generation=generation+1,spec=?,status=?
          WHERE id=? AND pod=? AND generation=?",
         params![
             next.id,
             v.index,
+            pack(&v.machine)?,
             vm_status(v)?,
             v.id,
             src.id,
@@ -952,8 +979,10 @@ pub fn replace_contents(
     c: &mut Connection,
     target: &Pod,
     src: &Pod,
+    allowed: &[String],
     prepare: impl Fn(&mut Vm) -> Result<()>,
 ) -> Result<Pod> {
+    target.check_member_extensions(&src.vms, allowed)?;
     let mut next = target.clone();
     next.generation += 1;
     next.copy_definition(src, target.vms[0].network_group)?;
@@ -1079,6 +1108,99 @@ mod tests {
     }
 
     #[test]
+    fn extension_changes_cover_all_member_positions() -> Result<()> {
+        let mut target = Pod::default();
+        target.append_vm(1, Machine::default())?;
+        let mut source = target.clone();
+        let machine: Machine = serde_json::from_value(json!({
+            "extensions": {"app/cli/v1": {"items": [true, null, 2.5]}, "other/value": null}
+        }))?;
+        source.append_vm(1, machine.clone())?;
+        let both = ["app".into(), "other".into()];
+        for (old, new) in [(&source, &target), (&target, &source)] {
+            assert!(
+                old.check_member_extensions(&new.vms, &["app".into()])
+                    .is_err()
+            );
+            old.check_member_extensions(&new.vms, &both)?;
+        }
+        target.copy_definition(&source, 1)?;
+        assert_eq!(target.vms[1].machine.extensions, machine.extensions);
+        target.check_member_extensions(&source.vms, &[])?;
+        source.vms[1]
+            .machine
+            .extensions
+            .insert("app/cli/v1".into(), json!(false));
+        assert!(
+            target
+                .check_member_extensions(&source.vms, &["app/cli".into(), "ap".into()])
+                .is_err()
+        );
+        target.check_member_extensions(&source.vms, &["app".into()])?;
+        assert!(target.check_member_extensions(&[], &[]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn denied_creates_leave_no_namespace_or_events() -> Result<()> {
+        let mut c = Connection::open_in_memory()?;
+        schema(&c)?;
+        for key in ["app", "", "/path", "app/", "other/path"] {
+            let spec = json!({"extensions": {(key): null}});
+            assert!(
+                broker::create(
+                    &mut c,
+                    "test",
+                    Kind::Vm,
+                    serde_cbor::value::to_value(spec)?,
+                    &["app".into()]
+                )
+                .is_err()
+            );
+        }
+        let spec = json!({"extension":"app/cli/v1","owner":"global","data":false});
+        let create = |c: &mut Connection, allowed: &[String]| {
+            broker::create(
+                c,
+                "test",
+                Kind::Metadata,
+                serde_cbor::value::to_value(&spec)?,
+                allowed,
+            )
+        };
+        assert!(create(&mut c, &[]).is_err());
+        assert_eq!(
+            c.query_row("SELECT count(*) FROM namespaces", [], |row| row
+                .get::<_, i64>(0))?,
+            0
+        );
+        let object = create(&mut c, &["app".into()])?;
+        let id = object["metadata"].as_str().unwrap();
+        let delete = || MetadataOp::Delete {
+            metadata: id.into(),
+        };
+        assert!(mutate_metadata(&mut c, "test", delete(), &["app/cli/v1".into()]).is_err());
+        assert!(
+            mutate_metadata(
+                &mut c,
+                "test",
+                MetadataOp::Update {
+                    id: id.into(),
+                    generation: 1,
+                    spec: serde_json::from_value(spec)?
+                },
+                &[]
+            )
+            .is_err()
+        );
+        assert_eq!(metadata(&c, "test", id)?, object);
+        assert_eq!(sequence(&c, "test")?, 1);
+        mutate_metadata(&mut c, "test", delete(), &["app".into()])?;
+        assert!(metadata(&c, "test", id).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn replacement_without_checkpoint_clears_saved_boot_mode() -> Result<()> {
         let mut source = Pod::default();
         source.append_vm(1, Machine::default())?;
@@ -1184,7 +1306,7 @@ mod tests {
                 data: Value::Null,
             };
             Ok(
-                mutate_metadata(c, "test", MetadataOp::Create(spec))?["metadata"]
+                mutate_metadata(c, "test", MetadataOp::Create(spec), &["test".into()])?["metadata"]
                     .as_str()
                     .unwrap()
                     .into(),
@@ -1196,10 +1318,13 @@ mod tests {
         v.pod = dst.id.clone();
         v.index = 1;
         v.generation += 1;
+        v.machine.extensions.insert("test/key".into(), json!(42));
         dst.vms.push(v.clone());
         commit_move(&mut c, &src, &dst)?;
         assert!(load(&c, "test", "src").is_err());
-        assert_eq!(load_vm(&c, "test", &v.id)?.mac(0), mac);
+        let moved = load_vm(&c, "test", &v.id)?;
+        assert_eq!(moved.mac(0), mac);
+        assert_eq!(moved.machine.extensions, v.machine.extensions);
         assert!(metadata(&c, "test", &vm_owner).is_ok());
         assert!(metadata(&c, "test", &pod_owner).is_err());
         dst.append_vm(1, Machine::default())?;
@@ -1227,6 +1352,7 @@ mod tests {
             "test",
             Kind::Metadata,
             serde_cbor::value::to_value(&spec)?,
+            &["app".into()],
         )?;
         assert_eq!(object["spec"], spec);
         let id = object["metadata"].as_str().unwrap();
@@ -1238,6 +1364,7 @@ mod tests {
                 id.into(),
                 1,
                 serde_cbor::value::to_value(spec)?,
+                vec!["app".into()],
             )
         };
         for field in ["extension", "name", "owner", "data"] {

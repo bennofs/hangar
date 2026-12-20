@@ -102,14 +102,46 @@ example "Update a VM and watch its pod":
 
   api("delete", %*{"kind": "pod", "id": podId})
 
+example "Protect VM extension data across updates, copies, moves and replacement":
+  let extensions = %*{"app/theme/v1": {"palette": [true, nil, 7]}, "other/tag": "blue"}
+  let spec = %*{"extensions": extensions}
+  expectError("create", %*{"kind": "vm", "spec": spec, "allowed_extensions": ["app"]})
+  let machine = api("create", %*{"kind": "vm", "spec": spec, "allowed_extensions": ["app", "other"]})
+  let id = machine["vm"].str
+  let target = machine["pod"].str
+  let source = api("copy", %*{"pod": target})
+  doAssert source["vms"][0]["spec"]["extensions"] == extensions
+  expectError("update", %*{"kind": "vm", "id": id, "generation": 1, "spec": {}})
+  doAssert vm(id) == machine
+  updateVm(id, 1, spec)
+  let changed = %*{"extensions": {"app/theme/v1": 2, "other/tag": "blue"}}
+  api("update", %*{"kind": "vm", "id": id, "generation": 2, "spec": changed, "allowed_extensions": ["app"]})
+  let replaceFields = %*{"pod": target, "from": source["pod"], "if_hash": api("hash", %*{"pod": target})["hash"]}
+  expectError("replace", replaceFields)
+  doAssert vm(id)["spec"]["extensions"] == changed["extensions"]
+  replaceFields["allowed_extensions"] = %*["app"]
+  api("replace", replaceFields)
+  doAssert vm(id)["spec"]["extensions"] == extensions
+  let sidecar = source["vms"][0]["vm"].str
+  let moveFields = %*{"kind": "vm", "id": sidecar, "generation": 1, "spec": {"pod": target}}
+  expectError("update", moveFields)
+  doAssert vm(sidecar)["pod"] == source["pod"]
+  moveFields["allowed_extensions"] = %*["app", "other"]
+  api("update", moveFields)
+  doAssert vm(sidecar)["spec"]["extensions"] == newJObject()
+  api("delete", %*{"kind": "pod", "id": target})
+
 example "Save and look up named metadata":
   let record = api("create", %*{
-    "kind": "metadata",
+    "kind": "metadata", "allowed_extensions": ["app"],
     "spec": {"extension": "app/v1", "name": "theme", "owner": "global", "data": "dark"}
   })
   let found = api("get_by_name", %*{"extension": "app/v1", "name": "theme"})
   doAssert found == record
-  api("delete", %*{"kind": "metadata", "id": record["metadata"]})
+  expectError("delete", %*{"kind": "metadata", "id": record["metadata"], "allowed_extensions": ["app/v1"]})
+  expectError("update", %*{"kind": "metadata", "id": record["metadata"], "generation": 1, "spec": record["spec"]})
+  doAssert api("get_by_name", %*{"extension": "app/v1", "name": "theme"}) == record
+  api("delete", %*{"kind": "metadata", "allowed_extensions": ["app"], "id": record["metadata"]})
 
 # Image defaults and process streams
 
@@ -775,10 +807,10 @@ example "Check metadata ownership, name conflicts and deletion":
     vmOwner = %*{"vm": mainVm(p)}
     global = %*{"extension": ext, "name": name, "owner": "global", "data": 0}
     lookup = %*{"extension": ext, "name": name}
-    create = %*{"kind": "metadata", "spec": global}
+    create = %*{"kind": "metadata", "allowed_extensions": ["app"], "spec": global}
     a = api("create", create)
     key = a["metadata"]
-    b = api("create", %*{"kind": "metadata", "spec": {"extension": "other", "name": name, "owner": owner, "data": 0}})
+    b = api("create", %*{"kind": "metadata", "allowed_extensions": ["other"], "spec": {"extension": "other", "name": name, "owner": owner, "data": 0}})
     other = b["metadata"]
     stream = request("get_by_name", %*{"watch": true, "extension": ext, "name": name})
   doAssert a == stream.receive()
@@ -788,35 +820,35 @@ example "Check metadata ownership, name conflicts and deletion":
 
   # Metadata names are unique within an extension and namespace.
   expectError("get_by_name", %*{"name": name})
-  expectError("create", %*{"kind": "metadata", "spec": {"owner": "global", "data": 0}})
-  expectError("create", %*{"kind": "metadata", "spec": {"extension": "", "owner": "global", "data": 0}})
-  expectError("create", %*{"kind": "metadata", "spec": {"extension": ext, "name": name, "owner": vmOwner, "data": 0}})
-  expectError("create", %*{"kind": "metadata", "spec": {"extension": ext, "owner": {"vm": "missing"}, "data": 0}})
+  expectError("create", %*{"kind": "metadata", "allowed_extensions": ["app"], "spec": {"owner": "global", "data": 0}})
+  expectError("create", %*{"kind": "metadata", "allowed_extensions": ["app"], "spec": {"extension": "", "owner": "global", "data": 0}})
+  expectError("create", %*{"kind": "metadata", "allowed_extensions": ["app"], "spec": {"extension": ext, "name": name, "owner": vmOwner, "data": 0}})
+  expectError("create", %*{"kind": "metadata", "allowed_extensions": ["app"], "spec": {"extension": ext, "owner": {"vm": "missing"}, "data": 0}})
   inNamespace "other-" & id:
     expectError("get_by_name", lookup)
     expectError("get", %*{"watch": true, "kind": "metadata", "id": key})
-    expectError("delete", %*{"kind": "metadata", "id": key})
-    expectError("update", %*{"kind": "metadata", "id": key, "generation": 1, "spec": global})
+    expectError("delete", %*{"kind": "metadata", "allowed_extensions": ["app"], "id": key})
+    expectError("update", %*{"kind": "metadata", "allowed_extensions": ["app"], "id": key, "generation": 1, "spec": global})
     for target in [owner, vmOwner]:
-      expectError("create", %*{"kind": "metadata", "spec": {"extension": ext, "owner": target, "data": 0}})
+      expectError("create", %*{"kind": "metadata", "allowed_extensions": ["app"], "spec": {"extension": ext, "owner": target, "data": 0}})
     doAssert api("get", %*{"kind": "namespace", "id": ""})["metadata"] == newJArray()
     let local = api("create", create)
     doAssert local == api("get_by_name", lookup)
-    api("delete", %*{"kind": "metadata", "id": local["metadata"]})
+    api("delete", %*{"kind": "metadata", "allowed_extensions": ["app"], "id": local["metadata"]})
 
   # Transfer ownership with the current generation.
-  api("update", %*{"kind": "metadata", "id": other, "generation": 1, "spec": {"extension": "other", "name": name, "owner": owner, "data": 8}})
-  api("update", %*{"kind": "metadata", "id": key, "generation": 1, "spec": {"extension": ext, "name": name, "owner": vmOwner, "data": 9}})
+  api("update", %*{"kind": "metadata", "allowed_extensions": ["other"], "id": other, "generation": 1, "spec": {"extension": "other", "name": name, "owner": owner, "data": 8}})
+  api("update", %*{"kind": "metadata", "allowed_extensions": ["app"], "id": key, "generation": 1, "spec": {"extension": ext, "name": name, "owner": vmOwner, "data": 9}})
   doAssert api("get", %*{"kind": "metadata", "id": key}) == stream.receive()
   doAssert api("get_by_name", lookup)["spec"]["owner"] == vmOwner
-  expectError("update", %*{"kind": "metadata", "id": key, "generation": 1, "spec": global})
+  expectError("update", %*{"kind": "metadata", "allowed_extensions": ["app"], "id": key, "generation": 1, "spec": global})
   expectError("update", %*{"extension": ext, "name": name, "generation": 1, "spec": global})
   expectError("update", %*{"generation": 1, "spec": global})
-  let updated = api("update", %*{"kind": "metadata", "id": other, "generation": 2, "spec": {"extension": "other", "name": name, "owner": "global", "data": 8}})
+  let updated = api("update", %*{"kind": "metadata", "allowed_extensions": ["other"], "id": other, "generation": 2, "spec": {"extension": "other", "name": name, "owner": "global", "data": 8}})
   doAssert updated["spec"]["data"] == %8
 
   # Deleting the owner releases the name.
-  let ownedSpec = %*{"kind": "metadata", "spec": {"extension": ext, "owner": owner, "data": 0}}
+  let ownedSpec = %*{"kind": "metadata", "allowed_extensions": ["app"], "spec": {"extension": ext, "owner": owner, "data": 0}}
   api("create", ownedSpec)
   let owned = api("create", ownedSpec)
   deletePod(p)
@@ -825,9 +857,9 @@ example "Check metadata ownership, name conflicts and deletion":
   stream.close()
   expectError("get_by_name", lookup)
   doAssert api("get", %*{"kind": "metadata", "id": other})["spec"]["owner"] == %"global"
-  api("delete", %*{"kind": "metadata", "id": other})
-  expectError("delete", %*{"kind": "metadata", "id": other})
-  let fresh = api("create", %*{"kind": "metadata", "spec": {"extension": ext, "name": name, "owner": {"pod": id}, "data": 0}})
+  api("delete", %*{"kind": "metadata", "allowed_extensions": ["other"], "id": other})
+  expectError("delete", %*{"kind": "metadata", "allowed_extensions": ["other"], "id": other})
+  let fresh = api("create", %*{"kind": "metadata", "allowed_extensions": ["app"], "spec": {"extension": ext, "name": name, "owner": {"pod": id}, "data": 0}})
   doAssert fresh["metadata"] != key
   deletePod(id)
   expectError("get_by_name", lookup)
@@ -857,7 +889,7 @@ example "Isolate resources, watches and uplinks by namespace":
         fields["spec"] = uplink
       doAssert "unknown VM" in raw(op, fields)["error"].str, op
     expectError("get", %*{"watch": true, "kind": "vm", "id": aVm})
-    api("create", %*{"kind": "metadata", "spec": {"extension": "private", "owner": "global", "data": "other"}})
+    api("create", %*{"kind": "metadata", "allowed_extensions": ["private"], "spec": {"extension": "private", "owner": "global", "data": "other"}})
     for op in ["get", "start", "update", "copy", "checkpoint", "discard", "restore", "kill", "delete"]:
       let fields = if op in ["get", "update", "delete"]: %*{"kind": "pod", "id": a} else: %*{"pod": a}
       if op == "update":

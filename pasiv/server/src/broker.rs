@@ -109,14 +109,31 @@ fn handle_request(
             Lookup::Named { extension, name },
             watch,
         ),
-        BrokerOp::Create { kind, spec } => create(&mut catalog, ns, kind, spec),
+        BrokerOp::Create {
+            kind,
+            spec,
+            allowed_extensions,
+        } => create(&mut catalog, ns, kind, spec, &allowed_extensions),
         BrokerOp::Update {
             kind,
             id,
             generation,
             spec,
-        } => update(&mut catalog, ns, kind, id, generation, spec),
-        BrokerOp::Delete { kind, id } => delete_resource(&mut catalog, ns, kind, id),
+            allowed_extensions,
+        } => update(
+            &mut catalog,
+            ns,
+            kind,
+            id,
+            generation,
+            spec,
+            allowed_extensions,
+        ),
+        BrokerOp::Delete {
+            kind,
+            id,
+            allowed_extensions,
+        } => delete_resource(&mut catalog, ns, kind, id, &allowed_extensions),
         BrokerOp::Metrics {} => metrics::namespace(&list(&catalog, ns)?),
         BrokerOp::Exec {
             vm,
@@ -146,13 +163,23 @@ pub(super) fn create(
     ns: &str,
     kind: Kind,
     spec: serde_cbor::Value,
+    allowed_extensions: &[String],
 ) -> Result<Value> {
     use serde_cbor::value::from_value;
     match kind {
         Kind::Namespace => bail!("cannot create namespace"),
         Kind::Pod => bail!("create a VM without a pod"),
-        Kind::Metadata => mutate_metadata(c, ns, MetadataOp::Create(from_value(spec)?)),
-        Kind::Vm => create_pod(c, ns, NewPod::Blank(from_value(spec)?)),
+        Kind::Metadata => mutate_metadata(
+            c,
+            ns,
+            MetadataOp::Create(from_value(spec)?),
+            allowed_extensions,
+        ),
+        Kind::Vm => {
+            let machine = from_value(spec)?;
+            Machine::default().check_extensions(&machine, allowed_extensions)?;
+            create_pod(c, ns, NewPod::Blank(machine))
+        }
     }
 }
 
@@ -163,6 +190,7 @@ pub(super) fn update(
     id: String,
     generation: u64,
     spec: serde_cbor::Value,
+    allowed_extensions: Vec<String>,
 ) -> Result<Value> {
     use serde_cbor::value::from_value;
     kind.validate_id(&id)?;
@@ -177,6 +205,7 @@ pub(super) fn update(
                     generation,
                     spec: from_value(spec)?,
                 },
+                &allowed_extensions,
             );
         }
         Kind::Vm => {
@@ -191,6 +220,7 @@ pub(super) fn update(
                         vm,
                         generation,
                         spec,
+                        allowed_extensions,
                     },
                 );
             }
@@ -200,6 +230,7 @@ pub(super) fn update(
                     vm,
                     generation,
                     spec,
+                    allowed_extensions,
                 },
             )
         }
@@ -212,11 +243,22 @@ pub(super) fn update(
     submit(&p, PodCommand::Update(change))
 }
 
-fn delete_resource(c: &mut Connection, ns: &str, kind: Kind, id: String) -> Result<Value> {
+fn delete_resource(
+    c: &mut Connection,
+    ns: &str,
+    kind: Kind,
+    id: String,
+    allowed_extensions: &[String],
+) -> Result<Value> {
     kind.validate_id(&id)?;
     match kind {
         Kind::Namespace => bail!("cannot delete namespace"),
-        Kind::Metadata => mutate_metadata(c, ns, MetadataOp::Delete { metadata: id }),
+        Kind::Metadata => mutate_metadata(
+            c,
+            ns,
+            MetadataOp::Delete { metadata: id },
+            allowed_extensions,
+        ),
         Kind::Pod => submit(&load(c, ns, &id)?, PodCommand::Remove),
         Kind::Vm => submit(
             &target_pod(c, ns, Resource::Vm(&id))?,
@@ -399,11 +441,21 @@ mod tests {
                 id,
                 generation,
                 spec,
+                allowed_extensions,
             }) = r.op
             else {
                 panic!()
             };
-            let err = update(&mut c, "test", kind, id, generation, spec).unwrap_err();
+            let err = update(
+                &mut c,
+                "test",
+                kind,
+                id,
+                generation,
+                spec,
+                allowed_extensions,
+            )
+            .unwrap_err();
             assert!(err.is::<serde_cbor::Error>(), "{fields}: {err}");
         }
         let err = update(
@@ -413,6 +465,7 @@ mod tests {
             String::new(),
             1,
             serde_cbor::Value::Null,
+            vec![],
         )
         .unwrap_err();
         assert_eq!(err.to_string(), "cannot update namespace");

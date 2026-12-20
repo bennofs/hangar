@@ -55,16 +55,22 @@ pub(crate) enum BrokerOp {
         watch: bool,
     },
     Create {
+        #[serde(default)]
+        allowed_extensions: Vec<String>,
         kind: Kind,
         spec: serde_cbor::Value,
     },
     Update {
+        #[serde(default)]
+        allowed_extensions: Vec<String>,
         kind: Kind,
         id: String,
         generation: u64,
         spec: serde_cbor::Value,
     },
     Delete {
+        #[serde(default)]
+        allowed_extensions: Vec<String>,
         kind: Kind,
         id: String,
     },
@@ -114,6 +120,8 @@ pub(crate) enum SupervisorOp {
         pod: String,
     },
     Replace {
+        #[serde(default)]
+        allowed_extensions: Vec<String>,
         pod: String,
         from: String,
         if_hash: String,
@@ -163,10 +171,10 @@ mod tests {
             json!({"op":"get","kind":"namespace","id":""}),
             json!({"op":"get_by_name","extension":"app","name":"key","watch":true}),
             json!({"op":"get","kind":"vm","id":"v"}),
-            json!({"op":"create","kind":"vm","spec":{}}),
+            json!({"op":"create","allowed_extensions":["app"],"kind":"vm","spec":{}}),
             json!({"op":"create","kind":"vm","spec":{"checkpoint":"disk"}}),
             json!({"op":"create","kind":"metadata","spec":{"extension":"app","owner":{"vm":"v"},"data":null}}),
-            json!({"op":"update","kind":"metadata","id":"m","generation":1,"spec":{"extension":"app","owner":"global","data":0}}),
+            json!({"op":"update","allowed_extensions":["app"],"kind":"metadata","id":"m","generation":1,"spec":{"extension":"app","owner":"global","data":0}}),
             json!({"op":"update","kind":"pod","id":"p","generation":1,"spec":{"links":[],"frozen":false}}),
             json!({"op":"update","kind":"vm","id":"v","generation":1,"spec":{"tty":true}}),
             json!({"op":"kill","vm":"v"}),
@@ -175,7 +183,7 @@ mod tests {
             json!({"op":"metrics","vm":"v"}),
             json!({"op":"export","vm":"v"}),
             json!({"op":"hash","pod":"p"}),
-            json!({"op":"replace","pod":"p","from":"q","if_hash":"h"}),
+            json!({"op":"replace","allowed_extensions":["app"],"pod":"p","from":"q","if_hash":"h"}),
             json!({"op":"copy","pod":"p"}),
             json!({"op":"copy","pod":"p","to_namespace":"other"}),
             json!({"op":"checkpoint","pod":"p"}),
@@ -185,7 +193,7 @@ mod tests {
             json!({"op":"exec","vm":"v","args":["sh"],"main":true}),
             json!({"op":"start","pod":"p","exec":true}),
             json!({"op":"start","pod":"p","initrd":true}),
-            json!({"op":"delete","kind":"metadata","id":"m"}),
+            json!({"op":"delete","allowed_extensions":["app"],"kind":"metadata","id":"m"}),
             json!({"op":"delete","kind":"pod","id":"p"}),
         ] {
             let req: Request = serde_cbor::from_slice(&wire(fields.clone()))
