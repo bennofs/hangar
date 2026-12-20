@@ -29,6 +29,7 @@ fn unlink(v: &Vm) -> Result<()> {
     Ok(())
 }
 pub fn remove(v: &Vm) -> Result<()> {
+    let _guard = lock()?;
     unlink(v)?;
     let h = v.iface();
     if Path::new("/run/netns").join(&h).try_exists()? {
@@ -61,15 +62,7 @@ pub fn attach(v: &Vm) -> Result<()> {
     // Link-local next hops work for both families (RFC 5549). The host
     // routes the same guest addresses regardless of which side owns them.
     ip(&["-6", "addr", "add", "fe80::1/64", "dev", &h, "nodad"])?;
-    ip(&[
-        "link",
-        "set",
-        "dev",
-        &h,
-        "group",
-        &v.network_group.to_string(),
-    ])?;
-    apply(None, &host_rules(&h, &guest, &prefix, v.network_group))?;
+    policy(v)?;
     fault_point!("network.firewall");
     ip(&["link", "set", &h, "up"])?;
     setup(&h)?;
@@ -85,6 +78,19 @@ pub fn attach(v: &Vm) -> Result<()> {
         &h,
     ])?;
     ip(&["-6", "route", "add", &prefix, "via", "fe80::2", "dev", &h])
+}
+
+pub fn policy(v: &Vm) -> Result<()> {
+    let lease = v.lease.context("missing lease")?;
+    apply(
+        None,
+        &host_rules(
+            &v.iface(),
+            &lease.guest.to_string(),
+            &lease.prefix(),
+            v.machine.uplink,
+        ),
+    )
 }
 
 pub fn reload_firewall() -> Result<()> {
@@ -149,7 +155,12 @@ destroy chain inet pasiv fwd_in_{h}
 
 // Host-originated packets never traverse the forward hook.
 // Return from out_* on VM-to-VM traffic so forward also checks fwd_in_*.
-fn host_rules(h: &str, guest: &str, prefix: &str, group: u32) -> String {
+fn host_rules(h: &str, guest: &str, prefix: &str, access: Access) -> String {
+    let peer_policy = if access == Access::Shared {
+        "accept"
+    } else {
+        "drop"
+    };
     let remove = remove_rules(h);
     format!(
         r#"{remove}table inet pasiv {{
@@ -162,7 +173,6 @@ fn host_rules(h: &str, guest: &str, prefix: &str, group: u32) -> String {
  chain out_{h} {{
   ip saddr != {guest} drop
   ip6 saddr != {prefix} drop
-  oifname "pz*" meta oifgroup != {group} drop
   oifname "pz*" return
   ct direction reply ct state established accept
   ip daddr {{ 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/3 }} drop
@@ -170,8 +180,8 @@ fn host_rules(h: &str, guest: &str, prefix: &str, group: u32) -> String {
   accept
  }}
  chain fwd_in_{h} {{
-  iifname "pz*" meta iifgroup != {group} drop
-  iifname "pz*" accept
+  iifname "pz*" ct direction reply ct state established accept
+  iifname "pz*" {peer_policy}
   ct state established,related accept
   jump incoming
   drop
@@ -398,39 +408,97 @@ pub fn disconnect(v: &Vm) -> Result<()> {
     Ok(())
 }
 
-// The two ends live exclusively inside the VMM namespaces. Deleting either
-// end removes the pair, including when a VM restarts.
-pub fn wire(vms: &[Vm], links: &[Link]) -> Result<()> {
-    for v in vms {
-        let ns = v.iface();
-        let devices: Value =
-            serde_json::from_str(&run(Command::new("ip").args(["-n", &ns, "-j", "link"]))?)?;
-        for d in devices.as_array().context("ip link")? {
-            if let Some(name) = d["ifname"].as_str().filter(|n| n.starts_with("peer")) {
-                ip(&["-n", &ns, "link", "del", name])?;
-            }
+// Serialize topology changes across supervisors, including the catalog
+// commit that makes a new endpoint visible to its peer.
+pub fn lock() -> Result<File> {
+    let f = File::options()
+        .create(true)
+        .append(true)
+        .open(root().join("network.lock"))?;
+    f.lock()?;
+    Ok(f)
+}
+
+fn reciprocal(v: &Vm, i: &str, link: &Link, other: &Vm) -> bool {
+    matches!(other.state.as_str(), "running" | "paused")
+        && other.id == link.vm
+        && other
+            .machine
+            .links
+            .get(&link.interface.to_string())
+            .is_some_and(|back| back.vm == v.id && back.interface.to_string() == i)
+}
+
+fn devices(ns: &str) -> Result<BTreeMap<String, String>> {
+    let devices: Value =
+        serde_json::from_str(&run(Command::new("ip").args(["-n", ns, "-j", "link"]))?)?;
+    let mut peers = BTreeMap::new();
+    for d in devices.as_array().context("ip link")? {
+        if let Some(name) = d["ifname"].as_str().filter(|n| n.starts_with("peer")) {
+            peers.insert(
+                name.into(),
+                d["ifalias"].as_str().unwrap_or_default().into(),
+            );
         }
     }
-    let by_id: BTreeMap<_, _> = vms.iter().map(|v| (&v.id, v)).collect();
-    for [(a, i), (b, j)] in links {
-        let left = by_id.get(a).context("unknown VM")?.iface();
-        let right = by_id.get(b).context("unknown VM")?.iface();
-        let (x, y) = (format!("peer{i}"), format!("peer{j}"));
+    Ok(peers)
+}
+
+// Both ends carry the full opposite endpoint as an alias. An incomplete
+// setup has no alias and is rebuilt on recovery. Leave other pairs alone.
+pub fn wire(v: &Vm) -> Result<()> {
+    let c = db()?;
+    let left = v.iface();
+    let mut current = devices(&left)?;
+    let mut create = Vec::new();
+    for (i, link) in &v.machine.links {
+        let Some(other) = global_vm(&c, &link.vm)? else {
+            continue;
+        };
+        if !reciprocal(v, i, link, &other) {
+            continue;
+        }
+        let x = format!("peer{i}");
+        let alias = format!("{}:{}", other.id, link.interface);
+        if current.get(&x) == Some(&alias) {
+            current.remove(&x);
+        } else {
+            create.push((other.iface(), x, alias, i, link.interface));
+        }
+    }
+    for name in current.keys() {
+        ip(&["-n", &left, "link", "del", name])?;
+    }
+    for (right, x, alias, i, j) in create {
+        let y = format!("peer{j}");
+        if devices(&right)?.contains_key(&y) {
+            ip(&["-n", &right, "link", "del", &y])?;
+        }
         ip(&[
             "-n", &left, "link", "add", &x, "type", "veth", "peer", "name", &y, "netns", &right,
         ])?;
-        for (ns, dev, k) in [(&left, x, i), (&right, y, j)] {
+        for (ns, dev, k) in [(&left, &x, i.clone()), (&right, &y, j.to_string())] {
             ip(&[
                 "-n",
                 ns,
                 "link",
                 "set",
-                &dev,
+                dev,
                 "master",
                 &format!("br{k}"),
                 "up",
             ])?;
         }
+        ip(&[
+            "-n",
+            &right,
+            "link",
+            "set",
+            &y,
+            "alias",
+            &format!("{}:{i}", v.id),
+        ])?;
+        ip(&["-n", &left, "link", "set", &x, "alias", &alias])?;
     }
     Ok(())
 }
@@ -474,12 +542,49 @@ mod tests {
     }
 
     #[test]
+    fn reciprocal_links_require_both_interfaces_and_ids() -> Result<()> {
+        let mut a = Vm::new("a", Machine::default())?;
+        let mut b = Vm::new("b", Machine::default())?;
+        a.state = "running".into();
+        b.state = "paused".into();
+        let link = Link {
+            vm: b.id.clone(),
+            interface: 2,
+        };
+        assert!(!reciprocal(&a, "0", &link, &b));
+        b.machine.links.insert(
+            "2".into(),
+            Link {
+                vm: a.id.clone(),
+                interface: 0,
+            },
+        );
+        assert!(reciprocal(&a, "0", &link, &b));
+        assert!(!reciprocal(&a, "1", &link, &b));
+        b.state = "stopped".into();
+        assert!(!reciprocal(&a, "0", &link, &b));
+        Ok(())
+    }
+    #[test]
+    fn outbound_accepts_only_peer_replies() {
+        let rules = host_rules("pz1", "10.0.0.1", "fd00::/64", Access::Outbound);
+        assert!(rules.contains(
+            r#"iifname "pz*" ct direction reply ct state established accept
+  iifname "pz*" drop"#
+        ));
+        assert!(rules.contains("ip saddr != 10.0.0.1 drop"));
+        assert!(rules.contains("ip6 saddr != fd00::/64 drop"));
+    }
+    #[test]
     fn host_rules_return_for_vm_to_vm_and_populate_vmaps() {
-        let rules = host_rules("pzabcdef012345", "10.192.0.2", "fd84:7061:7370::/64", 7);
-        assert!(rules.contains("oifname \"pz*\" meta oifgroup != 7 drop"));
+        let rules = host_rules(
+            "pzabcdef012345",
+            "10.192.0.2",
+            "fd84:7061:7370::/64",
+            Access::Shared,
+        );
         assert!(rules.contains("oifname \"pz*\" return"));
         assert!(!rules.contains("oifname \"pz*\" accept"));
-        assert!(rules.contains("iifname \"pz*\" meta iifgroup != 7 drop"));
         assert!(rules.contains("iifname \"pz*\" accept"));
         assert!(rules.contains(
             "add element inet pasiv vm_input { \"pzabcdef012345\" : jump in_pzabcdef012345 }"

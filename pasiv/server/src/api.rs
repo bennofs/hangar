@@ -21,7 +21,6 @@ pub(crate) enum Operation {
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
     Namespace,
-    Pod,
     Vm,
     Metadata,
 }
@@ -103,31 +102,42 @@ pub(crate) enum SupervisorOp {
         vm: String,
     },
     Start {
-        pod: String,
+        vm: String,
         #[serde(default)]
         initrd: bool,
         #[serde(default)]
         exec: bool,
     },
     Restore {
-        pod: String,
+        vm: String,
     },
     Stop {
-        pod: String,
+        vm: String,
     },
-    Kill(KillTarget),
+    Kill {
+        vm: String,
+    },
+    Restart {
+        vm: String,
+    },
+    Pause {
+        vm: String,
+    },
+    Resume {
+        vm: String,
+    },
     Hash {
-        pod: String,
+        vm: String,
     },
     Replace {
         #[serde(default)]
         allowed_extensions: Vec<String>,
-        pod: String,
+        vm: String,
         from: String,
         if_hash: String,
     },
     Copy {
-        pod: String,
+        vm: String,
         #[serde(
             default,
             deserialize_with = "destination",
@@ -136,18 +146,11 @@ pub(crate) enum SupervisorOp {
         to_namespace: Option<String>,
     },
     Checkpoint {
-        pod: String,
+        vm: String,
     },
     Discard {
-        pod: String,
+        vm: String,
     },
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(untagged, deny_unknown_fields)]
-pub(crate) enum KillTarget {
-    Pod { pod: String },
-    Vm { vm: String },
 }
 
 fn destination<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
@@ -175,26 +178,27 @@ mod tests {
             json!({"op":"create","kind":"vm","spec":{"checkpoint":"disk"}}),
             json!({"op":"create","kind":"metadata","spec":{"extension":"app","owner":{"vm":"v"},"data":null}}),
             json!({"op":"update","allowed_extensions":["app"],"kind":"metadata","id":"m","generation":1,"spec":{"extension":"app","owner":"global","data":0}}),
-            json!({"op":"update","kind":"pod","id":"p","generation":1,"spec":{"links":[],"frozen":false}}),
             json!({"op":"update","kind":"vm","id":"v","generation":1,"spec":{"tty":true}}),
             json!({"op":"kill","vm":"v"}),
-            json!({"op":"kill","pod":"p"}),
+            json!({"op":"pause","vm":"v"}),
+            json!({"op":"resume","vm":"v"}),
+            json!({"op":"restart","vm":"v"}),
             json!({"op":"metrics"}),
             json!({"op":"metrics","vm":"v"}),
             json!({"op":"export","vm":"v"}),
-            json!({"op":"hash","pod":"p"}),
-            json!({"op":"replace","allowed_extensions":["app"],"pod":"p","from":"q","if_hash":"h"}),
-            json!({"op":"copy","pod":"p"}),
-            json!({"op":"copy","pod":"p","to_namespace":"other"}),
-            json!({"op":"checkpoint","pod":"p"}),
+            json!({"op":"hash","vm":"v"}),
+            json!({"op":"replace","allowed_extensions":["app"],"vm":"v","from":"q","if_hash":"h"}),
+            json!({"op":"copy","vm":"v"}),
+            json!({"op":"copy","vm":"v","to_namespace":"other"}),
+            json!({"op":"checkpoint","vm":"v"}),
             json!({"op":"sync","vm":"v"}),
-            json!({"op":"restore","pod":"p"}),
-            json!({"op":"discard","pod":"p"}),
+            json!({"op":"restore","vm":"v"}),
+            json!({"op":"discard","vm":"v"}),
             json!({"op":"exec","vm":"v","args":["sh"],"main":true}),
-            json!({"op":"start","pod":"p","exec":true}),
-            json!({"op":"start","pod":"p","initrd":true}),
+            json!({"op":"start","vm":"v","exec":true}),
+            json!({"op":"start","vm":"v","initrd":true}),
             json!({"op":"delete","allowed_extensions":["app"],"kind":"metadata","id":"m"}),
-            json!({"op":"delete","kind":"pod","id":"p"}),
+            json!({"op":"delete","kind":"vm","id":"p"}),
         ] {
             let req: Request = serde_cbor::from_slice(&wire(fields.clone()))
                 .unwrap_or_else(|e| panic!("{fields}: {e}"));
@@ -217,7 +221,7 @@ mod tests {
     fn validate_resource_ids() {
         assert!(Kind::Namespace.validate_id("").is_ok());
         assert!(Kind::Namespace.validate_id("x").is_err());
-        for kind in [Kind::Vm, Kind::Pod, Kind::Metadata] {
+        for kind in [Kind::Vm, Kind::Metadata] {
             assert!(kind.validate_id("").is_err());
             assert!(kind.validate_id("x").is_ok());
         }
@@ -231,28 +235,28 @@ mod tests {
             json!({"op":"get","vm":"v"}),
             json!({"op":"get","extension":"app","name":"key"}),
             json!({"op":"create_metadata","extension":"app","spec":{"owner":"global","data":0}}),
-            json!({"op":"create","kind":"vm","pod":"p","spec":{}}),
+            json!({"op":"create","kind":"vm","id":"v","spec":{}}),
             json!({"op":"get_by_name","extension":"app","name":"key","kind":"metadata"}),
-            json!({"op":"create","pod":null,"spec":{}}),
-            json!({"op":"update","vm":"v","pod":"p","generation":1,"spec":{}}),
+            json!({"op":"create","id":null,"spec":{}}),
+            json!({"op":"update","vm":"v","id":"v","generation":1,"spec":{}}),
             json!({"op":"update","extension":"app","generation":1,"spec":{}}),
             json!({"op":"update","metadata":"m","extension":"app","name":"key","generation":1,"spec":{}}),
-            json!({"op":"get","pod":"p","vm":null}),
+            json!({"op":"get","id":"v","vm":null}),
             json!({"op":"get","extension":"app"}),
             json!({"op":"get","metadata":"m","name":"n","extension":"app"}),
-            json!({"op":"metrics","pod":"p"}),
-            json!({"op":"start","pod":"p","watch":false}),
-            json!({"op":"kill","vm":"v","pod":"p"}),
-            json!({"op":"export","pod":"p"}),
-            json!({"op":"replace","pod":"p","from":"q"}),
-            json!({"op":"hash","vm":"v"}),
-            json!({"op":"copy","vm":"v"}),
-            json!({"op":"copy","pod":"p","to_namespace":null}),
-            json!({"op":"copy","pod":"p","to_namespace":1}),
+            json!({"op":"metrics","id":"v"}),
+            json!({"op":"start","vm":"v","watch":false}),
+            json!({"op":"kill","vm":"v","id":"v"}),
+            json!({"op":"export","id":"v"}),
+            json!({"op":"replace","vm":"v","from":"q"}),
+            json!({"op":"hash","id":"v"}),
+            json!({"op":"copy","id":"v"}),
+            json!({"op":"copy","vm":"v","to_namespace":null}),
+            json!({"op":"copy","vm":"v","to_namespace":1}),
             json!({"op":"export","vm":"v","path":"disk"}),
-            json!({"op":"copy","pod":"p","fresh":true}),
-            json!({"op":"suspend","pod":"p"}),
-            json!({"op":"resume","pod":"p"}),
+            json!({"op":"copy","vm":"v","fresh":true}),
+            json!({"op":"suspend","vm":"v"}),
+            json!({"op":"resume","id":"v"}),
             json!({"op":"exec","vm":"v"}),
             json!({"op":"exec","vm":"v","args":["sh"]}),
             json!({"op":"attach","vm":"v","tty":false}),

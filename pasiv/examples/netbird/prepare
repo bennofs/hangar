@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
-pod=$1
+lab=$1
 vm=1
-guest() { ./python lab.py "$pod" "$vm" "$@"; }
+guest() { ./python lab.py "$lab" "$vm" "$@"; }
 release=$(guest uname -r </dev/null)
 mods=(/nix/store/*-linux-"$release"-modules)
 tmp=$(mktemp -d)

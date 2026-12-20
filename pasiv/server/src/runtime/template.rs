@@ -122,7 +122,8 @@ fn rebuild(v: &Vm, kvm: Option<&str>, dir: &Path, lock: &File, hash: &str) -> Re
     lock.sync_all()?;
     let mut builder = v.clone();
     builder.lease = None;
-    builder.machine.uplink = false;
+    builder.machine.uplink = Access::None;
+    builder.machine.links.clear();
     let result = generate(&mut builder, kvm, dir);
     let cleanup = stop(&builder);
     result.context("creating shared boot checkpoint")?;

@@ -344,11 +344,17 @@ pub fn recover(v: &mut Vm) -> Result<()> {
     if v.mode() == BootMode::Windows {
         tpm::verify(v)?;
     }
+    if v.state == "paused" {
+        return ensure_paused(v, true);
+    }
     ensure_running(v)?;
     memory::apply(v)?;
     memory::set_balloon(v)
 }
 pub fn ensure_running(v: &Vm) -> Result<()> {
+    ensure_paused(v, false)
+}
+fn ensure_paused(v: &Vm, paused: bool) -> Result<()> {
     // A broker crash during snapshot creation can leave the VMM paused.
     let path = match v.machine.backend {
         Backend::Firecracker => "/",
@@ -356,8 +362,9 @@ pub fn ensure_running(v: &Vm) -> Result<()> {
     };
     let info = api(v, "GET", path, Value::Null)?;
     match info["state"].as_str() {
-        Some("Running") => Ok(()),
-        Some("Paused") => pause(v, false),
+        Some("Running") if paused => pause(v, true),
+        Some("Paused") if !paused => pause(v, false),
+        Some("Running" | "Paused") => Ok(()),
         _ => bail!("unexpected VMM state"),
     }
 }
@@ -559,7 +566,7 @@ fn launch(v: &mut Vm, state: Option<&Path>, building: bool) -> Result<PathBuf> {
     };
     property(&format!("BindPaths={}:/disk0", disk.display()));
     property(&format!("StandardOutput=file:{}/serial", v.dir().display()));
-    property(&format!("Slice=pasiv-{}.slice", v.pod));
+    property(&format!("Slice=pasiv-{}.slice", v.id));
     if let Some(p) = state {
         property(&format!("BindReadOnlyPaths={}:/state", p.display()))
     }
@@ -925,6 +932,12 @@ pub fn finish_snapshot(v: &Vm, dest: &Path, gate: [u8; 2]) -> Result<()> {
                 meta.is_file() && meta.nlink() == 0 && meta.uid() == v.live.uid,
                 "invalid staged RAM file"
             );
+            // The fault suite can hold this worker while exercising the
+            // command loop, independent of host speed or snapshot size.
+            #[cfg(feature = "fault-injection")]
+            if let Ok(gate) = File::open(v.dir().join("hold-sparse")) {
+                gate.lock_shared()?;
+            }
             sparse::punch_zeros(&file, meta.len()).context("sparsifying guest RAM")?;
             fault_point!("snapshot.sparse");
             // A VMM could retain writable descriptors to staging. Only share

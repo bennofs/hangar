@@ -5,26 +5,16 @@ import sys
 
 import cbor2
 
-legacy = os.getenv("PASIV_LEGACY") == "1"
 namespace = os.getenv("PASIV_NAMESPACE", "default")
 
 
 def send(stream, value):
-    data = cbor2.dumps(value)
-    if legacy:
-        stream.write(len(data).to_bytes(4, "big"))
-    stream.write(data)
+    cbor2.dump(value, stream)
     stream.flush()
 
 
 def receive(stream):
-    if legacy:
-        size = int.from_bytes(stream.read(4), "big")
-        if not size:
-            sys.exit("Pasiv closed the connection")
-        value = cbor2.loads(stream.read(size))
-    else:
-        value = cbor2.load(stream)
+    value = cbor2.load(stream)
     if "error" in value:
         sys.exit(value["error"])
     return value
@@ -34,13 +24,12 @@ def request(op, **fields):
     with socket.socket(socket.AF_UNIX) as sock:
         sock.connect("/run/pasiv.sock")
         stream = sock.makefile("rwb")
-        if not legacy:
-            fields["namespace"] = namespace
+        fields["namespace"] = namespace
         send(stream, dict(version=1, op=op, **fields))
         if op != "exec":
             return receive(stream)
         while chunk := sys.stdin.buffer.read(32768):
-            send(stream, {"Data": list(chunk) if legacy else chunk})
+            send(stream, {"Data": chunk})
         send(stream, "Eof")
         while True:
             result = receive(stream)
@@ -53,38 +42,35 @@ def request(op, **fields):
 
 
 def create(test):
-    vms = [dict(interfaces=2), dict(interfaces=2 + test, uplink=True)]
-    links = [[[0, 1], [1, 1]]]
+    specs = [dict(interfaces=2), dict(interfaces=2 + test, uplink="outbound")]
     if test:
-        vms.append(dict(interfaces=2))
-        links.append([[1, 2], [2, 1]])
-    if legacy:
-        return request("create", vms=vms, links=links)["pod"]
-    main = request("create", kind="vm", spec=vms[0])
-    pod = main["pod"]
-    ids = [main["vm"]]
-    for vm in vms[1:]:
-        standalone = request("create", kind="vm", spec=vm)
-        moved = request("update", kind="vm", id=standalone["vm"],
-                        generation=standalone["generation"], spec=dict(vm, pod=pod))
-        ids.append(moved["vm"])
-    for link in links:
-        for endpoint in link:
-            endpoint[0] = ids[endpoint[0]]
-    generation = request("get", kind="pod", id=pod)["generation"]
-    request("update", kind="pod", id=pod, generation=generation,
-            spec=dict(frozen=False, links=links))
-    return pod
+        specs.append(dict(interfaces=2))
+    machines = [request("create", kind="vm", spec=spec) for spec in specs]
+    ids = [machine["vm"] for machine in machines]
+
+    def connect(a, i, b, j):
+        machines[a]["spec"]["links"][str(i)] = dict(vm=ids[b], interface=j)
+        machines[b]["spec"]["links"][str(j)] = dict(vm=ids[a], interface=i)
+
+    connect(0, 1, 1, 1)
+    if test:
+        connect(1, 2, 2, 1)
+    for machine in machines:
+        request("update", kind="vm", id=machine["vm"],
+                generation=machine["generation"], spec=machine["spec"])
+    return ",".join(ids)
 
 
 if sys.argv[1] == "create":
     print(create(sys.argv[2:] == ["test"]))
-elif sys.argv[1] == "start":
-    pod = sys.argv[2]
-    opts = {"generation": request("get", pod=pod)["generation"]} if legacy else {"initrd": True}
-    request("start", pod=pod, **opts)
+elif sys.argv[1] in ("start", "remove"):
+    for vm in sys.argv[2].split(","):
+        if sys.argv[1] == "start":
+            request("start", vm=vm, initrd=True)
+        else:
+            if request("get", kind="vm", id=vm)["status"]["running"]:
+                request("kill", vm=vm)
+            request("delete", kind="vm", id=vm)
 else:
-    pod, vm, *args = sys.argv[1:]
-    target = dict(pod=pod, vm=int(vm)) if legacy else dict(
-        vm=request("get", kind="pod", id=pod)["vms"][int(vm)]["vm"], main=False)
-    request("exec", args=args, tty=False, **target)
+    lab, index, *args = sys.argv[1:]
+    request("exec", vm=lab.split(",")[int(index)], args=args, tty=False, main=False)

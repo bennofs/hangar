@@ -115,7 +115,13 @@ proc request*(op: string, fields = newJObject()): Socket =
 proc raw*(op: string, fields = newJObject()): JsonNode =
   let s = request(op, fields)
   defer: s.close()
-  s.receive()
+  result = s.receive()
+  if op == "checkpoint" and not result.hasKey("error"):
+    doAssert result == %*{"type":"captured"}
+    result = s.receive()
+    if not result.hasKey("error"):
+      doAssert result["type"] == %"done"
+      result = result["vm"]
 
 proc check*(v: JsonNode): JsonNode =
   if v.kind == JObject and v.hasKey("error"):

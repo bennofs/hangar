@@ -25,15 +25,13 @@ The pasiv core (without tests or guest agent) should be kept to below 8k lines o
 
 ## Conceptual model
 
-**Pods**: made of 1 main vm and optional sidecar VMs whose lifetimes are bound to the main VM.
-Create each VM in its own pod. Move a stopped standalone VM into another pod as a sidecar. Remove links before deleting a sidecar.
-Every VM has a unique ID. Use it alone to address that VM. Point-to-point L2 links use VM IDs and interface numbers. Links can be configured between VMs using preallocated interfaces, and at most one VM (main or a sidecar) can have its uplink enabled.
-Pods can be freely copied, including RAM (subject to vm configuration).
-Pods support a "frozen" attribute, which means that they cannot be started, but can still be copied (the copy is not frozen).
+Each VM has a globally unique ID and an independent supervisor. API requests
+address it within its namespace. Only reciprocal network links use global
+lookup. A link never grants control of the remote VM.
 
 **VMs**: single disk, backend firecracker or cloud-hypervisor, vcpus matching host.
-Persistent modes are container, systemd, UEFI and Windows. A temporary start can boot the main VM into the tools initrd or the installed filesystem with the image command suppressed. Use exec for custom commands. Main exec workloads survive disconnection and support attach.
-Each VM selects none, disk or full checkpoint capture. Restore resumes full checkpoints, cold boots disk checkpoints from saved storage and boots other members from current storage.
+Persistent modes are container, systemd, UEFI and Windows. A temporary start can boot the VM into the tools initrd or the installed filesystem with the image command suppressed. Use exec for custom commands. Main exec workloads survive disconnection and support attach.
+Each VM selects none, disk or full checkpoint capture. Restore resumes full checkpoints and cold boots disk checkpoints from saved storage.
 
 The VM spec boolean `exportable` defaults to true. Copies inherit it and
 can change it independently through a spec update, even while running.
@@ -42,7 +40,7 @@ contains only `begin` with the complete VM resource (including the flag
 and unchanged checkpoint status) followed by `done`. It omits the disk,
 TPM state and all checkpoint files. Copies and hashes still include storage.
 
-A VM with full capture may opt in to pod-wide guest requests through the
+A VM with full capture may opt in to guest requests through the
 live `guest_checkpoint` boolean (default false). See the
 [raw memory protocol](#guest-checkpoint-protocol).
 API and guest checkpoints capture the current plugged RAM without syncing
@@ -62,7 +60,7 @@ Discard old Firecracker RAM checkpoints before upgrading, since they can
 restore the previous CPU features. Avoid RAM checkpoints with an active
 inner VM because the backends may not preserve nested CPU state.
 
-**Metadata and watches** — Each metadata object belongs to one extension and has a global, pod or VM owner. Named objects are unique by extension and name within a namespace. Pods, VMs and metadata objects have independent generations. Watches can follow a namespace or an individual object. Lifecycle events publish the full affected pod or VM resource without changing its generation. Status and host capacity are read-only.
+**Metadata and watches** — A metadata object belongs to one extension. Its owner is either `"global"` or `{"vm":"<id>"}` in the same namespace. Named objects are unique by extension and name within a namespace. VMs and metadata objects have independent generations. Lifecycle events publish the affected VM without changing its generation. Status and host capacity are read-only.
 
 **Shared Linux boot** — Container, exec, systemd and tools boots start from
 a host-local, read-only memory checkpoint. The first boot builds it in the
@@ -127,24 +125,25 @@ even in an image without kmod. In the tools initrd, use `modprobe dummy`.
 
 **No fixed allocations**: By default guests see the full host RAM, disk and CPU capacity. Pasiv enforces no quotas for now. Keep it easy to add resource limits via systemd slices later.
 
-**Firewalling/uplink networking**: Use one IPv4 and one IPv6 prefix with a fixed gateway address per family. Route traffic between pods through the host without direct L2 connectivity.
+## Networking and lifecycle
 
-## Clarification
+A VM has ten interfaces by default. Change the count while stopped without a checkpoint. The guest manages interfaces 1 and above. Interface 0 can serve as a peer when `spec.uplink` is `"none"`, the default.
 
-- Preallocate ten interfaces per VM by default. Interface 0 connects to the host when `uplink` is true. Otherwise it can be disconnected or used as a point-to-point link to another VM in the pod. Interfaces 1 and above are guest-managed peer interfaces. Change the count only while the pod is stopped. Rewire links or toggle a VM’s `uplink` flag while running without disturbing the other interfaces.
-- An uplink lets a VM reach the internet and other uplinked pods and lets the host reach that VM. Without an uplink, direct host access is limited to guest agent exec over vsock.
-- Lifecycle operations target pods. Only kill can also target a single VM, which always restarts, even if it is the main VM. Restart sidecars that exit unexpectedly while the main VM runs.
-- Each pod can hold one persistent checkpoint independent of its running or stopped state. Pause all VMs together and capture each according to its checkpoint policy. Continue running after capture. Backend upgrades may invalidate saved state.
-- Frozen pods can be edited, copied or unfrozen. They cannot run while frozen.
-- Pause the source pod during a live copy, then resume it. Copy current storage and any existing checkpoint independently. Leave the copy stopped. Applications handle consistency beyond backend guarantees.
+- `"outbound"` permits internet access and initiation to shared VMs. Only established replies from other VMs are accepted.
+- `"shared"` also accepts connections from every uplinked VM across all namespaces. The guest is responsible for filtering.
+- Both modes validate source addresses, protect host services and apply the configured incoming chain to new external connections. The host can reach either kind of uplink. Switching between them preserves the lease.
+- For a direct Ethernet link, set VM A's `spec.links` to `{"0":{"vm":"B","interface":1}}` and VM B's to `{"1":{"vm":"A","interface":0}}`, substituting their actual IDs. Keys are canonical decimal strings. The endpoints must match exactly. A missing, stopped, deleted or unmatched peer leaves the link disconnected. Each VM retains its own configuration. Updates and restarts preserve unrelated pairs.
+- `kill` powers off a VM. `restart` boots it again in its configured mode. `pause` and `resume` keep the VMM alive. A paused VM has `status.state == "paused"` and `status.running == true`.
+- A stopped VM can be frozen via `spec.frozen`. It can still be edited and copied. Copies start stopped, unfrozen and with empty links. Current storage and any published checkpoint are copied independently. A running source is synced when managed, paused during cloning and resumed afterward. A paused source stays paused.
+- `hash` covers the stopped VM's spec, excluding the local freeze flag, and its storage and published checkpoint. Replacement retains the target ID, metadata, freeze flag and any still-applicable lease. Both VMs must be stopped.
 - Use sparse disks matching host disk capacity. The API offers no explicit sizing or resizing. Image import is orchestrated by the CLI inside the tools initrd VM. Provide `export` (sparse CBOR block stream), `hash` (content digest) and `replace` (atomic replacement guarded by `if_hash` CAS). Require a reflink-capable filesystem for copy-on-write clones.
 - Each host uplink has a DHCPv4 server and advertises a dedicated IPv6 /64 for SLAAC. The network status reports the assigned IPv4 address, IPv4 gateway, expected EUI-64 address and IPv6 gateway. Guests using privacy addresses may choose a different address in that prefix. Peer links have no host lease.
-- The guest agent runs BusyBox udhcpc on connected eth0 and lets Linux process router advertisements. It refreshes networking on restore and when the endpoint changes. Wire links before launching container commands, starting upstream services first. For a host uplink, wait up to eight seconds for DHCP and a usable SLAAC address. For a peer link, wait up to five seconds for DHCP and continue discovery in the background. Firmware guests manage their own networking.
-- Use CBOR sequences on Pasiv streams. With `watch` enabled on `get` or `get_by_name`, send initial state first, then deliver changes without a gap. VM changes send only the full VM resource to pod watchers and leave the pod generation unchanged.
+- The guest agent runs BusyBox udhcpc on connected eth0 and lets Linux process router advertisements. It refreshes networking on restore and when the endpoint changes. Wire links before launching container commands, and start upstream services first when boot depends on them. For a host uplink, wait up to eight seconds for DHCP and a usable SLAAC address. For a peer link, wait up to five seconds for DHCP and continue discovery in the background. Firmware guests manage their own networking.
+- Use CBOR sequences on Pasiv streams. With `watch` enabled on `get` or `get_by_name`, send initial state first, then deliver changes without a gap. Status changes preserve the VM generation.
 - Record main workload exit codes and timestamps.
-- Persistent VM modes are `container`, `systemd`, `uefi` and `windows`. Temporary `start` flags (`initrd`, `exec`) override only the main VM for one boot: `initrd` boots the fixed tools initrd to prepare the root filesystem, and `exec` boots the installed filesystem with the `/.pasiv.json` default command suppressed. Container mode boots the guest initrd and launches the default command configured in `/.pasiv.json`.
+- Persistent VM modes are `container`, `systemd`, `uefi` and `windows`. Temporary `start` flags (`initrd`, `exec`) override only the VM for one boot: `initrd` boots the fixed tools initrd to prepare the root filesystem, and `exec` boots the installed filesystem with the `/.pasiv.json` default command suppressed. Container mode boots the guest initrd and launches the default command configured in `/.pasiv.json`.
 - Windows requires Cloud Hypervisor on x86-64.
-- Cold start uses current disks. Restore requires a stopped pod and uses writable clones of the checkpoint disks. Preserve the checkpoint until explicitly discarded or replaced. Host reboot recovery is outside the daemon’s scope.
+- Cold start uses current disks. Restore requires a stopped VM and uses writable clones of the checkpoint disks. Preserve the checkpoint until explicitly discarded or replaced. Host reboot recovery is outside the daemon’s scope.
 - Inside each VM network namespace, `tap0` input is intentionally open so guests can reach namespace services (such as DHCP/RA), while bridge input from `br*` is dropped. Host isolation is enforced in a single `table inet pasiv` using `vmap` verdict maps (`vm_input`, `vm_out`, `vm_in`) dispatching to per-VM chains (`in_*`, `out_*`, `fwd_in_*`). VM-to-VM forwarding rules return from `out_*` so `fwd_in_*` also enforces the destination policy.
 
 ## Guest checkpoint protocol
@@ -152,7 +151,7 @@ even in an image without kmod. In the tools initrd, use `modprobe dummy`.
 Each VM has a 2 MiB virtio-pmem device backed by a private FUSE mount.
 The supervisor checks `guest_checkpoint` when handling a request.
 Revocation leaves any capture in progress alone. An authorized guest can
-repeatedly pause the pod and replace its checkpoint.
+repeatedly pause the VM and replace its checkpoint.
 
 Map the device as shared memory and only read from it. Start at offset
 `0x1fe000` and alternate with `0x1ff000` after every result, including
@@ -192,24 +191,25 @@ snapshots created before the device was added because they lack its state.
 ## CBOR v1 API
 
 - **Envelope**: Unix socket `/run/pasiv.sock`, definite-length CBOR sequence items with no length prefix. Requests carry `{"version": 1, "namespace": "<name>", "op": "<op>", ...}`. The namespace can be omitted or empty for `list_namespaces`. Errors return `{"error": "<message>"}`.
-- **Broker ops**: `list_namespaces` (optional `prefix`), `get` (`kind`: `namespace` | `pod` | `vm` | `metadata`, `id`, optional `watch`), `get_by_name` (`extension`, `name`, optional `watch`), `create` (`kind`: `vm` | `metadata`, `spec`), `update` (`kind`: `pod` | `vm` | `metadata`, `id`, `generation`, `spec`), `delete` (`kind`: `pod` | `vm` | `metadata`, `id`), `metrics` (namespace summary), `exec` (`vm`, `args`, `main`, optional `tty`), `attach` (`vm`).
+- **Broker ops**: `list_namespaces` (optional `prefix`), `get` (`kind`: `namespace` | `vm` | `metadata`, `id`, optional `watch`), `get_by_name` (`extension`, `name`, optional `watch`), `create` (`kind`: `vm` | `metadata`, `spec`), `update` (`kind`: `vm` | `metadata`, `id`, `generation`, `spec`), `delete` (`kind`: `vm` | `metadata`, `id`), `metrics` (namespace summary), `exec` (`vm`, `args`, `main`, optional `tty`), `attach` (`vm`).
 - Only VM specs have an `extensions` map. Each key has a nonempty extension name and a nonempty path separated by the first slash, such as `app/theme/v1`. Values may be any JSON value, including null. Copies inherit the entire map.
-- `create`, `update`, `replace` and `delete` accept a top-level `allowed_extensions` array of exact extension names, defaulting to `[]`. For example, `{"op":"create","kind":"vm","allowed_extensions":["app"],"spec":{"extensions":{"app/theme/v1":{"dark":true}}}}` sets an app preference. A request must list every extension whose keys it adds, changes or removes. Full VM updates (including moves) remove omitted keys. Send unchanged entries back to preserve them without listing their names. Replacement compares VMs by position, including added and removed members. Deleting a VM or pod removes its inline keys with the owner and needs no extension list.
+- `create`, `update`, `replace` and `delete` accept a top-level `allowed_extensions` array of exact extension names, defaulting to `[]`. For example, `{"op":"create","kind":"vm","allowed_extensions":["app"],"spec":{"extensions":{"app/theme/v1":{"dark":true}}}}` sets an app preference. A request must list every extension whose keys it adds, changes or removes. Full VM updates remove omitted keys. Send unchanged entries back to preserve them without listing their names. Replacement compares the source and target specs. Deleting a VM removes its inline keys with the owner and needs no extension list.
 - Standalone metadata create, update and direct delete also require the extension name. Both `app` and `app/cli/v1` require `"app"`. Deleting an owner still cascades to its metadata. Permission failures leave the entire request unapplied.
-- `list_namespaces` returns a sorted array of distinct namespace names containing pods or metadata. A literal owner prefix such as `alice` selects names beginning with `alice::` followed by a nonblank suffix. The response retains the full names.
-- **Supervisor ops**: `sync` (`vm`), `metrics` (`vm`), `serial` (`vm`), `export` (`vm`), `start` (`pod`, optional `initrd`, `exec`), `restore` (`pod`), `stop` (`pod`), `kill` (`pod` or `vm`), `hash` (`pod`), `replace` (`pod`, `from`, `if_hash`), `copy` (`pod`, optional `to_namespace`), `checkpoint` (`pod`), `discard` (`pod`).
+- `list_namespaces` returns a sorted array of distinct namespace names containing VMs or metadata. A literal owner prefix such as `alice` selects names beginning with `alice::` followed by a nonblank suffix. The response retains the full names.
+- All supervisor operations require `vm`. They include `sync`, `metrics`, `serial`, `export`, `start` (optional `initrd` or `exec`), `restore`, `stop`, `kill`, `restart`, `pause`, `resume`, `hash`, `replace` (also `from` and `if_hash`), `copy` (optional `to_namespace`), `checkpoint` and `discard`.
+- A namespace lookup returns `{"vms":[...],"metadata":[...],"global":{...}}`. VM create, update, lookup and copy return `{"vm":"<id>","generation":1,"spec":{...},"status":{...}}`. The status includes `state` and a `checkpoint` string of `none`, `disk` or `full`.
+- `checkpoint` captures into the inactive slot. A running VM is paused automatically and resumes before `{"type":"captured"}`. An explicitly paused VM remains paused until `resume`. After capture, resume and live memory or balloon updates can proceed while RAM is sparsified. Conflicting operations fail until publication. The final item is `{"type":"done","vm":<resource>}`. An error at either stage returns `{"error":"..."}` and leaves the previous checkpoint selected. Wait for the final item before relying on the new checkpoint.
 - **Binary streams**: `Frame::Data`, `Frame::Error`, `serial` (`{"data": <bytes>}`) and `export` data chunks encode payloads as CBOR major type 2 byte strings (`serde_bytes`). Mid-stream `export` errors close the socket without appending a trailing error map; EOF before `{"type": "done"}` signals an incomplete export.
-- **Watches**: `get` and `get_by_name` with `watch: true` emit the initial object followed by live events. Deletions end the stream; deleting a VM or its pod emits `{"pod": ..., "vm": ..., "deleted": true}` to VM watchers.
-- **Kill & ownership**: `kill` with `{"pod": id}` shuts down the pod without restarting. `kill` with `{"vm": id}` restarts that VM (including the main VM). Moving a standalone VM into another pod preserves `Owner::Vm` metadata (re-parented to the destination pod) and deletes `Owner::Pod` metadata from the retired source pod.
+- Watches send the initial resource or namespace followed by whole changed objects. Deletion emits `{"vm":"<id>","deleted":true}` or the corresponding metadata identity. An individual watch then ends. Namespace watches continue.
 
 ## Implementation details
 
 - Package Pasiv as a Nix flake.
 - Use lightweight zstd compression wherever practical.
-- The Pasiv daemon brokers API requests and catalog queries, while a per-pod supervisor (`pasivd supervise <pod>`) manages VM lifetimes, drains TTYs and collects serial logs across daemon restarts. Stopped idle supervisors flush up to 64 KiB of serial output to `serial.log` and exit after an idle timeout once pending exports finish, releasing their socket and being respawned on demand.
+- The Pasiv daemon brokers API requests and catalog queries, while a per-VM supervisor (`pasivd supervise <vm>`) manages VM lifetimes, drains TTYs and collects serial logs across daemon restarts. Stopped idle supervisors flush up to 64 KiB of serial output to `serial.log` and exit after an idle timeout once pending exports finish, releasing their socket and being respawned on demand.
 - Lifecycle:
     + systemd, uefi, and windows vms run until guest poweroff. Rebooting is supported.
-    + Main workload exit stops the pod on the primary VM and restarts a sidecar.
+    + Main workload exit stops its VM.
 - Use a simple versioned binary API over a Unix domain socket. Keep it easy to parse from WebAssembly and to extend compatibly.
 - Metadata is stored as CBOR, use sqlite as storage engine
 - Only update requires the expected generation. Reject missing or mismatched generations on update.
@@ -220,7 +220,7 @@ snapshots created before the device was added because they lack its state.
 - Pasiv can be restarted without any interruption to running VMs: VMs should keep running, reattaching to VM ttys should be possible, etc
 - Continuously drain the main workload while detached. Replay and clear the latest 64 KiB of terminal or pipe output on attach.
 - API should provide access to VM serial logs, these do not need to be persistent and can be kept in a fixed size ringbuffer, containers/initrd should log stdout/stderr to serial
-- Stop a pod gracefully (shutdown or SIGTERM). Killing a pod powers it off without restarting its VMs.
+- Stop a VM gracefully with guest shutdown or SIGTERM.
 
 ## NixOS module & operations
 
@@ -232,4 +232,4 @@ snapshots created before the device was added because they lack its state.
 ## Testing
 
 - Write the functional tests in Nim. Keep the high-level cases in one file, starting with common uses and progressing to edge cases. Keep the API client and protocol helpers separate.
-- Inject faults throughout the code and verify at each fault point that running pods can still be stopped or killed, stopped pods started and existing checkpoints restored.
+- Inject faults throughout the code and verify at each fault point that running VMs can still be stopped or killed, stopped VMs started and existing checkpoints restored.

@@ -28,14 +28,14 @@ tests/run.sh root@pasiv pmem
 The quick suite (`tests/run.sh <host> quick`) runs directly against `/var/lib/pasiv` and exercises namespace isolation, watches, initrd disk preparation, container
 startup, both VMMs, point-to-point links, TTYs and daemon restart. The full
 suite uses `172.29.80.0/29` and `fd2a:ba5e::/63` to check lease exhaustion,
-IPv4 and IPv6 routing, and address reuse. It adds live copies, persistent mixed-backend checkpoints, repeated restore, systemd and
+IPv4 and IPv6 routing, and address reuse. It adds live copies, persistent checkpoints on both backends, repeated restore, systemd and
 UEFI test images, and fault injection. It needs space for multiple full
 host-sized RAM snapshots. The Windows configuration uses a Linux EFI probe
 with a virtual TPM on x86-64. Actual Windows boot requires a separate
 compatible guest image.
 
 The [executable API tutorial](../tests/functional.nim) starts with creating
-a VM and running a command. Later examples cover streams, copies, sidecars,
+a VM and running a command. Later examples cover streams, copies, reciprocal links,
 checkpoints, conflicts and recovery. Each block prints its title. The
 [Nim client](../tests/client.nim) sends CBOR sequences over a Unix socket. The runner builds
 the executable locally and copies it with the daemon. The test host does
@@ -59,11 +59,11 @@ and exercises two ways to recover from process loss.
   `cold:` prefix. The supervisor exits immediately with status zero so
   systemd leaves it down. The runner restarts the broker and waits for
   its socket. Normal startup must find interrupted work and launch the
-  necessary supervisors, including those for stopped Pods.
+  necessary supervisors, including those for stopped VMs.
 
-After a committed deletion the Pod no longer has a supervisor. The suite
+After a committed deletion the VM no longer has a supervisor. The suite
 restarts the broker to clean up the retired disks, then checks that the
-Pod and VM are absent. The host stays up throughout these tests.
+VM is absent. The host stays up throughout these tests.
 
 The fault binary inventories server and guest hook names at compile time.
 For each request scenario it traces a successful operation, then rebuilds
@@ -76,23 +76,26 @@ execution orders, later occurrences, combinations of faults and host power
 loss are outside this sweep.
 
 Before retrying a request, `pasivd check-invariants` checks SQLite integrity
-and foreign keys, empty provisioning journals, VM membership and disks,
+and foreign keys, empty provisioning journals, VM state and disks,
 leases, checkpoint disks, VMM processes and network namespaces. The tests
 also compare pre- and post-operation state. After a crash they exercise
-every pod in the recovered catalog. They boot stopped pods with the tools
-initrd, run a command in each VM, kill the pod, verify every member
+every VM in the recovered catalog. They boot stopped VMs with the tools
+initrd, run a command in each VM, kill it, verify it
 stopped and repeat the storage and runtime checks. After an interrupted
 restore they also retry the restore and verify the guest still responds.
 The checker is available only in fault builds and never runs recovery.
 
-The storage scenarios include interrupted creation, deletion, a two-VM
-copy, moving a VM into a running Pod and replacing a stopped Pod. The
-replacement regression stages a linked pair with real checkpoints, then
-checks rollback before retrying through the API. It checks source locking,
-stale hashes, identity and lease preservation, checkpoint slots, independent
-storage and metadata ownership when removing a member.
+The concurrency test holds a file lock at RAM sparsification, resumes the VM,
+restores its memory target and tries conflicting requests before releasing
+the worker. It verifies that publication keeps the updated generation.
+
+The storage scenarios include interrupted creation, deletion, copying
+and replacement. The replacement regression stages a VM with a checkpoint,
+checks rollback and retries through the API. It checks source locking,
+stale hashes, identity and lease preservation, checkpoint slots,
+independent storage and metadata ownership.
 
 Lock points run immediately after acquisition. For example, use
-`lock.pod.command` for a stopped pod or `lock.catalog.move` for the move
-transaction. Guest lock points use `/run/pasiv-fault` inside the guest.
+`lock.vm.command` for a stopped VM or `lock.catalog.replace` for replacement.
+Guest lock points use `/run/pasiv-fault` inside the guest.
 Only fault builds read these markers at runtime.

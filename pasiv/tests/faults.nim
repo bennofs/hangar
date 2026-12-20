@@ -46,38 +46,23 @@ proc restarts(unit: string): int =
 proc lockTests() =
   inject "lock.catalog.stage":
     expectError("create", %*{"kind": "vm", "spec": {}})
-  let target = createPod()
-  let primary = mainVm(target)
-  let source = createPod()
-  let incoming = vm(mainVm(source))
-  let baseline = api("hash", %*{"pod": target})
-  inject "lock.pod.command":
-    expectError("hash", %*{"pod": target})
-  doAssert api("hash", %*{"pod": target}) == baseline
+  let target = createVm()
+  let source = createVm()
+  let baseline = api("hash", %*{"vm": target})
+  inject "lock.vm.command":
+    expectError("hash", %*{"vm": target})
+  doAssert api("hash", %*{"vm": target}) == baseline
   inject "lock.serial.read":
-    expectError("serial", %*{"vm": primary})
-  discard api("serial", %*{"vm": primary})
+    expectError("serial", %*{"vm": target})
+  discard api("serial", %*{"vm": target})
   for point in ["lock.replace.source", "lock.catalog.replace"]:
     inject point:
-      expectError("replace", %*{"pod": target, "from": source, "if_hash": baseline["hash"]})
-    doAssert api("hash", %*{"pod": target}) == baseline
-  let spec = incoming["spec"].copy()
-  spec["pod"] = %target
-  let move = %*{"kind": "vm", "id": incoming["vm"], "generation": incoming["generation"], "spec": spec}
-  for point in ["lock.move.source", "lock.catalog.move"]:
-    inject point:
-      expectError("update", move)
-    doAssert vm(incoming["vm"].str) == incoming
-    doAssert vmIds(target) == @[primary]
-  api("update", move)
-  let side = %*{"kind": "vm", "id": incoming["vm"]}
-  inject "lock.catalog.remove_sidecar":
-    expectError("delete", side)
-  doAssert vmIds(target).len == 2
-  api("delete", side)
+      expectError("replace", %*{"vm": target, "from": source, "if_hash": baseline["hash"]})
+    doAssert api("hash", %*{"vm": target}) == baseline
+  deleteVm(source)
   inject "lock.catalog.delete":
-    expectError("delete", %*{"kind": "pod", "id": target})
-  deletePod(target)
+    expectError("delete", %*{"kind": "vm", "id": target})
+  deleteVm(target)
 
 proc shrinkRequest(id: string): JsonNode =
   let current = vm(id)
@@ -92,53 +77,39 @@ proc invariants(): JsonNode {.discardable.} =
   doAssert code == 0, output
   result = parseJson(output)
   for resource in result:
-    let live = pod(resource["pod"].str)
-    doAssert live["status"] == resource["status"]
-    doAssert live["vms"].len == resource["vms"].len
-    for i in 0 ..< live["vms"].len:
-      doAssert live["vms"][i]["vm"] == resource["vms"][i]["vm"]
+    let live = vm(resource["vm"].str)
+    doAssert live == resource
 
 proc exerciseRecovered(resources: JsonNode) =
-  # Start and kill operate on a whole pod. Probe each member, including
-  # previously stopped sources of failed moves and replacements.
   for resource in resources:
-    let id = resource["pod"].str
+    let id = resource["vm"].str
     if resource["status"]["state"].str == "stopped":
-      api("start", %*{"pod": id, "initrd": true})
+      api("start", %*{"vm": id, "initrd": true})
     doAssert state(id) == "running"
-    for member in resource["vms"]:
-      exec(member["vm"].str, "true")
-    api("kill", %*{"pod": id})
+    exec(id, "true")
+    api("kill", %*{"vm": id})
     doAssert state(id) == "stopped"
-    for member in resource["vms"]:
-      doAssert status(member["vm"].str)["running"] == %false
+    doAssert status(id)["running"] == %false
   invariants()
 
-proc sidecarCrash() =
-  let id = createPod()
-  let primary = mainVm(id)
-  let side = preparedSidecar()
-  let spec = side["spec"].copy()
-  spec["pod"] = %id
-  updateVm(side["vm"].str, 1, spec)
-  api("start", %*{"pod": id, "initrd": true})
-  proc boot(vm: string): string = exec(vm, "cat /proc/sys/kernel/random/boot_id")
-  let before = boot(primary)
-  let old = boot(side["vm"].str)
-  proc recovered(): bool =
-    try: result = state(id) == "running" and old != boot(side["vm"].str)
-    except IOError: return false
-  doAssert execCmd("systemctl kill -s KILL pasiv-" & side["vm"].str & ".service") == 0
-  eventually recovered()
-  doAssert boot(primary) == before
+proc independentCrash() =
+  let a = createVm()
+  let b = createVm()
+  for id in [a,b]:
+    api("start", %*{"vm":id,"initrd":true})
+  let boot = exec(a,"cat /proc/sys/kernel/random/boot_id")
+  doAssert execCmd("systemctl kill -s KILL pasiv-" & b & ".service") == 0
+  eventually state(b) == "stopped"
+  doAssert exec(a,"cat /proc/sys/kernel/random/boot_id") == boot
   exerciseRecovered(invariants())
-  deletePod(id)
+  deleteVm(a)
+  deleteVm(b)
 
 proc clearFixtures() =
-  for p in api("get", %*{"kind": "namespace", "id": ""})["pods"]:
-    let id = p["pod"].str
+  for p in api("get", %*{"kind": "namespace", "id": ""})["vms"]:
+    let id = p["vm"].str
     if state(id) == "running": destroy(id)
-    else: deletePod(id)
+    else: deleteVm(id)
 
 proc restartBroker() =
   doAssert execCmd("systemctl restart " & quoteShell(brokerUnit)) == 0
@@ -149,19 +120,15 @@ proc inactive(unit: string): bool =
   doAssert code == 0, state
   state.strip() == "inactive"
 
-proc addSidecar(id: string): string =
-  let side = preparedSidecar()
-  let spec = side["spec"].copy()
-  spec["pod"] = %id
-  result = side["vm"].str
-  updateVm(result, 1, spec)
+proc vmHash(id: string): JsonNode =
+  api("hash", %*{"vm": id})["hash"]
 
-proc podHash(id: string): JsonNode =
-  api("hash", %*{"pod": id})["hash"]
-
-proc setPod(id: string, frozen: bool, links = newJArray()) =
-  api("update", %*{"kind": "pod", "id": id, "generation": pod(id)["generation"],
-                   "spec": {"frozen": frozen, "links": links}})
+proc setVm(id: string, frozen: bool, links = newJObject()) =
+  let current = vm(id)
+  let spec = current["spec"]
+  spec["frozen"] = %frozen
+  spec["links"] = links
+  updateVm(id, current["generation"].getInt, spec)
 
 proc checkIndependent(path, source, target: string, expected: JsonNode) =
   # Change one byte without materializing a sparse disk or touching shared RAM.
@@ -174,93 +141,123 @@ proc checkIndependent(path, source, target: string, expected: JsonNode) =
     f.flushFile()
   defer: put(original)
   put(char(ord(original) xor 1))
-  doAssert podHash(source) != expected, path
-  doAssert podHash(target) == expected, path
+  doAssert vmHash(source) != expected, path
+  doAssert vmHash(target) == expected, path
 
 proc flock(fd, operation: cint): cint {.importc, header: "<sys/file.h>".}
 var exclusive {.importc: "LOCK_EX", header: "<sys/file.h>".}: cint
 
+proc checkpointConcurrency() =
+  # Hold the worker at sparse file processing to test the command loop
+  # without relying on the relative speed of the client and host storage.
+  let id = createVm(%*{"memory_mib":512})
+  defer: clearFixtures()
+  api("start", %*{"vm":id,"initrd":true})
+  api("checkpoint", %*{"vm":id})
+  let slot = status(id)["checkpoint_slot"]
+  api("pause", %*{"vm":id})
+  let path = store / id / "hold-sparse"
+  let gate = open(path, fmWrite)
+  var locked = true
+  defer:
+    if locked: gate.close()
+    removeFile(path)
+  doAssert flock(gate.getFileHandle(), exclusive) == 0
+  let stream = request("checkpoint", %*{"vm":id})
+  defer: stream.close()
+  doAssert stream.receive().check() == %*{"type":"captured"}
+  doAssert state(id) == "paused"
+  for op in ["checkpoint","discard","kill","restart","stop","copy"]:
+    expectError(op, %*{"vm":id})
+  expectError("update", %*{"kind":"vm","id":id,"generation":1,"spec":{"checkpoint":"none"}})
+  api("resume", %*{"vm":id})
+  updateVm(id, 1, %*{"memory_mib":0})
+  doAssert status(id)["checkpoint_slot"] == slot
+  exec(id, "true")
+  gate.close()
+  locked = false
+  let done = stream.receive().check()
+  doAssert done["type"] == %"done"
+  doAssert done["vm"]["status"]["checkpoint_slot"] != slot
+  doAssert done["vm"]["generation"] == %2
+  doAssert done["vm"]["spec"]["memory_mib"] == %0
+  doAssert done["vm"]["status"]["state"] == %"running"
+
 proc atomicReplace() =
   defer: clearFixtures()
-  let target = createPod(%*{"uplink": true, "interfaces": 2})
-  let original = mainVm(target)
-  let network = status(original)["network"]
-  setPod(target, true)
-  let before = podHash(target)
-  let source = api("copy", %*{"pod": target})["pod"].str
-  doAssert podHash(source) == before
-  let primary = mainVm(source)
-  let side = addSidecar(source)
-  let links = %*[[[primary, 1], [side, 1]]]
-  setPod(source, false, links)
-  api("start", %*{"pod": source, "initrd": true})
+  let target = createVm(%*{"uplink": "shared", "interfaces": 2})
+  let network = status(target)["network"]
+  setVm(target, true)
+  let before = vmHash(target)
+  let source = api("copy", %*{"vm": target})["vm"].str
+  doAssert vmHash(source) == before
+  let links = %*{"1":{"vm":"unmatched","interface":1}}
+  setVm(source, false, links)
+  api("start", %*{"vm": source, "initrd": true})
   # Publish slot B on the source. Replacement must use the target's slot A.
-  for i in 1..2: api("checkpoint", %*{"pod": source})
-  api("kill", %*{"pod": source})
-  doAssert status(primary)["checkpoint_slot"] == %"b"
-  writeFile(store / primary / "tpm-state", "tpm")
-  let after = podHash(source)
+  for i in 1..2: api("checkpoint", %*{"vm": source})
+  api("kill", %*{"vm": source})
+  doAssert status(source)["checkpoint_slot"] == %"b"
+  writeFile(store / source / "tpm-state", "tpm")
+  let after = vmHash(source)
   doAssert before != after
-  let replace = %*{"pod": target, "from": source, "if_hash": before}
+  let replace = %*{"vm": target, "from": source, "if_hash": before}
   let initial = invariants()
   inject "cold:replace.staged":
     try:
       expectError("replace", replace)
     except IOError, OSError: discard
-  eventually inactive("pasiv-pod-" & target & ".service")
+  eventually inactive("pasiv-supervisor-" & target & ".service")
   restartBroker()
   doAssert invariants() == initial
-  doAssert podHash(target) == before and podHash(source) == after
-  expectError("replace", %*{"pod": target, "from": source, "if_hash": after})
+  doAssert vmHash(target) == before and vmHash(source) == after
+  expectError("replace", %*{"vm": target, "from": source, "if_hash": after})
   block:
-    let fd = posix.open((store / primary).cstring, posix.O_RDONLY)
+    let fd = posix.open((store / source).cstring, posix.O_RDONLY)
     doAssert fd >= 0
     defer: discard posix.close(fd)
     doAssert flock(fd, exclusive) == 0
-    doAssert "source pod busy" in raw("replace", replace)["error"].str
+    doAssert "source VM busy" in raw("replace", replace)["error"].str
 
   let replaced = api("replace", replace)
-  doAssert replaced == pod(target) and replaced["spec"]["frozen"].bval
-  doAssert mainVm(target) == original and status(original)["network"] == network
-  doAssert not dirExists(store / original)
-  for member in replaced["vms"]:
-    doAssert member["status"]["checkpoint_slot"] == %"a"
-  doAssert podHash(target) == after and podHash(source) == after
+  doAssert replaced == vm(target) and replaced["spec"]["frozen"].bval
+  doAssert replaced["vm"] == %target and status(target)["network"] == network
+  doAssert not dirExists(store / target)
+  doAssert replaced["status"]["checkpoint_slot"] == %"a"
+  doAssert vmHash(target) == after and vmHash(source) == after
   expectError("replace", replace)
   for name in ["disk", "tpm-state", "checkpoint-b/disk", "checkpoint-b/state/pmem"]:
-    checkIndependent(store / primary / name, source, target, after)
-  setPod(source, false)
-  doAssert podHash(source) != after
-  setPod(source, false, links)
-  doAssert podHash(source) == after
-  let machine = vm(side)
+    checkIndependent(store / source / name, source, target, after)
+  setVm(source, false)
+  doAssert vmHash(source) != after
+  setVm(source, false, links)
+  doAssert vmHash(source) == after
+  let machine = vm(source)
   let spec = machine["spec"].copy()
   spec["guest_checkpoint"] = %true
-  updateVm(side, machine["generation"].getInt(), spec)
-  doAssert podHash(source) != after and podHash(target) == after
+  updateVm(source, machine["generation"].getInt(), spec)
+  doAssert vmHash(source) != after and vmHash(target) == after
 
-  let smaller = createPod()
-  let shrink = %*{"pod": target, "from": smaller, "if_hash": after}
-  let owner = replaced["vms"][1]["vm"]
+  let smaller = createVm()
+  let shrink = %*{"vm": target, "from": smaller, "if_hash": after}
+  let owner = replaced["vm"]
   let owned = api("create", %*{"kind": "metadata", "allowed_extensions": ["fault"], "spec": {
     "owner": {"vm": owner}, "extension": "fault", "data": 0}})
-  expectError("replace", shrink)
-  doAssert podHash(target) == after
-  api("delete", %*{"kind": "metadata", "allowed_extensions": ["fault"], "id": owned["metadata"]})
   api("replace", shrink)
-  doAssert vmIds(target) == @[original] and status(original)["network"].kind == JNull
-  doAssert podHash(target) == podHash(smaller)
+  doAssert api("get", %*{"kind":"metadata","id":owned["metadata"]}) == owned
+  doAssert status(target)["network"].kind == JNull
+  doAssert vmHash(target) == vmHash(smaller)
   invariants()
-  setPod(target, false)
+  setVm(target, false)
   exerciseRecovered(invariants())
 
 type FaultMode = enum discover, error, crash, cold
 
 proc scenario(op: string, point = "", mode = discover): seq[string] =
-  let config = %*{"uplink": true}
+  let config = %*{"uplink": "shared"}
   var action = op
   var fields = %*{"kind": "vm", "spec": config}
-  var source, primary, incoming: string
+  var source, incoming: string
   var unit = brokerUnit
   var socket = brokerSocket
   defer: clearFixtures()
@@ -270,43 +267,30 @@ proc scenario(op: string, point = "", mode = discover): seq[string] =
   elif op == "get":
     fields = %*{"kind": "namespace", "id": ""}
   elif op != "create":
-    source = createPod(config)
-    primary = mainVm(source)
-    unit = "pasiv-pod-" & source & ".service"
+    source = createVm(config)
+    unit = "pasiv-supervisor-" & source & ".service"
     socket = store / (source & ".sock")
-    fields = %*{"pod": source}
-    if op in ["add", "kill", "checkpoint", "restore", "resize"]:
-      api("start", %*{"pod": source, "initrd": true})
+    fields = %*{"vm": source}
+    if op in ["kill", "checkpoint", "restore", "resize"]:
+      api("start", %*{"vm": source, "initrd": true})
     else:
       # Warm the supervisor so discovery and replay both begin at the command.
       discard api("hash", fields)
     case op
     of "resize":
-      awaitOnline(primary)
+      awaitOnline(source)
       action = "update"
-      fields = shrinkRequest(primary)
+      fields = shrinkRequest(source)
     of "restore":
-      api("checkpoint", %*{"pod": source})
-      api("kill", %*{"pod": source})
+      api("checkpoint", %*{"vm": source})
+      api("kill", %*{"vm": source})
     of "start": fields["initrd"] = %true
-    of "add":
-      let side = preparedSidecar()
-      incoming = side["pod"].str
-      action = "update"
-      fields = %*{"kind": "vm", "id": side["vm"], "generation": 1, "spec": side["spec"]}
-      fields["spec"]["pod"] = %source
     of "replace":
-      incoming = createPod()
+      incoming = createVm()
       fields["from"] = %incoming
-      fields["if_hash"] = api("hash", %*{"pod": source})["hash"]
-    of "copy":
-      # Interrupt the first clone before the second member has a directory.
-      discard addSidecar(source)
-    of "remove":
-      action = "delete"
-      fields = %*{"kind": "vm", "id": addSidecar(source)}
-    of "delete": fields = %*{"kind": "pod", "id": source}
-    of "serial": fields = %*{"vm": primary}
+      fields["if_hash"] = api("hash", %*{"vm": source})["hash"]
+    of "delete": fields = %*{"kind": "vm", "id": source}
+    of "serial": fields = %*{"vm": source}
     else: discard
 
   if mode == discover:
@@ -332,13 +316,13 @@ proc scenario(op: string, point = "", mode = discover): seq[string] =
   inject prefix & point:
     try:
       let reply = raw(action, fields)
-      # Deletion propagates cleanup errors. Move, replace and remove
+      # Deletion propagates cleanup errors. Replacements
       # acknowledge the commit and defer failed cleanup to startup.
       doAssert reply.hasKey("error") == (crashed or deleted or not committed), $reply
     except IOError, OSError:
       if not crashed: raise
   if deleted or mode == cold:
-    # A deleted Pod has no supervisor to reconnect to. Its retired disks
+    # A deleted VM has no supervisor to reconnect to. Its retired disks
     # belong to the broker. For cold faults the supervisor stayed down.
     eventually inactive(unit)
     restartBroker()
@@ -355,94 +339,83 @@ proc scenario(op: string, point = "", mode = discover): seq[string] =
     for i in 0 ..< before.len:
       let p = before[i]
       let q = after[i]
-      for key in ["pod", "generation", "spec"]:
+      for key in ["vm", "generation", "spec"]:
         doAssert p[key] == q[key], key
-      doAssert p["vms"].len == q["vms"].len
-      for j in 0 ..< p["vms"].len:
-        for key in ["vm", "generation", "spec"]:
-          doAssert p["vms"][j][key] == q["vms"][j][key], key
       if op == "kill" and (point != "lock.catalog.save" or not crashed):
         doAssert state(source) == "stopped"
       else:
         doAssert p["status"] == q["status"], $q
   elif deleted:
     doAssert after.len == 0
-    expectError("get", %*{"kind": "pod", "id": source})
-    expectError("get", %*{"kind": "vm", "id": primary})
-  elif op == "remove":
-    doAssert after.len == 1 and vmIds(source) == @[primary]
-  elif op == "add":
-    doAssert after.len == 1 and vmIds(source).len == 2
+    expectError("get", %*{"kind": "vm", "id": source})
   else:
-    doAssert after.len == 2 and pod(source)["generation"] == %2
+    doAssert after.len == 2 and vm(source)["generation"] == %2
   if op == "restore":
-    doAssert not fileExists(store / primary / "disk.before")
+    doAssert not fileExists(store / source / "disk.before")
   if op == "resize":
-    awaitOnline(primary)
+    awaitOnline(source)
   if op == "checkpoint":
-    doAssert status(primary)["checkpoint"] == %"none"
+    doAssert status(source)["checkpoint"] == %"none"
     for slot in ["checkpoint-a", "checkpoint-b"]:
-      doAssert not dirExists(store / primary / slot)
-    for path in walkPattern(store / primary / "jail/save/*"):
+      doAssert not dirExists(store / source / slot)
+    for path in walkPattern(store / source / "jail/save/*"):
       doAssert false, "orphaned snapshot file: " & path
   if crashed:
     exerciseRecovered(after)
     if op == "restore":
       # An ordinary start must also leave the saved checkpoint usable.
-      api("restore", %*{"pod": source})
-      exec(primary, "true")
-      api("kill", %*{"pod": source})
+      api("restore", %*{"vm": source})
+      exec(source, "true")
+      api("kill", %*{"vm": source})
       invariants()
   else:
     for resource in after:
       if resource["status"]["state"].str == "running":
-        for member in resource["vms"]: exec(member["vm"].str, "true")
+        exec(resource["vm"].str,"true")
 
 proc background(point: string, crash: bool) =
-  let id = createPod()
-  let primary = mainVm(id)
-  let unit = "pasiv-pod-" & id & ".service"
+  let id = createVm()
+  let unit = "pasiv-supervisor-" & id & ".service"
   defer: clearFixtures()
-  if point != "lock.pod.startup":
-    api("start", %*{"pod": id, "initrd": true})
-  let previous = if point == "lock.pod.startup": 0 else: restarts(unit)
+  if point != "lock.vm.startup":
+    api("start", %*{"vm": id, "initrd": true})
+  let previous = if point == "lock.vm.startup": 0 else: restarts(unit)
   inject (if crash: "crash:" else: "") & point:
     case point
-    of "lock.pod.startup":
+    of "lock.vm.startup":
       # connect_supervisor waits through a failed startup.
-      discard api("hash", %*{"pod": id})
+      discard api("hash", %*{"vm": id})
     of "lock.serial.write":
-      try: exec(primary, "echo test >/dev/ttyS0")
+      try: exec(id, "echo test >/dev/ttyS0")
       except IOError, OSError:
         if not crash: raise
     of "lock.report.write":
-      let job = request("exec", %*{"vm": primary, "main": true, "args": ["true"]})
+      let job = request("exec", %*{"vm": id, "main": true, "args": ["true"]})
       defer: job.close()
       doAssert job.receive().hasKey("Attached")
       doAssert job.receive()["Exit"] == %0
     else: discard # report.read is polled by the supervisor
     eventually not fileExists(store / "fault")
-  if crash or point == "lock.pod.startup":
+  if crash or point == "lock.vm.startup":
     eventually restarts(unit) > previous and listening(store / (id & ".sock"))
   if point == "lock.report.write": eventually state(id) == "stopped"
   let recovered = invariants()
   if crash: exerciseRecovered(recovered)
 
 proc guestLock(point: string, crash: bool) =
-  let id = createPod()
-  let primary = mainVm(id)
+  let id = createVm()
   defer: clearFixtures()
-  api("start", %*{"pod": id, "initrd": true})
+  api("start", %*{"vm": id, "initrd": true})
   let marker = (if crash: "crash:" else: "") & point
   echo "guest ", marker
-  let boot = exec(primary, "cat /proc/sys/kernel/random/boot_id")
+  let boot = exec(id, "cat /proc/sys/kernel/random/boot_id")
   try:
-    exec(primary, "echo " & quoteShell(marker) & " >/run/pasiv-fault")
+    exec(id, "echo " & quoteShell(marker) & " >/run/pasiv-fault")
     if point == "lock.main.attach":
-      let s = request("attach", %*{"vm": primary})
+      let s = request("attach", %*{"vm": id})
       s.close()
     elif point == "lock.exec.output":
-      exec(primary, "echo output")
+      exec(id, "echo output")
     elif point != "lock.exit.status":
       # Send all frames together. Even a dropped EOF must not strand the
       # test waiting for a response on the affected connection.
@@ -451,7 +424,7 @@ proc guestLock(point: string, crash: bool) =
       let interactive = point.startsWith("lock.input.") or point == "lock.console.disconnect"
       let script = if interactive: "echo ready; sleep 60" else: "echo ready"
       var buf: string
-      buf.encode(message("exec", %*{"vm": primary, "main": true, "tty": interactive,
+      buf.encode(message("exec", %*{"vm": id, "main": true, "tty": interactive,
                                     "args": ["sh", "-c", script]}))
       if interactive:
         buf.encode(%*{"Size": [24, 80]})
@@ -466,7 +439,7 @@ proc guestLock(point: string, crash: bool) =
     if not crash: raise
   proc receipt(): bool =
     try:
-      let log = bytes(api("serial", %*{"vm": primary})["data"])
+      let log = bytes(api("serial", %*{"vm": id})["data"])
       # The panic can interleave with the last UART write. PID 1's wait
       # status independently identifies the injector's exit(86).
       result = ("pasiv-fault: " & marker) in log or
@@ -475,7 +448,7 @@ proc guestLock(point: string, crash: bool) =
   eventually receipt()
   if crash:
     proc rebooted(): bool =
-      try: result = state(id) == "running" and exec(primary, "cat /proc/sys/kernel/random/boot_id") != boot
+      try: result = state(id) == "running" and exec(id, "cat /proc/sys/kernel/random/boot_id") != boot
       except IOError, OSError: discard
     eventually state(id) == "stopped" or rebooted()
     exerciseRecovered(invariants())
@@ -496,30 +469,30 @@ proc sweep() =
       doAssert invariants().len == 0
   for prefix in ["crash:", ""]:
     if prefix == "" and existsEnv("PASIV_CRASHES_ONLY"): continue
-    let running = createPod()
-    let stopped = createPod()
-    api("start", %*{"pod": running, "initrd": true})
-    let boot = exec(mainVm(running), "cat /proc/sys/kernel/random/boot_id")
+    let running = createVm()
+    let stopped = createVm()
+    api("start", %*{"vm": running, "initrd": true})
+    let boot = exec(running, "cat /proc/sys/kernel/random/boot_id")
     inject prefix & "lock.daemon":
       doAssert execCmd("systemctl restart " & quoteShell(brokerUnit)) == 0
       eventually not fileExists(store / "fault") and listening(brokerSocket)
     let recovered = invariants()
     doAssert recovered.len == 2 and state(stopped) == "stopped" and state(running) == "running"
-    doAssert exec(mainVm(running), "cat /proc/sys/kernel/random/boot_id") == boot
+    doAssert exec(running, "cat /proc/sys/kernel/random/boot_id") == boot
     exerciseRecovered(recovered)
     clearFixtures()
-  sidecarCrash()
+  independentCrash()
   attempt "atomic replacement": atomicReplace()
   for crash in [true, false]:
     if not crash and existsEnv("PASIV_CRASHES_ONLY"): continue
-    for point in ["lock.pod.startup", "lock.serial.write", "lock.report.read", "lock.report.write"]:
+    for point in ["lock.vm.startup", "lock.serial.write", "lock.report.read", "lock.report.write"]:
       attempt point & " crash=" & $crash: background(point, crash)
     for point in guestPoints:
       attempt point & " crash=" & $crash: guestLock(point, crash)
   var count = 0
   var points: HashSet[string]
-  for op in ["create", "get", "metadata", "copy", "replace", "delete", "serial", "remove",
-             "start", "kill", "add", "resize", "checkpoint", "restore"]:
+  for op in ["create", "get", "metadata", "copy", "replace", "delete", "serial",
+             "start", "kill", "resize", "checkpoint", "restore"]:
     if op == "resize" and hostMiB() < 2048: continue
     for point in scenario(op):
       points.incl point
@@ -544,20 +517,19 @@ proc sweep() =
 
 proc guestCheckpoints(backend: string) =
   echo "guest checkpoints on ", backend
-  let id = createPod(%*{"backend": backend})
+  let id = createVm(%*{"backend": backend})
   defer:
     if state(id) == "running": destroy(id)
-    else: deletePod(id)
-  let primary = mainVm(id)
+    else: deleteVm(id)
   proc enable(value: bool) =
-    let current = vm(primary)
+    let current = vm(id)
     let spec = current["spec"].copy()
     spec["guest_checkpoint"] = %value
-    updateVm(primary, current["generation"].getInt, spec)
+    updateVm(id, current["generation"].getInt, spec)
 
   var round = 0
   proc resultByte(): string =
-    try: result = exec(primary, "cat /tmp/gate 2>/dev/null || true").strip
+    try: result = exec(id, "cat /tmp/gate 2>/dev/null || true").strip
     except IOError: discard
   proc trigger(expected: string) =
     # Keep the result in guest RAM so we can inspect the restored branch
@@ -582,7 +554,7 @@ proc guestCheckpoints(backend: string) =
       " </dev/null >/tmp/gate.log 2>&1 &"
     for attempt in 0 .. 10:
       try:
-        exec(primary, launch)
+        exec(id, launch)
         break
       except IOError:
         if attempt == 10: raise
@@ -590,12 +562,12 @@ proc guestCheckpoints(backend: string) =
     inc round
     eventually resultByte() == expected
 
-  api("start", %*{"pod": id, "initrd": true})
+  api("start", %*{"vm": id, "initrd": true})
   trigger("0x45")
-  doAssert status(primary)["checkpoint"] == %"none"
+  doAssert status(id)["checkpoint"] == %"none"
   enable(true)
   trigger("0x41")
-  eventually status(primary)["checkpoint"] == %"full"
+  eventually status(id)["checkpoint"] == %"full"
   enable(false)
   trigger("0x45")
   enable(true)
@@ -608,17 +580,19 @@ proc guestCheckpoints(backend: string) =
         doAssert state(id) == "running"
         if prefix == "crash:":
           exerciseRecovered(invariants())
-          api("start", %*{"pod": id, "initrd": true})
+          api("start", %*{"vm": id, "initrd": true})
           round = 0
-  api("kill", %*{"pod": id})
-  api("restore", %*{"pod": id})
+  api("kill", %*{"vm": id})
+  api("restore", %*{"vm": id})
   eventually resultByte() == "0x42"
   round = 2
+  let slot = status(id)["checkpoint_slot"]
   trigger("0x41")
+  eventually status(id)["checkpoint_slot"] != slot
 
 doAssert existsEnv("PASIV_TEST_ROOT") and existsEnv("PASIV_TEST_BIN"), "use the fault test runner"
 namespace = "faults"
-doAssert api("get", %*{"kind": "namespace", "id": ""})["pods"].len == 0
+doAssert api("get", %*{"kind": "namespace", "id": ""})["vms"].len == 0
 expectError("create", %*{"kind": "vm", "spec": {"checkpoint": "disk", "guest_checkpoint": true}})
 for backend in ["firecracker", "cloud-hypervisor"]:
   guestCheckpoints(backend)
@@ -629,33 +603,25 @@ if existsEnv("PASIV_CRASHES_ONLY"):
   quit(0)
 
 lockTests()
+checkpointConcurrency()
 
 block:
-  let config = %*{"uplink": true}
+  let config = %*{"uplink": "shared"}
   inject "storage.ready":
     expectError("create", %*{"kind": "vm", "spec": config})
-  let source = createPod(config)
+  let source = createVm(config)
   proc failure(op, point: string) =
     inject point:
-      if op == "start": expectError(op, %*{"pod":source,"initrd":true})
-      else: expectError(op, %*{"pod": source})
+      if op == "start": expectError(op, %*{"vm":source,"initrd":true})
+      else: expectError(op, %*{"vm": source})
 
-  api("start", %*{"pod": source, "initrd": true})
-  let guest = mainVm(source)
+  api("start", %*{"vm": source, "initrd": true})
+  let guest = source
   exec(guest, "echo lock.main.launch > /run/pasiv-fault")
   let reply = raw("exec", %*{"vm": guest, "main": true, "args": ["true"]})
   doAssert "injected lock.main.launch" in bytes(reply["Error"])
   exec(guest, "test ! -e /run/pasiv-fault")
-  let incoming = preparedSidecar()
-  let spec = incoming["spec"].copy()
-  spec["pod"] = %source
-  for point in ["lock.catalog.stage_move", "unit.started"]:
-    inject point:
-      expectError("update", %*{"kind": "vm", "id": incoming["vm"], "generation": 1, "spec": spec})
-    doAssert vm(incoming["vm"].str) == incoming
-  deletePod(incoming["pod"].str)
-  doAssert pod(source)["vms"].len == 1
-  exec(mainVm(source), "true")
+  exec(source, "true")
   if hostMiB() >= 2048:
     awaitOnline(guest)
     let request = shrinkRequest(guest)
@@ -664,22 +630,22 @@ block:
         expectError("update", request)
       doAssert vm(guest)["spec"]["memory_mib"] == %0
       awaitOnline(guest)
-  exec(mainVm(source), "touch /tmp/original")
-  api("checkpoint", %*{"pod": source})
+  exec(source, "touch /tmp/original")
+  api("checkpoint", %*{"vm": source})
   inject "disk.cloned":
-    expectError("update", %*{"kind": "vm", "id": mainVm(source), "generation": 1,
-      "spec": {"uplink": true, "checkpoint": "disk"}})
-  doAssert status(mainVm(source))["checkpoint"] == %"full"
-  exec(mainVm(source), "rm /tmp/original")
+    expectError("update", %*{"kind": "vm", "id": source, "generation": 1,
+      "spec": {"uplink": "shared", "checkpoint": "disk"}})
+  doAssert status(source)["checkpoint"] == %"full"
+  exec(source, "rm /tmp/original")
   for point in ["snapshot.paused", "disk.cloned", "snapshot.disk", "snapshot.memory", "snapshot.sparse"]:
     failure("checkpoint", point)
     doAssert state(source) == "running"
-    exec(mainVm(source), "true")
-  api("kill", %*{"pod": source})
+    exec(source, "true")
+  api("kill", %*{"vm": source})
   failure("restore", "unit.started")
   doAssert state(source) == "stopped"
-  api("restore", %*{"pod": source})
-  exec(mainVm(source), "test -e /tmp/original")
+  api("restore", %*{"vm": source})
+  exec(source, "test -e /tmp/original")
   destroy(source)
 
 sweep()

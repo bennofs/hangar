@@ -82,7 +82,7 @@ fn main() -> Result<()> {
             )?);
         }
         Some("supervise") => {
-            let id = args.next().context("pod")?;
+            let id = args.next().context("VM")?;
             POOL.set(network::Pool::parse(args)?).unwrap();
             return supervisor::serve(&id);
         }
@@ -153,13 +153,20 @@ enum Start {
     Cold,
     Restore(PathBuf),
 }
-type Link = [(String, u8); 2];
-
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
-struct PodSpec {
-    frozen: bool,
-    links: Vec<Link>,
+struct Link {
+    vm: String,
+    interface: u8,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Access {
+    #[default]
+    None,
+    Outbound,
+    Shared,
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
@@ -176,7 +183,9 @@ struct Machine {
     guest_checkpoint: bool,
     exportable: bool,
     tty: bool,
-    uplink: bool,
+    uplink: Access,
+    frozen: bool,
+    links: BTreeMap<String, Link>,
     interfaces: u8,
 }
 
@@ -224,7 +233,9 @@ impl Default for Machine {
             guest_checkpoint: false,
             exportable: true,
             tty: false,
-            uplink: false,
+            uplink: Access::None,
+            frozen: false,
+            links: Default::default(),
             interfaces: 10,
         }
     }
@@ -251,12 +262,6 @@ struct Runtime {
     balloon_applied: Option<Instant>,
     #[serde(default)]
     oom: bool,
-    #[serde(skip)]
-    booted: Option<Instant>,
-    #[serde(skip)]
-    retry: Option<Instant>,
-    #[serde(skip)]
-    failures: u32,
     // A replacement publishes a new storage directory without changing the VM ID.
     #[serde(default)]
     storage: Option<String>,
@@ -274,7 +279,7 @@ struct Runtime {
     #[serde(skip)]
     poweroff: Option<Arc<UnixStream>>,
 }
-// Publish a complete, multi-VM checkpoint with a single catalog transaction.
+// Publish a complete checkpoint with a single catalog transaction.
 #[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum Slot {
@@ -296,15 +301,15 @@ impl Slot {
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Vm {
-    network_group: u32,
-    pod: String,
+    namespace: String,
+    state: String,
+    graceful: bool,
     id: String,
     lease: Option<network::Lease>,
     generation: u64,
     machine: Machine,
     live: Runtime,
     checkpoint: Option<Slot>,
-    index: usize,
 }
 
 impl Vm {
@@ -347,10 +352,10 @@ impl Vm {
     }
     fn resource(&self) -> Value {
         json!({
-            "pod":self.pod, "vm":self.id, "generation":self.generation,
-            "spec":VmSpec {pod:Some(self.pod.clone()),machine:self.machine.clone()},
+            "vm":self.id, "generation":self.generation,
+            "spec":self.machine,
             "status":{
-                "running":self.live.running,"exit":self.live.exit,
+                "state":self.state,"running":self.live.running,"exit":self.live.exit,
                 "memory_mib":self.live.plugged_mib.filter(|_|self.live.running),
                 "balloon_mib":self.live.balloon_mib.filter(|_|self.live.running),
                 "oom":(self.live.running && !self.mode().firmware()).then_some(self.live.oom),
@@ -363,70 +368,52 @@ impl Vm {
     }
 }
 
-#[derive(Clone, Default, Serialize, Deserialize)]
-struct Pod {
-    namespace: String,
-    id: String,
-    generation: u64,
-    spec: PodSpec,
-    state: String,
-    #[serde(default)]
-    graceful: bool,
-    vms: Vec<Vm>,
-}
-
-impl Pod {
-    fn vm(&self, id: &str) -> Result<&Vm> {
-        self.vms.iter().find(|v| v.id == id).context("unknown VM")
-    }
-    fn resource(&self) -> Value {
-        json!({"pod":self.id,"generation":self.generation,"spec":self.spec,
-        "status":{"state":self.state,"checkpoint":self.vms.iter().any(|v| v.checkpoint.is_some())},"vms":self.vms.iter().map(Vm::resource).collect::<Vec<_>>()})
+impl Vm {
+    fn new(namespace: &str, machine: Machine) -> Result<Self> {
+        Ok(Self {
+            namespace: namespace.into(),
+            id: random(12)?,
+            generation: 1,
+            state: "stopped".into(),
+            graceful: false,
+            lease: None,
+            machine,
+            live: Runtime::default(),
+            checkpoint: None,
+        })
     }
     fn validate(&self) -> Result<()> {
-        ensure!(!self.vms.is_empty(), "main VM required");
-        ensure!(self.vms.len() <= 65536, "too many VMs");
+        let m = &self.machine;
         ensure!(
-            self.vms.iter().filter(|v| v.machine.uplink).count() <= 1,
-            "multiple uplinks"
+            !m.guest_checkpoint || m.checkpoint == Checkpoint::Full,
+            "guest_checkpoint requires full checkpoints"
         );
-        for v in &self.vms {
-            let m = &v.machine;
-            ensure!(
-                !m.guest_checkpoint || m.checkpoint == Checkpoint::Full,
-                "guest_checkpoint requires full checkpoints"
-            );
-            if m.memory_mib != 0 || m.balloon_mib != 0 {
-                runtime::memory::validate(m, supervisor::host_capacity()?.1)?;
-            }
-            ensure!(
-                !m.mode.firmware() || m.backend == Backend::CloudHypervisor,
-                "firmware requires cloud-hypervisor"
-            );
-            ensure!(
-                m.mode != BootMode::Windows || cfg!(target_arch = "x86_64"),
-                "Windows requires x86-64"
-            );
-            ensure!(
-                !m.nested || cfg!(target_arch = "x86_64"),
-                "nested virtualization requires x86-64"
-            );
-            ensure!(m.interfaces > 0 || !m.uplink, "no uplink interface");
+        if m.memory_mib != 0 || m.balloon_mib != 0 {
+            runtime::memory::validate(m, supervisor::host_capacity()?.1)?;
         }
-        let vms: BTreeMap<_, _> = self.vms.iter().map(|v| (&v.id, v)).collect();
-        let mut used = BTreeSet::new();
-        for link in &self.spec.links {
-            ensure!(link[0].0 != link[1].0, "loopback link");
-            for (id, i) in link {
-                let i = *i;
-                let v = vms.get(id).context("unknown VM")?;
-                ensure!(
-                    (i != 0 || !v.machine.uplink)
-                        && i < v.machine.interfaces
-                        && used.insert((id, i)),
-                    "unavailable interface"
-                );
-            }
+        ensure!(
+            !m.mode.firmware() || m.backend == Backend::CloudHypervisor,
+            "firmware requires cloud-hypervisor"
+        );
+        ensure!(
+            m.mode != BootMode::Windows || cfg!(target_arch = "x86_64"),
+            "Windows requires x86-64"
+        );
+        ensure!(
+            !m.nested || cfg!(target_arch = "x86_64"),
+            "nested virtualization requires x86-64"
+        );
+        ensure!(
+            m.interfaces > 0 || m.uplink == Access::None,
+            "no uplink interface"
+        );
+        for (key, peer) in &m.links {
+            let i = key.parse::<u8>().context("invalid interface")?;
+            ensure!(
+                i.to_string() == *key && i < m.interfaces && (i != 0 || m.uplink == Access::None),
+                "unavailable interface"
+            );
+            ensure!(!peer.vm.is_empty() && peer.vm != self.id, "invalid peer");
         }
         Ok(())
     }
@@ -437,17 +424,7 @@ impl Pod {
 enum Owner {
     #[default]
     Global,
-    Pod(String),
     Vm(String),
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct VmSpec {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pod: Option<String>,
-    #[serde(flatten)]
-    machine: Machine,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -460,102 +437,61 @@ struct MetadataSpec {
     data: Value,
 }
 
-enum Resource<'a> {
-    Pod(&'a str),
-    Vm(&'a str),
-}
-
 impl SupervisorOp {
-    fn target(&self) -> Resource<'_> {
+    fn target(&self) -> &str {
         use SupervisorOp::*;
         match self {
-            Start { pod, .. }
-            | Restore { pod }
-            | Stop { pod }
-            | Hash { pod }
-            | Replace { pod, .. }
-            | Copy { pod, .. }
-            | Checkpoint { pod }
-            | Discard { pod }
-            | Kill(KillTarget::Pod { pod }) => Resource::Pod(pod),
-            Sync { vm }
+            Start { vm, .. }
+            | Restore { vm }
+            | Stop { vm }
+            | Hash { vm }
+            | Replace { vm, .. }
+            | Copy { vm, .. }
+            | Checkpoint { vm }
+            | Discard { vm }
+            | Kill { vm }
+            | Restart { vm }
+            | Pause { vm }
+            | Resume { vm }
+            | Sync { vm }
             | Export { vm }
             | Metrics { vm }
-            | Serial { vm }
-            | Kill(KillTarget::Vm { vm }) => Resource::Vm(vm),
+            | Serial { vm } => vm,
         }
     }
 }
 
 #[derive(Serialize, Deserialize)]
-enum SpecUpdate {
-    Pod {
-        generation: u64,
-        spec: PodSpec,
-    },
-    Vm {
-        vm: String,
-        generation: u64,
-        spec: Machine,
-        allowed_extensions: Vec<String>,
-    },
+struct SpecUpdate {
+    generation: u64,
+    spec: Machine,
+    allowed_extensions: Vec<String>,
 }
 
-// Only the private pod socket accepts prepared definition changes.
 #[derive(Serialize, Deserialize)]
-enum PodCommand {
+enum VmCommand {
     Control(SupervisorOp),
-    Move {
-        source: String,
-        vm: String,
-        generation: u64,
-        spec: Machine,
-        allowed_extensions: Vec<String>,
-    },
-    DeleteVm(String),
     Update(SpecUpdate),
     Remove,
 }
 
 #[derive(Serialize, Deserialize)]
-struct PodRequest {
+struct VmRequest {
     namespace: String,
-    pod: String,
-    command: PodCommand,
+    vm: String,
+    command: VmCommand,
 }
 
-impl Pod {
-    // The broker checks the catalog snapshot. Repeat against serialized live
-    // state because membership and other resources can change independently.
-    fn apply_update(&self, update: &SpecUpdate) -> Result<(Pod, Option<usize>)> {
+impl Vm {
+    fn apply_update(&self, update: &SpecUpdate) -> Result<Self> {
+        check_generation(update.generation, self.generation)?;
+        self.machine
+            .check_extensions(&update.spec, &update.allowed_extensions)?;
         let mut next = self.clone();
-        let index = match update {
-            SpecUpdate::Vm {
-                vm,
-                generation,
-                spec,
-                allowed_extensions,
-            } => {
-                let i = self.vm(vm)?.index;
-                check_generation(*generation, self.vms[i].generation)?;
-                self.vms[i]
-                    .machine
-                    .check_extensions(spec, allowed_extensions)?;
-                next.vms[i].machine = spec.clone();
-                next.vms[i].generation += 1;
-                Some(i)
-            }
-            SpecUpdate::Pod {
-                generation, spec, ..
-            } => {
-                check_generation(*generation, self.generation)?;
-                next.spec = spec.clone();
-                next.generation += 1;
-                None
-            }
-        };
+        next.machine = update.spec.clone();
+        next.generation += 1;
         next.validate()?;
-        Ok((next, index))
+        Ok(next)
     }
 }
 
@@ -643,19 +579,19 @@ mod tests {
 
     #[test]
     fn vm_spec_defaults_and_unknown_fields() {
-        let spec: VmSpec = serde_json::from_value(json!({"pod":"p","tty":true})).unwrap();
-        assert_eq!(spec.pod.as_deref(), Some("p"));
-        assert!(spec.machine.tty);
-        assert!(!spec.machine.nested);
-        assert!(!spec.machine.guest_checkpoint);
-        assert!(spec.machine.exportable);
-        assert_eq!(spec.machine.memory_mib, 0);
-        assert_eq!(spec.machine.balloon_mib, 0);
-        let nested: VmSpec = serde_json::from_value(json!({"nested":true})).unwrap();
-        assert!(nested.machine.nested);
+        let spec: Machine = serde_json::from_value(json!({"tty":true})).unwrap();
+        assert!(spec.uplink == Access::None && !spec.frozen && spec.links.is_empty());
+        assert!(spec.tty);
+        assert!(!spec.nested);
+        assert!(!spec.guest_checkpoint);
+        assert!(spec.exportable);
+        assert_eq!(spec.memory_mib, 0);
+        assert_eq!(spec.balloon_mib, 0);
+        let nested: Machine = serde_json::from_value(json!({"nested":true})).unwrap();
+        assert!(nested.nested);
         assert_eq!(serde_json::to_value(nested).unwrap()["nested"], true);
-        assert!(spec.machine.mode == BootMode::Container);
-        assert!(spec.machine.checkpoint == Checkpoint::Full);
+        assert!(spec.mode == BootMode::Container);
+        assert!(spec.checkpoint == Checkpoint::Full);
         for invalid in [
             json!({"mode":"initrd"}),
             json!({"mode":"exec"}),
@@ -664,77 +600,40 @@ mod tests {
             json!({"checkpoint":false}),
             json!({"nested":"true"}),
             json!({"balloon_mib":-1}),
-            json!({"pod":"p"}),
+            json!({"uplink":true}),
+            json!({"uplink":"invalid"}),
+            json!({"links":{"0":{"vm":"v","interface":1,"extra":false}}}),
         ] {
             assert!(
                 serde_json::from_value::<Machine>(invalid.clone()).is_err(),
                 "{invalid}"
             );
         }
-        assert_eq!(spec.machine.interfaces, 10);
-        let explicit: VmSpec = serde_json::from_value(json!({"interfaces": 5})).unwrap();
-        assert_eq!(explicit.machine.interfaces, 5);
-        assert!(serde_json::from_value::<VmSpec>(json!({"pod":"p","extra":0})).is_err());
+        assert_eq!(spec.interfaces, 10);
+        let explicit: Machine = serde_json::from_value(json!({"interfaces": 5})).unwrap();
+        assert_eq!(explicit.interfaces, 5);
+        assert!(serde_json::from_value::<Machine>(json!({"vm":"v","extra":0})).is_err());
     }
 
     #[test]
     fn interface_zero_has_one_upstream() -> Result<()> {
-        let mut pod = Pod::default();
-        pod.append_vm(1, Machine::default())?;
-        pod.append_vm(
-            1,
-            Machine {
-                uplink: true,
-                ..Machine::default()
-            },
+        let mut v = Vm::new(
+            "test",
+            serde_json::from_value(json!({"links":{"0":{"vm":"other","interface":1}}}))?,
         )?;
-        let client = pod.vms[0].id.clone();
-        let router = pod.vms[1].id.clone();
-        pod.spec
-            .links
-            .push([(client.clone(), 0), (router.clone(), 1)]);
-        pod.validate()?;
-        pod.spec.links.push([(client, 0), (router, 2)]);
-        assert!(pod.validate().is_err());
-        pod.spec.links.pop();
-        pod.spec.links[0][1].1 = 0;
-        assert!(pod.validate().is_err());
-        pod.vms[1].machine.uplink = false;
-        pod.validate()?;
-        pod.vms[0].machine.interfaces = 0;
-        assert!(pod.validate().is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn private_commands_round_trip() {
-        for command in [
-            PodCommand::Control(SupervisorOp::Copy {
-                pod: "p".into(),
-                to_namespace: Some("other".into()),
-            }),
-            PodCommand::DeleteVm("v".into()),
-            PodCommand::Update(SpecUpdate::Pod {
-                generation: 1,
-                spec: PodSpec::default(),
-            }),
-            PodCommand::Update(SpecUpdate::Vm {
-                vm: "v".into(),
-                generation: 2,
-                spec: Machine::default(),
-                allowed_extensions: vec![],
-            }),
-            PodCommand::Remove,
-        ] {
-            let request = PodRequest {
-                namespace: "test".into(),
-                pod: "p".into(),
-                command,
-            };
-            let bytes = serde_cbor::to_vec(&request).unwrap();
-            assert!(serde_cbor::from_slice::<Request>(&bytes).is_err());
-            let decoded: PodRequest = serde_cbor::from_slice(&bytes).unwrap();
-            assert_eq!(serde_cbor::to_vec(&decoded).unwrap(), bytes);
+        v.validate()?;
+        v.machine.uplink = Access::Outbound;
+        assert!(v.validate().is_err());
+        v.machine.uplink = Access::None;
+        let mut link = v.machine.links.remove("0").unwrap();
+        for key in ["01", "10", "-1", "256"] {
+            v.machine.links.insert(key.into(), link.clone());
+            assert!(v.validate().is_err());
+            v.machine.links.clear();
         }
+        link.vm = v.id.clone();
+        v.machine.links.insert("1".into(), link);
+        assert!(v.validate().is_err());
+        Ok(())
     }
 }

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
-pod=$1
-run() { ./python lab.py "$pod" "$@"; }
+lab=$1
+run() { ./python lab.py "$lab" "$@"; }
 if [[ ${2:-} == test ]]; then
     endpoint() {
         run "$1" sh -es <<EOF
@@ -29,7 +29,7 @@ run 1 sh -es <<EOF
 ip link set eth1 up
 ip addr replace 192.0.2.1/30 dev eth1
 nft -f - <<RULES
-table ip pod {
+table ip lab {
  chain input {
   type filter hook input priority 100; policy accept;
   iifname "eth1" ip saddr 192.0.2.2 ip daddr 192.0.2.1 udp dport 53 accept

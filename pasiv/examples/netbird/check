@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
-pod=$1
-run() { ./python lab.py "$pod" "$@" </dev/null; }
+lab=$1
+run() { ./python lab.py "$lab" "$@" </dev/null; }
 for vm in 0 2; do
     addr=100.100.0.1
     other=100.100.0.2
     if [[ $vm == 2 ]]; then addr=100.100.0.2; other=100.100.0.1; fi
-    ./python lab.py "$pod" "$vm" sh -es -- "$addr" <<'GUEST'
+    ./python lab.py "$lab" "$vm" sh -es -- "$addr" <<'GUEST'
 mkdir -p /www/cgi-bin
 cat >/www/cgi-bin/source <<'CGI'
 #!/bin/sh

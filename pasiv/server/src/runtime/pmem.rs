@@ -1,4 +1,4 @@
-//! One gate per boot, independent of the lifetime of the pod supervisor.
+//! One gate per boot, independent of the lifetime of the VM supervisor.
 use super::*;
 mod gate;
 pub use gate::serve;

@@ -29,8 +29,8 @@ pub(super) fn serve(pool: network::Pool) -> Result<()> {
 }
 
 fn reconnect_supervisors(interrupted: &BTreeSet<String>) -> Result<()> {
-    let pods = all_pods(&db()?)?;
-    let live_ids: BTreeSet<&str> = pods.iter().map(|p| p.id.as_str()).collect();
+    let vms = all_vms(&db()?)?;
+    let live_ids: BTreeSet<&str> = vms.iter().map(|machine| machine.id.as_str()).collect();
     if let Ok(entries) = fs::read_dir(root()) {
         for entry in entries.flatten() {
             let name = entry.file_name();
@@ -41,9 +41,9 @@ fn reconnect_supervisors(interrupted: &BTreeSet<String>) -> Result<()> {
             }
         }
     }
-    for p in &pods {
-        if p.state != "stopped" || interrupted.contains(&p.id) {
-            connect_supervisor(p)?;
+    for machine in &vms {
+        if machine.state != "stopped" || interrupted.contains(&machine.id) {
+            connect_supervisor(machine)?;
         }
     }
     Ok(())
@@ -59,9 +59,20 @@ fn dispatch(client: &UnixStream) -> Result<()> {
         Operation::Supervisor(op @ (SupervisorOp::Export { .. } | SupervisorOp::Serial { .. })) => {
             return stream_output(client, ns, op);
         }
+        Operation::Supervisor(op @ SupervisorOp::Checkpoint { .. }) => {
+            let vm = load(&db()?, ns, op.target())?;
+            let mut input = BufReader::new(open_command(&vm, VmCommand::Control(op))?);
+            let first: Value = recv(&mut input)?;
+            if first["type"] == "captured" {
+                send(client, &first)?;
+                recv_limited(&mut input, 64 << 20)
+            } else {
+                Ok(first)
+            }
+        }
         Operation::Supervisor(op) => {
-            let pod = target_pod(&db()?, ns, op.target())?;
-            submit(&pod, PodCommand::Control(op))
+            let vm = load(&db()?, ns, op.target())?;
+            submit(&vm, VmCommand::Control(op))
         }
         Operation::Broker(op) => handle_request(client, input, ns, op),
     };
@@ -168,7 +179,6 @@ pub(super) fn create(
     use serde_cbor::value::from_value;
     match kind {
         Kind::Namespace => bail!("cannot create namespace"),
-        Kind::Pod => bail!("create a VM without a pod"),
         Kind::Metadata => mutate_metadata(
             c,
             ns,
@@ -178,7 +188,7 @@ pub(super) fn create(
         Kind::Vm => {
             let machine = from_value(spec)?;
             Machine::default().check_extensions(&machine, allowed_extensions)?;
-            create_pod(c, ns, NewPod::Blank(machine))
+            create_vm(c, ns, NewVm::Blank(machine))
         }
     }
 }
@@ -194,7 +204,7 @@ pub(super) fn update(
 ) -> Result<Value> {
     use serde_cbor::value::from_value;
     kind.validate_id(&id)?;
-    let (p, change) = match kind {
+    let (machine, change) = match kind {
         Kind::Namespace => bail!("cannot update namespace"),
         Kind::Metadata => {
             return mutate_metadata(
@@ -209,38 +219,16 @@ pub(super) fn update(
             );
         }
         Kind::Vm => {
-            let VmSpec { pod, machine: spec } = from_value(spec)?;
-            let vm = id;
-            let p = target_pod(c, ns, Resource::Vm(&vm))?;
-            if let Some(id) = pod.filter(|id| *id != p.id) {
-                return submit(
-                    &load(c, ns, &id)?,
-                    PodCommand::Move {
-                        source: p.id,
-                        vm,
-                        generation,
-                        spec,
-                        allowed_extensions,
-                    },
-                );
-            }
-            (
-                p,
-                SpecUpdate::Vm {
-                    vm,
-                    generation,
-                    spec,
-                    allowed_extensions,
-                },
-            )
-        }
-        Kind::Pod => {
-            let spec = from_value(spec)?;
-            (load(c, ns, &id)?, SpecUpdate::Pod { generation, spec })
+            let change = SpecUpdate {
+                spec: from_value(spec)?,
+                generation,
+                allowed_extensions,
+            };
+            (load(c, ns, &id)?, change)
         }
     };
-    p.apply_update(&change)?;
-    submit(&p, PodCommand::Update(change))
+    machine.apply_update(&change)?;
+    submit(&machine, VmCommand::Update(change))
 }
 
 fn delete_resource(
@@ -259,25 +247,21 @@ fn delete_resource(
             MetadataOp::Delete { metadata: id },
             allowed_extensions,
         ),
-        Kind::Pod => submit(&load(c, ns, &id)?, PodCommand::Remove),
-        Kind::Vm => submit(
-            &target_pod(c, ns, Resource::Vm(&id))?,
-            PodCommand::DeleteVm(id),
-        ),
+        Kind::Vm => submit(&load(c, ns, &id)?, VmCommand::Remove),
     }
 }
 
 fn open_guest(c: &Connection, ns: &str, vm: &str, msg: Guest) -> Result<UnixStream> {
-    let p = target_pod(c, ns, Resource::Vm(vm))?;
-    let v = p.vm(vm)?;
+    let machine = load(c, ns, vm)?;
+    let v = &machine;
     ensure!(
-        p.state == "running" && v.live.running && !v.mode().firmware(),
+        v.state == "running" && v.live.running && !v.mode().firmware(),
         "agent unavailable"
     );
     if matches!(msg, Guest::Main(_)) {
         ensure!(
-            v.index == 0 && v.mode() != BootMode::Systemd,
-            "main exec requires the primary VM with Pasiv init"
+            v.mode() != BootMode::Systemd,
+            "main exec requires a VM with Pasiv init"
         );
     }
     runtime::verify(v)?;
@@ -315,8 +299,8 @@ fn guest_session(
 }
 
 fn stream_output(mut client: &UnixStream, ns: &str, op: SupervisorOp) -> Result<()> {
-    let pod = target_pod(&db()?, ns, op.target())?;
-    let mut source = open_command(&pod, PodCommand::Control(op))?;
+    let vm = load(&db()?, ns, op.target())?;
+    let mut source = open_command(&vm, VmCommand::Control(op))?;
     client.set_write_timeout(Some(Duration::from_secs(30)))?;
     let mut buf = [0u8; 64 * 1024];
     let n = source.read(&mut buf)?;
@@ -328,34 +312,37 @@ fn stream_output(mut client: &UnixStream, ns: &str, op: SupervisorOp) -> Result<
     Ok(())
 }
 
-fn submit(p: &Pod, command: PodCommand) -> Result<Value> {
-    recv_limited(&mut BufReader::new(open_command(p, command)?), 64 << 20)
+fn submit(machine: &Vm, command: VmCommand) -> Result<Value> {
+    recv_limited(
+        &mut BufReader::new(open_command(machine, command)?),
+        64 << 20,
+    )
 }
 
-fn open_command(p: &Pod, command: PodCommand) -> Result<UnixStream> {
-    let supervisor = connect_supervisor(p)?;
+fn open_command(machine: &Vm, command: VmCommand) -> Result<UnixStream> {
+    let supervisor = connect_supervisor(machine)?;
     send(
         &supervisor,
-        &PodRequest {
-            namespace: p.namespace.clone(),
-            pod: p.id.clone(),
+        &VmRequest {
+            namespace: machine.namespace.clone(),
+            vm: machine.id.clone(),
             command,
         },
     )?;
     Ok(supervisor)
 }
 
-fn connect_supervisor(p: &Pod) -> Result<UnixStream> {
-    let id = p.id.as_str();
+fn connect_supervisor(machine: &Vm) -> Result<UnixStream> {
+    let id = machine.id.as_str();
     ensure!(
         id.len() == 24 && id.bytes().all(|c| c.is_ascii_hexdigit()),
-        "invalid pod"
+        "invalid VM"
     );
     let path = root().join(format!("{id}.sock"));
     if let Ok(s) = UnixStream::connect(&path) {
         return Ok(s);
     }
-    let mut command = exec_unit(&format!("pasiv-pod-{id}"));
+    let mut command = exec_unit(&format!("pasiv-supervisor-{id}"));
     #[cfg(feature = "fault-injection")]
     if env::var_os("PASIV_TEST_ROOT").is_some() {
         command.arg("--setenv=PASIV_TEST_ROOT");
@@ -425,7 +412,6 @@ mod tests {
         let mut c = rusqlite::Connection::open_in_memory().unwrap();
         for fields in [
             json!({"kind":"vm","id":"v","spec":{"links":[],"frozen":false}}),
-            json!({"kind":"pod","id":"p","spec":{}}),
             json!({"kind":"metadata","id":"m","spec":{}}),
             json!({"kind":"metadata","id":"m","spec":{"extension":"app","owner":"global","data":0,"extra":false}}),
         ] {

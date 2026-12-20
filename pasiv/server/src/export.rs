@@ -1,4 +1,4 @@
-//! Capture under the pod lock. Anonymous reflinks survive rename and unlink,
+//! Capture under the VM lock. Anonymous reflinks survive rename and unlink,
 //! and dropping the last descriptor cleans up even on disconnect or crash.
 use super::*;
 use rustix::fs::{Dir, Mode, OFlags, SeekFrom, ioctl_ficlone, openat, seek};
@@ -161,23 +161,23 @@ fn file_hash(file: &File, buf: &mut [u8]) -> Result<blake3::Hash> {
     Ok(hash.finalize())
 }
 
-pub fn pod_hash(p: &Pod) -> Result<String> {
-    ensure!(p.state == "stopped", "stop first");
-    let mut hash = blake3::Hasher::new_derive_key("pasiv pod contents v1");
+pub fn vm_hash(vm: &Vm) -> Result<String> {
+    ensure!(vm.state == "stopped", "stop first");
+    let mut hash = blake3::Hasher::new_derive_key("pasiv VM contents v1");
     let mut buf = vec![0; CHUNK];
-    hash.update(&serde_cbor::to_vec(&(p.indexed_links()?, p.vms.len()))?);
-    for vm in &p.vms {
-        let dir = directory(&File::open(root())?, vm.storage())?;
-        let files = sources(&dir, vm.checkpoint)?;
-        hash.update(&serde_cbor::to_vec(&(
-            &vm.machine,
-            vm.live.saved_mode,
-            files.len(),
-        ))?);
-        for (path, file) in files {
-            hash.update(&serde_cbor::to_vec(&path)?);
-            hash.update(file_hash(&file, &mut buf)?.as_bytes());
-        }
+    let dir = directory(&File::open(root())?, vm.storage())?;
+    let files = sources(&dir, vm.checkpoint)?;
+    // Frozen is local lifecycle policy, retained by replace.
+    let mut contents = vm.machine.clone();
+    contents.frozen = false;
+    hash.update(&serde_cbor::to_vec(&(
+        &contents,
+        vm.live.saved_mode,
+        files.len(),
+    ))?);
+    for (path, file) in files {
+        hash.update(&serde_cbor::to_vec(&path)?);
+        hash.update(file_hash(&file, &mut buf)?.as_bytes());
     }
     Ok(hash.finalize().to_hex().to_string())
 }
@@ -213,9 +213,8 @@ mod tests {
 
     #[test]
     fn metadata_only_export() -> Result<()> {
-        let mut pod = Pod::default();
-        pod.append_vm(1, serde_json::from_value(json!({"exportable":false}))?)?;
-        let vm = &mut pod.vms[0];
+        let mut v = Vm::new("test", serde_json::from_value(json!({"exportable":false}))?)?;
+        let vm = &mut v;
         vm.checkpoint = Some(Slot::A);
         vm.live.saved_mode = Some(BootMode::Initrd);
         vm.live.running = true;

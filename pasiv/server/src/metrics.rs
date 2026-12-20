@@ -19,24 +19,20 @@ pub fn disk_usage(dir: &Path) -> Result<u64> {
         };
         if meta.is_file() {
             total += meta.blocks() * 512;
-        } else if meta.is_dir() && name.starts_with("checkpoint-") {
-            total += disk_usage(&entry.path())?;
-        } else if meta.is_dir() && name == "state" {
+        } else if meta.is_dir() && (name.starts_with("checkpoint-") || name == "state") {
             total += disk_usage(&entry.path())?;
         }
     }
     Ok(total)
 }
-pub fn namespace(pods: &[Pod]) -> Result<Value> {
+pub fn namespace(machines: &[Vm]) -> Result<Value> {
     let mut running = 0;
-    let mut vms = 0;
     let mut disk_bytes = 0;
-    for v in pods.iter().flat_map(|p| &p.vms) {
-        vms += 1;
+    for v in machines {
         running += usize::from(v.live.running);
         disk_bytes += disk_usage(&v.dir())?;
     }
-    Ok(json!({"pods": pods.len(), "vms": vms, "running_vms": running, "disk_bytes": disk_bytes}))
+    Ok(json!({"vms": machines.len(), "running_vms": running, "disk_bytes": disk_bytes}))
 }
 pub fn sample(v: &Vm) -> Result<Value> {
     let start = Instant::now();
@@ -86,7 +82,9 @@ pub fn sample(v: &Vm) -> Result<Value> {
             },
         );
     }
-    if !v.mode().firmware() {
+    if v.state == "paused" && !v.mode().firmware() {
+        missing.push("untrusted_guest".into());
+    } else if !v.mode().firmware() {
         match runtime::guest(v, Guest::Metrics) {
             Ok(s) => data["untrusted_guest"] = json!(s),
             Err(_) => missing.push("untrusted_guest".into()),

@@ -5,7 +5,7 @@ let
   incoming = pkgs.writeText "pasiv-incoming.nft" cfg.incomingRules;
 in {
   options.services.pasiv = {
-    enable = lib.mkEnableOption "Pasiv pod isolation";
+    enable = lib.mkEnableOption "Pasiv VM isolation";
     ipv4Subnet = lib.mkOption {
       type = lib.types.strMatching "[0-9.]+/[0-9]+";
       default = "10.192.0.0/10";
@@ -19,7 +19,7 @@ in {
     incomingRules = lib.mkOption {
       type = lib.types.lines;
       default = "";
-      description = "Additional nftables rules for new inbound connections to uplinked pods.";
+      description = "Additional nftables rules for new external inbound connections to uplinked VMs.";
     };
   };
   config = lib.mkIf cfg.enable {

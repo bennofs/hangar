@@ -223,9 +223,8 @@ mod tests {
 
     #[test]
     fn memory_limits() {
-        let mut pod = Pod::default();
-        pod.append_vm(1, Machine::default()).unwrap();
-        let v = &mut pod.vms[0];
+        let mut vm = Vm::new("test", Machine::default()).unwrap();
+        let v = &mut vm;
         v.live.memory = 4098;
         assert_eq!(target_mib(v), 4098);
         v.machine.memory_mib = 256;
