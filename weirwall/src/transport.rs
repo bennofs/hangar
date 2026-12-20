@@ -1,0 +1,449 @@
+use crate::policy::{Instance, LIMIT};
+use anyhow::{Result, ensure};
+use serde::{Deserialize, de::IgnoredAny};
+use std::{
+    collections::HashMap,
+    future::Future,
+    path::Path,
+    pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    net::UnixStream,
+    sync::mpsc,
+    task::JoinSet,
+    time::timeout,
+};
+use weirwall_weir::{Action, Event, RequestId, UpstreamResponse as Response};
+
+fn check(bytes: &[u8]) -> Result<()> {
+    ensure!(bytes.len() <= LIMIT);
+    serde_cbor::from_slice::<IgnoredAny>(bytes)?;
+    Ok(())
+}
+
+// Keep unconsumed input across select! cancellation and pipelined items.
+#[derive(Default)]
+struct Items(Vec<u8>);
+
+impl Items {
+    async fn next(&mut self, stream: &mut (impl AsyncRead + Unpin)) -> Result<Option<Vec<u8>>> {
+        loop {
+            let mut de = serde_cbor::Deserializer::from_slice(&self.0);
+            match IgnoredAny::deserialize(&mut de) {
+                Ok(_) => {
+                    let end = de.byte_offset();
+                    ensure!(end <= LIMIT);
+                    let rest = self.0.split_off(end);
+                    return Ok(Some(std::mem::replace(&mut self.0, rest)));
+                }
+                Err(e) if e.is_eof() && self.0.len() < LIMIT => (),
+                Err(e) => return Err(e.into()),
+            }
+            let mut chunk = [0; 16384];
+            let n = stream.read(&mut chunk).await?;
+            if n == 0 {
+                ensure!(self.0.is_empty(), "truncated CBOR item");
+                return Ok(None);
+            }
+            self.0.extend_from_slice(&chunk[..n]);
+        }
+    }
+}
+
+fn denial(code: u16, message: String) -> Result<Response> {
+    ensure!(
+        (400..=599).contains(&code) && message.len() <= 4096,
+        "invalid weir denial"
+    );
+    Ok(Response::Denied { code, message })
+}
+
+pub(crate) type Replies = mpsc::Sender<(RequestId, Response)>;
+pub(crate) type Requests = mpsc::Receiver<Vec<u8>>;
+
+async fn unix_socket(
+    app: &crate::App,
+    node: &Instance,
+    socket: &Path,
+    mut requests: Requests,
+    replies: Replies,
+    id: RequestId,
+) -> Result<()> {
+    let check_identity = || async {
+        app.ensure_current(node)
+            .await
+            .map_err(|_| anyhow::anyhow!("identity unavailable"))
+    };
+    check_identity().await?;
+    let (mut reader, mut writer) = UnixStream::connect(socket).await?.into_split();
+    let send = async {
+        while let Some(bytes) = requests.recv().await {
+            check_identity().await?;
+            writer.write_all(&bytes).await?;
+        }
+        writer.shutdown().await?;
+        anyhow::Ok(())
+    };
+    let receive = async {
+        let mut items = Items::default();
+        while let Some(bytes) = items.next(&mut reader).await? {
+            check_identity().await?;
+            replies.send((id, Response::Data(bytes))).await?;
+        }
+        anyhow::Ok(())
+    };
+    tokio::pin!(receive);
+    tokio::select! {
+        result = send => { result?; receive.await }
+        result = &mut receive => result,
+    }
+}
+
+#[derive(serde::Serialize)]
+struct LogRecord<'a> {
+    timestamp: u64,
+    #[serde(with = "serde_bytes")]
+    weir_id: &'a [u8; 32],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sub: Option<&'a str>,
+    record: &'a weirwall_weir::Value,
+}
+
+#[derive(Clone)]
+struct Operation {
+    // Always the caller's token hash, even when running an upstream.
+    weir_id: [u8; 32],
+    app: crate::App,
+    path: Vec<String>,
+    // Shared across the entire delegation tree, including sequential calls.
+    remaining: Arc<AtomicUsize>,
+}
+
+impl Operation {
+    fn new(app: crate::App, weir_id: [u8; 32]) -> Self {
+        Self {
+            weir_id,
+            app,
+            path: Vec::new(),
+            remaining: Arc::new(AtomicUsize::new(128)),
+        }
+    }
+
+    // A single call can finish on the first Respond. Commit the entire log
+    // batch before exposing any response or starting any upstream work.
+    async fn commit_logs(&self, node: &Instance, actions: Vec<Action>) -> Result<Vec<Action>> {
+        let weir_id = self.weir_id;
+        let user = node.env.user.clone();
+        let state_id = node.env.shared.id;
+        let (actions, user, compressed) = tokio::task::spawn_blocking(move || {
+            let timestamp = crate::store::now_ms();
+            let mut bytes = Vec::new();
+            for action in &actions {
+                match action {
+                    Action::End | Action::Deny { .. } => break,
+                    Action::Log(record) => {
+                        serde_cbor::to_writer(
+                            &mut bytes,
+                            &LogRecord {
+                                timestamp,
+                                weir_id: &weir_id,
+                                sub: user.as_ref().map(|u| u.sub.as_str()),
+                                record,
+                            },
+                        )?;
+                        ensure!(
+                            bytes.len() <= 2 * weirwall_weir::MAX_ACTIONS,
+                            "log batch too large"
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            anyhow::Ok((actions, user, zstd::bulk::compress(&bytes, 3)?))
+        })
+        .await??;
+        self.app
+            .database(move |store| store.append_logs(state_id, user.as_deref(), compressed))
+            .await
+            .map_err(|_| anyhow::anyhow!("log write failed"))?;
+        Ok(actions)
+    }
+
+    fn open(
+        &self,
+        node: &Instance,
+        upstream: &str,
+        id: RequestId,
+        tx: Replies,
+        children: &mut JoinSet<()>,
+    ) -> Result<mpsc::Sender<Vec<u8>>> {
+        self.remaining
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+            .map_err(|_| anyhow::anyhow!("operation budget exceeded"))?;
+        let parent = node
+            .upstreams
+            .get(upstream)
+            .ok_or_else(|| anyhow::anyhow!("unknown upstream"))?
+            .clone();
+        let (sender, receiver) = mpsc::channel(8);
+        let mut op = self.clone();
+        op.path.push(upstream.to_owned());
+        children.spawn(async move {
+            let result = op.run(parent, receiver, tx.clone(), id).await;
+            let _ = tx.send((id, result.unwrap_or(Response::Error))).await;
+        });
+        Ok(sender)
+    }
+
+    // Each active ID owns a child connection. Dropping this task aborts its
+    // JoinSet, recursively closing every upstream on end, timeout or failure.
+    fn run(
+        self,
+        node: Arc<Instance>,
+        mut requests: Requests,
+        replies: Replies,
+        id: RequestId,
+    ) -> Pin<Box<dyn Future<Output = Result<Response>> + Send>> {
+        Box::pin(async move {
+            if matches!(&*node.runtime, crate::policy::Runtime::Connect) {
+                let subject = node.env.user.clone().map(|user| (self.app, user));
+                return crate::connect::run(requests, replies, id, subject).await;
+            }
+            if let crate::policy::Runtime::UnixSocket(path) = &*node.runtime {
+                unix_socket(&self.app, &node, path, requests, replies, id).await?;
+                return Ok(Response::End);
+            }
+            let mut connection = node.connect();
+            let (tx, mut rx) = mpsc::channel(8);
+            let mut children = JoinSet::new();
+            let mut streams = HashMap::<RequestId, (String, _)>::new();
+            let mut open = true;
+            let mut updated = None;
+            let mut forked = None;
+            loop {
+                let event = if let Some(result) = forked.take() {
+                    Event::Forked(result)
+                } else if let Some(result) = updated.take() {
+                    Event::Updated(result)
+                } else {
+                    tokio::select! {
+                        request = requests.recv(), if open => match request {
+                            Some(bytes) => Event::Request(bytes),
+                            None => { open = false; continue }
+                        },
+                        Some((id, result)) = rx.recv(), if !streams.is_empty() => {
+                            if !matches!(result, Response::Data(_)) { streams.remove(&id); }
+                            Event::Response { id, result }
+                        }
+                        Some(result) = children.join_next(), if !children.is_empty() => {
+                            result?;
+                            continue
+                        }
+                        else => return Ok(Response::End),
+                    }
+                };
+                self.app
+                    .ensure_current(&node)
+                    .await
+                    .map_err(|_| anyhow::anyhow!("identity unavailable"))?;
+                let mut actions = connection.invoke(&node.env, event).await?;
+                if actions
+                    .iter()
+                    .take_while(|a| !matches!(a, Action::End | Action::Deny { .. }))
+                    .any(|a| matches!(a, Action::Log(_)))
+                {
+                    actions = match self.commit_logs(&node, actions).await {
+                        Ok(actions) => actions,
+                        Err(_) => return denial(500, "log write failed".into()),
+                    };
+                }
+                for action in actions {
+                    match action {
+                        Action::Log(_) => continue,
+                        Action::Fork { state } => {
+                            ensure!(forked.is_none(), "multiple forks in one invocation");
+                            let source = node.clone();
+                            let app = self.app.clone();
+                            let caller = self.weir_id;
+                            let path = self.path.clone();
+                            forked = Some(
+                                self.app
+                                    .database(move |store| {
+                                        store.fork(caller, &path, &source, state, &app.config)
+                                    })
+                                    .await
+                                    .unwrap_or_else(|_| {
+                                        Err(weirwall_weir::Denial::new(500, "fork failed"))
+                                    }),
+                            );
+                        }
+                        Action::Update { revision, value } => {
+                            ensure!(updated.is_none(), "multiple updates in one invocation");
+                            let instance = node.clone();
+                            let result = self
+                                .app
+                                .database(move |store| {
+                                    store.update_state(&instance.env, revision, value)
+                                })
+                                .await
+                                .map_err(|_| anyhow::anyhow!("state update failed"))?;
+                            updated = Some(result);
+                        }
+                        Action::End => return Ok(Response::End),
+                        Action::Deny { code, message } => return denial(code, message),
+                        Action::Respond(bytes) => {
+                            check(&bytes)?;
+                            replies.send((id, Response::Data(bytes))).await?;
+                        }
+                        Action::Request { upstream, id, data } => {
+                            check(&data)?;
+                            let stream = match streams.entry(id) {
+                                std::collections::hash_map::Entry::Occupied(e) => {
+                                    ensure!(
+                                        upstream == e.get().0,
+                                        "ID bound to different upstream"
+                                    );
+                                    e.into_mut()
+                                }
+                                std::collections::hash_map::Entry::Vacant(e) => {
+                                    let sender =
+                                        self.open(&node, &upstream, id, tx.clone(), &mut children)?;
+                                    e.insert((upstream, sender))
+                                }
+                            };
+                            // Apply backpressure to pipelined input. Bound the wait
+                            // in case the peer is also blocked sending replies.
+                            // A closed channel already has a terminal event in flight.
+                            let _ = timeout(Duration::from_secs(30), stream.1.send(data)).await?;
+                        }
+                    }
+                }
+            }
+        })
+    }
+}
+
+pub async fn single(
+    app: crate::App,
+    node: Arc<Instance>,
+    weir_id: [u8; 32],
+    bytes: Vec<u8>,
+) -> Result<Response> {
+    check(&bytes)?;
+    let (tx, requests) = mpsc::channel(1);
+    tx.send(bytes).await?;
+    drop(tx);
+    let (replies, mut rx) = mpsc::channel(1);
+    let run = Operation::new(app, weir_id).run(node, requests, replies, 0);
+    tokio::select! {
+        // A weir may emit data and terminate in the same invocation.
+        result = run => {
+            let end = result?;
+            Ok(rx.try_recv().map(|(_, data)| data).unwrap_or(end))
+        }
+        Some((_, data)) = rx.recv() => Ok(data),
+    }
+}
+
+pub async fn tunnel(
+    client: impl AsyncRead + AsyncWrite + Unpin,
+    app: crate::App,
+    node: Arc<Instance>,
+    weir_id: [u8; 32],
+) -> Result<()> {
+    let (mut reader, mut writer) = tokio::io::split(client);
+    let (tx, requests) = mpsc::channel(8);
+    let (replies, mut rx) = mpsc::channel::<(RequestId, Response)>(8);
+    let mut items = Items::default();
+    let Some(first) = timeout(Duration::from_secs(30), items.next(&mut reader)).await?? else {
+        return Ok(());
+    };
+    tx.send(first).await?;
+    let read = async move {
+        while let Some(data) = items.next(&mut reader).await? {
+            tx.send(data).await?;
+        }
+        anyhow::Ok(())
+    };
+    let write = async {
+        while let Some((_, Response::Data(bytes))) = rx.recv().await {
+            writer.write_all(&bytes).await?;
+        }
+        anyhow::Ok(())
+    };
+    let run = Operation::new(app, weir_id).run(node, requests, replies, 0);
+    let drive = async {
+        tokio::pin!(run);
+        tokio::select! {
+            result = &mut run => result,
+            result = read => { result?; run.await }
+        }
+    };
+    let (end, ()) = tokio::try_join!(drive, write)?;
+    if let Response::Denied { code, message } = end {
+        #[derive(serde::Serialize)]
+        struct StreamError {
+            code: u16,
+            error: String,
+        }
+        let item = StreamError {
+            code,
+            error: message,
+        };
+        writer.write_all(&serde_cbor::to_vec(&item)?).await?;
+    }
+    Ok(())
+}
+
+// The server closes after one operation. Don't wait for the client to
+// close first. A client half-close still permits reading the response.
+pub async fn relay(
+    client: impl AsyncRead + AsyncWrite + Unpin,
+    server: impl AsyncRead + AsyncWrite + Unpin,
+) -> Result<()> {
+    let (mut cr, mut cw) = tokio::io::split(client);
+    let (mut sr, mut sw) = tokio::io::split(server);
+    let response = tokio::io::copy(&mut sr, &mut cw);
+    tokio::pin!(response);
+    tokio::select! {
+        result = &mut response => { result?; }
+        result = tokio::io::copy(&mut cr,&mut sw) => {
+            result?;
+            sw.shutdown().await?;
+            response.await?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn denial_limits() {
+        assert!(denial(399, "private".into()).is_err());
+        assert!(denial(400, "é".repeat(2048)).is_ok());
+        assert!(denial(599, "error".into()).is_ok());
+        assert!(denial(600, "private".into()).is_err());
+        assert!(denial(403, "é".repeat(2049)).is_err());
+    }
+
+    #[tokio::test]
+    async fn item_boundary() {
+        let data = b"\x82\x01\x02\x63Eof";
+        assert!(check(data).is_err());
+        assert!(check(&data[..2]).is_err());
+        let mut reader = data.as_slice();
+        let mut items = Items::default();
+        assert_eq!(items.next(&mut reader).await.unwrap().unwrap(), &data[..3]);
+        assert_eq!(items.next(&mut reader).await.unwrap().unwrap(), &data[3..]);
+        assert!(items.next(&mut reader).await.unwrap().is_none());
+        assert!(items.next(&mut &data[..2]).await.is_err());
+    }
+}
