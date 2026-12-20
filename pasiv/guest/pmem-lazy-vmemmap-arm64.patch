@@ -1,0 +1,113 @@
+Subject: [PATCH] arm64: materialize FS-DAX vmemmap PTEs with hardware AF
+
+Apply after pmem-lazy-vmemmap.patch on arm64 only. Adapt James Houghton's
+hardware Access Flag technique for live vmemmap PTE replacement. FS-DAX
+installs base-page PTEs from the outset, so it never needs the block
+splitting or BBML3 support required by HugeTLB vmemmap optimization.
+
+Require hardware AF on every CPU, including CPUs brought online later.
+Use ordinary eager metadata on systems without it or with non-4K pages.
+Retry a hardware AF race outside the page table lock so that a racing
+reader cannot turn a valid DAX fault into SIGBUS.
+
+Link: https://lkml.iu.edu/hypermail/linux/kernel/2612.0/01846.html
+Link: https://lkml.iu.edu/hypermail/linux/kernel/2612.0/01850.html
+---
+diff --git a/arch/arm64/kernel/cpufeature.c b/arch/arm64/kernel/cpufeature.c
+index a2e8647..391592c 100644
+--- a/arch/arm64/kernel/cpufeature.c
++++ b/arch/arm64/kernel/cpufeature.c
+@@ -2685,6 +2685,13 @@ static const struct arm64_cpu_capabilities arm64_features[] = {
+ 		ARM64_CPUID_FIELDS(ID_AA64ISAR0_EL1, TLB, RANGE)
+ 	},
+ #ifdef CONFIG_ARM64_HW_AFDBM
++	{
++		.desc = "Hardware Access Flag management for FS-DAX",
++		.type = ARM64_CPUCAP_SYSTEM_FEATURE,
++		.capability = ARM64_HW_AF,
++		.matches = has_cpuid_feature,
++		ARM64_CPUID_FIELDS(ID_AA64MMFR1_EL1, HAFDBS, AF)
++	},
+ 	{
+ 		.desc = "Hardware dirty bit management",
+ 		.type = ARM64_CPUCAP_WEAK_LOCAL_CPU_FEATURE,
+diff --git a/arch/arm64/tools/cpucaps b/arch/arm64/tools/cpucaps
+index efccc7f..2c38ed0 100644
+--- a/arch/arm64/tools/cpucaps
++++ b/arch/arm64/tools/cpucaps
+@@ -65,6 +65,7 @@ HAS_VA52
+ HAS_VIRT_HOST_EXTN
+ HAS_WFXT
+ HAFT
++HW_AF
+ HW_DBM
+ KVM_HVHE
+ KVM_PROTECTED_MODE
+diff --git a/mm/memremap.c b/mm/memremap.c
+index f85e92d..834ff5d 100644
+--- a/mm/memremap.c
++++ b/mm/memremap.c
+@@ -89,7 +89,8 @@ static int pgmap_vmemmap_shared_page_alloc(struct dev_pagemap *pgmap, int nid)
+ 	const struct range *range = &pgmap->range;
+ 
+ 	if (!is_power_of_2(sizeof(struct page)) ||
+-	    !IS_ENABLED(CONFIG_ARCH_WANT_OPTIMIZE_HUGETLB_VMEMMAP) ||
++	    !IS_ENABLED(CONFIG_ARM64_4K_PAGES) ||
++	    !cpus_have_final_cap(ARM64_HW_AF) ||
+ 	    !(pgmap->flags & PGMAP_VMEMMAP_OPTIMIZATION))
+ 		return 0;
+ 
+diff --git a/mm/sparse-vmemmap.c b/mm/sparse-vmemmap.c
+index a48f98d..5ba6841 100644
+--- a/mm/sparse-vmemmap.c
++++ b/mm/sparse-vmemmap.c
+@@ -305,6 +305,27 @@ int __meminit vmemmap_populate_basepages(unsigned long start, unsigned long end,
+ }
+ 
+ #ifdef CONFIG_ZONE_DEVICE
++/*
++ * The template always uses individual non-contiguous PTEs. Clearing a
++ * valid kernel mapping for break-before-make would fault racing readers.
++ * With hardware AF management, translations with AF clear cannot be
++ * cached (Arm ARM DWZCQ). Flush the old translation and only replace the
++ * PTE if no reader has set AF again. init_mm.page_table_lock serializes
++ * software updates, but does not prevent hardware AF updates.
++ */
++static bool fsdax_replace_pte(unsigned long addr, pte_t *ptep, pte_t new)
++{
++	pte_t old = pte_mkold(__ptep_get(ptep));
++
++	__ptep_test_and_clear_young(NULL, addr, ptep);
++	flush_tlb_kernel_range(addr, addr + PAGE_SIZE);
++	if (!try_cmpxchg_relaxed(&pte_val(*ptep), &pte_val(old), pte_val(new)))
++		return false;
++	/* The fault handler may write through this PTE immediately. */
++	emit_pte_barriers();
++	return true;
++}
++
+ static int __vmemmap_materialize_page(struct page *page)
+ {
+ 	unsigned long addr = PAGE_ALIGN_DOWN((unsigned long)page);
+@@ -323,6 +344,7 @@ static int __vmemmap_materialize_page(struct page *page)
+ 		return -ENOMEM;
+ 	copy_page(page_address(candidate), page_address(template));
+ 
++retry:
+ 	spin_lock(&init_mm.page_table_lock);
+ 	if (pte_page(ptep_get(pte)) != template) {
+ 		__free_page(candidate);
+@@ -330,8 +352,11 @@ static int __vmemmap_materialize_page(struct page *page)
+ 	}
+ 	/* Make the copied struct page contents visible before the PTE update. */
+ 	smp_wmb();
+-	set_pte_at(&init_mm, addr, pte, mk_pte(candidate, PAGE_KERNEL));
+-	flush_tlb_kernel_range(addr, addr + PAGE_SIZE);
++	if (!fsdax_replace_pte(addr, pte, mk_pte(candidate, PAGE_KERNEL))) {
++		spin_unlock(&init_mm.page_table_lock);
++		cond_resched();
++		goto retry;
++	}
+ 	put_page(template);
+ out:
+ 	spin_unlock(&init_mm.page_table_lock);

@@ -1,10 +1,18 @@
 { pkgs, init }:
 let
   tools = import ./tools.nix { inherit pkgs; };
-  kernel = pkgs.linux_6_18;
   arm = pkgs.stdenv.hostPlatform.isAarch64;
-  # Use the pinned image and its prepared build tree. Only OverlayFS needs
-  # the patched sources, so build it as an external module.
+  # Lazy FS-DAX metadata changes core MM and the DAX fault path.
+  kernel = pkgs.linux_6_18.override (prev: {
+    kernelPatches = (prev.kernelPatches or []) ++ [{
+      name = "pmem-lazy-vmemmap";
+      patch = ./pmem-lazy-vmemmap.patch;
+    }] ++ pkgs.lib.optional arm {
+      name = "pmem-lazy-vmemmap-arm64";
+      patch = ./pmem-lazy-vmemmap-arm64.patch;
+    };
+  });
+  # Keep OverlayFS separate so changing it only rebuilds the module.
   overlay = pkgs.runCommandCC "pasiv-overlay.ko.xz" {
     nativeBuildInputs = kernel.moduleBuildDependencies ++ [ pkgs.xz ];
   } ''
