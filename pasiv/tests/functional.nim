@@ -315,6 +315,7 @@ example "Replace a stopped pod if its content hash still matches":
 example "Stream a sparse disk export":
   let id = createPod()
   let machine = vm(mainVm(id))
+  doAssert machine["spec"]["exportable"].bval
   let stream = request("export", %*{"vm": machine["vm"]})
   doAssert stream.receive() == %*{"type": "begin", "vm": machine}
   let disk = stream.receive()
@@ -324,6 +325,23 @@ example "Stream a sparse disk export":
   doAssert stream.receive() == %*{"type": "done"}
   stream.close()
   deletePod(id)
+
+example "Copy a VM with metadata-only export and override the copy":
+  let source = createPod(%*{"exportable": false})
+  let clone = api("copy", %*{"pod": source})["pod"].str
+  let machine = vm(mainVm(clone))
+  doAssert machine["spec"]["exportable"] == %false
+  let stream = request("export", %*{"vm": machine["vm"]})
+  doAssert stream.receive() == %*{"type": "begin", "vm": machine}
+  doAssert stream.receive() == %*{"type": "done"}
+  stream.close()
+  let spec = machine["spec"].copy()
+  spec["exportable"] = %true
+  updateVm(machine["vm"].str, machine["generation"].getInt, spec)
+  doAssert vm(mainVm(clone))["spec"]["exportable"].bval
+  doAssert vm(mainVm(source))["spec"]["exportable"] == %false
+  deletePod(clone)
+  deletePod(source)
 
 # Pod membership and networking
 

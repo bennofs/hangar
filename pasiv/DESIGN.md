@@ -35,6 +35,13 @@ Pods support a "frozen" attribute, which means that they cannot be started, but 
 Persistent modes are container, systemd, UEFI and Windows. A temporary start can boot the main VM into the tools initrd or the installed filesystem with the image command suppressed. Use exec for custom commands. Main exec workloads survive disconnection and support attach.
 Each VM selects none, disk or full checkpoint capture. Restore resumes full checkpoints, cold boots disk checkpoints from saved storage and boots other members from current storage.
 
+The VM spec boolean `exportable` defaults to true. Copies inherit it and
+can change it independently through a spec update, even while running.
+Export always requires a stopped VM. With `exportable: false`, the stream
+contains only `begin` with the complete VM resource (including the flag
+and unchanged checkpoint status) followed by `done`. It omits the disk,
+TPM state and all checkpoint files. Copies and hashes still include storage.
+
 A VM with full capture may opt in to pod-wide guest requests through the
 live `guest_checkpoint` boolean (default false). See the
 [raw memory protocol](#guest-checkpoint-protocol).

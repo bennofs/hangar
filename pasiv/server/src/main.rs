@@ -162,7 +162,7 @@ struct PodSpec {
     links: Vec<Link>,
 }
 
-#[derive(Clone, Default, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 struct Machine {
     backend: Backend,
@@ -173,14 +173,28 @@ struct Machine {
     mode: BootMode,
     checkpoint: Checkpoint,
     guest_checkpoint: bool,
+    exportable: bool,
     tty: bool,
     uplink: bool,
-    #[serde(default = "default_interfaces")]
     interfaces: u8,
 }
 
-fn default_interfaces() -> u8 {
-    10
+impl Default for Machine {
+    fn default() -> Self {
+        Self {
+            backend: Backend::default(),
+            nested: false,
+            memory_mib: 0,
+            balloon_mib: 0,
+            mode: BootMode::default(),
+            checkpoint: Checkpoint::default(),
+            guest_checkpoint: false,
+            exportable: true,
+            tty: false,
+            uplink: false,
+            interfaces: 10,
+        }
+    }
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -598,6 +612,7 @@ mod tests {
         assert!(spec.machine.tty);
         assert!(!spec.machine.nested);
         assert!(!spec.machine.guest_checkpoint);
+        assert!(spec.machine.exportable);
         assert_eq!(spec.machine.memory_mib, 0);
         assert_eq!(spec.machine.balloon_mib, 0);
         let nested: VmSpec = serde_json::from_value(json!({"nested":true})).unwrap();

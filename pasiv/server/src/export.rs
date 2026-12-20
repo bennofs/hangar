@@ -75,6 +75,12 @@ fn sources(dir: &File, slot: Option<Slot>) -> Result<BTreeMap<String, File>> {
 impl Snapshot {
     pub fn capture(vm: &Vm) -> Result<Self> {
         ensure!(!vm.live.running, "stop first");
+        if !vm.machine.exportable {
+            return Ok(Self {
+                vm: vm.resource(),
+                files: BTreeMap::new(),
+            });
+        }
         let dir = directory(&File::open(root())?, vm.storage())?;
         let mut files = sources(&dir, vm.checkpoint)?;
         for file in files.values_mut() {
@@ -202,6 +208,29 @@ mod tests {
         assert_eq!(empty, file_hash(&disk, &mut buf)?);
         disk.set_len(size - 1)?;
         assert_ne!(empty, file_hash(&disk, &mut buf)?);
+        Ok(())
+    }
+
+    #[test]
+    fn metadata_only_export() -> Result<()> {
+        let mut pod = Pod::default();
+        pod.append_vm(1, serde_json::from_value(json!({"exportable":false}))?)?;
+        let vm = &mut pod.vms[0];
+        vm.checkpoint = Some(Slot::A);
+        vm.live.saved_mode = Some(BootMode::Initrd);
+        vm.live.running = true;
+        assert!(matches!(Snapshot::capture(vm), Err(e) if e.to_string() == "stop first"));
+        vm.live.running = false;
+
+        let mut bytes = vec![];
+        Snapshot::capture(vm)?.stream(&mut bytes)?;
+        let mut input = &bytes[..];
+        let begin = recv::<Value>(&mut input)?;
+        assert_eq!(begin, json!({"type":"begin","vm":vm.resource()}));
+        assert_eq!(begin["vm"]["spec"]["exportable"], false);
+        assert_eq!(begin["vm"]["status"]["checkpoint"], "full");
+        assert_eq!(recv::<Value>(&mut input)?, json!({"type":"done"}));
+        assert!(input.is_empty());
         Ok(())
     }
 

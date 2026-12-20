@@ -1120,11 +1120,13 @@ mod tests {
         let pool = network::Pool::parse(["--ipv4-subnet=172.20.8.0/29".to_string()])?;
         POOL.set(network::Pool::parse(pool.args())?).unwrap();
         p.vms[1].machine.uplink = true;
+        p.vms[1].machine.exportable = false;
         p.vms[1].generation += 1;
         publish(&mut c, &mut p, Some(1))?;
         let vm = load_vm(&c, "test", &id)?;
         assert_eq!(vm.lease.unwrap().guest.to_string(), "172.20.8.2");
         assert_eq!(vm.generation, 2);
+        assert!(!vm.machine.exportable);
 
         // A failed live disconnect leaves the lease, generation and watch intact.
         let mut next = p.clone();

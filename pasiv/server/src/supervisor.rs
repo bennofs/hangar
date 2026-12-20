@@ -729,6 +729,7 @@ impl Pod {
             let mut original = self.vms[i].machine.clone();
             original.checkpoint = vm.machine.checkpoint;
             original.guest_checkpoint = vm.machine.guest_checkpoint;
+            original.exportable = vm.machine.exportable;
             let uplink = self.state == "running" && original.uplink != vm.machine.uplink;
             let balloon = self.state == "running" && original.balloon_mib != vm.machine.balloon_mib;
             if original.balloon_mib != vm.machine.balloon_mib {
