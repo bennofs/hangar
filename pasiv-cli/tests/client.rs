@@ -24,6 +24,7 @@ fn boot_a_blank_vm_in_the_tools_initrd() {
         let create = accept(listener);
         let request_vm = request(&create);
         assert_eq!(request_vm["kind"], "vm");
+        assert_eq!(request_vm["spec"]["guest_checkpoint"], false);
         let mut spec = request_vm["spec"].clone();
         reply(&create, json!({"pod":"new","vm":"v"}));
 
@@ -47,6 +48,58 @@ fn boot_a_blank_vm_in_the_tools_initrd() {
     });
     assert!(output.status.success());
     assert_eq!(output.stdout, b"new\n");
+}
+
+#[test]
+fn toggle_guest_checkpoints_on_a_running_vm() {
+    for (flag, enabled) in [
+        ("--guest-checkpoint", true),
+        ("--guest-checkpoint=false", false),
+    ] {
+        let output = run(&["update", "builder/main", flag], |listener| {
+            let catalog = accept(listener);
+            assert_eq!(request(&catalog)["kind"], "namespace");
+            let mut spec = json!({"checkpoint":"full","guest_checkpoint":!enabled,"uplink":true});
+            reply(
+                &catalog,
+                json!({
+                    "metadata":[], "pods":[{"pod":"builder","status":{"state":"running"},
+                    "vms":[{"vm":"v","generation":7,"spec":spec}]}]
+                }),
+            );
+            let update = accept(listener);
+            spec["guest_checkpoint"] = json!(enabled);
+            assert_eq!(
+                request(&update),
+                json!({
+                    "version":1,"op":"update","kind":"vm","id":"v","generation":7,"spec":spec
+                })
+            );
+            reply(&update, json!({}));
+        });
+        assert!(output.status.success(), "{:?}", output.stderr);
+    }
+}
+
+#[test]
+fn guest_checkpoints_require_full_checkpoints() {
+    for policy in ["none", "disk"] {
+        let output = run(
+            &[
+                "run",
+                "tools",
+                "--blank",
+                "--initrd",
+                "-d",
+                "--checkpoint",
+                policy,
+                "--guest-checkpoint",
+            ],
+            state,
+        );
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("requires --checkpoint full"));
+    }
 }
 
 #[test]

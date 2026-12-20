@@ -48,6 +48,13 @@ enum Op {
     Logout,
     /// Boot an existing pod or create one from another pod
     Run(Run),
+    /// Change a VM setting without restarting it
+    Update {
+        pod: String,
+        /// Allow the guest to request checkpoints of the whole pod (requires full checkpoints)
+        #[arg(long, action=clap::ArgAction::Set, num_args=0..=1, require_equals=true, default_missing_value="true", required=true)]
+        guest_checkpoint: bool,
+    },
     /// Copy a pod and its existing checkpoint into a stopped pod
     #[command(visible_alias = "copy")]
     Cp {
@@ -170,6 +177,9 @@ struct Run {
     /// Select what to save for this VM during a pod checkpoint
     #[arg(long,value_parser=["none","disk","full"])]
     checkpoint: Option<String>,
+    /// Allow the guest to request checkpoints of the whole pod (off by default, requires --checkpoint full)
+    #[arg(long,num_args=0..=1,require_equals=true,default_missing_value="true")]
+    guest_checkpoint: Option<bool>,
     /// Give the VM a direct uplink
     #[arg(long)]
     online: bool,
@@ -539,6 +549,10 @@ fn run() -> Result<()> {
         Op::Login | Op::Logout | Op::Cp { .. } | Op::Metrics { pod: None } => {
             unreachable!()
         }
+        Op::Update {
+            pod,
+            guest_checkpoint,
+        } => c.update_guest_checkpoint(&pod, guest_checkpoint),
         Op::Network { pod, mode } => c.network(pod, mode == "online"),
     }
 }

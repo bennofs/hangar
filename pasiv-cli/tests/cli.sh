@@ -40,6 +40,16 @@ main=$(pasiv inspect "$vm" | jq -er '.vms[0].vm')
 test "$(pasiv inspect "$vm/main" | jq -er .vm)" = "$main"
 pasiv metrics "$vm" | jq -e '.capacity_bytes > 0' >/dev/null
 
+# Guests cannot request checkpoints by default. Grant this permission only
+# to trusted VMs, since a request checkpoints the entire pod.
+pasiv inspect "$vm/main" | jq -e '.spec.guest_checkpoint == false' >/dev/null
+boot=$(pasiv exec "$vm" cat /proc/sys/kernel/random/boot_id)
+pasiv update "$vm" --guest-checkpoint
+pasiv inspect "$vm/main" | jq -e '.spec.guest_checkpoint == true' >/dev/null
+pasiv update "$vm/main" --guest-checkpoint=false
+pasiv inspect "$vm/main" | jq -e '.spec.guest_checkpoint == false' >/dev/null
+test "$(pasiv exec "$vm" cat /proc/sys/kernel/random/boot_id)" = "$boot"
+
 # Save a binary from the guest for the offline image example below.
 pasiv exec "$vm" cat /bin/busybox >"$tmp/busybox"
 
@@ -97,11 +107,17 @@ test -n "$rebooted"
 test "$rebooted" != "$boot"
 
 # Give the helper a bootable disk of its own. Only the helper should boot.
-pasiv run "$copy" --initrd --blank -d
+# Only VMs with full checkpoints can request a pod checkpoint.
+expect_failure pasiv run "$copy" --initrd --blank -d --checkpoint disk --guest-checkpoint
+pasiv run "$copy" --initrd --blank -d --checkpoint full --guest-checkpoint
+pasiv inspect "$copy/main" | jq -e '.spec.guest_checkpoint == true' >/dev/null
 prepare_guest_disk "$copy"
 pasiv run "$vm" --sidecar helper --from "$copy" -d
 test "$(pasiv exec "$vm/helper" cat /proc/sys/kernel/random/boot_id)" != "$rebooted"
 test "$(pasiv exec "$vm" cat /proc/sys/kernel/random/boot_id)" = "$rebooted"
+# Revoke the copied permission on just the running helper.
+pasiv update "$vm/helper" --guest-checkpoint=false
+pasiv inspect "$vm/helper" | jq -e '.spec.guest_checkpoint == false' >/dev/null
 pasiv rm "$vm/helper"
 for name in "$vm" "$copy"; do
   pasiv kill "$name"

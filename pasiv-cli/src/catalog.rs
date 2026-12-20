@@ -13,6 +13,17 @@ pub struct Catalog<'a> {
     names: BTreeMap<String, Value>,
 }
 
+fn configure_guest_checkpoint(spec: &mut Value, enabled: Option<bool>) -> Result<()> {
+    if let Some(enabled) = enabled {
+        spec["guest_checkpoint"] = json!(enabled);
+    }
+    ensure!(
+        spec["guest_checkpoint"] != true || spec["checkpoint"] == "full",
+        "--guest-checkpoint requires --checkpoint full"
+    );
+    Ok(())
+}
+
 fn frozen(p: &Value) -> bool {
     p["spec"]["frozen"] == true
 }
@@ -365,6 +376,14 @@ impl<'a> Catalog<'a> {
         println!("{}", id(&p));
         Ok(())
     }
+    pub fn update_guest_checkpoint(&self, target: &str, enabled: bool) -> Result<()> {
+        let (p, vm) = self.find_vm(target)?;
+        ensure!(!frozen(p), "cannot change a frozen pod");
+        let mut spec = vm["spec"].clone();
+        configure_guest_checkpoint(&mut spec, Some(enabled))?;
+        self.api.mutate("update", vm, json!({"spec":spec}))?;
+        Ok(())
+    }
     pub fn network(&self, target: String, online: bool) -> Result<()> {
         let (p, vm) = self.find_vm(&target)?;
         ensure!(!frozen(p), "cannot change networking on a frozen pod");
@@ -418,6 +437,7 @@ impl<'a> Catalog<'a> {
                             && r.backend.is_none()
                             && r.nested.is_none()
                             && r.checkpoint.is_none()
+                            && r.guest_checkpoint.is_none()
                             && !r.online
                             && r.tty.is_none(),
                         "cannot reconfigure a running pod"
@@ -450,7 +470,7 @@ impl<'a> Catalog<'a> {
             || {
                 json!({
                     "mode":"container","backend":"firecracker","nested":false,"checkpoint":"full","tty":false,
-                    "interfaces":10,"uplink":false
+                    "interfaces":10,"uplink":false,"guest_checkpoint":false
                 })
             },
             |p| p["vms"][0]["spec"].clone(),
@@ -486,6 +506,7 @@ impl<'a> Catalog<'a> {
         if let Some(policy) = &r.checkpoint {
             cfg["checkpoint"] = json!(policy);
         }
+        configure_guest_checkpoint(&mut cfg, r.guest_checkpoint)?;
         if let Some(backend) = r.backend {
             cfg["backend"] = json!(backend);
         } else if firmware {
