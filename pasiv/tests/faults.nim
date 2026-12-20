@@ -3,7 +3,7 @@ import support
 
 const
   startPoints = ["runtime.units.released", "network.removed", "network.namespace", "network.veth",
-                 "network.firewall", "unit.start", "unit.started", "vm.vmm.ready", "vm.network.ready",
+                 "network.firewall", "unit.start", "unit.started", "pmem.ready", "vm.vmm.ready", "vm.network.ready",
                  "vmm.sent", "guest.sent"]
   stopPoints = ["unit.stop", "unit.stopped", "network.unlinked", "network.namespace.removed"]
 
@@ -184,6 +184,81 @@ proc crashTests() =
                 "snapshot.disk", "snapshot.memory", "snapshot.sparse"]:
     checkCrash("checkpoint", point)
   doAssert failures.len == 0, failures.join("\n")
+
+proc guestCheckpoints(backend: string) =
+  echo "guest checkpoints on ", backend
+  let id = createPod(%*{"backend": backend})
+  defer:
+    if state(id) == "running": destroy(id)
+    else: deletePod(id)
+  let primary = mainVm(id)
+  proc enable(value: bool) =
+    let current = vm(primary)
+    let spec = current["spec"].copy()
+    spec["guest_checkpoint"] = %value
+    updateVm(primary, current["generation"].getInt, spec)
+
+  var round = 0
+  proc resultByte(): string =
+    try: result = exec(primary, "cat /tmp/gate 2>/dev/null || true").strip
+    except IOError: discard
+  proc trigger(expected: string) =
+    # Keep the result in guest RAM so we can inspect the restored branch
+    # without relying on the original exec stream surviving a restore.
+    let script = """
+      set -e
+      base=$(cat /sys/bus/nd/devices/region0/resource)
+      addr=$((base + 2097152 - 8192 + PAGE * 4096))
+      for i in $(seq 1 3000); do
+        value=$(busybox devmem "$addr" 8)
+        if [ "$value" != 0x00 ]; then
+          echo "$value" >/tmp/gate
+          exit 0
+        fi
+        sleep 0.02
+      done
+      exit 1
+    """.replace("PAGE", $(round mod 2))
+    # A snapshot can disconnect vsock. Make relaunch idempotent.
+    let launch = "mkdir /tmp/request-" & $round & " 2>/dev/null || exit 0; " &
+      "rm -f /tmp/gate; setsid sh -c " & quoteShell("sleep 0.3; " & script) &
+      " </dev/null >/tmp/gate.log 2>&1 &"
+    for attempt in 0 .. 10:
+      try:
+        exec(primary, launch)
+        break
+      except IOError:
+        if attempt == 10: raise
+        sleep(200)
+    inc round
+    eventually resultByte() == expected
+
+  api("start", %*{"pod": id, "initrd": true})
+  trigger("0x45")
+  doAssert status(primary)["checkpoint"] == %"none"
+  enable(true)
+  trigger("0x41")
+  eventually status(primary)["checkpoint"] == %"full"
+  enable(false)
+  trigger("0x45")
+  enable(true)
+  if backend == "firecracker":
+    for prefix in ["", "crash:"]:
+      if prefix == "" and existsEnv("PASIV_CRASHES_ONLY"): continue
+      for point in ["pmem.request", "snapshot.paused", "pmem.captured", "pmem.completed"]:
+        inject prefix & point:
+          trigger(if point == "pmem.completed": "0x41" else: "0x45")
+        doAssert state(id) == "running"
+  api("kill", %*{"pod": id})
+  api("restore", %*{"pod": id})
+  eventually resultByte() == "0x42"
+  round = 2
+  trigger("0x41")
+
+expectError("create", %*{"kind": "vm", "spec": {"checkpoint": "disk", "guest_checkpoint": true}})
+for backend in ["firecracker", "cloud-hypervisor"]:
+  guestCheckpoints(backend)
+if existsEnv("PASIV_PMEM_ONLY"): quit(0)
 
 if existsEnv("PASIV_CRASHES_ONLY"):
   crashTests()

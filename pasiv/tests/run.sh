@@ -2,11 +2,11 @@
 # Run from a checkout against a dedicated NixOS test machine.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-host=${1:?usage: tests/run.sh root@host [quick|full|faults|crashes]}
+host=${1:?usage: tests/run.sh root@host [quick|full|faults|crashes|pmem]}
 mode=${2:-quick}
 case $mode in
   quick) pkg=$(./build --dev);;
-  full|faults|crashes) pkg=$(./build .#fault-injection);;
+  full|faults|crashes|pmem) pkg=$(./build .#fault-injection);;
   *) exit 2;;
 esac
 paths=("$pkg")
@@ -80,6 +80,8 @@ if [[ $4 == full ]]; then
 fi
 if [[ $4 == crashes ]]; then
   export PASIV_CRASHES_ONLY=1
+elif [[ $4 == pmem ]]; then
+  export PASIV_PMEM_ONLY=1
 fi
 sleep 1
 if [[ $3 != - ]]; then "$3/bin/functional"; fi

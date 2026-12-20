@@ -43,7 +43,7 @@ fn fingerprint(v: &Vm, kvm: Option<&str>) -> Result<String> {
         })
         .collect();
     let inputs = (
-        "pasiv-boot-v2",
+        "pasiv-boot-v3",
         env::var("PASIV_GUEST")?,
         binary(v)?.canonicalize()?,
         fs::read_to_string("/proc/version")?,
@@ -167,7 +167,7 @@ fn generate(v: &mut Vm, kvm: Option<&str>, dir: &Path) -> Result<()> {
     save_memory(v)?;
     // Close all staging writers before publishing shared, root-owned files.
     release_units(v)?;
-    finish_snapshot(v, dir)
+    finish_snapshot(v, dir, *b"-E")
 }
 
 pub(super) fn resume(v: &Vm) -> Result<()> {

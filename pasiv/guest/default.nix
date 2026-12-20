@@ -44,7 +44,7 @@ in pkgs.runCommand "pasiv-guest" {
   set -o pipefail
   # Only the block driver, late-load test driver and nested KVM are deferred.
   echo af_packet virtio_pci virtio_mmio virtio_net virtio_balloon \
-      virtio_mem virtio_rng vmw_vsock_virtio_transport ext4 xfs crc32c btrfs overlay tun veth \
+      virtio_mem cbc virtio_pmem virtio_rng vmw_vsock_virtio_transport ext4 xfs crc32c btrfs overlay tun veth \
       bridge wireguard nf_tables ${pkgs.lib.optionalString (!arm) "vmgenid"} > boot-modules
   for mod in $(cat boot-modules) virtio_blk dummy ${pkgs.lib.optionalString (!arm) "kvm-intel kvm-amd"}; do
     modprobe -d ${kernel.modules} -S "$release" --show-depends "$mod"

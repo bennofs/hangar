@@ -35,6 +35,13 @@ Pods support a "frozen" attribute, which means that they cannot be started, but 
 Persistent modes are container, systemd, UEFI and Windows. A temporary start can boot the main VM into the tools initrd or the installed filesystem with the image command suppressed. Use exec for custom commands. Main exec workloads survive disconnection and support attach.
 Each VM selects none, disk or full checkpoint capture. Restore resumes full checkpoints, cold boots disk checkpoints from saved storage and boots other members from current storage.
 
+A VM with full capture may opt in to pod-wide guest requests through the
+live `guest_checkpoint` boolean (default false). See the
+[raw memory protocol](docs/pmem-probe.md#pasiv-guest-checkpoint-abi).
+Guest requests omit guest sync and memory compaction and acknowledge
+capture before checkpoint publication. The device remains attached when
+permission is off so the host can enable or revoke it while running.
+
 On x86-64, set `"nested": true` in the VM spec to expose hardware virtualization.
 It defaults to false. Both backends require nested KVM enabled on the host for
 opt-in VMs. Firecracker masks VMX and SVM by default, and Cloud Hypervisor

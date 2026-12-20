@@ -1,6 +1,7 @@
 //! Operations on a single locked VM. All host paths are derived from broker IDs.
 use super::*;
 pub mod memory;
+pub mod pmem;
 mod sparse;
 mod template;
 mod tpm;
@@ -170,7 +171,10 @@ fn vmm_request(v: &Vm, method: &str, path: &str, data: Value) -> Result<Value> {
     let mut r = BufReader::new(s);
     let mut line = String::new();
     let status_len = read_header_line(&mut r, &mut line, 16 << 10).context("reading VMM status")?;
-    ensure!(status_len > 0, "VMM closed the API socket before responding");
+    ensure!(
+        status_len > 0,
+        "VMM closed the API socket before responding"
+    );
     let code: u16 = line
         .split_whitespace()
         .nth(1)
@@ -376,6 +380,7 @@ fn release_units(v: &Vm) -> Result<()> {
         v.unit(),
         format!("pasiv-dhcp-{}.service", v.id),
         tpm::unit(v),
+        pmem::unit(v),
     ])
 }
 
@@ -449,6 +454,7 @@ pub(super) fn release_transient_units(units: &[String]) -> Result<()> {
 
 pub fn stop(v: &Vm) -> Result<()> {
     release_units(v)?;
+    pmem::cleanup(v)?;
     fault_point!("runtime.units.released");
     network::remove(v)?;
     for name in ["jail", "tpm-jail"] {
@@ -518,6 +524,10 @@ fn launch(v: &mut Vm, state: Option<&Path>, building: bool) -> Result<PathBuf> {
             v.dir().display()
         ));
     }
+    pmem::start(v, state)?;
+    property(&format!("BindsTo={}", pmem::unit(v)));
+    property(&format!("After={}", pmem::unit(v)));
+    property(&format!("BindPaths={}/pmem/gate:/pmem", v.dir().display()));
     property(&format!("RootDirectory={}", jail.display()));
     property(&format!("NetworkNamespacePath=/run/netns/{}", v.iface()));
     for p in fs::read_to_string(env::var("PASIV_CLOSURE")?)?.lines() {
@@ -771,6 +781,7 @@ fn configure(v: &Vm, kvm: Option<&str>) -> Result<()> {
                 json!({"iface_id":name,"host_dev_name":format!("tap{i}"),"guest_mac":v.mac(i)}),
             )?;
         }
+        put("/pmem/gate", json!({"id":"gate","path_on_host":"/pmem"}))?;
         put("/vsock", json!({"guest_cid":3,"uds_path":"/io/vsock"}))?;
         put(
             "/balloon",
@@ -781,6 +792,7 @@ fn configure(v: &Vm, kvm: Option<&str>) -> Result<()> {
         let mut config = json!({
             "cpus":{"boot_vcpus":v.live.cpus,"max_vcpus":v.live.cpus,"nested":machine.nested},
             "memory":{"size":base<<20},
+            "pmem":[{"file":"/pmem"}],
             "disks":[{"path":"/disk0","image_type":"Raw"}],
             "serial":{"mode":"Tty"}, "console":{"mode":"Off"},
             "net":(0..machine.interfaces).map(|i|json!({"tap":format!("tap{i}"),"mac":v.mac(i)})).collect::<Vec<_>>()
@@ -878,13 +890,17 @@ fn save_memory(v: &Vm) -> Result<()> {
 }
 
 // The VMM has finished writing. Guests can resume before this step.
-pub fn finish_snapshot(v: &Vm, dest: &Path) -> Result<()> {
+pub fn finish_snapshot(v: &Vm, dest: &Path, gate: [u8; 2]) -> Result<()> {
     let save = v.dir().join("jail/save");
     let state = dest.join("state");
     if state.exists() {
         fs::remove_dir_all(&state)?;
     }
     fs::create_dir(&state)?;
+    let mut marker = File::create_new(state.join("pmem"))?;
+    marker.write_all(&gate)?;
+    marker.set_permissions(fs::Permissions::from_mode(0o444))?;
+    marker.sync_all()?;
     let ram = ram_file(v.machine.backend);
     for entry in fs::read_dir(&save)? {
         let entry = entry?;

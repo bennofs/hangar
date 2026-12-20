@@ -17,6 +17,7 @@ tests/run.sh root@pasiv
 tests/run.sh root@pasiv full
 tests/run.sh root@pasiv faults
 tests/run.sh root@pasiv crashes
+tests/run.sh root@pasiv pmem
 ```
 
 The quick suite (`tests/run.sh <host> quick`) runs directly against `/var/lib/pasiv` and exercises namespace isolation, watches, initrd disk preparation, container
@@ -38,6 +39,8 @@ deployment or optional cases, run `"$(./build .#functional)/bin/functional"`
 as root on that host.
 
 The full suite also runs the separate [fault tests](../tests/faults.nim).
+Use `pmem` for the guest request protocol on both VMMs and supervisor
+error and crash recovery on Firecracker. The host needs KVM and FUSE.
 Use `faults` for injected errors and crashes or `crashes` for crashes alone.
 The runner gives fault tests a temporary data directory on the test host
 under `/var/lib`. The fault-injection daemon consumes one matching entry

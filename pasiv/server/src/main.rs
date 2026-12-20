@@ -157,6 +157,7 @@ struct Machine {
     #[serde(deserialize_with = "persistent_mode")]
     mode: BootMode,
     checkpoint: Checkpoint,
+    guest_checkpoint: bool,
     tty: bool,
     uplink: bool,
     #[serde(default = "default_interfaces")]
@@ -322,6 +323,10 @@ impl Pod {
         );
         for v in &self.vms {
             let m = &v.machine;
+            ensure!(
+                !m.guest_checkpoint || m.checkpoint == Checkpoint::Full,
+                "guest_checkpoint requires full checkpoints"
+            );
             if m.balloon_mib != 0 {
                 runtime::memory::validate_balloon(m.balloon_mib, supervisor::host_capacity()?.1)?;
             }
@@ -655,9 +660,8 @@ fn dispatch(s: &UnixStream) -> Result<()> {
     let mut input = BufReader::new(s.try_clone()?);
     let r: Request = recv(&mut input)?;
     validate_request(&r)?;
-    if let Operation::Supervisor(
-        op @ (SupervisorOp::Export { .. } | SupervisorOp::Serial { .. }),
-    ) = r.op
+    if let Operation::Supervisor(op @ (SupervisorOp::Export { .. } | SupervisorOp::Serial { .. })) =
+        r.op
     {
         let mut sent = false;
         let result = (|| -> Result<()> {
@@ -797,6 +801,7 @@ fn main() -> Result<()> {
     let mut args = env::args().skip(1);
     let first = args.next();
     match first.as_deref() {
+        Some("pmem") => return runtime::pmem::serve(&args.next().context("pmem state")?),
         Some("router") => {
             return network::advertisements::serve(serde_json::from_str(
                 &args.next().context("lease")?,
@@ -862,6 +867,7 @@ mod tests {
         assert_eq!(spec.pod.as_deref(), Some("p"));
         assert!(spec.machine.tty);
         assert!(!spec.machine.nested);
+        assert!(!spec.machine.guest_checkpoint);
         assert_eq!(spec.machine.balloon_mib, 0);
         let nested: VmSpec = serde_json::from_value(json!({"nested":true})).unwrap();
         assert!(nested.machine.nested);

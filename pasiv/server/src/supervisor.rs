@@ -1,5 +1,6 @@
 //! One serialized command loop per pod, independent of the API listener.
 use super::*;
+use runtime::pmem;
 use std::os::unix::fs::OpenOptionsExt;
 
 #[derive(Serialize)]
@@ -328,18 +329,13 @@ impl Pod {
         self.prune_checkpoints();
         Ok(())
     }
-    fn capture(&mut self, copy_to: Option<String>) -> Result<Value> {
+    fn capture(&mut self, copy_to: Option<String>, guest: Option<usize>) -> Result<Value> {
         if self.state != "running" {
             ensure!(self.state == "stopped", "not running");
             let ns = copy_to.context("not running")?;
             return create_pod(&mut db()?, &ns, NewPod::Copy(self));
         }
-        for v in &self.vms {
-            runtime::verify(v)?;
-            if !v.mode().firmware() {
-                runtime::guest(v, Guest::Sync)?;
-            }
-        }
+        let mut pending = guest;
         ensure!(
             copy_to.is_some()
                 || self
@@ -349,7 +345,16 @@ impl Pod {
             "no VM permits checkpoints"
         );
         let result = (|| -> Result<Value> {
-            if copy_to.is_none() {
+            for v in &self.vms {
+                runtime::verify(v)?;
+                if guest.is_none() && !v.mode().firmware() {
+                    runtime::guest(v, Guest::Sync)?;
+                }
+            }
+            if guest.is_some() {
+                fault_point!("pmem.request");
+            }
+            if guest.is_none() && copy_to.is_none() {
                 runtime::memory::compact(
                     self.vms
                         .iter()
@@ -363,6 +368,7 @@ impl Pod {
             if let Some(ns) = copy_to {
                 return create_pod(&mut db()?, &ns, NewPod::Copy(self));
             }
+            let mut gates = Vec::new();
             for v in &self.vms {
                 if v.machine.checkpoint == Checkpoint::None {
                     continue;
@@ -370,19 +376,27 @@ impl Pod {
                 let dir = v.next_slot().dir(v);
                 fs::create_dir(&dir)?;
                 if v.machine.checkpoint == Checkpoint::Full {
+                    gates.push((v.index, pmem::snapshot(v, guest == Some(v.index))?));
                     runtime::snapshot(v, &dir)?;
                 } else {
                     runtime::clone_storage(&v.dir(), &dir)?;
                     fs::create_dir(dir.join("state"))?;
                 }
             }
+            // Acknowledge capture before resuming. Publication and RAM
+            // sparsification can still fail after the guest sees success.
+            if let Some(i) = guest {
+                fault_point!("pmem.captured");
+                pmem::complete(&self.vms[i], true)?;
+                pending = None;
+                fault_point!("pmem.completed");
+            }
             for v in &self.vms {
                 runtime::ensure_running(v)?;
             }
-            for v in &self.vms {
-                if v.machine.checkpoint == Checkpoint::Full {
-                    runtime::finish_snapshot(v, &v.next_slot().dir(v))?;
-                }
+            for (i, gate) in gates {
+                let v = &self.vms[i];
+                runtime::finish_snapshot(v, &v.next_slot().dir(v), gate)?;
             }
             self.publish_checkpoint(true)?;
             Ok(self.resource())
@@ -391,7 +405,8 @@ impl Pod {
             return result;
         }
         self.prune_checkpoints();
-        let mut failure = None;
+        // A broken helper must not strand the other members paused.
+        let mut failure = pending.and_then(|i| pmem::complete(&self.vms[i], false).err());
         for v in &self.vms {
             if let Err(e) = runtime::ensure_running(v) {
                 failure = Some(e);
@@ -541,6 +556,7 @@ impl Pod {
             let vm = &mut next.vms[i];
             let mut original = self.vms[i].machine.clone();
             original.checkpoint = vm.machine.checkpoint;
+            original.guest_checkpoint = vm.machine.guest_checkpoint;
             let uplink = self.state == "running" && original.uplink != vm.machine.uplink;
             let balloon = self.state == "running" && original.balloon_mib != vm.machine.balloon_mib;
             if original.balloon_mib != vm.machine.balloon_mib {
@@ -731,9 +747,12 @@ impl Pod {
             Hash { .. } => return Ok(json!({"hash":export::pod_hash(self)?})),
             Replace { from, if_hash, .. } => return self.replace(&from, &if_hash),
             Copy { to_namespace, .. } => {
-                return self.capture(Some(to_namespace.unwrap_or_else(|| self.namespace.clone())));
+                return self.capture(
+                    Some(to_namespace.unwrap_or_else(|| self.namespace.clone())),
+                    None,
+                );
             }
-            Checkpoint { .. } => return self.capture(None),
+            Checkpoint { .. } => return self.capture(None, None),
             Discard { .. } => self.publish_checkpoint(false)?,
         }
         Ok(self.resource())
@@ -750,6 +769,11 @@ impl Pod {
                         continue;
                     }
                     serial(v)?;
+                    // A lost supervisor cannot certify an in-flight capture.
+                    // Completed rounds survive independently in the helper.
+                    if pmem::pending(v)? {
+                        pmem::complete(v, false)?;
+                    }
                     runtime::recover(v)?;
                     if v.live.exit.is_some() && v.index != 0 {
                         v.live.retry = Some(Instant::now());
@@ -797,6 +821,25 @@ impl Pod {
         live.retry = Some(Instant::now() + Duration::from_millis(250 << live.failures.min(7)));
         live.failures = live.failures.saturating_add(1);
     }
+    fn guest_requests(&mut self) -> Result<()> {
+        // Bound guest work to one capture per command-loop iteration. Check
+        // live policy here, serialized with updates, never in the guest.
+        for v in &self.vms {
+            if !v.live.running || v.live.retry.is_some() || !pmem::pending(v)? {
+                continue;
+            }
+            if self.graceful || !v.machine.guest_checkpoint {
+                pmem::complete(v, false)?;
+                continue;
+            }
+            let i = v.index;
+            if let Err(e) = self.capture(None, Some(i)) {
+                eprintln!("guest checkpoint: {e:#}");
+            }
+            break;
+        }
+        Ok(())
+    }
     fn tick(&mut self) -> Result<()> {
         if self.graceful {
             for i in 0..self.vms.len() {
@@ -818,7 +861,7 @@ impl Pod {
                 self.graceful = false;
                 self.state("stopped")?;
             }
-            return Ok(());
+            return self.guest_requests();
         }
         if self.state != "running" {
             return Ok(());
@@ -879,7 +922,7 @@ impl Pod {
                 }
             }
         }
-        Ok(())
+        self.guest_requests()
     }
 }
 pub fn serve(id: &str) -> Result<()> {

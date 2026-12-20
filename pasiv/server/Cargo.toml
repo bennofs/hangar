@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 anyhow.workspace = true
+fuser = { version = "0.22", default-features = false }
 libc.workspace = true
 serde.workspace = true
 serde_bytes.workspace = true
@@ -14,7 +15,7 @@ zstd = "0.13"
 pasiv-guest = { path = "../guest" }
 hex = "0.4"
 socket2.workspace = true
-rustix = { workspace = true, features = ["event", "fs", "net", "process", "thread"] }
+rustix = { workspace = true, features = ["event", "fs", "mount", "net", "process", "thread"] }
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 blake3 = "1"
 
