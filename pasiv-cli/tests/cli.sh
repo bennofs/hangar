@@ -34,6 +34,8 @@ pasiv ls --json | jq -e --arg id "$id" --arg name "$vm" \
 # Discover all accessible namespaces and show each pod's full namespace.
 pasiv ls --all --json | jq -e --arg id "$id" \
   'any(.[]; .id == $id and (.namespace | length > 0))' >/dev/null
+# Blank VMs reserve ten interfaces, including interface 0 for the uplink.
+pasiv inspect "$vm" | jq -e '.vms[0].spec.interfaces == 10' >/dev/null
 main=$(pasiv inspect "$vm" | jq -er '.vms[0].vm')
 test "$(pasiv inspect "$vm/main" | jq -er .vm)" = "$main"
 pasiv metrics "$vm" | jq -e '.capacity_bytes > 0' >/dev/null

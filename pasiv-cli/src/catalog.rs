@@ -450,7 +450,7 @@ impl<'a> Catalog<'a> {
             || {
                 json!({
                     "mode":"container","backend":"firecracker","nested":false,"checkpoint":"full","tty":false,
-                    "interfaces":5,"uplink":false
+                    "interfaces":10,"uplink":false
                 })
             },
             |p| p["vms"][0]["spec"].clone(),
