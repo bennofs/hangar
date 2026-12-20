@@ -1,0 +1,374 @@
+package main
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"crypto/sha512"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"github.com/fxamacker/cbor/v2"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func rejected(t *testing.T, fn func()) {
+	t.Helper()
+	defer func() {
+		if recover() == nil {
+			t.Fatal("unexpected success")
+		}
+	}()
+	fn()
+}
+func fixture(t *testing.T) *Store {
+	t.Helper()
+	dir := t.TempDir()
+	volume := dir + "/pmem"
+	f := must(os.Create(volume))
+	check(f.Truncate(512 << 20))
+	check(f.Close())
+	s := openStore(Config{State: dir, Volume: volume})
+	t.Cleanup(func() { s.f.Close() })
+	return s
+}
+func result(t *testing.T, s *Store, files ...string) Extent {
+	t.Helper()
+	f := must(os.CreateTemp(t.TempDir(), "pack"))
+	defer f.Close()
+	size := pack(f, files)
+	pos := s.reserve(size)
+	must(io.CopyN(io.NewOffsetWriter(s.f, pos), io.NewSectionReader(f, 0, size), size))
+	return Extent{pos, size}
+}
+func TestNativeImage(t *testing.T) {
+	s := fixture(t)
+	dir := t.TempDir()
+	check(os.Mkdir(dir+"/bin", 0755))
+	check(os.Symlink("bin/program", dir+"/link"))
+	for i := 0; i < 320; i++ {
+		check(os.WriteFile(fmt.Sprintf("%s/file%d", dir, i), nil, 0644))
+	}
+	data := bytes.Repeat([]byte("abcd"), 8191)
+	ref := strings.Repeat("a", 32)
+	data = append(data, []byte(ref)...)
+	check(os.WriteFile(dir+"/bin/program", data, 0755))
+	ext := result(t, s, dir)
+	n := unpack(s.f, ext.Offset, ext.Length, 1)[0]
+	obj := inspect(s.f, n, map[string]string{ref: "dependency"})
+	if len(obj.Refs) != 1 {
+		t.Fatal("lost reference across buffer boundary")
+	}
+	if _, err := exec.LookPath("nix-store"); err == nil {
+		dump := must(exec.Command("nix-store", "--dump", dir).Output())
+		if obj.Hash != fmt.Sprintf("%x", sha256.Sum256(dump)) || int64(len(dump)) != obj.Size {
+			t.Fatal("NAR differs from Nix")
+		}
+	}
+	obj.Refs = nil
+	name := strings.Repeat("0", 32) + "-fixture"
+	s.publish(map[string]*Object{prefix + name: obj})
+	empty := t.TempDir()
+	s.publish(map[string]*Object{prefix + strings.Repeat("1", 32) + "-new": s.local(empty)})
+	if len(s.view(1).Layers) != 1 || !s.view(0).Reset || len(s.view(2).Layers) != 0 {
+		t.Fatal("wrong incremental view")
+	}
+	if _, err := exec.LookPath("fsck.erofs"); err != nil {
+		t.Skip("fsck.erofs unavailable")
+	}
+	l := s.Merged
+	img := s.State + "/test.img"
+	f := must(os.Create(img))
+	put(f, 0, readAt(s.f, l.Meta.Offset, l.Meta.Length))
+	put(f, l.Meta.Length, readAt(s.f, 0, l.Data))
+	check(f.Close())
+	dst := s.State + "/extract"
+	run(nil, "fsck.erofs", "--extract="+dst, img)
+	defer func() {
+		check(filepath.WalkDir(dst, func(path string, d os.DirEntry, err error) error {
+			if err == nil && d.IsDir() {
+				return os.Chmod(path, 0755)
+			}
+			return err
+		}))
+	}()
+	if !bytes.Equal(must(os.ReadFile(dst+"/"+name+"/link")), data) {
+		t.Fatal("wrong file bytes")
+	}
+	if len(must(os.ReadDir(dst+"/"+name))) != 322 {
+		t.Fatal("truncated multi-block directory")
+	}
+}
+func TestRejectMalformed(t *testing.T) {
+	s := fixture(t)
+	for _, n := range []*Node{
+		nil, {Kind: 'f', Name: []byte("path")}, {Kind: 'f', Offset: block, Size: 1 << 60}, {Kind: 'f', Offset: -1},
+		{Kind: 's', Target: []byte{'a', 0}}, {Kind: 'd', Children: []*Node{nil}},
+		{Kind: 'd', Children: []*Node{{Kind: 'd', Name: []byte("..")}}},
+		{Kind: 'd', Children: []*Node{{Kind: 'd', Name: []byte("a/b")}}},
+		{Kind: 'd', Children: []*Node{{Kind: 'd', Name: []byte("a")}, {Kind: 'd', Name: []byte("a")}}},
+	} {
+		meta := must(cbor.Marshal([]*Node{n}))
+		h := make([]byte, 24)
+		copy(h, magic)
+		le.PutUint64(h[8:], block)
+		le.PutUint64(h[16:], uint64(len(meta)))
+		put(s.f, 0, h)
+		put(s.f, block, meta)
+		rejected(t, func() { unpack(s.f, 0, 2*block, 1) })
+	}
+	p := s.State + "/file"
+	check(os.WriteFile(p, []byte("x"), 0644))
+	extent := result(t, s, p)
+	put(s.f, extent.Offset+block+1, []byte{1})
+	rejected(t, func() { unpack(s.f, extent.Offset, extent.Length, 1) })
+}
+func TestNixGraph(t *testing.T) {
+	if os.Getenv("PN_ADAPTER") == "" {
+		t.Skip("requires native adapter")
+	}
+	if _, err := exec.LookPath("nix-instantiate"); err != nil {
+		t.Skip("Nix unavailable")
+	}
+	s := fixture(t)
+	s.adapter = os.Getenv("PN_ADAPTER")
+	t.Setenv("NIX_CONFIG", "experimental-features = nix-command\nsubstituters =\n")
+	t.Setenv("NIX_STATE_DIR", s.State+"/state")
+	t.Setenv("HOME", s.State)
+	root := s.State + "/client"
+	expr := `let make = name: input: derivation {inherit name input; system = "x86_64-linux"; builder = "/bin/false"; preferLocalBuild = true;}; in make "second" (make "first" (builtins.toFile "src" "abc"))`
+	drv := run(nil, "nix-instantiate", "--store", root, "-E", expr)
+	all := strings.Fields(run(nil, "nix-store", "--store", root, "-qR", drv))
+	if len(all) != 3 {
+		t.Fatal(all)
+	}
+	var input bytes.Buffer
+	enc := json.NewEncoder(&input)
+	check(enc.Encode(Request{Op: "sync", Paths: all}))
+	for _, p := range all {
+		if strings.HasSuffix(p, ".drv") {
+			check(enc.Encode(Upload{Drv: show(root, p)[filepath.Base(p)]}))
+			continue
+		}
+		f := must(os.Create(s.State + "/source"))
+		length := pack(f, []string{root + p})
+		check(enc.Encode(Upload{Length: length, Text: true}))
+		must(io.Copy(&input, f))
+		check(f.Close())
+	}
+	s.serve(&input, io.Discard)
+	if len(s.Objects) != 3 {
+		t.Fatal("missing inputs")
+	}
+	check(os.WriteFile(s.State+"/result", []byte("ok"), 0644))
+	var count atomic.Int32
+	var wg sync.WaitGroup
+	for i := 0; i < 3; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			other := openStore(s.Config)
+			defer other.f.Close()
+			other.build(drv, func(j Job) Extent {
+				count.Add(1)
+				if !j.View.Reset || len(j.Outputs) != 1 {
+					panic("bad assignment")
+				}
+				return result(t, other, s.State+"/result")
+			})
+		}()
+	}
+	wg.Wait()
+	s.refresh()
+	if count.Load() != 2 || len(s.Objects) != 5 {
+		t.Fatal(count.Load(), len(s.Objects))
+	}
+	if s.Generation != 3 {
+		t.Fatal("incorrect generation")
+	}
+	// Check that Nix can consume registrations and resolve outputs in a fresh store.
+	target := s.State + "/worker"
+	check(os.MkdirAll(target+prefix, 0755))
+	for _, p := range all {
+		check(os.Link(root+p, target+p))
+	}
+	register(target, registration(s.Objects))
+	if run(nil, "nix-store", "--store", target, "-q", "--outputs", drv) != s.Objects[drv].Plan.Outputs["out"].Path {
+		t.Fatal("bad output")
+	}
+}
+
+func TestRejectFalseClaims(t *testing.T) {
+	s := fixture(t)
+	file := s.State + "/input"
+	check(os.WriteFile(file, []byte("input"), 0644))
+	packFile := must(os.Create(s.State + "/pack"))
+	defer packFile.Close()
+	size := pack(packFile, []string{file})
+	p := prefix + strings.Repeat("0", 32) + "-not-my-output"
+	rejected(t, func() { s.addSource(p, Upload{Text: true, Length: size}, packFile) })
+	tree := unpack(packFile, 0, size, 1)[0]
+	obj := inspect(packFile, tree, nil)
+	rejected(t, func() {
+		checkFixed(packFile, obj, Output{Method: "flat", Hash: "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="})
+	})
+	plan := &Plan{Env: map[string]string{"allowedReferences": ""}}
+	obj.Refs = []string{p}
+	rejected(t, func() { s.validateChecks(plan, "out", obj) })
+	if s.latest(0).Generation != 0 {
+		t.Fatal("published rejected result")
+	}
+}
+
+func TestTornManifest(t *testing.T) {
+	s := fixture(t)
+	for _, letter := range []string{"a", "b"} {
+		name := prefix + strings.Repeat(letter, 32) + "-path"
+		s.publish(map[string]*Object{name: s.local(t.TempDir())})
+	}
+	if s.latest(1).Generation != 2 {
+		t.Fatal("missing publication")
+	}
+	put(s.f, 0, bytes.Repeat([]byte{0xff}, 64))
+	check(s.f.Sync())
+	if s.latest(0).Generation != 1 {
+		t.Fatal("failed to fall back to previous slot")
+	}
+}
+
+func TestFreezeUpperShadowsLocal(t *testing.T) {
+	upper, local := t.TempDir(), t.TempDir()
+	name := strings.Repeat("a", 32) + "-flake-registry.json"
+	check(os.WriteFile(upper+"/"+name, []byte("upper"), 0444))
+	check(os.WriteFile(local+"/"+name, []byte("old"), 0444))
+	frozen := freeze(Mounted{Upper: upper, Local: []string{local}}, t.TempDir()+"/frozen", map[string]bool{})
+	if len(frozen) != 1 || string(must(os.ReadFile(frozen[0]+"/"+name))) != "upper" {
+		t.Fatal("wrong overlay priority")
+	}
+}
+
+func TestLiveOutputWait(t *testing.T) {
+	for _, op := range []string{"build", "substitute"} {
+		t.Run(op, func(t *testing.T) {
+			s := fixture(t)
+			out := prefix + strings.Repeat("a", 32) + "-libreoffice"
+			drv := prefix + strings.Repeat("b", 32) + "-libreoffice.drv"
+			plan := &Plan{Outputs: map[string]Output{"out": {Path: out}}}
+			input := s.local(t.TempDir())
+			input.Plan = plan
+			s.publish(map[string]*Object{drv: input})
+			waiter := openStore(s.Config)
+			defer waiter.f.Close()
+			r, w, err := os.Pipe()
+			check(err)
+			defer r.Close()
+			defer w.Close()
+			check(r.SetReadDeadline(time.Now().Add(5 * time.Second)))
+			waiter.events = w
+			unlock := s.lockOutput(out)
+			defer unlock()
+			done := make(chan bool, 1)
+			go func() {
+				if op == "substitute" {
+					done <- waiter.substitute("", []string{out})
+					return
+				}
+				done <- len(waiter.build(drv, func(Job) Extent { panic("duplicate builder") })) == 1
+			}()
+			var event frame
+			check(json.NewDecoder(r).Decode(&event))
+			if !strings.Contains(event.Status, "waiting for another build") || !strings.Contains(event.Status, out) {
+				t.Fatal(event)
+			}
+			s.publish(map[string]*Object{out: {Tree: &Node{Kind: 'd'}}})
+			unlock()
+			select {
+			case ok := <-done:
+				if !ok {
+					t.Fatal("did not reuse winner")
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("waiter did not resume")
+			}
+		})
+	}
+}
+
+func TestChannelInputAndFixedOutputs(t *testing.T) {
+	if _, err := exec.LookPath("nix-store"); err != nil {
+		t.Skip("requires Nix")
+	}
+	s := fixture(t)
+	data := []byte("channel archive")
+	src := s.State + "/nixexprs.tar.xz"
+	check(os.WriteFile(src, data, 0444))
+	digest := sha256.Sum256(data)
+	p := run(nil, "nix-store", "--store", s.State+"/oracle", "--print-fixed-path", "sha256", fmt.Sprintf("%x", digest), filepath.Base(src))
+	f := must(os.CreateTemp(s.State, "pack-"))
+	defer f.Close()
+	u := Upload{Flat: true, Length: pack(f, []string{src})}
+	upload := func(path string, u Upload) *Object { return s.addSource(path, u, io.NewSectionReader(f, 0, u.Length)) }
+	obj := upload(p, u)
+	if obj.Source != "flat" {
+		t.Fatal("lost flat method")
+	}
+	rejected(t, func() { upload(p+"-wrong", u) })
+	rejected(t, func() { bad := u; bad.Refs = []string{p}; upload(p, bad) })
+	rejected(t, func() { bad := u; bad.Text = true; upload(p, bad) })
+	for _, method := range []string{"flat", "nar"} {
+		input := data
+		if method == "nar" {
+			input = must(exec.Command("nix-store", "--dump", src).Output())
+		}
+		hash := sha512.Sum512(input)
+		o := Output{Method: method, Hash: "sha512-" + base64.StdEncoding.EncodeToString(hash[:])}
+		checkFixed(s.f, obj, o)
+		hash[0] ^= 1
+		o.Hash = "sha512-" + base64.StdEncoding.EncodeToString(hash[:])
+		rejected(t, func() { checkFixed(s.f, obj, o) })
+	}
+}
+
+func TestDeepChannelCatalog(t *testing.T) {
+	s := fixture(t)
+	s.Clients = []string{"client"}
+	path := prefix + strings.Repeat("a", 32) + "-channel"
+	tree := &Node{Kind: 'f', Offset: s.reserve(block), Size: 1}
+	for range 128 {
+		tree.Name = []byte("child")
+		tree = &Node{Kind: 'd', Children: []*Node{tree}}
+	}
+	s.publish(map[string]*Object{path: {Tree: tree}})
+	s.refresh()
+	if s.Objects[path] == nil || len(index(s.f, s.Merged).blocks()) != 1 {
+		t.Fatal("lost channel tree")
+	}
+}
+
+func TestChannelManifest(t *testing.T) {
+	if _, err := exec.LookPath("nix-store"); err != nil {
+		t.Skip("requires Nix")
+	}
+	s := fixture(t)
+	ref := prefix + strings.Repeat("b", 32) + "-nixpkgs"
+	// A published builder output is absent from the private validation DB.
+	s.Objects[ref] = s.local(t.TempDir())
+	src := s.State + "/env-manifest.nix"
+	check(os.WriteFile(src, []byte(ref), 0444))
+	digest := sha256.Sum256([]byte(ref))
+	path := sourcePath("text", filepath.Base(src), digest[:], []string{ref})
+	f := must(os.CreateTemp(s.State, "pack-"))
+	defer f.Close()
+	u := Upload{Text: true, Refs: []string{ref}, Length: pack(f, []string{src})}
+	s.addSource(path, u, io.NewSectionReader(f, 0, u.Length))
+	if run(nil, "nix-store", "--store", s.State+"/nix", "-q", "--references", path) != ref {
+		t.Fatal("missing channel reference")
+	}
+}

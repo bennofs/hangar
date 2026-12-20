@@ -1,0 +1,251 @@
+package main
+
+import (
+	"bufio"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+type Info struct {
+	CA         string
+	References []string
+}
+
+func (c Config) rpc(req Request, inputs map[string]Info) Response {
+	cmd := command(c.Coordinator)
+	in := must(cmd.StdinPipe())
+	out := bufio.NewReader(must(cmd.StdoutPipe()))
+	check(cmd.Start())
+	defer func() {
+		if cmd.ProcessState == nil {
+			in.Close()
+			cmd.Process.Kill()
+			cmd.Wait()
+		}
+	}()
+	enc := json.NewEncoder(in)
+	check(enc.Encode(req))
+	if req.Op == "sync" {
+		response := receive(out, printStatus)
+		missing := response.Missing
+		var drvs map[string]json.RawMessage
+		for i, p := range missing {
+			if len(missing) > 10 && (i%25 == 0 || i+1 == len(missing)) {
+				printStatus(fmt.Sprintf("Pasiv: uploading input %d of %d (%s)", i+1, len(missing), filepath.Base(p)))
+			}
+			info, ok := inputs[p]
+			require(ok, "unexpected source request")
+			u := Upload{Refs: info.References}
+			if strings.HasSuffix(p, ".drv") {
+				// Amortize Nix startup without retaining the whole graph.
+				if drvs[filepath.Base(p)] == nil {
+					var batch []string
+					for _, dep := range missing[i:min(i+128, len(missing))] {
+						_, ok := inputs[dep]
+						require(ok, "unexpected derivation request")
+						if strings.HasSuffix(dep, ".drv") {
+							batch = append(batch, dep)
+						}
+					}
+					drvs = show("local", batch...)
+				}
+				u.Drv = drvs[filepath.Base(p)]
+				require(u.Drv != nil, "missing derivation")
+				check(enc.Encode(u))
+				continue
+			}
+			// --load-db omits CA strings. For retained inputs recover the
+			// original method, which the coordinator verifies again on upload.
+			kind := response.Sources[p]
+			u.Text = kind == "text" || strings.HasPrefix(info.CA, "text:sha256:")
+			u.Flat = kind == "flat" || strings.HasPrefix(info.CA, "fixed:sha256:")
+			require(u.Text || u.Flat || kind == "source" || strings.HasPrefix(info.CA, "fixed:r:sha256:"), "unsupported input or client build output: "+p)
+			func() {
+				f := must(os.CreateTemp("", "source-"))
+				defer os.Remove(f.Name())
+				defer f.Close()
+				u.Length = pack(f, []string{p})
+				check(enc.Encode(u))
+				must(io.CopyN(in, io.NewSectionReader(f, 0, u.Length), u.Length))
+			}()
+		}
+	}
+	check(in.Close())
+	reply := receive(out, printStatus).Result
+	require(reply != nil, "invalid coordinator response")
+	check(cmd.Wait())
+	return *reply
+}
+
+func (c Config) push(roots []string) {
+	// Query Nix once for the closure. Send children before parents, including
+	// text references. Unknown, non-content-addressed inputs cannot be uploaded.
+	var paths map[string]Info
+	args := []string{"nix", "path-info", "--store", "local", "--json", "--json-format", "1", "--recursive"}
+	check(json.Unmarshal([]byte(run(nil, append(args, roots...)...)), &paths))
+	seen := map[string]bool{}
+	var order []string
+	var visit func(string)
+	visit = func(p string) {
+		if seen[p] {
+			return
+		}
+		seen[p] = true
+		info, ok := paths[p]
+		require(ok, "missing local input")
+		for _, dep := range info.References {
+			visit(dep)
+		}
+		order = append(order, p)
+	}
+	for _, p := range roots {
+		visit(p)
+	}
+	c.rpc(Request{Op: "sync", Paths: order}, paths)
+	for _, p := range order {
+		dequeue(c.State, filepath.Base(p))
+	}
+}
+func dequeue(state, name string) {
+	err := os.Remove(state + "/queue/" + name)
+	if !os.IsNotExist(err) {
+		check(err)
+	}
+}
+func (c Config) flush(roots []string) {
+	// Serialize queue drains only. A foreground request must not wait for
+	// unrelated evaluations. Inputs are immutable and the coordinator
+	// coalesces overlapping publications after checking their NAR hashes.
+	if roots == nil {
+		defer lock(c.State + "/upload.lock")()
+		for _, e := range must(os.ReadDir(c.State + "/queue")) {
+			if !strings.HasPrefix(e.Name(), ".") {
+				roots = append(roots, prefix+e.Name())
+			}
+		}
+	}
+	if len(roots) == 0 {
+		return
+	}
+	c.push(roots)
+}
+func (c Config) advance() {
+	m := c.mounted()
+	v := c.latest(m.Generation)
+	if v.Generation == m.Generation {
+		v.Round = m.Round
+	}
+	if !v.Reset && len(v.Layers)+len(m.Layers) > 9 {
+		// Compact the mount without replaying the full store database.
+		// If a writer raced the second read, only the full view is safe.
+		merged := c.latest(0)
+		if merged.Generation == v.Generation {
+			c.installWithDB(merged, v.Layers)
+			return
+		}
+		if merged.Generation > v.Generation {
+			v = merged
+		} else {
+			return
+		}
+	}
+	c.install(v)
+}
+
+// A stalled upload must not block publication to this VM.
+func periodically(task func()) {
+	for {
+		func() {
+			defer func() {
+				if err := recover(); err != nil {
+					fmt.Fprintln(os.Stderr, err)
+				}
+			}()
+			task()
+		}()
+		time.Sleep(time.Second)
+	}
+}
+
+func (c Config) refresh() {
+	defer lock(c.State + "/client.lock")()
+	c.advance()
+}
+
+// These commands run only in the client VM. The native adapter calls realise
+// on a miss and waits for registration before it answers the Nix client.
+func (c Config) client(op string, args []string) {
+	check(os.MkdirAll(c.State+"/queue", 0700))
+	if op == "daemon" {
+		c.daemon()
+		return
+	}
+	if !c.mounted().active() {
+		c.refresh()
+	}
+	switch op {
+	case "prune":
+		defer lock(c.State + "/client.lock")()
+		c.advance()
+		m := c.mounted()
+		if len(m.Private) > 0 {
+			c.rotate(View{Generation: m.Generation, Round: m.Round}, nil, true)
+			kept := c.mounted().Private
+			for p := range m.Private {
+				if kept[p] == nil {
+					fmt.Println(p)
+				}
+			}
+		}
+	case "sync":
+		c.flush(nil)
+		c.refresh()
+	case "refresh":
+		require(len(args) == 1, "expected one store path")
+		pathName(args[0])
+		c.refresh()
+	case "realise":
+		require(len(args) >= 1 && strings.HasSuffix(args[0], ".drv"), "expected one derivation")
+		pathName(args[0])
+		since := c.mounted().Generation
+		var r Response
+		// Leave the input closure on the background queue for ordinary
+		// signed substitutions. Fixed outputs still need checkFixed.
+		if len(args) > 1 && len(args) <= 257 {
+			var plan Plan
+			check(json.Unmarshal(show("local", args[0])[filepath.Base(args[0])], &plan))
+			eligible := plan.allowSubstitutes()
+			for _, o := range plan.Outputs {
+				eligible = eligible && o.Hash == "" && o.Path != ""
+			}
+			if eligible {
+				r = c.rpc(Request{Op: "substitute", Paths: args[1:], Since: since}, nil)
+			}
+		}
+		if len(r.Paths) == 0 {
+			printStatus("Pasiv: synchronising " + args[0])
+			c.flush(args[:1])
+			r = c.rpc(Request{Op: "build", Path: args[0], Since: since}, nil)
+		}
+		defer lock(c.State + "/client.lock")()
+		if c.mounted().Generation < r.View.Generation {
+			c.advance()
+			if gen := c.mounted().Generation; gen < r.View.Generation {
+				if gen >= since && len(r.Changes) == r.View.Generation-since {
+					c.installWithDB(r.View, r.Changes[gen-since:])
+				} else {
+					c.install(r.View)
+				}
+			}
+		}
+		for _, p := range r.Paths {
+			pathName(p)
+			must(os.Lstat(p))
+		}
+	}
+}

@@ -1,0 +1,19 @@
+[package]
+name = "pasiv-nix-weir"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_cbor = "0.11"
+weirwall-weir = { path = "../../weirwall/weir" }
+
+# Keep the module small enough for Weirwall's per-module compilation budget.
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = "symbols"

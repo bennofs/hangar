@@ -1,0 +1,298 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"sort"
+	"strings"
+)
+
+type Job struct {
+	Drv     string
+	Outputs []string
+	View    View
+}
+
+func (s *Store) closure(paths []string) map[string]bool {
+	seen := map[string]bool{}
+	for len(paths) > 0 {
+		p := paths[0]
+		paths = paths[1:]
+		if seen[p] {
+			continue
+		}
+		seen[p] = true
+		obj := s.Objects[p]
+		require(obj != nil, "unknown closure member")
+		paths = append(paths, obj.Refs...)
+	}
+	return seen
+}
+
+func (s *Store) validateChecks(plan *Plan, name string, obj *Object) {
+	// Enforce direct and transitive restrictions on the coordinator even if the
+	// builder skipped all of Nix's checks.
+	attrs := map[string]json.RawMessage{}
+	if raw := plan.StructuredAttrs["outputChecks"]; raw != nil {
+		var checks map[string]map[string]json.RawMessage
+		check(json.Unmarshal(raw, &checks))
+		for k, v := range checks[name] {
+			attrs[k] = v
+		}
+	}
+	for _, key := range []string{"allowedReferences", "disallowedReferences", "allowedRequisites", "disallowedRequisites"} {
+		if value, ok := plan.Env[key]; ok {
+			attrs[key] = jsonBytes(strings.Fields(value))
+		}
+		if v := plan.StructuredAttrs[key]; v != nil {
+			attrs[key] = v
+		}
+	}
+	for k, v := range attrs {
+		if string(v) == "null" {
+			continue
+		}
+		switch k {
+		case "maxSize", "maxClosureSize":
+			var limit int64
+			check(json.Unmarshal(v, &limit))
+			size := obj.Size
+			if k == "maxClosureSize" {
+				size = 0
+				for p := range s.closure([]string{plan.Outputs[name].Path}) {
+					size += s.Objects[p].Size
+				}
+			}
+			require(size <= limit, "output size limit exceeded")
+		case "allowedReferences", "disallowedReferences", "allowedRequisites", "disallowedRequisites":
+			var names []string
+			check(json.Unmarshal(v, &names))
+			set := map[string]bool{}
+			for _, p := range names {
+				if o, ok := plan.Outputs[p]; ok {
+					p = o.Path
+				}
+				set[p] = true
+			}
+			refs := map[string]bool{}
+			for _, p := range obj.Refs {
+				refs[p] = true
+			}
+			if strings.HasSuffix(k, "Requisites") {
+				refs = s.closure([]string{plan.Outputs[name].Path})
+				delete(refs, plan.Outputs[name].Path)
+			}
+			for p := range refs {
+				require(set[p] == strings.HasPrefix(k, "allowed"), "output reference restriction violated")
+			}
+		default:
+			panic("unsupported Nix output check: " + k)
+		}
+	}
+}
+
+func (p *Plan) allowSubstitutes() bool {
+	if attr, ok := p.StructuredAttrs["allowSubstitutes"]; ok {
+		return string(attr) == "true"
+	}
+	v, ok := p.Env["allowSubstitutes"]
+	return !ok || v == "1"
+}
+
+func (s *Store) build(drv string, launch func(Job) Extent) []string {
+	pathName(drv)
+	o := s.Objects[drv]
+	require(o != nil && o.Plan != nil, "unregistered derivation")
+	plan := o.Plan
+	var outputs, inputs []string
+	for _, desc := range plan.Outputs {
+		outputs = append(outputs, desc.Path)
+	}
+	sort.Strings(outputs)
+	complete := func() bool {
+		for _, p := range outputs {
+			if s.Objects[p] == nil {
+				return false
+			}
+		}
+		return true
+	}
+	if complete() {
+		return outputs
+	}
+	if len(s.TrustedCaches) > 0 && plan.allowSubstitutes() && s.substitute(drv, outputs) {
+		return outputs
+	}
+	for input, spec := range plan.Inputs.Drvs {
+		dep := prefix + input
+		s.build(dep, launch)
+		for _, name := range spec.Outputs {
+			inputs = append(inputs, s.Objects[dep].Plan.Outputs[name].Path)
+		}
+	}
+	for _, file := range plan.Inputs.Srcs {
+		inputs = append(inputs, prefix+file)
+	}
+	// Lock after dependencies, in a stable order across multi-output builds.
+	for _, p := range outputs {
+		defer s.lockOutput(p)()
+	}
+	s.refresh()
+	if complete() {
+		return outputs
+	}
+	candidates := map[string]string{}
+	for p := range s.closure(inputs) {
+		candidates[p[len(prefix):len(prefix)+32]] = p
+	}
+	for _, p := range outputs {
+		candidates[p[len(prefix):len(prefix)+32]] = p
+	}
+	if s.events != nil {
+		send(s.events, frame{Build: drv})
+	}
+	extent := launch(Job{Drv: drv, Outputs: outputs, View: s.view(0)})
+	trees := unpack(s.f, extent.Offset, extent.Length, len(outputs))
+	records := map[string]*Object{}
+	for i, p := range outputs {
+		obj := inspect(s.f, trees[i], candidates)
+		obj.Drv = drv
+		records[p] = obj
+		if old := s.Objects[p]; old != nil {
+			require(old.Hash == obj.Hash, "existing output changed")
+		}
+		s.Objects[p] = obj
+	}
+	for key, out := range plan.Outputs {
+		obj := records[out.Path]
+		checkFixed(s.f, obj, out)
+		s.validateChecks(plan, key, obj)
+	}
+	status(s.events, "Pasiv: publishing "+drv)
+	s.publish(records)
+	if s.events != nil {
+		send(s.events, frame{Built: true})
+	}
+	return outputs
+}
+
+func command(argv []string) *exec.Cmd {
+	require(len(argv) > 0, "missing transport command")
+	cmd := exec.Command(argv[0], argv[1:]...)
+	cmd.Stderr = os.Stderr
+	return cmd
+}
+
+// Newline-framed control messages with explicitly sized binary source bodies.
+type Request struct {
+	Round    int      `json:",omitempty"`
+	Pins     []Extent `json:",omitempty"`
+	Op, Path string
+	Paths    []string
+	Since    int
+}
+type Upload struct {
+	Refs   []string
+	Text   bool
+	Flat   bool `json:",omitempty"`
+	Length int64
+	Drv    json.RawMessage
+}
+type Response struct {
+	Paths   []string
+	View    View
+	Changes []Layer `json:",omitempty"`
+}
+
+func message(r *bufio.Reader, v any) {
+	var b bytes.Buffer
+	for {
+		part, err := r.ReadSlice('\n')
+		require(b.Len()+len(part) <= maxMetadata, "message too large")
+		b.Write(part)
+		if err == nil {
+			break
+		}
+		if err != bufio.ErrBufferFull {
+			check(err)
+		}
+	}
+	check(json.Unmarshal(b.Bytes(), v))
+}
+func (s *Store) serve(in io.Reader, out io.Writer) {
+	defer reportFailure(out)
+	if len(s.Clients) > 0 {
+		defer shared(s.State + "/gc.lock")()
+		s.refresh()
+	}
+	s.events = out
+	r := bufio.NewReader(in)
+	var req Request
+	message(r, &req)
+	reply := Response{}
+	switch req.Op {
+	case "sync":
+		var missing []string
+		sources := map[string]string{}
+		seen := map[string]bool{}
+		for _, p := range req.Paths {
+			pathName(p)
+			require(!seen[p], "duplicate input")
+			seen[p] = true
+			if s.Objects[p] == nil {
+				missing = append(missing, p)
+				if kind := s.Evicted[p].Source; kind != "" {
+					sources[p] = kind
+				}
+			}
+		}
+		send(out, frame{Missing: missing, Sources: sources})
+		importer := drvImporter{s: s}
+		defer importer.close()
+		pending := map[string]*Object{}
+		for _, p := range missing {
+			var u Upload
+			message(r, &u)
+			var obj *Object
+			if strings.HasSuffix(p, ".drv") {
+				obj = importer.add(p, u.Drv)
+			} else {
+				obj = s.addSource(p, u, r)
+			}
+			s.Objects[p] = obj
+			pending[p] = obj
+		}
+		importer.close()
+		s.publish(pending)
+	case "substitute":
+		require(len(req.Paths) > 0 && len(req.Paths) <= 256, "invalid substitution request")
+		sort.Strings(req.Paths)
+		for i, p := range req.Paths {
+			pathName(p)
+			require(!strings.HasSuffix(p, ".drv") && (i == 0 || req.Paths[i-1] != p), "invalid substitution path")
+		}
+		if s.substitute("", req.Paths) {
+			reply.Paths = req.Paths
+		}
+	case "build":
+		reply.Paths = s.build(req.Path, s.launch)
+	case "pins":
+		s.report(s.peer, req.Round, req.Since, req.Pins)
+	case "view":
+	default:
+		panic(fmt.Errorf("unknown operation"))
+	}
+	reply.View = s.view(req.Since)
+	if req.Op == "build" || req.Op == "substitute" {
+		if !reply.View.Reset {
+			reply.Changes = reply.View.Layers
+		}
+		reply.View = s.view(0)
+	}
+	send(out, frame{Result: &reply})
+}

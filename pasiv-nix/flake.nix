@@ -1,0 +1,63 @@
+{
+  description = "Pasiv shared Nix store";
+  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+  outputs = { self, nixpkgs }: {
+    lib.withStore = import ./with-store.nix;
+    checks = nixpkgs.lib.mapAttrs (_: packages: { compatibility = packages.default; }) self.packages;
+    packages = nixpkgs.lib.genAttrs [ "x86_64-linux" "aarch64-linux" ] (system:
+      let
+        pkgs = nixpkgs.legacyPackages.${system};
+        weir = pkgs.rustPlatform.buildRustPackage {
+          pname = "pasiv-nix-weir";
+          version = "0.1.0";
+          src = ./weir;
+          cargoLock.lockFile = ./weir/Cargo.lock;
+          nativeBuildInputs = [ pkgs.lld ];
+          # Recreate the relative Cargo dependency without copying the server.
+          postUnpack = ''
+            mkdir -p pasiv-nix weirwall
+            cp -R ${../weirwall/weir} weirwall/weir
+            mv "$sourceRoot" pasiv-nix/weir
+            sourceRoot=pasiv-nix/weir
+          '';
+          buildPhase = ''
+            cargo build --offline --locked --release --target wasm32-unknown-unknown
+          '';
+          installPhase = ''
+            install -Dm644 target/wasm32-unknown-unknown/release/pasiv_nix_weir.wasm "$out/share/pasiv-nix/pasiv_nix.wasm"
+          '';
+        };
+        adapter = pkgs.stdenv.mkDerivation {
+          pname = "pasiv-nix-adapter";
+          version = pkgs.nix.version;
+          src = ./native;
+          nativeBuildInputs = [ pkgs.pkg-config ];
+          buildInputs = [ pkgs.nix.dev pkgs.boost189 pkgs.nlohmann_json ];
+          buildPhase = ''
+            $CXX -std=c++23 -O2 adapter.cc -o adapter $(pkg-config --cflags --libs nix-main nix-store)
+          '';
+          installPhase = ''
+            install -Dm755 adapter "$out/libexec/pasiv-nix-adapter"
+          '';
+        };
+      in {
+        inherit adapter weir;
+        default = pkgs.buildGoModule {
+          pname = "pasiv-nix";
+          version = "0.1.0";
+          src = ./.;
+          vendorHash = "sha256-tL6z8FKp+ehOx3+Qm28iuKVchaMF7d29/CDuxC+CGHA=";
+          env.CGO_ENABLED = 0;
+          nativeCheckInputs = [ pkgs.erofs-utils pkgs.nix ];
+          preCheck = ''
+            export PN_ADAPTER=${adapter}/libexec/pasiv-nix-adapter
+          '';
+          postInstall = ''
+            mkdir -p "$out/libexec" "$out/share"
+            ln -s ${weir}/share/pasiv-nix "$out/share/pasiv-nix"
+            ln -s ${adapter}/libexec/pasiv-nix-adapter "$out/libexec/"
+          '';
+        };
+      });
+  };
+}

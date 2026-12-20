@@ -1,0 +1,336 @@
+#include <nix/main/shared.hh>
+#include <nix/store/build-result.hh>
+#include <nix/store/daemon.hh>
+#include <nix/store/derivations.hh>
+#include <nix/store/globals.hh>
+#include <nix/store/local-store.hh>
+#include <nix/util/processes.hh>
+#include <nix/util/logging.hh>
+
+#include <nlohmann/json.hpp>
+#include <fcntl.h>
+#include <iostream>
+#include <sstream>
+#include <limits>
+#include <sys/file.h>
+#include <unistd.h>
+
+#include "cache.hh"
+
+namespace {
+using namespace nix;
+namespace fs = std::filesystem;
+
+// A session never holds this across a coordinator request. Rotation takes
+// LOCK_EX on the same inode while it freezes the upper and installs a view.
+struct Writer {
+    AutoCloseFD fd;
+    explicit Writer(const fs::path & state)
+        : fd(open((state / "client.lock").c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600))
+    {
+        if (!fd || flock(fd.get(), LOCK_SH) < 0)
+            throw SysError("locking the Pasiv client store");
+    }
+};
+
+// A sync sends children before parents. Keep the validation store and
+// libnix derivation hash memoization alive for the entire input closure.
+void importDerivations(const std::string & root)
+{
+    auto store = openStore(root);
+    std::string line;
+    while (std::getline(std::cin, line)) {
+        auto input = nlohmann::json::parse(line);
+        auto path = store->parseStorePath(input.at("Path").get<std::string>());
+        auto drv = Derivation::parseJsonAndValidate(*store, input.at("Drv"));
+        if (computeStorePath(*store, drv) != path)
+            throw Error("derivation identity mismatch");
+        if (store->writeDerivation(drv) != path)
+            throw Error("unexpected derivation path");
+        nlohmann::json plan = drv;
+        for (auto & [name, output] : drv.outputsAndOptPaths(*store))
+            if (output.second)
+                plan["outputs"][name]["path"] = std::string(output.second->to_string());
+        std::cout << plan.dump() << std::endl;
+    }
+}
+
+// Only invalidate dead registrations. The overlay rotation removes the
+// names, and the coordinator owns all physical reclamation.
+class RotationStore final : public LocalStore {
+public:
+    explicit RotationStore(ref<const LocalStoreConfig> cfg)
+        : Store(*cfg), LocalFSStore(*cfg), LocalStore(cfg) {}
+    void deleteStorePath(const fs::path &, uint64_t &, bool) override {}
+};
+
+void retain(ref<const LocalStoreConfig> cfg)
+{
+    auto store = make_ref<RotationStore>(cfg);
+    store->init();
+    GCOptions::SpecificPaths candidates;
+    std::string line;
+    while (std::getline(std::cin, line)) {
+        auto path = store->parseStorePath(line);
+        if (store->isValidPath(path)) candidates.paths.insert(path);
+    }
+    GCOptions options;
+    options.pathsToDelete = candidates;
+    GCResults results;
+    store->collectGarbage(options, results);
+    store->clearPathInfoCache();
+    for (auto & path : candidates.paths)
+        if (store->isValidPath(path)) std::cout << store->printStorePath(path) << '\n';
+}
+
+class PasivStore final : public LocalStore {
+    const fs::path state, helper;
+
+    void request(const char * op, const StorePath & path, Strings args = {})
+    {
+        // Only the coordinator can generate activity frames. Worker stderr
+        // is always a plain Status string, even when it looks like Nix JSON.
+        Activity root(*logger, actRealise);
+        std::map<ActivityId, Activity> transfers;
+        std::optional<Activity> builds, building;
+        uint64_t completed = 0;
+        std::string pending, tail;
+        auto emit = [&](std::string line) {
+            if (line.empty()) return;
+            if (verbosity >= lvlNotice) logger->log(lvlNotice, line);
+            tail += line + "\n";
+            if (tail.size() > 8192) tail.erase(0, tail.size() - 8192);
+        };
+        auto event = [&](std::string_view line) {
+            auto msg = nlohmann::json::parse(line);
+            if (msg.contains("Activity")) {
+                auto & activity = msg.at("Activity");
+                handleJSONLogMessage(activity, root, transfers, "Pasiv cache", true);
+            } else if (msg.contains("Build")) {
+                auto drv = msg.at("Build").get<std::string>();
+                if (!builds) builds.emplace(*logger, actBuilds, Logger::Fields{}, root.id);
+                building.emplace(*logger, lvlInfo, actBuild, "building '" + drv + "'",
+                    Logger::Fields{drv, "Pasiv", uint64_t(1), uint64_t(1)}, builds->id);
+                builds->progress(completed, completed + 1, 1);
+            } else if (msg.contains("Built") && building) {
+                building.reset();
+                ++completed;
+                builds->progress(completed, completed);
+            } else {
+                emit(msg.at("Status").get<std::string>());
+            }
+        };
+        LambdaSink output([&](std::string_view chunk) {
+            pending.append(chunk);
+            size_t begin = 0;
+            for (;;) {
+                auto end = pending.find('\n', begin);
+                if (end == std::string::npos) break;
+                event(std::string_view(pending).substr(begin, end - begin));
+                begin = end + 1;
+            }
+            pending.erase(0, begin);
+            if (pending.size() > 8 * 1024 * 1024) throw Error("oversized Pasiv progress event");
+        });
+        try {
+            args.push_front(printStorePath(path));
+            args.push_front(op);
+            runProgram2({.program = helper, .lookupPath = false, .args = args,
+                         .standardOut = &output});
+            if (!pending.empty()) throw Error("truncated Pasiv progress event");
+        } catch (const ExecError &) {
+            if (building) builds->progress(completed, completed + 1, 0, 1);
+            if (tail.empty()) throw;
+            if (verbosity >= lvlNotice)
+                throw Error("Pasiv %s failed for %s", op, printStorePath(path));
+            throw Error("Pasiv %s failed for %s\n%s", op, printStorePath(path), tail);
+        }
+        // The helper installs the publication and registers paths via a
+        // different database connection. In particular, discard misses.
+        clearPathInfoCache();
+    }
+
+    BuildResult realise(const StorePath & drv, const OutputsSpec & wanted)
+    {
+        addTempRoot(drv);
+        ensurePath(drv);
+        auto outputs = queryDerivationOutputMap(drv);
+        if (auto names = std::get_if<OutputsSpec::Names>(&wanted.raw))
+            for (const auto & name : *names)
+                if (!outputs.contains(name))
+                    throw Error("unknown output '%s' of %s", name, printStorePath(drv));
+
+        BuildResult::Success result{BuildResult::Success::AlreadyValid, {}};
+        for (auto & [name, path] : outputs) {
+            if (!wanted.contains(name))
+                continue;
+            addTempRoot(path);
+            if (!isValidPath(path) && result.status == BuildResult::Success::AlreadyValid) {
+                Strings missing;
+                for (auto & [key, output] : outputs)
+                    if (wanted.contains(key) && !isValidPath(output))
+                        missing.push_back(printStorePath(output));
+                request("realise", drv, missing);
+                result.status = BuildResult::Success::Built;
+            }
+            if (!isValidPath(path))
+                throw Error("coordinator did not publish %s", printStorePath(path));
+            result.builtOutputs.emplace(name, UnkeyedRealisation{path, {}});
+        }
+        return BuildResult{.inner = std::move(result)};
+    }
+
+    BuildResult build(const DerivedPath & path)
+    {
+        if (auto opaque = std::get_if<DerivedPath::Opaque>(&path.raw())) {
+            ensurePath(opaque->path);
+            return BuildResult{.inner = BuildResult::Success{BuildResult::Success::AlreadyValid, {}}};
+        }
+        auto & built = std::get<DerivedPath::Built>(path.raw());
+        auto drv = std::get_if<SingleDerivedPath::Opaque>(&built.drvPath->raw());
+        if (!drv)
+            throw Error("Pasiv does not support dynamic derivations");
+        return realise(drv->path, built.outputs);
+    }
+
+public:
+    PasivStore(ref<const LocalStoreConfig> cfg, fs::path state, fs::path helper)
+        : Store(*cfg), LocalFSStore(*cfg), LocalStore(cfg), state(state), helper(helper)
+    {}
+
+    StorePath addToStoreFromDump(Source & source, std::string_view name,
+        FileSerialisationMethod method, ContentAddressMethod hashMethod, HashAlgorithm algo,
+        const StorePathSet & refs, RepairFlag repair) override
+    {
+        Writer writer(state);
+        return LocalStore::addToStoreFromDump(source, name, method, hashMethod, algo, refs, repair);
+    }
+
+    void addToStore(const ValidPathInfo & info, Source & source, RepairFlag repair, CheckSigsFlag sigs) override
+    {
+        Writer writer(state);
+        LocalStore::addToStore(info, source, repair, sigs);
+    }
+
+    void registerValidPaths(const ValidPathInfos & infos) override
+    {
+        LocalStore::registerValidPaths(infos);
+        for (auto & [path, info] : infos) {
+            // Do not put unsupported imports in the shared upload queue.
+            using Method = ContentAddressMethod::Raw;
+            if (!info.ca || info.ca->hash.algo != HashAlgorithm::SHA256
+                || (info.ca->method.raw != Method::Text && info.ca->method.raw != Method::Flat
+                    && info.ca->method.raw != Method::NixArchive))
+                continue;
+            // Atomic, idempotent queue entry. The uploader reads the basename.
+            auto marker = state / "queue" / std::string(path.to_string());
+            AutoCloseFD fd(open(marker.c_str(), O_CREAT | O_WRONLY | O_CLOEXEC | O_NOFOLLOW, 0600));
+            if (!fd)
+                throw SysError("queuing a Pasiv store addition");
+        }
+    }
+
+    void ensurePath(const StorePath & path) override
+    {
+        if (!isValidPath(path)) {
+            request("refresh", path);
+            if (!isValidPath(path))
+                throw InvalidPath("path '%s' is unavailable in the Pasiv store", printStorePath(path));
+        }
+    }
+
+    MissingPaths queryMissing(const std::vector<DerivedPath> & targets) override
+    {
+        // Only the coordinator knows which dependencies will be substituted.
+        // Report the requested jobs instead of predicting a local bootstrap.
+        MissingPaths missing;
+        for (auto & target : targets) {
+            if (auto opaque = std::get_if<DerivedPath::Opaque>(&target.raw())) {
+                if (!isValidPath(opaque->path)) missing.unknown.insert(opaque->path);
+                continue;
+            }
+            auto & built = std::get<DerivedPath::Built>(target.raw());
+            auto drv = std::get_if<SingleDerivedPath::Opaque>(&built.drvPath->raw());
+            if (!drv || !isValidPath(drv->path)) return LocalStore::queryMissing(targets);
+            for (auto & [name, path] : queryDerivationOutputMap(drv->path))
+                if (built.outputs.contains(name) && !isValidPath(path))
+                    missing.willBuild.insert(drv->path);
+        }
+        return missing;
+    }
+
+    void buildPaths(const std::vector<DerivedPath> & paths, BuildMode mode, std::shared_ptr<Store>) override
+    {
+        if (mode != bmNormal)
+            throw Error("Pasiv supports normal builds only");
+        for (const auto & path : paths)
+            build(path).tryThrowBuildError();
+    }
+
+    std::vector<KeyedBuildResult> buildPathsWithResults(const std::vector<DerivedPath> & paths,
+        BuildMode mode, std::shared_ptr<Store>) override
+    {
+        if (mode != bmNormal)
+            throw Error("Pasiv supports normal builds only");
+        std::vector<KeyedBuildResult> results;
+        for (const auto & path : paths) {
+            try {
+                results.emplace_back(build(path), path);
+            } catch (const Error & e) {
+                results.emplace_back(BuildResult{.inner = BuildError(BuildError::MiscFailure, "%s", e.what())}, path);
+            }
+        }
+        return results;
+    }
+
+    BuildResult buildDerivation(const StorePath & path, const BasicDerivation & drv, BuildMode mode) override
+    {
+        // processConnection rejects untrusted input-addressed inline builds
+        // and materialises a canonical .drv for content-addressed requests.
+        if (mode != bmNormal || !drv.type().isCA())
+            throw Error("unsupported inline Pasiv build");
+        return realise(path, OutputsSpec::All{});
+    }
+
+    void collectGarbage(const GCOptions & options, GCResults & results) override
+    {
+        if (options.action != GCAction::gcDeleteDead || options.ignoreLiveness
+            || !std::holds_alternative<GCOptions::WholeStore>(options.pathsToDelete)
+            || options.maxFreed != std::numeric_limits<uint64_t>::max())
+            throw Error("Pasiv only supports collecting dead private paths");
+        // A client cannot evict other clients' paths or report physical
+        // bytes freed while the coordinator is still waiting for peers.
+        auto output = runProgram(helper.string(), false, {"prune"});
+        std::istringstream paths(output);
+        std::string path;
+        while (std::getline(paths, path))
+            results.paths.insert(printStorePath(parseStorePath(path)));
+        clearPathInfoCache();
+    }
+    void optimiseStore() override { throw Error("Pasiv optimisation is disabled"); }
+    void repairPath(const StorePath &) override { throw Error("Pasiv repair is disabled"); }
+    bool verifyStore(bool, RepairFlag) override { throw Error("Pasiv verification is disabled"); }
+};
+}
+
+int main(int argc, char ** argv)
+{
+    if (argc != 3 && !(argc >= 4 && std::string_view(argv[1]) == "--cache"))
+        return 2;
+    try {
+        nix::initNix();
+        if (argc >= 4) { streamCache(argv[2], argv + 3); return 0; }
+        if (std::string_view(argv[1]) == "--import-drvs") { importDerivations(argv[2]); return 0; }
+        auto cfg = nix::make_ref<nix::LocalStoreConfig>(nix::StoreConfig::Params{});
+        // Publications can arrive asynchronously from another process.
+        cfg->pathInfoCacheSize = 0;
+        if (std::string_view(argv[1]) == "--retain") { retain(cfg); return 0; }
+        auto store = nix::make_ref<PasivStore>(cfg, argv[1], argv[2]);
+        store->init();
+        nix::daemon::processConnection(store, nix::FdSource(STDIN_FILENO), nix::FdSink(STDOUT_FILENO),
+            nix::NotTrusted, nix::daemon::NotRecursive);
+    } catch (const std::exception & e) {
+        std::cerr << "pasiv-nix session: " << e.what() << '\n';
+        return 1;
+    }
+}

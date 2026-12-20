@@ -1,0 +1,336 @@
+# pasiv-nix
+
+An experimental shared Nix store for Pasiv on Linux. Stock Nix commands
+evaluate expressions locally and connect to a native store adapter over
+the Nix daemon socket. The Go coordinator validates
+inputs, schedules misses and publishes results. A dedicated Weirwall policy
+manages Pasiv resources. Only disposable builder VMs execute derivations. A build assignment covers one derivation including all its outputs.
+
+## Build and guest support
+
+Run `nix build ./pasiv-nix` from the repository root. The package includes
+the Go service at `bin/pasiv-nix`, the C++ adapter under `libexec` and the
+build weir at `share/pasiv-nix/pasiv_nix.wasm`. The weir is built from
+`pasiv-nix/weir` against the existing `weirwall/weir` SDK in this checkout.
+Include both directories in a sparse checkout. To build just the policy,
+run `nix build ./pasiv-nix#weir` from the repository root. Install
+the complete package closure on clients and cache-enabled coordinators so
+the service can find its adapter and matching Nix libraries. Use the
+original Nix 2.35 CLI with derivation JSON v4 and 4 KiB guest pages.
+The guest needs
+the Pasiv overlay root cache patch, virtio-pmem, nd_pmem, dm-mod and EROFS.
+
+The flake exports `lib.withStore` to add the extra modules to Pasiv's
+existing initrd build. Given the two flake inputs, use the resulting server
+package on the host for both startup and reload.
+
+```nix
+let
+  server = pasiv-nix.lib.withStore pasiv.packages.x86_64-linux.default;
+in {
+  environment.systemPackages = [ server ];
+  systemd.services.pasiv.serviceConfig = {
+    ExecStart = lib.mkForce "${server}/bin/pasivd --ipv4-subnet 10.192.0.0/10 --ipv6-subnet fd84:7061:7370::/44";
+    ExecReload = lib.mkForce "${server}/bin/pasivd reload";
+  };
+}
+```
+
+Preserve custom network options when overriding the service. Start with
+fresh VMs. Install the binary at `/usr/local/bin/pasiv-nix` in the builder
+template. Put `nix`, `nix-instantiate`, `nix-store` and `dmsetup` in guest
+PATH. Use an ext4 root with an ordinary directory at `/nix/store`. The client
+and worker run as root in the VM's shared mount namespace. Give this service
+exclusive control over store writes and disable unrelated build daemons.
+The bootstrap runtime remains visible as the bottom lower layer.
+
+## Provisioning
+
+Each role reads `/etc/pasiv-nix.json` or the file named by
+`PASIV_NIX_CONFIG`. State directories must be private and persistent.
+The examples use a 1 TiB sparse arena and a 16 GiB scratch volume. Choose
+distinct capacities, multiples of 2 MiB. The guest finds devices by size
+because Linux PMEM numbering can change. Explicit `Volume` and `Result`
+device paths can replace the corresponding byte counts in guests.
+
+1. Prepare a stopped, clean builder template with its own boot disk and
+   no shared volumes, credentials, previous build state or checkpoints.
+   Configure its Nix sandbox and build users. Allow outbound networking
+   only if needed by fetchers.
+2. On the coordinator VM define a named volume `store` with
+   `size_bytes = 1099511627776`, attach it as PMEM, and grant each client
+   VM ID `ro` access. Start with a blank volume. Each client imports
+   `{"vm":"COORDINATOR_ID","volume":"store"}` in one PMEM slot.
+3. Configure an authenticated command transport to the coordinator. Each
+   connection starts one process per request. Reserve stdin and stdout for
+   the protocol. The client example assumes an SSH alias and a forced command.
+4. Deploy the `pasiv_nix` weir using [Weirwall](../weirwall/GUIDE.md). Keep
+   the Pasiv socket private to Weirwall. Bind the weir to the namespace,
+   coordinator VM ID, builder template ID and result size chosen above.
+   Assign the coordinator a static credential scoped to this weir alone.
+   Put its raw value in a root-only file on the coordinator. Never place
+   this file in the store, builder template or client image.
+
+Example named weirs in Weirwall's private configuration
+
+```json
+{
+  "backend": {"wasm":"builtin:unixsocket","configuration":"/run/pasiv.sock"},
+  "build": {
+    "wasm":"result/share/pasiv-nix/pasiv_nix.wasm",
+    "memory_size":4194304,
+    "configuration":{"namespace":"cache","owner":"COORDINATOR_ID",
+                     "template":"BUILDER_TEMPLATE_ID","result_bytes":17179869184},
+    "upstreams":{"pasiv":"backend"}
+  }
+}
+```
+
+Coordinator configuration
+
+```json
+{"Role":"coordinator","State":"/var/lib/pasiv-nix","VolumeBytes":1099511627776,
+ "ResultBytes":17179869184,"WeirwallURL":"https://weirwall.example",
+ "Weir":"build","CredentialFile":"/etc/pasiv-nix/build-credential",
+ "TrustedCaches":["https://cache.nixos.org"]}
+```
+
+The coordinator exchanges the credential at `/session/token` and opens
+one authenticated HTTP/1.1 upgrade stream per build. Allow access to
+Weirwall through a private tunnel or HTTPS and enable HTTP upgrades at
+any reverse proxy. The coordinator needs HTTPS access and CA certificates
+to use binary caches. Leave `TrustedCaches` empty to build from source.
+Cache keys come from the coordinator's Nix `trusted-public-keys` setting.
+
+Expose only `pasiv-nix serve` to authorized clients. Separate invocations
+share the same catalog and advisory locks. Keep the state directory and
+the volume together. Never reset the allocation journal on a populated
+volume. Do not restore an older coordinator checkpoint against a live arena.
+
+Builder template configuration:
+
+```json
+{"Role":"builder","State":"/var/lib/pasiv-nix","VolumeBytes":1099511627776,
+ "ResultBytes":17179869184}
+```
+
+Client configuration:
+
+```json
+{"Role":"client","State":"/var/lib/pasiv-nix","VolumeBytes":1099511627776,
+ "Coordinator":["ssh","-T","cache-coordinator","pasiv-nix","serve"]}
+```
+
+### Client daemon
+
+Stop the distribution's Nix daemon and its socket activation unit on this
+guest. Run `pasiv-nix daemon` under a supervisor with root privileges in
+the shared guest mount namespace. It mounts the initial store, serves
+`/nix/var/nix/daemon-socket/socket` and starts independent upload and
+publication loops. The socket accepts local users as untrusted Nix clients.
+Restrict the parent directory if access should be limited to a group.
+
+Use the stock commands in the client shell. Explicit daemon selection
+also routes root callers through the adapter.
+
+```sh
+export NIX_REMOTE=daemon
+nix-instantiate default.nix -A example
+nix-build default.nix -A example -o result
+nix build .#example --no-link
+```
+
+For a separate socket, set `"Socket":"/run/pasiv-nix/socket"` in the
+client config and export `NIX_REMOTE=unix:///run/pasiv-nix/socket`.
+Do not select `--store local` in the client shell. It bypasses the daemon.
+The private database lives under `State/nix-state`. Keep the shell's
+normal Nix state directory so it finds the standard socket.
+
+The daemon starts one adapter process per connection. Nix handles the
+handshake, worker protocol, local path queries, additions and result links.
+Additions enqueue immutable paths for background upload. The daemon checks
+for publications every second. `pasiv-nix sync` explicitly flushes the queue
+and updates the mount. For ordinary input-addressed builds that allow substitution,
+the adapter asks the coordinator for just the missing requested outputs.
+A signed cache hit can complete while the input closure is still uploading.
+This request cannot set a deriver or supply object data. Fixed outputs and
+cache misses go through the full input synchronization and scheduling path.
+The adapter waits for the publication to become visible before returning.
+A coordinator failure surfaces as a Nix error, including for `preferLocalBuild`. Import from derivation follows the same build path.
+
+## Publication and trust
+
+* Evaluation writes into a private upper. Uploads send missing objects in
+  dependency order. The coordinator recomputes source identities and asks
+  one libnix process per upload to validate and canonicalize derivations
+  before scheduling. There is
+  no client operation for submitting build results.
+* Before scheduling dependencies, the coordinator checks the configured
+  caches for all missing outputs, respecting `allowSubstitutes`. A 404
+  tries the next cache. If none has the outputs, scheduling continues.
+  A transport, signature or integrity failure aborts the request. The
+  native adapter checks the signatures of the entire runtime closure
+  using the coordinator's Nix keys. Existing catalog entries must match
+  the signed NAR hashes and sizes. Nix streams the remaining decompressed
+  NARs over up to eight parallel sockets to the coordinator, which parses
+  canonical trees, hashes the stream and writes aligned file extents into
+  PMEM in one pass.
+  The client receives download, import and verification progress. The
+  coordinator publishes the closure together only after all checks pass.
+  Failed imports leave unpublished reservations in the arena.
+* The build weir copies the template, grants read-only store access and exclusive
+  write access to one coordinator-owned result volume, then boots the worker.
+  A dry run must select exactly the assigned derivation, even for
+  `preferLocalBuild`. The weir destroys the VM and revokes its grants
+  before issuing one aligned Pasiv `clone_range` into reserved space.
+* The coordinator never mounts a returned filesystem. It decodes a bounded
+  CBOR tree with implicit output names, validates names, extents and padding,
+  streams canonical NAR bytes through SHA-256 and the reference scanner,
+  and checks fixed hashes and output restrictions. Failed allocations stay
+  unpublished. An input-addressed build can still produce bad bytes for
+  its assigned outputs. This system does not prove reproducibility.
+* Each generation includes a merged EROFS prefix and a delta pointing to
+  the same arena data through read-only dm-linear devices. Two alternating
+  checksummed manifest pages advertise committed generations. A fresh client
+  uses the merged prefix. An existing client can replay up to eight deltas.
+  Detached lower mounts feed a new overlay with `lower_root_cache=on`.
+  Pending local objects survive in a frozen directory of hard links.
+  A private base bind enables atomic replacement with `MOVE_MOUNT_BENEATH`
+  and lazy detachment, even on an initramfs root.
+
+## Garbage collection
+
+GC is opt-in. Start with a blank arena, fresh persistent state and the
+updated client initrd including `loop`. Set `"Clients":["alice","bob"]` on
+the coordinator before the first publication. Include **every** persistent
+reader. Bind each identity to its own authenticated forced command, e.g.
+`pasiv-nix serve alice`. Never let callers choose the argument. Each identity
+must belong to a single VM with a trusted reporting daemon. Membership is
+fixed for the life of this arena. Without `Clients` the arena stays append-only.
+
+Run `pasiv-nix gc /nix/store/... /nix/store/...` on the coordinator to keep
+those paths and their reference closure globally available. **With no
+arguments this evicts the entire global catalog.** Client roots stay local.
+Leave space for a new merged image and its registration and tree indexes.
+The operator chooses when to run GC. It waits for active requests and
+blocks new ones during publication. A disconnected weir leaves a durable
+lease in `State/builders` that blocks GC until the operator verifies that the
+worker is destroyed and no clone remains in flight before clearing the lease.
+
+Each client independently runs Nix's collector over the disappeared paths.
+The adapter invalidates dead database entries while retaining runtime,
+profile, result and temporary roots and dependencies of local inputs.
+The client writes only EROFS metadata into a temporary file under `State`.
+An autoclearing read-only loop device and dm-linear combine it with the
+original PMEM file blocks. Global layers retain DAX. The mixed private
+device uses buffered reads. Run `nix store gc` on a client to rescan and
+drop dead private paths between global collections. It cannot evict global
+paths and reports zero physical bytes freed.
+
+Each GC starts a new round identified by its generation. Normal publications
+do not restart the round. After switching, clients send the installed
+generation and coalesced physical ranges. A detached device pins its
+metadata and all file ranges reachable through it until deferred removal
+completes. This can temporarily retain a whole layer. Within a round a
+client can only release pins. When all members have acknowledged the round,
+the coordinator recycles unpinned retired space, including obsolete metadata
+and unused reservations. Reuse does not shrink the host backing file.
+A missing or suspended member delays reclamation indefinitely.
+
+Do not restore old checkpoints, fork clients or roll back state independently
+of the volume. A stale snapshot can reference recycled blocks. This protocol
+assumes truthful pin reports, durable state and exclusive coordinator write
+access. It does not fence malicious client kernels or provide host crash
+reconciliation. The coordinator retains hashes for evicted paths to reject
+different contents while an old copy might still be visible.
+
+## Current limits
+
+The adapter uses the pinned Nix C++ API and must be rebuilt with its
+matching libraries. Normal builds are supported. Repair, rebuild checking,
+store optimisation and targeted GC are refused. Inline derivations
+follow Nix's untrusted-client rules. The adapter streams status and
+build logs through the current Nix connection and retains a bounded tail
+on failure. Historical `nix log` retrieval is unavailable. A dry run lists
+requested missing derivations. The coordinator resolves substitutions
+and dependencies during the build.
+Supported inputs are SHA-256 text, flat files (including channel archives) and recursive
+sources. Supported builds are ordinary input-addressed derivations and
+single-output SHA-256 or SHA-512 fixed-output derivations (flat or NAR). Dynamic and floating
+content-addressed derivations are unsupported.
+
+The arena must be below 16 TiB. All attached guests can inspect raw
+bytes, including uncommitted ranges. Use one confidentiality domain. Quota enforcement and automated recovery are unavailable.
+The scheduler walks dependencies serially per request. Independent requests
+can run concurrently. Merged metadata and catalog serialization still scale
+with the full store per publication. There are no production performance
+or aggregate resident-memory measurements yet.
+
+## Tests
+
+`nix build` runs the Go tests with real Nix and erofs-utils. They include
+malformed results, interrupted publication, NAR comparison, image extraction,
+duplicate requests and a simulated Weirwall upgrade stream. Socket tests exercise
+stock Nix commands, result links, selected outputs, import from derivation,
+cache hits and failure without local fallback.
+
+On an x86-64 Debian KVM host with Go, Nix, dmsetup, cpio, zstd and Cloud
+Hypervisor, run `./guest-test.sh /path/to/extended-guest /nix/store/...-nix-2.35.6`.
+An optional third argument specifies the Cloud Hypervisor executable.
+For older test initrds, set `PN_LOOP` to a matching `loop.ko.xz`.
+The script boots two disposable VMs with a temporary shared PMEM file.
+The writer exercises publication and the worker in one test VM. It also
+runs the packaged daemon and coordinator with a simulated build weir and
+checks that stock commands see and reuse a published result. It retains
+an open output during collection and drops the private pins after close. The reader
+uses discard-writes mapping, checks DAX and verifies rotation with a pending
+local derivation and an open descriptor. This test bypasses the Pasiv service.
+
+### Differential compatibility and discovery
+
+`nix flake check` builds the package and runs the host suite. The CLI test
+uses the pinned Nix twice, with a fresh store and database at the same
+logical paths. It compares local Nix with the Pasiv daemon for source imports,
+derivation JSON, output paths, NARs, sizes, references and closures. Generated
+trees exercise both packed builder results and the cache NAR reader. Each
+passes through EROFS and independent extraction before comparison with
+`nix-store --dump`. Cases cover block boundaries, deep and wide directories,
+non-UTF-8 names, links, executable bits and binary contents.
+
+After the two shared-device guests exit, the script boots a third guest
+with blank PMEM. It runs the same workloads on a throwaway stock store and
+through the packaged daemon and coordinator. Generated graphs vary dependency
+sharing, selected outputs, request order and build flags. The suite checks
+dispatch counts, repeated builds, concurrent wait messages, import from
+derivation, self-references, flat and recursive fixed outputs, a local flake,
+channel updates from a local archive, and failure diagnostics. No external
+registry, channels or caches are required. The test weir runs each packaged
+worker in a new mount namespace with a fresh database and copies the result
+into PMEM. This does not test production VM isolation, VLANs, the Wasm weir,
+or clone-range performance.
+
+The default generated corpus uses seeds 1 through 6. With Go, Nix and
+erofs-utils on PATH, run a larger sample or replay a failing seed from
+this directory. Use the same Nix release as the package.
+
+```sh
+PN_SEED=100 PN_CASES=100 go test -count=1 -run '^TestGeneratedTrees$'
+PN_GUEST_ONLY=compat PN_SEED=103 PN_CASES=1 ./guest-test.sh "$guest" "$nix"
+go test -run '^$' -fuzz '^FuzzPinReports$' -fuzztime=1m
+```
+
+The GC fuzzer compares the durable free and retired extents with a per-page
+model after each report from three clients. Go saves minimized failures in
+`testdata/fuzz`. Increase `PN_TIMEOUT` (seconds per VM) for larger guest runs.
+Replay the original seed range if a failure depends on earlier publications.
+
+### Known compatibility failure found by this suite
+
+The disposable guest currently fails `TestGuestCompatibility/pasiv/ifd`.
+The same import from derivation succeeds with stock Nix. The Pasiv client
+builds and publishes the requested output, then the still-running
+`nix-instantiate` reports that the output path does not exist. This is
+consistent with the evaluator retaining a directory handle across a
+`/nix/store` mount replacement. The test stays failing so a later mount
+or evaluator fix must demonstrate the expected behavior. Other cases in
+the subtest continue running and passed in the first single-seed run.

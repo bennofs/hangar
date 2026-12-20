@@ -1,0 +1,284 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"github.com/fxamacker/cbor/v2"
+	"golang.org/x/sys/unix"
+	"io"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+)
+
+type Config struct {
+	Role                              string
+	WeirwallURL, Weir, CredentialFile string
+	TrustedCaches                     []string
+	Clients                           []string
+	peer                              string
+	Socket                            string
+	State, Volume, Result             string
+	Coordinator                       []string
+	ResultBytes, VolumeBytes          int64
+}
+type Tombstone struct{ Hash, Source string }
+
+type Object struct {
+	Source string `cbor:",omitempty"`
+	Tree   *Node
+	Hash   string
+	Size   int64
+	Refs   []string
+	Drv    string
+	Plan   *Plan
+}
+type Extent struct{ Offset, Length int64 }
+type Layer struct {
+	Meta, DB, Index Extent
+	Data            int64
+}
+type View struct {
+	Round      int
+	Generation int
+	Reset      bool
+	Layers     []Layer
+}
+type Catalog struct {
+	Round      int
+	Retired    []Extent
+	Evicted    map[string]Tombstone
+	Members    []string
+	Objects    map[string]*Object
+	Generation int
+	Merged     Layer
+	Deltas     []Layer
+}
+type Store struct {
+	Config
+	*Catalog
+	f        *os.File
+	capacity int64
+	events   io.Writer
+	adapter  string
+}
+
+func lock(path string) func() {
+	f := must(os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600))
+	check(unix.Flock(int(f.Fd()), unix.LOCK_EX))
+	return func() { f.Close() }
+}
+
+// Cache imports and disposable builders share the same output locks.
+// A waiter may never start any download or build activities of its own.
+func (s *Store) lockOutput(p string) func() {
+	path := s.State + "/" + p[len(prefix):len(prefix)+32] + ".lock"
+	f := must(os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600))
+	err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB)
+	if err == nil {
+		return func() { f.Close() }
+	}
+	f.Close()
+	if err != unix.EWOULDBLOCK {
+		check(err)
+	}
+	status(s.events, "Pasiv: waiting for another build or download of "+p)
+	return lock(path)
+}
+func save(path string, v any) {
+	dir := filepath.Dir(path)
+	tmp := must(os.CreateTemp(dir, ".pending-"))
+	defer os.Remove(tmp.Name())
+	defer tmp.Close()
+	check(cbor.NewEncoder(tmp).Encode(v))
+	check(tmp.Sync())
+	check(tmp.Close())
+	check(os.Rename(tmp.Name(), path))
+	d := must(os.Open(dir))
+	defer d.Close()
+	check(d.Sync())
+}
+
+// Every directory in a validated tree adds a map and a child array.
+// Allow the same 128 levels as unpack, plus catalog and mount wrappers.
+// These settings are only for coordinator-generated state and indexes.
+var stateDecoder = must(cbor.DecOptions{
+	MaxNestedLevels: 272, MaxArrayElements: 1_000_000, MaxMapPairs: 1_000_000,
+}.DecMode())
+
+func load(path string, v any) bool {
+	f, err := os.Open(path)
+	if os.IsNotExist(err) {
+		return false
+	}
+	check(err)
+	defer f.Close()
+	check(stateDecoder.NewDecoder(f).Decode(v))
+	return true
+}
+func openStore(c Config) *Store {
+	f := must(os.OpenFile(c.Volume, os.O_RDWR, 0))
+	s := &Store{Config: c, f: f, adapter: filepath.Join(filepath.Dir(must(os.Executable())), "../libexec/pasiv-nix-adapter"), capacity: must(f.Seek(0, io.SeekEnd))}
+	require(s.capacity > 0 && s.capacity < 1<<44, "invalid arena capacity")
+	s.refresh()
+	return s
+}
+func (s *Store) refresh() {
+	catalog := &Catalog{Objects: map[string]*Object{}}
+	load(s.State+"/catalog", catalog)
+	if catalog.Generation == 0 {
+		catalog.Members = s.Clients
+	}
+	require(slices.Equal(catalog.Members, s.Clients), "GC membership changed")
+	s.Catalog = catalog
+}
+func (s *Store) reserve(size int64) int64 {
+	// Commit allocation before dispatching a clone. Never reuse space after disconnect.
+	defer lock(s.State + "/allocation.lock")()
+	require(size > 0 && size%block == 0, "invalid reservation")
+	if len(s.Clients) > 0 {
+		var pool Pool
+		load(s.State+"/pool", &pool)
+		for i, e := range pool.Free {
+			if e.Length < size {
+				continue
+			}
+			pool.Free[i] = Extent{e.Offset + size, e.Length - size}
+			if e.Length == size {
+				pool.Free = slices.Delete(pool.Free, i, i+1)
+			}
+			save(s.State+"/pool", pool)
+			return e.Offset
+		}
+	}
+	tail := int64(2 * block)
+	load(s.State+"/tail", &tail)
+	require(size > 0 && size%block == 0 && size <= s.capacity-tail, "invalid or exhausted arena allocation")
+	save(s.State+"/tail", tail+size)
+	return tail
+}
+func (s *Store) append(b []byte) Extent {
+	n := int64(len(b))
+	pos := s.reserve(align(n))
+	put(s.f, pos, b)
+	return Extent{pos, n}
+}
+func registration(objects map[string]*Object) []byte {
+	var buf bytes.Buffer
+	for p, o := range objects {
+		fmt.Fprintf(&buf, "%s\n%s\n%d\n%s\n%d\n", p, o.Hash, o.Size, o.Drv, len(o.Refs))
+		for _, ref := range o.Refs {
+			fmt.Fprintln(&buf, ref)
+		}
+	}
+	return buf.Bytes()
+}
+func (s *Store) publish(records map[string]*Object) {
+	defer lock(s.State + "/publish.lock")()
+	s.refresh()
+	fresh := map[string]*Object{}
+	for p, obj := range records {
+		pathName(p)
+		if old := s.Objects[p]; old != nil {
+			require(old.Hash == obj.Hash, "conflicting store object")
+			continue
+		}
+		if old, ok := s.Evicted[p]; ok {
+			require(old.Hash == obj.Hash, "conflicting retained store object")
+			delete(s.Evicted, p)
+		}
+		fresh[p] = obj
+		s.Objects[p] = obj
+	}
+	if len(fresh) == 0 {
+		return
+	}
+	for _, obj := range fresh {
+		for _, ref := range obj.Refs {
+			require(s.Objects[ref] != nil, "missing reference")
+		}
+	}
+	var end int64
+	require(load(s.State+"/tail", &end), "missing allocation journal")
+	s.Merged = s.layer(s.Objects, end)
+	delta := s.Merged
+	if len(fresh) != len(s.Objects) {
+		delta = s.layer(fresh, end)
+	}
+	s.Generation++
+	s.Deltas = append(s.Deltas, delta)
+	if len(s.Deltas) > 8 {
+		s.Deltas = s.Deltas[1:]
+	}
+	check(s.f.Sync())
+	save(s.State+"/catalog", s.Catalog)
+	s.announce()
+}
+func (s *Catalog) view(since int) View {
+	v := View{Generation: s.Generation, Round: s.Round}
+	if since == s.Generation {
+		return v
+	}
+	if since <= 0 || since > s.Generation || s.Generation-since > len(s.Deltas) {
+		v.Reset = true
+		if s.Generation > 0 {
+			v.Layers = []Layer{s.Merged}
+		}
+	} else {
+		v.Layers = s.Deltas[len(s.Deltas)-(s.Generation-since):]
+	}
+	return v
+}
+func (s *Store) local(path string) *Object {
+	tmp := must(os.CreateTemp("", "pack-"))
+	defer os.Remove(tmp.Name())
+	defer tmp.Close()
+	length := pack(tmp, []string{path})
+	pos := s.reserve(length)
+	must(io.CopyN(io.NewOffsetWriter(s.f, pos), io.NewSectionReader(tmp, 0, length), length))
+	return inspect(s.f, unpack(s.f, pos, length, 1)[0], nil)
+}
+func jsonBytes(v any) []byte { return must(json.Marshal(v)) }
+func config() Config {
+	path := os.Getenv("PASIV_NIX_CONFIG")
+	if path == "" {
+		path = "/etc/pasiv-nix.json"
+	}
+	var c Config
+	check(json.Unmarshal(must(os.ReadFile(path)), &c))
+	require(filepath.IsAbs(c.State) && !strings.HasPrefix(c.State, prefix), "invalid state directory")
+	check(os.MkdirAll(c.State, 0700))
+	if c.VolumeBytes != 0 {
+		c.Volume = device(c.VolumeBytes)
+	}
+	if c.Role == "builder" && c.ResultBytes != 0 {
+		c.Result = device(c.ResultBytes)
+		require(c.Result != c.Volume, "overlapping PMEM devices")
+	}
+	return c
+}
+
+// Linux assigns PMEM device names dynamically, including a private Pasiv
+// checkpoint device. Match the configured capacity and reject ambiguity.
+func device(size int64) string {
+	require(size > 2<<20 && size%(2<<20) == 0, "invalid PMEM size")
+	for i := 0; i < 50; i++ {
+		match := ""
+		for _, p := range must(filepath.Glob("/sys/block/pmem*/size")) {
+			sectors := must(strconv.ParseInt(strings.TrimSpace(string(must(os.ReadFile(p)))), 10, 64))
+			if sectors*512 == size {
+				require(match == "", "ambiguous PMEM capacity")
+				match = "/dev/" + filepath.Base(filepath.Dir(p))
+			}
+		}
+		if match != "" {
+			return match
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	panic("missing PMEM device")
+}
