@@ -36,6 +36,7 @@ fn boot_a_blank_vm_in_the_tools_initrd() {
             assert_eq!(request_vm["kind"], "vm");
             assert_eq!(request_vm["spec"]["memory_mib"], 768);
             assert_eq!(request_vm["spec"]["guest_checkpoint"], false);
+            assert_eq!(request_vm["spec"]["exportable"], true);
             let mut spec = request_vm["spec"].clone();
             reply(&create, json!({"pod":"new","vm":"v"}));
 
@@ -60,6 +61,21 @@ fn boot_a_blank_vm_in_the_tools_initrd() {
     );
     assert!(output.status.success());
     assert_eq!(output.stdout, b"new\n");
+}
+
+#[test]
+fn create_a_vm_with_settings_only_exports() {
+    for flags in [&["--exportable", "false"][..], &["--exportable=false"]] {
+        let mut args = vec!["run", "tools", "--blank", "--initrd", "-d"];
+        args.extend_from_slice(flags);
+        let output = run(&args, |listener| {
+            state(listener);
+            let create = accept(listener);
+            assert_eq!(request(&create)["spec"]["exportable"], false);
+            reply(&create, json!({"error":"test create failure"}));
+        });
+        assert!(String::from_utf8_lossy(&output.stderr).contains("test create failure"));
+    }
 }
 
 #[test]
@@ -673,12 +689,12 @@ fn sidecar_appends_to_the_running_pod_and_preserves_its_source() {
             assert_eq!(request(&s), json!({"version":1,"op":"copy","pod":"image"}));
             reply(
                 &s,
-                json!({"pod":"temp","vms":[{"vm":"child","generation":1,"spec":{"pod":"temp","mode":"container","tty":true}}]}),
+                json!({"pod":"temp","vms":[{"vm":"child","generation":1,"spec":{"pod":"temp","mode":"container","tty":true,"exportable":false}}]}),
             );
             let s = accept(l);
             assert_eq!(
                 request(&s),
-                json!({"version":1,"op":"update","kind":"vm","id":"child","generation":1,"spec":{"pod":"p","mode":"container","tty":true}})
+                json!({"version":1,"op":"update","kind":"vm","id":"child","generation":1,"spec":{"pod":"p","mode":"container","tty":true,"exportable":false}})
             );
             reply(&s, json!({"vm":"child","pod":"p"}));
             let s = accept(l);

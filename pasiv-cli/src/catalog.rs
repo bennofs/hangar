@@ -410,6 +410,10 @@ impl<'a> Catalog<'a> {
         let name = r.pod.as_str();
         let existing = self.lookup(name)?;
         let new = existing.is_none() || r.sidecar.is_some();
+        ensure!(
+            new || r.exportable.is_none(),
+            "--exportable can only be set when creating a VM"
+        );
         let source = if let Some(sidecar) = &r.sidecar {
             validate(sidecar)?;
             let p = existing.with_context(|| not_found(name))?;
@@ -495,7 +499,7 @@ impl<'a> Catalog<'a> {
             || {
                 json!({
                     "mode":"container","backend":"firecracker","nested":false,"checkpoint":"full","tty":false,
-                    "interfaces":10,"uplink":false,"guest_checkpoint":false
+                    "interfaces":10,"uplink":false,"guest_checkpoint":false,"exportable":true
                 })
             },
             |p| p["vms"][0]["spec"].clone(),
@@ -528,6 +532,9 @@ impl<'a> Catalog<'a> {
         let managed = temporary || (!firmware && cfg["mode"] != "systemd");
         if let Some(nested) = r.nested {
             cfg["nested"] = json!(nested);
+        }
+        if let Some(exportable) = r.exportable {
+            cfg["exportable"] = json!(exportable);
         }
         if let Some(policy) = &r.checkpoint {
             cfg["checkpoint"] = json!(policy);

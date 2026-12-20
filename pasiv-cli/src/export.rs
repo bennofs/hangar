@@ -88,9 +88,10 @@ fn extract(
         vm["vm"] == id && vm["pod"] == *pod,
         "The export belongs to a different VM"
     );
+    let settings_only = vm["spec"]["exportable"] == false;
     let checkpoint = match vm["status"]["checkpoint"].as_str() {
         Some("none") => false,
-        Some("disk" | "full") => true,
+        Some("disk" | "full") => !settings_only,
         _ => bail!("Pasiv returned an invalid checkpoint type"),
     };
     let tmp = tempfile::Builder::new()
@@ -107,7 +108,7 @@ fn extract(
         match recv_limited(input, 512 << 10)? {
             Item::File { path, size } => {
                 ensure!(
-                    valid_path(&path, checkpoint),
+                    !settings_only && valid_path(&path, checkpoint),
                     "Pasiv sent an unexpected file name {path:?}"
                 );
                 // Exclusive creation rejects duplicate names, including filesystem aliases.
@@ -124,8 +125,11 @@ fn extract(
     }
 
     let disk = dir.join("disk");
-    ensure!(disk.is_file(), "The export did not include a disk");
-    let source = if checkpoint || dir.join("tpm-state").try_exists()? {
+    ensure!(
+        settings_only || disk.is_file(),
+        "The export did not include a disk"
+    );
+    let source = if settings_only || checkpoint || dir.join("tpm-state").try_exists()? {
         ensure!(
             !checkpoint || dir.join("checkpoint/disk").is_file(),
             "The export did not include the checkpoint disk"
@@ -207,6 +211,39 @@ mod tests {
         assert_eq!(&fs::read(path.join("tpm-state"))?[..2], &[1, 2]);
         assert!(path.join("settings.json").is_file());
         assert_eq!(fs::read_dir(temp.path())?.count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn non_exportable_vm_keeps_only_settings_even_with_a_checkpoint() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("out");
+        let vm =
+            json!({"vm":"v","pod":"p","spec":{"exportable":false},"status":{"checkpoint":"full"}});
+        let header = frame(json!({"type":"begin","vm":vm}));
+        let done = frame(json!({"type":"done"}));
+        assert!(unpack(&path, std::slice::from_ref(&header)).is_err());
+        for name in [
+            "disk",
+            "tpm-state",
+            "checkpoint/disk",
+            "checkpoint/state/memory",
+        ] {
+            let items = [
+                header.clone(),
+                file(name),
+                frame(json!({"type":"end_file"})),
+                done.clone(),
+            ];
+            assert!(unpack(&path, &items).is_err());
+            assert_eq!(fs::read_dir(temp.path())?.count(), 0);
+        }
+        unpack(&path, &[header, done])?;
+        assert_eq!(fs::read_dir(&path)?.count(), 1);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&fs::read(path.join("settings.json"))?)?,
+            vm
+        );
         Ok(())
     }
 

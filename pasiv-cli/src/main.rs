@@ -215,6 +215,9 @@ struct Run {
     /// Enable or disable nested virtualization on x86-64
     #[arg(help_heading = "VM settings", long,num_args=0..=1,require_equals=true,default_missing_value="true")]
     nested: Option<bool>,
+    /// Include VM files in exports (default true, inherited on copy). False exports only settings.json.
+    #[arg(help_heading = "VM settings", long, num_args=0..=1, default_missing_value="true")]
+    exportable: Option<bool>,
     /// Give the VM a direct uplink
     #[arg(help_heading = "VM settings", long)]
     online: bool,

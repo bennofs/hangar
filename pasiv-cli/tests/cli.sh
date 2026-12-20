@@ -134,20 +134,26 @@ test "$rebooted" != "$boot"
 # Give the helper a bootable disk of its own. Only the helper should boot.
 # Only VMs with full checkpoints can request a pod checkpoint.
 expect_failure pasiv run "$copy" --initrd --blank -d --checkpoint disk --guest-checkpoint
-pasiv run "$copy" --initrd --blank -d --checkpoint full --guest-checkpoint
+# Exports normally include VM files. Restrict this VM and its copies to settings.json.
+pasiv run "$copy" --initrd --blank -d --checkpoint full --guest-checkpoint --exportable false
 pasiv inspect "$copy/main" | jq -e '.spec.guest_checkpoint == true' >/dev/null
 prepare_guest_disk "$copy"
 pasiv run "$vm" --sidecar helper --from "$copy" -d
+pasiv inspect "$vm/helper" | jq -e '.spec.exportable == false' >/dev/null
 test "$(pasiv exec --tty=false "$vm/helper" cat /proc/sys/kernel/random/boot_id)" != "$rebooted"
 test "$(pasiv exec --tty=false "$vm" cat /proc/sys/kernel/random/boot_id)" = "$rebooted"
 # Revoke the copied permission on just the running helper.
 pasiv update "$vm/helper" --guest-checkpoint=false
 pasiv inspect "$vm/helper" | jq -e '.spec.guest_checkpoint == false' >/dev/null
 pasiv rm "$vm/helper"
-for name in "$vm" "$copy"; do
-  pasiv kill "$name"
-  pasiv rm "$name"
-done
+pasiv kill "$vm"
+pasiv rm "$vm"
+
+pasiv kill "$copy"
+pasiv export "$copy" "$tmp/settings"
+test "$(ls -A "$tmp/settings")" = settings.json
+jq -e '.spec.exportable == false' "$tmp/settings/settings.json" >/dev/null
+pasiv rm "$copy"
 
 example '7. Copy a checkpoint and resume a waiting shell'
 if [[ ${PASIV_SNAPSHOTS:-} == 1 ]]; then

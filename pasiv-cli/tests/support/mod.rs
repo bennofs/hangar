@@ -101,7 +101,7 @@ pub(super) fn running_pod(l: &TcpListener) {
     reply(
         &s,
         json!({
-            "pods":[{"pod":"image","vms":[{"spec":{"mode":"container","pod":"image"}}]},{"pod":"p","spec":{"frozen":false},"status":{"state":"running"},
+            "pods":[{"pod":"image","vms":[{"spec":{"mode":"container","pod":"image","exportable":false}}]},{"pod":"p","spec":{"frozen":false},"status":{"state":"running"},
                 "vms":[{"vm":"v","pod":"p"}]}],
             "metadata":[
                 {"extension":"pasiv/cli/v1","name":"name/test","spec":{"owner":{"pod":"p"}}},
