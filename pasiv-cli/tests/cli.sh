@@ -260,4 +260,84 @@ test "$(pasiv inspect "$vm" | jq -er .id)" = "$(cat "$tmp/first")"
 test "$(pasiv inspect "$copy" | jq -er .id)" = "$(cat "$tmp/second")"
 test "$(cat "$tmp/first")" != "$(cat "$tmp/second")"
 
+example '11. Clone local byte ranges and share volumes with another VM'
+
+# Use the two blank VMs from step 10. The default disk is the local root
+# volume. Omit the byte count for a sparse, host-capacity volume.
+owner=$(cat "$tmp/second")
+consumer=$(cat "$tmp/first")
+expect_failure pasiv remove-volume "$vm" root
+pasiv volume "$copy" work 67108864
+pasiv volume "$vm" scratch
+pasiv share "$copy" work "$consumer" ro
+pasiv volume "$copy" work 134217728
+pasiv inspect "$copy" | jq -e --arg peer "$consumer" \
+  '.spec.volumes.work | .size_bytes == 134217728 and .share[$peer] == "ro"' >/dev/null
+pasiv stop "$vm"
+pasiv stop "$copy"
+
+# Both volumes must belong to the invoking VM. Length and offsets are in
+# bytes. Sharing work grants access for attachments only.
+pasiv clone-range "$vm" root scratch 4096 --destination-offset 4096
+pasiv clone-range "$vm" scratch root 4096 --source-offset 4096
+pasiv share "$copy" work "$consumer" rw
+expect_failure pasiv clone-range "$vm" work scratch 4096
+expect_failure pasiv clone-range "$vm" scratch work 4096
+
+# Reserve slots with run --pmems or update. Assign or clear individual slots
+# with pmem and unpmem. A local volume needs no --owner.
+pasiv update "$vm" --pmems 2
+pasiv pmem "$vm" 0 scratch
+pasiv pmem "$vm" 1 work --owner "$owner"
+pasiv inspect "$vm" | jq -e --arg owner "$owner" \
+  '.spec.pmem_links["0"].volume == "scratch" and .spec.pmem_links["1"].vm == $owner' >/dev/null
+pasiv unpmem "$vm" 1
+pasiv unpmem "$vm" 0
+pasiv update "$vm" --pmems 0
+pasiv share "$copy" work "$consumer" none
+
+example '12. Use a shared disk and protect active attachments'
+
+pasiv share "$copy" work "$consumer" rw
+pasiv disk "$vm" work --owner "$owner"
+# Exports include only owned volumes. The local root is always stored at
+# disk, even when the VM boots from an imported volume.
+pasiv export "$vm" "$tmp/volumes"
+test -f "$tmp/volumes/disk"
+test -f "$tmp/volumes/volumes/scratch"
+test ! -e "$tmp/volumes/volumes/work"
+pasiv run "$vm" --initrd -d
+pasiv volume "$copy" work 268435456
+# Shrinking a block-only volume truncates it. This blank disk is unmounted.
+# With real data, shrink the guest filesystem and partitions first.
+pasiv volume "$copy" work 134217728
+pasiv volume "$vm" small 67108864
+pasiv disk "$vm" small
+pasiv disk "$vm" work --owner "$owner"
+pasiv remove-volume "$vm" small
+expect_failure pasiv remove-volume "$copy" work
+expect_failure pasiv rm "$copy"
+pasiv pause "$vm"
+expect_failure pasiv remove-volume "$copy" work
+expect_failure pasiv rm "$copy"
+pasiv resume "$vm"
+pasiv stop "$vm"
+
+# Any active PMEM mapping prevents truncation, even for an imported volume.
+pasiv disk "$vm" root
+pasiv update "$vm" --pmems 1
+pasiv pmem "$vm" 0 work --owner "$owner"
+pasiv run "$vm" --initrd -d
+expect_failure pasiv volume "$copy" work 67108864
+pasiv pause "$vm"
+expect_failure pasiv volume "$copy" work 67108864
+pasiv resume "$vm"
+pasiv stop "$vm"
+
+# Stopped consumers do not pin the volume. Clear the dangling assignment
+# before the next boot. Removing a volume permanently deletes its data.
+pasiv remove-volume "$copy" work
+pasiv unpmem "$vm" 0
+pasiv remove-volume "$vm" scratch
+
 echo 'All CLI examples passed.'

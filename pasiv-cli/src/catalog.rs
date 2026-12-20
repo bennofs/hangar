@@ -13,7 +13,15 @@ pub struct Catalog<'a> {
     names: BTreeMap<String, Value>,
 }
 
-fn configure_vm(spec: &mut Value, enabled: Option<bool>, memory_mib: Option<u64>) -> Result<()> {
+pub(super) fn configure_vm(
+    spec: &mut Value,
+    enabled: Option<bool>,
+    memory_mib: Option<u64>,
+    pmems: Option<u8>,
+) -> Result<()> {
+    if let Some(count) = pmems {
+        spec["pmems"] = json!(count);
+    }
     if let Some(mib) = memory_mib {
         spec["memory_mib"] = json!(mib);
     }
@@ -271,16 +279,11 @@ impl<'a> Catalog<'a> {
         println!("{}", id(&vm));
         Ok(())
     }
-    pub fn update(
-        &self,
-        target: &str,
-        enabled: Option<bool>,
-        memory_mib: Option<u64>,
-    ) -> Result<()> {
+    pub fn edit(&self, target: &str, change: impl FnOnce(&mut Value) -> Result<()>) -> Result<()> {
         let vm = self.find(target)?;
         ensure!(!frozen(vm), "cannot change a frozen VM");
         let mut spec = vm["spec"].clone();
-        configure_vm(&mut spec, enabled, memory_mib)?;
+        change(&mut spec)?;
         self.api.mutate("update", vm, json!({"spec":spec}))?;
         Ok(())
     }
@@ -342,6 +345,7 @@ impl<'a> Catalog<'a> {
                         && r.checkpoint.is_none()
                         && r.guest_checkpoint.is_none()
                         && r.memory_mib.is_none()
+                        && r.pmems.is_none()
                         && r.uplink.is_none()
                         && (r.tty.is_none() || !r.command.is_empty()),
                     "cannot reconfigure a running VM"
@@ -386,6 +390,7 @@ impl<'a> Catalog<'a> {
             || {
                 json!({
                     "mode":"container","backend":"firecracker","nested":false,"checkpoint":"full","tty":false,
+                    "volumes":{"root":{}},"disk":{"volume":"root"},"pmems":0,"pmem_links":{},
                     "interfaces":10,"uplink":"none","links":{},"frozen":false,"guest_checkpoint":false,"exportable":true
                 })
             },
@@ -423,7 +428,7 @@ impl<'a> Catalog<'a> {
         if let Some(policy) = &r.checkpoint {
             cfg["checkpoint"] = json!(policy);
         }
-        configure_vm(&mut cfg, r.guest_checkpoint, r.memory_mib)?;
+        configure_vm(&mut cfg, r.guest_checkpoint, r.memory_mib, r.pmems)?;
         if let Some(backend) = r.backend {
             cfg["backend"] = json!(backend);
         } else if firmware {
@@ -458,8 +463,15 @@ impl<'a> Catalog<'a> {
             Some(vm) if new => self.api.mutate("copy", vm, json!({}))?,
             Some(vm) => vm.clone(),
         };
-        // Preserve the copy's unfrozen state, network links and extension data.
-        for key in ["frozen", "links", "extensions"] {
+        // Keep the destination's volumes, links, frozen state and extensions.
+        for key in [
+            "frozen",
+            "links",
+            "volumes",
+            "disk",
+            "pmem_links",
+            "extensions",
+        ] {
             if let Some(value) = vm["spec"].get(key) {
                 cfg[key] = value.clone();
             } else if let Some(spec) = cfg.as_object_mut() {

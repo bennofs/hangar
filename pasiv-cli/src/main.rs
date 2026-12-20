@@ -80,7 +80,7 @@ enum Op {
         #[arg(long, value_name = "NAME")]
         to_namespace: Option<String>,
     },
-    /// Delete a stopped or frozen VM
+    /// Delete a stopped or frozen VM with no active volume imports by other VMs
     #[command(visible_aliases = ["delete", "remove"])]
     Rm { vm: String },
     #[command(about = "Execute a command over vsock\n")]
@@ -102,11 +102,14 @@ enum Op {
     Update {
         vm: String,
         /// Allow this VM to request checkpoints (requires full checkpoints)
-        #[arg(long, action=clap::ArgAction::Set, num_args=0..=1, require_equals=true, default_missing_value="true", required_unless_present="memory_mib")]
+        #[arg(long, action=clap::ArgAction::Set, num_args=0..=1, require_equals=true, default_missing_value="true", required_unless_present_any=["memory_mib","pmems"])]
         guest_checkpoint: Option<bool>,
         /// Memory in MiB (0 = host capacity). Live on Firecracker, cold boot only on Cloud Hypervisor
         #[arg(long)]
         memory_mib: Option<u64>,
+        /// Number of persistent memory slots
+        #[arg(long)]
+        pmems: Option<u8>,
     },
     #[command(about = "Show a VM by name or ID\n")]
     Inspect { vm: String },
@@ -139,6 +142,54 @@ enum Op {
     },
     /// Remove the local end of a link
     Unlink { vm: String, interface: u8 },
+    /// Create or resize an owned volume, preserving its grants
+    Volume {
+        vm: String,
+        name: String,
+        /// Omit for a sparse volume sized to host filesystem capacity
+        size_bytes: Option<u64>,
+    },
+    /// Delete an owned volume once detached from all active VMs
+    RemoveVolume { vm: String, name: String },
+    /// Select a local or shared volume as the VM disk
+    Disk {
+        vm: String,
+        volume: String,
+        /// Global VM ID of the owner (defaults to this VM)
+        #[arg(long)]
+        owner: Option<String>,
+    },
+    /// Grant or revoke access to a named volume
+    Share {
+        vm: String,
+        name: String,
+        /// Global VM ID of the recipient
+        peer: String,
+        #[arg(value_parser = ["ro", "rw", "none"])]
+        access: String,
+    },
+    /// Assign a local or shared volume to a zero-based persistent memory slot
+    Pmem {
+        vm: String,
+        slot: u8,
+        volume: String,
+        /// Global VM ID of the volume owner (defaults to this VM)
+        #[arg(long)]
+        owner: Option<String>,
+    },
+    /// Clear a persistent memory slot
+    Unpmem { vm: String, slot: u8 },
+    /// Reflink a byte range between this VM's own volumes, overwriting the destination
+    CloneRange {
+        vm: String,
+        source: String,
+        destination: String,
+        length: u64,
+        #[arg(long, default_value_t = 0)]
+        source_offset: u64,
+        #[arg(long, default_value_t = 0)]
+        destination_offset: u64,
+    },
     /// Read host or VM usage
     Metrics { vm: Option<String> },
     /// Print the recent serial log
@@ -153,6 +204,14 @@ enum Op {
         #[arg(long)]
         if_hash: String,
     },
+}
+
+fn volume_ref(volume: String, owner: Option<String>) -> Value {
+    let mut reference = json!({"volume":volume});
+    if let Some(owner) = owner {
+        reference["vm"] = json!(owner);
+    }
+    reference
 }
 
 #[derive(Clone, Copy, ValueEnum, Serialize)]
@@ -210,6 +269,9 @@ struct Run {
     /// Set guest memory in MiB (0 = host capacity)
     #[arg(help_heading = "VM settings", long)]
     memory_mib: Option<u64>,
+    /// Number of persistent memory slots
+    #[arg(help_heading = "VM settings", long)]
+    pmems: Option<u8>,
     /// Enable or disable nested virtualization on x86-64
     #[arg(help_heading = "VM settings", long,num_args=0..=1,require_equals=true,default_missing_value="true")]
     nested: Option<bool>,
@@ -638,7 +700,95 @@ fn run() -> Result<()> {
             vm,
             guest_checkpoint,
             memory_mib,
-        } => c.update(&vm, guest_checkpoint, memory_mib),
+            pmems,
+        } => c.edit(&vm, |spec| {
+            catalog::configure_vm(spec, guest_checkpoint, memory_mib, pmems)
+        }),
+        Op::Volume {
+            vm,
+            name,
+            size_bytes,
+        } => c.edit(&vm, |spec| {
+            let item = &mut spec["volumes"][&name];
+            if item.is_null() {
+                *item = json!({"share":{}});
+            }
+            if let Some(size) = size_bytes {
+                item["size_bytes"] = json!(size);
+            } else {
+                item.as_object_mut()
+                    .context("Invalid volume")?
+                    .remove("size_bytes");
+            }
+            Ok(())
+        }),
+        Op::RemoveVolume { vm, name } => c.edit(&vm, |spec| {
+            ensure!(
+                spec["volumes"]
+                    .as_object_mut()
+                    .and_then(|v| v.remove(&name))
+                    .is_some(),
+                "Unknown volume {name}"
+            );
+            Ok(())
+        }),
+        Op::Disk { vm, volume, owner } => c.edit(&vm, |spec| {
+            spec["disk"] = volume_ref(volume, owner);
+            Ok(())
+        }),
+        Op::Share {
+            vm,
+            name,
+            peer,
+            access,
+        } => c.edit(&vm, |spec| {
+            ensure!(spec["volumes"][&name].is_object(), "Unknown volume {name}");
+            let volume = &mut spec["volumes"][&name];
+            if access == "none" {
+                if let Some(grants) = volume.get_mut("share").and_then(Value::as_object_mut) {
+                    grants.remove(&peer);
+                }
+            } else {
+                volume["share"][peer] = json!(access);
+            }
+            Ok(())
+        }),
+        Op::Pmem {
+            vm,
+            slot,
+            volume,
+            owner,
+        } => c.edit(&vm, |spec| {
+            spec["pmem_links"][slot.to_string()] = volume_ref(volume, owner);
+            Ok(())
+        }),
+        Op::Unpmem { vm, slot } => c.edit(&vm, |spec| {
+            if let Some(links) = spec["pmem_links"].as_object_mut() {
+                links.remove(&slot.to_string());
+            }
+            Ok(())
+        }),
+        Op::CloneRange {
+            vm,
+            source,
+            destination,
+            length,
+            source_offset,
+            destination_offset,
+        } => {
+            api.mutate(
+                "clone_range",
+                c.find(&vm)?,
+                json!({
+                    "source": volume_ref(source, None),
+                    "destination": volume_ref(destination, None),
+                    "source_offset": source_offset,
+                    "destination_offset": destination_offset,
+                    "length": length
+                }),
+            )?;
+            Ok(())
+        }
         Op::Network { vm, mode } => c.network(&vm, mode),
         Op::Link {
             vm,

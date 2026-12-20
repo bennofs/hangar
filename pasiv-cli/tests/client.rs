@@ -28,6 +28,8 @@ fn boot_a_blank_vm_in_the_tools_initrd() {
             "-d",
             "--memory-mib",
             "768",
+            "--pmems",
+            "2",
         ],
         |listener| {
             state(listener);
@@ -35,6 +37,9 @@ fn boot_a_blank_vm_in_the_tools_initrd() {
             let request_vm = request(&create);
             assert_eq!(request_vm["kind"], "vm");
             assert_eq!(request_vm["spec"]["memory_mib"], 768);
+            assert_eq!(request_vm["spec"]["pmems"], 2);
+            assert_eq!(request_vm["spec"]["disk"], json!({"volume":"root"}));
+            assert_eq!(request_vm["spec"]["volumes"], json!({"root":{}}));
             assert_eq!(request_vm["spec"]["guest_checkpoint"], false);
             assert_eq!(request_vm["spec"]["exportable"], true);
             assert_eq!(request_vm["spec"]["uplink"], "none");
@@ -795,6 +800,125 @@ fn networking_updates_only_the_local_declaration() {
             reply(&s, json!({}));
         });
         assert!(out.status.success());
+    }
+}
+
+#[test]
+fn volume_edits_preserve_unrelated_settings() {
+    let mut spec =
+        json!({"volumes":{"root":{}},"pmems":0,"pmem_links":{},"extensions":{"other/setting":42}});
+    for (args, key, expected) in [
+        (
+            vec!["volume", "v", "data"],
+            "volumes",
+            json!({"root":{},"data":{"share":{}}}),
+        ),
+        (
+            vec!["share", "v", "data", "peer", "ro"],
+            "volumes",
+            json!({"root":{},"data":{"share":{"peer":"ro"}}}),
+        ),
+        (
+            vec!["volume", "v", "data", "8589934592"],
+            "volumes",
+            json!({"root":{},"data":{"size_bytes":8589934592u64,"share":{"peer":"ro"}}}),
+        ),
+        (
+            vec!["volume", "v", "data"],
+            "volumes",
+            json!({"root":{},"data":{"share":{"peer":"ro"}}}),
+        ),
+        (
+            vec!["share", "v", "data", "peer", "none"],
+            "volumes",
+            json!({"root":{},"data":{"share":{}}}),
+        ),
+        (vec!["update", "v", "--pmems", "2"], "pmems", json!(2)),
+        (
+            vec!["pmem", "v", "0", "data"],
+            "pmem_links",
+            json!({"0":{"volume":"data"}}),
+        ),
+        (
+            vec!["pmem", "v", "1", "logs", "--owner", "peer"],
+            "pmem_links",
+            json!({"0":{"volume":"data"},"1":{"volume":"logs","vm":"peer"}}),
+        ),
+        (
+            vec!["unpmem", "v", "0"],
+            "pmem_links",
+            json!({"1":{"volume":"logs","vm":"peer"}}),
+        ),
+        (
+            vec!["disk", "v", "boot", "--owner", "peer"],
+            "disk",
+            json!({"volume":"boot","vm":"peer"}),
+        ),
+        (vec!["disk", "v", "root"], "disk", json!({"volume":"root"})),
+        (
+            vec!["remove-volume", "v", "data"],
+            "volumes",
+            json!({"root":{}}),
+        ),
+    ] {
+        let out = run(&args, |l| {
+            let catalog = accept(l);
+            request(&catalog);
+            reply(
+                &catalog,
+                json!({"metadata":[],"vms":[{"vm":"v","generation":7,"spec":spec}]}),
+            );
+            spec[key] = expected;
+            let update = accept(l);
+            assert_eq!(
+                request(&update),
+                json!({"version":1,"op":"update","kind":"vm","id":"v","generation":7,"spec":spec})
+            );
+            reply(&update, json!({}));
+        });
+        assert!(out.status.success(), "{out:?}");
+    }
+}
+
+#[test]
+fn clone_range_resolves_the_caller_and_uses_local_volumes() {
+    let out = run(
+        &[
+            "clone-range",
+            "builder",
+            "a",
+            "b",
+            "4096",
+            "--source-offset",
+            "8589934592",
+            "--destination-offset",
+            "8192",
+        ],
+        |l| {
+            state(l);
+            let s = accept(l);
+            assert_eq!(
+                request(&s),
+                json!({"version":1,"op":"clone_range","vm":"src",
+            "source":{"volume":"a"},"destination":{"volume":"b"},
+            "length":4096,"source_offset":8589934592u64,"destination_offset":8192})
+            );
+            reply(&s, json!({}));
+        },
+    );
+    assert!(out.status.success(), "{out:?}");
+}
+
+#[test]
+fn clone_range_rejects_owner_options() {
+    for option in ["--source-owner", "--destination-owner"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_pasiv"))
+            .args(["clone-range", "builder", "a", "b", "4096", option, "other"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2));
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains(option), "{err}");
     }
 }
 
