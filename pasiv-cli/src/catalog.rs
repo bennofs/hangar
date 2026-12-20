@@ -575,11 +575,13 @@ impl<'a> Catalog<'a> {
             Some(p) => p.clone(),
         };
         let vm = &p["vms"][0];
-        // A copy belongs to its own pod, even when its machine settings match.
-        if let Some(pod) = vm["spec"].get("pod") {
-            cfg["pod"] = pod.clone();
-        } else if let Some(spec) = cfg.as_object_mut() {
-            spec.remove("pod");
+        // Keep the destination VM's identity and extension data when applying settings.
+        for key in ["pod", "extensions"] {
+            if let Some(value) = vm["spec"].get(key) {
+                cfg[key] = value.clone();
+            } else if let Some(spec) = cfg.as_object_mut() {
+                spec.remove(key);
+            }
         }
         let updated;
         let vm = if cfg != vm["spec"] {

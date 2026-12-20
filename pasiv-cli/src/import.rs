@@ -546,7 +546,10 @@ impl Import {
             api.mutate("stop", &pod, json!({}))?;
             ensure!(!INTERRUPTED.load(Ordering::Relaxed), "import interrupted");
             if online {
-                api.mutate("update", &pod["vms"][0], json!({"spec":{"uplink":false}}))?;
+                let vm = &pod["vms"][0];
+                let mut spec = vm["spec"].clone();
+                spec["uplink"] = json!(false);
+                api.mutate("update", vm, json!({"spec":spec}))?;
             }
             let details = json!({"digest":hash,"fs":(!raw).then(||kind.get_name()),"size":length,"command":command});
             Ok(details)

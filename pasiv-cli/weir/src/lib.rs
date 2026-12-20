@@ -263,6 +263,10 @@ mod tests {
     #[test]
     fn leaves_resource_rules_to_pasiv() {
         for mut req in [
+            json!({"op":"create","kind":"vm","spec":{"extensions":{"e/path":[1,null]}},"allowed_extensions":["e"]}),
+            json!({"op":"update","kind":"metadata","id":"m","generation":1,"spec":{},"allowed_extensions":["e"]}),
+            json!({"op":"delete","kind":"metadata","id":"m","allowed_extensions":["e"]}),
+            json!({"op":"replace","pod":"p","from":"q","if_hash":"h","allowed_extensions":["e","f"]}),
             json!({"op":"get","kind":"namespace","id":"p"}),
             json!({"op":"get","kind":"vm","id":""}),
             json!({"op":"create","kind":"pod","spec":{}}),
@@ -282,6 +286,8 @@ mod tests {
     fn rejects_unknown_or_malformed_requests() {
         for mut req in [
             json!({"op":"unknown"}),
+            json!({"op":"delete","kind":"metadata","id":"m","allowed_extensions":"e"}),
+            json!({"op":"copy","pod":"p","allowed_extensions":["e"]}),
             json!({"op":"export","pod":"p"}),
             json!({"op":"get"}),
             json!({"op":"get","kind":"namespace"}),

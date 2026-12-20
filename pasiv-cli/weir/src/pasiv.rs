@@ -1,5 +1,5 @@
 //! Public wire types from pasiv/server/src/api.rs, Git blob
-//! c2d669e64ac4fe2aded72f741c3c96762b1d58d3.
+//! 29bcdc799834704b9b3cbb29b98dce2cc52f1cbf.
 //! Use Weirwall’s re-export of serde_cbor::Value.
 use serde::{Deserialize, Serialize};
 
@@ -48,16 +48,22 @@ pub(crate) enum BrokerOp {
         watch: bool,
     },
     Create {
+        #[serde(default)]
+        allowed_extensions: Vec<String>,
         kind: Kind,
         spec: weirwall_weir::Value,
     },
     Update {
+        #[serde(default)]
+        allowed_extensions: Vec<String>,
         kind: Kind,
         id: String,
         generation: u64,
         spec: weirwall_weir::Value,
     },
     Delete {
+        #[serde(default)]
+        allowed_extensions: Vec<String>,
         kind: Kind,
         id: String,
     },
@@ -107,6 +113,8 @@ pub(crate) enum SupervisorOp {
         pod: String,
     },
     Replace {
+        #[serde(default)]
+        allowed_extensions: Vec<String>,
         pod: String,
         from: String,
         if_hash: String,

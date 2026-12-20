@@ -116,7 +116,7 @@ pub(super) fn record(l: &TcpListener, data: Value) {
     let s = accept(l);
     assert_eq!(
         request(&s),
-        json!({"op":"create","kind":"metadata","version":1,
+        json!({"op":"create","kind":"metadata","allowed_extensions":["pasiv"],"version":1,
         "spec":{"extension":"pasiv/cli/v1","owner":{"pod":"new"},"data":data}})
     );
     reply(&s, json!({"generation":1}));

@@ -346,7 +346,11 @@ impl Api {
         send(&s, &req)?;
         Ok(s)
     }
-    fn call(&self, op: &str, req: Value) -> Result<Value> {
+    fn call(&self, op: &str, mut req: Value) -> Result<Value> {
+        // Only the CLI's own catalog records need extension write access.
+        if req["kind"] == "metadata" && matches!(op, "create" | "update" | "delete") {
+            req["allowed_extensions"] = json!(["pasiv"]);
+        }
         recv(&mut BufReader::new(self.open(op, req)?))
     }
     fn create(&self, spec: &Value) -> Result<Value> {

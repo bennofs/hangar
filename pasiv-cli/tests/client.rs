@@ -150,7 +150,7 @@ fn memory_update_preserves_other_settings() {
         let output = run(&args, |listener| {
             let catalog = accept(listener);
             request(&catalog);
-            let mut spec = json!({"checkpoint":"full","guest_checkpoint":true,"memory_mib":768});
+            let mut spec = json!({"checkpoint":"full","guest_checkpoint":true,"memory_mib":768,"extensions":{"other/settings":[1,null,{"a":false}]}});
             reply(
                 &catalog,
                 json!({"metadata":[],"pods":[{"pod":"pod","vms":[{"vm":"v","generation":7,"spec":spec}]}]}),
@@ -654,7 +654,7 @@ fn copy_binds_a_stopped_vm_without_freezing_or_starting_it() {
             let s = accept(l);
             assert_eq!(
                 request(&s),
-                json!({"op":"create","kind":"metadata","version":1,
+                json!({"op":"create","kind":"metadata","allowed_extensions":["pasiv"],"version":1,
                 "spec":{"extension":"pasiv/cli/v1","name":"name/clone","owner":{"pod":"new"},"data":{}}})
             );
             reply(&s, json!({"generation":1}));
@@ -709,7 +709,7 @@ fn sidecar_appends_to_the_running_pod_and_preserves_its_source() {
             let s = accept(l);
             assert_eq!(
                 request(&s),
-                json!({"version":1,"op":"update","kind":"metadata","id":"m","generation":2,
+                json!({"version":1,"op":"update","kind":"metadata","allowed_extensions":["pasiv"],"id":"m","generation":2,
             "spec":{"extension":"pasiv/cli/v1","owner":{"pod":"p"},"data":{"source":"bar","vm_names":{"1":"cache"}}}})
             );
             reply(&s, json!({}));
@@ -787,7 +787,7 @@ fn import_boots_tools_and_runs_helper_as_secondary_process() {
             reply(&s, json!({"pod":"new","vm":"v"}));
             let s = accept(l);
             assert_eq!(request(&s)["id"], "new");
-            let pod = json!({"pod":"new","generation":1,"spec":{"links":[],"frozen":false},"vms":[{"vm":"v","generation":1}]});
+            let pod = json!({"pod":"new","generation":1,"spec":{"links":[],"frozen":false},"vms":[{"vm":"v","generation":1,"spec":{"uplink":true,"extensions":{"other/key":null}}}]});
             reply(&s, pod.clone());
             let s = accept(l);
             assert_eq!(
@@ -818,7 +818,7 @@ fn import_boots_tools_and_runs_helper_as_secondary_process() {
             let s = accept(l);
             assert_eq!(
                 request(&s),
-                json!({"version":1,"op":"update","kind":"vm","id":"v","generation":1,"spec":{"uplink":false}})
+                json!({"version":1,"op":"update","kind":"vm","id":"v","generation":1,"spec":{"uplink":false,"extensions":{"other/key":null}}})
             );
             reply(&s, json!({}));
             let s = accept(l);
@@ -1212,7 +1212,7 @@ fn clone_update_uses_the_destination_pod() {
             reply(
                 &s,
                 json!({"pod":"new","vms":[{"pod":"new","vm":"v","generation":1,
-            "spec":{"pod":"new","mode":"container"}}]}),
+            "spec":{"pod":"new","mode":"container","extensions":{"other/settings":42}}}]}),
             );
             let s = accept(l);
             let update = request(&s);
@@ -1221,6 +1221,8 @@ fn clone_update_uses_the_destination_pod() {
             assert_eq!(update["id"], "v");
             assert_eq!(update["spec"]["pod"], "new");
             assert_eq!(update["spec"]["uplink"], true);
+            assert_eq!(update["spec"]["extensions"], json!({"other/settings":42}));
+            assert!(update.get("allowed_extensions").is_none());
             reply(&s, json!({"error":"test update failure"}));
             let s = accept(l);
             assert_eq!(
@@ -1244,7 +1246,7 @@ fn failed_copy_removes_only_the_new_copy() {
         let s = accept(l);
         assert_eq!(
             request(&s),
-            json!({"op":"create","kind":"metadata","version":1,
+            json!({"op":"create","kind":"metadata","allowed_extensions":["pasiv"],"version":1,
             "spec":{"extension":"pasiv/cli/v1","name":"name/other","owner":{"pod":"new"},"data":{}}})
         );
         reply(&s, json!({"error":"metadata name already exists"}));
