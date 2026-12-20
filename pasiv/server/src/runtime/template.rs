@@ -43,7 +43,7 @@ fn fingerprint(v: &Vm, kvm: Option<&str>) -> Result<String> {
         })
         .collect();
     let inputs = (
-        "pasiv-boot-v1",
+        "pasiv-boot-v2",
         env::var("PASIV_GUEST")?,
         binary(v)?.canonicalize()?,
         fs::read_to_string("/proc/version")?,

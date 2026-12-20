@@ -153,6 +153,7 @@ struct PodSpec {
 struct Machine {
     backend: Backend,
     nested: bool,
+    balloon_mib: u32,
     #[serde(deserialize_with = "persistent_mode")]
     mode: BootMode,
     checkpoint: Checkpoint,
@@ -173,6 +174,14 @@ struct Runtime {
     cpus: u16,
     #[serde(skip)]
     memory: u64,
+    #[serde(default)]
+    balloon_mib: Option<u32>,
+    #[serde(skip)]
+    balloon_poll: Option<Instant>,
+    #[serde(skip)]
+    balloon_applied: Option<Instant>,
+    #[serde(default)]
+    oom: bool,
     #[serde(skip)]
     booted: Option<Instant>,
     #[serde(skip)]
@@ -275,6 +284,8 @@ impl Vm {
             "spec":VmSpec {pod:Some(self.pod.clone()),machine:self.machine.clone()},
             "status":{
                 "running":self.live.running,"exit":self.live.exit,
+                "balloon_mib":self.live.balloon_mib.filter(|_|self.live.running),
+                "oom":(self.live.running && !self.mode().firmware()).then_some(self.live.oom),
                 "checkpoint":self.saved(),"checkpoint_slot":self.checkpoint,
                 "checkpoint_boot":self.live.saved_mode,
                 "boot":self.live.active.filter(|_|self.live.running),
@@ -311,6 +322,9 @@ impl Pod {
         );
         for v in &self.vms {
             let m = &v.machine;
+            if m.balloon_mib != 0 {
+                runtime::memory::validate_balloon(m.balloon_mib, supervisor::host_capacity()?.1)?;
+            }
             ensure!(
                 !m.mode.firmware() || m.backend == Backend::CloudHypervisor,
                 "firmware requires cloud-hypervisor"
@@ -848,6 +862,7 @@ mod tests {
         assert_eq!(spec.pod.as_deref(), Some("p"));
         assert!(spec.machine.tty);
         assert!(!spec.machine.nested);
+        assert_eq!(spec.machine.balloon_mib, 0);
         let nested: VmSpec = serde_json::from_value(json!({"nested":true})).unwrap();
         assert!(nested.machine.nested);
         assert_eq!(serde_json::to_value(nested).unwrap()["nested"], true);
@@ -860,6 +875,7 @@ mod tests {
             json!({"stop_on_exit":false}),
             json!({"checkpoint":false}),
             json!({"nested":"true"}),
+            json!({"balloon_mib":-1}),
             json!({"pod":"p"}),
         ] {
             assert!(

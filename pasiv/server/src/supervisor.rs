@@ -542,7 +542,12 @@ impl Pod {
             let mut original = self.vms[i].machine.clone();
             original.checkpoint = vm.machine.checkpoint;
             let uplink = self.state == "running" && original.uplink != vm.machine.uplink;
-            if uplink {
+            let balloon = self.state == "running" && original.balloon_mib != vm.machine.balloon_mib;
+            if original.balloon_mib != vm.machine.balloon_mib {
+                vm.live.oom = false;
+                original.balloon_mib = vm.machine.balloon_mib;
+            }
+            if uplink || balloon {
                 ensure!(vm.live.running, "VM is restarting");
                 original.uplink = vm.machine.uplink;
             }
@@ -558,6 +563,14 @@ impl Pod {
                 if downgrade {
                     next.vms[i].downgrade()?;
                 }
+                if balloon {
+                    // A change acknowledges pressure under the old target.
+                    if let Some(w) = &self.vms[i].live.watch {
+                        w.oom_reported();
+                    }
+                    runtime::memory::set_balloon(&mut next.vms[i])?;
+                    runtime::memory::read_balloon(&mut next.vms[i]);
+                }
                 if uplink {
                     self.update_uplink(&mut next, i)
                 } else {
@@ -566,6 +579,9 @@ impl Pod {
             })();
             if result.is_ok() {
                 *self = next;
+            } else if balloon && self.vms[i].live.running {
+                runtime::memory::set_balloon(&mut self.vms[i])
+                    .context("restoring previous balloon target")?;
             }
             if downgrade {
                 self.prune_checkpoints();
@@ -854,6 +870,13 @@ impl Pod {
                     return self.stop();
                 }
                 self.schedule_restart(i);
+            } else {
+                let oom = w.oom_reported() && !v.live.oom;
+                let v = &mut self.vms[i];
+                v.live.oom |= oom;
+                if runtime::memory::poll_balloon(v) || oom {
+                    save(self, Some(i))?;
+                }
             }
         }
         Ok(())

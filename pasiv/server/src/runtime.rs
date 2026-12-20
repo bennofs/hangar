@@ -254,6 +254,7 @@ pub fn guest(v: &Vm, msg: Guest) -> Result<String> {
 pub struct Watch {
     pub pidfd: File,
     reboot: Option<std::os::unix::net::UnixListener>,
+    oom: Option<std::os::unix::net::UnixListener>,
 }
 impl Watch {
     pub fn wait_exit(&self, timeout: Duration) -> Result<bool> {
@@ -265,32 +266,70 @@ impl Watch {
         );
         Ok(n > 0)
     }
+    pub fn oom_reported(&self) -> bool {
+        let Some(s) = &self.oom else { return false };
+        // One allocation can trigger many deflations. Coalesce queued reports
+        // without letting a continuously writing guest starve the supervisor.
+        for i in 0..256 {
+            if s.accept().is_err() {
+                return i != 0;
+            }
+        }
+        true
+    }
     pub fn reboot_requested(&self) -> bool {
         self.reboot.as_ref().is_some_and(|s| s.accept().is_ok())
     }
 }
+#[test]
+fn coalesce_oom_reports() -> Result<()> {
+    use std::os::linux::net::SocketAddrExt;
+    use std::os::unix::net::SocketAddr;
+    let addr = SocketAddr::from_abstract_name(random(12)?.as_bytes())?;
+    let listener = UnixListener::bind_addr(&addr)?;
+    listener.set_nonblocking(true)?;
+    let watch = Watch {
+        pidfd: File::open("/dev/null")?,
+        reboot: None,
+        oom: Some(listener),
+    };
+    for _ in 0..10 {
+        UnixStream::connect_addr(&addr)?;
+    }
+    assert!(watch.oom_reported());
+    assert!(!watch.oom_reported());
+    Ok(())
+}
+
 pub(super) fn watch(v: &mut Vm, pid: u32) -> Result<()> {
     use rustix::process::{Pid, PidfdFlags, pidfd_open};
     let pid = Pid::from_raw(pid.try_into()?).context("invalid VMM PID")?;
     let pidfd = File::from(pidfd_open(pid, PidfdFlags::empty())?);
-    let reboot = if v.mode().firmware() {
-        None
-    } else {
-        // Stage outside the VMM-writable directory, then publish the host
-        // endpoint for vsock port 1025. Rebind it on broker recovery too.
-        let path = v.dir().join("reboot");
+    let listen = |name: &str, port: u16| -> Result<_> {
+        if v.mode().firmware() {
+            return Ok(None);
+        }
+        // Stage outside the VMM-writable directory and rebind on recovery.
+        let path = v.dir().join(name);
         let _ = fs::remove_file(&path);
         let dir = File::open(v.dir())?;
         let listener = std::os::unix::net::UnixListener::bind(format!(
-            "/proc/self/fd/{}/reboot",
+            "/proc/self/fd/{}/{name}",
             dir.as_raw_fd()
         ))?;
         listener.set_nonblocking(true)?;
         fs::set_permissions(&path, fs::Permissions::from_mode(0o666))?;
-        fs::rename(path, v.dir().join("jail/io/vsock_1025"))?;
-        Some(listener)
+        fs::rename(path, v.dir().join(format!("jail/io/vsock_{port}")))?;
+        Ok(Some(listener))
     };
-    v.live.watch = Some(Watch { pidfd, reboot }.into());
+    v.live.watch = Some(
+        Watch {
+            pidfd,
+            reboot: listen("reboot", 1025)?,
+            oom: listen("oom", 1027)?,
+        }
+        .into(),
+    );
     Ok(())
 }
 pub fn recover(v: &mut Vm) -> Result<()> {
@@ -299,7 +338,8 @@ pub fn recover(v: &mut Vm) -> Result<()> {
     if v.mode() == BootMode::Windows {
         tpm::verify(v)?;
     }
-    ensure_running(v)
+    ensure_running(v)?;
+    memory::set_balloon(v)
 }
 pub fn ensure_running(v: &Vm) -> Result<()> {
     // A broker crash during snapshot creation can leave the VMM paused.
@@ -660,7 +700,12 @@ pub fn boot(v: &mut Vm, start: &Start) -> Result<()> {
     }
     fault_point!("guest.sent");
     // Firecracker accepts resize requests only after driver activation.
+    v.live.oom = false;
     memory::expand(v)?;
+    if v.machine.balloon_mib != 0 || matches!(start, Start::Restore(_)) {
+        memory::set_balloon(v)?;
+    }
+    memory::read_balloon(v);
     verify(v)?;
     v.live.running = true;
     Ok(())
@@ -729,7 +774,7 @@ fn configure(v: &Vm, kvm: Option<&str>) -> Result<()> {
         put("/vsock", json!({"guest_cid":3,"uds_path":"/io/vsock"}))?;
         put(
             "/balloon",
-            json!({"amount_mib":0,"deflate_on_oom":true,"free_page_reporting":true}),
+            json!({"amount_mib":0,"stats_polling_interval_s":60,"deflate_on_oom":true,"free_page_reporting":true}),
         )?;
         put("/actions", json!({"action_type":"InstanceStart"}))?;
     } else {
@@ -750,7 +795,7 @@ fn configure(v: &Vm, kvm: Option<&str>) -> Result<()> {
             config["payload"] = json!({"kernel":"/kernel","initramfs":"/initrd","cmdline":cmdline});
             config["vsock"] = json!({"cid":3,"socket":"/io/vsock"});
         }
-        config["balloon"] = json!({"size":0,"free_page_reporting":true});
+        config["balloon"] = json!({"size":0,"deflate_on_oom":true,"free_page_reporting":true});
         put("/api/v1/vm.create", config)?;
         put("/api/v1/vm.boot", Value::Null)?;
     }

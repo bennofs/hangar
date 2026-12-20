@@ -110,6 +110,27 @@ example "Save and look up named metadata":
 
 # Image defaults and process streams
 
+example "Watch the guest inflate and release its balloon":
+  for backend in ["firecracker", "cloud-hypervisor"]:
+    let id = createPod(%*{"backend": backend, "balloon_mib": 32})
+    let main = mainVm(id)
+    doAssert status(main)["balloon_mib"].kind == JNull
+    api("start", %*{"pod": id, "initrd": true})
+    exec(main, "grep -q '^..1' /sys/bus/virtio/drivers/virtio_balloon/virtio*/features")
+    eventually status(main)["balloon_mib"] == %32
+    doAssert status(main)["oom"] == %false
+    for target in [64, 0]:
+      let machine = vm(main)
+      let spec = machine["spec"].copy()
+      spec["balloon_mib"] = %target
+      let updated = updateVm(main, machine["generation"].getInt, spec)
+      doAssert updated["spec"]["balloon_mib"] == %target
+      eventually status(main)["balloon_mib"] == %target
+      doAssert vm(main)["generation"] == updated["generation"]
+    api("stop", %*{"pod": id})
+    doAssert status(main)["balloon_mib"].kind == JNull
+    deletePod(id)
+
 example "Reuse the pre-disk checkpoint and keep late module loading available":
   for backend in ["firecracker", "cloud-hypervisor"]:
     let id = createPod(%*{"backend": backend})

@@ -63,7 +63,19 @@ a read lock during restore. On a mismatch one supervisor rebuilds the same
 slot under an exclusive lock and writes the hash last. Allow temporary disk
 space for a full guest RAM image during generation. Firecracker plugs RAM
 before capture. Cloud Hypervisor uses fixed RAM for copy-on-write restore.
-Both enable balloon free-page reporting.
+Both enable balloon free-page reporting and deflation on OOM.
+
+Controllers set `spec.balloon_mib` to the amount of RAM to reclaim in MiB.
+Zero (the default) releases the balloon. The target applies at boot, after
+restore and on live changes. Watch `status.balloon_mib` for the actual
+inflated size, which is null while stopped or unavailable. Pasiv retries
+unmet targets at five-second intervals.
+
+Pasiv Linux guests report global kernel OOM events even when balloon
+deflation avoids a kill. `status.oom` stays true until the controller changes
+the balloon target or the VM starts again. It is null for stopped VMs and
+firmware guests. Controllers should reduce the target on OOM. Deflation
+cannot guarantee that a workload survives sustained memory pressure.
 
 **Guest modules** — The guest checks the root filesystem signature after
 restore and tries the other supported filesystems if necessary. The tools
