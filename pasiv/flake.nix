@@ -30,6 +30,8 @@
         systemd = import ./tests/systemd.nix { inherit pkgs; };
         uefi = import ./tests/uefi.nix { inherit pkgs; inherit (pasiv) guest; inherit (pasiv.guest) kernel; };
         fault-injection = pasiv.override { faultInjection = true; };
+      } // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isx86_64 {
+        pmem-probe = import ./tests/pmem { inherit pkgs; inherit (pasiv) guest; };
       });
 
     nixosModules.default = import ./module.nix self.packages;
