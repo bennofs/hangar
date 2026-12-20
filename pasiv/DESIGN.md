@@ -47,7 +47,26 @@ inner VM because the backends may not preserve nested CPU state.
 
 **Metadata and watches** — Each metadata object belongs to one extension and has a global, pod or VM owner. Named objects are unique by extension and name within a namespace. Pods, VMs and metadata objects have independent generations. Watches can follow a namespace or an individual object. Lifecycle events publish the full affected pod or VM resource without changing its generation. Status and host capacity are read-only.
 
-**Guest modules** — The guest preloads common drivers and checks the root filesystem signature and tries the other supported filesystems if necessary. The tools
+**Shared Linux boot** — Container, exec, systemd and tools boots start from
+a host-local, read-only memory checkpoint. The first boot builds it in the
+usual VMM sandbox with a blank disk and no uplink. The guest preloads common
+drivers, including filesystems and networking, and waits on vsock before
+loading virtio-blk. The broker supplies fresh randomness, wall time and the
+systemd choice on each restore. Only then does Linux discover the current
+disk. UEFI, Windows and explicit full checkpoint restores bypass this path.
+
+Each backend has one slot under `/var/lib/pasiv/templates` per nested KVM
+setting and initrd (tools or installed Linux). A hash inside the slot covers
+the guest and VMM store paths, host kernel and CPU features, and virtual
+hardware including interface count and disk capacity. Supervisors share
+a read lock during restore. On a mismatch one supervisor rebuilds the same
+slot under an exclusive lock and writes the hash last. Allow temporary disk
+space for a full guest RAM image during generation. Firecracker plugs RAM
+before capture. Cloud Hypervisor uses fixed RAM for copy-on-write restore.
+Both enable balloon free-page reporting.
+
+**Guest modules** — The guest checks the root filesystem signature after
+restore and tries the other supported filesystems if necessary. The tools
 initrd can mount a freshly formatted disk without specifying its type.
 
 The guest build packages a compressed subset of the kernel modules with their

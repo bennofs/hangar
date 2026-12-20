@@ -2,6 +2,7 @@
 #include <linux/module.h>
 #include <linux/net.h>
 #include <linux/reboot.h>
+#include <linux/random.h>
 #include <net/net_namespace.h>
 #include <uapi/linux/vm_sockets.h>
 
@@ -39,9 +40,20 @@ static int reset_on_poweroff(struct sys_off_data *data)
 }
 #endif
 
+// Not all VMMs and architectures provide VMGenID. Force a synchronous
+// reseed with fresh host randomness before PID 1 opens the guest disk.
+static char fork_seed[65];
+module_param_string(fork_seed, fork_seed, sizeof(fork_seed), 0);
+
 static int __init pasiv_lifecycle_init(void)
 {
-	int ret = register_reboot_notifier(&reboot_notifier);
+	int ret;
+
+	if (strlen(fork_seed) != sizeof(fork_seed) - 1)
+		return -EINVAL;
+	add_vmfork_randomness(fork_seed, sizeof(fork_seed) - 1);
+	memzero_explicit(fork_seed, sizeof(fork_seed));
+	ret = register_reboot_notifier(&reboot_notifier);
 	if (ret)
 		return ret;
 #ifdef CONFIG_X86

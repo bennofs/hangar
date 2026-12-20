@@ -34,12 +34,36 @@ fn mount(src: &str, target: &str, kind: &str, flags: MountFlags) -> Result<()> {
     mount::mount(src, target, kind, flags, None)?;
     Ok(())
 }
-fn init() -> Result<bool> {
+fn listener(port: u32) -> Result<Socket> {
+    let listener = Socket::new(Domain::VSOCK, Type::STREAM, None)?;
+    listener.bind(&SockAddr::vsock(u32::MAX, port))?;
+    listener.listen(128)?;
+    Ok(listener)
+}
+
+fn init() -> Result<(bool, bool)> {
     for (s, p) in [("devtmpfs", "/dev"), ("proc", "/proc"), ("sysfs", "/sys")] {
         mount(s, p, s, MountFlags::empty())?
     }
     let cmdline = fs::read_to_string("/proc/cmdline")?;
-    modules::boot(&cmdline)?;
+    modules::preload(&cmdline)?;
+    ensure!(
+        !std::path::Path::new("/sys/block/vda").try_exists()?,
+        "disk discovered before boot checkpoint"
+    );
+    let gate = listener(BOOT_PORT)?;
+    eprintln!("{BOOT_READY}");
+    let (connection, _) = gate.accept()?;
+    drop(gate);
+    let mut socket = UnixStream::from(std::os::fd::OwnedFd::from(connection));
+    let identity: BootIdentity = recv(&mut BufReader::new(&socket))?;
+    rustix::time::clock_settime(
+        rustix::time::ClockId::Realtime,
+        identity.realtime.try_into()?,
+    )?;
+    modules::resume(&identity.seed)?;
+    send(&mut socket, &())?;
+    drop(socket);
     for _ in 0..200 {
         if fs::metadata("/dev/vda").is_ok() {
             break;
@@ -74,7 +98,7 @@ fn init() -> Result<bool> {
     if fs::create_dir("/tmp").is_ok() {
         fs::set_permissions("/tmp", fs::Permissions::from_mode(0o1777))?;
     }
-    Ok(initrd)
+    Ok((initrd, identity.systemd))
 }
 // Keep filesystem probing inside the VM, including for raw uploads.
 fn mount_disk(device: &str, target: &str, flags: MountFlags) -> Result<()> {
@@ -825,11 +849,8 @@ fn main() -> Result<()> {
         std::io::stdin().read_to_string(&mut systemd_error)?;
         false
     } else {
-        let initrd = init()?;
-        if fs::read_to_string("/proc/cmdline")?
-            .split_whitespace()
-            .any(|a| a == "pasiv.systemd=1")
-        {
+        let (initrd, systemd) = init()?;
+        if systemd {
             return start_systemd();
         }
         // BusyBox sends SIGTERM for reboot and SIGUSR2 for poweroff.
@@ -876,9 +897,7 @@ fn main() -> Result<()> {
         }
     });
     let systemd_error = Arc::new(systemd_error);
-    let listener = Socket::new(Domain::VSOCK, Type::STREAM, None)?;
-    listener.bind(&SockAddr::vsock(u32::MAX, 1024))?;
-    listener.listen(128)?;
+    let listener = listener(1024)?;
     loop {
         let Ok((s, _)) = listener.accept() else {
             continue;

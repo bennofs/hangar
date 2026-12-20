@@ -2,6 +2,7 @@
 use super::*;
 pub mod memory;
 mod sparse;
+mod template;
 mod tpm;
 use std::io::BufRead;
 use std::os::{
@@ -34,11 +35,18 @@ fn unit_pid(unit: &str) -> Result<u32> {
         .and_then(|pid| Ok(pid.parse()?))
         .with_context(|| format!("reading MainPID for {unit}"))
 }
+fn ram_file(backend: Backend) -> &'static str {
+    match backend {
+        Backend::Firecracker => "ram",
+        Backend::CloudHypervisor => "memory-ranges",
+    }
+}
+
 pub fn verify_ram(path: &Path) -> Result<()> {
     let meta = path.symlink_metadata()?;
     ensure!(
         meta.is_file() && meta.uid() == 0 && meta.mode() & 0o222 == 0,
-        "invalid Firecracker RAM backing"
+        "invalid snapshot backing"
     );
     Ok(())
 }
@@ -211,14 +219,18 @@ fn read_header_line(r: &mut impl BufRead, line: &mut String, limit: usize) -> Re
     ensure!(n <= limit, "oversized API headers");
     Ok(n)
 }
-pub fn stream(v: &Vm, msg: &Guest) -> Result<UnixStream> {
+fn connect_guest(v: &Vm, port: u32) -> Result<UnixStream> {
     let mut s = socket(v, "vsock").context("connecting to guest vsock")?;
-    s.write_all(b"CONNECT 1024\n")?;
+    writeln!(s, "CONNECT {port}")?;
     let mut line = String::new();
     BufReader::new((&s).take(128))
         .read_line(&mut line)
-        .with_context(|| format!("VM {} waiting for vsock CONNECT 1024", v.id))?;
+        .with_context(|| format!("VM {} waiting for vsock CONNECT {port}", v.id))?;
     ensure!(line.starts_with("OK "), "vsock not ready");
+    Ok(s)
+}
+pub fn stream(v: &Vm, msg: &Guest) -> Result<UnixStream> {
+    let s = connect_guest(v, 1024)?;
     send(&s, msg)?;
     Ok(s)
 }
@@ -408,24 +420,8 @@ pub fn stop(v: &Vm) -> Result<()> {
     }
     Ok(())
 }
-pub fn boot(v: &mut Vm, start: &Start, attach: impl FnOnce(&Vm) -> Result<()>) -> Result<()> {
-    ensure!(pid(v)? == 0, "already running");
-    let kvm = if v.machine.nested {
-        Some(
-            ["intel", "amd"]
-                .into_iter()
-                .find(|vendor| {
-                    fs::read_to_string(format!("/sys/module/kvm_{vendor}/parameters/nested"))
-                        .is_ok_and(|value| matches!(value.trim(), "Y" | "1"))
-                })
-                .context("nested KVM is unavailable or disabled on the host")?,
-        )
-    } else {
-        None
-    };
-    // An interrupted boot may have created the namespace, veth or firewall
-    // before ever starting a VMM.
-    stop(v).context("clearing previous VM runtime before boot")?;
+// Template generation uses the same isolated systemd unit as normal boots.
+fn launch(v: &mut Vm, state: Option<&Path>, building: bool) -> Result<PathBuf> {
     let jail = v.dir().join("jail");
     if jail.exists() {
         fs::remove_dir_all(&jail)?
@@ -505,11 +501,18 @@ pub fn boot(v: &mut Vm, start: &Start, attach: impl FnOnce(&Vm) -> Result<()>) -
             ))
         }
     }
-    let disk = v.dir().join("disk");
+    let disk = if building {
+        // Never expose tenant data to a VM whose RAM will be shared.
+        let path = jail.join("blank");
+        File::create_new(&path)?.set_len(v.dir().join("disk").metadata()?.len())?;
+        path
+    } else {
+        v.dir().join("disk")
+    };
     property(&format!("BindPaths={}:/disk0", disk.display()));
     property(&format!("StandardOutput=file:{}/serial", v.dir().display()));
     property(&format!("Slice=pasiv-{}.slice", v.pod));
-    if let Start::Restore(p) = start {
+    if let Some(p) = state {
         property(&format!("BindReadOnlyPaths={}:/state", p.display()))
     }
     let fc = v.machine.backend == Backend::Firecracker;
@@ -549,9 +552,40 @@ pub fn boot(v: &mut Vm, start: &Start, attach: impl FnOnce(&Vm) -> Result<()>) -
     if v.mode() == BootMode::Windows {
         tpm::verify(v)?;
     }
-    attach(v)?;
+    network::tap(v)?;
     fault_point!("vm.network.ready");
-    if let Start::Restore(state) = start {
+    Ok(process)
+}
+
+pub fn boot(v: &mut Vm, start: &Start) -> Result<()> {
+    ensure!(pid(v)? == 0, "already running");
+    let kvm = if v.machine.nested {
+        Some(
+            ["intel", "amd"]
+                .into_iter()
+                .find(|vendor| {
+                    fs::read_to_string(format!("/sys/module/kvm_{vendor}/parameters/nested"))
+                        .is_ok_and(|value| matches!(value.trim(), "Y" | "1"))
+                })
+                .context("nested KVM is unavailable or disabled on the host")?,
+        )
+    } else {
+        None
+    };
+    // An interrupted boot may have created the namespace, veth or firewall
+    // before ever starting a VMM.
+    stop(v).context("clearing previous VM runtime before boot")?;
+    let template = if matches!(start, Start::Cold) && !v.mode().firmware() {
+        Some(template::acquire(v, kvm)?)
+    } else {
+        None
+    };
+    let state = match start {
+        Start::Cold => template.as_ref().map(|t| t.state.as_path()),
+        Start::Restore(path) => Some(path.as_path()),
+    };
+    let process = launch(v, state, false)?;
+    if let Some(state) = state {
         let mounts = fs::read_to_string(process.join("mountinfo"))?;
         ensure!(
             mounts.lines().any(|line| {
@@ -563,10 +597,11 @@ pub fn boot(v: &mut Vm, start: &Start, attach: impl FnOnce(&Vm) -> Result<()>) -
             }),
             "snapshot backing is writable"
         );
-        if fc {
-            let ram = process.join("root/state/ram");
-            verify_ram(&ram)?;
-            ensure!(same(&ram, &state.join("ram"))?, "unexpected RAM backing");
+        let ram = ram_file(v.machine.backend);
+        let backing = process.join("root/state").join(ram);
+        verify_ram(&backing)?;
+        ensure!(same(&backing, &state.join(ram))?, "unexpected RAM backing");
+        if v.machine.backend == Backend::Firecracker {
             api(
                 v,
                 "PUT",
@@ -574,21 +609,19 @@ pub fn boot(v: &mut Vm, start: &Start, attach: impl FnOnce(&Vm) -> Result<()>) -
                 json!({"snapshot_path":"/state/vm","mem_backend":{"backend_type":"File","backend_path":"/state/ram"},"resume_vm":true}),
             )?;
         } else {
-            // Cloud Hypervisor does not support COW mappings with virtio-mem.
-            let mode = if memory::boot_mib(v) < v.live.memory {
-                "Copy"
-            } else {
-                "CopyOnWrite"
-            };
             api(
                 v,
                 "PUT",
                 "/api/v1/vm.restore",
-                json!({"source_url":"file:///state","memory_restore_mode":mode,"resume":true}),
+                json!({"source_url":"file:///state","memory_restore_mode":"CopyOnWrite","resume":true}),
             )?;
         }
     } else {
         configure(v, kvm)?;
+    }
+    if let Some(loaded) = template {
+        drop(loaded);
+        template::resume(v)?;
     }
     if !v.mode().firmware() {
         // A single vsock attempt can consume the whole 10s socket timeout
@@ -639,13 +672,9 @@ fn configure(v: &Vm, kvm: Option<&str>) -> Result<()> {
     // Allow some hotplugged blocks to hold kernel allocations (including
     // page metadata) when boot memory is small relative to total RAM.
     let mut cmdline = format!(
-        "console=ttyS0 reboot=k panic=1 quiet random.trust_cpu=on memhp_default_state=online memory_hotplug.online_policy=auto-movable{}",
+        "console=ttyS0 reboot=k panic=1 quiet random.trust_cpu=on memhp_default_state=online memory_hotplug.online_policy=auto-movable systemd.getty_auto=no{}",
         if v.mode() == BootMode::Initrd {
             " pasiv.initrd=1"
-        } else if v.mode() == BootMode::Systemd {
-            // Clients use vsock. A generated serial getty can block boot on
-            // dev-ttyS0.device when a container image has no udev daemon.
-            " pasiv.systemd=1 systemd.getty_auto=no"
         } else {
             ""
         }
@@ -711,10 +740,6 @@ fn configure(v: &Vm, kvm: Option<&str>) -> Result<()> {
             "serial":{"mode":"Tty"}, "console":{"mode":"Off"},
             "net":(0..machine.interfaces).map(|i|json!({"tap":format!("tap{i}"),"mac":v.mac(i)})).collect::<Vec<_>>()
         });
-        if extra != 0 {
-            config["memory"]["hotplug_method"] = json!("VirtioMem");
-            config["memory"]["hotplug_size"] = json!(extra << 20);
-        }
         if v.mode().firmware() {
             config["payload"] = json!({"firmware":"/firmware"});
             if v.mode() == BootMode::Windows {
@@ -783,6 +808,12 @@ pub fn snapshot(v: &Vm, dest: &Path) -> Result<()> {
     clear_snapshot_files(v)?;
     clone_storage(&v.dir(), dest)?;
     fault_point!("snapshot.disk");
+    save_memory(v)?;
+    fault_point!("snapshot.memory");
+    Ok(())
+}
+
+fn save_memory(v: &Vm) -> Result<()> {
     if v.machine.backend == Backend::Firecracker {
         api(
             v,
@@ -798,7 +829,6 @@ pub fn snapshot(v: &Vm, dest: &Path) -> Result<()> {
             json!({"destination_url":"file:///save"}),
         )?;
     }
-    fault_point!("snapshot.memory");
     Ok(())
 }
 
@@ -810,10 +840,7 @@ pub fn finish_snapshot(v: &Vm, dest: &Path) -> Result<()> {
         fs::remove_dir_all(&state)?;
     }
     fs::create_dir(&state)?;
-    let ram = match v.machine.backend {
-        Backend::Firecracker => "ram",
-        Backend::CloudHypervisor => "memory-ranges",
-    };
+    let ram = ram_file(v.machine.backend);
     for entry in fs::read_dir(&save)? {
         let entry = entry?;
         ensure!(

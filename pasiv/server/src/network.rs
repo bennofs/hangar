@@ -297,6 +297,11 @@ pub fn tap(v: &Vm) -> Result<()> {
             "user",
             &v.live.uid.to_string(),
         ])?;
+        // Cloud Hypervisor checks IFF_UP even for an isolated, unaddressed
+        // uplink. The sandbox cannot bring it up itself.
+        if i == 0 && v.machine.backend == Backend::CloudHypervisor && v.lease.is_none() {
+            local(&["link", "set", &tap, "up"])?;
+        }
         if i != 0 {
             let br = format!("br{i}");
             local(&["link", "add", &br, "type", "bridge", "mcast_snooping", "0"])?;

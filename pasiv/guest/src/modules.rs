@@ -1,8 +1,9 @@
-//! Preload common drivers at boot. The same
+//! Preload common drivers before the shared checkpoint. The same
 //! modprobe indexes serve early boot, kernel requests and manual late loads.
 use anyhow::{Result, ensure};
 use rustix::{mount, system};
 use std::{
+    ffi::CString,
     fs::{self, File},
     os::{fd::AsRawFd, unix::fs::FileExt},
     process::Command,
@@ -14,10 +15,7 @@ fn load(name: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn boot(cmdline: &str) -> Result<()> {
-    system::init_module(&fs::read("/lifecycle.ko")?, c"")?;
-    fs::remove_file("/lifecycle.ko")?;
-    load("virtio_blk")?;
+pub fn preload(cmdline: &str) -> Result<()> {
     for name in fs::read_to_string("/boot-modules")?.split_whitespace() {
         load(name)?;
     }
@@ -29,6 +27,17 @@ pub fn boot(cmdline: &str) -> Result<()> {
         }
     }
     Ok(())
+}
+
+pub fn resume(seed: &str) -> Result<()> {
+    ensure!(
+        seed.len() == 64 && seed.bytes().all(|b| b.is_ascii_hexdigit()),
+        "invalid boot seed"
+    );
+    let args = CString::new(format!("fork_seed={seed}"))?;
+    system::init_module(&fs::read("/lifecycle.ko")?, &args)?;
+    fs::remove_file("/lifecycle.ko")?;
+    load("virtio_blk")
 }
 
 // The signature is a hint only. The filesystem driver validates the volume.

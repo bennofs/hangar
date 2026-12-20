@@ -19,6 +19,16 @@ pub struct Defaults {
 }
 pub const DEFAULT_PATH: &str = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
+// A separate pre-disk listener accepts only this message, never workload RPCs.
+pub const BOOT_PORT: u32 = 1026;
+pub const BOOT_READY: &str = "pasiv: waiting for boot identity";
+#[derive(Serialize, Deserialize)]
+pub struct BootIdentity {
+    pub seed: String,
+    pub realtime: std::time::Duration,
+    pub systemd: bool,
+}
+
 #[derive(Serialize, Deserialize)]
 pub enum Guest {
     Run(Job),

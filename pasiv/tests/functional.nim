@@ -15,6 +15,7 @@ example "Create a VM and inspect its new pod":
   let podId = machine["pod"]
   doAssert machine["spec"]["pod"] == podId
   doAssert machine["spec"]["nested"] == %false
+  doAssert machine["spec"]["interfaces"] == %10
   doAssert machine["spec"]["mode"] == %"container"
   doAssert machine["spec"]["checkpoint"] == %"full"
   doAssert machine["generation"] == %1
@@ -109,7 +110,7 @@ example "Save and look up named metadata":
 
 # Image defaults and process streams
 
-example "Preload common drivers and load additional modules after switching roots":
+example "Reuse the pre-disk checkpoint and keep late module loading available":
   for backend in ["firecracker", "cloud-hypervisor"]:
     let id = createPod(%*{"backend": backend})
     let main = mainVm(id)
@@ -119,6 +120,7 @@ example "Preload common drivers and load additional modules after switching root
     exec(main, "test -d /sys/module/" & transport)
     exec(main, """
       set -e
+      test -d /sys/class/net/eth9
       for driver in ext4 virtio_blk virtio_net virtio_balloon virtio_mem xfs btrfs overlay wireguard; do
         test -d /sys/module/$driver
       done
@@ -135,7 +137,17 @@ example "Preload common drivers and load additional modules after switching root
       test -d /sys/module/wireguard
       /run/modprobe fs-btrfs
       grep -qw btrfs /proc/filesystems
+      echo updated >/marker
     """)
+    let boot = exec(main, "cat /proc/sys/kernel/random/boot_id")
+    let slot = store / "templates" / (backend & "-plain-linux")
+    let backing = slot / "state" / (if backend == "firecracker": "ram" else: "memory-ranges")
+    let before = getFileInfo(backing).id
+    api("stop", %*{"pod": id})
+    api("start", %*{"pod": id, "exec": true})
+    doAssert getFileInfo(backing).id == before
+    doAssert exec(main, "cat /marker") == "updated\n"
+    doAssert exec(main, "cat /proc/sys/kernel/random/boot_id") != boot
     destroy(id)
 
 example "Prepare a disk and boot its default command":
@@ -430,7 +442,7 @@ if existsEnv("PASIV_SNAPSHOTS"):
     expectError("restore", %*{"pod": src})
     expectError("create", %*{"kind": "vm", "spec": {"pod": src}})
     api("kill", %*{"pod": src})
-    # Cloud Hypervisor packs plugged ranges into a shorter RAM file.
+    # Both backends sparsify zero pages in the RAM file.
     if hostMiB() >= 2048:
       for n in vmIds(src):
         let dir = store / n / "checkpoint-a/state"

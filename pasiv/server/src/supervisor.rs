@@ -119,7 +119,7 @@ fn boot(v: &mut Vm, mode: BootMode, restore: bool) -> Result<()> {
     let _ = fs::remove_file(v.dir().join("serial.log"));
     v.live.log.lock().unwrap().clear();
     serial(v)?;
-    runtime::boot(v, &start, network::tap)?;
+    runtime::boot(v, &start)?;
     v.live.booted = Some(Instant::now());
     if !restore {
         match v.mode() {
