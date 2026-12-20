@@ -399,6 +399,13 @@ impl Pod {
         }
         self.state("stopped")
     }
+    fn remove_restore_backups(&self) {
+        for v in &self.vms {
+            for name in ["disk.before", "tpm-state.before"] {
+                let _ = fs::remove_file(v.dir().join(name));
+            }
+        }
+    }
     fn start(&mut self, restore: bool, temporary: Option<BootMode>) -> Result<()> {
         ensure!(!self.spec.frozen, "frozen pod");
         ensure!(self.state == "stopped", "stop first");
@@ -439,11 +446,7 @@ impl Pod {
         network::wire(&next.vms, &next.spec.links)?;
         next.state("running")?;
         *self = next;
-        for v in &self.vms {
-            for name in ["disk.before", "tpm-state.before"] {
-                let _ = fs::remove_file(v.dir().join(name));
-            }
-        }
+        self.remove_restore_backups();
         Ok(())
     }
     fn restart(&mut self, i: usize) -> Result<()> {
@@ -952,6 +955,7 @@ impl Pod {
     fn recover(&mut self) -> Result<()> {
         match self.state.as_str() {
             "running" => {
+                self.remove_restore_backups();
                 for v in &mut self.vms {
                     let p = runtime::pid(v)?;
                     if v.index != 0 && p == 0 {
@@ -1139,6 +1143,11 @@ mod crash_tests {
     }
 
     #[test]
+    fn no_orphans_after_delete() -> Result<()> {
+        check_recovery("delete")
+    }
+
+    #[test]
     fn no_orphans_after_copy() -> Result<()> {
         check_recovery("copy")
     }
@@ -1167,7 +1176,9 @@ mod crash_tests {
         };
         let result = (|| -> Result<()> {
             ensure!(run("setup")?.success(), "setup failed");
-            let point = if operation == "replace" {
+            let point = if operation == "delete" {
+                "delete.committed"
+            } else if operation == "replace" {
                 "replace.staged"
             } else if operation == "copy" || operation == "add" {
                 "clone.created"
@@ -1198,7 +1209,10 @@ mod crash_tests {
         if phase == "setup" || phase == "recover" {
             let interrupted = init()?;
             if phase == "recover" {
-                assert_eq!(interrupted.len(), usize::from(operation != "create"));
+                assert_eq!(
+                    interrupted.len(),
+                    usize::from(operation != "create" && operation != "delete")
+                );
             }
         }
         let mut c = db()?;
@@ -1222,7 +1236,7 @@ mod crash_tests {
                 assert_eq!(
                     pods.len(),
                     match operation.as_str() {
-                        "create" => 0,
+                        "create" | "delete" => 0,
                         "add" => 2,
                         _ => 1,
                     }
@@ -1251,7 +1265,9 @@ mod crash_tests {
                 assert_eq!(actual, expected, "orphaned VM storage after {operation}");
             }
             _ => {
-                if operation == "create" {
+                if operation == "delete" {
+                    delete(&all_pods(&c)?.remove(0))?;
+                } else if operation == "create" {
                     create_pod(&mut c, "test", NewPod::Blank(Machine::default()))?;
                 } else {
                     let mut pod = all_pods(&c)?.remove(0);

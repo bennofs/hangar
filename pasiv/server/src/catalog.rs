@@ -244,6 +244,10 @@ pub fn delete(p: &Pod) -> Result<()> {
     let t = c.transaction_with_behavior(Immediate)?;
     fault_point!("lock.catalog.delete");
     delete_owned_metadata(&t, &p.namespace, Resource::Pod(&p.id))?;
+    // At commit the journal takes ownership of the directories from the pod.
+    for v in &p.vms {
+        journal_storage(&t, v, None)?;
+    }
     ensure!(
         t.execute(
             "DELETE FROM pods WHERE namespace=? AND id=?",
@@ -253,8 +257,9 @@ pub fn delete(p: &Pod) -> Result<()> {
     );
     event(&t, &p.namespace, &json!({"deleted":true,"pod":p.id}))?;
     t.commit()?;
+    fault_point!("delete.committed");
     for v in &p.vms {
-        fs::remove_dir_all(v.dir())?;
+        rollback_provisioning(&mut c, v.storage())?;
     }
     Ok(())
 }
