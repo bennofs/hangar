@@ -1,9 +1,9 @@
 mod pasiv;
 
 use futures_util::future::{Either, select};
-use inlet_weir::{Bytes, Context, Denial, Value, from_slice, to_vec};
 use pasiv::{BrokerOp, Operation, Request, SupervisorOp};
 use std::pin::pin;
+use weirwall_weir::{Bytes, Context, Denial, Value, from_slice, to_vec};
 
 fn namespace_prefix<'a>(configuration: &'a Value, sub: Option<&'a str>) -> Option<&'a str> {
     let prefix = match configuration {
@@ -79,7 +79,7 @@ pub async fn handle(ctx: &Context, input: Bytes) -> Result<(), Denial> {
     }
 }
 
-inlet_weir::export!(handle);
+weirwall_weir::export!(handle);
 
 #[cfg(test)]
 mod tests {

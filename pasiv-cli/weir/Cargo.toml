@@ -7,7 +7,7 @@ edition = "2024"
 crate-type = ["cdylib"]
 
 [dependencies]
-inlet-weir = { path = "../../inlet/weir" }
+weirwall-weir = { path = "../../weirwall/weir" }
 serde = { version = "1", features = ["derive"] }
 futures-util = { version = "0.3", default-features = false }
 

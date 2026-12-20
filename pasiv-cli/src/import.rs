@@ -405,7 +405,7 @@ fn local_pull(source: &str) -> Result<File> {
     let path = d.path().join("archive");
     ensure!(
         Command::new("skopeo")
-            .env_remove("INLET_TOKEN")
+            .env_remove("WEIRWALL_TOKEN")
             .args([
                 "copy",
                 "--preserve-digests",

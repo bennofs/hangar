@@ -1,18 +1,18 @@
 #!/usr/bin/env bash
 # Run with "bash tests/cli.sh" on a dedicated test deployment.
-# With no Inlet URL or token, pasiv tries /run/pasiv.sock first. Local commands
+# With no Weirwall URL or token, pasiv tries /run/pasiv.sock first. Local commands
 # use the exact namespace (default: default), including cp --to-namespace.
 # To require local access, run pasiv --socket /run/pasiv.sock ls or export
-# PASIV_SOCKET=/run/pasiv.sock for this tutorial. This overrides Inlet settings.
+# PASIV_SOCKET=/run/pasiv.sock for this tutorial. This overrides Weirwall settings.
 # Otherwise, if the socket is unavailable, pasiv uses http://127.0.0.1:8080.
 #
-# For Inlet, unset PASIV_SOCKET and set INLET_URL to your Inlet origin.
-# Login and logout always use Inlet. Run pasiv login once and approve
+# For Weirwall, unset PASIV_SOCKET and set WEIRWALL_URL to your Weirwall origin.
+# Login and logout always use Weirwall. Run pasiv login once and approve
 # the link in your browser. Each command
 # requests access to the weir named pasiv using your saved login. If access
 # is granted later, retry the command without signing in again.
-# To skip login, set INLET_TOKEN to the token field returned by POST /session/token
-# for the pasiv weir. Your proxy must allow the inlet/1 upgrade on /stream.
+# To skip login, set WEIRWALL_TOKEN to the token field returned by POST /session/token
+# for the pasiv weir. Your proxy must allow the weirwall/1 upgrade on /stream.
 # Set PASIV_SNAPSHOTS=1 to include the checkpoint examples.
 set -euo pipefail
 

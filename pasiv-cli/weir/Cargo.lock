@@ -38,16 +38,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1b43ede17f21864e81be2fa654110bf1e793774238d86ef8555c37e6519c0403"
 
 [[package]]
-name = "inlet-weir"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_bytes",
- "serde_cbor",
- "talc",
-]
-
-[[package]]
 name = "itoa"
 version = "1.0.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -73,9 +63,9 @@ name = "pasiv-weir"
 version = "0.1.0"
 dependencies = [
  "futures-util",
- "inlet-weir",
  "serde",
  "serde_json",
+ "weirwall-weir",
 ]
 
 [[package]]
@@ -197,6 +187,16 @@ name = "unicode-ident"
 version = "1.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
+
+[[package]]
+name = "weirwall-weir"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_bytes",
+ "serde_cbor",
+ "talc",
+]
 
 [[package]]
 name = "zmij"

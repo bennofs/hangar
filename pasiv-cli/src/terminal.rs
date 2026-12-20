@@ -204,7 +204,7 @@ fn retry_attach(api: &Api, vm: &Value) -> Result<(BufReader<UnixStream>, bool)> 
     loop {
         thread::sleep(delay);
         let result = match api.transport.as_ref() {
-            Transport::Inlet(client) => client.resume(&api.namespace),
+            Transport::Weirwall(client) => client.resume(&api.namespace),
             Transport::Local { .. } => Ok(()),
         }
         .and_then(|_| api.attach(vm));

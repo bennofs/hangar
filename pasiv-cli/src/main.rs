@@ -17,8 +17,8 @@ mod catalog;
 mod error;
 mod export;
 mod import;
-mod inlet;
 mod terminal;
+mod weirwall;
 use catalog::Catalog;
 
 #[derive(Parser)]
@@ -28,10 +28,10 @@ use catalog::Catalog;
     after_help = "Use POD/NAME to select a member for VM operations. POD alone selects the main VM."
 )]
 struct Cli {
-    /// Inlet origin (defaults to http://127.0.0.1:8080 when local access is unavailable)
-    #[arg(long, env = "INLET_URL")]
-    inlet_url: Option<String>,
-    /// Require a direct Pasiv socket (auto-try /run/pasiv.sock unless INLET_URL or INLET_TOKEN is set)
+    /// Weirwall origin (defaults to http://127.0.0.1:8080 when local access is unavailable)
+    #[arg(long, env = "WEIRWALL_URL")]
+    weirwall_url: Option<String>,
+    /// Require a direct Pasiv socket (auto-try /run/pasiv.sock unless WEIRWALL_URL or WEIRWALL_TOKEN is set)
     #[arg(long, env = "PASIV_SOCKET")]
     socket: Option<PathBuf>,
     #[arg(long, env = "PASIV_NAMESPACE", default_value = "default")]
@@ -202,7 +202,7 @@ enum Transport {
         path: PathBuf,
         first: Mutex<Option<UnixStream>>,
     },
-    Inlet(inlet::Client),
+    Weirwall(weirwall::Client),
 }
 
 impl Transport {
@@ -217,7 +217,7 @@ impl Transport {
 
     fn stream(&self) -> Result<UnixStream> {
         match self {
-            Self::Inlet(client) => client.stream(),
+            Self::Weirwall(client) => client.stream(),
             Self::Local { path, first } => {
                 if let Some(stream) = first.lock().unwrap().take() {
                     return Ok(stream);
@@ -415,7 +415,7 @@ fn main() -> std::process::ExitCode {
 
 fn run() -> Result<()> {
     let Cli {
-        inlet_url,
+        weirwall_url,
         socket,
         namespace,
         op,
@@ -427,7 +427,7 @@ fn run() -> Result<()> {
             path,
             first: Mutex::default(),
         })
-    } else if inlet_url.is_none() && std::env::var_os("INLET_TOKEN").is_none() {
+    } else if weirwall_url.is_none() && std::env::var_os("WEIRWALL_TOKEN").is_none() {
         Transport::try_local("/run/pasiv.sock".into())
     } else {
         None
@@ -435,11 +435,12 @@ fn run() -> Result<()> {
     let (transport, sub) = if let Some(local) = local {
         (local, None)
     } else {
-        let inlet = inlet::Client::new(inlet_url.as_deref().unwrap_or("http://127.0.0.1:8080"))?;
-        let Some(sub) = inlet.authenticate(&op)? else {
+        let weirwall =
+            weirwall::Client::new(weirwall_url.as_deref().unwrap_or("http://127.0.0.1:8080"))?;
+        let Some(sub) = weirwall.authenticate(&op)? else {
             return Ok(());
         };
-        (Transport::Inlet(inlet), Some(sub))
+        (Transport::Weirwall(weirwall), Some(sub))
     };
     if let Op::Ls { all: true, json } = op {
         return catalog::list_all(

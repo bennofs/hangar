@@ -4,7 +4,7 @@ use sha2::{Digest, Sha256};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use tokio::runtime::Runtime;
 
-const STREAM_PROTOCOL: &str = "inlet/1";
+const STREAM_PROTOCOL: &str = "weirwall/1";
 
 #[derive(Deserialize, Serialize)]
 struct Pair {
@@ -53,7 +53,7 @@ impl Store {
     fn save(&self, pair: &Pair) -> Result<()> {
         ensure!(
             !pair.access_token.is_empty() && !pair.refresh_token.is_empty(),
-            "empty Inlet credentials"
+            "empty Weirwall credentials"
         );
         let mut tmp = tempfile::NamedTempFile::new_in(self.path.parent().unwrap())?;
         serde_json::to_writer(&mut tmp, pair)?;
@@ -78,7 +78,7 @@ pub struct Client {
 impl Client {
     pub fn new(origin: &str) -> Result<Self> {
         let url = Url::parse(origin).map_err(|_| {
-            anyhow::anyhow!("Invalid INLET_URL. Use an address such as https://inlet.example")
+            anyhow::anyhow!("Invalid WEIRWALL_URL. Use an address such as https://weirwall.example")
         })?;
         ensure!(
             matches!(url.scheme(), "http" | "https")
@@ -87,7 +87,7 @@ impl Client {
                 && url.password().is_none()
                 && url.query().is_none()
                 && url.fragment().is_none(),
-            "Use an HTTP or HTTPS Inlet address without credentials, a path, a query or a fragment"
+            "Use an HTTP or HTTPS Weirwall address without credentials, a path, a query or a fragment"
         );
         let http = Http::builder()
             .http1_only()
@@ -109,10 +109,10 @@ impl Client {
     pub fn authenticate(&self, op: &Op) -> Result<Option<String>> {
         if matches!(op, Op::Login) {
             let session = self.url.join("session")?;
-            let external = std::env::var("INLET_TOKEN");
+            let external = std::env::var("WEIRWALL_TOKEN");
             ensure!(
                 matches!(external, Err(std::env::VarError::NotPresent)),
-                "unset INLET_TOKEN to log in"
+                "unset WEIRWALL_TOKEN to log in"
             );
             self.runtime.block_on(self.login(session))?;
             return Ok(None);
@@ -121,14 +121,14 @@ impl Client {
     }
 
     pub fn resume(&self, namespace: &str) -> Result<()> {
-        if std::env::var_os("INLET_TOKEN").is_none() {
+        if std::env::var_os("WEIRWALL_TOKEN").is_none() {
             // Another CLI may have rotated the saved token while we were attached.
             let user = self
                 .session(false)?
                 .context("Sign in again with pasiv login")?;
             ensure!(
                 namespace.starts_with(&format!("{user}::")),
-                "Your Inlet account changed. Sign in with the original account to reconnect"
+                "Your Weirwall account changed. Sign in with the original account to reconnect"
             );
         }
         Ok(())
@@ -136,20 +136,20 @@ impl Client {
 
     fn session(&self, logout: bool) -> Result<Option<String>> {
         let session = self.url.join("session")?;
-        let external = std::env::var("INLET_TOKEN");
+        let external = std::env::var("WEIRWALL_TOKEN");
         self.runtime.block_on(async {
             let mut saved = None;
             let mut access;
             if let Ok(token) = external {
                 ensure!(
                     !token.is_empty(),
-                    "INLET_TOKEN is empty. Set it or unset it and run pasiv login"
+                    "WEIRWALL_TOKEN is empty. Set it or unset it and run pasiv login"
                 );
                 access = token;
             } else {
                 ensure!(
                     matches!(external, Err(std::env::VarError::NotPresent)),
-                    "invalid INLET_TOKEN"
+                    "invalid WEIRWALL_TOKEN"
                 );
                 let store = Store::lock(self.url.as_str())?;
                 let pair: Pair =
@@ -218,7 +218,7 @@ impl Client {
             check_availability(res.status())?;
             ensure!(
                 res.status() == Status::OK,
-                "session unavailable ({}), check INLET_TOKEN or run pasiv login",
+                "session unavailable ({}), check WEIRWALL_TOKEN or run pasiv login",
                 res.status()
             );
             let identity = Self::identity(res).await?;
@@ -227,7 +227,7 @@ impl Client {
             if let Some(weirs) = identity.weirs {
                 ensure!(
                     weirs.iter().any(|name| name == "pasiv"),
-                    "Your Inlet account does not have access to the pasiv weir"
+                    "Your Weirwall account does not have access to the pasiv weir"
                 );
                 access = self.pasiv_token(&access).await?;
             }
@@ -257,7 +257,7 @@ impl Client {
         let token = res.json::<ScopedToken>().await?.token;
         ensure!(
             !token.is_empty() && !token.contains(char::is_whitespace),
-            "Invalid Pasiv access token from Inlet"
+            "Invalid Pasiv access token from Weirwall"
         );
         Ok(token)
     }
@@ -267,7 +267,7 @@ impl Client {
         let sub = &identity.sub;
         ensure!(
             !sub.trim().is_empty() && !sub.contains("::") && !sub.ends_with(':'),
-            "invalid Inlet subject. Sign in with a valid user account"
+            "invalid Weirwall subject. Sign in with a valid user account"
         );
         Ok(identity)
     }
@@ -322,7 +322,7 @@ impl Client {
         let result = result.and_then(|sub| {
             Store::lock(self.url.as_str())?
                 .save(&login.pair)
-                .context("Could not save your Inlet login")?;
+                .context("Could not save your Weirwall login")?;
             Ok(sub)
         });
         if result.is_err() {
@@ -335,7 +335,7 @@ impl Client {
                 .await;
             if !matches!(revoked, Ok(r) if matches!(r.status(), Status::NO_CONTENT | Status::UNAUTHORIZED))
             {
-                eprintln!("Could not confirm cancellation with Inlet");
+                eprintln!("Could not confirm cancellation with Weirwall");
             }
         }
         eprintln!("Logged in as {}.", result?);
@@ -355,8 +355,8 @@ impl Client {
                 .await?;
             check_availability(res.status())?;
             match res.status() {
-                Status::UNAUTHORIZED => bail!("Your Inlet session expired. Check INLET_TOKEN or run pasiv login"),
-                Status::FORBIDDEN => bail!("Inlet denied access to Pasiv. Check your account permissions"),
+                Status::UNAUTHORIZED => bail!("Your Weirwall session expired. Check WEIRWALL_TOKEN or run pasiv login"),
+                Status::FORBIDDEN => bail!("Weirwall denied access to Pasiv. Check your account permissions"),
                 _ => {}
             }
             ensure!(
@@ -365,7 +365,7 @@ impl Client {
                         .headers()
                         .get(header::UPGRADE)
                         .is_some_and(|v| v == STREAM_PROTOCOL),
-                "Inlet upgrade failed ({}). Check that INLET_URL and your proxy support Pasiv connections",
+                "Weirwall upgrade failed ({}). Check that WEIRWALL_URL and your proxy support Pasiv connections",
                 res.status()
             );
             let mut stream = res.upgrade().await?;
@@ -386,7 +386,7 @@ fn check_availability(status: Status) -> Result<()> {
         || matches!(status, Status::TOO_MANY_REQUESTS | Status::REQUEST_TIMEOUT)
     {
         return Err(
-            error::Disconnected("Inlet is temporarily unavailable. Try again shortly").into(),
+            error::Disconnected("Weirwall is temporarily unavailable. Try again shortly").into(),
         );
     }
     Ok(())

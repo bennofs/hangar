@@ -1,6 +1,6 @@
 //! Public wire types from pasiv/server/src/api.rs, Git blob
 //! e286f6cd7d6a4740b6916a8a027f6377c08dfca5.
-//! Use Inlet’s re-export of serde_cbor::Value.
+//! Use Weirwall’s re-export of serde_cbor::Value.
 use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Deserialize)]
@@ -49,13 +49,13 @@ pub(crate) enum BrokerOp {
     },
     Create {
         kind: Kind,
-        spec: inlet_weir::Value,
+        spec: weirwall_weir::Value,
     },
     Update {
         kind: Kind,
         id: String,
         generation: u64,
-        spec: inlet_weir::Value,
+        spec: weirwall_weir::Value,
     },
     Delete {
         kind: Kind,

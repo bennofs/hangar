@@ -1,4 +1,4 @@
-//! Run the real CLI against a local Inlet stand-in. Each example starts fresh.
+//! Run the real CLI against a local Weirwall stand-in. Each example starts fresh.
 //! Read the arguments to `run` as a shell command. The closure checks the
 //! requests and supplies replies, then the test checks what the user sees.
 
@@ -1104,7 +1104,7 @@ fn reconnect_stops_on_authentication_failure_or_invalid_reply() {
     }
 }
 
-// 7. Exercise login, token rotation and failed Inlet connections.
+// 7. Exercise login, token rotation and failed Weirwall connections.
 
 #[test]
 fn login_pending_rotation_logout_and_lost_response() {
@@ -1114,8 +1114,11 @@ fn login_pending_rotation_logout_and_lost_response() {
     l.set_nonblocking(true).unwrap();
     let start = |op: &str| {
         Command::new(env!("CARGO_BIN_EXE_pasiv"))
-            .env("INLET_URL", format!("http://{}/", l.local_addr().unwrap()))
-            .env_remove("INLET_TOKEN")
+            .env(
+                "WEIRWALL_URL",
+                format!("http://{}/", l.local_addr().unwrap()),
+            )
+            .env_remove("WEIRWALL_TOKEN")
             .env("XDG_STATE_HOME", dir.path())
             .env_remove("PASIV_NAMESPACE")
             .arg(op)
@@ -1229,8 +1232,11 @@ fn rejects_ambiguous_subjects_and_invalid_upgrade() {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         l.set_nonblocking(true).unwrap();
         let child = Command::new(env!("CARGO_BIN_EXE_pasiv"))
-            .env("INLET_URL", format!("http://{}", l.local_addr().unwrap()))
-            .env("INLET_TOKEN", "access_private")
+            .env(
+                "WEIRWALL_URL",
+                format!("http://{}", l.local_addr().unwrap()),
+            )
+            .env("WEIRWALL_TOKEN", "access_private")
             .arg("metrics")
             .stderr(Stdio::piped())
             .spawn()
@@ -1253,7 +1259,7 @@ fn rejects_ambiguous_subjects_and_invalid_upgrade() {
             err.contains(if sub == "alice" {
                 "upgrade failed"
             } else {
-                "invalid Inlet subject"
+                "invalid Weirwall subject"
             }),
             "{err}"
         );
@@ -1267,18 +1273,21 @@ fn saved_login_uses_current_pasiv_assignment_after_refresh() {
     l.set_nonblocking(true).unwrap();
     let start = |op: &str, token: Option<&str>| {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_pasiv"));
-        cmd.env_remove("INLET_TOKEN");
+        cmd.env_remove("WEIRWALL_TOKEN");
         if let Some(token) = token {
-            cmd.env("INLET_TOKEN", token);
+            cmd.env("WEIRWALL_TOKEN", token);
         }
-        cmd.env("INLET_URL", format!("http://{}", l.local_addr().unwrap()))
-            .env("XDG_STATE_HOME", dir.path())
-            .env_remove("PASIV_NAMESPACE")
-            .arg(op)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap()
+        cmd.env(
+            "WEIRWALL_URL",
+            format!("http://{}", l.local_addr().unwrap()),
+        )
+        .env("XDG_STATE_HOME", dir.path())
+        .env_remove("PASIV_NAMESPACE")
+        .arg(op)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap()
     };
     let other = r#"{"sub":"alice","weir":"other","weirs":["other"]}"#;
     let mut login = start("login", None);
@@ -1357,7 +1366,7 @@ fn saved_login_uses_current_pasiv_assignment_after_refresh() {
 }
 
 #[test]
-fn explicit_socket_skips_inlet_and_preserves_namespace() {
+fn explicit_socket_skips_weirwall_and_preserves_namespace() {
     use std::os::unix::net::UnixListener;
     use std::time::{Duration, Instant};
 
@@ -1366,8 +1375,8 @@ fn explicit_socket_skips_inlet_and_preserves_namespace() {
     let listener = UnixListener::bind(&path).unwrap();
     listener.set_nonblocking(true).unwrap();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_pasiv"));
-    cmd.env("INLET_URL", "invalid")
-        .env("INLET_TOKEN", "unused")
+    cmd.env("WEIRWALL_URL", "invalid")
+        .env("WEIRWALL_TOKEN", "unused")
         .arg("--socket")
         .arg(&path)
         .args(["--namespace", "lab", "metrics"])

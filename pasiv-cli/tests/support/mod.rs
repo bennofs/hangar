@@ -19,10 +19,10 @@ pub(super) fn run_with_input(
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_pasiv"))
         .env(
-            "INLET_URL",
+            "WEIRWALL_URL",
             format!("http://{}", listener.local_addr().unwrap()),
         )
-        .env("INLET_TOKEN", "access_test")
+        .env("WEIRWALL_TOKEN", "access_test")
         .env("PASIV_NAMESPACE", "test")
         .args(args)
         .stdin(stdin)
@@ -158,13 +158,13 @@ pub(super) fn recv_frame(socket: &TcpStream) -> serde_cbor::Value {
     serde::Deserialize::deserialize(&mut serde_cbor::Deserializer::from_reader(socket)).unwrap()
 }
 
-// Inlet handles login and upgrades each operation to a Pasiv stream.
+// Weirwall handles login and upgrades each operation to a Pasiv stream.
 pub(super) fn upgrade(mut socket: TcpStream, headers: &str) -> TcpStream {
-    assert!(headers.contains("upgrade: inlet/1\r\n"));
+    assert!(headers.contains("upgrade: weirwall/1\r\n"));
     assert!(headers.contains("connection: upgrade\r\n"));
     socket
         .write_all(
-            b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: inlet/1\r\n\r\n",
+            b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: weirwall/1\r\n\r\n",
         )
         .unwrap();
     socket
