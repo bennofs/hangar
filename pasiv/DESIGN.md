@@ -37,7 +37,7 @@ Each VM selects none, disk or full checkpoint capture. Restore resumes full chec
 
 A VM with full capture may opt in to pod-wide guest requests through the
 live `guest_checkpoint` boolean (default false). See the
-[raw memory protocol](docs/pmem-probe.md#pasiv-guest-checkpoint-abi).
+[raw memory protocol](#guest-checkpoint-protocol).
 API and guest checkpoints capture the current plugged RAM without syncing
 filesystems or resizing memory. To flush a running managed Linux guest,
 send `{"op":"sync","vm":"…"}` before capture. It returns `{}` on success.
@@ -136,6 +136,48 @@ even in an image without kmod. In the tools initrd, use `modprobe dummy`.
 - Windows requires Cloud Hypervisor on x86-64.
 - Cold start uses current disks. Restore requires a stopped pod and uses writable clones of the checkpoint disks. Preserve the checkpoint until explicitly discarded or replaced. Host reboot recovery is outside the daemon’s scope.
 - Inside each VM network namespace, `tap0` input is intentionally open so guests can reach namespace services (such as DHCP/RA), while bridge input from `br*` is dropped. Host isolation is enforced in a single `table inet pasiv` using `vmap` verdict maps (`vm_input`, `vm_out`, `vm_in`) dispatching to per-VM chains (`in_*`, `out_*`, `fwd_in_*`). VM-to-VM forwarding rules return from `out_*` so `fwd_in_*` also enforces the destination policy.
+
+## Guest checkpoint protocol
+
+Each VM has a 2 MiB virtio-pmem device backed by a private FUSE mount.
+The supervisor checks `guest_checkpoint` when handling a request.
+Revocation leaves any capture in progress alone. An authorized guest can
+repeatedly pause the pod and replace its checkpoint.
+
+Map the device as shared memory and only read from it. Start at offset
+`0x1fe000` and alternate with `0x1ff000` after every result, including
+errors. All callers must consume the current result before anyone starts
+the next round. Keep storage drivers away from these pages.
+
+On x86-64, set `rdi` to the current request byte. For an 8 KiB-aligned
+mapping, this loop returns the result in `al` and selects the next page.
+
+```asm
+.retry:
+    mov al, [rdi]
+    test al, al
+    jnz .done
+    pause
+    jmp .retry
+.done:
+    xor rdi, 0x1000
+```
+
+| Byte | Meaning |
+| --- | --- |
+| 0 | Retry the same load |
+| 0x41 | Capture succeeded in the original VM |
+| 0x42 | Execution resumed from the requested checkpoint |
+| 0x45 | Request denied, interrupted or failed before acknowledgement |
+
+The helper returns zero on the initial fault and invalidates both pages
+on completion. Publication can still fail after acknowledgement, leaving
+the previous checkpoint in place. API checkpoints preserve the last result.
+
+The helper survives supervisor restarts. Recovery fails pending requests,
+preserves completed results and resumes paused VMs. If the helper exits,
+systemd stops its VMM. Runtime cleanup detaches the mount. Discard full
+snapshots created before the device was added because they lack its state.
 
 ## CBOR v1 API
 
