@@ -50,6 +50,7 @@ in pkgs.runCommand "pasiv-guest" {
   for app in $(bin/busybox --list); do
     ln -s busybox "bin/$app"
   done
+  test -x bin/udhcpc
   # Both early userspace and the kernel's request_module helper use BusyBox.
   # Keep the compressed dependency closure and standard indexes for late loads.
   ln -s /bin/busybox sbin/modprobe

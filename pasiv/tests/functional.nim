@@ -440,6 +440,55 @@ example "Copy a pod into another namespace":
 
 proc network(id: string): JsonNode = status(mainVm(id))["network"]
 
+example "Use a peer DHCP server on eth0 and switch to host networking":
+  let p = createPod()
+  let client = mainVm(p)
+  prepare(p, """
+    echo '{"args":["/bin/sh","-c","ip route > /run/boot-routes; exec sleep 3600"]}' >/mnt/.pasiv.json
+  """)
+  let router = createPod(%*{"backend": "cloud-hypervisor"})
+  prepare(router, """
+    cat >/mnt/dhcp.conf <<'EOF'
+interface eth1
+start 192.0.2.10
+end 192.0.2.10
+max_leases 1
+lease_file /run/leases
+pidfile /run/dhcp.pid
+option subnet 255.255.255.0
+option router 192.0.2.1
+option dns 192.0.2.1
+EOF
+    echo '{"args":["/bin/sh","-ec","ip addr add 192.0.2.1/24 dev eth1; ip link set eth1 up; exec udhcpd -f /dhcp.conf"]}' >/mnt/.pasiv.json
+  """)
+  moveTo(vm(mainVm(router)), %p)
+  let links = %*[[[client, 0], [sideVm(p), 1]]]
+  updatePod(p, false, links)
+  expectError("update", %*{"kind": "vm", "id": client, "generation": 1, "spec": {"uplink": true}})
+  api("start", %*{"pod": p, "initrd": true})
+  let checkLease = "ip addr show eth0 | grep -q 192.0.2.10/24 && ip route | grep -q 'default via 192.0.2.1' && grep -q 192.0.2.1 /etc/resolv.conf && ping -c1 -W2 192.0.2.1"
+  exec(client, checkLease)
+  updatePod(p, false)
+  exec(client, "! ip addr show eth0 | grep -q 192.0.2.10")
+  updateVm(client, 1, %*{"uplink": true})
+  expectError("update", %*{"kind": "pod", "id": p, "generation": pod(p)["generation"],
+    "spec": {"frozen": false, "links": links}})
+  exec(client, "ip addr show eth0 | grep -q " & network(p)[0].str)
+  updateVm(client, 2, %*{"uplink": false})
+  updatePod(p, false, links)
+  exec(client, checkLease)
+
+  # A container's default command must see the peer route on its first run.
+  api("stop", %*{"pod": p})
+  let side = vm(sideVm(p))
+  let spec = side["spec"].copy()
+  spec["uplink"] = %true
+  updateVm(sideVm(p), side["generation"].getInt, spec)
+  api("start", %*{"pod": p})
+  eventually "default via 192.0.2.1" in exec(client, "cat /run/boot-routes 2>/dev/null || true")
+  exec(client, checkLease)
+  destroy(p)
+
 example "Connect and disconnect a running VM without rebooting":
   let peer = createPod(%*{"uplink": true})
   let addresses = network(peer)
@@ -773,9 +822,6 @@ example "Validate link endpoints and follow one VM through deletion":
   doAssert vm(sideVm(p))["pod"] == %p
   expectError("update", %*{"kind": "pod", "id": p, "generation": 1, "spec": {"links": []}})
   expectError("update", %*{"kind": "pod", "id": p, "generation": 1, "spec": {"frozen": false, "links": [[[0, 1], [1, 0]]]}})
-  # Even an offline VM reserves interface 0 for a future uplink.
-  expectError("update", %*{"kind": "pod", "id": p, "generation": pod(p)["generation"],
-    "spec": {"frozen": false, "links": [[[mainVm(p), 1], [sideVm(p), 0]]]}})
   updatePod(p, false, links)
   let copy = api("copy", %*{"pod": p})["pod"].str
   expectError("update", %*{"kind": "pod", "id": copy, "generation": 1, "spec": {"frozen": false, "links": links}})
@@ -933,14 +979,14 @@ if existsEnv("PASIV_TEST_SUBNETS"):
   example "Reuse leases and reject subnet exhaustion":
     let a = createPod()
     updateVm(mainVm(a), 1, %*{"uplink": true})
-    doAssert network(a) == %*["172.29.80.2", "172.29.80.1", "fd2a:ba5e::2", "fe80::1"]
+    doAssert network(a)[0].str == "172.29.80.2" and network(a)[2].str.startsWith("fd2a:ba5e:")
     let b = api("copy", %*{"pod": a})["pod"].str
-    doAssert network(b) == %*["172.29.80.3", "172.29.80.1", "fd2a:ba5e:0:1::2", "fe80::1"]
+    doAssert network(b)[0].str == "172.29.80.3" and network(b)[2].str.startsWith("fd2a:ba5e:0:1:")
     expectError("create", %*{"kind": "vm", "spec": {"uplink": true}})
     api("start", %*{"pod": a, "initrd": true})
     api("start", %*{"pod": b, "initrd": true})
     exec(mainVm(a), "ip addr show eth0 | grep -q '172.29.80.2/29' && ip route | grep -q 'default via 172.29.80.1'")
-    exec(mainVm(b), "ping -c1 -W5 172.29.80.2 && ping6 -c4 -W2 fd2a:ba5e::2")
+    exec(mainVm(b), "ping -c1 -W5 172.29.80.2 && ping6 -c4 -W2 " & network(a)[2].str)
     destroy(a)
     destroy(b)
 

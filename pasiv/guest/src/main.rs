@@ -219,28 +219,73 @@ fn refresh_macs(macs: &[String]) -> Result<()> {
     Ok(())
 }
 
-fn uplink(net: [String; 4], bits: u8) -> Result<()> {
+// Keep the client alive for renewals. A restored VM may have a new MAC,
+// lease and peer even when its link still appears up to the guest.
+static DHCP: Mutex<Option<std::process::Child>> = Mutex::new(None);
+
+fn slaac_ready() -> Result<bool> {
+    // /proc/net/if_inet6 lists address, index, prefix length, scope, flags and device.
+    const TENTATIVE_OR_DAD_FAILED: u32 = 0x40 | 0x08;
+    for line in fs::read_to_string("/proc/net/if_inet6")?.lines() {
+        let fields: Vec<_> = line.split_whitespace().collect();
+        if let [_, _, _, "00", flags, "eth0"] = fields.as_slice()
+            && u32::from_str_radix(flags, 16)? & TENTATIVE_OR_DAD_FAILED == 0
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn uplink(link: Uplink) -> Result<()> {
+    let mut client = DHCP.lock().unwrap();
+    if let Some(mut old) = client.take() {
+        let pid = old.id() as i32;
+        // Stop any in-flight lease hook as well as udhcpc itself.
+        let _ = nix::sys::signal::killpg(
+            nix::unistd::Pid::from_raw(pid),
+            nix::sys::signal::Signal::SIGKILL,
+        );
+        old.wait()?;
+        DIRECT_CHILDREN.lock().unwrap().remove(&pid);
+    }
     ip_command("link set eth0 down")?;
     ip_command("addr flush dev eth0")?;
-    let [ip, gw, ip6, gw6] = net;
-    if ip.is_empty() {
+    let _ = fs::remove_file("/run/pasiv-bound");
+    if fs::read_to_string("/etc/resolv.conf").is_ok_and(|s| s.starts_with("# Pasiv DHCP\n")) {
+        let _ = fs::remove_file("/etc/resolv.conf");
+    }
+    if matches!(link, Uplink::Offline) {
         return Ok(());
     }
-    for args in [
-        "link set eth0 up".into(),
-        format!("addr add {ip}/{bits} dev eth0"),
-        format!("-6 addr add {ip6}/64 dev eth0"),
-    ] {
-        ip_command(&args)?;
+    let script = "/run/pasiv-dhcp";
+    fs::write(script, include_bytes!("dhcp.sh"))?;
+    fs::set_permissions(script, fs::Permissions::from_mode(0o755))?;
+    ip_command("link set eth0 up")?;
+    let mut children = DIRECT_CHILDREN.lock().unwrap();
+    let child = Command::new("/run/busybox")
+        .args([
+            "udhcpc", "-f", "-i", "eth0", "-T", "1", "-A", "2", "-s", script,
+        ])
+        .process_group(0)
+        .spawn()?;
+    children.insert(child.id() as i32);
+    *client = Some(child);
+    drop(children);
+    // A peer may still be starting or offer only IPv6. Keep retrying in
+    // the background instead of blocking startup on an absent DHCP server.
+    let host = matches!(link, Uplink::Host);
+    let deadline = Instant::now() + Duration::from_secs(if host { 8 } else { 5 });
+    while Instant::now() < deadline {
+        if std::path::Path::new("/run/pasiv-bound").exists() && (!host || slaac_ready()?) {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(25));
     }
-    ip_command(&format!("-4 route replace default via {gw}"))?;
-    ip_command(&format!("-6 route replace default via {gw6} dev eth0"))?;
-    let _ = fs::create_dir_all("/etc");
-    if fs::symlink_metadata("/etc/resolv.conf").is_err() {
-        let _ = fs::write("/etc/resolv.conf", "nameserver 1.1.1.1\n");
-    }
+    ensure!(!host, "host DHCP or IPv6 autoconfiguration timed out");
     Ok(())
 }
+
 fn ids(name: &str, file: &str) -> Result<(u32, u32)> {
     if name.is_empty() {
         return Ok((0, 0));
@@ -684,17 +729,14 @@ fn serve(s: UnixStream, defaults: &Defaults, systemd_error: &str) -> Result<()> 
     let request = recv(&mut r)?;
     let attached = matches!(request, Guest::Main(_) | Guest::Attach);
     let response = match request {
-        Guest::Identity(h, n, bits, macs) => {
+        Guest::Identity(h, macs) => {
             refresh_macs(&macs)?;
             system::sethostname(h.as_bytes())?;
             ip_command("link set lo up")?;
-            if !macs.is_empty() {
-                uplink(n, bits)?;
-            }
             Frame::Exit(0)
         }
-        Guest::Uplink(n, bits) => {
-            uplink(n, bits)?;
+        Guest::Uplink(link) => {
+            uplink(link)?;
             Frame::Exit(0)
         }
         Guest::Poweroff => {

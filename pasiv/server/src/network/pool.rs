@@ -18,11 +18,13 @@ pub struct Lease {
     pub subnet: Ipv6Addr,
 }
 impl Lease {
-    pub fn addresses(self) -> [String; 4] {
+    pub fn addresses(self, [a, b, c, d, e, f]: [u8; 6]) -> [String; 4] {
+        // Linux SLAAC uses the modified EUI-64 of the restored guest NIC.
+        let iid = u64::from_be_bytes([a ^ 2, b, c, 0xff, 0xfe, d, e, f]);
         [
             self.guest.to_string(),
             self.gateway.to_string(),
-            Ipv6Addr::from(u128::from(self.subnet) + 2).to_string(),
+            Ipv6Addr::from(u128::from(self.subnet) | u128::from(iid)).to_string(),
             "fe80::1".into(),
         ]
     }
@@ -106,14 +108,19 @@ mod tests {
         let mut used = BTreeSet::new();
         let first = pool.allocate(&used).unwrap();
         assert_eq!(
-            first.addresses(),
-            ["172.20.8.2", "172.20.8.1", "fd01:2::2", "fe80::1"]
+            first.addresses([2, 0, 0, 0, 0, 1]),
+            ["172.20.8.2", "172.20.8.1", "fd01:2::ff:fe00:1", "fe80::1"]
         );
         used.extend([first.guest.to_string(), first.subnet.to_string()]);
         let second = pool.allocate(&used).unwrap();
         assert_eq!(
-            second.addresses(),
-            ["172.20.8.3", "172.20.8.1", "fd01:2:0:1::2", "fe80::1"]
+            second.addresses([2, 0, 0, 0, 0, 1]),
+            [
+                "172.20.8.3",
+                "172.20.8.1",
+                "fd01:2:0:1:0:ff:fe00:1",
+                "fe80::1"
+            ]
         );
         used.insert(second.subnet.to_string());
         assert!(pool.allocate(&used).is_err());

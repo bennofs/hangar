@@ -680,8 +680,6 @@ pub fn boot(v: &mut Vm, start: &Start) -> Result<()> {
                 v,
                 Guest::Identity(
                     format!("p-{}", &v.id[..12]),
-                    v.lease.map(network::Lease::addresses).unwrap_or_default(),
-                    v.lease.map_or(0, |l| l.bits),
                     (0..v.machine.interfaces).map(|i| v.mac(i)).collect(),
                 ),
             ) {

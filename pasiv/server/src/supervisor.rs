@@ -294,6 +294,47 @@ fn boot(v: &mut Vm, mode: BootMode, restore: bool) -> Result<()> {
     serial(v)?;
     runtime::boot(v, &start)?;
     v.live.booted = Some(Instant::now());
+    Ok(())
+}
+
+fn peer<'a>(links: &'a [Link], id: &str) -> Option<&'a (String, u8)> {
+    for link in links {
+        for i in 0..2 {
+            if link[i].0 == id && link[i].1 == 0 {
+                return Some(&link[1 - i]);
+            }
+        }
+    }
+    None
+}
+
+fn guest_link(v: &Vm, links: &[Link]) -> Result<()> {
+    if v.machine.interfaces == 0 || v.mode().firmware() {
+        return Ok(());
+    }
+    let link = if v.machine.uplink {
+        Uplink::Host
+    } else if peer(links, &v.id).is_some() {
+        Uplink::Peer
+    } else {
+        Uplink::Offline
+    };
+    runtime::guest(v, Guest::Uplink(link))?;
+    Ok(())
+}
+
+fn rewire(vms: &[Vm], old: &[Link], new: &[Link]) -> Result<()> {
+    network::wire(vms, new)?;
+    for v in vms {
+        if peer(new, &v.id) != peer(old, &v.id) {
+            guest_link(v, new)?;
+        }
+    }
+    Ok(())
+}
+
+fn launch(v: &mut Vm, links: &[Link], restore: bool) -> Result<()> {
+    guest_link(v, links)?;
     if !restore {
         match v.mode() {
             BootMode::Container => {
@@ -444,6 +485,14 @@ impl Pod {
             boot(v, mode, saved.is_some())?;
         }
         network::wire(&next.vms, &next.spec.links)?;
+        // Start upstream services before clients wait for a DHCP offer.
+        for downstream in [false, true] {
+            for v in next.vms.iter_mut().rev() {
+                if peer(&next.spec.links, &v.id).is_some() == downstream {
+                    launch(v, &next.spec.links, restore && v.live.saved_mode.is_some())?;
+                }
+            }
+        }
         next.state("running")?;
         *self = next;
         self.remove_restore_backups();
@@ -460,7 +509,8 @@ impl Pod {
             v.live.running = false;
             v.live.watch = None;
             boot(v, v.machine.mode, false)?;
-            network::wire(&self.vms, &self.spec.links)
+            network::wire(&self.vms, &self.spec.links)?;
+            launch(&mut self.vms[i], &self.spec.links, false)
         })();
         if let Err(e) = result {
             if i != 0 {
@@ -632,7 +682,10 @@ impl Pod {
         let mut next = self.clone();
         next.vms.push(v);
         next.validate()?;
-        move_vm(&mut c, &src, &mut next, |v| boot(v, v.machine.mode, false))?;
+        move_vm(&mut c, &src, &mut next, |v| {
+            boot(v, v.machine.mode, false)?;
+            launch(v, &[], false)
+        })?;
         *self = next;
         Ok(self.vm(id)?.resource())
     }
@@ -674,21 +727,13 @@ impl Pod {
             .uplink
             .then(|| free_lease(&c))
             .transpose()?;
-        let configure = |lease: Option<network::Lease>| -> Result<()> {
-            if !old.mode().firmware() {
-                runtime::guest(
-                    old,
-                    Guest::Uplink(
-                        lease.map(network::Lease::addresses).unwrap_or_default(),
-                        lease.map_or(0, |l| l.bits),
-                    ),
-                )?;
-            }
-            Ok(())
-        };
         let mut touched = false;
         let result = (|| -> Result<()> {
-            configure(candidate)?;
+            if let Some(lease) = candidate {
+                touched = true;
+                network::configure_tap(old, lease)?;
+            }
+            guest_link(&next.vms[i], &next.spec.links)?;
             let t = stage_publish(&mut c, next, Some(i))?;
             let vm = &next.vms[i];
             ensure!(
@@ -697,7 +742,7 @@ impl Pod {
             );
             touched = true;
             if vm.lease.is_some() {
-                network::connect(vm)?;
+                network::attach(vm)?;
             } else {
                 network::disconnect(vm)?;
             }
@@ -707,8 +752,9 @@ impl Pod {
         if let Err(e) = result {
             if touched {
                 let rollback = network::disconnect(old).and_then(|_| {
-                    if old.lease.is_some() {
-                        network::connect(old)?;
+                    if let Some(lease) = old.lease {
+                        network::attach(old)?;
+                        network::configure_tap(old, lease)?;
                     }
                     Ok(())
                 });
@@ -718,7 +764,7 @@ impl Pod {
                 }
             }
             // An unresponsive guest must not force a reboot of the pod.
-            if let Err(failure) = configure(old.lease) {
+            if let Err(failure) = guest_link(old, &self.spec.links) {
                 return Err(e).context(format!("restoring guest uplink failed: {failure}"));
             }
             return Err(e);
@@ -798,10 +844,10 @@ impl Pod {
         }
         ensure!(!next.spec.frozen || self.state != "running", "running pod");
         if self.state == "running" && next.spec.links != self.spec.links {
-            let update = network::wire(&self.vms, &next.spec.links)
+            let update = rewire(&self.vms, &self.spec.links, &next.spec.links)
                 .and_then(|_| publish(&mut db()?, &mut next, index));
             if let Err(e) = update {
-                if network::wire(&self.vms, &self.spec.links).is_err() {
+                if rewire(&self.vms, &next.spec.links, &self.spec.links).is_err() {
                     self.shutdown()?;
                 }
                 return Err(e);

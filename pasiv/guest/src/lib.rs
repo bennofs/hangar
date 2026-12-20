@@ -30,13 +30,20 @@ pub struct BootIdentity {
 }
 
 #[derive(Serialize, Deserialize)]
+pub enum Uplink {
+    Offline,
+    Host,
+    Peer,
+}
+
+#[derive(Serialize, Deserialize)]
 pub enum Guest {
     Run(Job),
     Main(Job),
     Launch { tty: bool },
     Attach,
-    Identity(String, [String; 4], u8, Vec<String>),
-    Uplink([String; 4], u8),
+    Identity(String, Vec<String>),
+    Uplink(Uplink),
     Sync,
     OfflineMemory(u64),
     Poweroff,

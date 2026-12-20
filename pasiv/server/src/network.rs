@@ -49,10 +49,10 @@ pub fn prepare(v: &Vm) -> Result<()> {
     attach(v)
 }
 
-fn attach(v: &Vm) -> Result<()> {
+pub fn attach(v: &Vm) -> Result<()> {
     let h = v.iface();
     let Some(lease) = v.lease else { return Ok(()) };
-    let [guest, ..] = lease.addresses();
+    let guest = lease.guest.to_string();
     let prefix = lease.prefix();
     ip(&[
         "link", "add", &h, "type", "veth", "peer", "name", "uplink", "netns", &h,
@@ -218,7 +218,7 @@ fn apply(ns: Option<&str>, rules: &str) -> Result<()> {
     check_output("nft", &child.wait_with_output()?).context("applying network policy")?;
     write.context("writing nft rules")
 }
-fn advertise(v: &Vm) -> Result<()> {
+fn advertise(v: &Vm, lease: Lease) -> Result<()> {
     let mut cmd = Command::new("systemd-run");
     cmd.args([
         "--collect",
@@ -240,7 +240,7 @@ fn advertise(v: &Vm) -> Result<()> {
         Err(_) => env::current_exe()?,
     })
     .arg("router")
-    .arg(serde_json::to_string(&v.lease.context("missing uplink")?)?);
+    .arg(serde_json::to_string(&lease)?);
     start_unit(&mut cmd, "starting DHCP router")?;
     Ok(())
 }
@@ -313,91 +313,89 @@ pub fn tap(v: &Vm) -> Result<()> {
             "user",
             &v.live.uid.to_string(),
         ])?;
-        // Cloud Hypervisor checks IFF_UP even for an isolated, unaddressed
-        // uplink. The sandbox cannot bring it up itself.
-        if i == 0 && v.machine.backend == Backend::CloudHypervisor && v.lease.is_none() {
-            local(&["link", "set", &tap, "up"])?;
-        }
-        if i != 0 {
-            let br = format!("br{i}");
-            local(&["link", "add", &br, "type", "bridge", "mcast_snooping", "0"])?;
-            local(&["link", "set", &br, "up"])?;
+        let br = format!("br{i}");
+        local(&["link", "add", &br, "type", "bridge", "mcast_snooping", "0"])?;
+        local(&["link", "set", &br, "up"])?;
+        if i != 0 || v.lease.is_none() {
             local(&["link", "set", &tap, "master", &br, "up"])?;
         }
     }
-    configure_tap(v)
-}
-
-fn configure_tap(v: &Vm) -> Result<()> {
-    let ns = v.iface();
-    let local = |args: &[&str]| ip(&[&["-n", &ns][..], args].concat());
     if let Some(lease) = v.lease {
-        let [guest, gateway, _, gateway6] = lease.addresses();
-        local(&["link", "set", "tap0", "address", "02:02:02:02:02:03", "up"])?;
-        ip(&[
-            "netns",
-            "exec",
-            &ns,
-            "sysctl",
-            "-qw",
-            "net.ipv4.ip_forward=1",
-            "net.ipv4.conf.tap0.proxy_arp=1",
-            "net.ipv6.conf.all.forwarding=1",
-            // Send router advertisements from fe80::1, never a MAC-derived address.
-            "net.ipv6.conf.tap0.addr_gen_mode=1",
-            "net.ipv6.conf.tap0.disable_ipv6=0",
-        ])?;
-        local(&[
-            "addr",
-            "replace",
-            &gateway,
-            "peer",
-            &format!("{guest}/32"),
-            "dev",
-            "tap0",
-        ])?;
-        let router6 = std::net::Ipv6Addr::from(u128::from(lease.subnet) + 1);
-        local(&[
-            "-6",
-            "addr",
-            "replace",
-            &format!("{router6}/64"),
-            "dev",
-            "tap0",
-            "nodad",
-        ])?;
-        local(&[
-            "-6",
-            "addr",
-            "replace",
-            &format!("{gateway6}/64"),
-            "dev",
-            "tap0",
-            "nodad",
-        ])?;
-        if v.mode().firmware() {
-            advertise(v)?;
-        }
+        configure_tap(v, lease)?;
     }
     Ok(())
 }
 
-// Only touch the reserved tap and its routed peer. The VMM keeps its
-// open tap descriptor, and private bridges and links remain in place.
-pub fn connect(v: &Vm) -> Result<()> {
-    attach(v)?;
-    configure_tap(v)
+// Stage DHCP inside the isolated namespace before publishing a live host
+// route. A competing allocation can still win until stage_publish.
+pub fn configure_tap(v: &Vm, lease: Lease) -> Result<()> {
+    let ns = v.iface();
+    let local = |args: &[&str]| ip(&[&["-n", &ns][..], args].concat());
+    let [guest, gateway, _, gateway6] = lease.addresses(v.mac_bytes(0));
+    local(&["link", "set", "tap0", "nomaster"])?;
+    local(&["link", "set", "tap0", "address", "02:02:02:02:02:03", "up"])?;
+    ip(&[
+        "netns",
+        "exec",
+        &ns,
+        "sysctl",
+        "-qw",
+        "net.ipv4.ip_forward=1",
+        "net.ipv4.conf.tap0.proxy_arp=1",
+        "net.ipv6.conf.all.forwarding=1",
+        // Send router advertisements from fe80::1, never a MAC-derived address.
+        "net.ipv6.conf.tap0.addr_gen_mode=1",
+        "net.ipv6.conf.tap0.disable_ipv6=0",
+    ])?;
+    local(&[
+        "addr",
+        "replace",
+        &gateway,
+        "peer",
+        &format!("{guest}/32"),
+        "dev",
+        "tap0",
+    ])?;
+    let router6 = std::net::Ipv6Addr::from(u128::from(lease.subnet) + 1);
+    local(&[
+        "-6",
+        "addr",
+        "replace",
+        &format!("{router6}/64"),
+        "dev",
+        "tap0",
+        "nodad",
+    ])?;
+    local(&[
+        "-6",
+        "addr",
+        "replace",
+        &format!("{gateway6}/64"),
+        "dev",
+        "tap0",
+        "nodad",
+    ])?;
+    advertise(v, lease)
 }
 
 pub fn disconnect(v: &Vm) -> Result<()> {
     let ns = v.iface();
     unlink(v)?;
     apply(None, &remove_rules(&ns))?;
-    if v.mode().firmware() {
-        runtime::release_transient_units(&[format!("pasiv-dhcp-{}.service", v.id)])?;
-    }
+    runtime::release_transient_units(&[format!("pasiv-dhcp-{}.service", v.id)])?;
     ip(&["-n", &ns, "link", "set", "tap0", "down"])?;
-    ip(&["-n", &ns, "addr", "flush", "dev", "tap0"])
+    ip(&["-n", &ns, "addr", "flush", "dev", "tap0"])?;
+    ip(&[
+        "netns",
+        "exec",
+        &ns,
+        "sysctl",
+        "-qw",
+        "net.ipv6.conf.tap0.disable_ipv6=1",
+        "net.ipv4.conf.tap0.proxy_arp=0",
+    ])?;
+    ip(&["-n", &ns, "link", "set", "tap0", "master", "br0", "up"])?;
+    Ok(())
 }
 
 // The two ends live exclusively inside the VMM namespaces. Deleting either
@@ -483,8 +481,14 @@ mod tests {
         assert!(!rules.contains("oifname \"pz*\" accept"));
         assert!(rules.contains("iifname \"pz*\" meta iifgroup != 7 drop"));
         assert!(rules.contains("iifname \"pz*\" accept"));
-        assert!(rules.contains("add element inet pasiv vm_input { \"pzabcdef012345\" : jump in_pzabcdef012345 }"));
-        assert!(rules.contains("add element inet pasiv vm_out { \"pzabcdef012345\" : jump out_pzabcdef012345 }"));
-        assert!(rules.contains("add element inet pasiv vm_in { \"pzabcdef012345\" : jump fwd_in_pzabcdef012345 }"));
+        assert!(rules.contains(
+            "add element inet pasiv vm_input { \"pzabcdef012345\" : jump in_pzabcdef012345 }"
+        ));
+        assert!(rules.contains(
+            "add element inet pasiv vm_out { \"pzabcdef012345\" : jump out_pzabcdef012345 }"
+        ));
+        assert!(rules.contains(
+            "add element inet pasiv vm_in { \"pzabcdef012345\" : jump fwd_in_pzabcdef012345 }"
+        ));
     }
 }

@@ -337,18 +337,13 @@ impl Vm {
     fn iface(&self) -> String {
         format!("pz{}", &self.id[..12])
     }
-    fn mac(&self, i: u8) -> String {
+    fn mac_bytes(&self, i: u8) -> [u8; 6] {
         let hash = blake3::hash(format!("{}:{i}", self.id).as_bytes());
         let b = hash.as_bytes();
-        format!(
-            "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
-            (b[0] & 0xfc) | 2,
-            b[1],
-            b[2],
-            b[3],
-            b[4],
-            b[5]
-        )
+        [(b[0] & 0xfc) | 2, b[1], b[2], b[3], b[4], b[5]]
+    }
+    fn mac(&self, i: u8) -> String {
+        self.mac_bytes(i).map(|b| format!("{b:02x}")).join(":")
     }
     fn resource(&self) -> Value {
         json!({
@@ -362,7 +357,7 @@ impl Vm {
                 "checkpoint":self.saved(),"checkpoint_slot":self.checkpoint,
                 "checkpoint_boot":self.live.saved_mode,
                 "boot":self.live.active.filter(|_|self.live.running),
-                "network":self.lease.map(network::Lease::addresses)
+                "network":self.lease.map(|l| l.addresses(self.mac_bytes(0)))
             }
         })
     }
@@ -426,7 +421,9 @@ impl Pod {
                 let i = *i;
                 let v = vms.get(id).context("unknown VM")?;
                 ensure!(
-                    i > 0 && i < v.machine.interfaces && used.insert((id, i)),
+                    (i != 0 || !v.machine.uplink)
+                        && i < v.machine.interfaces
+                        && used.insert((id, i)),
                     "unavailable interface"
                 );
             }
@@ -678,6 +675,35 @@ mod tests {
         let explicit: VmSpec = serde_json::from_value(json!({"interfaces": 5})).unwrap();
         assert_eq!(explicit.machine.interfaces, 5);
         assert!(serde_json::from_value::<VmSpec>(json!({"pod":"p","extra":0})).is_err());
+    }
+
+    #[test]
+    fn interface_zero_has_one_upstream() -> Result<()> {
+        let mut pod = Pod::default();
+        pod.append_vm(1, Machine::default())?;
+        pod.append_vm(
+            1,
+            Machine {
+                uplink: true,
+                ..Machine::default()
+            },
+        )?;
+        let client = pod.vms[0].id.clone();
+        let router = pod.vms[1].id.clone();
+        pod.spec
+            .links
+            .push([(client.clone(), 0), (router.clone(), 1)]);
+        pod.validate()?;
+        pod.spec.links.push([(client, 0), (router, 2)]);
+        assert!(pod.validate().is_err());
+        pod.spec.links.pop();
+        pod.spec.links[0][1].1 = 0;
+        assert!(pod.validate().is_err());
+        pod.vms[1].machine.uplink = false;
+        pod.validate()?;
+        pod.vms[0].machine.interfaces = 0;
+        assert!(pod.validate().is_err());
+        Ok(())
     }
 
     #[test]
