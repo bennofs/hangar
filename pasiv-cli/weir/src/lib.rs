@@ -245,6 +245,7 @@ mod tests {
             json!({"op":"copy","pod":"p"}),
             json!({"op":"metrics"}),
             json!({"op":"metrics","vm":"v"}),
+            json!({"op":"sync","vm":"v"}),
             json!({"op":"serial","vm":"v"}),
             json!({"op":"export","vm":"v"}),
             json!({"op":"exec","vm":"v","args":["sh"],"main":false}),

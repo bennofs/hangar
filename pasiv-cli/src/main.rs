@@ -14,6 +14,7 @@ use std::{
 };
 
 mod catalog;
+mod checkpoint;
 mod error;
 mod export;
 mod import;
@@ -48,12 +49,15 @@ enum Op {
     Logout,
     /// Boot an existing pod or create one from another pod
     Run(Run),
-    /// Change a VM setting without restarting it
+    /// Change a VM's settings
     Update {
         pod: String,
         /// Allow the guest to request checkpoints of the whole pod (requires full checkpoints)
-        #[arg(long, action=clap::ArgAction::Set, num_args=0..=1, require_equals=true, default_missing_value="true", required=true)]
-        guest_checkpoint: bool,
+        #[arg(long, action=clap::ArgAction::Set, num_args=0..=1, require_equals=true, default_missing_value="true", required_unless_present="memory_mib")]
+        guest_checkpoint: Option<bool>,
+        /// Memory in MiB (0 = host capacity). Live on Firecracker, cold boot only on Cloud Hypervisor
+        #[arg(long)]
+        memory_mib: Option<u64>,
     },
     /// Copy a pod and its existing checkpoint into a stopped pod
     #[command(visible_alias = "copy")]
@@ -106,8 +110,13 @@ enum Op {
         #[arg(long)]
         if_hash: String,
     },
-    /// Save or replace the running pod's checkpoint and continue running
-    Checkpoint { pod: String },
+    /// Sync managed guests, save the pod checkpoint and continue running
+    Checkpoint {
+        pod: String,
+        /// Temporarily reduce memory for full Firecracker checkpoints. Interruption can leave targets reduced.
+        #[arg(long)]
+        compact: bool,
+    },
     /// Discard the checkpoint without changing the current disk or runtime
     Discard { pod: String },
     /// Roll a stopped pod back to its checkpoint and run it
@@ -180,6 +189,9 @@ struct Run {
     /// Allow the guest to request checkpoints of the whole pod (off by default, requires --checkpoint full)
     #[arg(long,num_args=0..=1,require_equals=true,default_missing_value="true")]
     guest_checkpoint: Option<bool>,
+    /// Set guest memory in MiB (0 = host capacity)
+    #[arg(long)]
+    memory_mib: Option<u64>,
     /// Give the VM a direct uplink
     #[arg(long)]
     online: bool,
@@ -528,7 +540,7 @@ fn run() -> Result<()> {
         Op::Replace { pod, from, if_hash } => c.replace(&pod, &from, &if_hash),
         Op::Stop { pod } => c.lifecycle("stop", &pod),
         Op::Rm { pod } => c.remove(&pod),
-        Op::Checkpoint { pod } => c.lifecycle("checkpoint", &pod),
+        Op::Checkpoint { pod, compact } => api.checkpoint(c.find(&pod)?, compact),
         Op::Discard { pod } => c.lifecycle("discard", &pod),
         Op::Restore { pod } => c.lifecycle("restore", &pod),
         Op::Metrics { pod: Some(ref pod) } | Op::Serial { ref pod } => {
@@ -552,7 +564,8 @@ fn run() -> Result<()> {
         Op::Update {
             pod,
             guest_checkpoint,
-        } => c.update_guest_checkpoint(&pod, guest_checkpoint),
+            memory_mib,
+        } => c.update(&pod, guest_checkpoint, memory_mib),
         Op::Network { pod, mode } => c.network(pod, mode == "online"),
     }
 }

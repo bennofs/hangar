@@ -13,7 +13,10 @@ pub struct Catalog<'a> {
     names: BTreeMap<String, Value>,
 }
 
-fn configure_guest_checkpoint(spec: &mut Value, enabled: Option<bool>) -> Result<()> {
+fn configure_vm(spec: &mut Value, enabled: Option<bool>, memory_mib: Option<u64>) -> Result<()> {
+    if let Some(mib) = memory_mib {
+        spec["memory_mib"] = json!(mib);
+    }
     if let Some(enabled) = enabled {
         spec["guest_checkpoint"] = json!(enabled);
     }
@@ -231,7 +234,13 @@ impl<'a> Catalog<'a> {
         } else {
             p["status"]["state"].clone()
         };
-        v["memory"] = self.global["memory_mib"].clone();
+        v["memory"] = if status["running"] == true {
+            status["memory_mib"].clone()
+        } else if cfg["memory_mib"].as_u64().unwrap_or_default() == 0 {
+            self.global["memory_mib"].clone()
+        } else {
+            cfg["memory_mib"].clone()
+        };
         v["cpus"] = self.global["cpus"].clone();
         v["backend"] = cfg["backend"].clone();
         v["mode"] = cfg["mode"].clone();
@@ -376,11 +385,16 @@ impl<'a> Catalog<'a> {
         println!("{}", id(&p));
         Ok(())
     }
-    pub fn update_guest_checkpoint(&self, target: &str, enabled: bool) -> Result<()> {
+    pub fn update(
+        &self,
+        target: &str,
+        enabled: Option<bool>,
+        memory_mib: Option<u64>,
+    ) -> Result<()> {
         let (p, vm) = self.find_vm(target)?;
         ensure!(!frozen(p), "cannot change a frozen pod");
         let mut spec = vm["spec"].clone();
-        configure_guest_checkpoint(&mut spec, Some(enabled))?;
+        configure_vm(&mut spec, enabled, memory_mib)?;
         self.api.mutate("update", vm, json!({"spec":spec}))?;
         Ok(())
     }
@@ -438,6 +452,7 @@ impl<'a> Catalog<'a> {
                             && r.nested.is_none()
                             && r.checkpoint.is_none()
                             && r.guest_checkpoint.is_none()
+                            && r.memory_mib.is_none()
                             && !r.online
                             && r.tty.is_none(),
                         "cannot reconfigure a running pod"
@@ -506,7 +521,7 @@ impl<'a> Catalog<'a> {
         if let Some(policy) = &r.checkpoint {
             cfg["checkpoint"] = json!(policy);
         }
-        configure_guest_checkpoint(&mut cfg, r.guest_checkpoint)?;
+        configure_vm(&mut cfg, r.guest_checkpoint, r.memory_mib)?;
         if let Some(backend) = r.backend {
             cfg["backend"] = json!(backend);
         } else if firmware {

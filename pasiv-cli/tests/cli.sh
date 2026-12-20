@@ -23,7 +23,8 @@ example '1. Boot a blank VM and run a command'
 
 # The tools initrd gives us a shell before the disk has an operating system.
 # -d leaves the VM running and prints its pod ID.
-id=$(pasiv run "$vm" --blank --initrd -d)
+# Give this Firecracker VM 512 MiB. Zero (the default) uses host capacity.
+id=$(pasiv run "$vm" --blank --initrd --memory-mib 512 -d)
 test "$(pasiv exec "$vm" echo hello)" = hello
 test "$(printf hello | pasiv exec "$vm" cat)" = hello
 
@@ -44,7 +45,13 @@ pasiv metrics "$vm" | jq -e '.capacity_bytes > 0' >/dev/null
 # to trusted VMs, since a request checkpoints the entire pod.
 pasiv inspect "$vm/main" | jq -e '.spec.guest_checkpoint == false' >/dev/null
 boot=$(pasiv exec "$vm" cat /proc/sys/kernel/random/boot_id)
-pasiv update "$vm" --guest-checkpoint
+# Firecracker can resize live. Cloud Hypervisor requires a stopped VM
+# without a full checkpoint and uses the new size at the next cold boot.
+# The spec records the target. Status shows the actual plugged memory,
+# which can differ when the guest cannot release all requested pages.
+pasiv inspect "$vm/main" | jq -e '.spec.memory_mib == 512 and .status.memory_mib >= 512' >/dev/null
+pasiv update "$vm" --memory-mib 0 --guest-checkpoint
+pasiv inspect "$vm/main" | jq -e '.spec.memory_mib == 0' >/dev/null
 pasiv inspect "$vm/main" | jq -e '.spec.guest_checkpoint == true' >/dev/null
 pasiv update "$vm/main" --guest-checkpoint=false
 pasiv inspect "$vm/main" | jq -e '.spec.guest_checkpoint == false' >/dev/null
@@ -127,7 +134,14 @@ done
 example '7. Copy a checkpoint and resume a waiting shell'
 if [[ ${PASIV_SNAPSHOTS:-} == 1 ]]; then
   pasiv run "$vm" --initrd --blank -dt -- sh -c 'read line; printf second; exit 23'
+  # Checkpoint syncs each managed guest, skipping firmware boots.
   pasiv checkpoint "$vm"
+  # Optionally shrink full Firecracker guests for the duration of capture.
+  # The CLI restores their targets on return. If interrupted, inspect each
+  # member and reset any reduced target with pasiv update POD/MEMBER
+  # --memory-mib ORIGINAL (0 for host capacity).
+  pasiv checkpoint "$vm" --compact
+  pasiv inspect "$vm/main" | jq -e '.spec.memory_mib == 0' >/dev/null
   pasiv inspect "$vm" | jq -e '.running and .checkpoint' >/dev/null
 
   # The copy keeps its checkpoint even after the original discards it.

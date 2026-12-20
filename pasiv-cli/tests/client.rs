@@ -19,33 +19,45 @@ use support::*;
 
 #[test]
 fn boot_a_blank_vm_in_the_tools_initrd() {
-    let output = run(&["run", "tools", "--blank", "--initrd", "-d"], |listener| {
-        state(listener);
-        let create = accept(listener);
-        let request_vm = request(&create);
-        assert_eq!(request_vm["kind"], "vm");
-        assert_eq!(request_vm["spec"]["guest_checkpoint"], false);
-        let mut spec = request_vm["spec"].clone();
-        reply(&create, json!({"pod":"new","vm":"v"}));
+    let output = run(
+        &[
+            "run",
+            "tools",
+            "--blank",
+            "--initrd",
+            "-d",
+            "--memory-mib",
+            "768",
+        ],
+        |listener| {
+            state(listener);
+            let create = accept(listener);
+            let request_vm = request(&create);
+            assert_eq!(request_vm["kind"], "vm");
+            assert_eq!(request_vm["spec"]["memory_mib"], 768);
+            assert_eq!(request_vm["spec"]["guest_checkpoint"], false);
+            let mut spec = request_vm["spec"].clone();
+            reply(&create, json!({"pod":"new","vm":"v"}));
 
-        let get = accept(listener);
-        assert_eq!(request(&get)["id"], "new");
-        spec["pod"] = json!("new");
-        let pod = json!({"pod":"new","vms":[{"vm":"v","spec":spec}]});
-        reply(&get, pod.clone());
+            let get = accept(listener);
+            assert_eq!(request(&get)["id"], "new");
+            spec["pod"] = json!("new");
+            let pod = json!({"pod":"new","vms":[{"vm":"v","spec":spec}]});
+            reply(&get, pod.clone());
 
-        record(listener, json!({}));
-        let name = accept(listener);
-        assert_eq!(request(&name)["spec"]["name"], "name/tools");
-        reply(&name, json!({}));
+            record(listener, json!({}));
+            let name = accept(listener);
+            assert_eq!(request(&name)["spec"]["name"], "name/tools");
+            reply(&name, json!({}));
 
-        let start = accept(listener);
-        assert_eq!(
-            request(&start),
-            json!({"version":1,"op":"start","pod":"new","initrd":true})
-        );
-        reply(&start, pod);
-    });
+            let start = accept(listener);
+            assert_eq!(
+                request(&start),
+                json!({"version":1,"op":"start","pod":"new","initrd":true})
+            );
+            reply(&start, pod);
+        },
+    );
     assert!(output.status.success());
     assert_eq!(output.stdout, b"new\n");
 }
@@ -78,6 +90,65 @@ fn toggle_guest_checkpoints_on_a_running_vm() {
             reply(&update, json!({}));
         });
         assert!(output.status.success(), "{:?}", output.stderr);
+    }
+}
+
+#[test]
+fn report_plugged_memory_or_cold_boot_target() {
+    let output = run(&["ls", "--json"], |listener| {
+        let catalog = accept(listener);
+        request(&catalog);
+        reply(
+            &catalog,
+            json!({"global":{"memory_mib":2048},"metadata":[],"pods":[
+                {"pod":"running","vms":[{"spec":{"memory_mib":512},"status":{"running":true,"memory_mib":640}}]},
+                {"pod":"fixed","vms":[{"spec":{"memory_mib":768}}]},
+                {"pod":"default","vms":[{"spec":{"memory_mib":0}}]}
+            ]}),
+        );
+    });
+    let rows: Vec<Value> = serde_json::from_slice(&output.stdout).unwrap();
+    for (id, memory) in [("running", 640), ("fixed", 768), ("default", 2048)] {
+        assert_eq!(
+            rows.iter().find(|row| row["id"] == id).unwrap()["memory"],
+            memory
+        );
+    }
+}
+
+#[test]
+fn memory_update_preserves_other_settings() {
+    for (args, enabled) in [
+        (vec!["update", "pod", "--memory-mib", "0"], true),
+        (
+            vec![
+                "update",
+                "pod",
+                "--memory-mib",
+                "0",
+                "--guest-checkpoint=false",
+            ],
+            false,
+        ),
+    ] {
+        let output = run(&args, |listener| {
+            let catalog = accept(listener);
+            request(&catalog);
+            let mut spec = json!({"checkpoint":"full","guest_checkpoint":true,"memory_mib":768});
+            reply(
+                &catalog,
+                json!({"metadata":[],"pods":[{"pod":"pod","vms":[{"vm":"v","generation":7,"spec":spec}]}]}),
+            );
+            let update = accept(listener);
+            spec["memory_mib"] = json!(0);
+            spec["guest_checkpoint"] = json!(enabled);
+            assert_eq!(
+                request(&update),
+                json!({"version":1,"op":"update","kind":"vm","id":"v","generation":7,"spec":spec})
+            );
+            reply(&update, json!({}));
+        });
+        assert!(output.status.success());
     }
 }
 
@@ -265,6 +336,132 @@ fn lifecycle_commands_omit_generation() {
             reply(&socket, json!({}));
         });
         assert!(output.status.success());
+    }
+}
+
+#[test]
+fn checkpoint_syncs_managed_members_by_active_boot_mode() {
+    let output = run(&["checkpoint", "pod"], |listener| {
+        let catalog = accept(listener);
+        request(&catalog);
+        reply(
+            &catalog,
+            json!({"metadata":[],"pods":[{"pod":"pod","vms":[
+                {"vm":"tools","spec":{"mode":"uefi"},"status":{"running":true,"boot":"initrd"}},
+                {"vm":"firmware","status":{"running":true,"boot":"windows"}},
+                {"vm":"disk","spec":{"checkpoint":"disk"},"status":{"running":true,"boot":"systemd"}}
+            ]}]}),
+        );
+        for id in ["tools", "disk"] {
+            let socket = accept(listener);
+            assert_eq!(request(&socket), json!({"version":1,"op":"sync","vm":id}));
+            reply(&socket, json!({}));
+        }
+        let socket = accept(listener);
+        assert_eq!(
+            request(&socket),
+            json!({"version":1,"op":"checkpoint","pod":"pod"})
+        );
+        reply(&socket, json!({}));
+    });
+    assert!(output.status.success());
+}
+
+#[test]
+fn compact_restores_after_success_failure_and_concurrent_edits() {
+    for case in ["success", "failure", "uplink", "memory", "second-vm"] {
+        let output = run(&["checkpoint", "pod", "--compact"], |listener| {
+            let mut vm = json!({"vm":"v","generation":7,
+                "spec":{"backend":"firecracker","memory_mib":0,"balloon_mib":0,"checkpoint":"full","uplink":false},
+                "status":{"running":true,"boot":"container","balloon_mib":0}});
+            let mut side = vm.clone();
+            side["vm"] = json!("side");
+            if case != "second-vm" {
+                side["spec"]["balloon_mib"] = json!(64);
+            }
+            let catalog = accept(listener);
+            request(&catalog);
+            reply(
+                &catalog,
+                json!({"metadata":[],"pods":[{"pod":"pod","vms":[vm,side]}]}),
+            );
+            for id in ["v", "side"] {
+                let s = accept(listener);
+                assert_eq!(request(&s), json!({"version":1,"op":"sync","vm":id}));
+                reply(&s, json!({}));
+            }
+            let s = accept(listener);
+            assert_eq!(request(&s), json!({"version":1,"op":"metrics","vm":"v"}));
+            reply(
+                &s,
+                json!({"actual_bytes":1024 << 20,"untrusted_guest":"MemTotal: 983040 kB\nMemAvailable: 819200 kB"}),
+            );
+            let s = accept(listener);
+            vm["spec"]["memory_mib"] = json!(512);
+            assert_eq!(
+                request(&s),
+                json!({"version":1,"op":"update","kind":"vm","id":"v","generation":7,"spec":vm["spec"]})
+            );
+            vm["generation"] = json!(8);
+            reply(&s, vm.clone());
+
+            let s = accept(listener);
+            if case == "second-vm" {
+                assert_eq!(request(&s), json!({"version":1,"op":"metrics","vm":"side"}));
+                reply(&s, json!({"error":"metrics failed"}));
+            } else {
+                assert_eq!(
+                    request(&s),
+                    json!({"version":1,"op":"checkpoint","pod":"pod"})
+                );
+                reply(
+                    &s,
+                    if case == "failure" {
+                        json!({"error":"checkpoint failed"})
+                    } else {
+                        json!({})
+                    },
+                );
+            }
+            let s = accept(listener);
+            let mut restored = vm["spec"].clone();
+            restored["memory_mib"] = json!(0);
+            assert_eq!(
+                request(&s),
+                json!({"version":1,"op":"update","kind":"vm","id":"v","generation":8,"spec":restored})
+            );
+            if matches!(case, "uplink" | "memory") {
+                reply(&s, json!({"error":"expected generation 9"}));
+                let s = accept(listener);
+                assert_eq!(
+                    request(&s),
+                    json!({"version":1,"op":"get","kind":"vm","id":"v"})
+                );
+                vm["generation"] = json!(9);
+                if case == "memory" {
+                    vm["spec"]["memory_mib"] = json!(896);
+                    reply(&s, vm);
+                    return;
+                }
+                vm["spec"]["uplink"] = json!(true);
+                reply(&s, vm);
+                let s = accept(listener);
+                restored["uplink"] = json!(true);
+                assert_eq!(
+                    request(&s),
+                    json!({"version":1,"op":"update","kind":"vm","id":"v","generation":9,"spec":restored})
+                );
+                reply(&s, json!({}));
+            } else {
+                reply(&s, json!({}));
+            }
+        });
+        assert_eq!(
+            output.status.success(),
+            !matches!(case, "failure" | "second-vm"),
+            "{case}: {:?}",
+            output.stderr
+        );
     }
 }
 

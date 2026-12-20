@@ -1,5 +1,5 @@
 //! Public wire types from pasiv/server/src/api.rs, Git blob
-//! e286f6cd7d6a4740b6916a8a027f6377c08dfca5.
+//! c2d669e64ac4fe2aded72f741c3c96762b1d58d3.
 //! Use Weirwall’s re-export of serde_cbor::Value.
 use serde::{Deserialize, Serialize};
 
@@ -77,6 +77,9 @@ pub(crate) enum BrokerOp {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum SupervisorOp {
+    Sync {
+        vm: String,
+    },
     Metrics {
         vm: String,
     },
