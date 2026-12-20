@@ -158,11 +158,11 @@ struct Machine {
     checkpoint: Checkpoint,
     tty: bool,
     uplink: bool,
-    #[serde(default = "five")]
+    #[serde(default = "default_interfaces")]
     interfaces: u8,
 }
-fn five() -> u8 {
-    5
+fn default_interfaces() -> u8 {
+    10
 }
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Runtime {
@@ -867,7 +867,9 @@ mod tests {
                 "{invalid}"
             );
         }
-        assert_eq!(spec.machine.interfaces, 5);
+        assert_eq!(spec.machine.interfaces, 10);
+        let explicit: VmSpec = serde_json::from_value(json!({"interfaces": 5})).unwrap();
+        assert_eq!(explicit.machine.interfaces, 5);
         assert!(serde_json::from_value::<VmSpec>(json!({"pod":"p","extra":0})).is_err());
     }
 

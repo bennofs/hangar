@@ -66,7 +66,7 @@ even in an image without kmod. In the tools initrd, use `modprobe dummy`.
 
 ## Clarification
 
-- Preallocate five interfaces per VM by default. Reserve interface 0 for the uplink even when offline. Use interfaces 1 and above for point-to-point links within a pod. Change the count only while the pod is stopped. Rewire links or toggle a VM’s `uplink` flag while running without disturbing the other interfaces.
+- Preallocate ten interfaces per VM by default. Reserve interface 0 for the uplink even when offline. Use interfaces 1 and above for point-to-point links within a pod. Change the count only while the pod is stopped. Rewire links or toggle a VM’s `uplink` flag while running without disturbing the other interfaces.
 - An uplink lets a VM reach the internet and other uplinked pods and lets the host reach that VM. Without an uplink, direct host access is limited to guest agent exec over vsock.
 - Lifecycle operations target pods. Only kill can also target a single VM, which always restarts, even if it is the main VM. Restart sidecars that exit unexpectedly while the main VM runs.
 - Each pod can hold one persistent checkpoint independent of its running or stopped state. Pause all VMs together and capture each according to its checkpoint policy. Continue running after capture. Backend upgrades may invalidate saved state.
