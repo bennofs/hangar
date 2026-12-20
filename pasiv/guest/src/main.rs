@@ -1,5 +1,6 @@
 //! Guest-only init and independent vsock sessions.
 mod memory;
+mod modules;
 use anyhow::{Context, Result, ensure};
 use pasiv_guest::*;
 use rustix::{
@@ -33,28 +34,12 @@ fn mount(src: &str, target: &str, kind: &str, flags: MountFlags) -> Result<()> {
     mount::mount(src, target, kind, flags, None)?;
     Ok(())
 }
-fn load_modules(dir: &str) -> Result<()> {
-    let mut modules = fs::read_dir(dir)?.collect::<std::io::Result<Vec<_>>>()?;
-    modules.sort_by_key(|e| e.file_name());
-    for m in modules {
-        let data = fs::read(m.path())?;
-        system::init_module(&data, c"")?;
-    }
-    Ok(())
-}
 fn init() -> Result<bool> {
     for (s, p) in [("devtmpfs", "/dev"), ("proc", "/proc"), ("sysfs", "/sys")] {
         mount(s, p, s, MountFlags::empty())?
     }
-    load_modules("/mods")?;
     let cmdline = fs::read_to_string("/proc/cmdline")?;
-    for arg in cmdline.split_whitespace() {
-        match arg {
-            "pasiv.kvm=intel" => load_modules("/kvm-intel")?,
-            "pasiv.kvm=amd" => load_modules("/kvm-amd")?,
-            _ => (),
-        }
-    }
+    modules::boot(&cmdline)?;
     for _ in 0..200 {
         if fs::metadata("/dev/vda").is_ok() {
             break;
@@ -65,21 +50,27 @@ fn init() -> Result<bool> {
     let initrd = cmdline
         .split_whitespace()
         .any(|arg| arg == "pasiv.initrd=1");
-    if initrd {
+    let modules = if initrd {
         // Linux cannot pivot_root from the initial rootfs. Give sandboxed
         // Nix builds a regular mount of the same files, without touching vda.
         fs::create_dir_all("/root")?;
         mount::mount_bind("/", "/root")?;
+        None
     } else {
         mount_root()?;
-    }
+        fs::remove_file("/init")?;
+        Some(modules::open()?)
+    };
     for p in ["/dev", "/proc", "/sys"] {
         let target = format!("/root{p}");
         fs::create_dir_all(&target)?;
-        mount::mount_move(p, target)?
+        mount::mount_move(p, target)?;
     }
     std::env::set_current_dir("/root")?;
     process::chroot(".")?;
+    if let Some(modules) = modules {
+        modules::expose(modules)?;
+    }
     if fs::create_dir("/tmp").is_ok() {
         fs::set_permissions("/tmp", fs::Permissions::from_mode(0o1777))?;
     }
@@ -87,10 +78,18 @@ fn init() -> Result<bool> {
 }
 // Keep filesystem probing inside the VM, including for raw uploads.
 fn mount_disk(device: &str, target: &str, flags: MountFlags) -> Result<()> {
-    mount(device, target, "ext4", flags)
-        .or_else(|_| mount(device, target, "xfs", flags))
-        .or_else(|_| mount(device, target, "btrfs", flags))
-        .with_context(|| format!("cannot mount {device} as ext4, XFS or Btrfs"))
+    let hint = modules::filesystem(device);
+    let mut drivers = ["ext4", "xfs", "btrfs"];
+    drivers.sort_by_key(|name| Some(*name) != hint);
+    let mut errors = Vec::new();
+    for name in drivers {
+        // mount requests fs-<name> through the initramfs modprobe helper.
+        match mount(device, target, name, flags) {
+            Ok(()) => return Ok(()),
+            Err(e) => errors.push(format!("{name}: {e:#}")),
+        }
+    }
+    anyhow::bail!("cannot mount {device}: {}", errors.join(", "))
 }
 fn mount_root() -> Result<()> {
     mount_disk("/dev/vda", "/root", MountFlags::empty())?;
@@ -102,7 +101,8 @@ fn mount_root() -> Result<()> {
         MountFlags::empty(),
         Some(c"mode=0755"),
     )?;
-    fs::copy("/bin/busybox", "/root/run/busybox")?;
+    File::create("/root/run/busybox")?;
+    mount::mount_bind("/bin/busybox", "/root/run/busybox")?;
     Ok(())
 }
 static DIRECT_CHILDREN: Mutex<BTreeSet<i32>> = Mutex::new(BTreeSet::new());

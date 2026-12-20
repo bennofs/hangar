@@ -47,6 +47,17 @@ inner VM because the backends may not preserve nested CPU state.
 
 **Metadata and watches** — Each metadata object belongs to one extension and has a global, pod or VM owner. Named objects are unique by extension and name within a namespace. Pods, VMs and metadata objects have independent generations. Watches can follow a namespace or an individual object. Lifecycle events publish the full affected pod or VM resource without changing its generation. Status and host capacity are read-only.
 
+**Guest modules** — The guest preloads common drivers and checks the root filesystem signature and tries the other supported filesystems if necessary. The tools
+initrd can mount a freshly formatted disk without specifying its type.
+
+The guest build packages a compressed subset of the kernel modules with their
+dependencies and aliases. To add a driver, include its name in the module list
+in `guest/default.nix`. Disk-backed guests bind the packaged tree at
+`/lib/modules/$(uname -r)`, covering any existing directory for that release
+until shutdown. Linux uses `/run/modprobe` for late requests, including filesystem
+mounts and network link creation. Use `/run/modprobe dummy` for an explicit load
+even in an image without kmod. In the tools initrd, use `modprobe dummy`.
+
 **Guest agent and metrics**: Pasiv has a guest agent to support exec functionality (also with tty) inside initrd, container and systemd guests.
 
 **No fixed allocations**: Guests see the full host RAM, disk and CPU capacity. Pasiv enforces no quotas for now. Keep it easy to add resource limits via systemd slices later.

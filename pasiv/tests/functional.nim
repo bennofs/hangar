@@ -109,6 +109,35 @@ example "Save and look up named metadata":
 
 # Image defaults and process streams
 
+example "Preload common drivers and load additional modules after switching roots":
+  for backend in ["firecracker", "cloud-hypervisor"]:
+    let id = createPod(%*{"backend": backend})
+    let main = mainVm(id)
+    prepare(id)
+    api("start", %*{"pod": id})
+    let transport = if backend == "firecracker": "virtio_mmio" else: "virtio_pci"
+    exec(main, "test -d /sys/module/" & transport)
+    exec(main, """
+      set -e
+      for driver in ext4 virtio_blk virtio_net virtio_balloon virtio_mem xfs btrfs overlay wireguard; do
+        test -d /sys/module/$driver
+      done
+      # No distribution modprobe or udev. The kernel requests rtnl-link-dummy.
+      test ! -d /sys/module/dummy
+      ip link add dev late0 type dummy
+      test -d /sys/module/dummy
+      mkdir /run/low /run/high /run/merged
+      mount -t overlay -o lowerdir=/run/high:/run/low overlay /run/merged
+      test -d /sys/module/overlay
+      umount /run/merged
+      ip link add dev wg0 type wireguard
+      test -d /sys/class/net/wg0
+      test -d /sys/module/wireguard
+      /run/modprobe fs-btrfs
+      grep -qw btrfs /proc/filesystems
+    """)
+    destroy(id)
+
 example "Prepare a disk and boot its default command":
   let id = createPod()
   let main = mainVm(id)

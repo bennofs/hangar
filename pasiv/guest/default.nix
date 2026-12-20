@@ -12,12 +12,12 @@ let
     cp lifecycle.ko "$out"
   '';
 in pkgs.runCommand "pasiv-guest" {
-  nativeBuildInputs = with pkgs; [ kmod xz cpio zstd gzip ];
+  nativeBuildInputs = with pkgs; [ kmod cpio zstd gzip ];
   passthru = { inherit kernel; };
 } ''
-  mkdir -p $out tree/mods
+  mkdir -p $out tree/sbin
   cp ${init}/bin/pasiv-init tree/init
-  cp ${lifecycle} tree/mods/lifecycle
+  cp ${lifecycle} tree/lifecycle.ko
   ${if arm then "cp ${kernel}/Image $out/kernel" else ''
     # Linux boot protocol, setup_sects, payload_offset and payload_length.
     image=${kernel}/bzImage
@@ -35,32 +35,32 @@ in pkgs.runCommand "pasiv-guest" {
   for app in $(bin/busybox --list); do
     ln -s busybox "bin/$app"
   done
-  pack_modules() {
-    local dir=$1 i=0
-    shift
-    mkdir -p "$dir"
-    for mod in "$@"; do
-      modprobe -d ${kernel.modules} -S ${kernel.modDirVersion} --show-depends "$mod"
-    done | awk '$1=="insmod" && !seen[$2]++ {print $2}' > ../list
-    while read -r path; do
-      # Share common dependencies between the two KVM drivers.
-      file=../$(basename "$path" .xz)
-      if ! test -f "$file"; then xz -dc "$path" > "$file"; fi
-      ln "$file" "$dir/$(printf '%04d' "$i")"
-      i=$((i+1))
-    done < ../list
-    test "$i" -gt 0
-  }
-  pack_modules mods af_packet virtio_pci virtio_mmio virtio_blk virtio_net virtio_balloon virtio_mem vmw_vsock_virtio_transport ext4 xfs crc32c btrfs
-  ${pkgs.lib.optionalString (!arm) ''
-    pack_modules kvm-intel kvm-intel
-    pack_modules kvm-amd kvm-amd
-  ''}
+  # Both early userspace and the kernel's request_module helper use BusyBox.
+  # Keep the compressed dependency closure and standard indexes for late loads.
+  ln -s /bin/busybox sbin/modprobe
+  release=${kernel.modDirVersion}
+  modules=lib/modules/$release
+  mkdir -p "$modules"
+  set -o pipefail
+  # Only the block driver, late-load test driver and nested KVM are deferred.
+  echo af_packet virtio_pci virtio_mmio virtio_net virtio_balloon \
+      virtio_mem virtio_rng vmw_vsock_virtio_transport ext4 xfs crc32c btrfs overlay tun veth \
+      bridge wireguard nf_tables ${pkgs.lib.optionalString (!arm) "vmgenid"} > boot-modules
+  for mod in $(cat boot-modules) virtio_blk dummy ${pkgs.lib.optionalString (!arm) "kvm-intel kvm-amd"}; do
+    modprobe -d ${kernel.modules} -S "$release" --show-depends "$mod"
+  done | awk '$1=="insmod" && !seen[$2]++ {print $2}' | while read -r path; do
+    cp "$path" "$modules/"
+  done
+  cp ${kernel.modules}/"$modules"/modules.{builtin,builtin.modinfo,order} "$modules/"
+  depmod -b "$PWD" "$release"
+  rm "$modules"/modules.{builtin.modinfo,order}
   archive() {
     find . -exec touch -h -d @1 {} +
     find . | sort | cpio --quiet --reproducible --owner 0:0 -o -H newc | zstd -q -1 -T1
   }
   archive > $out/initrd
   gzip -dc ${tools} | cpio -idu --quiet
+  # BusyBox mount without -t otherwise only tries drivers already registered.
+  printf '%s\n' ext4 xfs btrfs '*' > etc/filesystems
   archive > $out/tools-initrd
 ''
