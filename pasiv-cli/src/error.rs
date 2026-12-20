@@ -72,7 +72,7 @@ pub fn remote(message: &str) -> anyhow::Error {
             "The VM is stopped or its guest agent is unavailable. Check its status with pasiv ls"
         ),
         "no running main workload" => anyhow::anyhow!(
-            "There is no running workload to attach to. Check the pod with pasiv inspect"
+            "There is no running workload to attach to. Check the VM with pasiv inspect"
         ),
         "" => anyhow::anyhow!("Pasiv could not complete the request and gave no reason"),
         other => anyhow::anyhow!("{other}"),

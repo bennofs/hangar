@@ -8,7 +8,7 @@ const NAME: &str = "name/";
 pub struct Catalog<'a> {
     pub api: &'a Api,
     global: Value,
-    pods: Vec<Value>,
+    vms: Vec<Value>,
     records: BTreeMap<String, Value>,
     names: BTreeMap<String, Value>,
 }
@@ -27,11 +27,11 @@ fn configure_vm(spec: &mut Value, enabled: Option<bool>, memory_mib: Option<u64>
     Ok(())
 }
 
-fn frozen(p: &Value) -> bool {
-    p["spec"]["frozen"] == true
+fn frozen(vm: &Value) -> bool {
+    vm["spec"]["frozen"] == true
 }
-fn id(p: &Value) -> &str {
-    p["pod"].as_str().unwrap()
+fn id(vm: &Value) -> &str {
+    vm["vm"].as_str().unwrap()
 }
 fn not_found(target: &str) -> String {
     format!("{target} not found. Check the name and namespace with pasiv ls")
@@ -55,22 +55,22 @@ impl<'a> Catalog<'a> {
     pub fn load(api: &'a Api) -> Result<Self> {
         let mut state = api
             .call("get", json!({"kind":"namespace","id":""}))
-            .context("Could not load the pod list")?;
-        ensure!(state.is_object(), "Pasiv returned an invalid pod list");
+            .context("Could not load the VM list")?;
+        ensure!(state.is_object(), "Pasiv returned an invalid VM list");
         let global = state["global"].take();
-        let mut pods: Vec<Value> = serde_json::from_value(state["pods"].take())
-            .context("Could not read the pod list from Pasiv")?;
+        let vms: Vec<Value> = serde_json::from_value(state["vms"].take())
+            .context("Could not read the VM list from Pasiv")?;
         let mut records = BTreeMap::new();
         let mut names = BTreeMap::new();
         let objects: Vec<Value> = serde_json::from_value(state["metadata"].take())
-            .context("Could not read pod names from Pasiv")?;
+            .context("Could not read VM names from Pasiv")?;
         for object in objects {
             if object["extension"] != KEY {
                 continue;
             }
             if object["name"].is_null() {
-                if let Some(pod) = object["spec"]["owner"]["pod"].as_str() {
-                    records.insert(pod.to_owned(), object);
+                if let Some(vm) = object["spec"]["owner"]["vm"].as_str() {
+                    records.insert(vm.to_owned(), object);
                 }
                 continue;
             }
@@ -78,161 +78,59 @@ impl<'a> Catalog<'a> {
                 continue;
             };
             if key.starts_with(NAME) {
-                let owner = object["spec"]["owner"]["pod"]
+                let owner = object["spec"]["owner"]["vm"]
                     .as_str()
-                    .context("Pasiv returned a name without a matching pod")?;
+                    .context("Pasiv returned a name without a matching VM")?;
                 names.insert(owner.into(), object);
             }
         }
-        // Copies preserve member order but receive new VM IDs.
-        for pod in &mut pods {
-            ensure!(pod["pod"].is_string(), "Pasiv returned a pod without an ID");
-            let names = records.get(id(pod)).map(|r| &r["spec"]["data"]["vm_names"]);
-            for (index, vm) in pod["vms"]
-                .as_array_mut()
-                .context("Pasiv did not return the list of VMs for this pod")?
-                .iter_mut()
-                .enumerate()
-            {
-                ensure!(vm.is_object(), "Pasiv returned an invalid VM description");
-                vm["name"] = if index == 0 {
-                    json!("main")
-                } else {
-                    names
-                        .and_then(|m| m[index.to_string()].as_str())
-                        .map_or_else(|| json!(format!("sidecar-{index}")), |n| json!(n))
-                };
-            }
-        }
+        ensure!(
+            vms.iter().all(|vm| vm["vm"].is_string()),
+            "Pasiv returned a VM without an ID"
+        );
         Ok(Self {
             api,
             global,
-            pods,
+            vms,
             records,
             names,
         })
     }
 
-    fn record(&self, p: &Value) -> &Value {
+    fn record(&self, vm: &Value) -> &Value {
         self.records
-            .get(id(p))
+            .get(id(vm))
             .map(|r| &r["spec"]["data"])
             .unwrap_or(&Value::Null)
     }
-    fn name(&self, p: &Value) -> Option<&str> {
-        let key = self.names.get(id(p))?["name"].as_str()?;
+    fn name(&self, vm: &Value) -> Option<&str> {
+        let key = self.names.get(id(vm))?["name"].as_str()?;
         key.strip_prefix(NAME)
     }
-    fn resolve(&self, target: &str) -> Result<Option<(&Value, Option<&Value>)>> {
-        let Some((pod, member)) = target.split_once('/') else {
-            return Ok(self.lookup(target)?.map(|p| (p, None)));
-        };
-        let p = self.find(pod)?;
-        let vm = p["vms"]
-            .as_array()
-            .context("Pasiv did not return the list of VMs for this pod")?
-            .iter()
-            .find(|vm| vm["name"] == member)
-            .with_context(|| not_found(target))?;
-        Ok(Some((p, Some(vm))))
-    }
     fn lookup(&self, target: &str) -> Result<Option<&Value>> {
-        ensure!(!target.contains('/'), "expected a pod name or pod ID");
+        ensure!(!target.contains('/'), "expected a VM name or VM ID");
         Ok(self
-            .pods
+            .vms
             .iter()
-            .find(|p| id(p) == target || self.name(p) == Some(target)))
-    }
-    fn add_sidecar(
-        &self,
-        p: &Value,
-        name: &str,
-        copy: &Value,
-        vm: &Value,
-        foreground: bool,
-    ) -> Result<()> {
-        let mut cfg = vm["spec"].clone();
-        cfg["pod"] = p["pod"].clone();
-        let vm = match self.api.mutate("update", vm, json!({"spec":cfg})) {
-            Ok(vm) => vm,
-            Err(e) => return self.finish_publication(copy, Err(e)),
-        };
-        let pod = self.api.call("get", json!({"kind":"pod","id":id(p)}))?;
-        let index = pod["vms"]
-            .as_array()
-            .context("Pasiv did not return the list of VMs for this pod")?
-            .iter()
-            .position(|v| v["vm"] == vm["vm"])
-            .context("Pasiv did not return the newly created sidecar")?;
-        let mut data = self.record(p).clone();
-        data["vm_names"][index.to_string()] = json!(name);
-        let saved = self.save_record(p, data);
-        saved
-            .with_context(|| format!("sidecar created as sidecar-{index}, could not save name"))?;
-        if pod["status"]["state"] == "running" && foreground {
-            self.api.process((&pod, &vm), Process::Attach)
-        } else {
-            println!("{}", id(p));
-            Ok(())
-        }
-    }
-    pub fn find_vm(&self, target: &str) -> Result<(&Value, &Value)> {
-        let (p, vm) = self.resolve(target)?.with_context(|| not_found(target))?;
-        Ok((p, vm.unwrap_or(&p["vms"][0])))
-    }
-    pub fn remove(&self, target: &str) -> Result<()> {
-        let (p, member) = self.resolve(target)?.with_context(|| not_found(target))?;
-        let Some(vm) = member else {
-            return self.lifecycle("delete", target);
-        };
-        ensure!(
-            vm["vm"] != p["vms"][0]["vm"],
-            "Delete the whole pod to remove its main VM"
-        );
-        self.api.mutate("delete", vm, json!({}))?;
-        let mut data = self.record(p).clone();
-        if data["vm_names"].is_object() {
-            // Pasiv compacts the remaining members in order.
-            let mut names = json!({});
-            for (i, remaining) in p["vms"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .filter(|v| v["vm"] != vm["vm"])
-                .enumerate()
-                .skip(1)
-            {
-                names[i.to_string()] = remaining["name"].clone();
-            }
-            data["vm_names"] = names;
-            self.save_record(p, data)
-                .context("Sidecar deleted, but could not update member names")?;
-        }
-        Ok(())
-    }
-    pub fn kill(&self, target: &str) -> Result<()> {
-        let (p, vm) = self.resolve(target)?.with_context(|| not_found(target))?;
-        self.api.mutate("kill", vm.unwrap_or(p), json!({}))?;
-        Ok(())
+            .find(|vm| id(vm) == target || self.name(vm) == Some(target)))
     }
     pub fn find(&self, target: &str) -> Result<&Value> {
         self.lookup(target)?.with_context(|| not_found(target))
     }
-    pub fn describe(&self, p: &Value) -> Value {
-        let m = &p["vms"][0];
-        let cfg = &m["spec"];
-        let status = &m["status"];
-        let mut v = p.clone();
-        let frozen = frozen(p);
-        v["id"] = p["pod"].clone();
+    pub fn describe(&self, vm: &Value) -> Value {
+        let cfg = &vm["spec"];
+        let status = &vm["status"];
+        let mut v = vm.clone();
+        let frozen = frozen(vm);
+        v["id"] = vm["vm"].clone();
         v["frozen"] = json!(frozen);
-        v["kind"] = json!("pod");
-        v["name"] = json!(self.name(p));
-        v["source"] = self.record(p)["source"].clone();
+        v["kind"] = json!("vm");
+        v["name"] = json!(self.name(vm));
+        v["source"] = self.record(vm)["source"].clone();
         v["state"] = if frozen {
             json!("frozen")
         } else {
-            p["status"]["state"].clone()
+            status["state"].clone()
         };
         v["memory"] = if status["running"] == true {
             status["memory_mib"].clone()
@@ -245,30 +143,28 @@ impl<'a> Catalog<'a> {
         v["backend"] = cfg["backend"].clone();
         v["mode"] = cfg["mode"].clone();
         v["boot"] = status["boot"].clone();
-        v["command"] = self.record(p)["details"]["command"].clone();
-        v["online"] = cfg["uplink"].clone();
+        v["command"] = self.record(vm)["details"]["command"].clone();
+        v["uplink"] = cfg["uplink"].clone();
         v["addresses"] = status["network"].clone();
         v["running"] = status["running"].clone();
         v["exit"] = status["exit"].clone();
-        v["checkpoint"] = p["status"]["checkpoint"].clone();
+        v["checkpoint"] = status["checkpoint"].clone();
         if frozen {
             v["restore"] = cfg.clone();
             v["restore"]["command"] = v["command"].clone();
-            v["restore"]["online"] = cfg["uplink"].clone();
             for mode in ["initrd", "systemd", "uefi", "windows"] {
                 v["restore"][mode] = json!(cfg["mode"] == mode);
             }
             for key in ["digest", "fs", "size"] {
-                v[key] = self.record(p)["details"][key].clone();
+                v[key] = self.record(vm)["details"][key].clone();
             }
             v["raw"] = json!(v["fs"].is_null());
         }
         v
     }
     pub fn inspect(&self, target: &str) -> Result<()> {
-        let (p, selected) = self.resolve(target)?.with_context(|| not_found(target))?;
-        let vm = selected.unwrap_or(&p["vms"][0]);
-        let mut info = selected.cloned().unwrap_or_else(|| self.describe(p));
+        let vm = self.find(target)?;
+        let mut info = self.describe(vm);
         let sample = self.api.call("metrics", json!({"vm":vm["vm"]}))?;
         info["disk_bytes"] = sample["disk_bytes"].clone();
         info["disk_capacity_bytes"] = sample["capacity_bytes"].clone();
@@ -276,53 +172,46 @@ impl<'a> Catalog<'a> {
     }
     pub fn list(&self, json: bool) -> Result<()> {
         list(
-            self.pods.iter().map(|p| self.describe(p)).collect(),
+            self.vms.iter().map(|vm| self.describe(vm)).collect(),
             json,
             false,
         )
     }
     pub fn destination(&self, name: &str) -> Result<String> {
         validate(name)?;
-        if let Some(p) = self.lookup(name)? {
-            ensure!(frozen(p), "{name} already exists");
+        if let Some(vm) = self.lookup(name)? {
+            ensure!(frozen(vm), "{name} already exists");
         }
         Ok(name.into())
     }
-    fn create_record(&self, p: &Value, data: Value) -> Result<()> {
+    fn create_record(&self, vm: &Value, data: Value) -> Result<()> {
         self.api.call(
             "create",
-            json!({"kind":"metadata","spec":{"extension":KEY,"owner":{"pod":id(p)},"data":data}}),
+            json!({"kind":"metadata","spec":{"extension":KEY,"owner":{"vm":id(vm)},"data":data}}),
         )?;
         Ok(())
     }
-    fn save_record(&self, p: &Value, data: Value) -> Result<()> {
-        if let Some(record) = self.records.get(id(p)) {
+    fn save_record(&self, vm: &Value, data: Value) -> Result<()> {
+        if let Some(record) = self.records.get(id(vm)) {
             let mut spec = record["spec"].clone();
             spec["data"] = data;
             self.api.mutate("update", record, json!({"spec":spec}))?;
             Ok(())
         } else {
-            self.create_record(p, data)
+            self.create_record(vm, data)
         }
     }
     pub fn replace(&self, target: &str, from: &str, hash: &str) -> Result<()> {
-        let p = self.find(target)?;
+        let vm = self.find(target)?;
         let source = self.find(from)?;
         self.api
-            .mutate("replace", p, json!({"from":id(source),"if_hash":hash}))?;
-        self.save_record(p, self.copy_record(source, from))
-            .context("Pod replaced, but could not save its source and member names")
+            .mutate("replace", vm, json!({"from":id(source),"if_hash":hash}))?;
+        self.save_record(vm, json!({"source":from}))
+            .context("VM replaced, but could not save its source")
     }
-    fn copy_record(&self, source: &Value, from: &str) -> Value {
-        let mut data = json!({"source":from});
-        if let Some(names) = self.record(source).get("vm_names") {
-            data["vm_names"] = names.clone();
-        }
-        data
-    }
-    fn bind_name(&self, p: &Value, name: &str, data: Value) -> Result<()> {
-        let owner = json!({"pod":id(p)});
-        self.create_record(p, data)?;
+    fn bind_name(&self, vm: &Value, name: &str, data: Value) -> Result<()> {
+        let owner = json!({"vm":id(vm)});
+        self.create_record(vm, data)?;
         if let Some(old) = self.lookup(name)? {
             let binding = &self.names[id(old)];
             let mut spec = binding["spec"].clone();
@@ -336,27 +225,27 @@ impl<'a> Catalog<'a> {
         }
         Ok(())
     }
-    fn freeze_pod(&self, p: &Value) -> Result<Value> {
-        let mut spec = p["spec"].clone();
+    fn freeze_vm(&self, vm: &Value) -> Result<Value> {
+        let mut spec = vm["spec"].clone();
         spec["frozen"] = json!(true);
-        self.api.mutate("update", p, json!({"spec":spec}))
+        self.api.mutate("update", vm, json!({"spec":spec}))
     }
     pub fn freeze(&self, target: &str) -> Result<()> {
-        self.freeze_pod(self.find(target)?)?;
+        self.freeze_vm(self.find(target)?)?;
         Ok(())
     }
-    pub fn finish_import(&self, p: &Value, name: String, details: Value) -> Result<()> {
+    pub fn finish_import(&self, vm: &Value, name: String, details: Value) -> Result<()> {
         let result = self
-            .freeze_pod(p)
-            .and_then(|pod| self.bind_name(&pod, &name, json!({"details":details})));
-        self.finish_publication(p, result)
+            .freeze_vm(vm)
+            .and_then(|vm| self.bind_name(&vm, &name, json!({"details":details})));
+        self.finish_publication(vm, result)
     }
-    fn finish_publication(&self, p: &Value, result: Result<()>) -> Result<()> {
+    fn finish_publication(&self, vm: &Value, result: Result<()>) -> Result<()> {
         if let Err(e) = result {
-            if let Err(cleanup) = self.api.mutate("delete", p, json!({})) {
+            if let Err(cleanup) = self.api.mutate("delete", vm, json!({})) {
                 eprintln!(
                     "pasiv: Could not delete {}: {}",
-                    id(p),
+                    id(vm),
                     error::message(&cleanup)
                 );
             }
@@ -377,12 +266,9 @@ impl<'a> Catalog<'a> {
             args["to_namespace"] = json!(target.api.namespace);
         }
         let source = self.find(&from)?;
-        let p = self.api.mutate("copy", source, args)?;
-        target.finish_publication(
-            &p,
-            target.bind_name(&p, name, self.copy_record(source, &from)),
-        )?;
-        println!("{}", id(&p));
+        let vm = self.api.mutate("copy", source, args)?;
+        target.finish_publication(&vm, target.bind_name(&vm, name, json!({"source":from})))?;
+        println!("{}", id(&vm));
         Ok(())
     }
     pub fn update(
@@ -391,61 +277,59 @@ impl<'a> Catalog<'a> {
         enabled: Option<bool>,
         memory_mib: Option<u64>,
     ) -> Result<()> {
-        let (p, vm) = self.find_vm(target)?;
-        ensure!(!frozen(p), "cannot change a frozen pod");
+        let vm = self.find(target)?;
+        ensure!(!frozen(vm), "cannot change a frozen VM");
         let mut spec = vm["spec"].clone();
         configure_vm(&mut spec, enabled, memory_mib)?;
         self.api.mutate("update", vm, json!({"spec":spec}))?;
         Ok(())
     }
-    pub fn network(&self, target: String, online: bool) -> Result<()> {
-        let (p, vm) = self.find_vm(&target)?;
-        ensure!(!frozen(p), "cannot change networking on a frozen pod");
-        let mut config = vm["spec"].clone();
-        config["uplink"] = json!(online);
-        self.api.mutate("update", vm, json!({"spec":config}))?;
+    pub fn network(&self, target: &str, mode: Uplink) -> Result<()> {
+        let vm = self.find(target)?;
+        ensure!(!frozen(vm), "cannot change networking on a frozen VM");
+        let mut spec = vm["spec"].clone();
+        spec["uplink"] = json!(mode);
+        self.api.mutate("update", vm, json!({"spec":spec}))?;
+        Ok(())
+    }
+    pub fn link(&self, target: &str, interface: u8, peer: Option<(String, u8)>) -> Result<()> {
+        let vm = self.find(target)?;
+        ensure!(!frozen(vm), "cannot change networking on a frozen VM");
+        let mut spec = vm["spec"].clone();
+        let key = interface.to_string();
+        if let Some((peer, remote)) = peer {
+            ensure!(
+                interface != 0 || spec["uplink"] == "none",
+                "Disable the uplink before linking interface 0"
+            );
+            spec["links"][key] = json!({"vm":peer,"interface":remote});
+        } else if let Some(links) = spec["links"].as_object_mut() {
+            links.remove(&key);
+        }
+        self.api.mutate("update", vm, json!({"spec":spec}))?;
         Ok(())
     }
     pub fn run(&self, r: Run) -> Result<()> {
-        let name = r.pod.as_str();
+        let name = r.vm.as_str();
         let existing = self.lookup(name)?;
-        let new = existing.is_none() || r.sidecar.is_some();
+        let new = existing.is_none();
         ensure!(
             new || r.exportable.is_none(),
             "--exportable can only be set when creating a VM"
         );
-        let source = if let Some(sidecar) = &r.sidecar {
-            validate(sidecar)?;
-            let p = existing.with_context(|| not_found(name))?;
-            ensure!(!frozen(p), "cannot add a sidecar to a frozen pod");
-            let members = p["vms"].as_array().context("Missing pod members")?;
+        let source = if let Some(vm) = existing {
             ensure!(
-                !members.iter().any(|v| v["name"] == *sidecar),
-                "member {sidecar} already exists"
+                !frozen(vm),
+                "Cannot start a frozen VM. Use pasiv run NEW_NAME --from {name} to make a copy"
             );
-            let source = self.find(
-                r.from
-                    .as_deref()
-                    .context("Choose a sidecar image with --from")?,
-            )?;
-            ensure!(
-                source["vms"].as_array().is_some_and(|v| v.len() == 1),
-                "A sidecar source must have exactly one VM"
-            );
-            Some(source)
-        } else if let Some(p) = existing {
-            ensure!(
-                !frozen(p),
-                "Cannot start a frozen pod. Use pasiv run NEW_NAME --from {name} to make a copy"
-            );
-            ensure!(!r.blank, "cannot replace an existing pod");
+            ensure!(!r.blank, "cannot replace an existing VM");
             if let Some(from) = &r.from {
                 ensure!(
-                    self.record(p)["source"].as_str() == Some(from.as_str()),
-                    "existing pod has a different source"
+                    self.record(vm)["source"].as_str() == Some(from.as_str()),
+                    "existing VM has a different source"
                 );
             }
-            if p["status"]["state"] == "running" && (r.from.is_some() || !r.command.is_empty()) {
+            if vm["status"]["state"] == "running" && (r.from.is_some() || !r.command.is_empty()) {
                 ensure!(
                     !r.initrd
                         && !r.no_command
@@ -458,17 +342,20 @@ impl<'a> Catalog<'a> {
                         && r.checkpoint.is_none()
                         && r.guest_checkpoint.is_none()
                         && r.memory_mib.is_none()
-                        && !r.online
+                        && r.uplink.is_none()
                         && (r.tty.is_none() || !r.command.is_empty()),
-                    "cannot reconfigure a running pod"
+                    "cannot reconfigure a running VM"
                 );
                 if r.command.is_empty() {
-                    println!("{}", id(p));
+                    println!("{}", id(vm));
                     return Ok(());
                 }
-                ensure!(!r.detach, "Cannot detach a secondary command in a running pod");
+                ensure!(
+                    !r.detach,
+                    "Cannot detach a secondary command in a running VM"
+                );
                 return self.api.process(
-                    (p, &p["vms"][0]),
+                    vm,
                     Process::Exec {
                         args: r.command,
                         tty: r.tty.unwrap_or(true),
@@ -476,10 +363,10 @@ impl<'a> Catalog<'a> {
                 );
             }
             ensure!(
-                p["status"]["state"] == "stopped",
-                "Stop the pod with pasiv stop {name} before running it again"
+                vm["status"]["state"] == "stopped",
+                "Stop the VM with pasiv stop {name} before running it again"
             );
-            Some(p)
+            Some(vm)
         } else {
             validate(name)?;
             ensure!(!r.no_create, not_found(name));
@@ -490,8 +377,8 @@ impl<'a> Catalog<'a> {
             } else {
                 Some(
                     self.lookup("default")?
-                        .filter(|p| frozen(p))
-                        .context("no frozen default pod, use --from or --initrd --blank")?,
+                        .filter(|vm| frozen(vm))
+                        .context("no frozen default VM, use --from or --initrd --blank")?,
                 )
             }
         };
@@ -499,10 +386,10 @@ impl<'a> Catalog<'a> {
             || {
                 json!({
                     "mode":"container","backend":"firecracker","nested":false,"checkpoint":"full","tty":false,
-                    "interfaces":10,"uplink":false,"guest_checkpoint":false,"exportable":true
+                    "interfaces":10,"uplink":"none","links":{},"frozen":false,"guest_checkpoint":false,"exportable":true
                 })
             },
-            |p| p["vms"][0]["spec"].clone(),
+            |vm| vm["spec"].clone(),
         );
         let mode = if r.linux {
             Some("container")
@@ -525,10 +412,7 @@ impl<'a> Catalog<'a> {
         let temporary = r.initrd
             || r.no_command
             || !r.command.is_empty()
-            || (r.sidecar.is_none()
-                && r.tty == Some(true)
-                && cfg["mode"] == "systemd"
-                && !r.systemd);
+            || (r.tty == Some(true) && cfg["mode"] == "systemd" && !r.systemd);
         let managed = temporary || (!firmware && cfg["mode"] != "systemd");
         if let Some(nested) = r.nested {
             cfg["nested"] = json!(nested);
@@ -565,46 +449,39 @@ impl<'a> Catalog<'a> {
         if managed && !temporary && !(r.no_create && detach && r.tty.is_none()) {
             cfg["tty"] = json!(tty);
         }
-        if r.online {
-            cfg["uplink"] = json!(true);
+        if let Some(mode) = r.uplink {
+            cfg["uplink"] = json!(mode);
         }
         let foreground = managed && !detach;
-        let p = match source {
+        let vm = match source {
             None => self.api.create(&cfg)?,
-            Some(p) if new => self.api.mutate("copy", p, json!({}))?,
-            Some(p) => p.clone(),
+            Some(vm) if new => self.api.mutate("copy", vm, json!({}))?,
+            Some(vm) => vm.clone(),
         };
-        let vm = &p["vms"][0];
-        // Keep the destination VM's identity and extension data when applying settings.
-        for key in ["pod", "extensions"] {
+        // Preserve the copy's unfrozen state, network links and extension data.
+        for key in ["frozen", "links", "extensions"] {
             if let Some(value) = vm["spec"].get(key) {
                 cfg[key] = value.clone();
             } else if let Some(spec) = cfg.as_object_mut() {
                 spec.remove(key);
             }
         }
-        let updated;
-        let vm = if cfg != vm["spec"] {
-            updated = match self.api.mutate("update", vm, json!({"spec":cfg})) {
-                Ok(vm) => vm,
-                Err(e) if new => return self.finish_publication(&p, Err(e)),
-                Err(e) => return Err(e),
-            };
-            &updated
-        } else {
-            vm
-        };
-        if let Some(sidecar) = &r.sidecar {
-            return self.add_sidecar(existing.unwrap(), sidecar, &p, vm, foreground);
+        if cfg != vm["spec"]
+            && let Err(e) = self.api.mutate("update", &vm, json!({"spec":cfg}))
+        {
+            if new {
+                return self.finish_publication(&vm, Err(e));
+            }
+            return Err(e);
         }
         if new {
             let data = source.map_or_else(
                 || json!({}),
-                |src| self.copy_record(src, r.from.as_deref().unwrap_or("default")),
+                |_| json!({"source":r.from.as_deref().unwrap_or("default")}),
             );
-            self.finish_publication(&p, self.bind_name(&p, name, data))?;
+            self.finish_publication(&vm, self.bind_name(&vm, name, data))?;
         }
-        let p = self.api.start(&p, r.initrd, temporary && !r.initrd)?;
+        let vm = self.api.start(&vm, r.initrd, temporary && !r.initrd)?;
         if foreground || !command.is_empty() {
             let process = if command.is_empty() {
                 Process::Attach
@@ -615,9 +492,9 @@ impl<'a> Catalog<'a> {
                     detach,
                 }
             };
-            self.api.process((&p, &p["vms"][0]), process)?;
+            self.api.process(&vm, process)?;
         }
-        println!("{}", id(&p));
+        println!("{}", id(&vm));
         Ok(())
     }
 }
@@ -629,8 +506,8 @@ pub fn list_all(mut api: Api, json: bool) -> Result<()> {
         api.namespace = namespace;
         let catalog = Catalog::load(&api)
             .with_context(|| format!("Could not list namespace {}", api.namespace))?;
-        for pod in &catalog.pods {
-            let mut row = catalog.describe(pod);
+        for vm in &catalog.vms {
+            let mut row = catalog.describe(vm);
             row["namespace"] = json!(api.namespace);
             rows.push(row);
         }
@@ -697,11 +574,7 @@ fn list(mut rows: Vec<Value>, json: bool, all: bool) -> Result<()> {
         println!(
             "{name:<width$}  {:<8}  {:<10}  {memory:>10}  {cpus:>4}",
             row["state"].as_str().unwrap_or("-"),
-            if row["checkpoint"] == true {
-                "yes"
-            } else {
-                "-"
-            }
+            row["checkpoint"].as_str().unwrap_or("-")
         );
     }
     Ok(())

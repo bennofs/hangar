@@ -22,13 +22,13 @@ set -euo pipefail
 # The helpers allocate unique names ($vm, $image, $copy) and clean up on exit.
 source "$(dirname "${BASH_SOURCE[0]}")/support/cli.sh"
 
-# Browse the command groups. The pod commands include cp, rm and exec.
+# Browse the command groups. The VM commands include cp, rm and exec.
 pasiv help
 
 example '1. Boot a blank VM and run a command'
 
 # The tools initrd gives us a shell before the disk has an operating system.
-# -d leaves the VM running and prints its pod ID.
+# -d leaves the VM running and prints its VM ID.
 # Give this Firecracker VM 512 MiB. Zero (the default) uses host capacity.
 id=$(pasiv run "$vm" --blank --initrd --memory-mib 512 -d)
 # run and exec allocate a terminal by default. Disable it for pipes,
@@ -36,49 +36,51 @@ id=$(pasiv run "$vm" --blank --initrd --memory-mib 512 -d)
 test "$(pasiv exec "$vm" printf hello)" = hello
 test "$(printf hello | pasiv exec --tty=false "$vm" cat)" = hello
 
-example '2. Find the pod by name and select its main VM'
+example '2. Find the VM by name or ID'
 
 pasiv list --json | jq -e --arg id "$id" --arg name "$vm" \
   'any(.[]; .id == $id and .name == $name)' >/dev/null
-# Discover all accessible namespaces and show each pod's full namespace.
+# Discover all accessible namespaces and show each VM's full namespace.
 pasiv ls --all --json | jq -e --arg id "$id" \
   'any(.[]; .id == $id and (.namespace | length > 0))' >/dev/null
-# Blank VMs reserve ten interfaces, including interface 0 for the uplink.
-pasiv inspect "$vm" | jq -e '.vms[0].spec.interfaces == 10' >/dev/null
-main=$(pasiv inspect "$vm" | jq -er '.vms[0].vm')
-test "$(pasiv inspect "$vm/main" | jq -er .vm)" = "$main"
-pasiv metrics "$vm" | jq -e '.capacity_bytes > 0' >/dev/null
+# Blank VMs have ten interfaces. Interface 0 can be a peer link or the uplink.
+pasiv inspect "$vm" | jq -e --arg id "$id" '.spec.interfaces == 10 and .vm == $id' >/dev/null
+pasiv metrics "$id" | jq -e '.capacity_bytes > 0' >/dev/null
 
 # Guests cannot request checkpoints by default. Grant this permission only
-# to trusted VMs, since a request checkpoints the entire pod.
-pasiv inspect "$vm/main" | jq -e '.spec.guest_checkpoint == false' >/dev/null
+# to trusted VMs with full checkpoints.
+pasiv inspect "$vm" | jq -e '.spec.guest_checkpoint == false' >/dev/null
 boot=$(pasiv exec --tty=false "$vm" cat /proc/sys/kernel/random/boot_id)
-# Toggle the direct uplink without rebooting the VM.
-pasiv network "$vm" online
-pasiv inspect "$vm/main" | jq -e '.spec.uplink == true' >/dev/null
-pasiv network "$vm/main" offline
-pasiv inspect "$vm/main" | jq -e '.spec.uplink == false' >/dev/null
+# Outbound permits Internet access and connections to shared VMs. Only
+# established replies can come back. Shared also accepts connections from
+# any uplinked VM across namespaces. You can also use run --uplink outbound.
+pasiv network "$vm" outbound
+pasiv inspect "$vm" | jq -e '.spec.uplink == "outbound"' >/dev/null
+pasiv network "$vm" shared
+pasiv inspect "$vm" | jq -e '.spec.uplink == "shared"' >/dev/null
+pasiv network "$vm" none
+pasiv inspect "$vm" | jq -e '.spec.uplink == "none"' >/dev/null
 
 # Firecracker can resize live. Cloud Hypervisor requires a stopped VM
 # without a full checkpoint and uses the new size at the next cold boot.
 # The spec records the target. Status shows the actual plugged memory,
 # which can differ when the guest cannot release all requested pages.
-pasiv inspect "$vm/main" | jq -e '.spec.memory_mib == 512 and .status.memory_mib >= 512' >/dev/null
+pasiv inspect "$vm" | jq -e '.spec.memory_mib == 512 and .status.memory_mib >= 512' >/dev/null
 pasiv update "$vm" --memory-mib 0 --guest-checkpoint
-pasiv inspect "$vm/main" | jq -e '.spec.memory_mib == 0' >/dev/null
-pasiv inspect "$vm/main" | jq -e '.spec.guest_checkpoint == true' >/dev/null
-pasiv update "$vm/main" --guest-checkpoint=false
-pasiv inspect "$vm/main" | jq -e '.spec.guest_checkpoint == false' >/dev/null
+pasiv inspect "$vm" | jq -e '.spec.memory_mib == 0' >/dev/null
+pasiv inspect "$vm" | jq -e '.spec.guest_checkpoint == true' >/dev/null
+pasiv update "$vm" --guest-checkpoint=false
+pasiv inspect "$vm" | jq -e '.spec.guest_checkpoint == false' >/dev/null
 test "$(pasiv exec --tty=false "$vm" cat /proc/sys/kernel/random/boot_id)" = "$boot"
 
 # Save a binary from the guest for the offline image example below.
 pasiv exec --tty=false "$vm" cat /bin/busybox >"$tmp/busybox"
 
-example '3. Copy a running pod and freeze the copy as an image'
+example '3. Copy a running VM and freeze the copy as an image'
 
 pasiv cp "$vm" "$image"
 pasiv freeze "$image"
-pasiv inspect "$image" | jq -e '.frozen and (.checkpoint == false)' >/dev/null
+pasiv inspect "$image" | jq -e '.frozen and (.checkpoint == "none")' >/dev/null
 
 # The copy has its own lifecycle. Stop and remove the original.
 pasiv stop "$vm"
@@ -99,10 +101,10 @@ pasiv import "$image" "$tmp/archive.tar"
 test "$(pasiv run "$vm" --tty=false -f "$image")" = from-oci
 original=$(pasiv inspect "$vm" | jq -er .id)
 
-# Repeating --from with the same source reuses the stopped pod.
+# Repeating --from with the same source reuses the stopped VM.
 test "$(pasiv run "$vm" --tty=false -f "$image")" = from-oci
 test "$(pasiv inspect "$vm" | jq -er .id)" = "$original"
-# Boot without the default command. A command in a running pod leaves it running.
+# Boot without the default command. A command in a running VM leaves it running.
 pasiv run "$vm" --no-command
 test "$(pasiv run "$vm" --tty=false /bin/busybox echo ready)" = ready
 pasiv stop "$vm"
@@ -121,32 +123,34 @@ grep -q second "$tmp/reattach"
 if grep -q first "$tmp/reattach"; then exit 1; fi
 pasiv rm "$vm"
 
-example '6. Restart one VM and add a sidecar without rebooting the pod'
+example '6. Restart a VM and connect two independent VMs'
 
 pasiv run "$vm" --initrd --blank -d
 prepare_guest_disk "$vm"
-boot=$(pasiv exec --tty=false "$vm/main" cat /proc/sys/kernel/random/boot_id)
-pasiv kill "$vm/main"
-rebooted=$(pasiv exec --tty=false "$vm/main" cat /proc/sys/kernel/random/boot_id)
+boot=$(pasiv exec --tty=false "$vm" cat /proc/sys/kernel/random/boot_id)
+pasiv restart "$vm"
+rebooted=$(pasiv exec --tty=false "$vm" cat /proc/sys/kernel/random/boot_id)
 test -n "$rebooted"
 test "$rebooted" != "$boot"
 
-# Give the helper a bootable disk of its own. Only the helper should boot.
-# Only VMs with full checkpoints can request a pod checkpoint.
+# Only VMs with full checkpoints can request their own checkpoint.
 expect_failure pasiv run "$copy" --initrd --blank -d --checkpoint disk --guest-checkpoint
 # Exports normally include VM files. Restrict this VM and its copies to settings.json.
-pasiv run "$copy" --initrd --blank -d --checkpoint full --guest-checkpoint --exportable false
-pasiv inspect "$copy/main" | jq -e '.spec.guest_checkpoint == true' >/dev/null
-prepare_guest_disk "$copy"
-pasiv run "$vm" --sidecar helper --from "$copy" -d
-pasiv inspect "$vm/helper" | jq -e '.spec.exportable == false' >/dev/null
-test "$(pasiv exec --tty=false "$vm/helper" cat /proc/sys/kernel/random/boot_id)" != "$rebooted"
-test "$(pasiv exec --tty=false "$vm" cat /proc/sys/kernel/random/boot_id)" = "$rebooted"
-# Revoke the copied permission on just the running helper.
-pasiv update "$vm/helper" --guest-checkpoint=false
-pasiv inspect "$vm/helper" | jq -e '.spec.guest_checkpoint == false' >/dev/null
-pasiv rm "$vm/helper"
+peer=$(pasiv run "$copy" --initrd --blank -d --checkpoint full --guest-checkpoint --exportable false)
+pasiv inspect "$copy" | jq -e '.spec.guest_checkpoint and (.spec.exportable == false)' >/dev/null
+
+# Each end declares its local interface, the peer's global VM ID and the
+# peer's interface. Only the exact reverse declaration connects the pair.
+# For another namespace, run the second command with --namespace there.
+id=$(pasiv inspect "$vm" | jq -er .vm)
+pasiv link "$vm" 0 "$peer" 2
+pasiv link "$copy" 2 "$id" 0
+pasiv inspect "$vm" | jq -e --arg peer "$peer" '.spec.links["0"] == {vm:$peer, interface:2}' >/dev/null
+pasiv unlink "$vm" 0
+pasiv inspect "$copy" | jq -e --arg id "$id" '.spec.links["2"] == {vm:$id, interface:0}' >/dev/null
+pasiv unlink "$copy" 2
 pasiv kill "$vm"
+pasiv inspect "$vm" | jq -e '.state == "stopped"' >/dev/null
 pasiv rm "$vm"
 
 pasiv kill "$copy"
@@ -161,17 +165,28 @@ if [[ ${PASIV_SNAPSHOTS:-} == 1 ]]; then
   # Checkpoint syncs each managed guest, skipping firmware boots.
   pasiv checkpoint "$vm"
   # Optionally shrink full Firecracker guests for the duration of capture.
-  # The CLI restores their targets on return. If interrupted, inspect each
-  # member and reset any reduced target with pasiv update POD/MEMBER
-  # --memory-mib ORIGINAL (0 for host capacity).
+  # The CLI restores memory after capture, before waiting for publication.
+  # After an interruption check each VM and use pasiv resume or
+  # pasiv update VM --memory-mib ORIGINAL (0 for host capacity) as needed.
   pasiv checkpoint "$vm" --compact
-  pasiv inspect "$vm/main" | jq -e '.spec.memory_mib == 0' >/dev/null
-  pasiv inspect "$vm" | jq -e '.running and .checkpoint' >/dev/null
+  pasiv inspect "$vm" | jq -e '.spec.memory_mib == 0' >/dev/null
+  pasiv inspect "$vm" | jq -e '.running and .checkpoint == "full"' >/dev/null
+
+  # Name each VM to capture them together. Pasiv resumes the VMs it paused.
+  pasiv run "$image" --blank --initrd -d
+  pasiv checkpoint "$vm" "$image" --compact
+  pasiv inspect "$image" | jq -e '.state == "running" and .checkpoint == "full"' >/dev/null
+  pasiv pause "$image"
+  pasiv checkpoint "$vm" "$image"
+  pasiv inspect "$image" | jq -e '.state == "paused"' >/dev/null
+  pasiv resume "$image"
+  pasiv kill "$image"
+  pasiv rm "$image"
 
   # The copy keeps its checkpoint even after the original discards it.
   restored=$(pasiv cp "$vm" "$copy")
   pasiv inspect "$copy" | jq -e --arg id "$restored" \
-    '.id == $id and .state == "stopped" and .checkpoint' >/dev/null
+    '.id == $id and .state == "stopped" and .checkpoint == "full"' >/dev/null
   pasiv discard "$vm"
   pasiv kill "$vm"
   pasiv rm "$vm"
@@ -183,10 +198,10 @@ if [[ ${PASIV_SNAPSHOTS:-} == 1 ]]; then
 
   # A cold boot preserves the checkpoint. Discarding it ends the ability to restore.
   pasiv run "$copy" --no-create --initrd -d
-  pasiv inspect "$copy" | jq -e '.running and .checkpoint' >/dev/null
+  pasiv inspect "$copy" | jq -e '.running and .checkpoint == "full"' >/dev/null
   pasiv kill "$copy"
   pasiv restore "$copy"
-  pasiv inspect "$copy" | jq -e '.running and .checkpoint' >/dev/null
+  pasiv inspect "$copy" | jq -e '.running and .checkpoint == "full"' >/dev/null
   pasiv kill "$copy"
   pasiv discard "$copy"
   expect_failure pasiv restore "$copy"
@@ -201,13 +216,13 @@ id=$(pasiv run "$vm" --initrd --blank -d)
 expect_exit 42 pasiv exec --tty=false "$id" sh -c 'echo err >&2; exit 42' 2>"$tmp/err"
 grep -qx err "$tmp/err"
 
-# A secondary command can fail while the pod keeps running.
+# A secondary command can fail while the VM keeps running.
 pasiv cp "$vm" "$image"
 pasiv freeze "$image"
 pasiv stop "$vm"
 pasiv rm "$vm"
 
-# A failed main command stops the pod, even in the background.
+# A failed main command stops the VM, even in the background.
 pasiv run "$copy" -d -f "$image" --initrd --tty=false -- sh -c 'printf out; printf err >&2; exit 17'
 wait_for_exit "$copy" 17
 expect_failure pasiv attach "$copy" </dev/null

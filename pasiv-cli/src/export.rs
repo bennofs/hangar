@@ -22,15 +22,15 @@ enum Item {
 }
 
 pub fn export(c: &Catalog, target: &str, path: &Path) -> Result<()> {
-    let (pod, vm) = c.find_vm(target)?;
+    let vm = c.find(target)?;
     let id = vm["vm"].as_str().context("Pasiv did not return a VM ID")?;
-    let raw_size = if pod["spec"]["frozen"] == true && pod["vms"][0]["vm"] == id {
-        c.describe(pod)["size"].as_u64()
+    let raw_size = if vm["spec"]["frozen"] == true {
+        c.describe(vm)["size"].as_u64()
     } else {
         None
     };
     let stream = c.api.open("export", json!({"vm":id}))?;
-    extract(&mut BufReader::new(stream), id, &pod["pod"], raw_size, path)
+    extract(&mut BufReader::new(stream), id, raw_size, path)
         .with_context(|| format!("Could not export {target} to {}", path.display()))
 }
 
@@ -74,20 +74,11 @@ fn receive_file(input: &mut impl Read, file: File, size: u64) -> Result<()> {
     }
 }
 
-fn extract(
-    input: &mut impl Read,
-    id: &str,
-    pod: &Value,
-    raw_size: Option<u64>,
-    path: &Path,
-) -> Result<()> {
+fn extract(input: &mut impl Read, id: &str, raw_size: Option<u64>, path: &Path) -> Result<()> {
     let Item::Begin { vm } = recv_limited(input, 64 << 20)? else {
         bail!("Pasiv did not send the export details")
     };
-    ensure!(
-        vm["vm"] == id && vm["pod"] == *pod,
-        "The export belongs to a different VM"
-    );
+    ensure!(vm["vm"] == id, "The export belongs to a different VM");
     let settings_only = vm["spec"]["exportable"] == false;
     let checkpoint = match vm["status"]["checkpoint"].as_str() {
         Some("none") => false,
@@ -165,7 +156,7 @@ mod tests {
         to_value(value).unwrap()
     }
     fn begin(id: &str, checkpoint: &str) -> Cbor {
-        frame(json!({"type":"begin","vm":{"vm":id,"pod":"p","status":{"checkpoint":checkpoint}}}))
+        frame(json!({"type":"begin","vm":{"vm":id,"status":{"checkpoint":checkpoint}}}))
     }
     fn file(path: &str) -> Cbor {
         frame(json!({"type":"file","path":path,"size":8}))
@@ -183,7 +174,7 @@ mod tests {
         for item in items {
             serde_cbor::to_writer(&mut stream, item)?;
         }
-        extract(&mut stream.as_slice(), "v", &json!("p"), Some(4), path)
+        extract(&mut stream.as_slice(), "v", Some(4), path)
     }
 
     #[test]
@@ -218,8 +209,7 @@ mod tests {
     fn non_exportable_vm_keeps_only_settings_even_with_a_checkpoint() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let path = temp.path().join("out");
-        let vm =
-            json!({"vm":"v","pod":"p","spec":{"exportable":false},"status":{"checkpoint":"full"}});
+        let vm = json!({"vm":"v","spec":{"exportable":false},"status":{"checkpoint":"full"}});
         let header = frame(json!({"type":"begin","vm":vm}));
         let done = frame(json!({"type":"done"}));
         assert!(unpack(&path, std::slice::from_ref(&header)).is_err());

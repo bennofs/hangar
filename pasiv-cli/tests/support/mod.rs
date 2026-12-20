@@ -68,7 +68,7 @@ pub(super) fn reply(socket: &TcpStream, data: Value) {
     serde_cbor::to_writer(socket, &data).unwrap();
 }
 
-// The default namespace has a frozen base and a builder with a cache sidecar.
+// The default namespace has a frozen base and a stopped builder.
 pub(super) fn state(listener: &TcpListener) {
     let s = accept(listener);
     assert_eq!(
@@ -80,33 +80,31 @@ pub(super) fn state(listener: &TcpListener) {
         json!({
             "global":{"cpus":2,"memory_mib":1024},
             "metadata":[
-                {"extension":"pasiv/cli/v1","metadata":"binding","name":"name/base","spec":{"extension":"pasiv/cli/v1","name":"name/base","owner":{"pod":"old"},"data":{}},"generation":4},
-                {"extension":"pasiv/cli/v1","metadata":"builder","name":"name/builder","spec":{"extension":"pasiv/cli/v1","name":"name/builder","owner":{"pod":"src"},"data":{}},"generation":1},
-                {"extension":"pasiv/cli/v1","spec":{"extension":"pasiv/cli/v1","owner":{"pod":"old"},"data":{"details":{}}}},
-                {"extension":"pasiv/cli/v1","spec":{"extension":"pasiv/cli/v1","owner":{"pod":"src"},"data":{"source":"base","vm_names":{"1":"cache"},"details":{"size":32}}}},
+                {"extension":"pasiv/cli/v1","metadata":"binding","name":"name/base","spec":{"extension":"pasiv/cli/v1","name":"name/base","owner":{"vm":"old"},"data":{}},"generation":4},
+                {"extension":"pasiv/cli/v1","metadata":"builder","name":"name/builder","spec":{"extension":"pasiv/cli/v1","name":"name/builder","owner":{"vm":"src"},"data":{}},"generation":1},
+                {"extension":"pasiv/cli/v1","spec":{"extension":"pasiv/cli/v1","owner":{"vm":"old"},"data":{"details":{}}}},
+                {"extension":"pasiv/cli/v1","spec":{"extension":"pasiv/cli/v1","owner":{"vm":"src"},"data":{"source":"base","details":{"size":32}}}},
                 {"extension":"other","name":"name/base","spec":{"extension":"other","name":"name/base","owner":"global","data":{}}}
             ],
-            "pods":[
-                {"pod":"old","generation":2,"spec":{"frozen":true,"links":[]},"vms":[{"spec":{"mode":"container"}}]},
-                {"pod":"src","generation":3,"spec":{"frozen":false,"links":[]},"status":{"state":"stopped","checkpoint":true},
-                 "vms":[{"pod":"src","vm":"main","spec":{"pod":"src","mode":"container"},"status":{"checkpoint":"full"}},{"pod":"src","vm":"side"}]}
+            "vms":[
+                {"vm":"old","generation":2,"spec":{"frozen":true,"mode":"container"}},
+                {"vm":"src","generation":3,"spec":{"frozen":false,"links":{},"mode":"container","uplink":"none"},"status":{"state":"stopped","checkpoint":"full"}}
             ]
         }),
     );
 }
 
-pub(super) fn running_pod(l: &TcpListener) {
+pub(super) fn running_vm(l: &TcpListener) {
     let s = accept(l);
     assert_eq!(request(&s)["kind"], "namespace");
     reply(
         &s,
         json!({
-            "pods":[{"pod":"image","vms":[{"spec":{"mode":"container","pod":"image","exportable":false}}]},{"pod":"p","spec":{"frozen":false},"status":{"state":"running"},
-                "vms":[{"vm":"v","pod":"p"}]}],
+            "vms":[{"vm":"p","spec":{"frozen":false},"status":{"state":"running"}}],
             "metadata":[
-                {"extension":"pasiv/cli/v1","name":"name/test","spec":{"owner":{"pod":"p"}}},
+                {"extension":"pasiv/cli/v1","name":"name/test","spec":{"owner":{"vm":"p"}}},
                 {"extension":"pasiv/cli/v1","metadata":"m","generation":2,
-                 "spec":{"extension":"pasiv/cli/v1","owner":{"pod":"p"},"data":{"source":"bar"}}}
+                 "spec":{"extension":"pasiv/cli/v1","owner":{"vm":"p"},"data":{"source":"bar"}}}
             ]
         }),
     );
@@ -117,14 +115,14 @@ pub(super) fn record(l: &TcpListener, data: Value) {
     assert_eq!(
         request(&s),
         json!({"op":"create","kind":"metadata","allowed_extensions":["pasiv"],"version":1,
-        "spec":{"extension":"pasiv/cli/v1","owner":{"pod":"new"},"data":data}})
+        "spec":{"extension":"pasiv/cli/v1","owner":{"vm":"new"},"data":data}})
     );
     reply(&s, json!({"generation":1}));
 }
 
 pub(super) fn attachment(l: &TcpListener) -> TcpStream {
     let s = accept(l);
-    assert_eq!(request(&s), json!({"version":1,"op":"attach","vm":"side"}));
+    assert_eq!(request(&s), json!({"version":1,"op":"attach","vm":"src"}));
     reply(&s, json!({"Attached":true}));
     s
 }

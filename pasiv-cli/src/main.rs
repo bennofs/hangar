@@ -23,11 +23,7 @@ mod weirwall;
 use catalog::Catalog;
 
 #[derive(Parser)]
-#[command(
-    version,
-    about = "Run isolated virtual machines",
-    after_help = "POD_OR_VM accepts POD or POD/NAME. For VM operations, POD selects the main VM."
-)]
+#[command(version, about = "Run isolated virtual machines")]
 struct Cli {
     /// Weirwall origin (overrides weirwall_url in $XDG_CONFIG_HOME/pasiv/config.json)
     /// Defaults to http://127.0.0.1:8080 when local access is unavailable
@@ -49,34 +45,33 @@ enum Op {
     #[command(about = "Revoke the current session\n")]
     Logout,
 
-    /// Create a frozen pod from an OCI archive, registry, raw file or HTTPS URL
+    /// Create a frozen VM from an OCI archive, registry, raw file or HTTPS URL
     Import(import::Import),
-    #[command(about = "Export a VM from a stopped or frozen pod as a sparse disk or state directory\n")]
-    Export {
-        #[arg(value_name = "POD_OR_VM")]
-        pod: String,
-        path: PathBuf,
-    },
+    #[command(about = "Export a stopped or frozen VM as a sparse disk or state directory\n")]
+    Export { vm: String, path: PathBuf },
 
-    /// Boot a pod or execute a command in a running pod
+    /// Boot a VM or execute a command in a running VM
     Run(Run),
     /// Request graceful shutdown
-    Stop { pod: String },
-    /// Power off a pod, or restart one member with POD/NAME
-    Kill {
-        #[arg(value_name = "POD_OR_VM")]
-        pod: String,
-    },
-    /// List pods, frozen first
+    Stop { vm: String },
+    /// Power off a VM
+    Kill { vm: String },
+    /// Restart a VM
+    Restart { vm: String },
+    /// Pause a running VM
+    Pause { vm: String },
+    /// Continue a paused VM
+    Resume { vm: String },
+    /// List VMs, frozen first
     #[command(visible_alias = "list")]
     Ls {
-        /// List pods from all accessible namespaces
+        /// List VMs from all accessible namespaces
         #[arg(long)]
         all: bool,
         #[arg(long)]
         json: bool,
     },
-    /// Copy a pod and its existing checkpoint into a stopped pod
+    /// Copy a VM and its existing checkpoint into a stopped VM
     #[command(visible_alias = "copy")]
     Cp {
         source: String,
@@ -85,17 +80,13 @@ enum Op {
         #[arg(long, value_name = "NAME")]
         to_namespace: Option<String>,
     },
-    /// Delete a stopped or frozen pod, or remove a sidecar with POD/NAME
+    /// Delete a stopped or frozen VM
     #[command(visible_aliases = ["delete", "remove"])]
-    Rm {
-        #[arg(value_name = "POD_OR_VM")]
-        pod: String,
-    },
+    Rm { vm: String },
     #[command(about = "Execute a command over vsock\n")]
     Exec {
-        #[arg(value_name = "POD_OR_VM")]
-        pod: String,
-        /// Launch the primary workload and stop the pod when it exits
+        vm: String,
+        /// Launch the primary workload and stop the VM when it exits
         #[arg(long)]
         main: bool,
         /// Allocate a terminal (use --tty=false for pipes or binary data)
@@ -106,63 +97,57 @@ enum Op {
     },
 
     /// Connect to the selected workload (Ctrl-P Ctrl-Q to detach)
-    Attach {
-        #[arg(value_name = "POD_OR_VM")]
-        pod: String,
-    },
+    Attach { vm: String },
     /// Change a VM's settings
     Update {
-        #[arg(value_name = "POD_OR_VM")]
-        pod: String,
-        /// Allow this VM to request checkpoints of the whole pod (requires full checkpoints)
+        vm: String,
+        /// Allow this VM to request checkpoints (requires full checkpoints)
         #[arg(long, action=clap::ArgAction::Set, num_args=0..=1, require_equals=true, default_missing_value="true", required_unless_present="memory_mib")]
         guest_checkpoint: Option<bool>,
         /// Memory in MiB (0 = host capacity). Live on Firecracker, cold boot only on Cloud Hypervisor
         #[arg(long)]
         memory_mib: Option<u64>,
     },
-    #[command(about = "Show a pod or a specific member (POD/NAME)\n")]
-    Inspect {
-        #[arg(value_name = "POD_OR_VM")]
-        pod: String,
-    },
+    #[command(about = "Show a VM by name or ID\n")]
+    Inspect { vm: String },
 
-    /// Sync managed guests, save the pod checkpoint and continue running
+    /// Checkpoint one or more VMs together, leaving already paused VMs paused
     Checkpoint {
-        pod: String,
+        #[arg(required = true, value_name = "VM")]
+        targets: Vec<String>,
         /// Temporarily reduce memory for full Firecracker checkpoints. Interruption can leave targets reduced.
         #[arg(long)]
         compact: bool,
     },
-    /// Roll a stopped pod back to its checkpoint and run it
-    Restore { pod: String },
+    /// Roll a stopped VM back to its checkpoint and run it
+    Restore { vm: String },
     #[command(about = "Discard the checkpoint without changing the current disk or runtime\n")]
-    Discard { pod: String },
+    Discard { vm: String },
 
-    /// Freeze a stopped pod in place
-    Freeze { pod: String },
-    /// Enable or disable the direct uplink on a running or stopped VM
-    Network {
-        #[arg(value_name = "POD_OR_VM")]
-        pod: String,
-        #[arg(value_parser=["online","offline"])]
-        mode: String,
+    /// Freeze a stopped VM in place
+    Freeze { vm: String },
+    /// Set the uplink on interface 0
+    Network { vm: String, mode: Uplink },
+    /// Declare one end of a link. The peer must declare the exact reverse link.
+    Link {
+        vm: String,
+        /// Local interface number (0 is available without an uplink)
+        interface: u8,
+        /// Global VM ID, including for peers in other namespaces
+        peer: String,
+        peer_interface: u8,
     },
+    /// Remove the local end of a link
+    Unlink { vm: String, interface: u8 },
     /// Read host or VM usage
-    Metrics {
-        #[arg(value_name = "POD_OR_VM")]
-        pod: Option<String>,
-    },
+    Metrics { vm: Option<String> },
     /// Print the recent serial log
-    Serial {
-        #[arg(value_name = "POD_OR_VM")]
-        pod: String,
-    },
-    /// Print the content hash of a stopped pod
-    Hash { pod: String },
-    /// Replace a stopped pod's contents if its hash still matches
+    Serial { vm: String },
+    /// Print the content hash of a stopped VM
+    Hash { vm: String },
+    /// Replace a stopped VM's contents if its hash still matches
     Replace {
-        pod: String,
+        vm: String,
         #[arg(long)]
         from: String,
         #[arg(long)]
@@ -170,29 +155,42 @@ enum Op {
     },
 }
 
+#[derive(Clone, Copy, ValueEnum, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Uplink {
+    /// No uplink (default)
+    None,
+    /// Internet and connections to shared VMs, with established replies only
+    Outbound,
+    /// Also accept connections from all uplinked VMs across namespaces
+    Shared,
+}
+
 #[derive(Args)]
 #[group(multiple = true)]
 struct Run {
-    pod: String,
+    vm: String,
 
-    /// Copy a pod, including any existing checkpoint
-    #[arg(help_heading = "Pod creation", short, long)]
+    /// Copy a VM, including any existing checkpoint
+    #[arg(help_heading = "VM creation", short, long)]
     from: Option<String>,
-    /// Fail if the pod does not exist
-    #[arg(help_heading = "Pod creation", long, conflicts_with = "from")]
+    /// Fail if the VM does not exist
+    #[arg(help_heading = "VM creation", long, conflicts_with = "from")]
     no_create: bool,
-    /// Append a named copy of a standalone VM from --from
-    #[arg(help_heading = "Pod creation", long, value_name="NAME", requires="from", conflicts_with_all=["initrd","command"])]
-    sidecar: Option<String>,
     /// Start with an empty host-sized disk
-    #[arg(help_heading = "Pod creation", long,requires="initrd",conflicts_with_all=["from","no_create"])]
+    #[arg(help_heading = "VM creation", long,requires="initrd",conflicts_with_all=["from","no_create"])]
     blank: bool,
 
     /// Boot a tools VM with the disk unmounted
     #[arg(help_heading = "Boot mode", long, group = "boot")]
     initrd: bool,
     /// Boot the installed filesystem in the background without launching a command
-    #[arg(help_heading = "Boot mode", long, group = "boot", conflicts_with_all = ["command", "sidecar"])]
+    #[arg(
+        help_heading = "Boot mode",
+        long,
+        group = "boot",
+        conflicts_with = "command"
+    )]
     no_command: bool,
     /// Run the installed Linux workload without systemd
     #[arg(help_heading = "Boot mode", long, group = "boot")]
@@ -218,24 +216,24 @@ struct Run {
     /// Include VM files in exports (default true, inherited on copy). False exports only settings.json.
     #[arg(help_heading = "VM settings", long, num_args=0..=1, default_missing_value="true")]
     exportable: Option<bool>,
-    /// Give the VM a direct uplink
+    /// Set the uplink on interface 0 (default none, inherited on copy)
     #[arg(help_heading = "VM settings", long)]
-    online: bool,
+    uplink: Option<Uplink>,
 
-    /// Select what to save for this VM during a pod checkpoint
+    /// Select what to save for this VM during a checkpoint
     #[arg(help_heading = "Checkpoints", long,value_parser=["none","disk","full"])]
     checkpoint: Option<String>,
-    /// Allow this VM to request checkpoints of the whole pod (off by default, requires --checkpoint full)
+    /// Allow this VM to request checkpoints (off by default, requires --checkpoint full)
     #[arg(help_heading = "Checkpoints", long,num_args=0..=1,require_equals=true,default_missing_value="true")]
     guest_checkpoint: Option<bool>,
 
-    /// Run in the background and print the pod ID
+    /// Run in the background and print the VM ID
     #[arg(help_heading = "Session", short, long)]
     detach: bool,
     /// Allocate a terminal for managed workloads (default true, Ctrl-P Ctrl-Q to detach)
     #[arg(help_heading = "Session", short,long,num_args=0..=1,require_equals=true,default_missing_value="true")]
     tty: Option<bool>,
-    /// Replace the default command for this boot, or run separately if the pod is running
+    /// Replace the default command for this boot, or run separately if the VM is running
     #[arg(trailing_var_arg = true)]
     command: Vec<String>,
 }
@@ -354,19 +352,16 @@ impl Api {
         recv(&mut BufReader::new(self.open(op, req)?))
     }
     fn create(&self, spec: &Value) -> Result<Value> {
-        let vm = self.call("create", json!({"kind":"vm","spec":spec}))?;
-        self.call("get", json!({"kind":"pod","id":vm["pod"]}))
+        self.call("create", json!({"kind":"vm","spec":spec}))
     }
     fn mutate(&self, op: &str, target: &Value, mut fields: Value) -> Result<Value> {
         if op == "update" {
             fields["generation"] = target["generation"].clone();
         }
-        let key = if target.get("vm").is_some() {
-            "vm"
-        } else if target.get("metadata").is_some() {
+        let key = if target.get("metadata").is_some() {
             "metadata"
         } else {
-            "pod"
+            "vm"
         };
         if matches!(op, "update" | "delete") {
             fields["kind"] = json!(key);
@@ -376,7 +371,7 @@ impl Api {
         }
         self.call(op, fields)
     }
-    fn start(&self, pod: &Value, initrd: bool, exec: bool) -> Result<Value> {
+    fn start(&self, vm: &Value, initrd: bool, exec: bool) -> Result<Value> {
         let options = if initrd {
             json!({"initrd":true})
         } else if exec {
@@ -384,7 +379,7 @@ impl Api {
         } else {
             json!({})
         };
-        self.mutate("start", pod, options)
+        self.mutate("start", vm, options)
     }
     fn attach(&self, vm: &Value) -> Result<(BufReader<UnixStream>, bool)> {
         Self::attachment(self.open("attach", json!({"vm":vm}))?)
@@ -402,7 +397,7 @@ impl Api {
         reader.get_ref().set_read_timeout(None)?;
         Ok((reader, tty))
     }
-    fn process(&self, (p, vm): (&Value, &Value), process: Process) -> Result<()> {
+    fn process(&self, vm: &Value, process: Process) -> Result<()> {
         let attached = !matches!(process, Process::Exec { .. });
         let detach = matches!(process, Process::Main { detach: true, .. });
         let (mut reader, tty) = match process {
@@ -429,11 +424,11 @@ impl Api {
         }
         let target = attached.then(|| (self.clone(), vm["vm"].clone()));
         let exit = terminal::interactive(reader, tty, target)?;
-        if exit.is_some() && attached && vm["vm"] == p["vms"][0]["vm"] {
+        if exit.is_some() && attached {
             // The supervisor records the exit and shuts down asynchronously.
             // Wait so a subsequent rm or run sees the completed transition.
             let mut watch =
-                BufReader::new(self.open("get", json!({"kind":"pod","id":p["pod"],"watch":true}))?);
+                BufReader::new(self.open("get", json!({"kind":"vm","id":vm["vm"],"watch":true}))?);
             loop {
                 let event: Value = recv(&mut watch)?;
                 if event["status"]["state"] == "stopped" || event["deleted"] == true {
@@ -551,7 +546,7 @@ fn run() -> Result<()> {
         transport: transport.into(),
         namespace,
     };
-    if matches!(op, Op::Metrics { pod: None }) {
+    if matches!(op, Op::Metrics { vm: None }) {
         return print_json(api.call("metrics", json!({}))?);
     }
     if let Op::Cp {
@@ -577,14 +572,14 @@ fn run() -> Result<()> {
     let c = Catalog::load(&api)?;
     match op {
         Op::Ls { json, .. } => c.list(json),
-        Op::Inspect { pod } => c.inspect(&pod),
+        Op::Inspect { vm } => c.inspect(&vm),
         Op::Run(run) => c.run(run),
-        Op::Freeze { pod } => c.freeze(&pod),
+        Op::Freeze { vm } => c.freeze(&vm),
         Op::Import(args) => args.run(&c),
-        Op::Export { pod, path } => export::export(&c, &pod, &path),
-        Op::Attach { pod } => api.process(c.find_vm(&pod)?, Process::Attach),
+        Op::Export { vm, path } => export::export(&c, &vm, &path),
+        Op::Attach { vm } => api.process(c.find(&vm)?, Process::Attach),
         Op::Exec {
-            pod,
+            vm,
             tty,
             command,
             main,
@@ -598,22 +593,31 @@ fn run() -> Result<()> {
             } else {
                 Process::Exec { args: command, tty }
             };
-            api.process(c.find_vm(&pod)?, process)
+            api.process(c.find(&vm)?, process)
         }
-        Op::Kill { pod } => c.kill(&pod),
-        Op::Hash { pod } => {
-            let result = api.mutate("hash", c.find(&pod)?, json!({}))?;
-            println!("{}", result["hash"].as_str().context("Missing pod hash")?);
+        Op::Kill { vm } => c.lifecycle("kill", &vm),
+        Op::Restart { vm } => c.lifecycle("restart", &vm),
+        Op::Pause { vm } => c.lifecycle("pause", &vm),
+        Op::Resume { vm } => c.lifecycle("resume", &vm),
+        Op::Hash { vm } => {
+            let result = api.mutate("hash", c.find(&vm)?, json!({}))?;
+            println!("{}", result["hash"].as_str().context("Missing VM hash")?);
             Ok(())
         }
-        Op::Replace { pod, from, if_hash } => c.replace(&pod, &from, &if_hash),
-        Op::Stop { pod } => c.lifecycle("stop", &pod),
-        Op::Rm { pod } => c.remove(&pod),
-        Op::Checkpoint { pod, compact } => api.checkpoint(c.find(&pod)?, compact),
-        Op::Discard { pod } => c.lifecycle("discard", &pod),
-        Op::Restore { pod } => c.lifecycle("restore", &pod),
-        Op::Metrics { pod: Some(ref pod) } | Op::Serial { ref pod } => {
-            let req = json!({"vm":c.find_vm(pod)?.1["vm"]});
+        Op::Replace { vm, from, if_hash } => c.replace(&vm, &from, &if_hash),
+        Op::Stop { vm } => c.lifecycle("stop", &vm),
+        Op::Rm { vm } => c.lifecycle("delete", &vm),
+        Op::Checkpoint { targets, compact } => {
+            let vms = targets
+                .iter()
+                .map(|name| c.find(name))
+                .collect::<Result<Vec<_>>>()?;
+            api.checkpoint(&vms, compact)
+        }
+        Op::Discard { vm } => c.lifecycle("discard", &vm),
+        Op::Restore { vm } => c.lifecycle("restore", &vm),
+        Op::Metrics { vm: Some(ref vm) } | Op::Serial { ref vm } => {
+            let req = json!({"vm":c.find(vm)?["vm"]});
             if matches!(op, Op::Serial { .. }) {
                 #[derive(Deserialize)]
                 struct Serial {
@@ -627,15 +631,22 @@ fn run() -> Result<()> {
                 print_json(api.call("metrics", req)?)
             }
         }
-        Op::Login | Op::Logout | Op::Cp { .. } | Op::Metrics { pod: None } => {
+        Op::Login | Op::Logout | Op::Cp { .. } | Op::Metrics { vm: None } => {
             unreachable!()
         }
         Op::Update {
-            pod,
+            vm,
             guest_checkpoint,
             memory_mib,
-        } => c.update(&pod, guest_checkpoint, memory_mib),
-        Op::Network { pod, mode } => c.network(pod, mode == "online"),
+        } => c.update(&vm, guest_checkpoint, memory_mib),
+        Op::Network { vm, mode } => c.network(&vm, mode),
+        Op::Link {
+            vm,
+            interface,
+            peer,
+            peer_interface,
+        } => c.link(&vm, interface, Some((peer, peer_interface))),
+        Op::Unlink { vm, interface } => c.link(&vm, interface, None),
     }
 }
 

@@ -14,7 +14,7 @@ use support::*;
 
 // 1. Boot a blank VM and find it in the catalog.
 //
-// Pasiv creates the pod for us. The CLI names it before booting the tools
+// Pasiv creates the VM for us. The CLI names it before booting the tools
 // environment, leaving the persistent mode ready for an installed image.
 
 #[test]
@@ -37,14 +37,9 @@ fn boot_a_blank_vm_in_the_tools_initrd() {
             assert_eq!(request_vm["spec"]["memory_mib"], 768);
             assert_eq!(request_vm["spec"]["guest_checkpoint"], false);
             assert_eq!(request_vm["spec"]["exportable"], true);
-            let mut spec = request_vm["spec"].clone();
-            reply(&create, json!({"pod":"new","vm":"v"}));
-
-            let get = accept(listener);
-            assert_eq!(request(&get)["id"], "new");
-            spec["pod"] = json!("new");
-            let pod = json!({"pod":"new","vms":[{"vm":"v","spec":spec}]});
-            reply(&get, pod.clone());
+            assert_eq!(request_vm["spec"]["uplink"], "none");
+            let vm = json!({"vm":"new","generation":1,"spec":request_vm["spec"]});
+            reply(&create, vm.clone());
 
             record(listener, json!({}));
             let name = accept(listener);
@@ -54,9 +49,9 @@ fn boot_a_blank_vm_in_the_tools_initrd() {
             let start = accept(listener);
             assert_eq!(
                 request(&start),
-                json!({"version":1,"op":"start","pod":"new","initrd":true})
+                json!({"version":1,"op":"start","vm":"new","initrd":true})
             );
-            reply(&start, pod);
+            reply(&start, vm);
         },
     );
     assert!(output.status.success());
@@ -84,15 +79,15 @@ fn toggle_guest_checkpoints_on_a_running_vm() {
         ("--guest-checkpoint", true),
         ("--guest-checkpoint=false", false),
     ] {
-        let output = run(&["update", "builder/main", flag], |listener| {
+        let output = run(&["update", "v", flag], |listener| {
             let catalog = accept(listener);
             assert_eq!(request(&catalog)["kind"], "namespace");
-            let mut spec = json!({"checkpoint":"full","guest_checkpoint":!enabled,"uplink":true});
+            let mut spec =
+                json!({"checkpoint":"full","guest_checkpoint":!enabled,"uplink":"outbound"});
             reply(
                 &catalog,
                 json!({
-                    "metadata":[], "pods":[{"pod":"builder","status":{"state":"running"},
-                    "vms":[{"vm":"v","generation":7,"spec":spec}]}]
+                    "metadata":[], "vms":[{"vm":"v","status":{"state":"running"},"generation":7,"spec":spec}]
                 }),
             );
             let update = accept(listener);
@@ -116,10 +111,10 @@ fn report_plugged_memory_or_cold_boot_target() {
         request(&catalog);
         reply(
             &catalog,
-            json!({"global":{"memory_mib":2048},"metadata":[],"pods":[
-                {"pod":"running","vms":[{"spec":{"memory_mib":512},"status":{"running":true,"memory_mib":640}}]},
-                {"pod":"fixed","vms":[{"spec":{"memory_mib":768}}]},
-                {"pod":"default","vms":[{"spec":{"memory_mib":0}}]}
+            json!({"global":{"memory_mib":2048},"metadata":[],"vms":[
+                {"vm":"running","spec":{"memory_mib":512},"status":{"running":true,"memory_mib":640}},
+                {"vm":"fixed","spec":{"memory_mib":768}},
+                {"vm":"default","spec":{"memory_mib":0}}
             ]}),
         );
     });
@@ -135,11 +130,11 @@ fn report_plugged_memory_or_cold_boot_target() {
 #[test]
 fn memory_update_preserves_other_settings() {
     for (args, enabled) in [
-        (vec!["update", "pod", "--memory-mib", "0"], true),
+        (vec!["update", "v", "--memory-mib", "0"], true),
         (
             vec![
                 "update",
-                "pod",
+                "v",
                 "--memory-mib",
                 "0",
                 "--guest-checkpoint=false",
@@ -153,7 +148,7 @@ fn memory_update_preserves_other_settings() {
             let mut spec = json!({"checkpoint":"full","guest_checkpoint":true,"memory_mib":768,"extensions":{"other/settings":[1,null,{"a":false}]}});
             reply(
                 &catalog,
-                json!({"metadata":[],"pods":[{"pod":"pod","vms":[{"vm":"v","generation":7,"spec":spec}]}]}),
+                json!({"metadata":[],"vms":[{"vm":"v","generation":7,"spec":spec}]}),
             );
             let update = accept(listener);
             spec["memory_mib"] = json!(0);
@@ -190,7 +185,7 @@ fn guest_checkpoints_require_full_checkpoints() {
 }
 
 #[test]
-fn list_shows_frozen_pods_first_without_type_prefixes() {
+fn list_shows_frozen_vms_first_without_type_prefixes() {
     let catalog = |listener: &TcpListener| {
         let s = accept(listener);
         assert_eq!(request(&s)["kind"], "namespace");
@@ -198,9 +193,9 @@ fn list_shows_frozen_pods_first_without_type_prefixes() {
             &s,
             json!({
                 "global":{}, "metadata":[],
-                "pods":[
-                    {"pod":"a","spec":{"frozen":false},"status":{"state":"stopped"},"vms":[{}]},
-                    {"pod":"z","spec":{"frozen":true},"vms":[{}]}
+                "vms":[
+                    {"vm":"a","spec":{"frozen":false},"status":{"state":"stopped"}},
+                    {"vm":"z","spec":{"frozen":true}}
                 ]
             }),
         );
@@ -233,7 +228,7 @@ fn list_shows_frozen_pods_first_without_type_prefixes() {
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0]["id"], "z");
     assert_eq!(rows[1]["id"], "a");
-    assert!(rows.iter().all(|r| r["kind"] == "pod"));
+    assert!(rows.iter().all(|r| r["kind"] == "vm"));
     assert!(
         rows.iter()
             .all(|r| r.get("scope").is_none() && r.get("public").is_none())
@@ -259,9 +254,9 @@ fn list_all_discovers_namespaces_before_loading_each_catalog() {
             reply(
                 &socket,
                 json!({
-                    "global":{}, "pods":[{"pod":id,"vms":[{}]}],
+                    "global":{}, "vms":[{"vm":id}],
                     "metadata":[{"extension":"pasiv/cli/v1","name":"name/web",
-                                 "spec":{"owner":{"pod":id}}}]
+                                 "spec":{"owner":{"vm":id}}}]
                 }),
             );
         }
@@ -304,17 +299,18 @@ fn list_all_with_no_namespaces_returns_an_empty_array() {
 }
 
 #[test]
-fn inspect_shows_member_names_and_source() {
+fn inspect_shows_vm_name_and_source() {
     let output = run(&["inspect", "builder"], |l| {
         state(l);
         let s = accept(l);
-        assert_eq!(request(&s)["vm"], "main");
+        assert_eq!(request(&s)["vm"], "src");
         reply(&s, json!({}));
     });
     let info: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(info["source"], "base");
-    assert_eq!(info["vms"][0]["name"], "main");
-    assert_eq!(info["vms"][1]["name"], "cache");
+    assert_eq!(info["name"], "builder");
+    assert_eq!(info["vm"], "src");
+    assert_eq!(info["checkpoint"], "full");
     for target in ["side", "base/cache", "builder/missing"] {
         assert!(!run(&["inspect", target], state).status.success());
     }
@@ -330,7 +326,7 @@ fn pipe_input_and_output_through_exec() {
             let s = accept(l);
             assert_eq!(
                 request(&s),
-                json!({"version":1,"op":"exec","vm":"main","args":["cat"],"tty":false,"main":false})
+                json!({"version":1,"op":"exec","vm":"src","args":["cat"],"tty":false,"main":false})
             );
             child.stdin.take().unwrap().write_all(b"hello").unwrap();
             let input = recv_frame(&s);
@@ -347,11 +343,13 @@ fn pipe_input_and_output_through_exec() {
 
 #[test]
 fn lifecycle_commands_omit_generation() {
-    for op in ["stop", "kill", "checkpoint", "discard", "restore"] {
+    for op in [
+        "stop", "kill", "restart", "pause", "resume", "discard", "restore",
+    ] {
         let output = run(&[op, "builder"], |listener| {
             state(listener);
             let socket = accept(listener);
-            let expected = json!({"op":op,"version":1,"pod":"src"});
+            let expected = json!({"op":op,"version":1,"vm":"src"});
             assert_eq!(request(&socket), expected);
             reply(&socket, json!({}));
         });
@@ -360,40 +358,88 @@ fn lifecycle_commands_omit_generation() {
 }
 
 #[test]
-fn checkpoint_syncs_managed_members_by_active_boot_mode() {
-    let output = run(&["checkpoint", "pod"], |listener| {
-        let catalog = accept(listener);
-        request(&catalog);
-        reply(
-            &catalog,
-            json!({"metadata":[],"pods":[{"pod":"pod","vms":[
-                {"vm":"tools","spec":{"mode":"uefi"},"status":{"running":true,"boot":"initrd"}},
-                {"vm":"firmware","status":{"running":true,"boot":"windows"}},
-                {"vm":"disk","spec":{"checkpoint":"disk"},"status":{"running":true,"boot":"systemd"}}
-            ]}]}),
-        );
-        for id in ["tools", "disk"] {
-            let socket = accept(listener);
-            assert_eq!(request(&socket), json!({"version":1,"op":"sync","vm":id}));
-            reply(&socket, json!({}));
+fn checkpoint_coordinates_running_and_paused_vms() {
+    for case in ["success", "pause", "capture", "publish"] {
+        let output = run(&["checkpoint", "tools", "firmware", "waiting"], |l| {
+            let catalog = accept(l);
+            request(&catalog);
+            reply(
+                &catalog,
+                json!({"metadata":[],"vms":[
+                    {"vm":"tools","spec":{"mode":"uefi"},"status":{"state":"running","boot":"initrd"}},
+                    {"vm":"firmware","status":{"state":"running","boot":"windows"}},
+                    {"vm":"waiting","status":{"state":"paused","boot":"container"}}
+                ]}),
+            );
+            let operation = |op: &str, id: &str| {
+                let s = accept(l);
+                assert_eq!(request(&s), json!({"version":1,"op":op,"vm":id}));
+                s
+            };
+            reply(&operation("sync", "tools"), json!({}));
+            reply(&operation("pause", "tools"), json!({}));
+            let pause = operation("pause", "firmware");
+            if case == "pause" {
+                reply(&pause, json!({"error":"pause failed"}));
+                reply(&operation("resume", "tools"), json!({}));
+                return;
+            }
+            reply(&pause, json!({}));
+            let streams =
+                ["tools", "firmware", "waiting"].map(|id| (id, operation("checkpoint", id)));
+            for (id, s) in &streams {
+                if case == "capture" && *id == "tools" {
+                    reply(s, json!({"error":"capture failed"}));
+                } else {
+                    reply(s, json!({"type":"captured"}));
+                }
+            }
+            for id in ["tools", "firmware"] {
+                reply(&operation("resume", id), json!({}));
+            }
+            for (id, s) in streams {
+                if case == "capture" && id == "tools" {
+                    continue;
+                }
+                if case == "publish" && id == "waiting" {
+                    reply(&s, json!({"error":"publish failed"}));
+                } else {
+                    reply(&s, json!({"type":"done","vm":{"vm":id}}));
+                }
+            }
+        });
+        assert_eq!(output.status.success(), case == "success", "{case}");
+        if case != "success" {
+            assert!(String::from_utf8_lossy(&output.stderr).contains(&format!("{case} failed")));
         }
-        let socket = accept(listener);
-        assert_eq!(
-            request(&socket),
-            json!({"version":1,"op":"checkpoint","pod":"pod"})
-        );
-        reply(&socket, json!({}));
-    });
-    assert!(output.status.success());
+    }
+}
+
+#[test]
+fn rejects_duplicate_checkpoint_ids_before_sync() {
+    let output = run(&["checkpoint", "p", "test"], running_vm);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Duplicate"));
 }
 
 #[test]
 fn compact_restores_after_success_failure_and_concurrent_edits() {
-    for case in ["success", "failure", "uplink", "memory", "second-vm"] {
-        let output = run(&["checkpoint", "pod", "--compact"], |listener| {
+    for case in [
+        "success",
+        "failure",
+        "uplink",
+        "memory",
+        "second-vm",
+        "group",
+    ] {
+        let args = if matches!(case, "second-vm" | "group") {
+            vec!["checkpoint", "v", "side", "--compact"]
+        } else {
+            vec!["checkpoint", "v", "--compact"]
+        };
+        let output = run(&args, |listener| {
             let mut vm = json!({"vm":"v","generation":7,
-                "spec":{"backend":"firecracker","memory_mib":0,"balloon_mib":0,"checkpoint":"full","uplink":false},
-                "status":{"running":true,"boot":"container","balloon_mib":0}});
+                "spec":{"backend":"firecracker","memory_mib":0,"balloon_mib":0,"checkpoint":"full","uplink":"none"},
+                "status":{"state":"running","boot":"container","balloon_mib":0}});
             let mut side = vm.clone();
             side["vm"] = json!("side");
             if case != "second-vm" {
@@ -401,11 +447,8 @@ fn compact_restores_after_success_failure_and_concurrent_edits() {
             }
             let catalog = accept(listener);
             request(&catalog);
-            reply(
-                &catalog,
-                json!({"metadata":[],"pods":[{"pod":"pod","vms":[vm,side]}]}),
-            );
-            for id in ["v", "side"] {
+            reply(&catalog, json!({"metadata":[],"vms":[vm,side]}));
+            for id in &args[1..args.len() - 1] {
                 let s = accept(listener);
                 assert_eq!(request(&s), json!({"version":1,"op":"sync","vm":id}));
                 reply(&s, json!({}));
@@ -425,23 +468,46 @@ fn compact_restores_after_success_failure_and_concurrent_edits() {
             vm["generation"] = json!(8);
             reply(&s, vm.clone());
 
-            let s = accept(listener);
-            if case == "second-vm" {
-                assert_eq!(request(&s), json!({"version":1,"op":"metrics","vm":"side"}));
-                reply(&s, json!({"error":"metrics failed"}));
-            } else {
+            let group_op = |op: &str| {
+                for id in ["v", "side"] {
+                    let s = accept(listener);
+                    assert_eq!(request(&s), json!({"version":1,"op":op,"vm":id}));
+                    reply(&s, json!({}));
+                }
+            };
+            if case == "group" {
+                group_op("pause");
+            }
+            let capture = accept(listener);
+            let other = (case == "group").then(|| {
+                let s = accept(listener);
                 assert_eq!(
                     request(&s),
-                    json!({"version":1,"op":"checkpoint","pod":"pod"})
+                    json!({"version":1,"op":"checkpoint","vm":"side"})
                 );
-                reply(
-                    &s,
-                    if case == "failure" {
-                        json!({"error":"checkpoint failed"})
-                    } else {
-                        json!({})
-                    },
+                reply(&s, json!({"type":"captured"}));
+                s
+            });
+            let finish = || reply(&capture, json!({"type":"done","vm":{"vm":"v"}}));
+            if case == "second-vm" {
+                assert_eq!(
+                    request(&capture),
+                    json!({"version":1,"op":"metrics","vm":"side"})
                 );
+                reply(&capture, json!({"error":"metrics failed"}));
+            } else {
+                assert_eq!(
+                    request(&capture),
+                    json!({"version":1,"op":"checkpoint","vm":"v"})
+                );
+                if case == "failure" {
+                    reply(&capture, json!({"error":"checkpoint failed"}));
+                } else {
+                    reply(&capture, json!({"type":"captured"}));
+                }
+            }
+            if case == "group" {
+                group_op("resume");
             }
             let s = accept(listener);
             let mut restored = vm["spec"].clone();
@@ -461,12 +527,13 @@ fn compact_restores_after_success_failure_and_concurrent_edits() {
                 if case == "memory" {
                     vm["spec"]["memory_mib"] = json!(896);
                     reply(&s, vm);
+                    finish();
                     return;
                 }
-                vm["spec"]["uplink"] = json!(true);
+                vm["spec"]["uplink"] = json!("shared");
                 reply(&s, vm);
                 let s = accept(listener);
-                restored["uplink"] = json!(true);
+                restored["uplink"] = json!("shared");
                 assert_eq!(
                     request(&s),
                     json!({"version":1,"op":"update","kind":"vm","id":"v","generation":9,"spec":restored})
@@ -474,6 +541,12 @@ fn compact_restores_after_success_failure_and_concurrent_edits() {
                 reply(&s, json!({}));
             } else {
                 reply(&s, json!({}));
+            }
+            if !matches!(case, "failure" | "second-vm") {
+                finish();
+                if let Some(s) = other {
+                    reply(&s, json!({"type":"done","vm":{"vm":"side"}}));
+                }
             }
         });
         assert_eq!(
@@ -492,10 +565,10 @@ fn run_records_the_source_before_starting_the_copy() {
     let output = run(&["run", "test", "-f", "base", "-d"], |l| {
         state(l);
         let s = accept(l);
-        assert_eq!(request(&s), json!({"version":1,"op":"copy","pod":"old"}));
+        assert_eq!(request(&s), json!({"version":1,"op":"copy","vm":"old"}));
         reply(
             &s,
-            json!({"pod":"new","vms":[{"vm":"v","spec":{"mode":"container"}}]}),
+            json!({"vm":"new","spec":{"mode":"container","frozen":false}}),
         );
         let update = accept(l);
         let req = request(&update);
@@ -507,8 +580,8 @@ fn run_records_the_source_before_starting_the_copy() {
         assert_eq!(request(&s)["spec"]["name"], "name/test");
         reply(&s, json!({}));
         let s = accept(l);
-        assert_eq!(request(&s), json!({"version":1,"op":"start","pod":"new"}));
-        reply(&s, json!({"pod":"new"}));
+        assert_eq!(request(&s), json!({"version":1,"op":"start","vm":"new"}));
+        reply(&s, json!({"vm":"new"}));
     });
     assert!(output.status.success());
 }
@@ -530,13 +603,13 @@ fn custom_run_uses_one_time_boot_and_attached_main_exec() {
             let flag = if initrd { "initrd" } else { "exec" };
             assert_eq!(
                 request(&start),
-                json!({"version":1,"op":"start","pod":"src",flag:true})
+                json!({"version":1,"op":"start","vm":"src",flag:true})
             );
-            reply(&start, json!({"pod":"src","vms":[{"vm":"main"}]}));
+            reply(&start, json!({"vm":"src"}));
             let exec = accept(l);
             assert_eq!(
                 request(&exec),
-                json!({"version":1,"op":"exec","vm":"main","main":true,"args":["sh","-c","echo hello; exit 23"],"tty":tty})
+                json!({"version":1,"op":"exec","vm":"src","main":true,"args":["sh","-c","echo hello; exit 23"],"tty":tty})
             );
             reply(&exec, json!({"Attached":tty}));
             frame_data(&exec, b"hello\n");
@@ -544,7 +617,7 @@ fn custom_run_uses_one_time_boot_and_attached_main_exec() {
             let watch = accept(l);
             assert_eq!(
                 request(&watch),
-                json!({"version":1,"op":"get","kind":"pod","id":"src","watch":true})
+                json!({"version":1,"op":"get","kind":"vm","id":"src","watch":true})
             );
             reply(&watch, json!({"status":{"state":"stopped"}}));
         });
@@ -556,8 +629,14 @@ fn custom_run_uses_one_time_boot_and_attached_main_exec() {
 #[test]
 fn boot_without_a_command_or_with_saved_settings_does_not_attach() {
     for (flags, expected) in [
-        (&["--no-command"][..], json!({"op":"start","version":1,"pod":"src","exec":true})),
-        (&["--no-create", "-d"], json!({"op":"start","version":1,"pod":"src"})),
+        (
+            &["--no-command"][..],
+            json!({"op":"start","version":1,"vm":"src","exec":true}),
+        ),
+        (
+            &["--no-create", "-d"],
+            json!({"op":"start","version":1,"vm":"src"}),
+        ),
     ] {
         let mut args = vec!["run", "builder"];
         args.extend_from_slice(flags);
@@ -565,7 +644,7 @@ fn boot_without_a_command_or_with_saved_settings_does_not_attach() {
             state(l);
             let start = accept(l);
             assert_eq!(request(&start), expected);
-            reply(&start, json!({"pod":"src"}));
+            reply(&start, json!({"vm":"src"}));
         });
         assert!(out.status.success());
         assert_eq!(out.stdout, b"src\n");
@@ -573,14 +652,15 @@ fn boot_without_a_command_or_with_saved_settings_does_not_attach() {
 }
 
 #[test]
-fn run_on_running_pod_executes_a_secondary_command() {
+fn run_on_running_vm_executes_a_secondary_command() {
     let out = run(&["run", "test", "bash", "-l", "--help"], |l| {
-        running_pod(l);
+        running_vm(l);
         let exec = accept(l);
         assert_eq!(
             request(&exec),
-            json!({"version":1,"op":"exec","vm":"v","main":false,"args":["bash","-l","--help"],"tty":true})
+            json!({"version":1,"op":"exec","vm":"p","main":false,"args":["bash","-l","--help"],"tty":true})
         );
+        assert_eq!(recv_frame(&exec), serde_cbor::Value::Text("Eof".into()));
         reply(&exec, json!({"Exit":23}));
     });
     assert_eq!(out.status.code(), Some(23));
@@ -592,11 +672,11 @@ fn detached_main_waits_for_confirmation_without_sending_eof() {
         state(l);
         let start = accept(l);
         assert_eq!(request(&start)["exec"], true);
-        reply(&start, json!({"pod":"src","vms":[{"vm":"main"}]}));
+        reply(&start, json!({"vm":"src"}));
         let exec = accept(l);
         assert_eq!(
             request(&exec),
-            json!({"version":1,"op":"exec","vm":"main","main":true,"args":["sh"],"tty":true})
+            json!({"version":1,"op":"exec","vm":"src","main":true,"args":["sh"],"tty":true})
         );
         reply(&exec, json!({"Attached":true}));
         let frame: Value =
@@ -616,28 +696,28 @@ fn run_cold_boots_even_when_a_checkpoint_exists() {
         let update = accept(l);
         let req = request(&update);
         assert_eq!(req["op"], "update");
-        assert_eq!(req["id"], "main");
+        assert_eq!(req["id"], "src");
         assert_eq!(req["spec"]["tty"], true);
-        reply(&update, json!({"vm":"main"}));
+        reply(&update, json!({"vm":"src"}));
         let s = accept(l);
-        assert_eq!(request(&s), json!({"op":"start","version":1,"pod":"src"}));
-        reply(&s, json!({"pod":"src"}));
+        assert_eq!(request(&s), json!({"op":"start","version":1,"vm":"src"}));
+        reply(&s, json!({"vm":"src"}));
     });
     assert!(output.status.success());
     assert_eq!(output.stdout, b"src\n");
 }
 
 #[test]
-fn repeated_run_keeps_the_running_pod_and_rejects_a_different_source() {
-    let output = run(&["run", "test", "-f", "bar"], running_pod);
+fn repeated_run_keeps_the_running_vm_and_rejects_a_different_source() {
+    let output = run(&["run", "test", "-f", "bar"], running_vm);
     assert!(output.status.success());
     assert_eq!(output.stdout, b"p\n");
-    let output = run(&["run", "test", "-f", "other"], running_pod);
+    let output = run(&["run", "test", "-f", "other"], running_vm);
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("different source"));
 }
 
-// 3. Copy a pod, freeze it and manage its members.
+// 3. Copy a VM, freeze it and manage its links.
 
 #[test]
 fn copy_binds_a_stopped_vm_without_freezing_or_starting_it() {
@@ -645,17 +725,17 @@ fn copy_binds_a_stopped_vm_without_freezing_or_starting_it() {
         let output = run(&[op, "builder", "clone"], |l| {
             state(l);
             let s = accept(l);
-            assert_eq!(request(&s), json!({"version":1,"op":"copy","pod":"src"}));
+            assert_eq!(request(&s), json!({"version":1,"op":"copy","vm":"src"}));
             reply(
                 &s,
-                json!({"pod":"new","status":{"state":"stopped","checkpoint":true}}),
+                json!({"vm":"new","status":{"state":"stopped","checkpoint":"full"}}),
             );
-            record(l, json!({"source":"builder","vm_names":{"1":"cache"}}));
+            record(l, json!({"source":"builder"}));
             let s = accept(l);
             assert_eq!(
                 request(&s),
                 json!({"op":"create","kind":"metadata","allowed_extensions":["pasiv"],"version":1,
-                "spec":{"extension":"pasiv/cli/v1","name":"name/clone","owner":{"pod":"new"},"data":{}}})
+                "spec":{"extension":"pasiv/cli/v1","name":"name/clone","owner":{"vm":"new"},"data":{}}})
             );
             reply(&s, json!({"generation":1}));
         });
@@ -665,108 +745,71 @@ fn copy_binds_a_stopped_vm_without_freezing_or_starting_it() {
 }
 
 #[test]
-fn freeze_updates_the_existing_pod_in_place() {
+fn freeze_updates_the_existing_vm_in_place() {
     let output = run(&["freeze", "builder"], |l| {
         state(l);
         let s = accept(l);
         assert_eq!(
             request(&s),
-            json!({"op":"update","version":1,"kind":"pod",
-            "id":"src","generation":3,"spec":{"frozen":true,"links":[]}})
+            json!({"op":"update","version":1,"kind":"vm",
+            "id":"src","generation":3,"spec":{"frozen":true,"mode":"container","links":{},"uplink":"none"}})
         );
-        reply(&s, json!({"pod":"src","generation":4}));
+        reply(&s, json!({"vm":"src","generation":4}));
     });
     assert!(output.status.success());
 }
 
 #[test]
-fn sidecar_appends_to_the_running_pod_and_preserves_its_source() {
-    let output = run(
-        &["run", "test", "--sidecar", "cache", "--from", "image", "-d"],
-        |l| {
-            running_pod(l);
-            let s = accept(l);
-            assert_eq!(request(&s), json!({"version":1,"op":"copy","pod":"image"}));
+fn networking_updates_only_the_local_declaration() {
+    let peer = "0123456789abcdef01234567";
+    for (args, links, uplink) in [
+        (
+            vec!["link", "builder", "0", peer, "3"],
+            json!({"0":{"vm":peer,"interface":3}}),
+            "none",
+        ),
+        (vec!["unlink", "builder", "1"], json!({}), "none"),
+        (vec!["network", "builder", "shared"], json!({}), "shared"),
+    ] {
+        let out = run(&args, |l| {
+            let catalog = accept(l);
+            request(&catalog);
+            let mut initial = json!({"4":{"vm":"other","interface":5}});
+            if args[0] == "unlink" {
+                initial["1"] = json!({"vm":peer,"interface":3});
+            }
             reply(
-                &s,
-                json!({"pod":"temp","vms":[{"vm":"child","generation":1,"spec":{"pod":"temp","mode":"container","tty":true,"exportable":false}}]}),
+                &catalog,
+                json!({"metadata":[],"vms":[{"vm":"builder","generation":3,
+                "spec":{"links":initial,"uplink":"none","extensions":{"other/setting":42}}}]}),
             );
+            let mut links = links;
+            links["4"] = initial["4"].clone();
             let s = accept(l);
+            let req = request(&s);
             assert_eq!(
-                request(&s),
-                json!({"version":1,"op":"update","kind":"vm","id":"child","generation":1,"spec":{"pod":"p","mode":"container","tty":true,"exportable":false}})
-            );
-            reply(&s, json!({"vm":"child","pod":"p"}));
-            let s = accept(l);
-            assert_eq!(
-                request(&s),
-                json!({"version":1,"op":"get","kind":"pod","id":"p"})
-            );
-            reply(
-                &s,
-                json!({"pod":"p","status":{"state":"running"},"vms":[{"vm":"v"},{"vm":"child"}]}),
-            );
-            let s = accept(l);
-            assert_eq!(
-                request(&s),
-                json!({"version":1,"op":"update","kind":"metadata","allowed_extensions":["pasiv"],"id":"m","generation":2,
-            "spec":{"extension":"pasiv/cli/v1","owner":{"pod":"p"},"data":{"source":"bar","vm_names":{"1":"cache"}}}})
+                req,
+                json!({"version":1,"op":"update","kind":"vm","id":"builder","generation":3,
+                "spec":{"extensions":{"other/setting":42},"links":links,"uplink":uplink}})
             );
             reply(&s, json!({}));
-        },
-    );
-    assert!(output.status.success());
-    assert_eq!(output.stdout, b"p\n");
-}
-
-#[test]
-fn kill_selects_exactly_one_resource_by_id() {
-    for (target, key, expected) in [
-        ("src", "pod", "src"),
-        ("builder/main", "vm", "main"),
-        ("builder/cache", "vm", "side"),
-    ] {
-        let output = run(&["kill", target], |listener| {
-            state(listener);
-            let socket = accept(listener);
-            assert_eq!(
-                request(&socket),
-                json!({"op":"kill","version":1,key:expected})
-            );
-            reply(&socket, json!({}));
         });
-        assert!(output.status.success());
+        assert!(out.status.success());
     }
 }
 
 #[test]
-fn remove_sidecar_updates_member_names() {
-    let output = run(&["rm", "test/cache"], |l| {
-        let s = accept(l);
-        request(&s);
-        reply(
-            &s,
-            json!({
-                "pods":[{"pod":"test","vms":[{"vm":"v"},{"vm":"c"},{"vm":"s"}]}],
-                "metadata":[{"metadata":"m","generation":1,"extension":"pasiv/cli/v1",
-                    "spec":{"owner":{"pod":"test"},"data":{"source":"base","vm_names":{"1":"cache","2":"store"}}}}]
-            }),
-        );
+fn remove_by_name_deletes_the_vm() {
+    let out = run(&["rm", "builder"], |l| {
+        state(l);
         let s = accept(l);
         assert_eq!(
             request(&s),
-            json!({"version":1,"op":"delete","kind":"vm","id":"c"})
+            json!({"op":"delete","version":1,"kind":"vm","id":"src"})
         );
         reply(&s, json!({"deleted":true}));
-        let s = accept(l);
-        let req = request(&s);
-        assert_eq!(
-            req["spec"]["data"],
-            json!({"source":"base","vm_names":{"1":"store"}})
-        );
-        reply(&s, json!({}));
     });
-    assert!(output.status.success());
+    assert!(out.status.success());
 }
 
 // 4. Import a disk, export a checkpoint and copy between namespaces.
@@ -782,23 +825,20 @@ fn import_boots_tools_and_runs_helper_as_secondary_process() {
             let s = accept(l);
             assert_eq!(
                 request(&s),
-                json!({"version":1,"op":"create","kind":"vm","spec":{"uplink":true}})
+                json!({"version":1,"op":"create","kind":"vm","spec":{"uplink":"outbound"}})
             );
-            reply(&s, json!({"pod":"new","vm":"v"}));
-            let s = accept(l);
-            assert_eq!(request(&s)["id"], "new");
-            let pod = json!({"pod":"new","generation":1,"spec":{"links":[],"frozen":false},"vms":[{"vm":"v","generation":1,"spec":{"uplink":true,"extensions":{"other/key":null}}}]});
-            reply(&s, pod.clone());
+            let mut vm = json!({"vm":"new","generation":1,"spec":{"uplink":"outbound","extensions":{"other/key":null}}});
+            reply(&s, vm.clone());
             let s = accept(l);
             assert_eq!(
                 request(&s),
-                json!({"version":1,"op":"start","pod":"new","initrd":true})
+                json!({"version":1,"op":"start","vm":"new","initrd":true})
             );
-            reply(&s, pod.clone());
+            reply(&s, vm.clone());
             let s = accept(l);
             let req = request(&s);
             assert_eq!(req["op"], "exec");
-            assert_eq!(req["vm"], "v");
+            assert_eq!(req["vm"], "new");
             assert_eq!(req["main"], false);
             let args = req["args"].as_array().unwrap();
             assert_eq!(args[0], "sh");
@@ -814,16 +854,20 @@ fn import_boots_tools_and_runs_helper_as_secondary_process() {
             reply(&s, json!({"Exit":0}));
             let s = accept(l);
             assert_eq!(request(&s)["op"], "stop");
-            reply(&s, pod.clone());
+            reply(&s, vm.clone());
             let s = accept(l);
             assert_eq!(
                 request(&s),
-                json!({"version":1,"op":"update","kind":"vm","id":"v","generation":1,"spec":{"uplink":false,"extensions":{"other/key":null}}})
+                json!({"version":1,"op":"update","kind":"vm","id":"new","generation":1,"spec":{"uplink":"none","extensions":{"other/key":null}}})
             );
-            reply(&s, json!({}));
+            vm["generation"] = json!(2);
+            vm["spec"]["uplink"] = json!("none");
+            reply(&s, vm.clone());
             let s = accept(l);
-            assert_eq!(request(&s)["spec"]["frozen"], true);
-            reply(&s, pod);
+            let freeze = request(&s);
+            assert_eq!(freeze["generation"], 2);
+            assert_eq!(freeze["spec"]["frozen"], true);
+            reply(&s, vm);
             record(
                 l,
                 json!({"details":{"digest":digest,"size":512,"fs":null,"command":null}}),
@@ -894,18 +938,16 @@ fn import_oci_archive_verifies_blobs_and_unpacks_defaults() {
             let s = accept(l);
             assert_eq!(
                 request(&s),
-                json!({"version":1,"op":"create","kind":"vm","spec":{"uplink":false}})
+                json!({"version":1,"op":"create","kind":"vm","spec":{"uplink":"none"}})
             );
-            reply(&s, json!({"pod":"new","vm":"v"}));
-            let s = accept(l);
-            let pod = json!({"pod":"new","generation":1,"spec":{"links":[],"frozen":false},"vms":[{"vm":"v","generation":1}]});
-            reply(&s, pod.clone());
+            let vm = json!({"vm":"new","generation":1,"spec":{"links":{},"frozen":false}});
+            reply(&s, vm.clone());
             let s = accept(l);
             assert_eq!(
                 request(&s),
-                json!({"version":1,"op":"start","pod":"new","initrd":true})
+                json!({"version":1,"op":"start","vm":"new","initrd":true})
             );
-            reply(&s, pod.clone());
+            reply(&s, vm.clone());
 
             // 1. prepare
             let s = accept(l);
@@ -926,7 +968,10 @@ fn import_oci_archive_verifies_blobs_and_unpacks_defaults() {
             let s = accept(l);
             assert_eq!(
                 request(&s)["args"],
-                json!(["cat", format!("/mnt/.pasiv-build/oci/blobs/sha256/{nested_index_hex}")])
+                json!([
+                    "cat",
+                    format!("/mnt/.pasiv-build/oci/blobs/sha256/{nested_index_hex}")
+                ])
             );
             assert_eq!(recv_frame(&s), serde_cbor::Value::Text("Eof".into()));
             frame_data(&s, nested_index_bytes.clone());
@@ -936,7 +981,10 @@ fn import_oci_archive_verifies_blobs_and_unpacks_defaults() {
             let s = accept(l);
             assert_eq!(
                 request(&s)["args"],
-                json!(["cat", format!("/mnt/.pasiv-build/oci/blobs/sha256/{manifest_hex}")])
+                json!([
+                    "cat",
+                    format!("/mnt/.pasiv-build/oci/blobs/sha256/{manifest_hex}")
+                ])
             );
             assert_eq!(recv_frame(&s), serde_cbor::Value::Text("Eof".into()));
             frame_data(&s, manifest_bytes.clone());
@@ -946,7 +994,10 @@ fn import_oci_archive_verifies_blobs_and_unpacks_defaults() {
             let s = accept(l);
             assert_eq!(
                 request(&s)["args"],
-                json!(["cat", format!("/mnt/.pasiv-build/oci/blobs/sha256/{config_hex}")])
+                json!([
+                    "cat",
+                    format!("/mnt/.pasiv-build/oci/blobs/sha256/{config_hex}")
+                ])
             );
             assert_eq!(recv_frame(&s), serde_cbor::Value::Text("Eof".into()));
             frame_data(&s, config_bytes.clone());
@@ -967,7 +1018,12 @@ fn import_oci_archive_verifies_blobs_and_unpacks_defaults() {
             // 6. unpack
             let s = accept(l);
             let req = request(&s);
-            assert!(req["args"][2].as_str().unwrap().contains("umoci raw unpack"));
+            assert!(
+                req["args"][2]
+                    .as_str()
+                    .unwrap()
+                    .contains("umoci raw unpack")
+            );
             let defaults_frame = recv_frame(&s);
             let serde_cbor::Value::Map(map) = defaults_frame else {
                 panic!("expected Data frame")
@@ -993,10 +1049,10 @@ fn import_oci_archive_verifies_blobs_and_unpacks_defaults() {
 
             let s = accept(l);
             assert_eq!(request(&s)["op"], "stop");
-            reply(&s, pod.clone());
+            reply(&s, vm.clone());
             let s = accept(l);
             assert_eq!(request(&s)["spec"]["frozen"], true);
-            reply(&s, pod);
+            reply(&s, vm);
             record(
                 l,
                 json!({"details":{"digest":manifest_digest,"size":null,"fs":"xfs","command":["/bin/app","--flag"]}}),
@@ -1006,7 +1062,11 @@ fn import_oci_archive_verifies_blobs_and_unpacks_defaults() {
             reply(&s, json!({}));
         },
     );
-    assert!(output.status.success(), "{:?}", String::from_utf8_lossy(&output.stderr));
+    assert!(
+        output.status.success(),
+        "{:?}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]
@@ -1054,7 +1114,7 @@ fn serial_reads_cbor_byte_strings() {
     let output = run(&["serial", "builder"], |l| {
         state(l);
         let s = accept(l);
-        assert_eq!(request(&s), json!({"version":1,"op":"serial","vm":"main"}));
+        assert_eq!(request(&s), json!({"version":1,"op":"serial","vm":"src"}));
         let mut map = std::collections::BTreeMap::new();
         map.insert(
             serde_cbor::Value::Text("data".into()),
@@ -1067,11 +1127,11 @@ fn serial_reads_cbor_byte_strings() {
 }
 
 #[test]
-fn export_sidecar_streams_sparse_checkpoint() {
+fn export_vm_streams_sparse_checkpoint() {
     use std::os::unix::fs::{FileExt, MetadataExt};
     let temp = tempfile::tempdir().unwrap();
     let dest = temp.path().join("copy");
-    let vm = json!({"vm":"side","pod":"src","status":{"checkpoint":"full"}});
+    let vm = json!({"vm":"src","status":{"checkpoint":"full"}});
     let paths = [
         "checkpoint/state/ram",
         "disk",
@@ -1080,10 +1140,10 @@ fn export_sidecar_streams_sparse_checkpoint() {
         "tpm-state",
     ];
     let offset = 1u64 << 33;
-    let output = run(&["export", "builder/cache", dest.to_str().unwrap()], |l| {
+    let output = run(&["export", "builder", dest.to_str().unwrap()], |l| {
         state(l);
         let s = accept(l);
-        assert_eq!(request(&s), json!({"version":1,"op":"export","vm":"side"}));
+        assert_eq!(request(&s), json!({"version":1,"op":"export","vm":"src"}));
         reply(&s, json!({"type":"begin","vm":vm}));
         for (i, path) in paths.iter().enumerate() {
             reply(&s, json!({"type":"file","path":path,"size":offset*2}));
@@ -1121,25 +1181,25 @@ fn copy_across_namespaces_publishes_and_cleans_up_in_destination() {
                 request_in(&s, dest),
                 json!({"version":1,"op":"get","kind":"namespace","id":""})
             );
-            reply(&s, json!({"pods":[],"metadata":[]}));
+            reply(&s, json!({"vms":[],"metadata":[]}));
             let s = accept(l);
             assert_eq!(
                 request(&s),
-                json!({"version":1,"op":"copy","pod":"old","to_namespace":dest})
+                json!({"version":1,"op":"copy","vm":"old","to_namespace":dest})
             );
-            reply(&s, json!({"pod":"new"}));
+            reply(&s, json!({"vm":"new"}));
             for name in [Value::Null, json!("name/base")] {
                 let s = accept(l);
                 let req = request_in(&s, dest);
                 assert_eq!(req["op"], "create");
-                assert_eq!(req["spec"]["owner"]["pod"], "new");
+                assert_eq!(req["spec"]["owner"]["vm"], "new");
                 assert_eq!(req["spec"]["name"], name);
                 if fail && !name.is_null() {
                     reply(&s, json!({"error":"name taken"}));
                     let s = accept(l);
                     assert_eq!(
                         request_in(&s, dest),
-                        json!({"version":1,"op":"delete","kind":"pod","id":"new"})
+                        json!({"version":1,"op":"delete","kind":"vm","id":"new"})
                     );
                     reply(&s, json!({"deleted":true}));
                 } else {
@@ -1154,11 +1214,11 @@ fn copy_across_namespaces_publishes_and_cleans_up_in_destination() {
 // 5. Handle stale data, interrupted transfers and failed changes.
 
 #[test]
-fn hash_and_replace_use_resolved_pod_ids() {
+fn hash_and_replace_use_resolved_vm_ids() {
     let output = run(&["hash", "builder"], |l| {
         state(l);
         let s = accept(l);
-        assert_eq!(request(&s), json!({"version":1,"op":"hash","pod":"src"}));
+        assert_eq!(request(&s), json!({"version":1,"op":"hash","vm":"src"}));
         reply(&s, json!({"hash":"abc"}));
     });
     assert_eq!(output.stdout, b"abc\n");
@@ -1169,65 +1229,43 @@ fn hash_and_replace_use_resolved_pod_ids() {
             let s = accept(l);
             assert_eq!(
                 request(&s),
-                json!({"version":1,"op":"replace","pod":"src","from":"old","if_hash":"abc"})
+                json!({"version":1,"op":"replace","vm":"src","from":"old","if_hash":"abc"})
             );
-            reply(&s, json!({"error":"pod hash mismatch"}));
+            reply(&s, json!({"error":"VM hash mismatch"}));
         },
     );
     assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("pod hash mismatch"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("VM hash mismatch"));
 }
 
 #[test]
-fn stop_if_the_new_pod_cannot_be_read() {
-    let output = run(&["run", "blank", "--blank", "--initrd", "-d"], |l| {
-        state(l);
-        let s = accept(l);
-        let create = request(&s);
-        assert_eq!(create["op"], "create");
-        assert_eq!(create["kind"], "vm");
-        assert!(create["spec"].get("pod").is_none());
-        assert_eq!(create["spec"]["mode"], "container");
-        assert!(create["spec"].get("args").is_none());
-        assert!(create["spec"].get("stop_on_exit").is_none());
-        reply(&s, json!({"pod":"new","vm":"v"}));
-        let s = accept(l);
-        assert_eq!(
-            request(&s),
-            json!({"version":1,"op":"get","kind":"pod","id":"new"})
-        );
-        reply(&s, json!({"error":"test read failure"}));
-    });
-    assert!(!output.status.success());
-}
-
-#[test]
-fn clone_update_uses_the_destination_pod() {
+fn clone_update_uses_the_destination_vm() {
     let output = run(
-        &["run", "newvm", "--from", "builder", "--online", "-d"],
+        &[
+            "run", "newvm", "--from", "builder", "--uplink", "outbound", "-d",
+        ],
         |l| {
             state(l);
             let s = accept(l);
             assert_eq!(request(&s)["op"], "copy");
             reply(
                 &s,
-                json!({"pod":"new","vms":[{"pod":"new","vm":"v","generation":1,
-            "spec":{"pod":"new","mode":"container","extensions":{"other/settings":42}}}]}),
+                json!({"vm":"new","generation":1,
+            "spec":{"mode":"container","extensions":{"other/settings":42}}}),
             );
             let s = accept(l);
             let update = request(&s);
             assert_eq!(update["op"], "update");
             assert_eq!(update["kind"], "vm");
-            assert_eq!(update["id"], "v");
-            assert_eq!(update["spec"]["pod"], "new");
-            assert_eq!(update["spec"]["uplink"], true);
+            assert_eq!(update["id"], "new");
+            assert_eq!(update["spec"]["uplink"], "outbound");
             assert_eq!(update["spec"]["extensions"], json!({"other/settings":42}));
             assert!(update.get("allowed_extensions").is_none());
             reply(&s, json!({"error":"test update failure"}));
             let s = accept(l);
             assert_eq!(
                 request(&s),
-                json!({"version":1,"op":"delete","kind":"pod","id":"new"})
+                json!({"version":1,"op":"delete","kind":"vm","id":"new"})
             );
             reply(&s, json!({"deleted":true}));
         },
@@ -1240,20 +1278,20 @@ fn failed_copy_removes_only_the_new_copy() {
     let output = run(&["cp", "base", "other"], |l| {
         state(l);
         let s = accept(l);
-        assert_eq!(request(&s)["pod"], "old");
-        reply(&s, json!({"pod":"new"}));
+        assert_eq!(request(&s)["vm"], "old");
+        reply(&s, json!({"vm":"new"}));
         record(l, json!({"source":"base"}));
         let s = accept(l);
         assert_eq!(
             request(&s),
             json!({"op":"create","kind":"metadata","allowed_extensions":["pasiv"],"version":1,
-            "spec":{"extension":"pasiv/cli/v1","name":"name/other","owner":{"pod":"new"},"data":{}}})
+            "spec":{"extension":"pasiv/cli/v1","name":"name/other","owner":{"vm":"new"},"data":{}}})
         );
         reply(&s, json!({"error":"metadata name already exists"}));
         let s = accept(l);
         assert_eq!(
             request(&s),
-            json!({"version":1,"op":"delete","kind":"pod","id":"new"})
+            json!({"version":1,"op":"delete","kind":"vm","id":"new"})
         );
         reply(&s, json!({"deleted":true}));
     });
@@ -1268,10 +1306,10 @@ fn export_disconnect_before_done_removes_staging() {
     let output = run(&["export", "builder", dest.to_str().unwrap()], |l| {
         state(l);
         let s = accept(l);
-        assert_eq!(request(&s), json!({"version":1,"op":"export","vm":"main"}));
+        assert_eq!(request(&s), json!({"version":1,"op":"export","vm":"src"}));
         reply(
             &s,
-            json!({"type":"begin","vm":{"vm":"main","pod":"src","status":{"checkpoint":"none"}}}),
+            json!({"type":"begin","vm":{"vm":"src","status":{"checkpoint":"none"}}}),
         );
         reply(&s, json!({"type":"file","path":"disk","size":512}));
         export_data(&s, 0, vec![255; 512]);
@@ -1286,12 +1324,12 @@ fn malformed_catalog_and_missing_files_have_readable_context() {
     let output = run(&["ls"], |l| {
         let s = accept(l);
         request(&s);
-        reply(&s, json!({"pods":false}));
+        reply(&s, json!({"vms":false}));
     });
     let err = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success());
     assert!(
-        err.contains("pod list") && !err.contains("invalid type"),
+        err.contains("VM list") && !err.contains("invalid type"),
         "{err}"
     );
     let dir = tempfile::tempdir().unwrap();
@@ -1308,8 +1346,8 @@ fn malformed_catalog_and_missing_files_have_readable_context() {
 // 6. Recover an interactive session without replaying commands.
 
 #[test]
-fn reconnects_to_the_same_member_after_a_partial_frame_and_temporary_outage() {
-    let output = run_with_input(&["attach", "builder/cache"], Stdio::piped(), |l, child| {
+fn reconnects_to_the_same_vm_after_a_partial_frame_and_temporary_outage() {
+    let output = run_with_input(&["attach", "builder"], Stdio::piped(), |l, child| {
         state(l);
         let mut first = attachment(l);
         frame_data(&first, [65]);
@@ -1336,6 +1374,12 @@ fn reconnects_to_the_same_member_after_a_partial_frame_and_temporary_outage() {
         let data = recv_frame(&second);
         assert_eq!(data, frame_bytes("Data", [108, 115, 10]));
         reply(&second, json!({"ShellExit":23}));
+        let watch = accept(l);
+        assert_eq!(
+            request(&watch),
+            json!({"version":1,"op":"get","kind":"vm","id":"src","watch":true})
+        );
+        reply(&watch, json!({"status":{"state":"stopped"}}));
     });
     let err = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(23), "{err}");
@@ -1348,7 +1392,7 @@ fn reconnects_to_the_same_member_after_a_partial_frame_and_temporary_outage() {
 
 #[test]
 fn detach_works_during_reconnect() {
-    let output = run_with_input(&["attach", "builder/cache"], Stdio::piped(), |l, child| {
+    let output = run_with_input(&["attach", "builder"], Stdio::piped(), |l, child| {
         state(l);
         drop(attachment(l));
         let pending = accept(l);
@@ -1390,7 +1434,7 @@ fn disconnect_outside_interactive_attach_is_a_readable_failure() {
 #[test]
 fn reconnect_stops_on_authentication_failure_or_invalid_reply() {
     for expired in [true, false] {
-        let output = run(&["attach", "builder/cache"], |l| {
+        let output = run(&["attach", "builder"], |l| {
             state(l);
             let first = attachment(l);
             let _: Value =
@@ -1407,7 +1451,7 @@ fn reconnect_stops_on_authentication_failure_or_invalid_reply() {
                 );
             } else {
                 let mut s = accept(l);
-                assert_eq!(request(&s)["vm"], "side");
+                assert_eq!(request(&s)["vm"], "src");
                 s.write_all(&[0xff]).unwrap();
             }
         });

@@ -1,7 +1,7 @@
 use super::*;
 
 fn managed(vm: &Value) -> bool {
-    vm["status"]["running"] == true
+    vm["status"]["state"] == "running"
         && !matches!(vm["status"]["boot"].as_str(), Some("uefi" | "windows"))
 }
 
@@ -92,35 +92,89 @@ impl Api {
         Ok(())
     }
 
-    pub fn checkpoint(&self, pod: &Value, compact: bool) -> Result<()> {
-        let members = pod["vms"].as_array().context("Missing pod members")?;
-        for vm in members.iter().filter(|vm| managed(vm)) {
+    pub fn checkpoint(&self, vms: &[&Value], compact: bool) -> Result<()> {
+        let mut ids = std::collections::HashSet::new();
+        for vm in vms {
+            let id = vm["vm"].as_str().context("Missing VM ID")?;
+            ensure!(ids.insert(id), "Duplicate checkpoint target {id}");
+            if vms.len() > 1 {
+                ensure!(
+                    matches!(vm["status"]["state"].as_str(), Some("running" | "paused")),
+                    "{id} must be running or paused for a coordinated checkpoint"
+                );
+            }
+        }
+        for vm in vms.iter().filter(|vm| managed(vm)) {
             self.mutate("sync", vm, json!({}))?;
         }
+
         let mut changes = Vec::new();
-        let mut result = (|| -> Result<()> {
+        let mut paused = Vec::new();
+        let mut streams = Vec::new();
+        let mut errors = Vec::new();
+        let prepare = (|| -> Result<()> {
             if compact {
-                for vm in members.iter().filter(|vm| managed(vm) && eligible(vm)) {
+                for vm in vms.iter().filter(|vm| managed(vm) && eligible(vm)) {
                     self.compact(vm, &mut changes)?;
                 }
             }
-            self.mutate("checkpoint", pod, json!({}))?;
+            // A single running VM is paused and resumed by its supervisor.
+            if vms.len() > 1 {
+                for &vm in vms.iter().filter(|vm| vm["status"]["state"] == "running") {
+                    let result = self.mutate("pause", vm, json!({}));
+                    if result.is_ok() || result.as_ref().is_err_and(error::temporary) {
+                        paused.push(vm);
+                    }
+                    result?;
+                }
+            }
+            // Open every stream before waiting for any capture.
+            for vm in vms {
+                let stream = self.open("checkpoint", json!({"vm":vm["vm"]}))?;
+                streams.push((&vm["vm"], BufReader::new(stream)));
+            }
             Ok(())
         })();
+        if let Err(e) = prepare {
+            errors.push(error::message(&e));
+        }
+
+        // Even after a partial failure, wait for every submitted capture to settle.
+        streams.retain_mut(|(id, reader)| {
+            match recv::<Value>(reader) {
+                Ok(frame) if frame["type"] == "captured" => return true,
+                Ok(_) => errors.push(format!("{id}: expected capture confirmation")),
+                Err(e) => errors.push(format!("{id}: {}", error::message(&e))),
+            }
+            false
+        });
+        for vm in paused {
+            if let Err(e) = self.mutate("resume", vm, json!({})) {
+                errors.push(format!(
+                    "Could not resume {}: {}",
+                    vm["vm"],
+                    error::message(&e)
+                ));
+            }
+        }
         for (vm, original) in changes.into_iter().rev() {
             if let Err(e) = self.restore_memory(&vm, original) {
-                let message = format!(
+                errors.push(format!(
                     "Could not restore {} to {original} MiB: {}",
                     vm["vm"],
                     error::message(&e)
-                );
-                result = match result {
-                    Ok(()) => Err(anyhow::anyhow!(message)),
-                    Err(previous) => Err(previous.context(message)),
-                };
+                ));
             }
         }
-        result
+        for (id, mut reader) in streams {
+            match recv::<Value>(&mut reader) {
+                Ok(frame) if frame["type"] == "done" && frame["vm"]["vm"] == *id => (),
+                Ok(_) => errors.push(format!("{id}: invalid checkpoint completion")),
+                Err(e) => errors.push(format!("{id}: {}", error::message(&e))),
+            }
+        }
+        ensure!(errors.is_empty(), "{}", errors.join("; "));
+        Ok(())
     }
 }
 

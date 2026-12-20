@@ -1,4 +1,4 @@
-//! Import builds a frozen pod using a temporary tools VM.
+//! Import builds a frozen VM using a temporary tools VM.
 use super::*;
 
 use sha2::{Digest, Sha256};
@@ -203,7 +203,9 @@ fn parse_sha256(digest: &str) -> Result<&str> {
     digest
         .strip_prefix("sha256:")
         .filter(|h| h.len() == 64 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
-        .with_context(|| format!("Invalid SHA-256 digest {digest:?}: expected sha256:<64 hex chars>"))
+        .with_context(|| {
+            format!("Invalid SHA-256 digest {digest:?}: expected sha256:<64 hex chars>")
+        })
 }
 
 fn check_digest(expected: Option<&str>, computed: &str) -> Result<()> {
@@ -321,14 +323,13 @@ enum RootFs {
 }
 struct Builder<'a> {
     api: &'a Api,
-    pod: &'a Value,
+    vm: &'a Value,
 }
 impl Builder<'_> {
     fn exec(&self, args: &[&str], input: impl Read + Send) -> Result<Vec<u8>> {
-        let r = self.api.open(
-            "exec",
-            json!({"vm":self.pod["vms"][0]["vm"],"args":args,"main":false}),
-        )?;
+        let r = self
+            .api
+            .open("exec", json!({"vm":self.vm["vm"],"args":args,"main":false}))?;
         exec_stream(r, input)
     }
 
@@ -347,7 +348,10 @@ impl Builder<'_> {
         input: impl Read + Send,
         expected_digest: Option<&str>,
     ) -> Result<(String, Value)> {
-        let index_bytes = self.exec(&["sh", "-c", PREPARE_SCRIPT, "sh", fs_kind, source_arg], input)?;
+        let index_bytes = self.exec(
+            &["sh", "-c", PREPARE_SCRIPT, "sh", fs_kind, source_arg],
+            input,
+        )?;
         let index: Value = serde_json::from_slice(&index_bytes)
             .context("Could not parse OCI index.json from the VM")?;
         let first = index["manifests"]
@@ -502,17 +506,16 @@ impl Import {
             signal_hook::flag::register(signal, &INTERRUPTED)?;
         }
         let api = c.api;
-        let pod = api.create(&json!({"uplink":online}))?;
-        let builder = Builder { api, pod: &pod };
+        let mut vm = api.create(&json!({"uplink":if online {"outbound"} else {"none"}}))?;
+
         let result = (|| -> Result<Value> {
-            api.start(&pod, true, false)?;
+            api.start(&vm, true, false)?;
+            let builder = Builder { api, vm: &vm };
             let kind = fs.unwrap_or_default().to_possible_value().unwrap();
             let (hash, length, command) = match source {
                 Source::Https(url) => {
-                    let data = builder.exec(
-                        &["sh", "-c", HTTPS_SCRIPT],
-                        Cursor::new(url.into_bytes()),
-                    )?;
+                    let data =
+                        builder.exec(&["sh", "-c", HTTPS_SCRIPT], Cursor::new(url.into_bytes()))?;
                     let (n, hash) = parse_raw_report(&data)?;
                     check_digest(digest.as_deref(), &hash)?;
                     (hash, Some(n), Value::Null)
@@ -543,13 +546,12 @@ impl Import {
                 }
             };
 
-            api.mutate("stop", &pod, json!({}))?;
+            api.mutate("stop", &vm, json!({}))?;
             ensure!(!INTERRUPTED.load(Ordering::Relaxed), "import interrupted");
             if online {
-                let vm = &pod["vms"][0];
                 let mut spec = vm["spec"].clone();
-                spec["uplink"] = json!(false);
-                api.mutate("update", vm, json!({"spec":spec}))?;
+                spec["uplink"] = json!("none");
+                vm = api.mutate("update", &vm, json!({"spec":spec}))?;
             }
             let details = json!({"digest":hash,"fs":(!raw).then(||kind.get_name()),"size":length,"command":command});
             Ok(details)
@@ -557,19 +559,19 @@ impl Import {
         let details = match result {
             Ok(details) => details,
             Err(e) => {
-                let _ = api.mutate("kill", &pod, json!({}));
-                if let Err(cleanup) = api.mutate("delete", &pod, json!({})) {
+                let _ = api.mutate("kill", &vm, json!({}));
+                if let Err(cleanup) = api.mutate("delete", &vm, json!({})) {
                     eprintln!(
-                        "pasiv: Could not delete temporary import pod {}: {}",
-                        pod["pod"],
+                        "pasiv: Could not delete temporary import VM {}: {}",
+                        vm["vm"],
                         error::message(&cleanup)
                     );
                 }
                 return Err(e);
             }
         };
-        let report = json!({"id":pod["pod"],"digest":details["digest"]});
-        c.finish_import(&pod, name, details)?;
+        let report = json!({"id":vm["vm"],"digest":details["digest"]});
+        c.finish_import(&vm, name, details)?;
         print_json(report)
     }
 }

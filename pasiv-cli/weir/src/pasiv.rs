@@ -1,5 +1,4 @@
-//! Public wire types from pasiv/server/src/api.rs, Git blob
-//! 29bcdc799834704b9b3cbb29b98dce2cc52f1cbf.
+//! Public wire types from pasiv/server/src/api.rs.
 //! Use Weirwall’s re-export of serde_cbor::Value.
 use serde::{Deserialize, Serialize};
 
@@ -24,7 +23,6 @@ pub(crate) enum Operation {
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
     Namespace,
-    Pod,
     Vm,
     Metadata,
 }
@@ -96,31 +94,42 @@ pub(crate) enum SupervisorOp {
         vm: String,
     },
     Start {
-        pod: String,
+        vm: String,
         #[serde(default)]
         initrd: bool,
         #[serde(default)]
         exec: bool,
     },
     Restore {
-        pod: String,
+        vm: String,
     },
     Stop {
-        pod: String,
+        vm: String,
     },
-    Kill(KillTarget),
+    Kill {
+        vm: String,
+    },
+    Restart {
+        vm: String,
+    },
+    Pause {
+        vm: String,
+    },
+    Resume {
+        vm: String,
+    },
     Hash {
-        pod: String,
+        vm: String,
     },
     Replace {
         #[serde(default)]
         allowed_extensions: Vec<String>,
-        pod: String,
+        vm: String,
         from: String,
         if_hash: String,
     },
     Copy {
-        pod: String,
+        vm: String,
         #[serde(
             default,
             deserialize_with = "destination",
@@ -129,18 +138,11 @@ pub(crate) enum SupervisorOp {
         to_namespace: Option<String>,
     },
     Checkpoint {
-        pod: String,
+        vm: String,
     },
     Discard {
-        pod: String,
+        vm: String,
     },
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(untagged, deny_unknown_fields)]
-pub(crate) enum KillTarget {
-    Pod { pod: String },
-    Vm { vm: String },
 }
 
 fn destination<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
