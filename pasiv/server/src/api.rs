@@ -87,6 +87,12 @@ pub(crate) enum BrokerOp {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct LocalVolumeRef {
+    pub volume: String,
+}
+
+#[derive(Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum SupervisorOp {
     Sync {
@@ -125,6 +131,14 @@ pub(crate) enum SupervisorOp {
     },
     Resume {
         vm: String,
+    },
+    CloneRange {
+        vm: String,
+        source: LocalVolumeRef,
+        destination: LocalVolumeRef,
+        source_offset: u64,
+        destination_offset: u64,
+        length: u64,
     },
     Hash {
         vm: String,
@@ -187,6 +201,7 @@ mod tests {
             json!({"op":"metrics","vm":"v"}),
             json!({"op":"export","vm":"v"}),
             json!({"op":"hash","vm":"v"}),
+            json!({"op":"clone_range","vm":"v","source":{"volume":"root"},"destination":{"volume":"data"},"source_offset":0,"destination_offset":4096,"length":4096}),
             json!({"op":"replace","allowed_extensions":["app"],"vm":"v","from":"q","if_hash":"h"}),
             json!({"op":"copy","vm":"v"}),
             json!({"op":"copy","vm":"v","to_namespace":"other"}),
@@ -214,6 +229,19 @@ mod tests {
                 }
             }
             serde_cbor::from_slice::<Request>(&bytes).unwrap();
+        }
+    }
+
+    #[test]
+    fn clone_range_rejects_vm_qualified_endpoints() {
+        let local = json!({"volume":"root"});
+        let shared = json!({"vm":"peer","volume":"data"});
+        for (source, destination) in [(&shared, &local), (&local, &shared), (&shared, &shared)] {
+            let fields = json!({
+                "op":"clone_range", "vm":"v", "source":source, "destination":destination,
+                "source_offset":0, "destination_offset":4096, "length":4096
+            });
+            assert!(serde_cbor::from_slice::<Request>(&wire(fields)).is_err());
         }
     }
 

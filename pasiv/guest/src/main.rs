@@ -739,6 +739,35 @@ fn serve(s: UnixStream, defaults: &Defaults, systemd_error: &str) -> Result<()> 
             uplink(link)?;
             Frame::Exit(0)
         }
+        Guest::PmemScan(rescan) => {
+            if rescan {
+                fs::write("/sys/bus/pci/rescan", "1")?;
+            }
+            let mut ids = BTreeSet::new();
+            for entry in fs::read_dir("/sys/bus/pci/devices")? {
+                let entry = entry?;
+                if fs::read_to_string(entry.path().join("device"))?.trim() == "0x105b" {
+                    ids.insert(entry.file_name().to_string_lossy().into_owned());
+                }
+            }
+            send(&s, &Frame::Data(serde_json::to_vec(&ids)?))?;
+            Frame::Exit(0)
+        }
+        Guest::PmemRemove(id) => {
+            ensure!(
+                id.bytes()
+                    .all(|c| c.is_ascii_hexdigit() || b":.".contains(&c))
+                    && id.len() == 12,
+                "invalid PCI address"
+            );
+            let path = format!("/sys/bus/pci/devices/{id}");
+            ensure!(
+                fs::read_to_string(format!("{path}/device"))?.trim() == "0x105b",
+                "expected virtio pmem"
+            );
+            fs::write(format!("{path}/remove"), "1")?;
+            Frame::Exit(0)
+        }
         Guest::Poweroff => {
             poweroff()?;
             Frame::Exit(0)
@@ -1024,8 +1053,14 @@ mod tests {
 
     #[test]
     fn orphan_zombie_detection() {
-        assert!(is_orphan_zombie("Name:\tsh\nState:\tZ (zombie)\nPPid:\t1\n"));
-        assert!(!is_orphan_zombie("Name:\tsh\nState:\tS (sleeping)\nPPid:\t1\n"));
-        assert!(!is_orphan_zombie("Name:\tsh\nState:\tZ (zombie)\nPPid:\t42\n"));
+        assert!(is_orphan_zombie(
+            "Name:\tsh\nState:\tZ (zombie)\nPPid:\t1\n"
+        ));
+        assert!(!is_orphan_zombie(
+            "Name:\tsh\nState:\tS (sleeping)\nPPid:\t1\n"
+        ));
+        assert!(!is_orphan_zombie(
+            "Name:\tsh\nState:\tZ (zombie)\nPPid:\t42\n"
+        ));
     }
 }

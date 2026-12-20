@@ -24,6 +24,10 @@ pub fn serve(id: &str) -> Result<()> {
     } else {
         None
     };
+    if vm.dir().join("changes").try_exists()? && vm.state != "restoring" {
+        let _guard = volumes::lock()?;
+        volumes::recover(&mut vm)?;
+    }
     capacity(&mut vm)?;
     vm.prune_checkpoints();
     if let Err(e) = vm.recover() {
@@ -352,6 +356,7 @@ impl Vm {
     // the full checkpoint reachable until the spec and slot commit together.
     fn downgrade(&mut self) -> Result<()> {
         self.live.saved_mode = None;
+        self.live.saved_devices.clear();
         self.checkpoint = if self.machine.checkpoint == Checkpoint::Disk {
             let slot = self.next_slot();
             let dst = slot.dir(self);
@@ -420,7 +425,7 @@ impl Vm {
         }
         Ok(())
     }
-    fn shutdown(&mut self) -> Result<()> {
+    pub fn shutdown(&mut self) -> Result<()> {
         self.graceful = false;
         self.state("stopping")?;
         self.cleanup()?;
@@ -428,6 +433,8 @@ impl Vm {
     }
     fn cleanup(&mut self) -> Result<()> {
         runtime::stop(self)?;
+        runtime::devices::clear(self)?;
+        self.live.devices.clear();
         flush_serial(self);
         self.live.running = false;
         self.live.active = None;
@@ -438,19 +445,10 @@ impl Vm {
     fn rollback_start(&mut self) -> Result<()> {
         self.cleanup()?;
         if self.state == "restoring" {
-            for name in ["disk", "tpm-state"] {
-                let old = self.dir().join(format!("{name}.before"));
-                if old.try_exists()? {
-                    fs::rename(old, self.dir().join(name))?;
-                }
-            }
+            let _guard = volumes::lock()?;
+            volumes::recover(self)?;
         }
         self.state("stopped")
-    }
-    fn remove_restore_backups(&self) {
-        for name in ["disk.before", "tpm-state.before"] {
-            let _ = fs::remove_file(self.dir().join(name));
-        }
     }
     fn start(&mut self, restore: bool, temporary: Option<BootMode>) -> Result<()> {
         ensure!(!self.machine.frozen, "frozen VM");
@@ -460,23 +458,12 @@ impl Vm {
         );
         if restore {
             ensure!(self.checkpoint.is_some(), "no checkpoint");
-            for name in ["disk.before", "tpm-state.before"] {
-                let path = self.dir().join(name);
-                if path.try_exists()? {
-                    fs::remove_file(path)?;
-                }
-            }
         }
         self.state(if restore { "restoring" } else { "starting" })?;
         let mut next = self.clone();
         if restore && let Some(slot) = next.checkpoint {
-            for name in ["disk", "tpm-state"] {
-                let path = next.dir().join(name);
-                if path.try_exists()? {
-                    fs::rename(path, next.dir().join(format!("{name}.before")))?;
-                }
-            }
-            runtime::clone_storage(&slot.dir(&next), &next.dir())?;
+            let src = slot.dir(&next);
+            volumes::restore(&mut next, &src)?;
         }
         let saved = next.live.saved_mode.filter(|_| restore);
         let mode = saved.or(temporary).unwrap_or(next.machine.mode);
@@ -490,9 +477,17 @@ impl Vm {
         launch(&mut next, saved.is_some())?;
         let _lock = network::lock()?;
         network::wire(&next)?;
-        next.state("running")?;
+        if next.machine != self.machine {
+            next.state = "running".into();
+            next.generation += 1;
+            stage_publish(&mut db()?, &mut next)?.commit()?;
+        } else {
+            next.state("running")?;
+        }
         *self = next;
-        self.remove_restore_backups();
+        if restore {
+            volumes::finish(self)?;
+        }
         Ok(())
     }
     fn restart(&mut self) -> Result<()> {
@@ -536,6 +531,11 @@ impl Vm {
         next.checkpoint = capture.then(|| self.next_slot());
         next.live.saved_mode =
             (capture && self.machine.checkpoint == Checkpoint::Full).then(|| self.mode());
+        next.live.saved_devices = if next.live.saved_mode.is_some() {
+            self.live.devices.clone()
+        } else {
+            Default::default()
+        };
         save(&next)?;
         *self = next;
         self.prune_checkpoints();
@@ -587,6 +587,7 @@ impl Vm {
             let dir = self.next_slot().dir(self);
             fs::create_dir(&dir)?;
             let gate = if self.machine.checkpoint == Checkpoint::Full {
+                let _pins = runtime::devices::checkpoint(self)?;
                 let gate = pmem::snapshot(self, guest)?;
                 runtime::snapshot(self, &dir)?;
                 Some(gate)
@@ -723,6 +724,13 @@ impl Vm {
         original.memory_mib = next.machine.memory_mib;
         ensure!(!busy || original == next.machine, "checkpoint in progress");
         ensure!(!next.machine.frozen || self.is_idle(), "running VM");
+        let devices =
+            original.disk != next.machine.disk || original.pmem_links != next.machine.pmem_links;
+        let storage = original.volumes != next.machine.volumes || devices;
+        original.volumes.clone_from(&next.machine.volumes);
+        original.disk.clone_from(&next.machine.disk);
+        original.pmem_links.clone_from(&next.machine.pmem_links);
+        original.pmems = next.machine.pmems;
         original.frozen = next.machine.frozen;
         original.extensions.clone_from(&next.machine.extensions);
         original.checkpoint = next.machine.checkpoint;
@@ -737,7 +745,7 @@ impl Vm {
             "configuration requires cold stopped VM"
         );
         ensure!(
-            self.state != "paused" || !(memory || balloon || network),
+            self.state != "paused" || !(memory || balloon || network || devices),
             "resume first"
         );
         if self.is_idle() {
@@ -745,7 +753,18 @@ impl Vm {
         }
         let resize = self.live.running && (balloon || memory);
         let downgrade = next.saved() > next.machine.checkpoint;
+        let _guard = storage.then(volumes::lock).transpose()?;
+        let mut touched = false;
+        if storage {
+            volumes::begin(self, false, self.live.running && devices)?;
+        }
         let result = (|| -> Result<()> {
+            if storage {
+                volumes::edit(self, &next)?;
+                if devices && self.live.running {
+                    runtime::devices::update(self, &mut next, &mut touched)?;
+                }
+            }
             if downgrade {
                 next.downgrade()?;
             }
@@ -762,6 +781,18 @@ impl Vm {
             }
             Ok(())
         })();
+        if storage {
+            if result.is_ok() {
+                if let Err(e) = volumes::finish(&next) {
+                    eprintln!("volume cleanup: {e:#}");
+                }
+            } else {
+                if touched {
+                    self.shutdown()?;
+                }
+                volumes::rollback(self)?;
+            }
+        }
         if result.is_ok() {
             *self = next;
         } else if resize && self.live.running {
@@ -891,9 +922,8 @@ impl Vm {
                 } else {
                     json!({})
                 };
-                let meta = v.dir().join("disk").metadata()?;
                 m["disk_bytes"] = json!(metrics::disk_usage(&v.dir())?);
-                m["capacity_bytes"] = json!(meta.len());
+                m["capacity_bytes"] = json!(volumes::capacity(v)?);
                 return Ok(m);
             }
             Start { initrd, exec, .. } => {
@@ -921,6 +951,24 @@ impl Vm {
                     }
                 }
             }
+            CloneRange {
+                source,
+                destination,
+                source_offset,
+                destination_offset,
+                length,
+                ..
+            } => {
+                volumes::clone_range(
+                    self,
+                    &source.volume,
+                    &destination.volume,
+                    source_offset,
+                    destination_offset,
+                    length,
+                )?;
+                return Ok(json!({}));
+            }
             Hash { .. } => return Ok(json!({"hash":export::vm_hash(self)?})),
             Replace {
                 from,
@@ -942,7 +990,6 @@ impl Vm {
     fn recover(&mut self) -> Result<()> {
         match self.state.as_str() {
             "running" | "paused" => {
-                self.remove_restore_backups();
                 serial(self)?;
                 if pmem::pending(self)? {
                     pmem::complete(self, false)?;

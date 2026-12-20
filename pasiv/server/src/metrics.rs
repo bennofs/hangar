@@ -17,7 +17,7 @@ pub fn disk_usage(dir: &Path) -> Result<u64> {
         let Some(name) = name.to_str() else {
             continue;
         };
-        if meta.is_file() {
+        if meta.is_file() && !matches!(name, "block" | "block.next") {
             total += meta.blocks() * 512;
         } else if meta.is_dir() && (name.starts_with("checkpoint-") || name == "state") {
             total += disk_usage(&entry.path())?;

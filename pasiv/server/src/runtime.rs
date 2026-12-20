@@ -1,5 +1,6 @@
 //! Operations on a single locked VM. All host paths are derived from broker IDs.
 use super::*;
+pub mod devices;
 pub mod memory;
 pub mod pmem;
 mod sparse;
@@ -51,7 +52,7 @@ pub fn verify_ram(path: &Path) -> Result<()> {
     );
     Ok(())
 }
-fn same(a: &Path, b: &Path) -> Result<bool> {
+pub fn same(a: &Path, b: &Path) -> Result<bool> {
     let x = a.metadata()?;
     let y = b.metadata()?;
     Ok(x.ino() == y.ino() && x.dev() == y.dev())
@@ -556,15 +557,26 @@ fn launch(v: &mut Vm, state: Option<&Path>, building: bool) -> Result<PathBuf> {
         property(&format!("BindReadOnlyPaths={guest}/kernel:/kernel"));
         property(&format!("BindReadOnlyPaths={guest}/{initrd}:/initrd"));
     }
-    let disk = if building {
-        // Never expose tenant data to a VM whose RAM will be shared.
-        let path = jail.join("blank");
-        File::create_new(&path)?.set_len(v.dir().join("disk").metadata()?.len())?;
-        path
+    if building {
+        // Never pass a tenant descriptor to the template service.
+        let blank = jail.join("blank");
+        File::create_new(&blank)?.set_len(v.live.devices["disk"].size)?;
+        pmem::disk(v, &blank, false)?;
     } else {
-        v.dir().join("disk")
-    };
-    property(&format!("BindPaths={}:/disk0", disk.display()));
+        pmem::disk(v, &v.dir().join("block"), v.live.devices["disk"].ro)?;
+        for access in ["ro", "rw"] {
+            let mount = if access == "ro" {
+                "BindReadOnlyPaths"
+            } else {
+                "BindPaths"
+            };
+            property(&format!(
+                "{mount}={}/pins/{access}:/{access}",
+                v.dir().display()
+            ));
+        }
+    }
+    property(&format!("BindPaths={}/pmem/disk:/disk0", v.dir().display()));
     property(&format!("StandardOutput=file:{}/serial", v.dir().display()));
     property(&format!("Slice=pasiv-{}.slice", v.id));
     if let Some(p) = state {
@@ -574,7 +586,9 @@ fn launch(v: &mut Vm, state: Option<&Path>, building: bool) -> Result<PathBuf> {
     cmd.arg(binary(v)?)
         .arg(if fc { "--api-sock" } else { "--api-socket" })
         .arg("/io/api");
-    if !fc {
+    if fc {
+        cmd.arg("--enable-pci");
+    } else {
         cmd.args(["--seccomp", "true"]);
         // Managed guests need identity, network and workload setup after reset.
         // Firmware guests can reboot directly in Cloud Hypervisor.
@@ -601,9 +615,7 @@ fn launch(v: &mut Vm, state: Option<&Path>, building: bool) -> Result<PathBuf> {
     v.live.uid = fs::metadata(format!("/proc/{main_pid}"))?.uid();
     watch(v, main_pid)?;
     let process = verify(v)?;
-    for d in [&disk, &jail.join("save")] {
-        std::os::unix::fs::chown(d, Some(v.live.uid), Some(v.live.uid))?;
-    }
+    std::os::unix::fs::chown(jail.join("save"), Some(v.live.uid), Some(v.live.uid))?;
     if v.mode() == BootMode::Windows {
         tpm::verify(v)?;
     }
@@ -630,6 +642,7 @@ pub fn boot(v: &mut Vm, start: &Start) -> Result<()> {
     // An interrupted boot may have created the namespace, veth or firewall
     // before ever starting a VMM.
     stop(v).context("clearing previous VM runtime before boot")?;
+    devices::prepare(v, matches!(start, Start::Restore(_)))?;
     let template = if matches!(start, Start::Cold) && !v.mode().firmware() {
         Some(template::acquire(v, kvm)?)
     } else {
@@ -711,6 +724,9 @@ pub fn boot(v: &mut Vm, start: &Start) -> Result<()> {
             }
         }
     }
+    if matches!(start, Start::Cold) && !v.mode().firmware() {
+        devices::attach_all(v)?;
+    }
     fault_point!("guest.sent");
     // Firecracker accepts resize requests only after driver activation.
     v.live.oom = false;
@@ -764,7 +780,7 @@ fn configure(v: &Vm, kvm: Option<&str>) -> Result<()> {
         }
         put(
             "/boot-source",
-            json!({"kernel_image_path":"/kernel","initrd_path":"/initrd","boot_args":format!("{cmdline} pci=off")}),
+            json!({"kernel_image_path":"/kernel","initrd_path":"/initrd","boot_args":cmdline}),
         )?;
         put(
             "/drives/d0",
@@ -796,11 +812,19 @@ fn configure(v: &Vm, kvm: Option<&str>) -> Result<()> {
             "cpus":{"boot_vcpus":v.live.cpus,"max_vcpus":v.live.cpus,"nested":machine.nested},
             "memory":{"size":base<<20},
             "pmem":[{"file":"/pmem"}],
-            "disks":[{"path":"/disk0","image_type":"Raw"}],
+            "disks":[{"id":"d0","path":"/disk0","image_type":"Raw"}],
             "serial":{"mode":"Tty"}, "console":{"mode":"Off"},
             "net":(0..machine.interfaces).map(|i|json!({"tap":format!("tap{i}"),"mac":v.mac(i)})).collect::<Vec<_>>()
         });
         if v.mode().firmware() {
+            for (id, a) in &v.live.devices {
+                if id != "disk" {
+                    config["pmem"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(devices::ch_config(id, a));
+                }
+            }
             config["payload"] = json!({"firmware":"/firmware"});
             if v.mode() == BootMode::Windows {
                 config["cpus"]["kvm_hyperv"] = json!(true);
@@ -839,7 +863,10 @@ pub fn pause(v: &Vm, yes: bool) -> Result<()> {
     Ok(())
 }
 pub fn clone_storage(src: &Path, dst: &Path) -> Result<()> {
-    clone_file(&src.join("disk"), &dst.join("disk"), 0o600)?;
+    for name in volumes::files(src)?.keys() {
+        let file = volumes::filename(name);
+        clone_file(&src.join(&file), &dst.join(&file), 0o666)?;
+    }
     if src.join("tpm-state").try_exists()? {
         clone_file(&src.join("tpm-state"), &dst.join("tpm-state"), 0o600)?;
     }

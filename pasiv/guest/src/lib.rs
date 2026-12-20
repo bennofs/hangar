@@ -45,6 +45,8 @@ pub enum Guest {
     Identity(String, Vec<String>),
     Uplink(Uplink),
     Sync,
+    PmemScan(bool),
+    PmemRemove(String),
     OfflineMemory(u64),
     Poweroff,
     Metrics,

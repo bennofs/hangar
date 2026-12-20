@@ -26,10 +26,9 @@ The pasiv core (without tests or guest agent) should be kept to below 8k lines o
 ## Conceptual model
 
 Each VM has a globally unique ID and an independent supervisor. API requests
-address it within its namespace. Only reciprocal network links use global
-lookup. A link never grants control of the remote VM.
+address it within its namespace. Reciprocal network links and volume imports use global IDs. Neither grants control of the remote VM.
 
-**VMs**: single disk, backend firecracker or cloud-hypervisor, vcpus matching host.
+**VMs** have one virtio block disk, optional virtio-pmem slots and host-matched vCPUs. The backend is Firecracker or Cloud Hypervisor.
 Persistent modes are container, systemd, UEFI and Windows. A temporary start can boot the VM into the tools initrd or the installed filesystem with the image command suppressed. Use exec for custom commands. Main exec workloads survive disconnection and support attach.
 Each VM selects none, disk or full checkpoint capture. Restore resumes full checkpoints and cold boots disk checkpoints from saved storage.
 
@@ -60,7 +59,7 @@ Discard old Firecracker RAM checkpoints before upgrading, since they can
 restore the previous CPU features. Avoid RAM checkpoints with an active
 inner VM because the backends may not preserve nested CPU state.
 
-**Metadata and watches** — A metadata object belongs to one extension. Its owner is either `"global"` or `{"vm":"<id>"}` in the same namespace. Named objects are unique by extension and name within a namespace. VMs and metadata objects have independent generations. Lifecycle events publish the affected VM without changing its generation. Status and host capacity are read-only.
+**Metadata and watches** — A metadata object belongs to one extension. Its owner is either `"global"` or `{"vm":"<id>"}` in the same namespace. Named objects are unique by extension and name within a namespace. VMs and metadata objects have independent generations. Lifecycle events publish the affected VM. Restore increments the generation if it changes the volume spec. Status and host capacity are read-only.
 
 **Shared Linux boot** — Container, exec, systemd and tools boots start from
 a host-local, read-only memory checkpoint. The first boot builds it in the
@@ -136,7 +135,7 @@ A VM has ten interfaces by default. Change the count while stopped without a che
 - `kill` powers off a VM. `restart` boots it again in its configured mode. `pause` and `resume` keep the VMM alive. A paused VM has `status.state == "paused"` and `status.running == true`.
 - A stopped VM can be frozen via `spec.frozen`. It can still be edited and copied. Copies start stopped, unfrozen and with empty links. Current storage and any published checkpoint are copied independently. A running source is synced when managed, paused during cloning and resumed afterward. A paused source stays paused.
 - `hash` covers the stopped VM's spec, excluding the local freeze flag, and its storage and published checkpoint. Replacement retains the target ID, metadata, freeze flag and any still-applicable lease. Both VMs must be stopped.
-- Use sparse disks matching host disk capacity. The API offers no explicit sizing or resizing. Image import is orchestrated by the CLI inside the tools initrd VM. Provide `export` (sparse CBOR block stream), `hash` (content digest) and `replace` (atomic replacement guarded by `if_hash` CAS). Require a reflink-capable filesystem for copy-on-write clones.
+- Use sparse [named volumes](#volumes) for the disk and PMEM. Image import is orchestrated by the CLI inside the tools initrd VM. Provide `export` (sparse CBOR block stream), `hash` (content digest) and `replace` (atomic replacement guarded by `if_hash` CAS). Require a reflink-capable filesystem for copy-on-write clones.
 - Each host uplink has a DHCPv4 server and advertises a dedicated IPv6 /64 for SLAAC. The network status reports the assigned IPv4 address, IPv4 gateway, expected EUI-64 address and IPv6 gateway. Guests using privacy addresses may choose a different address in that prefix. Peer links have no host lease.
 - The guest agent runs BusyBox udhcpc on connected eth0 and lets Linux process router advertisements. It refreshes networking on restore and when the endpoint changes. Wire links before launching container commands, and start upstream services first when boot depends on them. For a host uplink, wait up to eight seconds for DHCP and a usable SLAAC address. For a peer link, wait up to five seconds for DHCP and continue discovery in the background. Firmware guests manage their own networking.
 - Use CBOR sequences on Pasiv streams. With `watch` enabled on `get` or `get_by_name`, send initial state first, then deliver changes without a gap. Status changes preserve the VM generation.
@@ -145,6 +144,93 @@ A VM has ten interfaces by default. Change the count while stopped without a che
 - Windows requires Cloud Hypervisor on x86-64.
 - Cold start uses current disks. Restore requires a stopped VM and uses writable clones of the checkpoint disks. Preserve the checkpoint until explicitly discarded or replaced. Host reboot recovery is outside the daemon’s scope.
 - Inside each VM network namespace, `tap0` input is intentionally open so guests can reach namespace services (such as DHCP/RA), while bridge input from `br*` is dropped. Host isolation is enforced in a single `table inet pasiv` using `vmap` verdict maps (`vm_input`, `vm_out`, `vm_in`) dispatching to per-VM chains (`in_*`, `out_*`, `fwd_in_*`). VM-to-VM forwarding rules return from `out_*` so `fwd_in_*` also enforces the destination policy.
+
+## Volumes
+
+A volume belongs to a VM ID and has a name of 1–128 ASCII letters, digits,
+underscores, hyphens or dots. The first character cannot be a dot.
+The default spec includes `"volumes":{"root":{}}`, `"disk":{"volume":"root"}`,
+`"pmems":0` and `"pmem_links":{}`. An omitted `size_bytes` creates a sparse
+file as large as the host filesystem. Explicit sizes are positive byte counts.
+Sparse PMEM works, but writing to it requires free storage.
+
+For example, the following spec boots from a local disk, attaches local
+scratch space and imports another VM's volume into the third slot.
+
+```json
+{
+  "volumes": {
+    "root": {},
+    "scratch": {"size_bytes": 67108864, "share": {"reader-id": "ro", "writer-id": "rw"}}
+  },
+  "disk": {"volume": "root"},
+  "pmems": 3,
+  "pmem_links": {
+    "0": {"volume": "scratch"},
+    "2": {"volume": "logs", "vm": "owner-id"}
+  }
+}
+```
+
+The owner of `logs` must grant this VM's ID access. Both disk and PMEM
+references use the same format. Omit `vm` for local storage. Grants work
+across namespaces. Pasiv checks the current grant each time it opens an
+import. Detach an active import before changing its grant. A stopped
+reference does not prevent deletion and must resolve again at boot.
+A copy keeps external references, needs its own grants and starts with
+private copies of all owned volumes.
+
+Send the complete spec with `update` to change capacity, switch disks, edit
+grants or attach and detach PMEM. Slots use canonical decimal keys below
+`pmems`. Empty slots consume no PCI device or address space. The separate
+2 MiB checkpoint device stays attached. Linux assigns device numbers
+dynamically. PMEM hotplug requires available PCI resources and guest
+cooperation for removal. Firecracker uses the managed guest's PCI rescan
+and removal operations. Cloud Hypervisor uses ACPI and requires PMEM sizes
+aligned to 2 MiB. Its read-only PMEM grants use private mappings, so guest
+writes may appear successful but never reach the owner's volume.
+
+**Quiesce guest I/O before switching volumes.** Unmount PMEM before removal.
+A PMEM replacement must be at least as large as the previous backing file.
+Growth extends the file immediately. Reattach to map the extra bytes.
+Any active PMEM mapping, including a paused VM's, prevents truncation.
+Block disks can switch and resize in either direction while running. The
+host truncates the file and announces capacity to each block consumer.
+Shrink partitions and filesystems first or data may be lost. Switching
+does not flush guest caches. Sharing an ordinary filesystem between
+writers can corrupt it.
+
+An unprivileged FUSE service serializes direct block I/O with descriptor
+switches. The virtual disk keeps its identity. For a read-only grant the
+host passes a read-only file descriptor, so writes and discard fail even
+if the device advertises write support. PMEM uses per-slot hard links in
+separate writable and read-only mounts inside the VMM jail. A template
+builder receives only a blank disk and the checkpoint gate. A failed
+hotplug with ambiguous device state stops the VM before rolling back.
+
+A running or paused attachment prevents removing that volume, deleting or
+replacing the owner, or restoring the owner's storage. Checkpoint, copy,
+hash and export include every owned volume, even an unused one. External
+volumes remain external. Export stores local `root` at `disk` if present,
+other volumes at `volumes/NAME` and checkpoint files under `checkpoint/`.
+Restore recovers the checkpoint's owned names, lengths and contents.
+Surviving names keep current grants and revived names start private.
+Full restore requires matching disk and PMEM references, sizes and access.
+Reattach grown PMEM before taking a full checkpoint.
+
+Use `clone_range` to copy between volumes owned by the VM named in the
+request. Each endpoint accepts only `{"volume":"name"}`. Sharing grants
+apply to disk and PMEM attachments and do not allow cross-VM clones.
+Offsets and length are bytes. Both ranges
+must be in bounds, nonempty and disjoint if they share an inode. The result
+is `{}`. Matching block alignment lets Linux share complete extents through
+`FICLONERANGE`. Pasiv copies unaligned edges, or the entire range when the
+two offsets have different block alignment. Coordinate concurrent writers.
+
+```json
+{"op":"clone_range","vm":"owner-id","source":{"volume":"logs"},
+ "destination":{"volume":"root"},"source_offset":0,"destination_offset":4096,"length":8192}
+```
 
 ## Guest checkpoint protocol
 
@@ -196,7 +282,7 @@ snapshots created before the device was added because they lack its state.
 - `create`, `update`, `replace` and `delete` accept a top-level `allowed_extensions` array of exact extension names, defaulting to `[]`. For example, `{"op":"create","kind":"vm","allowed_extensions":["app"],"spec":{"extensions":{"app/theme/v1":{"dark":true}}}}` sets an app preference. A request must list every extension whose keys it adds, changes or removes. Full VM updates remove omitted keys. Send unchanged entries back to preserve them without listing their names. Replacement compares the source and target specs. Deleting a VM removes its inline keys with the owner and needs no extension list.
 - Standalone metadata create, update and direct delete also require the extension name. Both `app` and `app/cli/v1` require `"app"`. Deleting an owner still cascades to its metadata. Permission failures leave the entire request unapplied.
 - `list_namespaces` returns a sorted array of distinct namespace names containing VMs or metadata. A literal owner prefix such as `alice` selects names beginning with `alice::` followed by a nonblank suffix. The response retains the full names.
-- All supervisor operations require `vm`. They include `sync`, `metrics`, `serial`, `export`, `start` (optional `initrd` or `exec`), `restore`, `stop`, `kill`, `restart`, `pause`, `resume`, `hash`, `replace` (also `from` and `if_hash`), `copy` (optional `to_namespace`), `checkpoint` and `discard`.
+- All supervisor operations require `vm`. They include [`clone_range`](#volumes), `sync`, `metrics`, `serial`, `export`, `start` (optional `initrd` or `exec`), `restore`, `stop`, `kill`, `restart`, `pause`, `resume`, `hash`, `replace` (also `from` and `if_hash`), `copy` (optional `to_namespace`), `checkpoint` and `discard`.
 - A namespace lookup returns `{"vms":[...],"metadata":[...],"global":{...}}`. VM create, update, lookup and copy return `{"vm":"<id>","generation":1,"spec":{...},"status":{...}}`. The status includes `state` and a `checkpoint` string of `none`, `disk` or `full`.
 - `checkpoint` captures into the inactive slot. A running VM is paused automatically and resumes before `{"type":"captured"}`. An explicitly paused VM remains paused until `resume`. After capture, resume and live memory or balloon updates can proceed while RAM is sparsified. Conflicting operations fail until publication. The final item is `{"type":"done","vm":<resource>}`. An error at either stage returns `{"error":"..."}` and leaves the previous checkpoint selected. Wait for the final item before relying on the new checkpoint.
 - **Binary streams**: `Frame::Data`, `Frame::Error`, `serial` (`{"data": <bytes>}`) and `export` data chunks encode payloads as CBOR major type 2 byte strings (`serde_bytes`). Mid-stream `export` errors close the socket without appending a trailing error map; EOF before `{"type": "done"}` signals an incomplete export.
@@ -216,7 +302,7 @@ snapshots created before the device was added because they lack its state.
 - Where custom nft rules are needed, provide plug in points for deployment that support live reloading (`incoming` chain in `table inet pasiv`).
 - Extension metadata should be clearly separated from built-in fields in the schema
 - Enable free page reporting for guests where possible
-- Metrics should give access to actual usage: actual disk usage on host (including `disk`, `tpm-state` and checkpoints).
+- Metrics should give access to actual usage: actual disk usage on host (including all owned volumes, `tpm-state` and checkpoints).
 - Pasiv can be restarted without any interruption to running VMs: VMs should keep running, reattaching to VM ttys should be possible, etc
 - Continuously drain the main workload while detached. Replay and clear the latest 64 KiB of terminal or pipe output on attach.
 - API should provide access to VM serial logs, these do not need to be persistent and can be kept in a fixed size ringbuffer, containers/initrd should log stdout/stderr to serial

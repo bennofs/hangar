@@ -159,6 +159,8 @@ pub fn save(v: &Vm) -> Result<()> {
     Ok(())
 }
 pub fn delete(v: &Vm) -> Result<()> {
+    let _guard = volumes::lock()?;
+    volumes::unused(v)?;
     let mut c = db()?;
     let t = c.transaction_with_behavior(Immediate)?;
     fault_point!("lock.catalog.delete");
@@ -428,13 +430,6 @@ fn stage_storage(
     Ok(())
 }
 
-pub fn blank_disk(dir: &Path) -> Result<()> {
-    let stat = rustix::fs::statvfs(root())?;
-    File::create_new(dir.join("disk"))?.set_len(stat.f_blocks * stat.f_frsize)?;
-    fault_point!("storage.ready");
-    Ok(())
-}
-
 pub enum NewVm<'a> {
     Blank(Machine),
     Copy(&'a Vm),
@@ -447,6 +442,14 @@ pub fn create_vm(c: &mut Connection, ns: &str, new: NewVm<'_>) -> Result<Value> 
             let mut m = src.machine.clone();
             m.frozen = false;
             m.links.clear();
+            for spec in m.volumes.values_mut() {
+                spec.share.clear();
+            }
+            for r in std::iter::once(&mut m.disk).chain(m.pmem_links.values_mut()) {
+                if r.vm.as_ref() == Some(&src.id) {
+                    r.vm = None;
+                }
+            }
             (m, Some(src))
         }
     };
@@ -461,7 +464,8 @@ pub fn create_vm(c: &mut Connection, ns: &str, new: NewVm<'_>) -> Result<Value> 
                 runtime::ensure_running(src)?;
             }
         } else {
-            blank_disk(&v.dir())?;
+            volumes::provision(v)?;
+            fault_point!("storage.ready");
         }
         let t = c.transaction_with_behavior(Immediate)?;
         fault_point!("lock.catalog.create");
@@ -508,6 +512,7 @@ fn copy_files(v: &mut Vm, from: &Vm, destination: Option<Slot>) -> Result<()> {
         fs::set_permissions(state, fs::Permissions::from_mode(0o555))?;
         v.checkpoint = Some(slot);
         v.live.saved_mode = from.live.saved_mode;
+        v.live.saved_devices.clone_from(&from.live.saved_devices);
     }
     Ok(())
 }
@@ -560,6 +565,8 @@ pub fn replace_contents(
     allowed: &[String],
     prepare: impl Fn(&mut Vm) -> Result<()>,
 ) -> Result<Vm> {
+    let _guard = volumes::lock()?;
+    volumes::unused(target)?;
     target.machine.check_extensions(&src.machine, allowed)?;
     let mut next = target.clone();
     next.generation += 1;

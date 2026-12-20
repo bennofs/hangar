@@ -42,7 +42,10 @@ fn reconnect_supervisors(interrupted: &BTreeSet<String>) -> Result<()> {
         }
     }
     for machine in &vms {
-        if machine.state != "stopped" || interrupted.contains(&machine.id) {
+        if machine.state != "stopped"
+            || interrupted.contains(&machine.id)
+            || machine.dir().join("changes").try_exists()?
+        {
             connect_supervisor(machine)?;
         }
     }

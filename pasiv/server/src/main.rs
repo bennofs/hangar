@@ -58,8 +58,10 @@ mod network;
 mod poll;
 mod runtime;
 mod supervisor;
+mod volumes;
 use api::*;
 use catalog::*;
+use volumes::{Attachment, Volume, VolumeRef};
 
 static POOL: std::sync::OnceLock<network::Pool> = std::sync::OnceLock::new();
 
@@ -187,6 +189,10 @@ struct Machine {
     frozen: bool,
     links: BTreeMap<String, Link>,
     interfaces: u8,
+    volumes: BTreeMap<String, Volume>,
+    disk: VolumeRef,
+    pmems: u8,
+    pmem_links: BTreeMap<String, VolumeRef>,
 }
 
 fn require_extension(identifier: &str, allowed: &[String]) -> Result<()> {
@@ -237,6 +243,13 @@ impl Default for Machine {
             frozen: false,
             links: Default::default(),
             interfaces: 10,
+            volumes: BTreeMap::from([("root".into(), Volume::default())]),
+            disk: VolumeRef {
+                volume: "root".into(),
+                vm: None,
+            },
+            pmems: 0,
+            pmem_links: BTreeMap::new(),
         }
     }
 }
@@ -244,6 +257,10 @@ impl Default for Machine {
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Runtime {
     active: Option<BootMode>,
+    #[serde(default)]
+    devices: BTreeMap<String, Attachment>,
+    #[serde(default)]
+    saved_devices: BTreeMap<String, Attachment>,
     // Only full snapshots resume the saved boot environment.
     saved_mode: Option<BootMode>,
     #[serde(skip)]
@@ -407,6 +424,7 @@ impl Vm {
             m.interfaces > 0 || m.uplink == Access::None,
             "no uplink interface"
         );
+        volumes::validate(self)?;
         for (key, peer) in &m.links {
             let i = key.parse::<u8>().context("invalid interface")?;
             ensure!(
@@ -444,6 +462,7 @@ impl SupervisorOp {
             Start { vm, .. }
             | Restore { vm }
             | Stop { vm }
+            | CloneRange { vm, .. }
             | Hash { vm }
             | Replace { vm, .. }
             | Copy { vm, .. }

@@ -310,6 +310,85 @@ proc change(id: string, fields: JsonNode) =
   for key, value in fields: spec[key] = value
   updateVm(id, current["generation"].getInt, spec)
 
+example "Clone only owned volumes and recheck disk permissions for copies":
+  let owner = createVm(%*{"volumes":{"root":{},"logs":{"size_bytes":8388608}}})
+  let reader = createVm()
+  let volumes = vm(owner)["spec"]["volumes"]
+  volumes["logs"]["share"] = newJObject()
+  volumes["logs"]["share"][reader] = %"ro"
+  volumes["root"]["share"] = newJObject()
+  volumes["root"]["share"][reader] = %"rw"
+  change(owner, %*{"volumes":volumes})
+  let external = %*{"volume":"logs","vm":owner}
+  let local = %*{"volume":"root"}
+  let fixture = store / owner / "volume-logs"
+  let file = open(fixture, fmReadWriteExisting)
+  file.write("volume contents")
+  file.close()
+  let fields = %*{"vm":owner,"source":{"volume":"logs"},"destination":local,
+    "source_offset":0,"destination_offset":4096,"length":4096}
+  api("clone_range", fields)
+  let disk = open(store / owner / "disk")
+  disk.setFilePos(4096)
+  var contents = newString(15)
+  doAssert disk.readChars(contents) == contents.len
+  doAssert contents == "volume contents"
+  disk.close()
+  fields["vm"] = %reader
+  fields["source"] = external
+  expectError("clone_range", fields)
+  fields["destination"] = %*{"volume":"root","vm":owner}
+  expectError("clone_range", fields)
+  fields["source"] = local
+  expectError("clone_range", fields)
+  change(reader, %*{"disk":external})
+  let clone = api("copy", %*{"vm":reader})["vm"].str
+  expectError("start", %*{"vm":clone,"initrd":true})
+  deleteVm(clone)
+  deleteVm(reader)
+  deleteVm(owner)
+
+example "Switch live disks and protect mapped PMEM on both backends":
+  for backend in ["firecracker", "cloud-hypervisor"]:
+    let owner = createVm(%*{"volumes":{"root":{},"data":{"size_bytes":67108864}}})
+    let id = createVm(%*{"backend":backend,"pmems":1})
+    let volumes = vm(owner)["spec"]["volumes"]
+    volumes["data"]["share"] = newJObject()
+    volumes["data"]["share"][id] = %"rw"
+    change(owner, %*{"volumes":volumes})
+    let external = %*{"volume":"data","vm":owner}
+    api("start", %*{"vm":id,"initrd":true})
+    change(id, %*{"disk":external})
+    eventually exec(id, "cat /sys/block/vda/size").strip == "131072"
+    volumes["data"]["size_bytes"] = %33554432
+    change(owner, %*{"volumes":volumes})
+    eventually exec(id, "cat /sys/block/vda/size").strip == "65536"
+    expectError("delete", %*{"kind":"vm","id":owner})
+    if existsEnv("PASIV_SNAPSHOTS"):
+      api("checkpoint", %*{"vm":id})
+      api("stop", %*{"vm":id})
+      api("restore", %*{"vm":id})
+      eventually exec(id, "cat /sys/block/vda/size").strip == "65536"
+      api("discard", %*{"vm":id})
+    change(id, %*{"disk":{"volume":"root"},"pmem_links":{"0":external}})
+    eventually exec(id, "cat /sys/block/pmem*/size 2>/dev/null || true").contains("65536")
+    volumes["data"]["size_bytes"] = %67108864
+    change(owner, %*{"volumes":volumes})
+    expectError("checkpoint", %*{"vm":id})
+    doAssert state(id) == "running"
+    let current = vm(owner)
+    current["spec"]["volumes"]["data"]["size_bytes"] = %16777216
+    let shrink = %*{"kind":"vm","id":owner,"generation":current["generation"],"spec":current["spec"]}
+    expectError("update", shrink)
+    api("pause", %*{"vm":id})
+    expectError("update", shrink)
+    expectError("delete", %*{"kind":"vm","id":owner})
+    api("resume", %*{"vm":id})
+    change(id, %*{"pmem_links":{}})
+    api("update", shrink)
+    deleteVm(owner)
+    destroy(id)
+
 example "Freeze a template and start a writable copy":
   let id = createVm()
   prepare(id, """echo '{"args": ["/bin/sh","-c","echo container; exit 13"]}' > /mnt/.pasiv.json;""")
@@ -527,6 +606,31 @@ if existsEnv("PASIV_IMAGES"):
       deleteVm(p)
 
 if existsEnv("PASIV_SNAPSHOTS"):
+  example "Restore all owned volumes and leave revoked grants private":
+    let id = createVm(%*{"volumes":{"root":{},"old":{"size_bytes":8388608}}})
+    let other = createVm()
+    let volumes = vm(id)["spec"]["volumes"]
+    volumes["old"]["share"] = newJObject()
+    volumes["old"]["share"][other] = %"rw"
+    change(id, %*{"volumes":volumes})
+    api("start", %*{"vm":id,"initrd":true})
+    api("checkpoint", %*{"vm":id})
+    api("stop", %*{"vm":id})
+    change(other, %*{"disk":{"vm":id,"volume":"old"}})
+    api("start", %*{"vm":other,"initrd":true})
+    expectError("restore", %*{"vm":id})
+    let clone = api("copy", %*{"vm":id})["vm"].str
+    api("restore", %*{"vm":clone})
+    destroy(clone)
+    destroy(other)
+    change(id, %*{"volumes":{"root":{},"new":{"size_bytes":4194304}}})
+    api("restore", %*{"vm":id})
+    let restored = vm(id)["spec"]["volumes"]
+    doAssert not restored.hasKey("new")
+    doAssert restored["old"]["size_bytes"] == %8388608
+    doAssert not restored["old"].hasKey("share")
+    destroy(id)
+
   example "Save a running guest and resume it with a new memory target":
     let id = createVm(%*{"memory_mib": 512})
     api("start", %*{"vm": id, "initrd": true})

@@ -46,14 +46,40 @@ fn sources(dir: &File, slot: Option<Slot>) -> Result<BTreeMap<String, File>> {
             result => File::from(result?),
         };
         ensure!(file.metadata()?.is_file(), "expected regular file");
-        files.insert(format!("{prefix}{name}"), file);
+        let exported = if prefix.ends_with("volumes/") {
+            &name[7..]
+        } else {
+            name
+        };
+        files.insert(format!("{prefix}{exported}"), file);
         Ok(())
     };
-    add(dir, "", "disk", false)?;
+    fn owned(dir: &File) -> Result<Vec<String>> {
+        let mut names = Vec::new();
+        for entry in Dir::read_from(dir)? {
+            let entry = entry?;
+            let file = entry.file_name().to_str()?;
+            if let Some(name) = file.strip_prefix("volume-") {
+                ensure!(
+                    volumes::name_ok(name) && name != "root",
+                    "invalid volume name"
+                );
+                names.push(file.to_owned());
+            }
+        }
+        Ok(names)
+    }
+    add(dir, "", "disk", true)?;
+    for file in owned(dir)? {
+        add(dir, "volumes/", &file, false)?;
+    }
     add(dir, "", "tpm-state", true)?;
     if let Some(slot) = slot {
         let checkpoint = directory(dir, slot.name())?;
-        add(&checkpoint, "checkpoint/", "disk", false)?;
+        add(&checkpoint, "checkpoint/", "disk", true)?;
+        for file in owned(&checkpoint)? {
+            add(&checkpoint, "checkpoint/volumes/", &file, false)?;
+        }
         add(&checkpoint, "checkpoint/", "tpm-state", true)?;
         let state = directory(&checkpoint, "state")?;
         for entry in Dir::read_from(&state)? {
@@ -173,6 +199,7 @@ pub fn vm_hash(vm: &Vm) -> Result<String> {
     hash.update(&serde_cbor::to_vec(&(
         &contents,
         vm.live.saved_mode,
+        &vm.live.saved_devices,
         files.len(),
     ))?);
     for (path, file) in files {
@@ -311,6 +338,16 @@ mod tests {
         assert_eq!(sources(&dir, None)?.len(), 1);
         symlink("missing", base.join("tpm-state"))?;
         assert!(sources(&dir, None).is_err());
+        fs::remove_file(base.join("tpm-state"))?;
+        fs::remove_file(base.join("disk"))?;
+        fs::remove_file(state.join("link"))?;
+        File::create(base.join("volume-data"))?;
+        File::create(active.join("volume-old"))?;
+        File::create(base.join("block"))?;
+        let files = sources(&dir, Some(Slot::B))?;
+        assert!(files.contains_key("volumes/data"));
+        assert!(files.contains_key("checkpoint/volumes/old"));
+        assert!(!files.contains_key("disk") && !files.contains_key("block"));
         fs::remove_dir_all(base)?;
         Ok(())
     }

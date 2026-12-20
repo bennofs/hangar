@@ -28,7 +28,18 @@ pub fn check() -> Result<()> {
             v.state
         );
         ensure!(expected.insert(v.dir()), "shared storage for {}", v.id);
-        ensure!(v.dir().join("disk").is_file(), "missing disk for {}", v.id);
+        let files = volumes::files(&v.dir())?;
+        ensure!(
+            files.keys().eq(v.machine.volumes.keys()),
+            "wrong volume set for {}",
+            v.id
+        );
+        for (name, volume) in &v.machine.volumes {
+            ensure!(
+                volume.size_bytes.is_none_or(|size| size == files[name]),
+                "wrong size for {name}"
+            );
+        }
         ensure!(
             (v.machine.uplink != Access::None) == v.lease.is_some(),
             "invalid uplink {}",
@@ -39,7 +50,7 @@ pub fn check() -> Result<()> {
         }
         if let Some(slot) = v.checkpoint {
             ensure!(
-                slot.dir(v).join("disk").is_file(),
+                slot.dir(v).join("state").is_dir(),
                 "missing checkpoint for {}",
                 v.id
             );

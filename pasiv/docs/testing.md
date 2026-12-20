@@ -5,6 +5,12 @@ Cargo build of the host daemon with the same Nix guest and runtime closure.
 The wrapper serializes builds across worktrees. Run
 `cargo test --workspace --all-features` for local tests.
 
+The ignored `switch_disk_descriptors` integration test needs root and
+`/dev/fuse`. Build it with `cargo test --test disk --no-run`, then run
+the printed test executable as root with `--ignored`. It exercises direct
+I/O, size changes, descriptor switching and read-only access on a private
+temporary mount without starting a VMM.
+
 Use a dedicated NixOS test machine with root SSH access, KVM, systemd,
 IP forwarding, nftables and reflink storage. The test runner copies the Nix
 closure. Standalone `faults`, `crashes` and `pmem` runs use a transient
@@ -26,7 +32,7 @@ tests/run.sh root@pasiv pmem
 ```
 
 The quick suite (`tests/run.sh <host> quick`) runs directly against `/var/lib/pasiv` and exercises namespace isolation, watches, initrd disk preparation, container
-startup, both VMMs, point-to-point links, TTYs and daemon restart. The full
+startup, both VMMs, volume grants and range cloning, live disk and PMEM changes, point-to-point links, TTYs and daemon restart. The full
 suite uses `172.29.80.0/29` and `fd2a:ba5e::/63` to check lease exhaustion,
 IPv4 and IPv6 routing, and address reuse. It adds live copies, persistent checkpoints on both backends, repeated restore, systemd and
 UEFI test images, and fault injection. It needs space for multiple full
