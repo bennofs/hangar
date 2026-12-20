@@ -6,7 +6,10 @@
 # PASIV_SOCKET=/run/pasiv.sock for this tutorial. This overrides Weirwall settings.
 # Otherwise, if the socket is unavailable, pasiv uses http://127.0.0.1:8080.
 #
-# For Weirwall, unset PASIV_SOCKET and set WEIRWALL_URL to your Weirwall origin.
+# For Weirwall, unset PASIV_SOCKET. Save your origin in
+# $XDG_CONFIG_HOME/pasiv/config.json (default ~/.config/pasiv/config.json):
+#   {"weirwall_url": "https://weirwall.example"}
+# WEIRWALL_URL overrides the file. The --weirwall-url flag overrides both.
 # Login and logout always use Weirwall. Run pasiv login once and approve
 # the link in your browser. Each command
 # requests access to the weir named pasiv using your saved login. If access

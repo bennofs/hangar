@@ -29,10 +29,11 @@ use catalog::Catalog;
     after_help = "Use POD/NAME to select a member for VM operations. POD alone selects the main VM."
 )]
 struct Cli {
-    /// Weirwall origin (defaults to http://127.0.0.1:8080 when local access is unavailable)
+    /// Weirwall origin (overrides weirwall_url in $XDG_CONFIG_HOME/pasiv/config.json)
+    /// Defaults to http://127.0.0.1:8080 when local access is unavailable
     #[arg(long, env = "WEIRWALL_URL")]
     weirwall_url: Option<String>,
-    /// Require a direct Pasiv socket (auto-try /run/pasiv.sock unless WEIRWALL_URL or WEIRWALL_TOKEN is set)
+    /// Require a direct Pasiv socket (auto-try /run/pasiv.sock unless a Weirwall URL or token is set)
     #[arg(long, env = "PASIV_SOCKET")]
     socket: Option<PathBuf>,
     #[arg(long, env = "PASIV_NAMESPACE", default_value = "default")]
@@ -435,14 +436,48 @@ fn main() -> std::process::ExitCode {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Config {
+    weirwall_url: Option<String>,
+}
+
+fn configured_weirwall_url() -> Result<Option<String>> {
+    let Some(base) = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .map(|p| p.join(".config"))
+        })
+    else {
+        return Ok(None);
+    };
+    let path = base.join("pasiv/config.json");
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("Could not read {}", path.display())),
+    };
+    let config: Config = serde_json::from_slice(&bytes)
+        .with_context(|| format!("Invalid Pasiv configuration in {}", path.display()))?;
+    Ok(config.weirwall_url)
+}
+
 fn run() -> Result<()> {
     let Cli {
-        weirwall_url,
+        mut weirwall_url,
         socket,
         namespace,
         op,
     } = Cli::parse();
-    let local = if matches!(op, Op::Login | Op::Logout) {
+    let auth = matches!(op, Op::Login | Op::Logout);
+    if weirwall_url.is_none() && (auth || socket.is_none()) {
+        weirwall_url = configured_weirwall_url()?;
+    }
+    let local = if auth {
         None
     } else if let Some(path) = socket {
         Some(Transport::Local {

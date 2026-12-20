@@ -1357,17 +1357,48 @@ fn reconnect_stops_on_authentication_failure_or_invalid_reply() {
 // 7. Exercise login, token rotation and failed Weirwall connections.
 
 #[test]
+fn weirwall_config_fallback_and_overrides() {
+    let home = tempfile::tempdir().unwrap();
+    let config = home.path().join(".config/pasiv");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(config.join("config.json"), "{").unwrap();
+    let stderr = |url: Option<&str>, args: &[&str]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_pasiv"));
+        cmd.env("HOME", home.path())
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("WEIRWALL_URL")
+            .env("WEIRWALL_TOKEN", "unused");
+        if let Some(url) = url {
+            cmd.env("WEIRWALL_URL", url);
+        }
+        let output = cmd.args(args).arg("login").output().unwrap();
+        assert!(!output.status.success());
+        String::from_utf8(output.stderr).unwrap()
+    };
+    assert!(stderr(None, &[]).contains(".config/pasiv/config.json"));
+    assert!(stderr(Some("invalid"), &[]).contains("Invalid WEIRWALL_URL"));
+    let args = ["--weirwall-url", "https://weirwall.example"];
+    assert!(stderr(Some("invalid"), &args).contains("unset WEIRWALL_TOKEN"));
+}
+
+#[test]
 fn login_pending_rotation_logout_and_lost_response() {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     l.set_nonblocking(true).unwrap();
+    let config = dir.path().join("config/pasiv");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(
+        config.join("config.json"),
+        json!({"weirwall_url": format!("http://{}/", l.local_addr().unwrap())}).to_string(),
+    )
+    .unwrap();
     let start = |op: &str| {
         Command::new(env!("CARGO_BIN_EXE_pasiv"))
-            .env(
-                "WEIRWALL_URL",
-                format!("http://{}/", l.local_addr().unwrap()),
-            )
+            .env("XDG_CONFIG_HOME", dir.path().join("config"))
+            .env_remove("WEIRWALL_URL")
+            .env_remove("PASIV_SOCKET")
             .env_remove("WEIRWALL_TOKEN")
             .env("XDG_STATE_HOME", dir.path())
             .env_remove("PASIV_NAMESPACE")
