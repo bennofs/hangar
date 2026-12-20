@@ -1,4 +1,5 @@
 import std/[os, osproc, sets, strutils]
+from std/posix import nil
 import support
 
 # Keep inventory independent of the scenarios. A new hook outside all
@@ -9,7 +10,7 @@ proc inventory(project, hook: string): seq[string] {.compileTime.} =
     let code = readFile(path)
     for call in code.split(hook & "!(")[1 .. ^1]:
       let name = call.split('"', 2)[1]
-      if name != "lock.test.source" and name notin result: result.add name
+      if name notin result: result.add name
   doAssert result.len > 0
 
 const serverPoints = inventory("server", "fault_point")
@@ -24,7 +25,8 @@ template inject(point: string, body: untyped) =
     try:
       body
       doAssert not fileExists(fault), "checkpoint not reached: " & point
-      covered[(point).startsWith("crash:")].incl (point).replace("crash:", "")
+      if not (point).startsWith("cold:"):
+        covered[(point).startsWith("crash:")].incl (point).replace("crash:", "")
     finally:
       if fileExists(fault): removeFile(fault)
 
@@ -138,7 +140,123 @@ proc clearFixtures() =
     if state(id) == "running": destroy(id)
     else: deletePod(id)
 
-proc scenario(op: string, point = "", crash = false): seq[string] =
+proc restartBroker() =
+  doAssert execCmd("systemctl restart " & quoteShell(brokerUnit)) == 0
+  eventually listening(brokerSocket)
+
+proc inactive(unit: string): bool =
+  let (state, code) = execCmdEx("systemctl show -p ActiveState --value " & quoteShell(unit))
+  doAssert code == 0, state
+  state.strip() == "inactive"
+
+proc addSidecar(id: string): string =
+  let side = preparedSidecar()
+  let spec = side["spec"].copy()
+  spec["pod"] = %id
+  result = side["vm"].str
+  updateVm(result, 1, spec)
+
+proc podHash(id: string): JsonNode =
+  api("hash", %*{"pod": id})["hash"]
+
+proc setPod(id: string, frozen: bool, links = newJArray()) =
+  api("update", %*{"kind": "pod", "id": id, "generation": pod(id)["generation"],
+                   "spec": {"frozen": frozen, "links": links}})
+
+proc checkIndependent(path, source, target: string, expected: JsonNode) =
+  # Change one byte without materializing a sparse disk or touching shared RAM.
+  let f = open(path, fmReadWriteExisting)
+  defer: f.close()
+  let original = f.readChar()
+  proc put(value: char) =
+    f.setFilePos(0)
+    f.write(value)
+    f.flushFile()
+  defer: put(original)
+  put(char(ord(original) xor 1))
+  doAssert podHash(source) != expected, path
+  doAssert podHash(target) == expected, path
+
+proc flock(fd, operation: cint): cint {.importc, header: "<sys/file.h>".}
+var exclusive {.importc: "LOCK_EX", header: "<sys/file.h>".}: cint
+
+proc atomicReplace() =
+  defer: clearFixtures()
+  let target = createPod(%*{"uplink": true, "interfaces": 2})
+  let original = mainVm(target)
+  let network = status(original)["network"]
+  setPod(target, true)
+  let before = podHash(target)
+  let source = api("copy", %*{"pod": target})["pod"].str
+  doAssert podHash(source) == before
+  let primary = mainVm(source)
+  let side = addSidecar(source)
+  let links = %*[[[primary, 1], [side, 1]]]
+  setPod(source, false, links)
+  api("start", %*{"pod": source, "initrd": true})
+  # Publish slot B on the source. Replacement must use the target's slot A.
+  for i in 1..2: api("checkpoint", %*{"pod": source})
+  api("kill", %*{"pod": source})
+  doAssert status(primary)["checkpoint_slot"] == %"b"
+  writeFile(store / primary / "tpm-state", "tpm")
+  let after = podHash(source)
+  doAssert before != after
+  let replace = %*{"pod": target, "from": source, "if_hash": before}
+  let initial = invariants()
+  inject "cold:replace.staged":
+    try:
+      expectError("replace", replace)
+    except IOError, OSError: discard
+  eventually inactive("pasiv-pod-" & target & ".service")
+  restartBroker()
+  doAssert invariants() == initial
+  doAssert podHash(target) == before and podHash(source) == after
+  expectError("replace", %*{"pod": target, "from": source, "if_hash": after})
+  block:
+    let fd = posix.open((store / primary).cstring, posix.O_RDONLY)
+    doAssert fd >= 0
+    defer: discard posix.close(fd)
+    doAssert flock(fd, exclusive) == 0
+    doAssert "source pod busy" in raw("replace", replace)["error"].str
+
+  let replaced = api("replace", replace)
+  doAssert replaced == pod(target) and replaced["spec"]["frozen"].bval
+  doAssert mainVm(target) == original and status(original)["network"] == network
+  doAssert not dirExists(store / original)
+  for member in replaced["vms"]:
+    doAssert member["status"]["checkpoint_slot"] == %"a"
+  doAssert podHash(target) == after and podHash(source) == after
+  expectError("replace", replace)
+  for name in ["disk", "tpm-state", "checkpoint-b/disk", "checkpoint-b/state/pmem"]:
+    checkIndependent(store / primary / name, source, target, after)
+  setPod(source, false)
+  doAssert podHash(source) != after
+  setPod(source, false, links)
+  doAssert podHash(source) == after
+  let machine = vm(side)
+  let spec = machine["spec"].copy()
+  spec["guest_checkpoint"] = %true
+  updateVm(side, machine["generation"].getInt(), spec)
+  doAssert podHash(source) != after and podHash(target) == after
+
+  let smaller = createPod()
+  let shrink = %*{"pod": target, "from": smaller, "if_hash": after}
+  let owner = replaced["vms"][1]["vm"]
+  let owned = api("create", %*{"kind": "metadata", "spec": {
+    "owner": {"vm": owner}, "extension": "fault", "data": 0}})
+  expectError("replace", shrink)
+  doAssert podHash(target) == after
+  api("delete", %*{"kind": "metadata", "id": owned["metadata"]})
+  api("replace", shrink)
+  doAssert vmIds(target) == @[original] and status(original)["network"].kind == JNull
+  doAssert podHash(target) == podHash(smaller)
+  invariants()
+  setPod(target, false)
+  exerciseRecovered(invariants())
+
+type FaultMode = enum discover, error, crash, cold
+
+proc scenario(op: string, point = "", mode = discover): seq[string] =
   let config = %*{"uplink": true}
   var action = op
   var fields = %*{"kind": "vm", "spec": config}
@@ -181,18 +299,17 @@ proc scenario(op: string, point = "", crash = false): seq[string] =
       incoming = createPod()
       fields["from"] = %incoming
       fields["if_hash"] = api("hash", %*{"pod": source})["hash"]
+    of "copy":
+      # Interrupt the first clone before the second member has a directory.
+      discard addSidecar(source)
     of "remove":
-      let side = preparedSidecar()
-      let spec = side["spec"].copy()
-      spec["pod"] = %source
-      updateVm(side["vm"].str, 1, spec)
       action = "delete"
-      fields = %*{"kind": "vm", "id": side["vm"]}
+      fields = %*{"kind": "vm", "id": addSidecar(source)}
     of "delete": fields = %*{"kind": "pod", "id": source}
     of "serial": fields = %*{"vm": primary}
     else: discard
 
-  if point == "":
+  if mode == discover:
     let trace = store / "trace"
     writeFile(trace, "")
     defer: removeFile(trace)
@@ -207,17 +324,25 @@ proc scenario(op: string, point = "", crash = false): seq[string] =
 
   let before = invariants()
   let previous = restarts(unit)
-  # Retiring old storage happens after publication. An error there is
-  # deliberately deferred until supervisor recovery.
-  let committed = point == "lock.catalog.rollback"
-  echo "checking ", op, "/", point, " crash=", crash
-  inject (if crash: "crash:" else: "") & point:
+  let crashed = mode in {crash, cold}
+  let deleted = op == "delete" and point in ["delete.committed", "lock.catalog.rollback"]
+  let committed = deleted or point == "lock.catalog.rollback"
+  let prefix = if crashed: $mode & ":" else: ""
+  echo "checking ", op, "/", point, " ", mode
+  inject prefix & point:
     try:
       let reply = raw(action, fields)
-      doAssert reply.hasKey("error") == (crash or not committed), $reply
+      # Deletion propagates cleanup errors. Move, replace and remove
+      # acknowledge the commit and defer failed cleanup to startup.
+      doAssert reply.hasKey("error") == (crashed or deleted or not committed), $reply
     except IOError, OSError:
-      if not crash: raise
-  if crash:
+      if not crashed: raise
+  if deleted or mode == cold:
+    # A deleted Pod has no supervisor to reconnect to. Its retired disks
+    # belong to the broker. For cold faults the supervisor stayed down.
+    eventually inactive(unit)
+    restartBroker()
+  elif mode == crash:
     eventually restarts(unit) > previous and listening(socket)
   elif committed:
     doAssert execCmd("systemctl restart " & quoteShell(unit)) == 0
@@ -236,10 +361,14 @@ proc scenario(op: string, point = "", crash = false): seq[string] =
       for j in 0 ..< p["vms"].len:
         for key in ["vm", "generation", "spec"]:
           doAssert p["vms"][j][key] == q["vms"][j][key], key
-      if op == "kill" and (point != "lock.catalog.save" or not crash):
+      if op == "kill" and (point != "lock.catalog.save" or not crashed):
         doAssert state(source) == "stopped"
       else:
         doAssert p["status"] == q["status"], $q
+  elif deleted:
+    doAssert after.len == 0
+    expectError("get", %*{"kind": "pod", "id": source})
+    expectError("get", %*{"kind": "vm", "id": primary})
   elif op == "remove":
     doAssert after.len == 1 and vmIds(source) == @[primary]
   elif op == "add":
@@ -256,7 +385,7 @@ proc scenario(op: string, point = "", crash = false): seq[string] =
       doAssert not dirExists(store / primary / slot)
     for path in walkPattern(store / primary / "jail/save/*"):
       doAssert false, "orphaned snapshot file: " & path
-  if crash:
+  if crashed:
     exerciseRecovered(after)
     if op == "restore":
       # An ordinary start must also leave the saved checkpoint usable.
@@ -380,6 +509,7 @@ proc sweep() =
     exerciseRecovered(recovered)
     clearFixtures()
   sidecarCrash()
+  attempt "atomic replacement": atomicReplace()
   for crash in [true, false]:
     if not crash and existsEnv("PASIV_CRASHES_ONLY"): continue
     for point in ["lock.pod.startup", "lock.serial.write", "lock.report.read", "lock.report.write"]:
@@ -393,10 +523,12 @@ proc sweep() =
     if op == "resize" and hostMiB() < 2048: continue
     for point in scenario(op):
       points.incl point
-      for crash in [true, false]:
-        if not crash and existsEnv("PASIV_CRASHES_ONLY"): continue
-        attempt op & "/" & point & " crash=" & $crash:
-          discard scenario(op, point, crash)
+      for mode in [crash, cold, error]:
+        if mode == error and existsEnv("PASIV_CRASHES_ONLY"): continue
+        # Broker crashes already go through full daemon startup.
+        if mode == cold and op in ["create", "get", "metadata"]: continue
+        attempt op & "/" & point & " " & $mode:
+          discard scenario(op, point, mode)
           inc count
   doAssert failures.len == 0, failures.join("\n")
   for crash in [true, false]:

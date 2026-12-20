@@ -23,9 +23,6 @@ blake3 = "1"
 name = "pasivd"
 path = "src/main.rs"
 
-[dev-dependencies]
-pasiv-guest = { path = "../guest", features = ["fault-injection"] }
-
 [features]
 fault-injection = ["pasiv-guest/fault-injection"]
 

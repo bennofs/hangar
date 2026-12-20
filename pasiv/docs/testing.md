@@ -50,12 +50,20 @@ Use `faults` for injected errors and crashes or `crashes` for crashes alone.
 The runner gives fault tests a temporary data directory on the test host
 under `/var/lib`. The fault-injection daemon consumes one matching entry
 in `$PASIV_TEST_ROOT/fault` (default `/var/lib/pasiv/fault`). A fault point
-such as `storage.ready` returns an error. A `crash:` prefix, as in
-`crash:storage.ready`, exits the process
-with status 86 before cleanup guards run. The crash suite waits for systemd
-to restart the affected process, then checks storage and VM recovery.
-The test service needs `Restart=on-failure`. These tests simulate process
-loss while the host stays up.
+such as `storage.ready` returns an error. The runner issues real API requests
+and exercises two ways to recover from process loss.
+
+- `crash:storage.ready` exits with status 86 without running cleanup guards.
+  Systemd restarts the failed service under `Restart=on-failure`.
+- For supervisor requests, the suite also replays each point with a
+  `cold:` prefix. The supervisor exits immediately with status zero so
+  systemd leaves it down. The runner restarts the broker and waits for
+  its socket. Normal startup must find interrupted work and launch the
+  necessary supervisors, including those for stopped Pods.
+
+After a committed deletion the Pod no longer has a supervisor. The suite
+restarts the broker to clean up the retired disks, then checks that the
+Pod and VM are absent. The host stays up throughout these tests.
 
 The fault binary inventories server and guest hook names at compile time.
 For each request scenario it traces a successful operation, then rebuilds
@@ -75,17 +83,16 @@ every pod in the recovered catalog. They boot stopped pods with the tools
 initrd, run a command in each VM, kill the pod, verify every member
 stopped and repeat the storage and runtime checks. After an interrupted
 restore they also retry the restore and verify the guest still responds.
-The checker is available only in
+The checker is available only in fault builds and never runs recovery.
+
+The storage scenarios include interrupted creation, deletion, a two-VM
+copy, moving a VM into a running Pod and replacing a stopped Pod. The
+replacement regression stages a linked pair with real checkpoints, then
+checks rollback before retrying through the API. It checks source locking,
+stale hashes, identity and lease preservation, checkpoint slots, independent
+storage and metadata ownership when removing a member.
 
 Lock points run immediately after acquisition. For example, use
 `lock.pod.command` for a stopped pod or `lock.catalog.move` for the move
 transaction. Guest lock points use `/run/pasiv-fault` inside the guest.
 Only fault builds read these markers at runtime.
-
-Run `cargo test -p pasiv-server no_orphans` for the local storage regressions.
-They use the same fault format in temporary directories without KVM or systemd.
-
-For the replacement and crash recovery test, run
-`cargo test -p pasiv-server atomic_replace -- --ignored` as root with
-`TMPDIR` on a reflink-capable filesystem. The test uses read-only checkpoint
-directories with the same permissions as the daemon.

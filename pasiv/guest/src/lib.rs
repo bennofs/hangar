@@ -82,7 +82,8 @@ pub fn inject_fault(path: &std::path::Path, point: &str) -> Result<()> {
     };
     let value = value.trim();
     let crash = value.strip_prefix("crash:") == Some(point);
-    if value != point && !crash {
+    let cold = value.strip_prefix("cold:") == Some(point);
+    if value != point && !crash && !cold {
         return Ok(());
     }
     if let Err(e) = std::fs::remove_file(path) {
@@ -95,6 +96,11 @@ pub fn inject_fault(path: &std::path::Path, point: &str) -> Result<()> {
     // the serial console, outside the lifetime of the guest.
     if path == std::path::Path::new("/run/pasiv-fault") {
         println!("pasiv-fault: {value}");
+    }
+    if cold {
+        // Skip cleanup like a crash, but leave the supervisor down under
+        // Restart=on-failure so broker startup must discover its work.
+        std::process::exit(0);
     }
     if crash {
         std::process::exit(86);

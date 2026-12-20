@@ -19,7 +19,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[cfg(any(test, feature = "fault-injection"))]
+#[cfg(feature = "fault-injection")]
 fn fault_point(name: &str, trace: bool) -> Result<()> {
     if cfg!(test) && env::var_os("PASIV_TEST_ROOT").is_none() {
         return Ok(());
@@ -37,11 +37,11 @@ fn fault_point(name: &str, trace: bool) -> Result<()> {
 }
 macro_rules! fault_point {
     ($name:literal) => {
-        #[cfg(any(test, feature = "fault-injection"))]
+        #[cfg(feature = "fault-injection")]
         fault_point($name, true)?;
     };
     ($name:literal, $on_error:expr) => {
-        #[cfg(any(test, feature = "fault-injection"))]
+        #[cfg(feature = "fault-injection")]
         if fault_point($name, false).is_err() {
             $on_error
         }
@@ -561,7 +561,7 @@ fn start_unit(c: &mut Command, role: &'static str) -> Result<()> {
 }
 
 fn root() -> PathBuf {
-    #[cfg(any(test, feature = "fault-injection"))]
+    #[cfg(feature = "fault-injection")]
     if let Some(path) = env::var_os("PASIV_TEST_ROOT") {
         return path.into();
     }
