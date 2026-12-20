@@ -14,6 +14,9 @@ example "Create a VM and inspect its new pod":
   let vmId = machine["vm"]
   let podId = machine["pod"]
   doAssert machine["spec"]["pod"] == podId
+  doAssert machine["spec"]["memory_mib"] == %0
+  doAssert machine["status"]["memory_mib"].kind == JNull
+  expectError("sync", %*{"vm": vmId})
   doAssert machine["spec"]["nested"] == %false
   doAssert machine["spec"]["interfaces"] == %10
   doAssert machine["spec"]["mode"] == %"container"
@@ -109,6 +112,30 @@ example "Save and look up named metadata":
   api("delete", %*{"kind": "metadata", "id": record["metadata"]})
 
 # Image defaults and process streams
+
+example "Sync explicitly and resize plugged RAM":
+  expectError("create", %*{"kind": "vm", "spec": {"memory_mib": 512, "balloon_mib": 512}})
+  if hostMiB() >= 1024:
+    for backend in ["firecracker", "cloud-hypervisor"]:
+      let id = createPod(%*{"backend": backend})
+      let main = mainVm(id)
+      let spec = %*{"backend": backend, "memory_mib": 768}
+      updateVm(main, 1, spec)
+      api("start", %*{"pod": id, "initrd": true})
+      doAssert api("sync", %*{"vm": main}) == newJObject()
+      doAssert status(main)["memory_mib"] == %768
+      spec["memory_mib"] = %512
+      if backend == "firecracker":
+        let changed = updateVm(main, 2, spec)
+        let actual = changed["status"]["memory_mib"].getBiggestInt
+        doAssert actual in 512..768
+        spec["memory_mib"] = %0
+        updateVm(main, 3, spec)
+        awaitOnline(main)
+        eventually status(main)["memory_mib"] == %hostMiB()
+      else:
+        expectError("update", %*{"kind": "vm", "id": main, "generation": 2, "spec": spec})
+      destroy(id)
 
 example "Watch the guest inflate and release its balloon":
   for backend in ["firecracker", "cloud-hypervisor"]:
@@ -376,6 +403,7 @@ if existsEnv("PASIV_IMAGES"):
       if mode == "systemd":
         exec(mainVm(p), "for i in 1 2 3 4 5; do test -e /run/started && exit 0; /bin/busybox sleep 1; done; exit 1")
       else:
+        expectError("sync", %*{"vm": mainVm(p)})
         let ip = network(p)[0].str
         let expected =
           if mode == "windows": "TPM 2"
@@ -395,15 +423,19 @@ if existsEnv("PASIV_IMAGES"):
       deletePod(p)
 
 if existsEnv("PASIV_SNAPSHOTS"):
-  example "Save a running guest and resume it later":
-    let id = createPod()
+  example "Save a running guest and resume it with a new memory target":
+    let id = createPod(%*{"memory_mib": 512})
     let main = mainVm(id)
     api("start", %*{"pod": id, "initrd": true})
     exec(main, "echo saved >/tmp/message")
     api("checkpoint", %*{"pod": id})
+    doAssert status(main)["memory_mib"] == %512
+    doAssert api("metrics", %*{"vm": main})["actual_bytes"] == %(512 * 1048576)
     exec(main, "rm /tmp/message")
     api("stop", %*{"pod": id})
+    updateVm(main, 1, %*{"memory_mib": 0})
     api("restore", %*{"pod": id})
+    awaitOnline(main)
     doAssert exec(main, "cat /tmp/message") == "saved\n"
     api("discard", %*{"pod": id})
     destroy(id)
@@ -463,6 +495,10 @@ if existsEnv("PASIV_SNAPSHOTS"):
     expectError("restore", %*{"pod": src})
     expectError("create", %*{"kind": "vm", "spec": {"pod": src}})
     api("kill", %*{"pod": src})
+    let fixed = vm(side)
+    let spec = fixed["spec"].copy()
+    spec["memory_mib"] = %512
+    expectError("update", %*{"kind": "vm", "id": side, "generation": fixed["generation"], "spec": spec})
     # Both backends sparsify zero pages in the RAM file.
     if hostMiB() >= 2048:
       for n in vmIds(src):

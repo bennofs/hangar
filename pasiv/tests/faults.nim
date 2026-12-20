@@ -90,6 +90,12 @@ proc sidecarCrash() =
   doAssert boot(primary) == before
   destroy(id)
 
+proc shrinkRequest(id: string): JsonNode =
+  let current = vm(id)
+  let spec = current["spec"].copy()
+  spec["memory_mib"] = %512
+  %*{"kind": "vm", "id": id, "generation": current["generation"], "spec": spec}
+
 proc crashTests() =
   inject "crash:lock.daemon":
     doAssert execCmd("systemctl restart pasiv.service") == 0
@@ -112,9 +118,12 @@ proc crashTests() =
         primary = mainVm(source)
         socket = store / (source & ".sock")
         fields = %*{"pod": source}
-        if op in ["add", "kill", "checkpoint", "restore"]:
+        if op in ["add", "kill", "checkpoint", "restore", "resize"]:
           api("start", %*{"pod": source, "initrd": true})
-          if point == "snapshot.offline": awaitOnline(primary)
+          if op == "resize":
+            awaitOnline(primary)
+            action = "update"
+            fields = shrinkRequest(primary)
         if op == "restore":
           api("checkpoint", %*{"pod": source})
           api("kill", %*{"pod": source})
@@ -138,7 +147,7 @@ proc crashTests() =
       eventually restarts(unit) > previous and listening(socket)
       if source != "":
         doAssert vmIds(source) == @[primary]
-        if op in ["add", "checkpoint"]:
+        if op in ["add", "checkpoint", "resize"]:
           doAssert state(source) == "running"
           exec(primary, "true")
         else:
@@ -149,6 +158,9 @@ proc crashTests() =
           else:
             api("start", %*{"pod": source, "initrd": true})
           exec(primary, "true")
+        if op == "resize":
+          doAssert vm(primary)["spec"]["memory_mib"] == %0
+          awaitOnline(primary)
         if op == "checkpoint":
           doAssert status(primary)["checkpoint"] == %"none"
           for slot in ["checkpoint-a", "checkpoint-b"]:
@@ -180,7 +192,10 @@ proc crashTests() =
     checkCrash("start", point)
   for point in stopPoints:
     checkCrash("kill", point)
-  for point in ["snapshot.offline", "snapshot.paused", "clone.created", "disk.cloned",
+  if hostMiB() >= 2048:
+    for point in ["resize.offline", "lock.catalog.publish"]:
+      checkCrash("resize", point)
+  for point in ["snapshot.paused", "clone.created", "disk.cloned",
                 "snapshot.disk", "snapshot.memory", "snapshot.sparse"]:
     checkCrash("checkpoint", point)
   doAssert failures.len == 0, failures.join("\n")
@@ -296,9 +311,13 @@ block:
   doAssert pod(source)["vms"].len == 1
   exec(mainVm(source), "true")
   if hostMiB() >= 2048:
-    awaitOnline(mainVm(source))
-    failure("checkpoint", "snapshot.offline")
-    awaitOnline(mainVm(source))
+    awaitOnline(guest)
+    let request = shrinkRequest(guest)
+    for point in ["resize.offline", "lock.catalog.publish"]:
+      inject point:
+        expectError("update", request)
+      doAssert vm(guest)["spec"]["memory_mib"] == %0
+      awaitOnline(guest)
   exec(mainVm(source), "touch /tmp/original")
   api("checkpoint", %*{"pod": source})
   inject "disk.cloned":

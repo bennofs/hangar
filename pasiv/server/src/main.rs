@@ -153,6 +153,7 @@ struct PodSpec {
 struct Machine {
     backend: Backend,
     nested: bool,
+    memory_mib: u64,
     balloon_mib: u32,
     #[serde(deserialize_with = "persistent_mode")]
     mode: BootMode,
@@ -175,6 +176,10 @@ struct Runtime {
     cpus: u16,
     #[serde(skip)]
     memory: u64,
+    #[serde(default)]
+    plugged_mib: Option<u64>,
+    #[serde(skip)]
+    memory_poll: Option<Instant>,
     #[serde(default)]
     balloon_mib: Option<u32>,
     #[serde(skip)]
@@ -285,6 +290,7 @@ impl Vm {
             "spec":VmSpec {pod:Some(self.pod.clone()),machine:self.machine.clone()},
             "status":{
                 "running":self.live.running,"exit":self.live.exit,
+                "memory_mib":self.live.plugged_mib.filter(|_|self.live.running),
                 "balloon_mib":self.live.balloon_mib.filter(|_|self.live.running),
                 "oom":(self.live.running && !self.mode().firmware()).then_some(self.live.oom),
                 "checkpoint":self.saved(),"checkpoint_slot":self.checkpoint,
@@ -327,8 +333,8 @@ impl Pod {
                 !m.guest_checkpoint || m.checkpoint == Checkpoint::Full,
                 "guest_checkpoint requires full checkpoints"
             );
-            if m.balloon_mib != 0 {
-                runtime::memory::validate_balloon(m.balloon_mib, supervisor::host_capacity()?.1)?;
+            if m.memory_mib != 0 || m.balloon_mib != 0 {
+                runtime::memory::validate(m, supervisor::host_capacity()?.1)?;
             }
             ensure!(
                 !m.mode.firmware() || m.backend == Backend::CloudHypervisor,
@@ -409,9 +415,11 @@ impl SupervisorOp {
             | Checkpoint { pod }
             | Discard { pod }
             | Kill(KillTarget::Pod { pod }) => Resource::Pod(pod),
-            Export { vm } | Metrics { vm } | Serial { vm } | Kill(KillTarget::Vm { vm }) => {
-                Resource::Vm(vm)
-            }
+            Sync { vm }
+            | Export { vm }
+            | Metrics { vm }
+            | Serial { vm }
+            | Kill(KillTarget::Vm { vm }) => Resource::Vm(vm),
         }
     }
 }
@@ -868,6 +876,7 @@ mod tests {
         assert!(spec.machine.tty);
         assert!(!spec.machine.nested);
         assert!(!spec.machine.guest_checkpoint);
+        assert_eq!(spec.machine.memory_mib, 0);
         assert_eq!(spec.machine.balloon_mib, 0);
         let nested: VmSpec = serde_json::from_value(json!({"nested":true})).unwrap();
         assert!(nested.machine.nested);

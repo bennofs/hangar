@@ -84,6 +84,9 @@ pub(crate) enum BrokerOp {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum SupervisorOp {
+    Sync {
+        vm: String,
+    },
     Metrics {
         vm: String,
     },
@@ -176,6 +179,7 @@ mod tests {
             json!({"op":"copy","pod":"p"}),
             json!({"op":"copy","pod":"p","to_namespace":"other"}),
             json!({"op":"checkpoint","pod":"p"}),
+            json!({"op":"sync","vm":"v"}),
             json!({"op":"restore","pod":"p"}),
             json!({"op":"discard","pod":"p"}),
             json!({"op":"exec","vm":"v","args":["sh"],"main":true}),

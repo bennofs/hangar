@@ -28,96 +28,115 @@ pub fn actual_mib(v: &Vm) -> Result<u64> {
             .context("missing plugged size")?)
 }
 
-fn resize(v: &Vm, mib: u64) -> Result<()> {
+pub fn validate(machine: &Machine, capacity: u64) -> Result<()> {
+    let mib = machine.memory_mib;
+    if mib == 0 {
+        return validate_balloon(machine.balloon_mib, capacity);
+    }
+    ensure!(
+        (256..=capacity).contains(&mib),
+        "memory target outside host or boot limits"
+    );
+    ensure!(
+        machine.backend != Backend::Firecracker || mib.is_multiple_of(2),
+        "Firecracker memory must be a multiple of 2 MiB"
+    );
+    validate_balloon(machine.balloon_mib, mib)
+}
+
+pub fn target_mib(v: &Vm) -> u64 {
+    match v.machine.memory_mib {
+        0 => v.live.memory,
+        mib => mib.max(boot_mib(v)),
+    }
+}
+
+pub(super) fn request(v: &Vm) -> Result<()> {
     let base = boot_mib(v);
     if base != v.live.memory {
         api(
             v,
             "PATCH",
             "/hotplug/memory",
-            json!({"requested_size_mib": mib-base}),
+            json!({"requested_size_mib": target_mib(v) - base}),
         )?;
     }
     Ok(())
 }
 
-pub fn expand(v: &Vm) -> Result<()> {
-    resize(v, v.live.memory)
-}
-
-fn target_mib(stats: &str, actual: u64, base: u64) -> Option<u64> {
-    let mib = |key| {
-        let mut fields = stats
-            .lines()
-            .find_map(|line| line.strip_prefix(key))?
-            .split_whitespace();
-        let kib = fields.next()?.parse::<u64>().ok()?;
-        (fields.next()? == "kB").then_some(kib / 1024)
-    };
-    let total = mib("MemTotal:")?;
-    let available = mib("MemAvailable:")?;
-    if available > total || total > actual {
-        return None;
-    }
-    // Leave room for allocations racing the snapshot and page migration.
-    // Reclaim whole Linux memory blocks to favor complete slot removal.
-    let reserve = 128.max((total - available) / 4);
-    let reclaim = available.saturating_sub(reserve);
-    let target = base.max(actual.saturating_sub(reclaim).next_multiple_of(128));
-    (target < actual).then_some(target)
-}
-
-// Request all reductions before waiting so guests can reclaim in parallel.
-pub fn compact<'a>(vms: impl Iterator<Item = &'a Vm>) -> Result<()> {
-    let mut pending = Vec::new();
-    let mut sessions = Vec::new();
-    for v in vms {
-        let base = boot_mib(v);
-        if base == v.live.memory {
-            continue;
+pub fn apply(v: &mut Vm) -> Result<()> {
+    let target = target_mib(v);
+    let mut actual = actual_mib(v)?;
+    let mut session = None;
+    if actual > target {
+        let mut reader = BufReader::new(stream(v, &Guest::OfflineMemory(actual - target))?);
+        let prepared = recv::<u64>(&mut reader).context("preparing guest memory for unplug")?;
+        if prepared > 0 {
+            fault_point!("resize.offline");
         }
-        let actual = actual_mib(v)?;
-        let stats = guest(v, Guest::Metrics)?;
-        if let Some(target) = target_mib(&stats, actual, base) {
-            let mut session = BufReader::new(stream(v, &Guest::OfflineMemory(actual - target))?);
-            let prepared =
-                recv::<u64>(&mut session).context("preparing guest memory for unplug")?;
-            sessions.push(session);
-            if prepared > 0 {
-                fault_point!("snapshot.offline");
-            }
-            resize(v, target)?;
-            pending.push((v, target, actual, Instant::now()));
-        }
+        session = Some(reader);
     }
-
-    // Pinned pages may prevent reaching the target. Accept partial progress
-    // if reclamation stalls, and bound total waiting even for large guests.
+    // Always replace an outstanding request, even if actual already matches.
+    request(v)?;
     let deadline = Instant::now() + Duration::from_secs(30);
-    while !pending.is_empty() && Instant::now() < deadline {
+    let mut progress = Instant::now();
+    while actual != target
+        && Instant::now() < deadline
+        && progress.elapsed() < Duration::from_secs(2)
+    {
         thread::sleep(Duration::from_millis(100));
-        for i in (0..pending.len()).rev() {
-            let (v, target, previous, progress) = &mut pending[i];
-            let actual = actual_mib(v)?;
-            if actual < *previous {
-                *previous = actual;
-                *progress = Instant::now();
-            }
-            if actual <= *target || progress.elapsed() >= Duration::from_secs(2) {
-                pending.swap_remove(i);
-            }
+        let next = actual_mib(v)?;
+        if next.abs_diff(target) < actual.abs_diff(target) {
+            progress = Instant::now();
         }
+        actual = next;
     }
-    // Finish guest cleanup before pausing. Dropping a session on error also
-    // releases any prepared blocks that the VMM did not unplug.
-    for mut session in sessions {
+    // Pinned pages may prevent complete unplug. Disconnect also releases
+    // prepared blocks if the resize or supervisor fails.
+    if let Some(mut session) = session {
         send(session.get_ref(), &())?;
         ensure!(
             matches!(recv(&mut session)?, Frame::Exit(0)),
             "guest memory cleanup failed"
         );
     }
+    v.live.plugged_mib = Some(actual);
+    v.live.memory_poll = Some(Instant::now());
     Ok(())
+}
+
+// Use the same ordering for live changes and rollback. Deflate before
+// removing RAM and plug new RAM before increasing the balloon.
+pub fn update(v: &mut Vm, from: &Machine) -> Result<()> {
+    let balloon = v.machine.balloon_mib;
+    if balloon < from.balloon_mib {
+        set_balloon(v)?;
+    }
+    if v.machine.memory_mib != from.memory_mib {
+        apply(v)?;
+    }
+    if balloon > from.balloon_mib {
+        set_balloon(v)?;
+    }
+    if balloon != from.balloon_mib {
+        read_balloon(v);
+    }
+    Ok(())
+}
+
+pub fn poll(v: &mut Vm) -> bool {
+    if v.live.plugged_mib == Some(target_mib(v))
+        || v.live
+            .memory_poll
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(1))
+    {
+        return false;
+    }
+    v.live.memory_poll = Some(Instant::now());
+    let Ok(actual) = actual_mib(v) else {
+        return false;
+    };
+    v.live.plugged_mib.replace(actual) != Some(actual)
 }
 
 pub fn validate_balloon(mib: u32, memory: u64) -> Result<()> {
@@ -131,7 +150,7 @@ pub fn validate_balloon(mib: u32, memory: u64) -> Result<()> {
 
 pub fn set_balloon(v: &mut Vm) -> Result<()> {
     let mib = v.machine.balloon_mib;
-    validate_balloon(mib, v.live.memory)?;
+    validate_balloon(mib, target_mib(v))?;
     v.live.balloon_applied = Some(Instant::now());
     match v.machine.backend {
         Backend::Firecracker => api(v, "PATCH", "/balloon", json!({"amount_mib":mib}))?,
@@ -203,22 +222,24 @@ mod tests {
     }
 
     #[test]
-    fn compaction_preserves_headroom_and_rounds_up() {
-        let target = |available: u64| {
-            target_mib(
-                &format!(
-                    "MemTotal: 4194304 kB\nMemAvailable: {} kB\n",
-                    available * 1024
-                ),
-                4170,
-                512,
-            )
-        };
-        // 2 GiB in use, 512 MiB reserve, plus 74 MiB outside MemTotal.
-        assert_eq!(target(2048), Some(2688));
-        assert_eq!(target(4096), Some(512));
-        assert_eq!(target(512), None);
-        assert_eq!(target(4097), None);
-        assert_eq!(target_mib("MemFree: 4096 kB", 4170, 512), None);
+    fn memory_limits() {
+        let mut pod = Pod::default();
+        pod.append_vm(1, Machine::default()).unwrap();
+        let v = &mut pod.vms[0];
+        v.live.memory = 4098;
+        assert_eq!(target_mib(v), 4098);
+        v.machine.memory_mib = 256;
+        assert_eq!(target_mib(v), 256);
+        v.live.active = Some(BootMode::Initrd);
+        assert_eq!(target_mib(v), 512);
+        for mib in [1, 254, 513, 4100] {
+            v.machine.memory_mib = mib;
+            assert!(validate(&v.machine, v.live.memory).is_err());
+        }
+        v.machine.memory_mib = 512;
+        v.machine.balloon_mib = 512;
+        assert!(validate(&v.machine, v.live.memory).is_err());
+        v.machine.balloon_mib = 511;
+        assert!(validate(&v.machine, v.live.memory).is_ok());
     }
 }

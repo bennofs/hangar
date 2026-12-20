@@ -225,7 +225,9 @@ fn read_header_line(r: &mut impl BufRead, line: &mut String, limit: usize) -> Re
 }
 fn connect_guest(v: &Vm, port: u32) -> Result<UnixStream> {
     let mut s = socket(v, "vsock").context("connecting to guest vsock")?;
-    writeln!(s, "CONNECT {port}")?;
+    // Firecracker reads the handshake in one receive. Formatting directly
+    // into the socket can send the prefix before the port and newline.
+    s.write_all(format!("CONNECT {port}\n").as_bytes())?;
     let mut line = String::new();
     BufReader::new((&s).take(128))
         .read_line(&mut line)
@@ -343,6 +345,7 @@ pub fn recover(v: &mut Vm) -> Result<()> {
         tpm::verify(v)?;
     }
     ensure_running(v)?;
+    memory::apply(v)?;
     memory::set_balloon(v)
 }
 pub fn ensure_running(v: &Vm) -> Result<()> {
@@ -356,8 +359,7 @@ pub fn ensure_running(v: &Vm) -> Result<()> {
         Some("Running") => Ok(()),
         Some("Paused") => pause(v, false),
         _ => bail!("unexpected VMM state"),
-    }?;
-    memory::expand(v)
+    }
 }
 // Keep the agent stream open until exit. A guest may power off before
 // replying, so only the VMM pidfd establishes that shutdown completed.
@@ -711,7 +713,7 @@ pub fn boot(v: &mut Vm, start: &Start) -> Result<()> {
     fault_point!("guest.sent");
     // Firecracker accepts resize requests only after driver activation.
     v.live.oom = false;
-    memory::expand(v)?;
+    memory::apply(v)?;
     if v.machine.balloon_mib != 0 || matches!(start, Start::Restore(_)) {
         memory::set_balloon(v)?;
     }

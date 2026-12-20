@@ -87,11 +87,10 @@ device with bit 12 clear in its base address).
 Pasiv returns zero immediately on the initial FUSE fault and invalidates
 both cached pages on completion. This avoids dependence on FUSE interrupt
 delivery. The supervisor captures the entire pod according to each VM's
-checkpoint policy. Guest requests skip sync and memory compaction for
+checkpoint policy. Both API and guest requests skip sync and memory compaction for
 all members. Coordinate any required flushes before issuing the load.
 Success precedes final publication, which can still fail and leave the
-previous checkpoint in place. API checkpoints retain their preparation
-steps and preserve the device's last result.
+previous checkpoint in place. API checkpoints preserve the device's last result.
 
 The per-VM helper outlives a supervisor crash. Recovery fails pending
 requests, preserves completed results and resumes paused VMs. Loss of

@@ -80,6 +80,9 @@ pub fn host_capacity() -> Result<(u16, u64)> {
 }
 fn capacity(v: &mut Vm) -> Result<()> {
     (v.live.cpus, v.live.memory) = host_capacity()?;
+    if v.machine.backend == Backend::CloudHypervisor && v.machine.memory_mib != 0 {
+        v.live.memory = v.machine.memory_mib;
+    }
     Ok(())
 }
 // Keep guest-controlled reads off the lifecycle command loop. A report
@@ -109,6 +112,10 @@ fn monitor(v: &mut Vm) {
     });
 }
 fn boot(v: &mut Vm, mode: BootMode, restore: bool) -> Result<()> {
+    ensure!(
+        mode != BootMode::Initrd || v.live.memory >= 512,
+        "initrd requires 512 MiB"
+    );
     v.live.active = Some(mode);
     v.live.retry = None;
     let start = if restore {
@@ -347,19 +354,12 @@ impl Pod {
         let result = (|| -> Result<Value> {
             for v in &self.vms {
                 runtime::verify(v)?;
-                if guest.is_none() && !v.mode().firmware() {
+                if copy_to.is_some() && !v.mode().firmware() {
                     runtime::guest(v, Guest::Sync)?;
                 }
             }
             if guest.is_some() {
                 fault_point!("pmem.request");
-            }
-            if guest.is_none() && copy_to.is_none() {
-                runtime::memory::compact(
-                    self.vms
-                        .iter()
-                        .filter(|v| v.machine.checkpoint == Checkpoint::Full),
-                )?;
             }
             for v in &self.vms {
                 runtime::pause(v, true)?;
@@ -563,7 +563,17 @@ impl Pod {
                 vm.live.oom = false;
                 original.balloon_mib = vm.machine.balloon_mib;
             }
-            if uplink || balloon {
+            let memory = original.memory_mib != vm.machine.memory_mib;
+            if memory {
+                ensure!(
+                    vm.machine.backend == Backend::Firecracker
+                        || (self.state == "stopped" && vm.saved() != Checkpoint::Full),
+                    "Cloud Hypervisor memory changes require a stopped VM without a full checkpoint"
+                );
+                original.memory_mib = vm.machine.memory_mib;
+            }
+            let resize = memory && self.state == "running";
+            if uplink || balloon || resize {
                 ensure!(vm.live.running, "VM is restarting");
                 original.uplink = vm.machine.uplink;
             }
@@ -579,13 +589,12 @@ impl Pod {
                 if downgrade {
                     next.vms[i].downgrade()?;
                 }
-                if balloon {
+                if balloon && let Some(w) = &self.vms[i].live.watch {
                     // A change acknowledges pressure under the old target.
-                    if let Some(w) = &self.vms[i].live.watch {
-                        w.oom_reported();
-                    }
-                    runtime::memory::set_balloon(&mut next.vms[i])?;
-                    runtime::memory::read_balloon(&mut next.vms[i]);
+                    w.oom_reported();
+                }
+                if resize || balloon {
+                    runtime::memory::update(&mut next.vms[i], &self.vms[i].machine)?;
                 }
                 if uplink {
                     self.update_uplink(&mut next, i)
@@ -595,9 +604,14 @@ impl Pod {
             })();
             if result.is_ok() {
                 *self = next;
-            } else if balloon && self.vms[i].live.running {
-                runtime::memory::set_balloon(&mut self.vms[i])
-                    .context("restoring previous balloon target")?;
+            } else if (resize || balloon) && self.vms[i].live.running {
+                let old = &mut self.vms[i];
+                let previous = (old.live.plugged_mib, old.live.balloon_mib);
+                runtime::memory::update(old, &next.vms[i].machine)
+                    .context("restoring previous memory and balloon targets")?;
+                if previous != (old.live.plugged_mib, old.live.balloon_mib) {
+                    save(self, Some(i))?;
+                }
             }
             if downgrade {
                 self.prune_checkpoints();
@@ -714,6 +728,15 @@ impl Pod {
                 send_serial(data)?;
                 return Ok(Value::Null);
             }
+            Sync { vm } => {
+                let v = self.vm(&vm)?;
+                ensure!(
+                    v.live.running && !v.mode().firmware(),
+                    "sync requires a running managed guest"
+                );
+                runtime::guest(v, Guest::Sync)?;
+                return Ok(json!({}));
+            }
             Metrics { vm } => {
                 let v = self.vm(&vm)?;
                 let mut m = if v.live.running {
@@ -782,6 +805,7 @@ impl Pod {
                     }
                 }
                 network::wire(&self.vms, &self.spec.links)?;
+                save(self, None)?;
             }
             "stopping" if self.graceful => {
                 for v in &mut self.vms {
@@ -917,7 +941,8 @@ impl Pod {
                 let oom = w.oom_reported() && !v.live.oom;
                 let v = &mut self.vms[i];
                 v.live.oom |= oom;
-                if runtime::memory::poll_balloon(v) || oom {
+                let memory_changed = runtime::memory::poll(v);
+                if runtime::memory::poll_balloon(v) || memory_changed || oom {
                     save(self, Some(i))?;
                 }
             }

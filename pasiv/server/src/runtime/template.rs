@@ -52,6 +52,7 @@ fn fingerprint(v: &Vm, kvm: Option<&str>) -> Result<String> {
         v.live.cpus,
         v.live.memory,
         memory::boot_mib(v),
+        memory::target_mib(v),
         v.machine.interfaces,
         v.dir().join("disk").metadata()?.len(),
     );
@@ -156,8 +157,8 @@ fn generate(v: &mut Vm, kvm: Option<&str>, dir: &Path) -> Result<()> {
             "guest did not reach pre-disk checkpoint"
         );
     }
-    memory::expand(v)?;
-    while memory::actual_mib(v)? < v.live.memory {
+    memory::request(v)?;
+    while memory::actual_mib(v)? < memory::target_mib(v) {
         ensure!(
             Instant::now() < deadline && !watch.wait_exit(Duration::from_millis(100))?,
             "guest did not finish memory hotplug"

@@ -38,8 +38,11 @@ Each VM selects none, disk or full checkpoint capture. Restore resumes full chec
 A VM with full capture may opt in to pod-wide guest requests through the
 live `guest_checkpoint` boolean (default false). See the
 [raw memory protocol](docs/pmem-probe.md#pasiv-guest-checkpoint-abi).
-Guest requests omit guest sync and memory compaction and acknowledge
-capture before checkpoint publication. The device remains attached when
+API and guest checkpoints capture the current plugged RAM without syncing
+filesystems or resizing memory. To flush a running managed Linux guest,
+send `{"op":"sync","vm":"…"}` before capture. It returns `{}` on success.
+Live copies still sync managed guests. Guest requests acknowledge capture
+before checkpoint publication. The device remains attached when
 permission is off so the host can enable or revoke it while running.
 
 On x86-64, set `"nested": true` in the VM spec to expose hardware virtualization.
@@ -72,6 +75,20 @@ space for a full guest RAM image during generation. Firecracker plugs RAM
 before capture. Cloud Hypervisor uses fixed RAM for copy-on-write restore.
 Both enable balloon free-page reporting and deflation on OOM.
 
+Set `spec.memory_mib` to the desired plugged RAM in MiB. Zero (the default)
+uses host capacity. Explicit targets range from 256 MiB to host capacity.
+Firecracker accepts multiples of 2 MiB and keeps at least 512 MiB plugged
+during a tools initrd boot. Cloud Hypervisor uses fixed RAM, so change it
+only while stopped without a full checkpoint and provide at least 512 MiB
+for a tools boot. The boot template hash includes the initial RAM target.
+
+Firecracker applies the target at boot, restore, supervisor recovery and live
+update. Before shrinking, the guest tries to offline movable memory blocks.
+The supervisor waits up to 30 seconds for resizing, returning after two
+seconds without progress. Pinned pages can prevent complete unplug.
+Watch `status.memory_mib` for actual plugged RAM before subtracting balloon
+usage. It is null while stopped. Keep the balloon target below desired RAM.
+
 Controllers set `spec.balloon_mib` to the amount of RAM to reclaim in MiB.
 Zero (the default) releases the balloon. The target applies at boot, after
 restore and on live changes. Watch `status.balloon_mib` for the actual
@@ -98,7 +115,7 @@ even in an image without kmod. In the tools initrd, use `modprobe dummy`.
 
 **Guest agent and metrics**: Pasiv has a guest agent to support exec functionality (also with tty) inside initrd, container and systemd guests.
 
-**No fixed allocations**: Guests see the full host RAM, disk and CPU capacity. Pasiv enforces no quotas for now. Keep it easy to add resource limits via systemd slices later.
+**No fixed allocations**: By default guests see the full host RAM, disk and CPU capacity. Pasiv enforces no quotas for now. Keep it easy to add resource limits via systemd slices later.
 
 **Firewalling/uplink networking**: Use one IPv4 and one IPv6 prefix with a fixed gateway address per family. Route traffic between pods through the host without direct L2 connectivity.
 
@@ -125,7 +142,7 @@ even in an image without kmod. In the tools initrd, use `modprobe dummy`.
 - **Envelope**: Unix socket `/run/pasiv.sock`, definite-length CBOR sequence items with no length prefix. Requests carry `{"version": 1, "namespace": "<name>", "op": "<op>", ...}`. The namespace can be omitted or empty for `list_namespaces`. Errors return `{"error": "<message>"}`.
 - **Broker ops**: `list_namespaces` (optional `prefix`), `get` (`kind`: `namespace` | `pod` | `vm` | `metadata`, `id`, optional `watch`), `get_by_name` (`extension`, `name`, optional `watch`), `create` (`kind`: `vm` | `metadata`, `spec`), `update` (`kind`: `pod` | `vm` | `metadata`, `id`, `generation`, `spec`), `delete` (`kind`: `pod` | `vm` | `metadata`, `id`), `metrics` (namespace summary), `exec` (`vm`, `args`, `main`, optional `tty`), `attach` (`vm`).
 - `list_namespaces` returns a sorted array of distinct namespace names containing pods or metadata. A literal owner prefix such as `alice` selects names beginning with `alice::` followed by a nonblank suffix. The response retains the full names.
-- **Supervisor ops**: `metrics` (`vm`), `serial` (`vm`), `export` (`vm`), `start` (`pod`, optional `initrd`, `exec`), `restore` (`pod`), `stop` (`pod`), `kill` (`pod` or `vm`), `hash` (`pod`), `replace` (`pod`, `from`, `if_hash`), `copy` (`pod`, optional `to_namespace`), `checkpoint` (`pod`), `discard` (`pod`).
+- **Supervisor ops**: `sync` (`vm`), `metrics` (`vm`), `serial` (`vm`), `export` (`vm`), `start` (`pod`, optional `initrd`, `exec`), `restore` (`pod`), `stop` (`pod`), `kill` (`pod` or `vm`), `hash` (`pod`), `replace` (`pod`, `from`, `if_hash`), `copy` (`pod`, optional `to_namespace`), `checkpoint` (`pod`), `discard` (`pod`).
 - **Binary streams**: `Frame::Data`, `Frame::Error`, `serial` (`{"data": <bytes>}`) and `export` data chunks encode payloads as CBOR major type 2 byte strings (`serde_bytes`). Mid-stream `export` errors close the socket without appending a trailing error map; EOF before `{"type": "done"}` signals an incomplete export.
 - **Watches**: `get` and `get_by_name` with `watch: true` emit the initial object followed by live events. Deletions end the stream; deleting a VM or its pod emits `{"pod": ..., "vm": ..., "deleted": true}` to VM watchers.
 - **Kill & ownership**: `kill` with `{"pod": id}` shuts down the pod without restarting. `kill` with `{"vm": id}` restarts that VM (including the main VM). Moving a standalone VM into another pod preserves `Owner::Vm` metadata (re-parented to the destination pod) and deletes `Owner::Pod` metadata from the retired source pod.
