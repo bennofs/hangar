@@ -164,7 +164,7 @@ fn generate(v: &mut Vm, kvm: Option<&str>, dir: &Path) -> Result<()> {
             "guest did not reach pre-disk checkpoint"
         );
     }
-    // Capture only boot RAM. After restore, memory::apply grows each clone
+    // Capture only boot RAM. After restore, memory::boot grows each clone
     // to its own target without needing to unplug pinned guest pages.
     pause(v, true)?;
     save_memory(v)?;

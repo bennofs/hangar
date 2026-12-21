@@ -2,6 +2,7 @@
 //! The host firewall is installed before the uplink is brought up.
 use super::*;
 pub mod advertisements;
+use std::fmt::Write as _;
 use std::process::Stdio;
 fn ip(args: &[&str]) -> Result<()> {
     // These arguments are broker-generated interface names, addresses and
@@ -302,7 +303,6 @@ fn setup(ns: &str) -> Result<()> {
 
 pub fn tap(v: &Vm) -> Result<()> {
     let ns = v.iface();
-    let local = |args: &[&str]| ip(&[&["-n", &ns][..], args].concat());
     ip(&[
         "netns",
         "exec",
@@ -311,25 +311,25 @@ pub fn tap(v: &Vm) -> Result<()> {
         "-qw",
         "net.ipv6.conf.default.disable_ipv6=1",
     ])?;
+    // Enter the namespace once. Batch mode stops at the first error,
+    // leaving the usual namespace teardown to remove partial devices.
+    let mut batch = String::new();
     for i in 0..v.machine.interfaces {
-        let tap = format!("tap{i}");
-        local(&[
-            "tuntap",
-            "add",
-            "dev",
-            &tap,
-            "mode",
-            "tap",
-            "user",
-            &v.live.uid.to_string(),
-        ])?;
-        let br = format!("br{i}");
-        local(&["link", "add", &br, "type", "bridge", "mcast_snooping", "0"])?;
-        local(&["link", "set", &br, "up"])?;
+        writeln!(batch, "tuntap add dev tap{i} mode tap user {}", v.live.uid)?;
+        writeln!(batch, "link add br{i} up type bridge mcast_snooping 0")?;
         if i != 0 || v.lease.is_none() {
-            local(&["link", "set", &tap, "master", &br, "up"])?;
+            writeln!(batch, "link set tap{i} master br{i} up")?;
         }
     }
+    let mut child = Command::new("ip")
+        .args(["-n", &ns, "-batch", "-"])
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("starting ip batch")?;
+    let write = child.stdin.take().unwrap().write_all(batch.as_bytes());
+    check_output("ip", &child.wait_with_output()?).context("setting up VM taps")?;
+    write.context("writing VM tap configuration")?;
     if let Some(lease) = v.lease {
         configure_tap(v, lease)?;
     }

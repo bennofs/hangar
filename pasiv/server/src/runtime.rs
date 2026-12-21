@@ -738,7 +738,7 @@ pub fn boot(v: &mut Vm, start: &Start) -> Result<()> {
     fault_point!("guest.sent");
     // Firecracker accepts resize requests only after driver activation.
     v.live.oom = false;
-    memory::apply(v)?;
+    memory::boot(v, start)?;
     if v.machine.balloon_mib != 0 || matches!(start, Start::Restore(_)) {
         memory::set_balloon(v)?;
     }

@@ -64,6 +64,26 @@ fn request(v: &Vm) -> Result<()> {
     Ok(())
 }
 
+pub fn boot(v: &mut Vm, start: &Start) -> Result<()> {
+    // A fresh Linux workload starts with boot RAM. Firecracker handles growth
+    // asynchronously and the supervisor polls until the target is reached.
+    // Restores may need to unplug memory, and inflation must follow growth.
+    if matches!(start, Start::Cold)
+        && matches!(
+            v.mode(),
+            BootMode::Linux | BootMode::Container | BootMode::Exec
+        )
+        && v.machine.backend == Backend::Firecracker
+        && v.machine.balloon_mib == 0
+    {
+        request(v)?;
+        v.live.plugged_mib = Some(actual_mib(v)?);
+        v.live.memory_poll = None;
+        return Ok(());
+    }
+    apply(v)
+}
+
 pub fn apply(v: &mut Vm) -> Result<()> {
     let target = target_mib(v);
     let mut actual = actual_mib(v)?;
@@ -112,7 +132,9 @@ pub fn update(v: &mut Vm, from: &Machine) -> Result<()> {
     if balloon < from.balloon_mib {
         set_balloon(v)?;
     }
-    if v.machine.memory_mib != from.memory_mib {
+    if v.machine.memory_mib != from.memory_mib
+        || (balloon > from.balloon_mib && v.live.plugged_mib != Some(target_mib(v)))
+    {
         apply(v)?;
     }
     if balloon > from.balloon_mib {
@@ -212,6 +234,51 @@ pub fn poll_balloon(v: &mut Vm) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cold_boot_publishes_partial_memory_until_hotplug_finishes() -> Result<()> {
+        let mut v = Vm::new("test", Machine::default())?;
+        let dir = env::temp_dir().join(&v.id);
+        v.live.storage = Some(dir.to_string_lossy().into_owned());
+        v.live.memory = 2048;
+        v.live.plugged_mib = Some(2048); // Stale status from a prior boot.
+        fs::create_dir_all(dir.join("jail/io"))?;
+        let listener = UnixListener::bind(dir.join("jail/io/api"))?;
+        let server = thread::spawn(move || {
+            for (method, body) in [
+                ("PATCH", ""),
+                ("GET", r#"{"plugged_size_mib":128}"#),
+                ("GET", r#"{"plugged_size_mib":1792}"#),
+            ] {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(&socket);
+                let mut request = String::new();
+                while !request.ends_with("\r\n\r\n") {
+                    assert!(reader.read_line(&mut request).unwrap() > 0);
+                }
+                assert!(request.starts_with(&format!("{method} /hotplug/memory ")));
+                if method == "PATCH" {
+                    let expected = br#"{"requested_size_mib":1792}"#;
+                    let mut data = vec![0; expected.len()];
+                    reader.read_exact(&mut data).unwrap();
+                    assert_eq!(data, expected);
+                }
+                write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+        boot(&mut v, &Start::Cold)?;
+        assert_eq!(v.live.plugged_mib, Some(384));
+        assert!(poll(&mut v));
+        assert_eq!(v.live.plugged_mib, Some(2048));
+        server.join().unwrap();
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
 
     #[test]
     fn balloon_limits() {

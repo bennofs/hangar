@@ -71,7 +71,7 @@ in pkgs.runCommand "pasiv-guest" {
   modules=lib/modules/$release
   mkdir -p "$modules"
   set -o pipefail
-  # Only the block driver, late-load test driver and nested KVM are deferred.
+  # Load the block driver separately with automatic probing disabled.
   echo af_packet virtio_pci virtio_mmio virtio_net virtio_balloon \
       virtio_mem cbc virtio_pmem nd_pmem virtio_rng vmw_vsock_virtio_transport ext4 xfs crc32c btrfs overlay tun veth \
       bridge wireguard nf_tables ${pkgs.lib.optionalString (!arm) "vmgenid"} > boot-modules

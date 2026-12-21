@@ -64,10 +64,10 @@ inner VM because the backends may not preserve nested CPU state.
 **Shared Linux boot** — Linux, container, exec, systemd and tools boots start from
 a host-local, read-only memory checkpoint. The first boot builds it in the
 usual VMM sandbox with a blank disk and no uplink. The guest preloads common
-drivers, including filesystems and networking, and waits on vsock before
-loading virtio-blk. The broker supplies fresh randomness, wall time and the
-init settings on each template restore. Only then does Linux discover the current
-disk. UEFI, Windows and explicit full checkpoint restores bypass this path.
+drivers, including virtio-blk with automatic probing disabled, then waits
+on vsock before binding the disk. The broker supplies fresh randomness, wall
+time and init settings on each template restore. Only then does Linux discover
+the current disk. UEFI, Windows and explicit full checkpoint restores bypass this path.
 
 Each backend has one slot under `/var/lib/pasiv/templates` per nested KVM
 setting, initrd (tools or installed Linux), and interface count. Cloud
@@ -90,8 +90,11 @@ only while stopped without a full checkpoint and provide at least 512 MiB
 for a tools boot.
 
 Firecracker applies the target at boot, restore, supervisor recovery and live
-update. Before shrinking, the guest tries to offline movable memory blocks.
-The supervisor waits up to 30 seconds for resizing, returning after two
+update. Fresh Linux, container and exec workloads with no balloon target can
+start using boot RAM while the guest adds memory. A running VM may therefore
+have less RAM than requested. Other boots, full restores, recovery and live
+resizes wait for memory. Before shrinking, the guest tries to offline movable
+memory blocks. The supervisor waits up to 30 seconds, returning after two
 seconds without progress. Pinned pages can prevent complete unplug.
 Watch `status.memory_mib` for actual plugged RAM before subtracting balloon
 usage. It is null while stopped. Keep the balloon target below desired RAM.

@@ -47,7 +47,7 @@ fn init() -> Result<(bool, bool)> {
         mount(s, p, s, MountFlags::empty())?
     }
     let cmdline = fs::read_to_string("/proc/cmdline")?;
-    modules::preload(&cmdline)?;
+    let disk = modules::preload(&cmdline)?;
     ensure!(
         !std::path::Path::new("/sys/block/vda").try_exists()?,
         "disk discovered before boot checkpoint"
@@ -62,7 +62,7 @@ fn init() -> Result<(bool, bool)> {
         rustix::time::ClockId::Realtime,
         identity.realtime.try_into()?,
     )?;
-    modules::resume(&identity.seed)?;
+    modules::resume(&identity.seed, &disk)?;
     if identity.init.is_none() {
         send(&mut socket, &None::<String>)?;
     }

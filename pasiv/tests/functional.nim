@@ -202,6 +202,8 @@ example "Reuse the pre-disk checkpoint and keep late module loading available":
     exec(id, """
       set -e
       test -d /sys/class/net/eth9
+      test "$(cat /sys/bus/virtio/drivers_autoprobe)" = 1
+      test -e /sys/module/lifecycle/parameters/fork_seed
       for driver in ext4 virtio_blk virtio_net virtio_balloon virtio_mem xfs btrfs overlay wireguard; do
         test -d /sys/module/$driver
       done
@@ -227,6 +229,7 @@ example "Reuse the pre-disk checkpoint and keep late module loading available":
       grep -qw btrfs /proc/filesystems
       echo updated >/marker
     """)
+    eventually status(id)["memory_mib"] == %hostMiB()
     let boot = exec(id, "cat /proc/sys/kernel/random/boot_id")
     let fixed = if backend == "firecracker": "" else: "-" & $hostMiB() & "mib"
     let slot = store / "templates" / (backend & "-plain-linux-10nic" & fixed)

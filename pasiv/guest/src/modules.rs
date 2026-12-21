@@ -3,7 +3,7 @@
 use anyhow::{Result, ensure};
 use rustix::{mount, system};
 use std::{
-    ffi::CString,
+    ffi::{OsStr, OsString},
     fs::{self, File},
     os::{fd::AsRawFd, unix::fs::FileExt},
     process::Command,
@@ -15,7 +15,7 @@ fn load(name: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn preload(cmdline: &str) -> Result<()> {
+pub fn preload(cmdline: &str) -> Result<OsString> {
     for name in fs::read_to_string("/boot-modules")?.split_whitespace() {
         load(name)?;
     }
@@ -26,18 +26,32 @@ pub fn preload(cmdline: &str) -> Result<()> {
             _ => (),
         }
     }
-    Ok(())
+    system::init_module(&fs::read("/lifecycle.ko")?, c"")?;
+    fs::remove_file("/lifecycle.ko")?;
+
+    // Register the driver only. Binding it here would cache the template
+    // disk's contents and geometry in every clone.
+    fs::write("/sys/bus/virtio/drivers_autoprobe", "0")?;
+    load("virtio_blk")?;
+    fs::write("/sys/bus/virtio/drivers_autoprobe", "1")?;
+    // The boot disk is the only virtio block device at checkpoint time.
+    for entry in fs::read_dir("/sys/bus/virtio/devices")? {
+        let entry = entry?;
+        if fs::read_to_string(entry.path().join("device"))?.trim() == "0x0002" {
+            return Ok(entry.file_name());
+        }
+    }
+    anyhow::bail!("missing virtio boot disk")
 }
 
-pub fn resume(seed: &str) -> Result<()> {
+pub fn resume(seed: &str, disk: &OsStr) -> Result<()> {
     ensure!(
         seed.len() == 64 && seed.bytes().all(|b| b.is_ascii_hexdigit()),
         "invalid boot seed"
     );
-    let args = CString::new(format!("fork_seed={seed}"))?;
-    system::init_module(&fs::read("/lifecycle.ko")?, &args)?;
-    fs::remove_file("/lifecycle.ko")?;
-    load("virtio_blk")
+    fs::write("/sys/module/lifecycle/parameters/fork_seed", seed)?;
+    fs::write("/sys/bus/virtio/drivers_probe", disk.as_encoded_bytes())?;
+    Ok(())
 }
 
 // The signature is a hint only. The filesystem driver validates the volume.
