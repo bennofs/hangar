@@ -600,18 +600,16 @@ fn nix_active() -> bool {
     std::path::Path::new("/run/pasiv-nix-active").exists()
 }
 
-fn nix_shutdown() -> Result<()> {
+fn nix_boot(action: &str) -> Result<()> {
     // Keep the orphan reaper from collecting our helper before wait().
     let mut direct = DIRECT_CHILDREN.lock().unwrap();
-    let mut child = Command::new("/bin/pasiv-nix-boot")
-        .arg("shutdown")
-        .spawn()?;
+    let mut child = Command::new("/bin/pasiv-nix-boot").arg(action).spawn()?;
     let pid = child.id() as i32;
     direct.insert(pid);
     drop(direct);
     let result = child.wait();
     DIRECT_CHILDREN.lock().unwrap().remove(&pid);
-    ensure!(result?.success(), "Nix shutdown failed");
+    ensure!(result?.success(), "Nix {action} failed");
     Ok(())
 }
 
@@ -717,7 +715,7 @@ fn boot() -> Result<()> {
             thread::spawn(move || {
                 for signal in signals.forever() {
                     if nix_active()
-                        && let Err(error) = nix_shutdown()
+                        && let Err(error) = nix_boot("shutdown")
                     {
                         eprintln!("pasiv: {error:#}");
                     }
@@ -741,6 +739,11 @@ fn boot() -> Result<()> {
             .spawn()?;
         while !std::path::Path::new("/run/pasiv-start").try_exists()? {
             thread::sleep(Duration::from_millis(10));
+        }
+        // The guest agent has brought up networking. Restore the shared
+        // store before launching stage 2 or any installed workload.
+        if std::path::Path::new("/etc/pasiv-nix-client").try_exists()? {
+            nix_boot("restore")?;
         }
         if systemd {
             return start_systemd();

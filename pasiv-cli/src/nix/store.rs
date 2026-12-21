@@ -68,8 +68,37 @@ fn serve(api: &Api, vm: &Value, start: bool) -> Result<Value> {
     }
 }
 
-fn template(c: &Catalog) -> Result<Value> {
-    if let Some(vm) = c.lookup(TEMPLATE)? {
+// Use only a newly allocated root volume as scratch space. After the build,
+// clones need just the boot script, bootstrap files and a one-use template marker.
+const BOOTSTRAP: &str = r#"set -eu
+mkfs.ext4 -q -m 0 -E nodiscard,assume_storage_prezeroed=1,lazy_journal_init=1 /dev/vda >&2
+mount -t ext4 /dev/vda /mnt
+mkdir /mnt/bin /mnt/etc /mnt/nix /mnt/tmp
+chmod 1777 /mnt/tmp
+mount -o bind /mnt/nix /nix
+mount -o bind /mnt/tmp /tmp
+mkdir /tmp/pasiv-nix
+tar -xf - -C /tmp/pasiv-nix
+test -s /tmp/pasiv-nix/nix-boot.sh
+cp /tmp/pasiv-nix/nix-boot.sh /mnt/bin/pasiv-nix-boot
+chmod 755 /mnt/bin/pasiv-nix-boot
+out=$(nix build --no-update-lock-file --no-link --print-out-paths --cores 2 path:/tmp/pasiv-nix#bootstrap)
+for file in pasiv-nix-bootstrap.erofs pasiv-nix-registration pasiv-nix-path; do
+    test -s "$out/$file"
+    cp "$out/$file" /mnt/etc/
+done
+umount /tmp
+umount /nix
+rm -rf /mnt/tmp /mnt/nix
+touch /mnt/etc/pasiv-nix-template
+sync
+fstrim /mnt >&2 || true
+umount /mnt
+"#;
+
+fn template(c: &Catalog, options: &StoreOptions) -> Result<Value> {
+    let previous = c.lookup(TEMPLATE)?;
+    if let Some(vm) = previous {
         ensure!(
             c.record(vm)["nix"] == "builder"
                 && vm["status"]["state"] == "stopped"
@@ -78,18 +107,82 @@ fn template(c: &Catalog) -> Result<Value> {
                 && vm["spec"]["disk"]["volume"] == "root",
             "Cannot use {TEMPLATE} as the Nix builder template"
         );
-        return Ok(vm.clone());
+        if c.record(vm)["bootstrap"] == 2 {
+            ensure!(vm["spec"]["frozen"] == true, "{TEMPLATE} must be frozen");
+            return Ok(vm.clone());
+        }
+        // A failed legacy initialization may have published a blank builder
+        // or a seed without a boot script.
+        // Rebind its name only after the new template is ready. Never format it.
+        ensure!(
+            c.record(vm)["bootstrap"].is_null() || c.record(vm)["bootstrap"] == 1,
+            "Incompatible Nix builder template. Use a fresh namespace"
+        );
     }
-    let vm = c.api.create(&json!({
+    ensure!(
+        c.lookup(STORE)?.is_none(),
+        "Existing {STORE} requires its original seeded builder template. Use a fresh namespace"
+    );
+    let path = options.bootstrap_src.as_deref()
+        .or(option_env!("PASIV_NIX_BOOTSTRAP_SRC").map(Path::new))
+        .context("Use the packaged CLI or set PASIV_NIX_BOOTSTRAP_SRC to a trusted pasiv-nix source archive")?;
+    let source = File::open(path).with_context(|| format!("Cannot read {}", path.display()))?;
+    let api = c.api;
+    let vm = api.create(&json!({
         "mode":"linux", "init_args":["container"], "uplink":"outbound",
         "volumes":{"root":{}}, "disk":{"volume":"root"}
     }))?;
-    c.bind_name(&vm, TEMPLATE, json!({"nix":"builder"}))
-        .inspect_err(|_| import::discard_vm(c.api, &vm))?;
-    Ok(vm)
+    let build = (|| -> Result<Value> {
+        eprintln!("pasiv: Building the Nix bootstrap image in {TEMPLATE}");
+        api.start(&vm, true, false)?;
+        Builder { api, vm: &vm }
+            .exec(&["sh", "-c", BOOTSTRAP], source)
+            .context("Could not build the Nix bootstrap image in the tools VM")?;
+        let stopped = api.mutate("stop", &vm, json!({}))?;
+        let frozen = c.freeze_vm(&stopped)?;
+        c.bind_name(&frozen, TEMPLATE, json!({"nix":"builder","bootstrap":2}))?;
+        if let Some(old) = previous {
+            eprintln!(
+                "pasiv: Retained the previous {TEMPLATE} as VM {}",
+                old["vm"]
+            );
+        }
+        Ok(frozen)
+    })();
+    build.inspect_err(|_| import::discard_vm(api, &vm))
 }
 
-pub(super) fn ensure_running(c: &Catalog, options: &StoreOptions) -> Result<Value> {
+pub(super) struct Managed {
+    pub vm: Value,
+    template: Value,
+}
+
+fn provision(api: &Api, template: &Value, coordinator: bool) -> Result<Value> {
+    let vm = api.mutate("copy", template, json!({}))?;
+    let mut spec = vm["spec"].clone();
+    spec["interfaces"] = json!(2);
+    spec["pmems"] = json!(1);
+    if coordinator {
+        spec["volumes"]["store"] = json!({"size_bytes":STORE_BYTES});
+        spec["pmem_links"]["0"] = json!({"volume":"store"});
+    }
+    api.mutate("update", &vm, json!({"spec":spec}))
+        .inspect_err(|_| import::discard_vm(api, &vm))
+}
+
+pub(super) fn client(
+    c: &Catalog,
+    managed: Option<&Managed>,
+    options: &StoreOptions,
+) -> Result<Value> {
+    // The catalog predates any template created by this invocation.
+    match managed {
+        Some(store) => provision(c.api, &store.template, false),
+        None => provision(c.api, &template(c, options)?, false),
+    }
+}
+
+pub(super) fn ensure_running(c: &Catalog, options: &StoreOptions) -> Result<Managed> {
     let api = c.api;
     if let Some(vm) = c.lookup(STORE)? {
         let data = c.record(vm);
@@ -103,16 +196,20 @@ pub(super) fn ensure_running(c: &Catalog, options: &StoreOptions) -> Result<Valu
                 && vm["spec"]["volumes"]["store"]["size_bytes"] == STORE_BYTES,
             "Cannot use {STORE} as the Nix coordinator. Legacy shared stores require fresh Nix infrastructure"
         );
-        let builder = c.find(TEMPLATE)?;
+        let builder = template(c, options)?;
         ensure!(
-            c.record(builder)["nix"] == "builder" && data["template"] == builder["vm"],
+            data["template"] == builder["vm"],
             "Nix builder template changed"
         );
-        return match vm["status"]["state"].as_str() {
+        let vm = match vm["status"]["state"].as_str() {
             Some("running") if vm["status"]["boot"] == "initrd" => serve(api, vm, false),
-            Some("stopped") => serve(api, &api.start(vm, true, false)?, true),
+            Some("stopped") => serve(api, &start_tools(api, vm)?, true),
             _ => bail!("Stop {STORE} before using it as a coordinator"),
-        };
+        }?;
+        return Ok(Managed {
+            vm,
+            template: builder,
+        });
     }
     let Transport::Weirwall(client) = api.transport.as_ref() else {
         bail!(
@@ -143,15 +240,11 @@ pub(super) fn ensure_running(c: &Catalog, options: &StoreOptions) -> Result<Valu
         .or(option_env!("PASIV_NIX_WEIR_WASM").map(Path::new))
         .context("Use the packaged CLI or set --weir-wasm to a trusted pasiv_nix.wasm")?;
     let wasm = fs::read(path).with_context(|| format!("Cannot read {}", path.display()))?;
-    let builder = template(c)?;
-    let vm = api.create(&json!({
-        "mode":"linux", "init_args":["container"], "uplink":"outbound", "interfaces":2,
-        "volumes":{"root":{}, "store":{"size_bytes":STORE_BYTES}}, "disk":{"volume":"root"},
-        "pmems":1, "pmem_links":{"0":{"volume":"store"}}
-    }))?;
+    let builder = template(c, options)?;
+    let vm = provision(api, &builder, true)?;
     let mut grant = None;
     let result = (|| -> Result<Value> {
-        let vm = api.start(&vm, true, false)?;
+        let vm = start_tools(api, &vm)?;
         let token = client.delegate(
             &wasm,
             json!({
@@ -175,5 +268,8 @@ pub(super) fn ensure_running(c: &Catalog, options: &StoreOptions) -> Result<Valu
         }
         import::discard_vm(api, &vm);
     }
-    result
+    result.map(|vm| Managed {
+        vm,
+        template: builder,
+    })
 }

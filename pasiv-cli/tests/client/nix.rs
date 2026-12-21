@@ -1,7 +1,7 @@
 use super::*;
 use serde_cbor::Value as Cbor;
 
-const BOOT: &str = "/bin/pasiv-nix-boot";
+const BOOT: &str = "/mnt/bin/pasiv-nix-boot";
 
 fn call(l: &TcpListener, op: &str, vm: &str, result: &Value) -> Value {
     let s = accept(l);
@@ -18,9 +18,13 @@ fn exec(l: &TcpListener, id: &str, args: Value, output: &str, status: i32) -> Ve
         request(&s),
         json!({"op":"exec","vm":id,"version":1,"args":args,"main":false})
     );
+    receive_exec(&s, output, status)
+}
+
+fn receive_exec(s: &std::net::TcpStream, output: &str, status: i32) -> Vec<u8> {
     let mut input = vec![];
     loop {
-        match recv_frame(&s) {
+        match recv_frame(s) {
             Cbor::Text(eof) if eof == "Eof" => break,
             Cbor::Map(mut data) => {
                 let Some(Cbor::Bytes(chunk)) = data.remove(&Cbor::Text("Data".into())) else {
@@ -32,9 +36,9 @@ fn exec(l: &TcpListener, id: &str, args: Value, output: &str, status: i32) -> Ve
         }
     }
     if !output.is_empty() {
-        frame_data(&s, output);
+        frame_data(s, output);
     }
-    reply(&s, json!({"Exit":status}));
+    reply(s, json!({"Exit":status}));
     input
 }
 
@@ -51,9 +55,70 @@ fn bind(l: &TcpListener, id: &str, name: &str, data: Value) {
     }
 }
 
-fn provision_packages(l: &TcpListener, store: Option<Value>, wrong_owner: bool) {
+fn template_vm() -> Value {
+    json!({"vm":"builder-id","generation":2,"spec":{"mode":"linux","init_args":["container"],
+        "uplink":"outbound","frozen":true,"volumes":{"root":{}},"disk":{"volume":"root"}},
+        "status":{"state":"stopped"}})
+}
+
+fn seed_template(l: &TcpListener) {
     let s = accept(l);
-    let spec = request(&s)["spec"].clone();
+    let req = request(&s);
+    assert_eq!(req["op"], "create");
+    let mut vm = template_vm();
+    vm["spec"].as_object_mut().unwrap().remove("frozen");
+    vm["generation"] = json!(1);
+    assert_eq!(req["spec"], vm["spec"]);
+    reply(&s, vm.clone());
+    assert_eq!(call(l, "start", "builder-id", &vm)["initrd"], true);
+    let s = accept(l);
+    let req = request(&s);
+    assert_eq!(req["op"], "exec");
+    assert_eq!(req["vm"], "builder-id");
+    let script = req["args"][2].as_str().unwrap();
+    assert!(script.contains("nix build") && script.contains("#bootstrap"));
+    assert!(script.contains("cp /tmp/pasiv-nix/nix-boot.sh /mnt/bin/pasiv-nix-boot"));
+    assert!(script.contains("chmod 755 /mnt/bin/pasiv-nix-boot"));
+    assert!(script.contains("touch /mnt/etc/pasiv-nix-template"));
+    assert_eq!(receive_exec(&s, "", 0), b"pinned-source");
+    call(l, "stop", "builder-id", &vm);
+    let frozen = template_vm();
+    assert_eq!(
+        call(l, "update", "builder-id", &frozen)["spec"],
+        frozen["spec"]
+    );
+    bind(
+        l,
+        "builder-id",
+        "_nix_builder",
+        json!({"nix":"builder","bootstrap":2}),
+    );
+}
+
+fn mount_disk(l: &TcpListener, id: &str) {
+    exec(
+        l,
+        id,
+        json!(["mount", "-t", "ext4", "/dev/vda", "/mnt"]),
+        "",
+        0,
+    );
+}
+
+fn copy_template(l: &TcpListener, id: &str) {
+    let mut vm = template_vm();
+    vm["vm"] = json!(id);
+    vm["spec"]["frozen"] = json!(false);
+    vm["generation"] = json!(0);
+    call(l, "copy", "builder-id", &vm);
+}
+
+fn provision_packages(l: &TcpListener, store: Option<Value>, wrong_owner: bool) {
+    copy_template(l, "new");
+    let s = accept(l);
+    let req = request(&s);
+    assert_eq!(req["op"], "update");
+    let spec = req["spec"].clone();
     assert_eq!(spec["pmems"], 1);
     assert_eq!(spec["uplink"], "outbound");
     let mut vm = json!({"vm":"new","generation":1,"spec":spec});
@@ -110,6 +175,7 @@ fn provision_packages(l: &TcpListener, store: Option<Value>, wrong_owner: bool) 
         json!([BOOT, "enroll", "server:9601", "new"])
     };
     assert_eq!(call(l, "start", "new", &vm)["initrd"], true);
+    mount_disk(l, "new");
     if wrong_owner {
         exec(l, "new", enroll, "other-store\n", 0);
         let mut store = store.unwrap();
@@ -156,6 +222,7 @@ fn provision_packages(l: &TcpListener, store: Option<Value>, wrong_owner: bool) 
         )
         .is_empty()
     );
+    exec(l, "new", json!([BOOT, "shutdown"]), "", 0);
     call(l, "stop", "new", &vm);
     vm["spec"]["tty"] = json!(true);
     assert_eq!(call(l, "update", "new", &vm)["spec"], vm["spec"]);
@@ -177,7 +244,15 @@ fn explicit_coordinator_and_fresh_vm_only() {
             "git",
         ],
         |l| {
-            state(l);
+            call(
+                l,
+                "get",
+                "",
+                &json!({"vms":[template_vm()], "metadata":[
+                    {"extension":"pasiv/cli/v1","name":"name/_nix_builder","spec":{"owner":{"vm":"builder-id"}}},
+                    {"extension":"pasiv/cli/v1","spec":{"owner":{"vm":"builder-id"},"data":{"nix":"builder","bootstrap":2}}}
+                ]}),
+            );
             provision_packages(l, None, false);
         },
     );
@@ -195,96 +270,111 @@ fn explicit_coordinator_and_fresh_vm_only() {
 fn automatic_store_delegates_only_to_the_scoped_weir_and_revokes_on_failure() {
     let wasm = tempfile::NamedTempFile::new().unwrap();
     std::fs::write(wasm.path(), b"test-weir").unwrap();
-    for (fail, wrong_owner) in [(true, false), (false, true), (false, false)] {
-        let out = run(
-            &[
-                "nix",
-                "packages",
-                "--weir-wasm",
-                wasm.path().to_str().unwrap(),
-                "--guest-weirwall-url",
-                "https://guest.example",
-                "-d",
-                "--packages",
-                "hello",
-                "git",
-            ],
-            |l| {
-                state(l);
-                let s = accept(l);
-                assert_eq!(request(&s)["spec"]["uplink"], "outbound");
-                reply(&s, json!({"vm":"builder-id"}));
-                bind(l, "builder-id", "_nix_builder", json!({"nix":"builder"}));
-                let s = accept(l);
-                let spec = request(&s)["spec"].clone();
-                assert_eq!(spec["volumes"]["store"]["size_bytes"], 1u64 << 40);
-                assert_eq!(spec["pmem_links"]["0"], json!({"volume":"store"}));
-                assert_eq!(spec["uplink"], "outbound");
-                assert_eq!(spec["interfaces"], 2);
-                let vm =
-                    json!({"vm":"store-id","spec":spec,"generation":1,"status":{"boot":"initrd"}});
-                reply(&s, vm.clone());
-                assert_eq!(call(l, "start", "store-id", &vm)["initrd"], true);
-                let (s, headers) = http(l, "POST /weir", None);
-                assert!(headers.contains("application/cbor"));
-                let Cbor::Map(reg) = recv_frame(&s) else {
-                    panic!()
-                };
+    let source = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(source.path(), b"pinned-source").unwrap();
+    for (fail, wrong_owner, size_only) in [
+        (true, false, false),
+        (false, true, false),
+        (false, false, false),
+        (false, false, true),
+    ] {
+        let mut args = vec![
+            "nix",
+            "--bootstrap-src",
+            source.path().to_str().unwrap(),
+            "--weir-wasm",
+            wasm.path().to_str().unwrap(),
+            "--guest-weirwall-url",
+            "https://guest.example",
+        ];
+        if size_only {
+            args.extend(["--store-size", "64GiB"]);
+        } else {
+            args.extend(["packages", "-d", "--packages", "hello", "git"]);
+        }
+        let out = run(&args, |l| {
+            state(l);
+            seed_template(l);
+            copy_template(l, "store-id");
+            let s = accept(l);
+            let spec = request(&s)["spec"].clone();
+            assert_eq!(spec["volumes"]["store"]["size_bytes"], 1u64 << 40);
+            assert_eq!(spec["pmem_links"]["0"], json!({"volume":"store"}));
+            assert_eq!(spec["uplink"], "outbound");
+            assert_eq!(spec["interfaces"], 2);
+            let vm = json!({"vm":"store-id","spec":spec,"generation":1,"status":{"boot":"initrd"}});
+            reply(&s, vm.clone());
+            assert_eq!(call(l, "start", "store-id", &vm)["initrd"], true);
+            mount_disk(l, "store-id");
+            let (s, headers) = http(l, "POST /weir", None);
+            assert!(headers.contains("application/cbor"));
+            let Cbor::Map(reg) = recv_frame(&s) else {
+                panic!()
+            };
+            assert_eq!(
+                reg[&Cbor::Text("wasm".into())],
+                Cbor::Bytes(b"test-weir".to_vec())
+            );
+            for (key, value) in [
+                ("upstreams", json!({"pasiv":"access_test"})),
+                ("memory_size", json!(4194304)),
+                (
+                    "configuration",
+                    json!({"namespace":"alice::test","owner":"store-id","template":"builder-id","result_bytes":17179869184u64,"initrd_builder":true}),
+                ),
+            ] {
                 assert_eq!(
-                    reg[&Cbor::Text("wasm".into())],
-                    Cbor::Bytes(b"test-weir".to_vec())
+                    reg[&Cbor::Text(key.into())],
+                    serde_cbor::value::to_value(value).unwrap()
                 );
-                for (key, value) in [
-                    ("upstreams", json!({"pasiv":"access_test"})),
-                    ("memory_size", json!(4194304)),
-                    (
-                        "configuration",
-                        json!({"namespace":"alice::test","owner":"store-id","template":"builder-id","result_bytes":17179869184u64,"initrd_builder":true}),
-                    ),
-                ] {
-                    assert_eq!(
-                        reg[&Cbor::Text(key.into())],
-                        serde_cbor::value::to_value(value).unwrap()
-                    );
-                }
-                respond_on(s, "200 OK", r#"{"token":"child-secret"}"#);
-                let input = exec(
+            }
+            respond_on(s, "200 OK", r#"{"token":"child-secret"}"#);
+            let input = exec(
+                l,
+                "store-id",
+                json!([BOOT, "coordinator-init", "https://guest.example"]),
+                "",
+                i32::from(fail),
+            );
+            assert_eq!(input, b"child-secret");
+            if fail {
+                respond(
                     l,
-                    "store-id",
-                    json!([BOOT, "coordinator-init", "https://guest.example"]),
+                    "DELETE /weir",
+                    Some("child-secret"),
+                    "204 No Content",
                     "",
-                    i32::from(fail),
                 );
-                assert_eq!(input, b"child-secret");
-                if fail {
-                    respond(
-                        l,
-                        "DELETE /weir",
-                        Some("child-secret"),
-                        "204 No Content",
-                        "",
-                    );
-                    call(l, "kill", "store-id", &json!({}));
-                    call(l, "delete", "store-id", &json!({}));
-                    return;
-                }
-                let s = accept(l);
-                let req = request(&s);
-                assert_eq!(req["main"], true);
-                assert_eq!(req["args"], json!([BOOT, "coordinator-serve"]));
-                reply(&s, json!({"Attached":false}));
-                assert_eq!(recv_frame(&s), Cbor::Text("Detach".into()));
-                reply(&s, json!("Detached"));
-                exec(l, "store-id", json!([BOOT, "coordinator-ready"]), "", 0);
-                bind(
+                call(l, "kill", "store-id", &json!({}));
+                call(l, "delete", "store-id", &json!({}));
+                return;
+            }
+            let s = accept(l);
+            let req = request(&s);
+            assert_eq!(req["main"], true);
+            assert_eq!(req["args"], json!([BOOT, "coordinator-serve"]));
+            reply(&s, json!({"Attached":false}));
+            assert_eq!(recv_frame(&s), Cbor::Text("Detach".into()));
+            reply(&s, json!("Detached"));
+            exec(l, "store-id", json!([BOOT, "coordinator-ready"]), "", 0);
+            bind(
+                l,
+                "store-id",
+                "_nix_store",
+                json!({"nix":"store","template":"builder-id"}),
+            );
+            if size_only {
+                exec(
                     l,
                     "store-id",
-                    "_nix_store",
-                    json!({"nix":"store","template":"builder-id"}),
+                    json!(["/bin/pasiv-nix-coordinator", "store-size", "68719476736"]),
+                    "68719476736\n",
+                    0,
                 );
+            } else {
                 provision_packages(l, Some(vm), wrong_owner);
-            },
-        );
+            }
+        });
         assert_eq!(
             out.status.success(),
             !fail && !wrong_owner,
@@ -292,6 +382,9 @@ fn automatic_store_delegates_only_to_the_scoped_weir_and_revokes_on_failure() {
             String::from_utf8_lossy(&out.stderr)
         );
         assert!(!String::from_utf8_lossy(&out.stderr).contains("child-secret"));
+        if size_only {
+            assert_eq!(out.stdout, b"68719476736\n");
+        }
     }
 }
 
@@ -332,10 +425,11 @@ fn nixos_update_reuses_disk_and_only_uploads_tracked_flake_files() {
                 },"status":{"state":"running","boot":"initrd"}});
                 reply(
                     &s,
-                    json!({"vms":[vm,store,{"vm":"_nix_builder"}],"metadata":[record,
+                    json!({"vms":[vm,store,template_vm()],"metadata":[record,
                         {"extension":"pasiv/cli/v1","name":"name/_nix_store","spec":{"owner":{"vm":"owner"}}},
-                        {"extension":"pasiv/cli/v1","spec":{"owner":{"vm":"owner"},"data":{"nix":"store","template":"_nix_builder"}}},
-                        {"extension":"pasiv/cli/v1","spec":{"owner":{"vm":"_nix_builder"},"data":{"nix":"builder"}}}
+                        {"extension":"pasiv/cli/v1","spec":{"owner":{"vm":"owner"},"data":{"nix":"store","template":"builder-id"}}},
+                        {"extension":"pasiv/cli/v1","name":"name/_nix_builder","spec":{"owner":{"vm":"builder-id"}}},
+                        {"extension":"pasiv/cli/v1","spec":{"owner":{"vm":"builder-id"},"data":{"nix":"builder","bootstrap":2}}}
                     ]}),
                 );
                 exec(l, "owner", json!([BOOT, "coordinator-ready"]), "", 0);
@@ -345,6 +439,7 @@ fn nixos_update_reuses_disk_and_only_uploads_tracked_flake_files() {
             }
             call(l, "stop", "host", &vm);
             assert_eq!(call(l, "start", "host", &vm)["initrd"], true);
+            mount_disk(l, "host");
             exec(l, "host", json!([BOOT, "resume", "host"]), "", 0);
             let archive = exec(
                 l,
@@ -356,6 +451,7 @@ fn nixos_update_reuses_disk_and_only_uploads_tracked_flake_files() {
             let text = String::from_utf8_lossy(&archive);
             assert!(text.contains("dirty-source") && text.contains("flake.lock"));
             assert!(!text.contains("never-share") && !text.contains(".git/"));
+            exec(l, "host", json!([BOOT, "shutdown"]), "", 0);
             call(l, "stop", "host", &vm);
             if !fail {
                 assert!(call(l, "start", "host", &vm).get("initrd").is_none());

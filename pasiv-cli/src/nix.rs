@@ -3,13 +3,29 @@ use super::*;
 use import::{Builder, INTERRUPTED};
 use std::{io::Seek, os::unix::ffi::OsStrExt, process::Stdio, sync::atomic::Ordering};
 
-const BOOT: &str = "/bin/pasiv-nix-boot";
+const BOOT: &str = "/mnt/bin/pasiv-nix-boot";
+
+fn start_tools(api: &Api, vm: &Value) -> Result<Value> {
+    let vm = api.start(vm, true, false)?;
+    Builder { api, vm: &vm }
+        .exec(&["mount", "-t", "ext4", "/dev/vda", "/mnt"], io::empty())
+        .context("Could not mount the Nix disk")
+        .inspect_err(|_| {
+            if let Err(e) = api.mutate("stop", &vm, json!({})) {
+                eprintln!("pasiv: Could not stop tools VM: {e:#}");
+            }
+        })?;
+    Ok(vm)
+}
 
 #[derive(Args)]
 struct StoreOptions {
     /// Weirwall origin reachable from the new coordinator
     #[arg(long, env = "PASIV_NIX_GUEST_WEIRWALL_URL")]
     guest_weirwall_url: Option<String>,
+    /// Trusted pasiv-nix source tar for building the template in development
+    #[arg(long, env = "PASIV_NIX_BOOTSTRAP_SRC")]
+    bootstrap_src: Option<PathBuf>,
     /// Trusted pasiv_nix.wasm for development (receives delegated Pasiv access)
     #[arg(long, env = "PASIV_NIX_WEIR_WASM")]
     weir_wasm: Option<PathBuf>,
@@ -275,7 +291,7 @@ impl Nix {
                 c.find(store::STORE)?;
             }
             let store = store::ensure_running(c, &self.store)?;
-            println!("{}", store::size(api, &store, self.store_size)?);
+            println!("{}", store::size(api, &store.vm, self.store_size)?);
             return Ok(());
         };
         let existing = c.lookup(name)?;
@@ -305,7 +321,7 @@ impl Nix {
         let source = Source::new(&self)?;
         let kind = source.kind;
         let fresh = existing.is_none();
-        let store = match existing {
+        let managed = match existing {
             None if self.coordinator.is_none() => Some(store::ensure_running(c, &self.store)?),
             Some(vm)
                 if c.lookup(store::STORE)?
@@ -315,13 +331,12 @@ impl Nix {
             }
             _ => None,
         };
+        let store = managed.as_ref().map(|store| &store.vm);
         if let Some(bytes) = self.store_size {
-            let store = store
-                .as_ref()
-                .context("--store-size requires a managed Nix coordinator")?;
+            let store = store.context("--store-size requires a managed Nix coordinator")?;
             store::size(api, store, Some(bytes))?;
         }
-        if let (Some(store), Some(vm)) = (&store, existing) {
+        if let (Some(store), Some(vm)) = (store, existing) {
             links::resume(api, store, vm)?;
         }
         let mut vm = match existing {
@@ -331,24 +346,17 @@ impl Nix {
                 }
                 vm.clone()
             }
-            None => {
-                let mut spec =
-                    json!({"mode":"linux","init_args":["container"],"uplink":"outbound","pmems":1});
-                if store.is_some() {
-                    spec["interfaces"] = json!(2);
-                }
-                api.create(&spec)?
-            }
+            None => store::client(c, managed.as_ref(), &self.store)?,
         };
         let tty = self.tty.unwrap_or(true);
         let mut tools = false;
         let result = (|| -> Result<()> {
-            let vlan = if fresh && let Some(store) = &store {
+            let vlan = if fresh && let Some(store) = store {
                 Some(links::connect(api, store, &mut vm)?.to_string())
             } else {
                 None
             };
-            vm = api.start(&vm, true, false)?;
+            vm = start_tools(api, &vm)?;
             tools = true;
             let id = vm["vm"].as_str().context("Missing VM ID")?;
             let builder = Builder { api, vm: &vm };
@@ -370,7 +378,7 @@ impl Nix {
                             .bytes()
                             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
                         && owner != id
-                        && store.as_ref().is_none_or(|store| store["vm"] == owner),
+                        && store.is_none_or(|store| store["vm"] == owner),
                     "Invalid coordinator VM ID"
                 );
                 let mut spec = vm["spec"].clone();
@@ -398,7 +406,12 @@ impl Nix {
                     });
                 }
             }
-            source.prepare(&builder, system)?;
+            // Report the final roots even when a NixOS update failed midway.
+            let prepared = source.prepare(&builder, system);
+            let shutdown = builder
+                .exec(&[BOOT, "shutdown"], io::empty())
+                .context("Could not shut down the Nix client");
+            prepared.and(shutdown)?;
             api.mutate("stop", &vm, json!({}))?;
             tools = false;
             ensure!(
@@ -418,7 +431,7 @@ impl Nix {
         })();
         if let Err(e) = result {
             if fresh {
-                if let Some(store) = &store
+                if let Some(store) = store
                     && let Err(cleanup) = links::release(api, store, &vm, None)
                 {
                     eprintln!("pasiv: Could not release Nix links: {cleanup:#}");

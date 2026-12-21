@@ -402,9 +402,13 @@ pasiv remove-volume "$copy" work
 pasiv unpmem "$vm" 0
 pasiv remove-volume "$vm" scratch
 
-# Set PASIV_TEST_NIX=1 on a Nix-enabled deployment. The packaged CLI uses
-# your Weirwall session to create an outbound _nix_store and a stopped blank
-# _nix_builder once per namespace. These two VMs persist across examples.
+# Set PASIV_TEST_NIX=1 to run these examples. The packaged CLI uploads pinned
+# pasiv-nix sources once per namespace. Nix in the tools VM builds the bootstrap
+# image with outbound access. For a development CLI set PASIV_NIX_BOOTSTRAP_SRC
+# to a trusted source tar with flake.nix, flake.lock and nix-boot.sh at its root.
+# Each disk carries its own /bin/pasiv-nix-boot alongside the image.
+# The CLI freezes _nix_builder and copies it for each client and build.
+# With Weirwall it also copies the template to create the managed _nix_store.
 # Use a fresh namespace for deployments with a legacy shared _nix_store.
 # The CLI does not migrate those stores or their enrolled clients.
 # If the login URL is loopback, set PASIV_NIX_GUEST_WEIRWALL_URL to an
@@ -422,7 +426,13 @@ if [[ ${PASIV_TEST_NIX:-} == 1 ]]; then
     test "$(pasiv nix --store-size 64GiB)" = "$((64 << 30))"
     test "$(pasiv nix --show-store-size)" = "$((64 << 30))"
 
+    builder=$(pasiv inspect _nix_builder | jq -er 'select(.frozen and .status.state == "stopped") | .vm')
+    # A fresh tools boot must be able to restore the coordinator from disk.
+    pasiv stop _nix_store
+    test "$(pasiv nix --show-store-size)" = "$((64 << 30))"
+
     pasiv nix "$vm" -d --store-size 128GiB --packages hello git
+    test "$(pasiv inspect _nix_builder | jq -er .vm)" = "$builder"
     test "$(pasiv nix --show-store-size)" = "$((128 << 30))"
 
     # Change the capacity while the client runs. Both standalone commands
