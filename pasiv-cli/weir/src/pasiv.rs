@@ -83,6 +83,12 @@ pub(crate) enum BrokerOp {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct LocalVolumeRef {
+    volume: String,
+}
+
+#[derive(Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum SupervisorOp {
     Sync {
@@ -121,6 +127,14 @@ pub(crate) enum SupervisorOp {
     },
     Resume {
         vm: String,
+    },
+    CloneRange {
+        vm: String,
+        source: LocalVolumeRef,
+        destination: LocalVolumeRef,
+        source_offset: u64,
+        destination_offset: u64,
+        length: u64,
     },
     Hash {
         vm: String,

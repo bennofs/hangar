@@ -232,6 +232,7 @@ mod tests {
             json!({"op":"start","vm":"p"}),
             json!({"op":"start","vm":"p","exec":true}),
             json!({"op":"start","vm":"p","initrd":true}),
+            json!({"op":"clone_range","vm":"v","source":{"volume":"result"},"destination":{"volume":"store"},"source_offset":0,"destination_offset":4096,"length":4096}),
             json!({"op":"hash","vm":"p"}),
             json!({"op":"replace","vm":"p","from":"q","if_hash":"h"}),
             json!({"op":"restore","vm":"p"}),
@@ -287,6 +288,7 @@ mod tests {
     #[test]
     fn rejects_unknown_or_malformed_requests() {
         for mut req in [
+            json!({"op":"clone_range","vm":"v","source":{"vm":"other","volume":"result"},"destination":{"volume":"store"},"source_offset":0,"destination_offset":4096,"length":4096}),
             json!({"op":"unknown"}),
             json!({"op":"delete","kind":"metadata","id":"m","allowed_extensions":"e"}),
             json!({"op":"copy","vm":"p","allowed_extensions":["e"]}),

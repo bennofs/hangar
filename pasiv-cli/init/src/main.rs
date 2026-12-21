@@ -214,16 +214,17 @@ fn pump(mut r: impl Read + Send + 'static, w: Output, err: bool) -> thread::Join
 }
 fn command(args: &[String], tty: bool, defaults: &Defaults) -> Result<Command> {
     ensure!(!args.is_empty(), "no command configured");
+    let mut argv = defaults.entrypoint.iter().chain(args);
     let mut cmd = if tty {
         // setsid execs the job in place, keeping its PID for group signals.
         let mut cmd = Command::new("/run/busybox");
         cmd.arg("setsid");
         cmd.arg("-c");
-        cmd.arg("--").args(args);
+        cmd.arg("--").args(argv);
         cmd
     } else {
-        let mut cmd = Command::new(&args[0]);
-        cmd.process_group(0).args(&args[1..]);
+        let mut cmd = Command::new(argv.next().unwrap());
+        cmd.process_group(0).args(argv);
         cmd
     };
     cmd.env_clear();
@@ -595,6 +596,25 @@ fn user_tasks_running() -> Result<bool> {
     Ok(false)
 }
 
+fn nix_active() -> bool {
+    std::path::Path::new("/run/pasiv-nix-active").exists()
+}
+
+fn nix_shutdown() -> Result<()> {
+    // Keep the orphan reaper from collecting our helper before wait().
+    let mut direct = DIRECT_CHILDREN.lock().unwrap();
+    let mut child = Command::new("/bin/pasiv-nix-boot")
+        .arg("shutdown")
+        .spawn()?;
+    let pid = child.id() as i32;
+    direct.insert(pid);
+    drop(direct);
+    let result = child.wait();
+    DIRECT_CHILDREN.lock().unwrap().remove(&pid);
+    ensure!(result?.success(), "Nix shutdown failed");
+    Ok(())
+}
+
 fn start_systemd() -> Result<()> {
     // The agent must not report readiness before PID 1 has exec'd systemd.
     // The pipe closes on a successful exec. On failure keep PID 1 alive
@@ -603,13 +623,18 @@ fn start_systemd() -> Result<()> {
         .arg("--agent")
         .stdin(Stdio::piped())
         .spawn()?;
-    let bin = [
-        "/usr/lib/systemd/systemd",
-        "/lib/systemd/systemd",
-        "/sbin/init",
-    ]
-    .into_iter()
-    .find(|p| std::path::Path::new(p).exists());
+    // NixOS must run stage 2 before it execs systemd.
+    let bin = if nix_active() {
+        Some("/sbin/init")
+    } else {
+        [
+            "/usr/lib/systemd/systemd",
+            "/lib/systemd/systemd",
+            "/sbin/init",
+        ]
+        .into_iter()
+        .find(|p| std::path::Path::new(p).exists())
+    };
     let error = match bin {
         Some(bin) => {
             // This is a VM with a writable root disk. In container mode
@@ -663,10 +688,6 @@ fn boot() -> Result<()> {
         let mut error = String::new();
         std::io::stdin().read_to_string(&mut error)?;
         ensure!(error.is_empty(), "{error}");
-        ensure!(
-            fs::read_to_string("/proc/1/comm")?.trim() == "systemd",
-            "systemd did not start"
-        );
         // exec changes /proc/1/comm before systemd sets up signal handling.
         // An immediate stop can otherwise lose the poweroff request. Wait
         // for the manager's private control socket, not for individual units.
@@ -678,6 +699,10 @@ fn boot() -> Result<()> {
             );
             thread::sleep(Duration::from_millis(10));
         }
+        ensure!(
+            fs::read_to_string("/proc/1/comm")?.trim() == "systemd",
+            "systemd did not start"
+        );
     } else {
         ensure!(std::process::id() == 1, "expected PID 1");
         ensure!(
@@ -691,6 +716,11 @@ fn boot() -> Result<()> {
             let mut signals = signal_hook::iterator::Signals::new([SIGUSR2, SIGTERM])?;
             thread::spawn(move || {
                 for signal in signals.forever() {
+                    if nix_active()
+                        && let Err(error) = nix_shutdown()
+                    {
+                        eprintln!("pasiv: {error:#}");
+                    }
                     if signal == SIGUSR2 {
                         let _ = poweroff();
                     } else {
@@ -751,6 +781,27 @@ fn boot() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn entrypoint_wraps_commands_without_reparsing_arguments() -> Result<()> {
+        let defaults: Defaults =
+            serde_json::from_str(r#"{"entrypoint":["/bin/bash","-c","exec \"$@\"","nix"]}"#)?;
+        let args = ["printf".into(), "a b;$HOME".into()];
+        for tty in [false, true] {
+            let command = command(&args, tty, &defaults)?;
+            let argv: Vec<_> = std::iter::once(command.get_program())
+                .chain(command.get_args())
+                .collect();
+            let expected: Vec<_> = defaults
+                .entrypoint
+                .iter()
+                .chain(&args)
+                .map(std::ffi::OsStr::new)
+                .collect();
+            assert!(argv.ends_with(&expected));
+        }
+        Ok(())
+    }
 
     #[test]
     fn drain_keeps_newest_bytes_across_streams() {

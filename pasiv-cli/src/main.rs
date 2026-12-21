@@ -18,6 +18,7 @@ mod checkpoint;
 mod error;
 mod export;
 mod import;
+mod nix;
 mod terminal;
 mod weirwall;
 use catalog::Catalog;
@@ -72,6 +73,8 @@ enum Op {
 
     /// Create a frozen VM from an OCI archive, registry, raw file or HTTPS URL
     Import(import::Import),
+    /// Create a Nix VM or update an installed NixOS configuration
+    Nix(nix::Nix),
     #[command(about = "Export a stopped or frozen VM as a sparse disk or state directory\n")]
     Export { vm: String, path: PathBuf },
 
@@ -700,6 +703,7 @@ fn run() -> Result<()> {
         Op::Run(run) => c.run(run),
         Op::Freeze { vm } => c.freeze(&vm),
         Op::Import(args) => args.run(&c),
+        Op::Nix(args) => args.run(&c),
         Op::Export { vm, path } => export::export(&c, &vm, &path),
         Op::InstallInit { vm } => import::install_init(&api, c.find(&vm)?),
         Op::Attach { vm } => api.process(c.find(&vm)?, Process::Attach),

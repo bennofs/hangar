@@ -402,4 +402,67 @@ pasiv remove-volume "$copy" work
 pasiv unpmem "$vm" 0
 pasiv remove-volume "$vm" scratch
 
+# Set PASIV_TEST_NIX=1 on a Nix-enabled deployment. The packaged CLI uses
+# your Weirwall session to create an outbound _nix_store and a stopped blank
+# _nix_builder once per namespace. These two VMs persist across examples.
+# Use a fresh namespace for deployments with a legacy shared _nix_store.
+# The CLI does not migrate those stores or their enrolled clients.
+# If the login URL is loopback, set PASIV_NIX_GUEST_WEIRWALL_URL to an
+# origin reachable from the store VM. For an existing coordinator, use
+# --coordinator HOST:9601 or PASIV_NIX_COORDINATOR (also works over a socket).
+if [[ ${PASIV_TEST_NIX:-} == 1 ]]; then
+  example '13. Start a Nix environment and reuse the installed disk'
+  pasiv rm "$vm"
+  pasiv nix "$vm" -d --packages hello git
+  # Each managed client gets a direct link on eth1 to a separate store VLAN.
+  # Both use eth0 for outbound access. The next provisioning reclaims VLANs
+  # from deleted clients. Up to 253 managed clients can share one store.
+  if [[ -z ${PASIV_NIX_COORDINATOR:-} ]]; then
+    client=$(pasiv inspect "$vm")
+    pasiv inspect _nix_store | jq -e --argjson client "$client" '
+      $client.spec.links["1"] as $link |
+      .spec.uplink == "outbound" and $client.spec.uplink == "outbound" and
+      .spec.interfaces >= 2 and $client.spec.interfaces >= 2 and
+      $link.vm == .vm and $link.interface == 1 and
+      $link.vlan >= 1 and $link.vlan <= 253 and
+      .spec.links["1.\($link.vlan)"] == {vm:$client.vm, interface:1}
+    ' >/dev/null
+  fi
+  pasiv exec "$vm" hello
+  pasiv exec "$vm" git --version
+  pasiv stop "$vm"
+  pasiv run "$vm" -d
+  pasiv exec "$vm" hello
+  pasiv stop "$vm"
+  pasiv rm "$vm"
+
+  # Separate the guest command from package names with --.
+  pasiv nix "$vm" --tty=false --packages hello -- hello
+  pasiv rm "$vm"
+
+  # Point PASIV_TEST_FLAKE at a locked flake with a devShell named dev.
+  # Git flakes upload tracked files from the directory, including edits.
+  # Outside Git the entire directory is sent, so keep private files elsewhere.
+  # The guest sources the environment and shellHook on every exec and run.
+  if [[ -n ${PASIV_TEST_FLAKE:-} ]]; then
+    pasiv nix "$vm" --flake "$PASIV_TEST_FLAKE#dev" -d
+    pasiv exec "$vm" bash -c 'echo "$PATH"'
+    pasiv stop "$vm"
+    pasiv rm "$vm"
+    # With host Nix, upload the input derivations and sources directly.
+    pasiv nix "$vm" --local-eval --flake "$PASIV_TEST_FLAKE#dev" -- bash -c 'echo "$PATH"'
+    pasiv rm "$vm"
+  fi
+
+  # Set PASIV_TEST_NIXOS to a locked reference such as .#host. Repeat nix
+  # after editing the flake to update the same VM. run boots its last system.
+  if [[ -n ${PASIV_TEST_NIXOS:-} ]]; then
+    id=$(pasiv nix "$vm" --nixos "$PASIV_TEST_NIXOS")
+    test "$(pasiv nix "$vm" --nixos "$PASIV_TEST_NIXOS")" = "$id"
+    pasiv stop "$vm"
+    pasiv run "$vm" -d
+    pasiv stop "$vm"
+  fi
+fi
+
 echo 'All CLI examples passed.'

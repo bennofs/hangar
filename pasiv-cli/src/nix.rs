@@ -1,0 +1,463 @@
+//! Provision through the tools initrd. Only the installed disk is used by run.
+use super::*;
+use import::{Builder, INTERRUPTED};
+use std::{io::Seek, os::unix::ffi::OsStrExt, process::Stdio, sync::atomic::Ordering};
+
+const BOOT: &str = "/bin/pasiv-nix-boot";
+
+#[derive(Args)]
+struct StoreOptions {
+    /// Weirwall origin reachable from the new coordinator
+    #[arg(long, env = "PASIV_NIX_GUEST_WEIRWALL_URL")]
+    guest_weirwall_url: Option<String>,
+    /// Trusted pasiv_nix.wasm for development (receives delegated Pasiv access)
+    #[arg(long, env = "PASIV_NIX_WEIR_WASM")]
+    weir_wasm: Option<PathBuf>,
+}
+
+#[derive(Args)]
+#[command(group(clap::ArgGroup::new("source").required(true).args(["flake", "packages", "nixos"])))]
+pub struct Nix {
+    vm: String,
+    #[command(flatten)]
+    store: StoreOptions,
+    /// Use devShells.<system>.<name> from a locked local flake
+    #[arg(long, value_name = "DIR#NAME")]
+    flake: Option<String>,
+    /// Install nixpkgs attributes. Use -- before a guest command
+    #[arg(long, num_args=1.., value_name="ATTR")]
+    packages: Vec<String>,
+    /// Install or update nixosConfigurations.<name> and boot systemd
+    #[arg(long, value_name="DIR#NAME", conflicts_with_all=["command","tty"])]
+    nixos: Option<String>,
+    /// Coordinator address reachable from the guest
+    #[arg(long, env = "PASIV_NIX_COORDINATOR", value_name = "HOST:PORT")]
+    coordinator: Option<String>,
+    /// Evaluate on the host and transfer derivations and sources
+    #[arg(long)]
+    local_eval: bool,
+    /// Run in the background and print the VM ID (automatic for NixOS)
+    #[arg(short, long)]
+    detach: bool,
+    /// Allocate a terminal (default true)
+    #[arg(short,long,num_args=0..=1,require_equals=true,default_missing_value="true")]
+    tty: Option<bool>,
+    #[arg(last = true)]
+    command: Vec<String>,
+}
+
+fn checked(cmd: &mut Command) -> Result<Vec<u8>> {
+    let program = cmd.get_program().to_string_lossy().into_owned();
+    let result = cmd
+        .stderr(Stdio::inherit())
+        .output()
+        .with_context(|| format!("Cannot run {program}"))?;
+    ensure!(
+        result.status.success(),
+        "{program} failed ({})",
+        result.status
+    );
+    Ok(result.stdout)
+}
+
+fn in_git(dir: &Path) -> Result<bool> {
+    for parent in dir.ancestors() {
+        let git = parent.join(".git");
+        if git.try_exists()? && (git.is_file() || git.join("HEAD").try_exists()?) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn flake_archive(dir: &Path) -> Result<File> {
+    let mut tar = Command::new("tar");
+    tar.current_dir(dir).args(["-cf", "-", "--exclude=.git"]);
+    if in_git(dir)? {
+        // Use the index for membership and the working tree for contents.
+        // Never follow a replaced parent directory into an untracked tree.
+        let names = checked(
+            Command::new("git")
+                .current_dir(dir)
+                .args(["ls-files", "-z", "--cached", "--", "."]),
+        )?;
+        let mut list = tempfile::tempfile()?;
+        let mut flake = false;
+        let mut lock = false;
+        for raw in names.split(|&b| b == 0).filter(|x| !x.is_empty()) {
+            let path = Path::new(std::ffi::OsStr::from_bytes(raw));
+            let full = dir.join(path);
+            let meta = match full.symlink_metadata() {
+                Ok(m) => m,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+            };
+            if meta.is_dir() {
+                continue;
+            }
+            ensure!(
+                full.parent().unwrap().canonicalize()? == full.parent().unwrap(),
+                "Symlink in tracked path {}",
+                path.display()
+            );
+            flake |= raw == b"flake.nix";
+            lock |= raw == b"flake.lock";
+            list.write_all(raw)?;
+            list.write_all(&[0])?;
+        }
+        ensure!(
+            flake && lock,
+            "Track flake.nix and flake.lock in Git before uploading"
+        );
+        list.rewind()?;
+        tar.args(["--no-recursion", "--null", "-T", "-"])
+            .stdin(list);
+    } else {
+        tar.arg(".");
+    }
+    let mut archive = tempfile::tempfile()?;
+    checked(tar.stdout(archive.try_clone()?))?;
+    archive.rewind()?;
+    Ok(archive)
+}
+
+fn local_inputs(installables: Vec<String>) -> Result<(Vec<String>, File)> {
+    let mut drvs = Vec::new();
+    for target in installables {
+        let path = checked(Command::new("nix").args([
+            "--extra-experimental-features",
+            "nix-command flakes",
+            "path-info",
+            "--derivation",
+            "--no-update-lock-file",
+            "--option",
+            "allow-import-from-derivation",
+            "false",
+            &target,
+        ]))?;
+        let drv = std::str::from_utf8(&path)?.trim();
+        ensure!(
+            drv.starts_with("/nix/store/")
+                && drv.ends_with(".drv")
+                && !drv.contains(char::is_whitespace),
+            "Expected a derivation for {target}"
+        );
+        drvs.push(drv.to_owned());
+    }
+    // Query the input closure of the derivations, without --include-outputs.
+    // Feed the path list through stdin since a NixOS closure can exceed ARG_MAX.
+    let mut paths = tempfile::tempfile()?;
+    checked(
+        Command::new("nix-store")
+            .args(["--query", "--requisites"])
+            .args(&drvs)
+            .stdout(paths.try_clone()?),
+    )?;
+    paths.rewind()?;
+    let mut export = tempfile::tempfile()?;
+    checked(
+        Command::new("nix-store")
+            .args(["--export", "--stdin"])
+            .stdin(paths)
+            .stdout(export.try_clone()?),
+    )?;
+    export.rewind()?;
+    Ok((drvs, export))
+}
+
+struct Source {
+    kind: &'static str,
+    dir: Option<PathBuf>,
+    names: Vec<String>,
+    archive: Option<File>,
+}
+
+impl Source {
+    fn new(args: &Nix) -> Result<Self> {
+        if let Some(reference) = args.flake.as_ref().or(args.nixos.as_ref()) {
+            let (dir, name) = reference.split_once('#').context("Expected DIR#NAME")?;
+            ensure!(
+                !dir.is_empty() && !name.is_empty() && !name.contains('#'),
+                "Expected DIR#NAME"
+            );
+            let dir = Path::new(dir)
+                .canonicalize()
+                .with_context(|| format!("Cannot open {dir}"))?;
+            for file in ["flake.nix", "flake.lock"] {
+                ensure!(
+                    dir.join(file).is_file(),
+                    "Missing {file} in {}",
+                    dir.display()
+                );
+            }
+            let archive = if args.local_eval {
+                None
+            } else {
+                Some(flake_archive(&dir)?)
+            };
+            Ok(Self {
+                kind: if args.nixos.is_some() {
+                    "nixos"
+                } else {
+                    "devshell"
+                },
+                dir: Some(dir),
+                names: vec![name.into()],
+                archive,
+            })
+        } else {
+            ensure!(
+                args.packages
+                    .iter()
+                    .all(|s| !s.is_empty() && !s.contains(['#', '^', '/'])),
+                "Expected nixpkgs attributes"
+            );
+            Ok(Self {
+                kind: "packages",
+                dir: None,
+                names: args.packages.clone(),
+                archive: None,
+            })
+        }
+    }
+
+    fn prepare(self, builder: &Builder, system: Option<&str>) -> Result<()> {
+        let (mode, values, file) = if let Some(system) = system {
+            let targets = match self.dir {
+                Some(dir) => {
+                    let path = dir.to_str().context("Expected UTF-8 flake path")?;
+                    let name = &self.names[0];
+                    let attr = if self.kind == "nixos" {
+                        format!("nixosConfigurations.{name}.config.system.build.toplevel")
+                    } else {
+                        format!("devShells.{system}.{name}")
+                    };
+                    let prefix = if in_git(&dir)? { "" } else { "path:" };
+                    vec![format!("{prefix}{path}#.{attr}")]
+                }
+                None => self
+                    .names
+                    .iter()
+                    .map(|name| format!("nixpkgs#.legacyPackages.{system}.{name}"))
+                    .collect(),
+            };
+            let (drvs, export) = local_inputs(targets)?;
+            (format!("local-{}", self.kind), drvs, Some(export))
+        } else {
+            (self.kind.to_owned(), self.names, self.archive)
+        };
+        let mut args = vec![BOOT, "prepare", &mode];
+        args.extend(values.iter().map(String::as_str));
+        match file {
+            Some(data) => builder.exec(&args, data),
+            None => builder.exec(&args, io::empty()),
+        }
+        .context("Could not prepare Nix guest")?;
+        Ok(())
+    }
+}
+
+impl Nix {
+    pub fn run(self, c: &Catalog) -> Result<()> {
+        let api = c.api;
+        let existing = c.lookup(&self.vm)?;
+        let nixos = self.nixos.is_some();
+        ensure!(
+            !matches!(self.vm.as_str(), "_nix_store" | "_nix_builder"),
+            "Reserved Nix VM name"
+        );
+        if let Some(vm) = existing {
+            ensure!(
+                nixos
+                    && c.record(vm)["nix"] == "nixos"
+                    && vm["spec"]["mode"] == "linux"
+                    && vm["spec"]["init_args"][0] == "systemd"
+                    && vm["spec"]["frozen"] != true
+                    && vm["spec"]["pmem_links"]["0"]["volume"] == "store",
+                "{} already exists and cannot be updated as a NixOS VM",
+                self.vm
+            );
+            ensure!(
+                matches!(vm["status"]["state"].as_str(), Some("running" | "stopped")),
+                "Stop or resume the VM first"
+            );
+        } else {
+            c.destination(&self.vm)?;
+        }
+        let source = Source::new(&self)?;
+        let kind = source.kind;
+        for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+            signal_hook::flag::register(signal, &INTERRUPTED)?;
+        }
+        let fresh = existing.is_none();
+        let store = match existing {
+            None if self.coordinator.is_none() => Some(store::ensure_running(c, &self.store)?),
+            Some(vm)
+                if c.lookup("_nix_store")?
+                    .is_some_and(|store| vm["spec"]["pmem_links"]["0"]["vm"] == store["vm"]) =>
+            {
+                let store = store::ensure_running(c, &self.store)?;
+                links::resume(api, &store, vm)?;
+                Some(store)
+            }
+            _ => None,
+        };
+        let mut vm = match existing {
+            Some(vm) => {
+                if vm["status"]["state"] == "running" {
+                    api.mutate("stop", vm, json!({}))?;
+                }
+                vm.clone()
+            }
+            None => {
+                let mut spec =
+                    json!({"mode":"linux","init_args":["container"],"uplink":"outbound","pmems":1});
+                if store.is_some() {
+                    spec["interfaces"] = json!(2);
+                }
+                api.create(&spec)?
+            }
+        };
+        let tty = self.tty.unwrap_or(true);
+        let mut tools = false;
+        let result = (|| -> Result<()> {
+            let vlan = if fresh && let Some(store) = &store {
+                Some(links::connect(api, store, &mut vm)?.to_string())
+            } else {
+                None
+            };
+            vm = api.start(&vm, true, false)?;
+            tools = true;
+            let id = vm["vm"].as_str().context("Missing VM ID")?;
+            let builder = Builder { api, vm: &vm };
+            if fresh {
+                let (op, target) = match vlan.as_deref() {
+                    Some(vid) => ("enroll-link", vid),
+                    None => (
+                        "enroll",
+                        self.coordinator.as_deref().context("Missing coordinator")?,
+                    ),
+                };
+                let output = builder
+                    .exec(&[BOOT, op, target, id], io::empty())
+                    .context("Nix enrollment failed")?;
+                let owner = std::str::from_utf8(&output)?.trim();
+                ensure!(
+                    !owner.is_empty()
+                        && owner
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+                        && owner != id
+                        && store.as_ref().is_none_or(|store| store["vm"] == owner),
+                    "Invalid coordinator VM ID"
+                );
+                let mut spec = vm["spec"].clone();
+                spec["pmem_links"]["0"] = json!({"vm":owner,"volume":"store"});
+                vm = api.mutate("update", &vm, json!({"spec":spec}))?;
+            } else {
+                builder
+                    .exec(&[BOOT, "resume", id], io::empty())
+                    .context("Could not resume NixOS enrollment")?;
+            }
+            let builder = Builder { api, vm: &vm };
+            let mut system = None;
+            if fresh || self.local_eval {
+                let platform = builder.platform()?;
+                if fresh {
+                    builder
+                        .exec(&[BOOT, "install-init"], platform.init)
+                        .context("Could not install /.pasiv-init")?;
+                }
+                if self.local_eval {
+                    system = Some(if platform.oci_arch == "amd64" {
+                        "x86_64-linux"
+                    } else {
+                        "aarch64-linux"
+                    });
+                }
+            }
+            source.prepare(&builder, system)?;
+            api.mutate("stop", &vm, json!({}))?;
+            tools = false;
+            ensure!(
+                !INTERRUPTED.load(Ordering::Relaxed),
+                "Nix setup interrupted"
+            );
+            if fresh {
+                let mut spec = vm["spec"].clone();
+                spec["mode"] = json!("linux");
+                spec["init_args"] = json!([if nixos { "systemd" } else { "container" }]);
+                spec["tty"] = json!(!nixos && tty);
+                vm = api.mutate("update", &vm, json!({"spec":spec}))?;
+                c.bind_name(&vm, &self.vm, json!({"nix":kind}))?;
+            }
+            vm = api.start(&vm, false, !self.command.is_empty())?;
+            Ok(())
+        })();
+        if let Err(e) = result {
+            if fresh {
+                if let Some(store) = &store
+                    && let Err(cleanup) = links::release(api, store, &vm, None)
+                {
+                    eprintln!("pasiv: Could not release Nix links: {cleanup:#}");
+                }
+                import::discard_vm(api, &vm);
+            } else if tools && let Err(stop) = api.mutate("stop", &vm, json!({})) {
+                eprintln!("pasiv: Could not stop tools VM: {stop:#}");
+            }
+            return Err(e);
+        }
+        if !self.command.is_empty() {
+            api.process(
+                &vm,
+                Process::Main {
+                    args: self.command,
+                    tty,
+                    detach: self.detach,
+                },
+            )?;
+        } else if !nixos && !self.detach {
+            api.process(&vm, Process::Attach)?;
+        }
+        println!("{}", vm["vm"].as_str().context("Missing VM ID")?);
+        Ok(())
+    }
+}
+
+mod links;
+mod store;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires host Nix and a writable Nix store"]
+    fn export_carries_sources_without_running_the_builder() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        fs::write(dir.path().join("source"), "pasiv-local-eval-source")?;
+        fs::write(
+            dir.path().join("flake.lock"),
+            r#"{"nodes":{"root":{}},"root":"root","version":7}"#,
+        )?;
+        fs::write(
+            dir.path().join("flake.nix"),
+            r#"{
+          outputs = {self}: {
+            devShells.x86_64-linux.test = derivation {
+              name="pasiv-test"; system="x86_64-linux"; builder="/bin/false"; src=./source;
+            };
+          };
+        }"#,
+        )?;
+        let target = format!("path:{}#.devShells.x86_64-linux.test", dir.path().display());
+        let (paths, mut export) = local_inputs(vec![target])?;
+        assert_eq!(paths.len(), 1);
+        assert!(paths[0].ends_with("-pasiv-test.drv"));
+        let mut bytes = Vec::new();
+        export.read_to_end(&mut bytes)?;
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(text.contains("pasiv-local-eval-source") && text.contains(&paths[0]));
+        Ok(())
+    }
+}

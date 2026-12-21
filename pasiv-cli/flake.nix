@@ -11,6 +11,7 @@
       let
         pkgs = nixpkgs.legacyPackages.${system};
         craneLib = crane.mkLib pkgs;
+        nixStore = (import ../pasiv-nix/flake.nix).outputs { inherit nixpkgs; self = nixStore; };
         cli = {
           src = craneLib.cleanCargoSource ./.;
           strictDeps = true;
@@ -31,6 +32,8 @@
         default = pasiv;
         pasiv = craneLib.buildPackage (cli // {
           cargoArtifacts = craneLib.buildDepsOnly cli;
+          nativeCheckInputs = [ pkgs.git pkgs.gnutar ];
+          PASIV_NIX_WEIR_WASM = "${nixStore.packages.${system}.weir}/share/pasiv-nix/pasiv_nix.wasm";
           PASIV_CLI_INIT_X86_64 = "${init "x86_64" pkgs.pkgsCross.musl64}/bin/pasiv-cli-init";
           PASIV_CLI_INIT_AARCH64 = "${init "aarch64" pkgs.pkgsCross.aarch64-multiplatform-musl}/bin/pasiv-cli-init";
         });

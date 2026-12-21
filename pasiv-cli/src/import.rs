@@ -138,9 +138,9 @@ sync
 umount /mnt >&2
 "#;
 
-struct GuestPlatform {
-    oci_arch: &'static str,
-    init: &'static [u8],
+pub(super) struct GuestPlatform {
+    pub(super) oci_arch: &'static str,
+    pub(super) init: &'static [u8],
 }
 
 impl GuestPlatform {
@@ -195,7 +195,7 @@ pub(super) fn install_init(api: &Api, vm: &Value) -> Result<()> {
     Ok(())
 }
 
-static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+pub(super) static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 
 fn upload(w: &UnixStream, mut input: impl Read) -> Result<()> {
     let mut buf = vec![0; 256 << 10];
@@ -215,16 +215,16 @@ fn receive(r: UnixStream) -> Result<Vec<u8>> {
             Frame::Data(bytes) => {
                 ensure!(
                     output.len() + bytes.len() <= 4 << 20,
-                    "The import helper returned too much data"
+                    "The guest helper returned too much data"
                 );
                 output.extend(bytes);
             }
             Frame::Error(bytes) => io::stderr().write_all(&bytes)?,
             Frame::Exit(code) => {
-                ensure!(code == 0, "The import helper stopped with exit code {code}");
+                ensure!(code == 0, "The guest helper stopped with exit code {code}");
                 return Ok(output);
             }
-            _ => bail!("The VM sent an unexpected message during import"),
+            _ => bail!("The VM sent an unexpected message during upload"),
         }
     }
 }
@@ -258,8 +258,8 @@ fn exec_stream(r: UnixStream, input: impl Read + Send) -> Result<Vec<u8>> {
         let _ = socket.shutdown(Shutdown::Both);
         let sent = sender
             .join()
-            .map_err(|_| anyhow::anyhow!("Upload thread panicked during import"))?;
-        ensure!(!INTERRUPTED.load(Ordering::Relaxed), "import interrupted");
+            .map_err(|_| anyhow::anyhow!("Upload thread panicked"))?;
+        ensure!(!INTERRUPTED.load(Ordering::Relaxed), "upload interrupted");
         match (sent, result) {
             (Err(send_err), Err(recv_err))
                 if send_err.is::<error::Disconnected>()
@@ -357,6 +357,7 @@ fn build_defaults(config: &Value) -> Result<Defaults> {
         env.push(DEFAULT_PATH.into());
     }
     Ok(Defaults {
+        entrypoint: vec![],
         args,
         env,
         dir: cfg["WorkingDir"].as_str().unwrap_or("/").into(),
@@ -388,19 +389,19 @@ enum RootFs {
     Ext4,
     Xfs,
 }
-struct Builder<'a> {
-    api: &'a Api,
-    vm: &'a Value,
+pub(super) struct Builder<'a> {
+    pub(super) api: &'a Api,
+    pub(super) vm: &'a Value,
 }
 impl Builder<'_> {
-    fn exec(&self, args: &[&str], input: impl Read + Send) -> Result<Vec<u8>> {
+    pub(super) fn exec(&self, args: &[&str], input: impl Read + Send) -> Result<Vec<u8>> {
         let r = self
             .api
             .open("exec", json!({"vm":self.vm["vm"],"args":args,"main":false}))?;
         exec_stream(r, input)
     }
 
-    fn platform(&self) -> Result<GuestPlatform> {
+    pub(super) fn platform(&self) -> Result<GuestPlatform> {
         let arch = self.exec(&["uname", "-m"], io::empty())?;
         GuestPlatform::for_arch(std::str::from_utf8(&arch)?.trim())
     }
@@ -574,11 +575,11 @@ impl Source {
     }
 }
 
-fn discard_vm(api: &Api, vm: &Value) {
+pub(super) fn discard_vm(api: &Api, vm: &Value) {
     let _ = api.mutate("kill", vm, json!({}));
     if let Err(cleanup) = api.mutate("delete", vm, json!({})) {
         eprintln!(
-            "pasiv: Could not delete temporary import VM {}: {}",
+            "pasiv: Could not delete temporary VM {}: {}",
             vm["vm"],
             error::message(&cleanup)
         );

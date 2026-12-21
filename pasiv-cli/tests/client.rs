@@ -2172,3 +2172,6 @@ fn explicit_socket_skips_weirwall_and_preserves_namespace() {
         "unexpected stderr: {stderr}"
     );
 }
+
+#[path = "client/nix.rs"]
+mod nix;

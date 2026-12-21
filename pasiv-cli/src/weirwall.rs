@@ -76,6 +76,66 @@ pub struct Client {
     token: Mutex<String>,
 }
 impl Client {
+    pub fn origin(&self) -> &str {
+        self.url.as_str().trim_end_matches('/')
+    }
+
+    pub fn delegate(&self, wasm: &[u8], configuration: Value) -> Result<String> {
+        #[derive(Serialize)]
+        struct Registration<'a> {
+            #[serde(with = "serde_bytes")]
+            wasm: &'a [u8],
+            upstreams: std::collections::BTreeMap<&'a str, &'a str>,
+            memory_size: u64,
+            configuration: Value,
+        }
+        let body = serde_cbor::to_vec(&Registration {
+            wasm,
+            upstreams: std::collections::BTreeMap::from([(
+                "pasiv",
+                self.token.lock().unwrap().as_str(),
+            )]),
+            memory_size: 4 << 20,
+            configuration,
+        })?;
+        self.runtime.block_on(async {
+            let response = self
+                .http
+                .post(self.url.join("weir")?)
+                .header(header::CONTENT_TYPE, "application/cbor")
+                .body(body)
+                .send()
+                .await?;
+            ensure!(
+                response.status().is_success(),
+                "Could not delegate Nix access ({})",
+                response.status()
+            );
+            #[derive(Deserialize)]
+            struct Grant {
+                token: String,
+            }
+            let token = response.json::<Grant>().await?.token;
+            ensure!(
+                !token.is_empty()
+                    && !token.contains(char::is_whitespace)
+                    && token != *self.token.lock().unwrap(),
+                "Invalid Nix grant"
+            );
+            Ok(token)
+        })
+    }
+
+    pub fn revoke(&self, token: &str) -> Result<()> {
+        let request = self.http.delete(self.url.join("weir")?).bearer_auth(token);
+        let response = self.runtime.block_on(async { request.send().await })?;
+        ensure!(
+            matches!(response.status(), Status::NO_CONTENT | Status::UNAUTHORIZED),
+            "Could not revoke Nix access ({})",
+            response.status()
+        );
+        Ok(())
+    }
     pub fn new(origin: &str) -> Result<Self> {
         let url = Url::parse(origin).map_err(|_| {
             anyhow::anyhow!("Invalid WEIRWALL_URL. Use an address such as https://weirwall.example")

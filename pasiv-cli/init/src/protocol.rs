@@ -29,6 +29,9 @@ pub const PORT: u32 = 1025;
 #[derive(Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct Defaults {
+    /// Optional wrapper for both default and explicit guest commands.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub entrypoint: Vec<String>,
     pub args: Vec<String>,
     pub env: Vec<String>,
     pub dir: String,
