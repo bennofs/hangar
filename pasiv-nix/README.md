@@ -236,13 +236,13 @@ A coordinator failure surfaces as a Nix error, including for `preferLocalBuild`.
   update publishes the complete set of files, directories and literal symlinks.
   Evaluators that cloned the mount namespace share the same publications.
   The daemon then loads registrations in one database transaction.
-* Before creating a device, the client checks its aligned PMEM file blocks
-  and metadata against every active device lease, including private images,
-  earlier increments in the batch and devices held by open files after GC.
-  This check runs under the client lock, including for append-only stores.
-  Each lease is persisted before device creation. A conflict blocks the
-  update until the old device disappears. A merged image is only a boot
-  baseline when no previous images are active.
+* Each 272-byte entry in the StoreFS root `STORE_UPDATE` batch carries
+  a descriptor, flags, name and a 64-bit data offset. For managed images
+  this offset is the byte length of the EROFS metadata prepended to the
+  PMEM volume, including when a loop device supplies private metadata.
+  Local images, bootstrap images and disposable builders use zero.
+  At boot the client refuses to mount a new baseline while earlier store
+  devices are still busy.
 * On a same-boot restart the client replays the journaled view first.
   It verifies existing EROFS routes with the kernel and reuses their
   original inodes. An interrupted update can therefore finish registration
@@ -291,14 +291,27 @@ Each GC starts a new round identified by its generation. Normal publications
 do not restart the round. After switching, clients send the installed
 generation and coalesced physical ranges. Clients read manifests, registration
 data and tree indexes with direct I/O because another VM can reuse a block
-without invalidating the local page cache. A surviving route or open descriptor
-pins its device’s metadata and all file ranges reachable through it until
-deferred removal completes. A single surviving path can retain a whole layer.
+without invalidating the local page cache. The coordinator excludes current
+catalog data from the retired set. The client also protects the original
+file blocks of private paths and paths that rejoined the catalog while
+keeping an older inode. It saves those offsets for later reconstruction.
 
-Even after device removal, a pipe filled by `vmsplice` can hold DAX pages.
-Clients query `/dev/pasiv-dax` for residual references on retired pages
-outside their leases. This is safe only while no new mapping can reach
-those pages. Within a round a client can only release pins.
+Each managed device-mapper name records the PMEM range of its EROFS
+metadata. The client protects that range until deferred removal finishes,
+even across a daemon restart. Private loop devices record an empty range.
+Registration data and tree indexes can be recycled independently once
+clients have switched catalogs.
+
+The client verifies the recorded store mount ID and queries the remaining
+retired candidates with the privileged `STORE_PINS` ioctl on the StoreFS
+root. StoreFS derives reachable file blocks from EROFS for retired routes
+with surviving references. An unread file or an open directory with
+unvisited descendants still protects its data while unrelated retired
+paths in the same layer can release theirs. The bitmap also covers DAX
+pages held by `vmsplice` after the last file and mapping close.
+The scan holds `client.lock` and skips interrupted updates until replay
+finishes. Coordinator requests run outside the scan lock.
+Within a round a client can only release pins.
 When all members have acknowledged the round,
 the coordinator recycles unpinned retired space, including obsolete metadata
 and unused reservations. Reuse does not shrink the host backing file.
@@ -350,7 +363,8 @@ It boots two disposable VMs with a temporary shared PMEM file.
 The writer exercises publication and the worker in one test VM. It also
 runs the packaged daemon and coordinator with a simulated build weir and
 checks that stock commands see and reuse a published result. It retains
-the same inode across ten missed publications and collection and drops the private pins after close. The reader
+the same inode across ten missed publications and collection. A pipe then
+holds a single DAX page across another collection until drained. The reader
 uses discard-writes mapping, checks DAX and verifies incremental publication with a pending
 local derivation and an open descriptor. It checks the mount namespace,
 negative lookup invalidation, failed batch atomicity, interrupted publication,
@@ -360,8 +374,10 @@ nested directory descriptors. This test bypasses the Pasiv service.
 A separate guest checks root metadata, data and xattrs across remounts, GNU find traversal,
 directory offsets and inode numbers, hardlinks, shared statfs, immutability, writable file operations,
 cached and scoped lookup, `RESOLVE_NO_XDEV`, cwd and `/proc` paths,
-recursive sandbox binds and updates in a cloned mount namespace. It also checks that an open file
-pins a retired image and the lease disappears after close. To run just these
+recursive sandbox binds and updates in a cloned mount namespace. It also checks that an unread
+file and a directory with unvisited descendants keep their data and EROFS
+metadata pinned while a retired sibling releases its blocks. Closing each
+descriptor releases its data and the final close releases the metadata. To run just these
 checks, set `PN_GUEST_ONLY=vfs`.
 
 ### Cached pathname benchmark

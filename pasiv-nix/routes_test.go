@@ -16,13 +16,16 @@ func TestStoreRoute(t *testing.T) {
 	}
 	name := strings.Repeat("a", 32) + "-" + strings.Repeat("b", 211)
 	r := storeRoute(assertEROFS, prefix+name)
-	if unsafe.Sizeof(r) != 264 || r.FD != -2 || r.Flags != 0 || string(r.Name[:len(name)]) != name || r.Name[len(name)] != 0 {
+	if unsafe.Sizeof(r) != 272 || unsafe.Offsetof(r.DataOffset) != 264 || unsafe.Sizeof(daxQuery{}) != 528 {
+		t.Fatal("incorrect StoreFS ABI")
+	}
+	if r.DataOffset != 0 || r.FD != -2 || r.Flags != 0 || string(r.Name[:len(name)]) != name || r.Name[len(name)] != 0 {
 		t.Fatal("incorrect route entry")
 	}
 	rejected(t, func() { storeRoute(1, prefix+name+"/child") })
 }
 
-func TestImageFootprints(t *testing.T) {
+func TestManagedRoute(t *testing.T) {
 	s := fixture(t)
 	p := prefix + strings.Repeat("a", 32) + "-tree"
 	start := s.reserve(3 * block)
@@ -33,42 +36,51 @@ func TestImageFootprints(t *testing.T) {
 	if must(unix.FcntlInt(volume.Fd(), unix.F_GETFL, 0))&unix.O_DIRECT == 0 {
 		t.Fatal("metadata reads must bypass the page cache")
 	}
-	blocks := index(volume, l).blocks()
-	if !slices.Equal(blocks, []Extent{{start, 2 * block}}) {
-		t.Fatalf("append-only footprint %v", blocks)
+	if managedRoute(1, p, l.Meta.Length).DataOffset != uint64(l.Meta.Length) {
+		t.Fatal("lost EROFS data offset")
 	}
-	var images imageSet
-	images.add(ranges(append(l.metadata(), blocks...)))
-	// Both the partial last file page and every metadata extent are busy.
-	for _, e := range append(l.metadata(), Extent{start + block, block}) {
-		rejected(t, func() { images.add([]Extent{{e.Offset, block}}) })
+	rejected(t, func() { managedRoute(1, p, 0) })
+	rejected(t, func() { managedRoute(1, p, block+1) })
+	m := Mounted{Private: index(volume, l), Reused: Trees{p + "-reused": {Kind: 'f', Offset: start + 2*block, Size: block}}}
+	want := ranges([]Extent{l.Meta, {start, 3 * block}})
+	if got := m.publishedPins([]Extent{l.Meta}); !slices.Equal(got, want) {
+		t.Fatalf("published pins %v, want %v", got, want)
 	}
-	// A hole in the dm-linear prefix is free. The next image sees it claimed.
-	hole := []Extent{{start + 2*block, block}}
-	images.add(hole)
-	rejected(t, func() { images.add(hole) })
 }
 
 func TestActiveImages(t *testing.T) {
 	dir := t.TempDir()
 	c := Config{State: dir, Role: "client"}
-	check(os.Mkdir(dir+"/devices", 0700))
-	check(os.WriteFile(dir+"/dmsetup", []byte("#!/bin/sh\necho pn-orphan\necho pn-private\n"), 0755))
 	t.Setenv("PATH", dir)
-	for i, name := range []string{"pn-orphan", "pn-private", "pn-released"} {
-		save(dir+"/devices/"+name, DeviceLease{[]Extent{{int64(i+2) * block, block}}})
+	devices := func(names string) {
+		check(os.WriteFile(dir+"/dmsetup", []byte("#!/bin/sh\necho worker-pn-builder\n"+names), 0755))
 	}
-	images := c.activeImages()
-	if !images.busy || !slices.Equal(images.pins, []Extent{{2 * block, 2 * block}}) {
-		t.Fatalf("wrong active leases %v", images)
+	devices("")
+	if busy, _ := c.activeImages(); busy {
+		t.Fatal("builder counted as managed")
 	}
-	rejected(t, func() { images.add([]Extent{{3 * block, block}}) })
-	images.add([]Extent{{4 * block, block}})
-	if _, err := os.Stat(dir + "/devices/pn-released"); !os.IsNotExist(err) {
-		t.Fatal("stale lease")
+	devices("echo pn-42-123-0-0")
+	if busy, pins := c.activeImages(); !busy || len(pins) != 0 {
+		t.Fatal("private loop must count as busy with no PMEM metadata")
 	}
-	check(os.Remove(dir + "/devices/pn-orphan"))
+	devices("echo pn-42-124-8192-4096")
+	if busy, pins := c.activeImages(); !busy || !slices.Equal(pins, []Extent{{8192, 4096}}) {
+		t.Fatal("lost active EROFS metadata")
+	}
+	devices("echo pn-orphan")
 	rejected(t, func() { c.activeImages() })
+}
+
+func TestPinSnapshotSkipsInterruptedPrune(t *testing.T) {
+	c := Config{State: t.TempDir()}
+	save(c.State+"/mounted", Mounted{Boot: bootID(), Round: 1, Generation: 2})
+	if _, ok := c.pinSnapshot(2, nil); ok {
+		t.Fatal("scanned a different round")
+	}
+	save(c.State+"/pending-view", pendingView{Boot: bootID(), Prune: true})
+	if _, ok := c.pinSnapshot(1, nil); ok {
+		t.Fatal("scanned during interrupted prune")
+	}
 }
 
 func TestLiveResetOnlyMountsIncrement(t *testing.T) {
@@ -116,8 +128,13 @@ func TestLivePublication(t *testing.T) {
 		t.Fatal("expected a full catalog for retention and just the increment for registration")
 	}
 	m := Mounted{Private: Trees{fresh: {}}}
-	kept, dead := m.retainedPaths(s.f, pub.known, false, false)
+	kept, dead := retainedPaths(m.Private, pub.known, false, false)
 	if len(kept) != 0 || len(dead) != 0 || m.Private[fresh] == nil {
 		t.Fatal("returning a private path to the shared catalog must preserve its existing route")
+	}
+	m.Layers = v.Layers
+	m.Reused, m.Private = m.Private, kept
+	if m.retentionCandidates(volume, true)[fresh] != m.Reused[fresh] {
+		t.Fatal("reconstruction switched to the unpinned catalog copy")
 	}
 }

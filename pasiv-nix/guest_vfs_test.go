@@ -59,7 +59,8 @@ func TestGuestVFS(t *testing.T) {
 	check(os.Chmod(target, 0755))
 	check(unix.Close(root))
 	check(unix.Unmount(target, 0))
-	withGuestPaths(t, func(t *testing.T, direct, upper int, name, _ string) {
+	rejected(t, func() { c.openRoot(true, false) })
+	withGuestPaths(t, func(t *testing.T, direct, upper int, name, _ string, churn route) {
 		verify()
 		var value [3]byte
 		require(guestStat(persist).Ino == ino && string(must(os.ReadFile(persist))) == "durable", "local inode lost on remount")
@@ -73,7 +74,7 @@ func TestGuestVFS(t *testing.T) {
 		testWritable(t)
 		testMixedInodes(t, direct, upper, name, boot)
 		testDirectIO(t, direct, upper, name)
-		testTransitions(t, direct, upper, name)
+		testTransitions(t, upper, name, churn)
 		testRouteIdentity(t)
 		testRootHardlinks(t)
 		for _, dir := range []string{target, prefix + "local", prefix + name, boot} {
@@ -430,7 +431,7 @@ func TestGuestNamespace(t *testing.T) {
 	require(string(must(os.ReadFile(path))) == "data", "namespace missed publication")
 }
 
-func testTransitions(t *testing.T, direct, root int, name string) {
+func testTransitions(t *testing.T, root int, name string, churn route) {
 	path := prefix + name
 	dir := must(os.Open(path))
 	defer dir.Close()
@@ -473,7 +474,7 @@ func testTransitions(t *testing.T, direct, root int, name string) {
 	control := must(os.Open(target))
 	defer control.Close()
 	open(name+"/../"+other, 0, unix.ENOENT)
-	check(updateRoutes(int(control.Fd()), []route{storeRoute(direct, prefix+other)}))
+	check(updateRoutes(int(control.Fd()), []route{churn}))
 	sibling := must(os.Open(prefix + other))
 	defer sibling.Close()
 	require(mountID(root) == mountID(int(dir.Fd())) && mountID(root) == mountID(int(sibling.Fd())), "objects crossed mounts")

@@ -89,7 +89,7 @@ func (s *Store) layer(objects map[string]*Object, end int64) Layer {
 	if len(objects) > 0 {
 		l.DB = s.append(registration(objects))
 	}
-	// Even append-only clients need an exact pre-mount footprint.
+	// Clients use the index to reconstruct retained paths at collection.
 	trees := Trees{}
 	for p, o := range objects {
 		trees[p] = o.Tree

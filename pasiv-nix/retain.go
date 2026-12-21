@@ -40,7 +40,7 @@ func retain(candidates Trees, known map[string]bool) Trees {
 
 // The unnamed file lives on the client's state filesystem. LOOP_AUTOCLEAR
 // keeps it alive exactly while the dm target references it.
-func (c Config) privateLower(t Trees, images *imageSet) int {
+func (c Config) privateLower(t Trees) (int, int64) {
 	end := must(os.Stat(c.Volume)).Size()
 	if end == 0 {
 		volume := must(os.Open(c.Volume))
@@ -59,61 +59,42 @@ func (c Config) privateLower(t Trees, images *imageSet) int {
 	check(file.Sync())
 	loop := loopDevice(file, os.O_RDONLY, unix.LO_FLAGS_READ_ONLY)
 	defer loop.Close()
-	return c.lower(Layer{Meta: Extent{Length: int64(len(data))}, Data: end}, loop.Name(), images, append([]Extent{}, t.blocks()...))
+	length := int64(len(data))
+	return c.lower(Layer{Meta: Extent{Length: length}, Data: end}, loop.Name()), length
 }
 
-// Journal before creating each device, including intermediate mounts that
-// may survive an interrupted rotation. A deferred dm removal completes only
-// after the last open file, mmap and detached mount releases the device.
-type DeviceLease struct {
-	Pins []Extent
-}
+// The dm name records exactly the PMEM metadata mapped by this device.
+// It survives daemon crashes and disappears atomically with the device.
+// Private loop metadata lives off-volume, but still counts as busy at boot.
+const imageName = "pn-%d-%d-%d-%d"
 
-// Serialized by client.lock. Deferred removal keeps the device visible
-// through the last detached dirfd, mmap or route, even across a crash.
-func (c Config) activeImages() imageSet {
+func (c Config) activeImages() (busy bool, metadata []Extent) {
 	if c.Role == "builder" {
-		return imageSet{}
+		return false, nil
 	}
-	check(os.MkdirAll(c.State+"/devices", 0700))
-	active := map[string]bool{}
 	for _, name := range strings.Fields(run(nil, "dmsetup", "info", "-c", "--noheadings", "-o", "name")) {
-		if strings.HasPrefix(name, "pn-") {
-			active[name] = true
-		}
-	}
-	var images imageSet
-	for _, e := range must(os.ReadDir(c.State + "/devices")) {
-		if strings.HasPrefix(e.Name(), ".") {
+		if !strings.HasPrefix(name, "pn-") {
 			continue
 		}
-		path := c.State + "/devices/" + e.Name()
-		if !active[e.Name()] {
-			check(os.Remove(path))
-			continue
+		busy = true
+		var pid int
+		var stamp int64
+		var e Extent
+		_, err := fmt.Sscanf(name, imageName, &pid, &stamp, &e.Offset, &e.Length)
+		check(err)
+		require(fmt.Sprintf(imageName, pid, stamp, e.Offset, e.Length) == name, "invalid store device name")
+		if e != (Extent{}) {
+			require(e.Offset >= 2*block && e.Offset%block == 0 && e.Length > 0 && e.Length%block == 0 && e.Offset <= 1<<44-e.Length, "invalid store metadata")
+			metadata = append(metadata, e)
 		}
-		var d DeviceLease
-		require(load(path, &d) && d.Pins != nil, "missing device footprint")
-		images.pins = append(images.pins, d.Pins...)
-		images.busy = true
-		delete(active, e.Name())
 	}
-	require(len(active) == 0, "active store device without a lease")
-	images.pins = ranges(images.pins)
-	return images
+	return busy, metadata
 }
 
-type imageSet struct {
-	pins []Extent
-	busy bool
-}
-
-// Compare the actual EROFS file blocks and metadata, not the whole
-// dm-linear address space. Include earlier images from this same rotation.
-func (images *imageSet) add(pins []Extent) {
-	require(slices.Equal(subtract(pins, images.pins), pins), "store image overlaps an active device")
-	images.pins = ranges(append(images.pins, pins...))
-	images.busy = true
+// The coordinator already excludes current catalog blocks from retirement.
+// Private paths and reused inodes can still refer to older physical copies.
+func (m Mounted) publishedPins(metadata []Extent) []Extent {
+	return ranges(append(append(metadata, m.Private.blocks()...), m.Reused.blocks()...))
 }
 
 type Ack struct {
@@ -122,18 +103,19 @@ type Ack struct {
 	Pins    []Extent
 }
 
-func (c Config) pinSnapshot(prev Ack) (Request, bool) {
+// Fetch candidates outside client.lock, then validate the checkpoint again.
+// An interrupted prune can have dropped routes still needed by replay.
+func (c Config) pinSnapshot(round int, candidates []Extent) (Request, bool) {
 	defer lock(c.State + "/client.lock")()
 	m := c.mounted()
-	if m.Round == 0 || !m.active() {
+	if !m.active() || m.Round != round || load(c.State+"/pending-view", &pendingView{}) {
 		return Request{}, false
 	}
-	if !prev.Pending && prev.Round == m.Round && len(prev.Pins) == 0 {
-		return Request{}, false
-	}
-	images := c.activeImages()
-	pins := append(images.pins, m.Private.blocks()...)
-	return Request{Op: "pins", Since: m.Generation, Round: m.Round, Pins: ranges(pins)}, true
+	root := c.openRoot(true, false)
+	defer unix.Close(root)
+	_, metadata := c.activeImages()
+	pins := c.storePins(root, candidates, m.publishedPins(metadata))
+	return Request{Op: "pins", Since: m.Generation, Round: round, Pins: pins}, true
 }
 
 func (c Config) acknowledge() {
@@ -141,17 +123,20 @@ func (c Config) acknowledge() {
 	path := c.State + "/dax-ack"
 	var prev Ack
 	load(path, &prev)
-	req, ok := c.pinSnapshot(prev)
-	if !ok {
+	m := c.mounted()
+	if m.Round == 0 || !m.active() || (!prev.Pending && prev.Round == m.Round && len(prev.Pins) == 0) {
 		return
 	}
 	candidates := prev.Pins
-	if prev.Round != req.Round {
-		reply := c.rpc(Request{Op: "retired", Since: req.Since, Round: req.Round}, nil)
-		require(reply.Candidates != nil && reply.Candidates.Round == req.Round, "missing retired ranges")
+	if prev.Round != m.Round {
+		reply := c.rpc(Request{Op: "retired", Since: m.Generation, Round: m.Round}, nil)
+		require(reply.Candidates != nil && reply.Candidates.Round == m.Round, "missing retired ranges")
 		candidates = reply.Candidates.Pins
 	}
-	req.Pins = c.daxPins(candidates, req.Pins)
+	req, ok := c.pinSnapshot(m.Round, candidates)
+	if !ok {
+		return
+	}
 	if !prev.Pending && prev.Round == req.Round && slices.Equal(prev.Pins, req.Pins) {
 		return
 	}

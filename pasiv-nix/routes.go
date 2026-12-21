@@ -12,7 +12,7 @@ import (
 // EROFS mount. Bootstrap entries remain as fallbacks until unmount.
 // Negative FDs operate only on normal publications.
 const (
-	routeUpdate   = 0x4010b702
+	routeUpdate   = 0x4010b704
 	bootstrapFlag = 1
 	dropRoute     = -1
 	assertEROFS   = -2
@@ -21,13 +21,14 @@ const (
 )
 
 type route struct {
-	FD    int32
-	Flags uint32
-	Name  [256]byte
+	FD         int32
+	Flags      uint32
+	Name       [256]byte
+	DataOffset uint64 // bytes of EROFS metadata before the raw PMEM volume
 }
 
 type routeBatch struct {
-	Entries  uint64
+	Entries  *route
 	Count    uint32
 	Reserved uint32
 }
@@ -39,13 +40,20 @@ func storeRoute(fd int, path string) route {
 	return r
 }
 
+func managedRoute(fd int, path string, dataOffset int64) route {
+	require(dataOffset > 0 && dataOffset%block == 0, "invalid EROFS data offset")
+	r := storeRoute(fd, path)
+	r.DataOffset = uint64(dataOffset)
+	return r
+}
+
 // StoreFS validates the entire batch before changing any visible names.
 func updateRoutes(root int, routes []route) error {
 	if len(routes) == 0 {
 		return nil
 	}
 	batch := routeBatch{
-		Entries: uint64(uintptr(unsafe.Pointer(unsafe.SliceData(routes)))),
+		Entries: unsafe.SliceData(routes),
 		Count:   uint32(len(routes)),
 	}
 	_, _, errno := unix.Syscall(unix.SYS_IOCTL, uintptr(root), routeUpdate, uintptr(unsafe.Pointer(&batch)))

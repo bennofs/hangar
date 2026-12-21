@@ -32,7 +32,7 @@ func (s *Store) announce() {
 }
 
 // Other VMs can overwrite recycled blocks without invalidating our page
-// cache. A stale index can omit live file blocks from a device lease.
+// cache. A stale index can omit live file blocks from a retained tree.
 // FADV_DONTNEED is advisory, so bypass the cache for all publication reads.
 func (c Config) openMetadata() *os.File {
 	return must(os.OpenFile(c.Volume, os.O_RDONLY|unix.O_DIRECT, 0))

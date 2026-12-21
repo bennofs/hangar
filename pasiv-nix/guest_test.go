@@ -168,11 +168,6 @@ func testGuestRoutes(t *testing.T, c Config, before Mounted, v View, backing hel
 		}
 	}
 	require(!routed(root, covered) && string(must(os.ReadFile(covered))) == "bootstrap", "bootstrap not restored")
-	// A detached image still held by open files must block overlapping mounts.
-	images := c.activeImages()
-	volume := c.openMetadata()
-	defer volume.Close()
-	rejected(t, func() { images.add(index(volume, v.Layers[0]).blocks()) })
 	backing.checkRemoved(t)
 	routedTree.checkSnapshot(t)
 	// Publish a different immutable subtree under exactly the same name.
@@ -316,17 +311,17 @@ func testGuestDaemon(t *testing.T, coordinator Config) {
 			require(len(pins) > 0 && client.mounted().Private[path] != nil, "missing runtime pin")
 			protected := false
 			for _, l := range before.Layers {
-				if len(subtract(l.metadata(), pins)) == 0 {
+				if len(subtract([]Extent{l.Meta}, pins)) == 0 {
 					protected = true
 				}
 			}
-			require(protected, "lost device lease")
+			require(protected, "lost active EROFS metadata")
 			require(os.SameFile(must(fd.Stat()), must(os.Stat(path))), "GC replaced retained inode")
 			require(string(must(os.ReadFile(path))) == "from-weir", "private layer inaccessible")
 			require(string(readAt(fd, 0, 9)) == "from-weir", "detached file inaccessible")
 			t.Log("runtime path retained across global collection")
-			// Leave just a pipe buffer referencing the DAX page. In the
-			// second round even the device journal will already be gone.
+			// Leave just a pipe buffer referencing the DAX page. The
+			// second collection must find it even after route eviction.
 			page := Extent{client.mounted().Private[path].Offset, block}
 			data := must(unix.Mmap(int(fd.Fd()), 0, block, unix.PROT_READ, unix.MAP_SHARED))
 			r, w, err := os.Pipe()

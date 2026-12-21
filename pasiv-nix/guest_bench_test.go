@@ -47,7 +47,7 @@ func TestGuestPaths(t *testing.T) {
 	withGuestPaths(t, benchmarkPaths)
 }
 
-func withGuestPaths(t *testing.T, run func(*testing.T, int, int, string, string)) {
+func withGuestPaths(t *testing.T, run func(*testing.T, int, int, string, string, route)) {
 	c := Config{State: "/state", Volume: "/dev/pmem0", Role: "client"}
 	defer lock(c.State + "/client.lock")()
 	s := openStore(c)
@@ -61,30 +61,79 @@ func withGuestPaths(t *testing.T, run func(*testing.T, int, int, string, string)
 	}
 	check(os.Symlink("file", tmp+"/link"))
 	other := name + "-churn"
-	s.publish(map[string]*Object{prefix + name: s.local(tmp), prefix + other: s.local(tmp)})
+	cold := prefix + name + "-cold"
+	subtree := prefix + name + "-subtree"
+	s.publish(map[string]*Object{
+		prefix + name: s.local(tmp), prefix + other: s.local(tmp),
+		cold: s.local(tmp + "/file"), subtree: s.local(tmp),
+	})
 	l := s.Merged
-	images := c.activeImages()
-	require(!images.busy, "expected a fresh VM")
+	busy, _ := c.activeImages()
+	require(!busy, "expected a fresh VM")
 	root := c.storeRoot()
 	defer unix.Close(root)
-	direct := c.lower(l, c.Volume, &images, ranges(append(l.metadata(), index(s.f, l).blocks()...)))
-	check(updateRoutes(root, []route{storeRoute(direct, prefix+name)}))
+	volume := c.openMetadata()
+	defer volume.Close()
+	trees := index(volume, l)
+	direct := c.lower(l, c.Volume)
+	check(updateRoutes(root, []route{managedRoute(direct, prefix+name, l.Meta.Length)}))
 	upper := must(unix.Openat(root, ".", unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0))
 	defer unix.Close(upper)
-	run(t, direct, upper, name, deep)
-	held := must(unix.Openat(upper, name+"/file", unix.O_RDONLY, 0))
+	run(t, direct, upper, name, deep, managedRoute(direct, prefix+other, l.Meta.Length))
+	// Neither the file nor the descendants of this directory have been read.
+	check(updateRoutes(root, []route{managedRoute(direct, cold, l.Meta.Length), managedRoute(direct, subtree, l.Meta.Length)}))
+	held := must(os.Open(cold))
+	defer held.Close()
+	dir := must(os.Open(subtree))
+	defer dir.Close()
 	check(unix.Close(direct))
-	check(updateRoutes(root, []route{storeRoute(dropRoute, prefix+name)}))
-	require(c.activeImages().busy, "open file lost device lease")
-	check(unix.Close(held))
-	deadline := time.Now().Add(5 * time.Second)
-	for c.activeImages().busy && time.Now().Before(deadline) {
-		time.Sleep(50 * time.Millisecond)
+	candidates := ranges(append(l.metadata(), trees.blocks()...))
+	wait := func(want []Extent) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			_, metadata := c.activeImages()
+			got := c.storePins(root, candidates, ranges(metadata))
+			if slices.Equal(got, want) {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("StoreFS pins %v, want %v", got, want)
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
 	}
-	require(len(must(os.ReadDir(c.State+"/devices"))) == 0, "leaked device lease")
+	// Live publications contribute no kernel pins. Only EROFS metadata
+	// stays busy in userspace, even though the candidates include DB and index.
+	wait([]Extent{l.Meta})
+	check(updateRoutes(root, []route{storeRoute(dropRoute, prefix+name), storeRoute(dropRoute, cold), storeRoute(dropRoute, subtree)}))
+	survivors := Trees{cold: trees[cold], subtree: trees[subtree]}
+	wait(ranges(append([]Extent{l.Meta}, survivors.blocks()...)))
+	child := os.NewFile(uintptr(must(unix.Openat(int(dir.Fd()), deep, unix.O_RDONLY, 0))), deep)
+	require(string(readAt(child, 0, 4)) == "data", "unfaulted subtree lost its data")
+	check(child.Close())
+	check(dir.Close())
+	delete(survivors, subtree)
+	wait(ranges(append([]Extent{l.Meta}, survivors.blocks()...)))
+	require(string(readAt(held, 0, 4)) == "data", "unfaulted file lost its data")
+	check(held.Close())
+	wait(nil)
+
+	// A reconstructed private image has its own metadata length and no
+	// PMEM metadata hold. Its surviving file still uses raw arena offsets.
+	fd, offset := c.privateLower(survivors)
+	check(updateRoutes(root, []route{managedRoute(fd, cold, offset)}))
+	check(unix.Close(fd))
+	private := must(os.Open(cold))
+	defer private.Close()
+	check(updateRoutes(root, []route{storeRoute(dropRoute, cold)}))
+	wait(survivors.blocks())
+	require(string(readAt(private, 0, 4)) == "data", "private file lost its data")
+	check(private.Close())
+	wait(nil)
 }
 
-func benchmarkPaths(t *testing.T, direct, upper int, name, deep string) {
+func benchmarkPaths(t *testing.T, direct, upper int, name, deep string, churn route) {
 	other := name + "-churn"
 	root := must(unix.Openat(upper, ".", unix.O_DIRECTORY|unix.O_CLOEXEC, 0))
 	defer unix.Close(root)
@@ -167,7 +216,7 @@ func benchmarkPaths(t *testing.T, direct, upper int, name, deep string) {
 	previous := -1
 	var st unix.Statx_t
 	for range 500 {
-		check(updateRoutes(root, []route{storeRoute(direct, prefix+other)}))
+		check(updateRoutes(root, []route{churn}))
 		if previous >= 0 {
 			check(unix.Statx(previous, deep, 0, unix.STATX_BASIC_STATS, &st))
 			require(st.Size == 4, "lost snapshot after republication")

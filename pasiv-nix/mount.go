@@ -16,6 +16,7 @@ import (
 type Mounted struct {
 	Round      int
 	Private    Trees
+	Reused     Trees
 	Generation int
 	Layers     []Layer
 	Boot       string
@@ -68,8 +69,11 @@ func (c Config) apply(v View, prune, replay bool) {
 
 	volume := c.openMetadata()
 	defer volume.Close()
-	images := c.activeImages()
-	root := c.openRoot(active, images.busy)
+	var bootBusy bool
+	if !active {
+		bootBusy, _ = c.activeImages()
+	}
+	root := c.openRoot(active, bootBusy)
 	defer unix.Close(root)
 	if !replay {
 		save(c.State+"/pending-view", pendingView{Boot: bootID(), View: v, Prune: prune})
@@ -79,20 +83,24 @@ func (c Config) apply(v View, prune, replay bool) {
 	pub := readPublication(volume, v, active, newRound)
 	collect := newRound && c.Role != "builder"
 	require(!collect || v.Reset, "collection requires a full catalog")
-	private, dead := m.retainedPaths(volume, pub.known, collect, prune)
+	candidates := m.retentionCandidates(volume, collect)
+	private, dead := retainedPaths(candidates, pub.known, collect, prune)
+	if !active {
+		m.Reused = nil
+	} else if collect {
+		maps.DeleteFunc(m.Reused, func(path string, _ *Node) bool { return !pub.known[path] })
+	}
 	routes := retireRoutes(root, dead)
 
-	// Check only devices present at boot, before opening any new images.
-	bootBusy := !active && images.busy
 	if !active {
 		missing, existing := privateRoutes(root, private, replay)
 		routes = append(routes, existing...)
 		if len(missing) > 0 {
 			require(!bootBusy, "private image still in use during boot")
-			fd := c.privateLower(missing, &images)
+			fd, offset := c.privateLower(missing)
 			defer unix.Close(fd)
 			for path := range missing {
-				routes = append(routes, storeRoute(fd, path))
+				routes = append(routes, managedRoute(fd, path, offset))
 			}
 		}
 	}
@@ -105,15 +113,25 @@ func (c Config) apply(v View, prune, replay bool) {
 			_, wasPrivate := m.Private[path]
 			reuse := replay || active && (wasPrivate || v.Reset)
 			if reuse && routed(root, path) {
+				if active && candidates[path] != nil {
+					if m.Reused == nil {
+						m.Reused = Trees{}
+					}
+					m.Reused[path] = candidates[path]
+				}
 				routes = append(routes, storeRoute(assertEROFS, path))
 				continue
 			}
 			if fd < 0 {
 				require(!bootBusy, "cannot mount boot image while previous images are active")
-				fd = c.mountLayer(volume, group.layer, &images)
+				fd = c.lower(group.layer, c.Volume)
 				defer unix.Close(fd)
 			}
-			routes = append(routes, storeRoute(fd, path))
+			if c.Role == "builder" {
+				routes = append(routes, storeRoute(fd, path))
+			} else {
+				routes = append(routes, managedRoute(fd, path, group.layer.Meta.Length))
+			}
 		}
 	}
 	check(updateRoutes(root, routes))
@@ -228,25 +246,27 @@ func publicationOrder(db []byte) []string {
 	return order
 }
 
-// Keep m.Private intact until publication. Its old membership determines
-// which shared names can reuse an existing private image.
-func (m Mounted) retainedPaths(volume *os.File, known map[string]bool, collect, prune bool) (Trees, []string) {
-	candidates := maps.Clone(m.Private)
-	if !collect && !prune {
-		for path := range candidates {
-			if known[path] {
-				delete(candidates, path)
-			}
-		}
-		return candidates, nil
+// Republished paths can have new offsets in the catalog while their
+// original inodes remain routed. Reconstruct from the pinned copies
+// if a later collection makes them private again.
+func (m Mounted) retentionCandidates(volume *os.File, collect bool) Trees {
+	if !collect {
+		return m.Private
 	}
-	if collect {
-		if candidates == nil {
-			candidates = Trees{}
-		}
-		for _, layer := range m.Layers {
-			maps.Copy(candidates, index(volume, layer))
-		}
+	candidates := Trees{}
+	maps.Copy(candidates, m.Private)
+	for _, layer := range m.Layers {
+		maps.Copy(candidates, index(volume, layer))
+	}
+	maps.Copy(candidates, m.Reused)
+	return candidates
+}
+
+func retainedPaths(candidates Trees, known map[string]bool, collect, prune bool) (Trees, []string) {
+	if !collect && !prune {
+		kept := maps.Clone(candidates)
+		maps.DeleteFunc(kept, func(path string, _ *Node) bool { return known[path] })
+		return kept, nil
 	}
 	kept := retain(candidates, known)
 	var dead []string

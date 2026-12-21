@@ -27,15 +27,13 @@ func mountID(fd int) uint64 {
 
 func (c Config) openRoot(active, busy bool) int {
 	fd := must(unix.Open(target, unix.O_DIRECTORY|unix.O_CLOEXEC, 0))
-	if active {
-		return fd
-	}
 	// A crash can leave the boot mount attached before registration.
 	var root storeMount
 	if load(c.State+"/store-root", &root) && root.Boot == bootID() && root.ID == mountID(fd) {
 		return fd
 	}
 	unix.Close(fd)
+	require(!active, "store root mount changed")
 	require(!busy, "previous store images still in use")
 	return c.storeRoot()
 }
@@ -127,7 +125,7 @@ func (c Config) storeImage() *os.File {
 	return must(os.OpenFile(path, os.O_RDWR, 0))
 }
 
-// Local images use their own loop devices, with no PMEM extents to lease.
+// Local images use their own loop devices, with no PMEM extents to pin.
 // The detached mount pins the autoclearing loop for the lifetime of its routes.
 func localEROFS(path string) *os.File {
 	file := must(os.Open(path))
@@ -140,25 +138,17 @@ func localEROFS(path string) *os.File {
 	return os.NewFile(uintptr(fd), path)
 }
 
-func (c Config) mountLayer(volume *os.File, layer Layer, images *imageSet) int {
-	var pins []Extent
-	if c.Role != "builder" {
-		pins = ranges(append(layer.metadata(), index(volume, layer).blocks()...))
-	}
-	return c.lower(layer, c.Volume, images, pins)
-}
-
 // Expose layer metadata followed by the shared data arena. The mount keeps
 // the device alive after deferred removal, even if an open file outlives GC.
-func (c Config) lower(l Layer, source string, images *imageSet, pins []Extent) int {
-	name := fmt.Sprintf("pn-%d-%d-%d", os.Getpid(), l.Meta.Offset, time.Now().UnixNano())
+func (c Config) lower(l Layer, source string) int {
+	var meta Extent
+	if source == c.Volume {
+		meta = l.Meta
+	}
+	name := fmt.Sprintf(imageName, os.Getpid(), time.Now().UnixNano(), meta.Offset, meta.Length)
 	if c.Role == "builder" {
 		// Disposable workers have separate state, including in the VM tests.
 		name = "worker-" + name
-	} else {
-		require(pins != nil, "missing store image footprint")
-		images.add(pins)
-		save(c.State+"/devices/"+name, DeviceLease{pins})
 	}
 	sectors := l.Meta.Length / 512
 	table := fmt.Sprintf("0 %d linear %s %d\n%d %d linear %s 0", sectors, source, l.Meta.Offset/512, sectors, l.Data/512, c.Volume)

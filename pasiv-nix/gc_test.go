@@ -152,26 +152,24 @@ func TestRetiredCandidates(t *testing.T) {
 
 func TestScanPins(t *testing.T) {
 	candidates := []Extent{{2 * block, 4100 * block}}
-	leases := []Extent{{block, 2 * block}, {4100 * block, 3 * block}}
 	var queried []Extent
-	got := scanPins(candidates, leases, func(q *daxQuery) {
+	got := scanPins(candidates, nil, func(q *daxQuery) {
 		queried = append(queried, Extent{int64(q.Offset), int64(q.Count) * block})
 		if len(queried) == 1 {
-			q.Busy[0] = 1 << 63
+			q.Busy[0] = 1 | 1<<63
 			q.Busy[1] = 1
 			q.Busy[63] = 1 << 63
 		} else {
-			q.Busy[0] = 1
+			q.Busy[0] = 7
 		}
 	})
-	if !slices.Equal(queried, []Extent{{3 * block, 4096 * block}, {4099 * block, block}}) {
+	if !slices.Equal(queried, []Extent{{2 * block, 4096 * block}, {4098 * block, 4 * block}}) {
 		t.Fatalf("queries %v", queried)
 	}
-	if !slices.Equal(got, []Extent{{2 * block, block}, {66 * block, 2 * block}, {4098 * block, 4 * block}}) {
+	if !slices.Equal(got, []Extent{{2 * block, block}, {65 * block, 2 * block}, {4097 * block, 4 * block}}) {
 		t.Fatalf("pins %v", got)
 	}
-	// Once devices disappear, recheck every remaining pin, including
-	// formerly leased pages. Nothing else can be acquired this round.
+	// Recheck every remaining pin. Nothing else can be acquired this round.
 	queried = nil
 	next := scanPins(got, nil, func(q *daxQuery) {
 		queried = append(queried, Extent{int64(q.Offset), int64(q.Count) * block})
@@ -183,4 +181,21 @@ func TestScanPins(t *testing.T) {
 		t.Fatalf("recheck %v -> %v", queried, next)
 	}
 	rejected(t, func() { scanPins(got, nil, func(q *daxQuery) { panic("query failed") }) })
+}
+
+func TestScanPublishedPins(t *testing.T) {
+	candidates := []Extent{{3 * block, 5 * block}}
+	held := []Extent{{2 * block, 2 * block}, {6 * block, 3 * block}}
+	got := scanPins(candidates, held, func(q *daxQuery) {
+		if q.Offset != 4*block || q.Count != 2 {
+			t.Fatalf("unexpected scan %d + %d pages", q.Offset, q.Count)
+		}
+		q.Busy[0] = 2
+	})
+	if !slices.Equal(got, []Extent{{3 * block, block}, {5 * block, 3 * block}}) {
+		t.Fatalf("combined pins %v", got)
+	}
+	if next := scanPins(got, []Extent{{2 * block, 10 * block}}, func(*daxQuery) { t.Fatal("queried held range") }); !slices.Equal(next, got) {
+		t.Fatalf("reacquired released blocks %v", next)
+	}
 }
