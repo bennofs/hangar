@@ -17,15 +17,10 @@ import (
 // x/sys does not export RESOLVE_CACHED on Linux yet.
 const resolveCached = 0x20
 
-func checkCached(t *testing.T, dir int, path string, want unix.Errno, storeSymlink bool) {
+func checkCached(t *testing.T, dir int, path string, want unix.Errno) {
 	t.Helper()
 	how := unix.OpenHow{Flags: unix.O_PATH | unix.O_CLOEXEC, Resolve: resolveCached}
 	fd, err := unix.Openat2(dir, path, &how)
-	if err == unix.EAGAIN && storeSymlink && os.Getenv("PN_UNPATCHED_GUEST") == "1" {
-		t.Logf("%s: RESOLVE_CACHED returned EAGAIN on unpatched guest, symlink fast path unverified", path)
-		how.Resolve = 0
-		fd, err = unix.Openat2(dir, path, &how)
-	}
 	if err != nil {
 		if err != want {
 			t.Errorf("openat2 dirfd=%d %s: %v, want %v", dir, path, err, want)
@@ -93,9 +88,14 @@ func benchmarkPaths(t *testing.T, direct, upper int, name, deep string) {
 	other := name + "-churn"
 	root := must(unix.Openat(upper, ".", unix.O_DIRECTORY|unix.O_CLOEXEC, 0))
 	defer unix.Close(root)
-	check(os.Mkdir(prefix+name+"-local", 0755))
-	check(os.WriteFile(prefix+name+"-local/file", []byte("data"), 0644))
-	local := must(unix.Open("/state/store", unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0))
+	const baseline = "/state/native-ext4"
+	check(os.Mkdir(baseline, 0755))
+	for _, parent := range []string{target, baseline} {
+		dir := parent + "/" + name + "-local"
+		check(os.Mkdir(dir, 0755))
+		check(os.WriteFile(dir+"/file", []byte("data"), 0644))
+	}
+	local := must(unix.Open(baseline, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0))
 	defer unix.Close(local)
 
 	// Each pair alternates which filesystem runs first. Report all samples
@@ -123,7 +123,7 @@ func benchmarkPaths(t *testing.T, direct, upper int, name, deep string) {
 		var times [2][]int64
 		for _, fd := range fds {
 			measureStatx(fd, tc.path, tc.want, tc.workers, 1000)
-			checkCached(t, fd, tc.path, tc.want, fd == upper && tc.label == "symlink")
+			checkCached(t, fd, tc.path, tc.want)
 		}
 		for i := range samples {
 			for j := range fds {
@@ -132,7 +132,7 @@ func benchmarkPaths(t *testing.T, direct, upper int, name, deep string) {
 				times[which] = append(times[which], ns)
 			}
 		}
-		t.Logf("%s statx ns/op direct=%v storefs=%v", tc.label, times[0], times[1])
+		t.Logf("%s statx ns/op direct=%v routed=%v", tc.label, times[0], times[1])
 		var ratios []float64
 		for i := range samples {
 			ratios = append(ratios, float64(times[1][i])/float64(times[0][i]))
@@ -142,7 +142,7 @@ func benchmarkPaths(t *testing.T, direct, upper int, name, deep string) {
 			slices.Sort(series)
 		}
 		a, b := times[0][samples/2], times[1][samples/2]
-		t.Logf("%s median direct=%d storefs=%d paired-ratio=%.3f", tc.label, a, b, ratios[samples/2])
+		t.Logf("%s median direct=%d routed=%d paired-ratio=%.3f", tc.label, a, b, ratios[samples/2])
 	}
 	// Exercise concurrent lookup while the root table changes. A lookup
 	// racing removal may observe either state, never another object or error.
@@ -169,14 +169,16 @@ func benchmarkPaths(t *testing.T, direct, upper int, name, deep string) {
 	for range 500 {
 		check(updateRoutes(root, []route{storeRoute(direct, prefix+other)}))
 		if previous >= 0 {
-			require(unix.Statx(previous, deep, 0, unix.STATX_BASIC_STATS, &st) == unix.ENOENT, "republished child visible via stale dirfd")
+			check(unix.Statx(previous, deep, 0, unix.STATX_BASIC_STATS, &st))
+			require(st.Size == 4, "lost snapshot after republication")
 			check(unix.Close(previous))
 		}
 		previous = must(unix.Openat(upper, other, unix.O_DIRECTORY|unix.O_CLOEXEC, 0))
 		check(unix.Statx(previous, "file", 0, unix.STATX_BASIC_STATS, &st))
 		check(updateRoutes(root, []route{storeRoute(dropRoute, prefix+other)}))
 		require(unix.Statx(upper, other, 0, unix.STATX_BASIC_STATS, &st) == unix.ENOENT, "stale positive lookup")
-		require(unix.Statx(previous, "file", 0, unix.STATX_BASIC_STATS, &st) == unix.ENOENT, "cached child survived deletion")
+		check(unix.Statx(previous, "file", 0, unix.STATX_BASIC_STATS, &st))
+		require(st.Size == 4, "lost cached snapshot after retirement")
 	}
 	check(unix.Close(previous))
 	wg.Wait()

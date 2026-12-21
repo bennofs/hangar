@@ -9,10 +9,13 @@ import (
 )
 
 func TestStoreRoute(t *testing.T) {
+	if unsafe.Sizeof(routeBatch{}) != 16 || updateRoutes(-1, nil) != nil {
+		t.Fatal("incorrect batch ABI or empty publication")
+	}
 	name := strings.Repeat("a", 32) + "-" + strings.Repeat("b", 211)
 	r := storeRoute(assertEROFS, prefix+name)
-	if unsafe.Sizeof(r) != 264 || r.FD != -2 || r.Reserved != 0 || string(r.Name[:len(name)]) != name || r.Name[len(name)] != 0 {
-		t.Fatal("incorrect storefs entry")
+	if unsafe.Sizeof(r) != 264 || r.FD != -2 || r.Flags != 0 || string(r.Name[:len(name)]) != name || r.Name[len(name)] != 0 {
+		t.Fatal("incorrect route entry")
 	}
 	rejected(t, func() { storeRoute(1, prefix+name+"/child") })
 }
@@ -75,5 +78,37 @@ func TestLiveResetOnlyMountsIncrement(t *testing.T) {
 	v = View{Layers: []Layer{delta}}
 	if !slices.Equal(v.mountLayers(true), v.Layers) {
 		t.Fatal("lost incremental update")
+	}
+}
+
+func TestStoreImageReuse(t *testing.T) {
+	c := Config{State: t.TempDir()}
+	path := c.State + "/store.img"
+	check(os.WriteFile(path, []byte("unrecognised image"), 0600))
+	t.Setenv("PATH", c.State)
+	file := c.storeImage()
+	defer file.Close()
+	require(os.SameFile(must(os.Stat(path)), must(file.Stat())) && string(must(os.ReadFile(path))) == "unrecognised image", "existing image was replaced")
+}
+
+func TestLivePublication(t *testing.T) {
+	s := fixture(t)
+	old := prefix + strings.Repeat("a", 32) + "-old"
+	fresh := prefix + strings.Repeat("b", 32) + "-fresh"
+	s.publish(map[string]*Object{old: s.local(t.TempDir())})
+	s.publish(map[string]*Object{fresh: s.local(t.TempDir())})
+	delta := s.Deltas[len(s.Deltas)-1]
+	v := View{Reset: true, Layers: []Layer{s.Merged}, Increment: delta}
+	pub := readPublication(s.f, v, true, true)
+	if len(pub.layers) != 1 || pub.layers[0].layer != delta || !slices.Equal(pub.layers[0].paths, []string{fresh}) {
+		t.Fatalf("unexpected layers: %+v", pub.layers)
+	}
+	if !pub.known[old] || !pub.known[fresh] || !slices.Equal(publicationOrder(pub.db), []string{fresh}) {
+		t.Fatal("expected a full catalog for retention and just the increment for registration")
+	}
+	m := Mounted{Private: Trees{fresh: {}}}
+	kept, dead := m.retainedPaths(s.f, pub.known, false, false)
+	if len(kept) != 0 || len(dead) != 0 || m.Private[fresh] == nil {
+		t.Fatal("returning a private path to the shared catalog must preserve its existing route")
 	}
 }

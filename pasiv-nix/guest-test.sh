@@ -14,11 +14,40 @@ CGO_ENABLED=0 go test -c -o "$tmp/tree/test"
   cd "$tmp/tree"
   zstdcat "$guest/initrd" | cpio --quiet -id
   mkdir -p dev sys proc tmp root var etc state nix/store
-  nix-store -qR "$nix" "$package" | xargs cp -a --parents -t .
-  # The test initramfs uses Debian's dmsetup, GNU find and their dynamic dependencies.
-  cp /usr/sbin/dmsetup bin/
+  # Store the closure once. Guests which need Nix before StoreFS starts
+  # mount this same image read-only during early boot.
+  mkdir "$tmp/boot" "$tmp/fixtures"
+  nix-store -qR "$nix" "$package" | xargs cp -a --parents -t "$tmp/boot"
+  boot="$tmp/boot/nix/store"
+  extra=00000000000000000000000000000000-extra
+  printf bootstrap >"$boot/$extra-boot"
+  dir="$boot/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-boot"
+  mkdir -m 0711 "$dir"
+  printf data >"$dir/file"
+  ln "$dir/file" "$dir/alias"
+  mkfs.erofs --quiet --all-root etc/pasiv-nix-bootstrap.erofs "$boot"
+
+  # A separate image allows explicit publication, removal and replay.
+  fixtures="$tmp/fixtures"
+  mkdir -p "$fixtures/$extra-dir/sub"
+  printf replacement >"$fixtures/$extra-dir/sub/file"
+  dir="$fixtures/cccccccccccccccccccccccccccccccc-route"
+  mkdir "$dir"
+  printf data >"$dir/file"
+  ln "$dir/file" "$dir/alias"
+  python3 -c 'import os, sys; os.setxattr(sys.argv[1], "user.source", b"value")' "$dir/file"
+  file="$fixtures/dddddddddddddddddddddddddddddddd-link"
+  printf data >"$file"
+  ln "$file" "$file-alias"
+  name=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-paths
+  ln -s "$name/file" "$fixtures/$name-relative"
+  mkfs.erofs --quiet --all-root etc/fixtures.erofs "$fixtures"
+  # Include the filesystem tools and dynamic dependencies from Debian.
+  rm -f bin/{dmsetup,mkfs.ext4,losetup}
+  cp -L /usr/sbin/{dmsetup,mkfs.ext4,losetup} bin/
+  cp /etc/mke2fs.conf etc/
   cp /usr/bin/find bin/gnu-find
-  { ldd /usr/sbin/dmsetup; ldd /usr/bin/find; } | grep -o '/[^ ]*' | sort -u | xargs cp -L --parents -t .
+  { ldd /usr/sbin/dmsetup; ldd /usr/sbin/mkfs.ext4; ldd /usr/sbin/losetup; ldd /usr/bin/find; } | grep -o '/[^ ]*' | sort -u | xargs cp -L --parents -t .
   echo 'root:x:0:0:root:/root:/bin/sh' >etc/passwd
   echo 'root:x:0:' >etc/group
   cat >etc/nix.conf <<'NIX'
@@ -43,6 +72,7 @@ mount -t tmpfs tmpfs /tmp
 for m in virtio_pci virtio_pmem nd_pmem dm-mod erofs overlay ext4 storefs; do modprobe "$m" || poweroff -f; done
 if test -f /loop.ko; then insmod /loop.ko; else modprobe loop; fi
 losetup /dev/loop0 /state.img || poweroff -f
+losetup -f || poweroff -f
 mount -t ext4 /dev/loop0 /state || poweroff -f
 ip link set lo up
 sleep 0.3
@@ -52,12 +82,18 @@ case "$(cat /proc/cmdline)" in
   *pn.compat*) testname=TestGuestCompatibility ;;
   *) testname=TestGuest ;;
 esac
-PN_UNPATCHED_GUEST=@unpatched@ PN_SEED=@seed@ PN_CASES=@cases@ PN_DISPOSABLE_GUEST=1 /test -test.run "^$testname\$" -test.v
+case "$testname" in
+  TestGuest|TestGuestCompatibility)
+    device=$(losetup -r -f --show /etc/pasiv-nix-bootstrap.erofs) || poweroff -f
+    mount -t erofs -o ro "$device" /nix/store || poweroff -f
+    losetup -d "$device" || poweroff -f
+    ;;
+esac
+PN_SEED=@seed@ PN_CASES=@cases@ PN_DISPOSABLE_GUEST=1 /test -test.run "^$testname\$" -test.v
 poweroff -f
 INIT
   [[ ${PN_SEED:-1} =~ ^[0-9]+$ && ${PN_CASES:-6} =~ ^[1-9][0-9]*$ ]]
-  [[ ${PN_UNPATCHED_GUEST:-0} =~ ^[01]$ ]]
-  sed -i "s/@unpatched@/${PN_UNPATCHED_GUEST:-0}/;s/@seed@/${PN_SEED:-1}/;s/@cases@/${PN_CASES:-6}/;s|@nix@|$nix|;s|@package@|$package|" init
+  sed -i "s/@seed@/${PN_SEED:-1}/;s/@cases@/${PN_CASES:-6}/;s|@nix@|$nix|;s|@package@|$package|" init
   chmod +x init
   find . | cpio --quiet -o -H newc | zstd -1 -T2 >"$tmp/initrd"
 )

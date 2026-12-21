@@ -4,16 +4,14 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"slices"
 	"strconv"
 	"strings"
-	"time"
 
 	"golang.org/x/sys/unix"
 )
-
-const target = "/nix/store"
 
 type Mounted struct {
 	Round      int
@@ -23,35 +21,12 @@ type Mounted struct {
 	Boot       string
 }
 
-func fsopen(kind string) int { return must(unix.Fsopen(kind, unix.FSOPEN_CLOEXEC)) }
-func mountFD(ctx int, flags int) int {
-	check(unix.FsconfigCreate(ctx))
-	return must(unix.Fsmount(ctx, unix.FSMOUNT_CLOEXEC, flags))
+type pendingView struct {
+	Boot  string
+	View  View
+	Prune bool
 }
-func (c Config) lower(l Layer, source string, images *imageSet, pins []Extent) int {
-	name := fmt.Sprintf("pn-%d-%d-%d", os.Getpid(), l.Meta.Offset, time.Now().UnixNano())
-	if c.Role == "builder" {
-		// Disposable workers have separate state, including in the VM tests.
-		name = "worker-" + name
-	} else {
-		require(pins != nil, "missing store image footprint")
-		images.add(pins)
-		save(c.State+"/devices/"+name, DeviceLease{pins})
-	}
-	sectors := l.Meta.Length / 512
-	table := fmt.Sprintf("0 %d linear %s %d\n%d %d linear %s 0", sectors, source, l.Meta.Offset/512, sectors, l.Data/512, c.Volume)
-	run(nil, "dmsetup", "create", name, "--readonly", "--table", table)
-	defer run(nil, "dmsetup", "remove", "--deferred", name)
-	ctx := fsopen("erofs")
-	check(unix.FsconfigSetFlag(ctx, "ro"))
-	defer unix.Close(ctx)
-	minor := run(nil, "dmsetup", "info", "--columns", "--noheadings", "-o", "minor", name)
-	check(unix.FsconfigSetString(ctx, "source", "/dev/dm-"+minor))
-	if source == c.Volume {
-		check(unix.FsconfigSetString(ctx, "dax", "always"))
-	}
-	return mountFD(ctx, unix.MOUNT_ATTR_RDONLY|unix.MOUNT_ATTR_NOSUID|unix.MOUNT_ATTR_NODEV)
-}
+
 func (c Config) mounted() Mounted {
 	var m Mounted
 	load(c.State+"/mounted", &m)
@@ -61,7 +36,160 @@ func (c Config) mounted() Mounted {
 func bootID() string {
 	return strings.TrimSpace(string(must(os.ReadFile("/proc/sys/kernel/random/boot_id"))))
 }
+
 func (m Mounted) active() bool { return m.Boot == bootID() }
+
+func (c Config) install(v View) { c.rotate(v, false) }
+
+// Finish the exact interrupted increment before asking for a newer one.
+// In particular, a catch-up may have different image boundaries.
+func (c Config) replay() {
+	var p pendingView
+	if load(c.State+"/pending-view", &p) && p.Boot == bootID() {
+		c.apply(p.View, p.Prune, true)
+	}
+}
+
+func (c Config) rotate(v View, prune bool) { c.apply(v, prune, false) }
+
+// Order matters for recovery. Journal before changing routes, publish all
+// names before registering them with Nix, then checkpoint before clearing
+// the journal. A replay can start after any one of these steps.
+func (c Config) apply(v View, prune, replay bool) {
+	m := c.mounted()
+	active := m.active()
+	if !prune && active && m.Generation == v.Generation {
+		if replay {
+			check(os.Remove(c.State + "/pending-view"))
+		}
+		return
+	}
+	require(v.Generation >= m.Generation, "publication rollback")
+
+	volume := must(os.Open(c.Volume))
+	defer volume.Close()
+	images := c.activeImages()
+	root := c.openRoot(active, images.busy)
+	defer unix.Close(root)
+	if !replay {
+		save(c.State+"/pending-view", pendingView{Boot: bootID(), View: v, Prune: prune})
+	}
+
+	newRound := v.Round > m.Round
+	pub := readPublication(volume, v, active, newRound)
+	collect := newRound && c.Role != "builder"
+	require(!collect || v.Reset, "collection requires a full catalog")
+	private, dead := m.retainedPaths(volume, pub.known, collect, prune)
+	routes := retireRoutes(root, dead)
+
+	// Check only devices present at boot, before opening any new images.
+	bootBusy := !active && images.busy
+	if !active {
+		missing, existing := privateRoutes(root, private, replay)
+		routes = append(routes, existing...)
+		if len(missing) > 0 {
+			require(!bootBusy, "private image still in use during boot")
+			fd := c.privateLower(missing, &images)
+			defer unix.Close(fd)
+			for path := range missing {
+				routes = append(routes, storeRoute(fd, path))
+			}
+		}
+	}
+
+	// Open each required image once. Keep the descriptors alive through
+	// the ioctl, which takes its own reference to every published route.
+	for _, group := range pub.layers {
+		fd := -1
+		for _, path := range group.paths {
+			_, wasPrivate := m.Private[path]
+			reuse := replay || active && (wasPrivate || v.Reset)
+			if reuse && routed(root, path) {
+				routes = append(routes, storeRoute(assertEROFS, path))
+				continue
+			}
+			if fd < 0 {
+				require(!bootBusy, "cannot mount boot image while previous images are active")
+				fd = c.mountLayer(volume, group.layer, &images)
+				defer unix.Close(fd)
+			}
+			routes = append(routes, storeRoute(fd, path))
+		}
+	}
+	check(updateRoutes(root, routes))
+	register("local", pub.db)
+
+	if c.Role == "client" {
+		for _, e := range must(os.ReadDir(c.State + "/queue")) {
+			if pub.known[prefix+e.Name()] {
+				dequeue(c.State, e.Name())
+			}
+		}
+	}
+	if v.Reset {
+		m.Layers = nil
+	}
+	m.Layers = append(m.Layers, v.Layers...)
+	m.Private = private
+	m.Round = v.Round
+	m.Boot = bootID()
+	m.Generation = v.Generation
+	save(c.State+"/mounted", m)
+	check(os.Remove(c.State + "/pending-view"))
+}
+
+// During a live collection known includes the full catalog for GC. Only
+// the incoming layers need routes and Nix registrations.
+type publication struct {
+	known  map[string]bool
+	layers []layerPaths
+	db     []byte
+}
+
+type layerPaths struct {
+	layer Layer
+	paths []string
+}
+
+func readPublication(volume *os.File, v View, active, newRound bool) publication {
+	readDB := func(l Layer) []byte {
+		if l.DB.Length == 0 {
+			return nil
+		}
+		check(unix.Fadvise(int(volume.Fd()), l.DB.Offset, align(l.DB.Length), unix.FADV_DONTNEED))
+		return readAt(volume, l.DB.Offset, l.DB.Length)
+	}
+	pub := publication{known: map[string]bool{}}
+	if active && newRound {
+		for _, layer := range v.Layers {
+			for _, path := range publicationOrder(readDB(layer)) {
+				pub.known[path] = true
+			}
+		}
+	}
+	for _, layer := range v.mountLayers(active) {
+		db := readDB(layer)
+		paths := publicationOrder(db)
+		pub.layers = append(pub.layers, layerPaths{layer, paths})
+		for _, path := range paths {
+			pub.known[path] = true
+		}
+		pub.db = append(pub.db, db...)
+	}
+	return pub
+}
+
+// A reset on a live client supplies a catalog for GC plus a separate
+// increment. An empty increment means there is nothing new to mount.
+func (v View) mountLayers(active bool) []Layer {
+	if !active || !v.Reset {
+		return v.Layers
+	}
+	if v.Increment.DB.Length == 0 {
+		return nil
+	}
+	return []Layer{v.Increment}
+}
 
 // Validate the registration graph before publication. Self references are
 // legal, and references outside this batch are already installed.
@@ -101,178 +229,34 @@ func publicationOrder(db []byte) []string {
 	return order
 }
 
-// A reset on a live client supplies a catalog for GC plus a separate
-// increment. An empty increment means there is nothing new to mount.
-func (v View) mountLayers(active bool) []Layer {
-	if !active || !v.Reset {
-		return v.Layers
-	}
-	if v.Increment.DB.Length == 0 {
-		return nil
-	}
-	return []Layer{v.Increment}
-}
-
-func (c Config) install(v View) { c.rotate(v, false) }
-
-type pendingView struct {
-	Boot  string
-	View  View
-	Prune bool
-}
-
-// Finish the exact interrupted increment before asking for a newer one.
-// In particular, a catch-up may have different image boundaries.
-func (c Config) replay() {
-	var p pendingView
-	if load(c.State+"/pending-view", &p) && p.Boot == bootID() {
-		c.apply(p.View, p.Prune, true)
-	}
-}
-
-func (c Config) rotate(v View, prune bool) { c.apply(v, prune, false) }
-
-func (c Config) apply(v View, prune, replay bool) {
-	m := c.mounted()
-	active := m.active()
-	if !prune && active && m.Generation == v.Generation {
-		if replay {
-			check(os.Remove(c.State + "/pending-view"))
-		}
-		return
-	}
-	require(v.Generation >= m.Generation, "publication rollback")
-	volume := must(os.Open(c.Volume))
-	defer volume.Close()
-	images := c.activeImages()
-	root := c.openRoot(active, images.busy)
-	defer unix.Close(root)
-	bootBusy := !active && images.busy
-	if !replay {
-		save(c.State+"/pending-view", pendingView{bootID(), v, prune})
-	}
-	readDB := func(l Layer) []byte {
-		if l.DB.Length == 0 {
-			return nil
-		}
-		check(unix.Fadvise(int(volume.Fd()), l.DB.Offset, align(l.DB.Length), unix.FADV_DONTNEED))
-		return readAt(volume, l.DB.Offset, l.DB.Length)
-	}
-	known := map[string]bool{}
-	if active && v.Round > m.Round {
-		for _, l := range v.Layers {
-			for _, p := range publicationOrder(readDB(l)) {
-				known[p] = true
+// Keep m.Private intact until publication. Its old membership determines
+// which shared names can reuse an existing private image.
+func (m Mounted) retainedPaths(volume *os.File, known map[string]bool, collect, prune bool) (Trees, []string) {
+	candidates := maps.Clone(m.Private)
+	if !collect && !prune {
+		for path := range candidates {
+			if known[path] {
+				delete(candidates, path)
 			}
 		}
+		return candidates, nil
 	}
-	var db bytes.Buffer
-	var order []string
-	sources := map[string]Layer{}
-	for _, l := range v.mountLayers(active) {
-		b := readDB(l)
-		for _, p := range publicationOrder(b) {
-			order = append(order, p)
-			sources[p] = l
-			known[p] = true
+	if collect {
+		if candidates == nil {
+			candidates = Trees{}
 		}
-		db.Write(b)
+		for _, layer := range m.Layers {
+			maps.Copy(candidates, index(volume, layer))
+		}
 	}
+	kept := retain(candidates, known)
 	var dead []string
-	priorPrivate := map[string]bool{}
-	for p := range m.Private {
-		priorPrivate[p] = true
-	}
-	collect := v.Round > m.Round && c.Role != "builder"
-	if collect || prune {
-		retired := m.Private
-		if retired == nil {
-			retired = Trees{}
-		}
-		if collect {
-			require(v.Reset, "collection requires a full catalog")
-			for _, l := range m.Layers {
-				for p, n := range index(volume, l) {
-					retired[p] = n
-				}
-			}
-		}
-		m.Private = retain(retired, known)
-		for p := range retired {
-			if !known[p] && m.Private[p] == nil {
-				dead = append(dead, p)
-			}
-		}
-	} else {
-		for p := range m.Private {
-			if known[p] {
-				delete(m.Private, p)
-			}
+	for path := range candidates {
+		if !known[path] && kept[path] == nil {
+			dead = append(dead, path)
 		}
 	}
-	var routes []route
-	if len(dead) > 0 {
-		original := bootstrap()
-		defer original.Close()
-		routes = c.retireRoutes(int(original.Fd()), dead)
-	}
-	if !active && len(m.Private) > 0 {
-		missing := Trees{}
-		for p, n := range m.Private {
-			if replay && routed(root, p) {
-				routes = append(routes, storeRoute(assertEROFS, p))
-			} else {
-				missing[p] = n
-			}
-		}
-		if len(missing) > 0 {
-			require(!bootBusy, "private image still in use during boot")
-			fd := c.privateLower(missing, &images)
-			defer unix.Close(fd)
-			for p := range missing {
-				routes = append(routes, storeRoute(fd, p))
-			}
-		}
-	}
-	fds := map[Layer]int{}
-	for _, p := range order {
-		if (replay || active && (priorPrivate[p] || v.Reset)) && routed(root, p) {
-			routes = append(routes, storeRoute(assertEROFS, p))
-			continue
-		}
-		l := sources[p]
-		fd, ok := fds[l]
-		if !ok {
-			require(!bootBusy, "cannot mount boot image while previous images are active")
-			var pins []Extent
-			if c.Role != "builder" {
-				pins = ranges(append(l.metadata(), index(volume, l).blocks()...))
-			}
-			fd = c.lower(l, c.Volume, &images, pins)
-			defer unix.Close(fd)
-			fds[l] = fd
-		}
-		routes = append(routes, storeRoute(fd, p))
-	}
-	check(updateRoutes(root, routes))
-	// A single database transaction publishes the complete mounted closure.
-	register("local", db.Bytes())
-	if c.Role == "client" {
-		for _, e := range must(os.ReadDir(c.State + "/queue")) {
-			if known[prefix+e.Name()] {
-				dequeue(c.State, e.Name())
-			}
-		}
-	}
-	if v.Reset {
-		m.Layers = nil
-	}
-	m.Layers = append(m.Layers, v.Layers...)
-	m.Round = v.Round
-	m.Boot = bootID()
-	m.Generation = v.Generation
-	save(c.State+"/mounted", m)
-	check(os.Remove(c.State + "/pending-view"))
+	return kept, dead
 }
 
 func (c Config) worker(job Job) {

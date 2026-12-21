@@ -5,11 +5,11 @@ import (
 	"os"
 	"os/exec"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
 	"testing"
-	"time"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
@@ -26,32 +26,44 @@ func TestGuestVFS(t *testing.T) {
 		t.Skip("requires disposable VFS guest")
 	}
 	boot := prefix + strings.Repeat("b", 32) + "-boot"
-	check(os.Mkdir(boot, 0711))
-	check(os.WriteFile(boot+"/file", []byte("data"), 0644))
-	check(os.Link(boot+"/file", boot+"/alias"))
 	check(os.Chown(target, 123, 456))
 	check(unix.Chmod(target, 01775))
 	c := Config{State: "/state", Role: "client"}
 	verify := func() {
-		for _, path := range []string{target, c.State + "/store"} {
-			st := guestStat(path)
-			if st.Uid != 123 || st.Gid != 456 || st.Mode&07777 != 01775 {
-				t.Fatalf("%s uid=%d gid=%d mode=%o", path, st.Uid, st.Gid, st.Mode)
-			}
+		st := guestStat(target)
+		if st.Uid != 123 || st.Gid != 456 || st.Mode&07777 != 01775 {
+			t.Fatalf("store uid=%d gid=%d mode=%o", st.Uid, st.Gid, st.Mode)
 		}
+		ts := guestStat(prefix + trash)
+		require(ts.Uid == 0 && ts.Mode&0777 == 0700, "unsafe trash")
 	}
 	root := c.openRoot(false, false)
 	verify()
+	require(!routed(root, boot), "bootstrap counted as a shared publication")
+	require(updateRoutes(root, []route{storeRoute(cleanShadow, boot)}) == unix.ENOENT, "cleaned a bootstrap-only name")
+	invalid := storeRoute(dropRoute, boot)
+	invalid.Flags = bootstrapFlag
+	require(updateRoutes(root, []route{invalid}) == unix.EINVAL, "accepted flags on a drop")
+	tmp := must(os.Open(t.TempDir()))
+	defer tmp.Close()
+	require(updateRoutes(root, []route{storeRoute(int(tmp.Fd()), boot)}) == unix.EINVAL, "accepted non-EROFS source")
 	reopened := c.openRoot(false, false)
 	require(mountID(root) == mountID(reopened), "restart replaced live mount")
 	check(unix.Close(reopened))
 	verify()
+	persist := prefix + "persist"
+	check(os.WriteFile(persist, []byte("durable"), 0600))
+	check(unix.Setxattr(persist, "user.persist", []byte("yes"), 0))
+	ino := guestStat(persist).Ino
+	check(os.Chown(target, 0, 0))
+	check(os.Chmod(target, 0755))
 	check(unix.Close(root))
 	check(unix.Unmount(target, 0))
-	check(os.Chown(c.State+"/store", 0, 0))
-	check(os.Chmod(c.State+"/store", 0755))
 	withGuestPaths(t, func(t *testing.T, direct, upper int, name, _ string) {
 		verify()
+		var value [3]byte
+		require(guestStat(persist).Ino == ino && string(must(os.ReadFile(persist))) == "durable", "local inode lost on remount")
+		require(must(unix.Getxattr(persist, "user.persist", value[:])) == 3 && string(value[:]) == "yes", "xattr lost on remount")
 		cmd := exec.Command("/test", "-test.run=^TestGuestSearchOnly$")
 		cmd.Env = append(os.Environ(), "PN_SEARCH_ONLY="+boot)
 		cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: 65534, Gid: 65534}}
@@ -59,7 +71,9 @@ func TestGuestVFS(t *testing.T) {
 			t.Fatalf("unprivileged stat: %v %s", err, out)
 		}
 		testWritable(t)
+		testMixedInodes(t, direct, upper, name, boot)
 		testDirectIO(t, direct, upper, name)
+		testTransitions(t, direct, upper, name)
 		testRouteIdentity(t)
 		testRootHardlinks(t)
 		for _, dir := range []string{target, prefix + "local", prefix + name, boot} {
@@ -67,7 +81,7 @@ func TestGuestVFS(t *testing.T) {
 		}
 		for _, p := range []string{name + "/link", "local/file", "local/link"} {
 			check(unix.Close(must(unix.Openat(upper, p, unix.O_PATH, 0))))
-			checkCached(t, upper, p, 0, strings.HasSuffix(p, "/link"))
+			checkCached(t, upper, p, 0)
 		}
 	})
 }
@@ -82,6 +96,40 @@ func TestGuestSearchOnly(t *testing.T) {
 	}
 	if guestStat(dir+"/file").Nlink != 2 {
 		t.Fatal("lost hardlink")
+	}
+}
+
+func testMixedInodes(t *testing.T, direct, root int, name, boot string) {
+	t.Helper()
+	var fs unix.Statfs_t
+	check(unix.Fstatfs(root, &fs))
+	dev := guestStat(target).Dev
+	seen := map[uint64]string{}
+	for _, p := range []string{target, prefix + "local/file", boot, boot + "/file", prefix + name, prefix + name + "/file"} {
+		st := guestStat(p)
+		if prior, ok := seen[st.Ino]; ok || st.Dev != dev {
+			t.Fatalf("unexpected store identity for %s dev=%d ino=%d prior=%q", p, st.Dev, st.Ino, prior)
+		}
+		seen[st.Ino] = p
+		var got unix.Statfs_t
+		check(unix.Statfs(p, &got))
+		require(got.Type == fs.Type && got.Fsid == fs.Fsid && got.Blocks == fs.Blocks && got.Flags == fs.Flags, "inconsistent store statfs")
+	}
+	var lower unix.Stat_t
+	check(unix.Fstatat(direct, name+"/file", &lower, 0))
+	require(lower.Dev != dev, "physical EROFS device exposed")
+	for _, dir := range []string{boot, prefix + name} {
+		p := dir + "/file"
+		if err := unix.Setxattr(p, "user.test", []byte("mutation"), 0); err != unix.EROFS {
+			t.Fatalf("setxattr %s: %v", p, err)
+		}
+		if err := unix.Unlink(p); err != unix.EROFS {
+			t.Fatalf("unlink %s: %v", p, err)
+		}
+		if err := unix.Mkdir(dir+"/new", 0700); err != unix.EROFS {
+			t.Fatalf("mkdir %s: %v", dir, err)
+		}
+		require(string(must(os.ReadFile(p))) == "data", "immutable file changed")
 	}
 }
 
@@ -217,9 +265,9 @@ func testEROFSDirectIO(t *testing.T, direct, upper int, name string, buf []byte)
 	for _, flags := range []int{unix.O_RDONLY | unix.O_DIRECT, unix.O_RDONLY} {
 		want, got := read(direct, flags), read(upper, flags)
 		if got != want || (want.open == nil && want.read == nil && want.data != "data") {
-			t.Fatalf("EROFS flags=%#x direct=%+v storefs=%+v", flags, want, got)
+			t.Fatalf("EROFS flags=%#x direct=%+v routed=%+v", flags, want, got)
 		}
-		t.Logf("EROFS flags=%#x direct and storefs=%+v", flags, got)
+		t.Logf("EROFS flags=%#x direct and routed=%+v", flags, got)
 	}
 	for _, tc := range []struct {
 		path  string
@@ -244,19 +292,7 @@ func testEROFSDirectIO(t *testing.T, direct, upper int, name string, buf []byte)
 	check(unix.Statx(upper, path, 0, mask, &b))
 	if a.Mask&mask != b.Mask&mask || a.Dio_mem_align != b.Dio_mem_align || a.Dio_offset_align != b.Dio_offset_align ||
 		a.Dio_read_offset_align != b.Dio_read_offset_align || a.Attributes != b.Attributes || a.Attributes_mask != b.Attributes_mask {
-		t.Errorf("EROFS statx direct=%+v storefs=%+v", a, b)
-	}
-}
-
-func checkRootLinks(t *testing.T) {
-	want := uint64(2)
-	for _, e := range must(os.ReadDir(target)) {
-		if e.IsDir() {
-			want++
-		}
-	}
-	if got := guestStat(target).Nlink; got != want {
-		t.Errorf("root links %d want %d", got, want)
+		t.Errorf("EROFS statx direct=%+v routed=%+v", a, b)
 	}
 }
 
@@ -265,70 +301,42 @@ func testRouteIdentity(t *testing.T) {
 	defer unix.Close(root)
 	name := strings.Repeat("c", 32) + "-route"
 	path := prefix + name
-	source := func() int {
-		src := t.TempDir()
-		dir := src + "/" + name
-		check(os.Mkdir(dir, 0755))
-		check(os.WriteFile(dir+"/file", []byte("data"), 0644))
-		check(os.Link(dir+"/file", dir+"/alias"))
-		fd := must(unix.Open(src, unix.O_DIRECTORY, 0))
-		t.Cleanup(func() { check(unix.Close(fd)) })
-		return fd
+	src := localEROFS("/etc/fixtures.erofs")
+	defer src.Close()
+	fd := int(src.Fd())
+	update := func(source int) {
+		check(updateRoutes(root, []route{storeRoute(source, path)}))
 	}
-	update := func(fd int) {
-		before := guestStat(target)
-		time.Sleep(20 * time.Millisecond)
-		check(updateRoutes(root, []route{storeRoute(fd, path)}))
-		after := guestStat(target)
-		if after.Mtim.Nano() <= before.Mtim.Nano() || after.Ctim.Nano() <= before.Ctim.Nano() {
-			t.Errorf("root timestamps did not advance on update %d", fd)
-		}
-		checkRootLinks(t)
-	}
-	checkRootLinks(t)
+	before := guestStat(target)
 	check(os.Mkdir(path, 0755))
-	checkRootLinks(t)
-	first := source()
-	update(first)
+	require(guestStat(target).Nlink == before.Nlink+1, "missing local directory link")
+	update(fd)
 	old := must(os.Open(path + "/file"))
 	defer old.Close()
 	dir := must(os.Open(path))
 	defer dir.Close()
-	type inodes struct{ dir, file uint64 }
-	identity := func() inodes {
-		checkDirCookies(t, path)
-		checkDirCookies(t, target)
-		st := guestStat(path + "/file")
-		require(st.Nlink == 2 && st.Ino == guestStat(path+"/alias").Ino, "hardlink identity")
-		return inodes{guestStat(path).Ino, st.Ino}
-	}
-	// Only inspect one name before replacement. The unseen alias must
-	// retain its identity even when it is the first name looked up next.
-	file := guestStat(path + "/file")
-	require(file.Nlink == 2, "initial hardlink count")
-	ino := inodes{guestStat(path).Ino, file.Ino}
-	update(source())
-	require(guestStat(path+"/alias").Ino == ino.file, "replacement split unseen alias")
+	// Replay the same source, then look up its unseen hardlink.
+	update(fd)
+	alias := must(os.Stat(path + "/alias"))
+	var buf [256]byte
+	require(string(buf[:must(unix.Fgetxattr(int(old.Fd()), "user.source", buf[:]))]) == "value", "lost source xattr")
+	require(bytes.Contains(buf[:must(unix.Listxattr(path+"/alias", buf[:]))], []byte("user.source\x00")), "missing source xattr")
+	require(os.SameFile(alias, must(old.Stat())) && guestStat(path+"/file").Nlink == 2, "replay split hardlinks")
+	require(os.SameFile(must(dir.Stat()), must(os.Stat(path))), "replay replaced directory")
+	checkDirCookies(t, path)
+	checkDirCookies(t, target)
 	if out, err := exec.Command("gnu-find", target, "-maxdepth", "2", "-type", "d", "-printf", "").CombinedOutput(); err != nil || len(out) != 0 {
 		t.Errorf("GNU find: %v %s", err, out)
 	}
-	require(identity() == ino, "equivalent replacement changed inode")
-	var st unix.Stat_t
-	check(unix.Fstat(int(old.Fd()), &st))
-	require(st.Ino == ino.file && st.Nlink == 2, "replacement unlinked held file")
-	check(os.Remove("/state/store/" + name))
 	update(dropRoute)
-	fd, err := unix.Openat(int(dir.Fd()), "new", unix.O_CREAT|unix.O_WRONLY, 0600)
-	if fd >= 0 {
-		unix.Close(fd)
+	require(guestStat(target).Nlink == before.Nlink+1, "lost shadow link")
+	check(os.Remove(path))
+	require(guestStat(target).Nlink == before.Nlink, "lost native root link count")
+	if _, err := os.Lstat(path); !os.IsNotExist(err) {
+		t.Fatalf("retired name still visible: %v", err)
 	}
-	if err != unix.ENOENT {
-		t.Errorf("create in deleted directory: %v", err)
-	}
-	update(first)
-	check(unix.Fstat(int(old.Fd()), &st))
-	recreated := identity()
-	require(st.Ino == ino.file && st.Nlink == 0 && recreated.file != ino.file && recreated.dir != ino.dir, "reused deleted inode")
+	update(fd)
+	require(os.SameFile(alias, must(os.Stat(path+"/file"))), "lost native source identity")
 	update(dropRoute)
 }
 
@@ -337,13 +345,11 @@ func testRouteIdentity(t *testing.T) {
 func testRootHardlinks(t *testing.T) {
 	root := must(unix.Open(target, unix.O_DIRECTORY, 0))
 	defer unix.Close(root)
-	src := t.TempDir()
-	fd := must(unix.Open(src, unix.O_DIRECTORY, 0))
-	defer unix.Close(fd)
+	src := localEROFS("/etc/fixtures.erofs")
+	defer src.Close()
+	fd := int(src.Fd())
 	a := strings.Repeat("d", 32) + "-link"
 	b := a + "-alias"
-	check(os.WriteFile(src+"/"+a, []byte("data"), 0644))
-	check(os.Link(src+"/"+a, src+"/"+b))
 	both := []route{storeRoute(fd, prefix+a), storeRoute(fd, prefix+b)}
 	check(updateRoutes(root, both))
 	old := must(os.Open(prefix + a))
@@ -356,11 +362,11 @@ func testRootHardlinks(t *testing.T) {
 	check(updateRoutes(root, []route{storeRoute(dropRoute, prefix+a)}))
 	check(unix.Fstat(int(old.Fd()), &st))
 	alias := guestStat(prefix + b)
-	require(st.Nlink == 1 && alias.Nlink == 1 && alias.Ino == ino, "lost surviving alias")
+	require(st.Nlink == 2 && alias.Nlink == 2 && alias.Ino == ino, "lost surviving alias")
 	check(updateRoutes(root, []route{storeRoute(dropRoute, prefix+b)}))
 	check(updateRoutes(root, both))
 	check(unix.Fstat(int(old.Fd()), &st))
-	require(st.Nlink == 0 && st.Ino == ino && guestStat(prefix+a).Ino != ino, "revived retired hardlink")
+	require(st.Nlink == 2 && st.Ino == ino && guestStat(prefix+a).Ino == ino, "lost native hardlink identity")
 	require(guestStat(prefix+a).Ino == guestStat(prefix+b).Ino, "split recreated hardlinks")
 	checkDirCookies(t, target)
 }
@@ -394,7 +400,12 @@ func checkDirCookies(t *testing.T, path string) {
 	}
 	all := read()
 	require(len(all) > 2, "short directory")
+	seen := map[string]bool{}
 	for i, e := range all {
+		if seen[e.name] {
+			t.Errorf("%s lists %q twice", path, e.name)
+		}
+		seen[e.name] = true
 		if e.name != "." && e.name != ".." && guestStat(path+"/"+e.name).Ino != e.ino {
 			t.Errorf("%s/%s d_ino differs from stat", path, e.name)
 		}
@@ -407,4 +418,117 @@ func checkDirCookies(t *testing.T, path string) {
 	if !slices.Equal(read(), all) {
 		t.Fatalf("%s rewind", path)
 	}
+}
+
+// A namespace cloned before publication must see the subsequent update.
+func TestGuestNamespace(t *testing.T) {
+	path := os.Getenv("PN_NAMESPACE_LINK")
+	if path == "" {
+		t.Skip("requires cloned guest namespace")
+	}
+	must(os.Stdin.Read(make([]byte, 1)))
+	require(string(must(os.ReadFile(path))) == "data", "namespace missed publication")
+}
+
+func testTransitions(t *testing.T, direct, root int, name string) {
+	path := prefix + name
+	dir := must(os.Open(path))
+	defer dir.Close()
+	require(must(os.Readlink("/proc/self/fd/"+strconv.Itoa(int(dir.Fd())))) == path, "wrong routed proc path")
+	cwd := must(os.Open("."))
+	defer cwd.Close()
+	defer cwd.Chdir()
+	check(dir.Chdir())
+	require(must(unix.Getwd()) == path, "wrong routed cwd")
+	check(unix.Chdir(".."))
+	require(must(unix.Getwd()) == target, "wrong routed parent")
+	check(cwd.Chdir())
+
+	open := func(path string, resolve uint64, want error) {
+		t.Helper()
+		fd, err := unix.Openat2(root, path, &unix.OpenHow{Flags: unix.O_PATH, Resolve: resolve})
+		if fd >= 0 {
+			defer unix.Close(fd)
+		}
+		if err != want {
+			t.Fatalf("openat2 %q resolve=%x: %v, want %v", path, resolve, err, want)
+		}
+		if err == nil {
+			var st unix.Stat_t
+			check(unix.Fstat(fd, &st))
+			expected := guestStat(prefix + strings.TrimPrefix(path, "/"))
+			require(st.Dev == expected.Dev && st.Ino == expected.Ino, "wrong scoped lookup")
+		}
+	}
+	open(name+"/file", unix.RESOLVE_BENEATH, nil)
+	open("/"+name+"/file", unix.RESOLVE_IN_ROOT, nil)
+	open(name+"/../..", unix.RESOLVE_BENEATH, unix.EXDEV)
+	open(name+"/file", unix.RESOLVE_NO_XDEV, nil)
+	open(name+"/../local/file", unix.RESOLVE_NO_XDEV, nil)
+	open("local/file", unix.RESOLVE_NO_XDEV, nil)
+
+	// The second object exists physically in this image even while hidden.
+	// Ascending from either object must always re-enter the published store.
+	other := name + "-churn"
+	control := must(os.Open(target))
+	defer control.Close()
+	open(name+"/../"+other, 0, unix.ENOENT)
+	check(updateRoutes(int(control.Fd()), []route{storeRoute(direct, prefix+other)}))
+	sibling := must(os.Open(prefix + other))
+	defer sibling.Close()
+	require(mountID(root) == mountID(int(dir.Fd())) && mountID(root) == mountID(int(sibling.Fd())), "objects crossed mounts")
+	open(name+"/../"+other+"/file", unix.RESOLVE_BENEATH|unix.RESOLVE_NO_XDEV, nil)
+	check(updateRoutes(int(control.Fd()), []route{storeRoute(dropRoute, prefix+other)}))
+	open(name+"/../"+other, 0, unix.ENOENT)
+	for _, f := range []*os.File{dir, sibling} {
+		parent := must(unix.Openat(int(f.Fd()), "..", unix.O_PATH|unix.O_DIRECTORY, 0))
+		require(mountID(parent) == mountID(root), "escaped into hidden image root")
+		var parentStat unix.Stat_t
+		check(unix.Fstat(parent, &parentStat))
+		require(parentStat.Ino == guestStat(target).Ino && parentStat.Dev == guestStat(target).Dev, "wrong parent after retirement")
+		check(unix.Close(parent))
+		var st unix.Stat_t
+		require(unix.Fstatat(int(f.Fd()), "../"+other, &st, 0) == unix.ENOENT, "retired sibling exposed")
+	}
+
+	// A sandbox exposes only the selected object at its bind destination.
+	parentDir := t.TempDir()
+	sandbox := parentDir + "/input"
+	check(os.Mkdir(sandbox, 0755))
+	for _, clone := range []bool{true, false} {
+		if clone {
+			tree := must(unix.OpenTree(root, name, unix.OPEN_TREE_CLONE|unix.OPEN_TREE_CLOEXEC|unix.AT_RECURSIVE))
+			check(unix.MoveMount(tree, "", unix.AT_FDCWD, sandbox, unix.MOVE_MOUNT_F_EMPTY_PATH))
+			check(unix.Close(tree))
+		} else {
+			check(unix.Mount(path, sandbox, "", unix.MS_BIND|unix.MS_REC, ""))
+		}
+		require(os.SameFile(must(dir.Stat()), must(os.Stat(sandbox))), "bound wrong directory")
+		bind := must(unix.Open(sandbox, unix.O_PATH|unix.O_DIRECTORY, 0))
+		require(mountID(bind) != mountID(root), "sandbox lacks separate bind mount")
+		check(unix.Close(bind))
+		require(string(must(os.ReadFile(sandbox+"/link"))) == "data", "lost bind contents")
+		require(os.SameFile(must(os.Stat(sandbox+"/..")), must(os.Stat(parentDir))), "bind escaped to source store")
+		check(unix.Unmount(sandbox, 0))
+	}
+
+	link := name + "-relative"
+	fd := localEROFS("/etc/fixtures.erofs")
+	defer fd.Close()
+	cmd := exec.Command("/test", "-test.run=^TestGuestNamespace$")
+	cmd.Env = append(os.Environ(), "PN_NAMESPACE_LINK="+prefix+link)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Cloneflags: unix.CLONE_NEWNS}
+	var log bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &log, &log
+	w := must(cmd.StdinPipe())
+	defer w.Close()
+	check(cmd.Start())
+	check(updateRoutes(int(control.Fd()), []route{storeRoute(int(fd.Fd()), prefix+link)}))
+	must(w.Write([]byte{1}))
+	if err := cmd.Wait(); err != nil {
+		t.Fatalf("cloned namespace: %v %s", err, log.Bytes())
+	}
+	require(must(os.Readlink(prefix+link)) == name+"/file", "changed relative link")
+	open(link, unix.RESOLVE_NO_SYMLINKS, unix.ELOOP)
+	check(updateRoutes(int(control.Fd()), []route{storeRoute(dropRoute, prefix+link)}))
 }

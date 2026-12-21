@@ -29,7 +29,6 @@ func TestGuest(t *testing.T) {
 	dir := extra + "-dir"
 	link := extra + "-link"
 	covered := extra + "-boot"
-	check(os.WriteFile(covered, []byte("bootstrap"), 0444))
 	expr := `derivation {name="guest";system=builtins.currentSystem;builder="/bin/sh";args=["-c" "echo ok > $out"];preferLocalBuild=true;}`
 	drv := run(nil, "nix-instantiate", "--store", "/state/eval", "-E", expr)
 	if !reader {
@@ -77,7 +76,12 @@ func TestGuest(t *testing.T) {
 		t.Fatalf("did not observe generation %d", i)
 		return View{}
 	}
+	// The initramfs used the prebuilt image for nix-instantiate. Detach it
+	// before publication so only StoreFS can provide the bootstrap paths.
+	check(unix.Unmount(target, 0))
 	c.install(View{})
+	boot := must(os.Open(covered))
+	defer boot.Close()
 	require(string(must(os.ReadFile(covered))) == "bootstrap", "missing bootstrap")
 	if _, err := os.Lstat(link); !os.IsNotExist(err) {
 		t.Fatal("expected negative dentry")
@@ -97,6 +101,7 @@ func TestGuest(t *testing.T) {
 	before := c.mounted()
 	v := wait(2)
 	testGuestRoutes(t, c, before, v, backing, extra, dir, link, covered)
+	require(os.SameFile(must(boot.Stat()), must(os.Stat(covered))), "bootstrap inode changed during retirement")
 	require(os.SameFile(must(fd.Stat()), must(os.Stat(drv))), "publication changed inode")
 
 	require(string(readAt(fd, 0, 7)) == "Derive(", "old fd lost")
@@ -118,6 +123,13 @@ func testGuestRoutes(t *testing.T, c Config, before Mounted, v View, backing hel
 		}
 	}
 	require(count == 1, "expected one store mount")
+	if _, err := os.Lstat(c.State + "/store"); !os.IsNotExist(err) {
+		t.Fatalf("unexpected second store path: %v", err)
+	}
+	require(guestStat(target).Dev != guestStat(c.State).Dev, "store shares state device")
+	var fs unix.Statfs_t
+	check(unix.Statfs(target, &fs))
+	require(fs.Flags&(unix.ST_NOSUID|unix.ST_NODEV) == unix.ST_NOSUID|unix.ST_NODEV, "unsafe store mount flags")
 	require(string(must(os.ReadFile(extra))) == string(must(os.ReadFile("/etc/passwd"))), "stale backing")
 	require(must(os.Readlink(link)) == "relative", "changed top-level symlink")
 	require(string(must(os.ReadFile(covered))) == string(must(os.ReadFile("/etc/group"))), "bootstrap not covered")
@@ -136,11 +148,20 @@ func testGuestRoutes(t *testing.T, c Config, before Mounted, v View, backing hel
 	defer unix.Close(root)
 	err := updateRoutes(root, []route{storeRoute(dropRoute, dir), storeRoute(assertEROFS, extra+"-absent")})
 	require(err == unix.ENOENT && routed(root, dir), "partial route commit")
-	original := bootstrap()
-	defer original.Close()
-	routes := c.retireRoutes(int(original.Fd()), []string{extra, dir, link, covered})
+	require(routed(root, covered), "shared publication mistaken for bootstrap")
+	// Interrupt cleanup between the rename and the recursive unlink.
+	check(updateRoutes(root, []route{storeRoute(cleanShadow, dir)}))
+	moved := prefix + trash + "/" + filepath.Base(dir)
+	require(os.SameFile(must(os.Stat(moved)), must(backing.top.Stat())), "wrong shadow moved")
+	require(os.SameFile(must(os.Stat(dir)), must(routedTree.top.Stat())), "cleanup exposed shadow")
+	dead := []string{extra, dir, link, covered}
+	routes := retireRoutes(root, dead)
+	require(len(must(os.ReadDir(prefix+trash))) == 0, "leftover trash")
 	check(updateRoutes(root, routes))
-	check(updateRoutes(root, routes))
+	check(os.WriteFile(extra, []byte("new local"), 0600))
+	check(updateRoutes(root, retireRoutes(root, dead)))
+	require(string(must(os.ReadFile(extra))) == "new local", "retirement replay removed new local file")
+	check(os.Remove(extra))
 	for _, p := range []string{dir, extra, link} {
 		if _, err := os.Lstat(p); !os.IsNotExist(err) {
 			t.Fatal("route survived removal", p)
@@ -153,18 +174,14 @@ func testGuestRoutes(t *testing.T, c Config, before Mounted, v View, backing hel
 	defer volume.Close()
 	rejected(t, func() { images.add(index(volume, v.Layers[0]).blocks()) })
 	backing.checkRemoved(t)
-	routedTree.checkRemoved(t)
+	routedTree.checkSnapshot(t)
 	// Publish a different immutable subtree under exactly the same name.
-	parent := t.TempDir()
-	replacement := parent + "/" + filepath.Base(dir) + "/sub"
-	check(os.MkdirAll(replacement, 0755))
-	check(os.WriteFile(replacement+"/file", []byte("replacement"), 0444))
-	src := must(os.Open(parent))
+	src := localEROFS("/etc/fixtures.erofs")
 	defer src.Close()
 	check(updateRoutes(root, []route{storeRoute(int(src.Fd()), dir)}))
 	require(string(must(os.ReadFile(dir+"/sub/file"))) == "replacement", "missing replacement")
 	backing.checkRemoved(t)
-	routedTree.checkRemoved(t)
+	routedTree.checkSnapshot(t)
 	check(updateRoutes(root, []route{storeRoute(dropRoute, dir)}))
 	t.Log("verified detached routes, replay, removal and bootstrap restoration")
 }
@@ -188,6 +205,24 @@ func holdTree(t *testing.T, dir string) heldTree {
 	return tree
 }
 
+// A retired image remains a snapshot through open descriptors. Resolve
+// both a cached child and a multi-component path after the name is reused.
+func (tree heldTree) checkSnapshot(t *testing.T) {
+	t.Helper()
+	for d, path := range map[*os.File]string{tree.top: "sub/file", tree.sub: "file"} {
+		fd := must(unix.Openat(int(d.Fd()), path, unix.O_RDONLY, 0))
+		f := os.NewFile(uintptr(fd), path)
+		defer f.Close()
+		require(os.SameFile(must(f.Stat()), must(tree.file.Stat())), "dirfd switched snapshots")
+		require(string(readAt(f, 0, 6)) == "nested", "lost snapshot data")
+		checkDir := strings.Split(path, "/")[0]
+		must(d.Seek(0, 0))
+		require(slices.Equal(must(d.Readdirnames(-1)), []string{checkDir}), "lost snapshot listing")
+	}
+	require(string(readAt(tree.file, 0, 6)) == "nested" && string(tree.data) == "nested", "lost snapshot file or mapping")
+}
+
+// The shadowed ext4 copy was recursively unlinked after moving to the private trash directory.
 func (tree heldTree) checkRemoved(t *testing.T) {
 	t.Helper()
 	for _, f := range []*os.File{tree.top, tree.sub, tree.file} {
@@ -197,7 +232,8 @@ func (tree heldTree) checkRemoved(t *testing.T) {
 			t.Errorf("%s still has %d links", f.Name(), st.Nlink)
 		}
 		path := must(os.Readlink("/proc/self/fd/" + strconv.Itoa(int(f.Fd()))))
-		if path != f.Name()+" (deleted)" {
+		moved := prefix + trash + "/" + strings.TrimPrefix(f.Name(), prefix)
+		if path != f.Name()+" (deleted)" && path != moved+" (deleted)" {
 			t.Errorf("unexpected deleted path %q", path)
 		}
 	}
@@ -217,8 +253,9 @@ func (tree heldTree) checkRemoved(t *testing.T) {
 			check(unix.Close(must(unix.Openat(fd, name, unix.O_DIRECTORY|unix.O_RDONLY, 0))))
 		}
 		must(d.Seek(0, 0))
-		if entries := must(d.Readdirnames(-1)); len(entries) != 0 {
-			t.Errorf("%s still lists %v", d.Name(), entries)
+		// iterate_dir rejects a dead ext4 directory before calling readdir.
+		if entries, err := d.Readdirnames(-1); !os.IsNotExist(err) || len(entries) != 0 {
+			t.Errorf("%s readdir after removal: %v, %v, want no entries and ENOENT", d.Name(), entries, err)
 		}
 		check(unix.Fchdir(fd))
 		if wd, err := unix.Getwd(); err != unix.ENOENT {

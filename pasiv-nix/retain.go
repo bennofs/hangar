@@ -58,12 +58,8 @@ func (c Config) privateLower(t Trees, images *imageSet) int {
 	check(os.Remove(file.Name()))
 	put(file, 0, data)
 	check(file.Sync())
-	ctl := must(os.Open("/dev/loop-control"))
-	defer ctl.Close()
-	id := must(unix.IoctlRetInt(int(ctl.Fd()), unix.LOOP_CTL_GET_FREE))
-	loop := must(os.Open(fmt.Sprintf("/dev/loop%d", id)))
+	loop := loopDevice(file, os.O_RDONLY, unix.LO_FLAGS_READ_ONLY)
 	defer loop.Close()
-	check(unix.IoctlLoopConfigure(int(loop.Fd()), &unix.LoopConfig{Fd: uint32(file.Fd()), Info: unix.LoopInfo64{Flags: unix.LO_FLAGS_READ_ONLY | unix.LO_FLAGS_AUTOCLEAR}}))
 	return c.lower(Layer{Meta: Extent{Length: int64(len(data))}, Data: end}, loop.Name(), images, append([]Extent{}, t.blocks()...))
 }
 

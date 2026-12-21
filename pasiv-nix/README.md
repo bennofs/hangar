@@ -18,7 +18,9 @@ the complete package closure on clients and cache-enabled coordinators so
 the service can find its adapter and matching Nix libraries. Use the
 original Nix 2.35 CLI with derivation JSON v4 and 4 KiB guest pages.
 The guest needs virtio-pmem, nd_pmem, dm-mod, EROFS with DAX and the
-matching Pasiv storefs module.
+Pasiv guest kernel with the independent StoreFS module. Pasiv loads stock
+ext4 and StoreFS before checkpointing. The extended guest also preloads
+the loop, device mapper and EROFS drivers.
 
 The flake exports `lib.withStore` to add the extra modules to Pasiv's
 existing initrd build. Given the two flake inputs, use the resulting server
@@ -38,16 +40,37 @@ in {
 
 Preserve custom network options when overriding the service. Start with
 fresh VMs. Install the binary at `/usr/local/bin/pasiv-nix` in the builder
-template. Put `nix`, `nix-instantiate`, `nix-store` and `dmsetup` in guest
+template. Put `nix`, `nix-instantiate`, `nix-store`, `dmsetup` and `mkfs.ext4` in guest
 PATH. Use an ext4 root with an ordinary directory at `/nix/store`. The client
 and worker run as root in the VM's shared mount namespace. Give this service
 exclusive control over store writes and disable unrelated build daemons.
-Keep `State/store` on ext4. Storefs routes bootstrap names to the guest
-image and all ordinary local writes to that backing directory. Upgrade the
-coordinator, guest and clients together. Start with fresh state and a fresh
-arena when migrating from releases without per-image tree indexes.
+Use fresh state when upgrading from a directory-backed store. There is no
+automatic migration. The client or worker creates a private sparse 256 GiB
+`State/store.img` on first use and formats it as ext4. Existing images are
+never reformatted. Monitor free space on the state volume as local writes
+allocate blocks. Never mount this image a second time. Upgrade the
+coordinator, guest and clients together. Use a fresh arena when migrating
+from releases without per-image tree indexes.
 
 ## Provisioning
+
+Before first boot, prepare the bootstrap image separately for each client
+and builder template. Run these commands as root in the guest image after
+installing Nix and its dependencies, while the original store is idle and
+before mounting StoreFS. Use `mkfs.erofs` from erofs-utils with its default
+uncompressed layout. Preserve permissions, owners, hardlinks and xattrs.
+
+```sh
+mkfs.erofs -b4096 /etc/pasiv-nix-bootstrap.erofs.new /nix/store
+chmod 0444 /etc/pasiv-nix-bootstrap.erofs.new
+mv /etc/pasiv-nix-bootstrap.erofs.new /etc/pasiv-nix-bootstrap.erofs
+```
+
+Include the image in the boot disk. Keep the original Nix tools available
+until the client or worker attaches StoreFS. The image must contain those
+tools and their full closure because StoreFS hides the original directory.
+Rebuild the image when updating the template's Nix closure. Never modify
+an image in place while it is in use.
 
 Each role reads `/etc/pasiv-nix.json` or the file named by
 `PASIV_NIX_CONFIG`. State directories must be private and persistent.
@@ -200,14 +223,19 @@ A coordinator failure surfaces as a Nix error, including for `preferLocalBuild`.
   the coordinator builds a catch-up image containing only live objects
   published since that client's generation. The merged registration and
   tree indexes can still be read for GC without mounting the merged image.
-* Each client keeps one storefs mount at `/nix/store`. The client hands
-  detached EROFS mount descriptors to the root ioctl. One atomic update
-  publishes the complete set of files, directories and literal symlinks.
-  Evaluators that cloned the mount namespace share the same route table.
+* Each client opens `State/store.img` through an autoclearing loop device,
+  creates a detached `storefs` mount with `nosuid,nodev`, restores the guest
+  store's owner, group and mode, and installs bootstrap names before attaching
+  it at `/nix/store`. A separate read-only loop device supplies the prebuilt
+  bootstrap EROFS image. It uses no PMEM blocks and needs no PMEM lease.
+  Local files use writable ext4 inodes. Bootstrap and published objects
+  use immutable EROFS inodes in the same filesystem. Lookups
+  between objects stay on one mount, including with `RESOLVE_NO_XDEV`.
+  Sandboxes can still bind selected inputs individually.
+  The client passes detached EROFS descriptors to the root ioctl. One atomic
+  update publishes the complete set of files, directories and literal symlinks.
+  Evaluators that cloned the mount namespace share the same publications.
   The daemon then loads registrations in one database transaction.
-  When mounting storefs, the client restores the guest image's store owner,
-  group and mode (including the sticky bit) on the writable ext4 directory,
-  even when reusing persistent state.
 * Before creating a device, the client checks its aligned PMEM file blocks
   and metadata against every active device lease, including private images,
   earlier increments in the batch and devices held by open files after GC.
@@ -218,11 +246,16 @@ A coordinator failure surfaces as a Nix error, including for `preferLocalBuild`.
 * On a same-boot restart the client replays the journaled view first.
   It verifies existing EROFS routes with the kernel and reuses their
   original inodes. An interrupted update can therefore finish registration
-  without mounting its image again. GC deletes shadowed local copies before
-  removing routes and restores any bootstrap names they covered.
-  Existing file descriptors and mappings stay readable. Removed directories
-  appear empty and cannot be used to open children, even if the same name
-  is published again.
+  without mounting its image again. For each retiring EROFS name, GC asks
+  StoreFS to move any local shadow into the private `.storefs-trash` directory,
+  removes that tree recursively, then drops the route. StoreFS automatically
+  reveals the original bootstrap object if the name had one. Retries remove
+  leftover trash first and skip the move if the shared route is already gone.
+  Existing file descriptors and mappings stay readable. Open immutable
+  directory descriptors retain their original snapshot across retirement
+  and republication. StoreFS supplies one device number and distinct logical
+  inode numbers while preserving hardlink identity. Recursively deleted ext4 directories lose their children and
+  report deleted paths through `/proc`.
 
 ## Garbage collection
 
@@ -301,11 +334,12 @@ duplicate requests and a simulated Weirwall upgrade stream. Socket tests exercis
 stock Nix commands, result links, selected outputs, import from derivation,
 cache hits and failure without local fallback.
 
-On an x86-64 Debian KVM host with Go, Nix, dmsetup, e2fsprogs, GNU find, cpio, zstd and Cloud
-Hypervisor, run `./guest-test.sh /path/to/extended-guest /nix/store/...-nix-2.35.6`.
+On an x86-64 Debian KVM host with Go, Nix, dmsetup, e2fsprogs, erofs-utils, Python 3,
+GNU find, cpio, zstd and Cloud Hypervisor, run `./guest-test.sh /path/to/extended-guest /nix/store/...-nix-2.35.6`.
 An optional third argument specifies the Cloud Hypervisor executable.
 For older test initrds, set `PN_LOOP` to a matching `loop.ko.xz`.
-The script boots two disposable VMs with a temporary shared PMEM file.
+The script uses 64 MiB sparse StoreFS images on 128 MiB scratch disks.
+It boots two disposable VMs with a temporary shared PMEM file.
 The writer exercises publication and the worker in one test VM. It also
 runs the packaged daemon and coordinator with a simulated build weir and
 checks that stock commands see and reuse a published result. It retains
@@ -316,9 +350,10 @@ negative lookup invalidation, failed batch atomicity, interrupted publication,
 bootstrap restoration and recursive deletion with open files, mappings and
 nested directory descriptors. This test bypasses the Pasiv service.
 
-A separate guest checks root metadata across remounts, GNU find traversal,
-directory offsets and inode numbers, hardlinks, deleted directory descriptors,
-writable file operations and cached lookup. It also checks that an open file
+A separate guest checks root metadata, data and xattrs across remounts, GNU find traversal,
+directory offsets and inode numbers, hardlinks, shared statfs, immutability, writable file operations,
+cached and scoped lookup, `RESOLVE_NO_XDEV`, cwd and `/proc` paths,
+recursive sandbox binds and updates in a cloned mount namespace. It also checks that an open file
 pins a retired image and the lease disappears after close. To run just these
 checks, set `PN_GUEST_ONLY=vfs`.
 
@@ -330,7 +365,7 @@ arena. The test publishes a single DAX image and retains its detached root
 descriptor for direct EROFS measurements. Both sides use relative paths
 from directory descriptors. The short hit is a file under a routed name.
 The symlink case follows a relative link to that file. The writable case
-compares a local file with direct ext4 lookup. The deep hit adds 16 directory
+compares a local file with a matching file under `/state/native-ext4`. The deep hit adds 16 directory
 components. Misses cover a missing child
 and a missing store name. Two workers share the short hit in the parallel
 case.
@@ -339,13 +374,10 @@ After 1,000 warm-up calls per filesystem and case, the test checks
 `openat2(RESOLVE_CACHED)` and times 11 pairs of 100,000 raw `statx` calls
 with `STATX_BASIC_STATS`, alternating which filesystem runs first. It prints
 each wall-clock sample in ns/op, both medians, and the median of the paired
-storefs/direct ratios. The parallel numbers measure elapsed time divided
+routed/direct ratios. The parallel numbers measure elapsed time divided
 by total calls across both workers. The test checks returned type, size
 and errors and races lookups against 500 publication/removal cycles.
 The VFS and benchmark guests require cached symlink resolution by default.
-Only for an older guest kernel missing the RCU symlink patch, set
-`PN_UNPATCHED_GUEST=1` to allow `EAGAIN` on storefs symlinks. The test
-reports the unverified fast path and checks blocking resolution instead.
 Timing has no pass threshold. Keep the host idle when comparing revisions.
 
 ### Differential compatibility and discovery
