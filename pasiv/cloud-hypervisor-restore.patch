@@ -1,0 +1,31 @@
+--- a/vmm/src/memory_manager.rs
++++ b/vmm/src/memory_manager.rs
+@@ -4045,6 +4045,9 @@
+     true
+ }
+
++#[path = "snapshot_holes.rs"]
++mod snapshot_holes;
++
+ // Maps each saved range over its guest RAM window, re-applying the owning
+ // region's reserve policy and the THP policy. Ranges must have passed
+ // `is_restore_cow_compatible`.
+@@ -4086,6 +4089,18 @@
+             return Err(Error::SnapshotMmap(io::Error::last_os_error()));
+         }
+         if thp {
++            // SAFETY: this validated snapshot range was just mapped, before
++            // any guest memory access. An error aborts the restore.
++            unsafe {
++                snapshot_holes::restore(
++                    memory_file.as_raw_fd(),
++                    file_offset,
++                    ret,
++                    length,
++                    reserve_flag,
++                )
++            }
++            .map_err(Error::SnapshotMmap)?;
+             // SAFETY: ret/length name the private mapping just installed above.
+             let adv = unsafe { libc::madvise(ret, length, libc::MADV_HUGEPAGE) };
+             if adv != 0 {

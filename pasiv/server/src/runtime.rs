@@ -686,7 +686,7 @@ pub fn boot(v: &mut Vm, start: &Start) -> Result<()> {
                 v,
                 "PUT",
                 "/snapshot/load",
-                json!({"snapshot_path":"/state/vm","mem_backend":{"backend_type":"File","backend_path":"/state/ram"},"resume_vm":true}),
+                json!({"snapshot_path":"/state/vm","mem_backend":{"backend_type":"File","backend_path":"/state/ram"},"huge_pages":"Transparent","resume_vm":true}),
             )?;
         } else {
             api(

@@ -51,7 +51,9 @@ let
   # The 1 TiB Nix store exceeds Firecracker's 512 GiB guest address range
   # shared by virtio-pmem and virtio-mem. Only actual devices consume mappings.
   firecracker = pkgs.firecracker.overrideAttrs (old: {
+    patches = (old.patches or []) ++ [ ./firecracker-restore.patch ];
     postPatch = (old.postPatch or "") + ''
+      cp ${./snapshot_holes.rs} src/vmm/src/vstate/snapshot_holes.rs
       for arch in x86_64 aarch64; do
         substituteInPlace "src/vmm/src/arch/$arch/layout.rs" \
           --replace-fail 'pub const PAST_64BITS_MMIO_SIZE: u64 = 512 << 30;' \
@@ -59,9 +61,14 @@ let
       done
     '';
   });
-  # Only x86-64 VMs use the TPM. Keep the stock VMM on AArch64.
-  cloudHypervisor = pkgs.cloud-hypervisor.overrideAttrs (old: lib.optionalAttrs pkgs.stdenv.hostPlatform.isx86_64 {
-    patches = (old.patches or []) ++ [ ./cloud-hypervisor-tpm.patch ];
+  # Both architectures restore sparse RAM. Only x86-64 VMs use the TPM.
+  cloudHypervisor = pkgs.cloud-hypervisor.overrideAttrs (old: {
+    patches = (old.patches or []) ++ [ ./cloud-hypervisor-restore.patch ]
+      ++ lib.optional pkgs.stdenv.hostPlatform.isx86_64 ./cloud-hypervisor-tpm.patch;
+    postPatch = (old.postPatch or "") + ''
+      cp ${./snapshot_holes.rs} vmm/src/snapshot_holes.rs
+    '';
+  } // lib.optionalAttrs pkgs.stdenv.hostPlatform.isx86_64 {
     # Build just the VMM and test the patched crate. Upstream PCI tests require KVM.
     cargoBuildFlags = [ "--bin" "cloud-hypervisor" ];
     cargoTestFlags = [ "-p" "tpm" ];

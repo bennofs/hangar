@@ -1,0 +1,87 @@
+--- a/src/vmm/src/vstate/memory.rs
++++ b/src/vmm/src/vstate/memory.rs
+@@ -33,6 +33,9 @@
+ use crate::vmm_config::machine_config::HugePageConfig;
+ use crate::vstate::vm::{KvmVm, VmError};
+ use crate::{DirtyBitmap, align_up, warn_unrestricted};
++
++#[path = "snapshot_holes.rs"]
++mod snapshot_holes;
+
+ /// Type of GuestMemoryMmap.
+ pub type GuestMemoryMmap = vm_memory::GuestRegionCollection<GuestRegionMmapExt>;
+@@ -328,6 +331,7 @@
+ pub struct GuestRegionMmap {
+     /// Held for its `Drop` impl which unmaps the guest memory region.
+     _region: RawGuestRegionMmap,
++    transparent: bool,
+     proxy: vm_memory::GuestRegionMmap<Option<AtomicBitmap>>,
+ }
+
+@@ -387,6 +391,7 @@
+
+         Ok(GuestRegionMmap {
+             _region: region,
++            transparent: false,
+             proxy: vm_memory::GuestRegionMmap::new(mmap_region, guest_base)
+                 .ok_or(MemoryError::VmMemoryError)?,
+         })
+@@ -757,9 +762,6 @@
+                 // Keep MAP_NORESERVE to match the flags the region was created with (see `create`).
+                 // Without it the replacement is subject to overcommit accounting and can fail with
+                 // ENOMEM, by which point MAP_FIXED has already unmapped the range.
+-                // TODO: this does not re-apply the region's madvise flags, so it would drop the
+-                // MADV_HUGEPAGE hint on a THP + file-restore VM. That combination is unsupported
+-                // today; revisit if it becomes supported.
+                 //
+                 // Map each intersecting slot directly to its final protection: fully unplugged
+                 // slots get PROT_NONE, plugged (or mixed) slots stay PROT_READ | PROT_WRITE. This
+@@ -808,6 +810,14 @@
+                             std::io::Error::last_os_error()
+                         );
+                     }
++                    // MAP_FIXED drops the original advice on balloon and
++                    // virtio-mem discards. Restore it on the new mapping.
++                    if self.inner.transparent {
++                        // SAFETY: ret covers the slot subrange just mapped.
++                        unsafe {
++                            libc::madvise(ret, u64_to_usize(end - start), libc::MADV_HUGEPAGE);
++                        }
++                    }
+                 }
+                 Ok(())
+             }
+@@ -893,7 +903,7 @@
+     let file = file.map(Arc::new);
+     regions
+         .map(|(start, size)| {
+-            let guest_memory = GuestRegionMmap::allocate(
++            let mut guest_memory = GuestRegionMmap::allocate(
+                 start,
+                 size,
+                 libc::PROT_READ | libc::PROT_WRITE,
+@@ -902,6 +912,24 @@
+                     .map(|file| FileOffset::from_arc(Arc::clone(file), offset)),
+                 track_dirty_pages,
+             )?;
++            if madvise_flags == libc::MADV_HUGEPAGE
++                && mmap_flags & libc::MAP_PRIVATE != 0
++                && let Some(file) = &file
++            {
++                // SAFETY: snapshot_file validated EOF and the fresh region
++                // is exclusively owned until restore completes.
++                unsafe {
++                    snapshot_holes::restore(
++                        file.as_raw_fd(),
++                        offset,
++                        guest_memory.as_ptr().cast(),
++                        size,
++                        libc::MAP_NORESERVE,
++                    )
++                }
++                .map_err(|e| MemoryError::MmapRegionError(MmapRegionError::Mmap(e)))?;
++                guest_memory.transparent = true;
++            }
+             offset = offset
+                 .checked_add(size as u64)
+                 .ok_or(MemoryError::OffsetTooLarge)?;

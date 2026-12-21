@@ -842,6 +842,15 @@ if existsEnv("PASIV_SNAPSHOTS"):
       let readMac = "cat /sys/class/net/eth0/address"
       doAssert exec(dst, readMac) != exec(src, readMac)
       exec(dst, "sha256sum -c /tmp/hash && ping -c1 -W5 " & network(src)[0].str)
+      # Exercise both private writes to the original snapshot and fresh RAM
+      # backed by sparse holes. The next checkpoint must capture both.
+      exec(dst, "dd if=/dev/zero of=/tmp/marker bs=4K count=1 conv=notrunc && " &
+        "dd if=/dev/urandom of=/tmp/fresh bs=1M count=32 && " &
+        "sha256sum /tmp/marker /tmp/fresh >/tmp/hash")
+      api("checkpoint", %*{"vm":dst})
+      api("kill", %*{"vm":dst})
+      api("restore", %*{"vm":dst})
+      exec(dst, "sha256sum -c /tmp/hash")
       destroy(src)
       destroy(dst)
 
