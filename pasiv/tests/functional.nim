@@ -214,7 +214,8 @@ example "Reuse the pre-disk checkpoint and keep late module loading available":
       test ! -d /sys/class/net/eth2
       test "$(cat /sys/bus/virtio/drivers_autoprobe)" = 1
       test -e /sys/module/lifecycle/parameters/fork_seed
-      for driver in ext4 virtio_blk virtio_net virtio_balloon virtio_mem xfs btrfs overlay wireguard storefs erofs dm_mod loop; do
+      for driver in ext4 virtio_blk virtio_net virtio_balloon virtio_mem xfs btrfs overlay wireguard storefs erofs dm_mod loop \
+          nft_compat xt_pkttype xt_conntrack xt_tcpudp ipt_rpfilter ip6t_rpfilter; do
         test -d /sys/module/$driver
       done
       # No distribution modprobe or udev. The kernel requests rtnl-link-dummy.

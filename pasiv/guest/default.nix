@@ -90,6 +90,8 @@ in pkgs.runCommand "pasiv-guest" {
   echo af_packet virtio_pci virtio_mmio virtio_net virtio_balloon \
       virtio_mem cbc virtio_pmem nd_pmem virtio_rng vmw_vsock_virtio_transport xfs crc32c btrfs overlay erofs dm-mod loop tun veth \
       bridge 8021q wireguard nf_tables ${pkgs.lib.optionalString (!arm) "vmgenid"} > boot-modules
+  # The NixOS iptables-nft firewall uses these matches for IPv4 and IPv6.
+  echo nft_compat xt_pkttype xt_conntrack xt_tcpudp ipt_rpfilter ip6t_rpfilter >> boot-modules
   if ! grep -Fxq kernel/fs/ext4/ext4.ko ${kernel.modules}/"$modules/modules.builtin"; then
     echo ext4 >> boot-modules
   fi
