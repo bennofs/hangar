@@ -12,6 +12,9 @@ let
     kernelPatches = (prev.kernelPatches or []) ++ [{
       name = "pmem-lazy-vmemmap";
       patch = ./pmem-lazy-vmemmap.patch;
+    } {
+      name = "storefs-link";
+      patch = ./storefs-link.patch;
     }] ++ pkgs.lib.optional arm {
       name = "pmem-lazy-vmemmap-arm64";
       patch = ./pmem-lazy-vmemmap-arm64.patch;
@@ -46,6 +49,15 @@ let
     "$STRIP" -g fs/erofs/erofs.ko
     xz --check=crc32 -c fs/erofs/erofs.ko > "$out"
   '';
+  storefs = pkgs.runCommandCC "pasiv-storefs.ko" {
+    nativeBuildInputs = kernel.moduleBuildDependencies;
+  } ''
+    cp ${./storefs.c} storefs.c
+    echo 'obj-m := storefs.o' > Makefile
+    make -C ${kernel.dev}/lib/modules/${kernel.modDirVersion}/build M="$PWD" modules
+    "$STRIP" -g storefs.ko
+    cp storefs.ko "$out"
+  '';
   lifecycle = pkgs.runCommandCC "pasiv-lifecycle.ko" {
     nativeBuildInputs = kernel.moduleBuildDependencies;
   } ''
@@ -56,7 +68,7 @@ let
   '';
 in pkgs.runCommand "pasiv-guest" {
   nativeBuildInputs = with pkgs; [ kmod cpio zstd gzip ];
-  passthru = { inherit kernel; };
+  passthru = { inherit kernel storefs; };
 } ''
   mkdir -p $out tree/sbin
   cp ${init}/bin/pasiv-init tree/init
