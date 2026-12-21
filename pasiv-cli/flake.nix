@@ -7,14 +7,15 @@
   };
 
   outputs = { self, nixpkgs, crane }: {
+    checks = nixpkgs.lib.mapAttrs (_: packages: { compatibility = packages.pasiv-nix; }) self.packages;
     packages = nixpkgs.lib.genAttrs [ "x86_64-linux" "aarch64-linux" ] (system:
       let
         pkgs = nixpkgs.legacyPackages.${system};
         craneLib = crane.mkLib pkgs;
-        nixStore = (import ../pasiv-nix/flake.nix).outputs { inherit nixpkgs; self = nixStore; };
+        nixStore = (import ./nix/flake.nix).outputs { inherit nixpkgs; self = nixStore; };
         # Ship the pinned sources, so the tools VM builds for its own architecture.
         bootstrapSource = pkgs.runCommand "pasiv-nix-source.tar" {} ''
-          cd ${../pasiv-nix}
+          cd ${./nix}
           tar --sort=name --mode=u+w --mtime=@1 --owner=0 --group=0 -cf "$out" \
             flake.lock *.nix nix-boot.sh go.mod go.sum *.go cmd native
         '';
@@ -36,11 +37,14 @@
           });
       in rec {
         default = pasiv;
+        inherit (nixStore.packages.${system}) bootstrap coordinator client builder adapter;
+        pasiv-nix = nixStore.packages.${system}.default;
+        nix-weir = nixStore.packages.${system}.weir;
         pasiv = craneLib.buildPackage (cli // {
           cargoArtifacts = craneLib.buildDepsOnly cli;
           nativeCheckInputs = [ pkgs.git pkgs.gnutar ];
           PASIV_NIX_BOOTSTRAP_SRC = bootstrapSource;
-          PASIV_NIX_WEIR_WASM = "${nixStore.packages.${system}.weir}/share/pasiv-nix/pasiv_nix.wasm";
+          PASIV_NIX_WEIR_WASM = "${nix-weir}/share/pasiv-nix/pasiv_nix.wasm";
           PASIV_CLI_INIT_X86_64 = "${init "x86_64" pkgs.pkgsCross.musl64}/bin/pasiv-cli-init";
           PASIV_CLI_INIT_AARCH64 = "${init "aarch64" pkgs.pkgsCross.aarch64-multiplatform-musl}/bin/pasiv-cli-init";
         });

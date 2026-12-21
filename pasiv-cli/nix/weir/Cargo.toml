@@ -9,7 +9,7 @@ crate-type = ["cdylib"]
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_cbor = "0.11"
-weirwall-weir = { path = "../../weirwall/weir" }
+weirwall-weir = { path = "../../../weirwall/weir" }
 
 # Keep the module small enough for Weirwall's per-module compilation budget.
 [profile.release]

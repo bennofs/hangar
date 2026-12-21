@@ -14,10 +14,10 @@
           nativeBuildInputs = [ pkgs.lld ];
           # Recreate the relative Cargo dependency without copying the server.
           postUnpack = ''
-            mkdir -p pasiv-nix weirwall
-            cp -R ${../weirwall/weir} weirwall/weir
-            mv "$sourceRoot" pasiv-nix/weir
-            sourceRoot=pasiv-nix/weir
+            mkdir -p pasiv-cli/nix weirwall
+            cp -R ${../../weirwall/weir} weirwall/weir
+            mv "$sourceRoot" pasiv-cli/nix/weir
+            sourceRoot=pasiv-cli/nix/weir
           '';
           buildPhase = ''
             cargo build --offline --locked --release --target wasm32-unknown-unknown

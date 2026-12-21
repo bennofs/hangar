@@ -8,7 +8,7 @@ manages Pasiv resources. Only disposable builder VMs execute derivations. A buil
 
 ## Build and guest support
 
-Run `nix build ./pasiv-nix` from the repository root for the combined
+Run `nix build ./pasiv-cli#pasiv-nix` from the repository root for the combined
 test package. The flake also exposes the components separately.
 
 | Output | Entrypoint | Responsibility |
@@ -17,13 +17,13 @@ test package. The flake also exposes the components separately.
 | `#coordinator` | `pasiv-nix-coordinator serve` | Authenticate clients, schedule builds, publish results and manage the arena |
 | `#client` | `pasiv-nix-client daemon` | Serve local Nix sessions, mount StoreFS, upload inputs and report pins |
 | `#builder` | `pasiv-nix-builder ENCODED_JOB` | Execute one assignment in a disposable VM |
-| `#weir` | `share/pasiv-nix/pasiv_nix.wasm` | Create the builder and clone results via Weirwall |
+| `#nix-weir` | `share/pasiv-nix/pasiv_nix.wasm` | Create the builder and clone results via Weirwall |
 
 The client and coordinator packages include the native adapter under
 `libexec`. The weir is built from
-`pasiv-nix/weir` against the existing `weirwall/weir` SDK in this checkout.
-Include both directories in a sparse checkout. To build just the policy,
-run `nix build ./pasiv-nix#weir` from the repository root. Install
+`pasiv-cli/nix/weir` against the existing `weirwall/weir` SDK in this checkout.
+Include `pasiv-cli` and `weirwall/weir` in a sparse checkout. To build just the policy,
+run `nix build ./pasiv-cli#nix-weir` from the repository root. Install
 the complete package closure on clients and cache-enabled coordinators so
 the service can find its adapter and matching Nix libraries. Use the
 original Nix 2.35 CLI with derivation JSON v4 and 4 KiB guest pages.
@@ -51,7 +51,7 @@ files go in `/etc` on the template disk. The CLI installs `nix-boot.sh`
 as `/bin/pasiv-nix-boot` on that disk. To initialize a managed store
 before creating the first client, run `pasiv nix --store-size 64GiB`.
 To build just the template files locally, run
-`nix build ./pasiv-nix#bootstrap` from the repository root.
+`nix build ./pasiv-cli#bootstrap` from the repository root.
 
 The coordinator, clients and disposable builders each start from a copy
 of the stopped template. Keep the template free of credentials and
@@ -205,7 +205,7 @@ device paths can replace the corresponding byte counts in guests.
    peer endpoint with the coordinator's external UDP address. Install the
    tunnel routes and bring up both interfaces before starting the services.
    IPv6 peers require exact `/128` routes.
-4. Deploy the `pasiv_nix` weir using [Weirwall](../weirwall/GUIDE.md). Keep
+4. Deploy the `pasiv_nix` weir using [Weirwall](../../weirwall/GUIDE.md). Keep
    the Pasiv socket private to Weirwall. Bind the weir to the namespace,
    coordinator VM ID, builder template ID and result size chosen above.
    Assign the coordinator a static credential scoped to this weir alone.

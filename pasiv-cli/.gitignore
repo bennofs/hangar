@@ -3,3 +3,6 @@
 *.swp
 /weir/target
 /init/target
+
+/nix/result
+/nix/weir/target
