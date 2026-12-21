@@ -12,13 +12,17 @@ in pkgs.runCommand "pasiv-uefi.raw" {
 } ''
   mkdir tree
   cd tree
-  zstd -dc ${guest}/initrd | cpio -id
-  rm init
-  for mod in button evdev efivarfs; do
-    modprobe -d ${kernel.modules} -S ${kernel.modDirVersion} --show-depends "$mod"
-  done | awk '$1=="insmod" { print $2 }' | while read -r path; do
-    xz -dc "$path" > "mods/$(basename "$path" .xz)"
-  done
+  # Only reuse BusyBox. The full guest module tree need not fit in the ESP.
+  zstd -dc ${guest}/initrd | cpio -id 'bin/*'
+  mkdir mods
+  modprobe -d ${kernel.modules} -S ${kernel.modDirVersion} --show-depends --all \
+    virtio_pci virtio_blk virtio_net af_packet button evdev efivarfs |
+    awk '$1=="insmod" && !seen[$2]++ {print $2}' | while read -r path; do
+      # Keep modprobe's dependency order for insmod below.
+      file="mods/$(basename "$path" .xz)"
+      xz -dc "$path" > "$file"
+      echo "/$file" >> load-order
+    done
   cat > init <<'SCRIPT'
   #!/bin/sh
   export PATH=/bin
@@ -26,7 +30,7 @@ in pkgs.runCommand "pasiv-uefi.raw" {
   mount -t proc proc /proc
   mount -t sysfs sys /sys
   mount -t devtmpfs dev /dev
-  for mod in /mods/*; do insmod "$mod"; done
+  while read -r mod; do insmod "$mod"; done < /load-order
   # Treat a power button input event as a request to shut down.
   for input in /sys/class/input/event*; do
     if grep -qi 'power button' "$input/device/name"; then

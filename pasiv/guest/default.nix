@@ -95,11 +95,11 @@ in pkgs.runCommand "pasiv-guest" {
   if ! grep -Fxq kernel/fs/ext4/ext4.ko ${kernel.modules}/"$modules/modules.builtin"; then
     echo ext4 >> boot-modules
   fi
-  for mod in $(cat boot-modules) virtio_blk dummy ${pkgs.lib.optionalString (!arm) "kvm-intel kvm-amd"}; do
-    modprobe -d ${kernel.modules} -S "$release" --show-depends "$mod"
-  done | awk '$1=="insmod" && !seen[$2]++ {print $2}' | while read -r path; do
-    cp "$path" "$modules/"
-  done
+  # Bundle software modules for on-demand loading without preloading them.
+  awk -F: -f ${./available-modules.awk} ${kernel.modules}/"$modules/modules.dep" > ../available-modules
+  modprobe -d ${kernel.modules} -S "$release" --show-depends --all \
+    $(cat boot-modules ../available-modules) virtio_blk |
+    awk '$1=="insmod" && !seen[$2]++ {print $2}' | xargs cp -t "$modules/"
   # ext4 and StoreFS share the JBD2 and mbcache dependencies. Stage
   # StoreFS separately since the stock module tree has no entry for it.
   cp ${storefs} "$modules/storefs.ko.xz"

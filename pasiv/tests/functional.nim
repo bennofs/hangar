@@ -225,6 +225,18 @@ example "Reuse the pre-disk checkpoint and keep late module loading available":
       ip link add dev wg0 type wireguard
       test -d /sys/class/net/wg0
       test -d /sys/module/wireguard
+      # Exercise kernel requests, aliases and dependencies outside the boot list.
+      test ! -d /sys/module/ifb
+      ip link add dev late1 type ifb
+      test -d /sys/module/ifb
+      /run/modprobe fs-autofs
+      /run/modprobe fs-squashfs
+      /run/modprobe virtiofs
+      /run/modprobe nft_masq
+      /run/modprobe dm-crypt
+      for driver in autofs4 squashfs virtiofs fuse nft_masq nf_nat dm_crypt; do
+        test -d /sys/module/$driver
+      done
       /run/modprobe fs-btrfs
       grep -qw btrfs /proc/filesystems
       echo updated >/marker
