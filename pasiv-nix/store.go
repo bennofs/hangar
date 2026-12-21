@@ -17,6 +17,7 @@ import (
 
 type Config struct {
 	claims                             *cacheClaims
+	FetcherCache                       bool
 	Workers, GCHigh, GCLow             int
 	poolSlots                          workers
 	EnrollmentAddress, WeirTokenFile   string

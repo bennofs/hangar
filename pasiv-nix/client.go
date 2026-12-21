@@ -140,6 +140,9 @@ func (c Config) advance() {
 	if c.VM != "" && !c.mounted().active() {
 		reply := c.rpc(Request{Op: "online", Boot: bootID()}, nil)
 		online = &reply.View
+		if reply.Fetcher != nil && os.Getenv("PASIV_NIX_FETCHER_CACHE") == "1" {
+			safe(func() { c.copyFetcher(*reply.Fetcher, "/run/pasiv-fetcher.erofs") })
+		}
 	}
 	c.replay()
 	m := c.mounted()

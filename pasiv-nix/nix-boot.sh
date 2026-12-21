@@ -115,13 +115,20 @@ install_disk() {
 store_device() {
     # The checkpoint gate is also a virtio-pmem device. PCI probe order
     # isn't stable. A client has one store slot plus the 2 MiB gate.
-    device=
-    for size in /sys/block/pmem*/size; do
-        [ -f "$size" ] && [ "$(cat "$size")" -gt 4096 ] || continue
-        [ -z "$device" ] || fail "ambiguous store PMEM"
-        device=/dev/$(basename "${size%/size}")
+    # On a normal boot the agent may be ready before the PMEM probe.
+    tries=0
+    while :; do
+        device=
+        for size in /sys/block/pmem*/size; do
+            [ -f "$size" ] && [ "$(cat "$size")" -gt 4096 ] || continue
+            [ -z "$device" ] || fail "ambiguous store PMEM"
+            device=/dev/$(basename "${size%/size}")
+        done
+        [ -b "$device" ] && break
+        [ "$tries" -lt 50 ] || fail "missing store PMEM"
+        tries=$((tries + 1))
+        sleep 0.1
     done
-    [ -b "$device" ] || fail "missing store PMEM"
     ln -sfn "$device" /dev/pasiv-nix-store
 }
 
@@ -226,11 +233,26 @@ UNIT
     ln -s ../pasiv-nix.service "$units/multi-user.target.wants/"
 }
 
+# Only the tools VM uses the seed. Keep SQLite journals, Git locks and
+# newly fetched inputs on a private writable overlay.
+fetcher_cache() {
+    [ -s /run/pasiv-fetcher.erofs ] || return 0
+    base=/run/pasiv-fetcher
+    mkdir -p "$base/lower" "$base/upper" "$base/work" "$base/cache" || return 1
+    mount -t erofs -o loop,ro,nodev,nosuid /run/pasiv-fetcher.erofs "$base/lower" || return 1
+    mount -t overlay overlay -o "lowerdir=$base/lower,upperdir=$base/upper,workdir=$base/work" "$base/cache" || return 1
+    export XDG_CACHE_HOME="$base/cache"
+    echo "Pasiv: using the coordinator's nixpkgs flake cache" >&2
+}
+
 prepare() {
     kind=$1
     shift
     [ "$#" -gt 0 ] || fail "missing workload"
     [ -x /mnt/.pasiv-init ] || fail "install-init required"
+    case "$kind" in
+        packages|devshell|nixos) export PASIV_NIX_FETCHER_CACHE=1 ;;
+    esac
     if [ -f /run/pasiv-nix-resume ]; then
         case "$kind" in nixos|local-nixos) ;; *) fail "expected NixOS update" ;; esac
         start_client connect
@@ -238,6 +260,7 @@ prepare() {
         start_client enrolled
         local_store --load-db < /etc/pasiv-nix-registration
     fi
+    fetcher_cache || echo "Pasiv: could not mount the fetcher cache, using local Nix fetching" >&2
     case "$kind" in
         local-*)
             for drv do
@@ -365,7 +388,7 @@ case "$1" in
         [ -s "$state/token" ] || fail "empty Weirwall token"
         wg genkey > "$state/wg.key"
         cat > "$state/coordinator.json" <<JSON
-{"Role":"coordinator","State":"$state","VolumeBytes":1099511627776,"ResultBytes":17179869184,
+{"Role":"coordinator","FetcherCache":true,"State":"$state","VolumeBytes":1099511627776,"ResultBytes":17179869184,
  "TrustedCaches":["https://cache.nixos.org"],"WireGuard":"wg0","Address":"10.77.0.1:9600",
  "EnrollmentAddress":"$peer:9601","WireGuardPort":51820,"WeirwallURL":"$2","WeirTokenFile":"$state/token"}
 JSON

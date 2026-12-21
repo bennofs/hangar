@@ -209,8 +209,9 @@ type Upload struct {
 	Drv    json.RawMessage
 }
 type Response struct {
-	Paths []string
-	View  View
+	Fetcher *fetcherImage `json:",omitempty"`
+	Paths   []string
+	View    View
 }
 
 func message(r *bufio.Reader, v any) {
@@ -327,6 +328,11 @@ func (s *Store) serve(in io.Reader, out io.Writer) {
 	reply.View = s.updates(req.Since)
 	if req.Op == "online" {
 		reply.View = s.view(0)
+		if s.FetcherCache {
+			if image := s.fetcherSlots().Current; image.Data.Length > 0 {
+				reply.Fetcher = &image
+			}
+		}
 	}
 	send(out, frame{Result: &reply})
 }

@@ -179,7 +179,8 @@ func (s *Store) autoCollect() {
 	if used*100 < capacity*high {
 		return
 	}
-	meta := bytesIn(s.Merged.metadata())
+	slots := s.fetcherSlots()
+	meta := bytesIn(s.Merged.metadata()) + slots.Active.Length + slots.Spare.Length
 	budget := capacity*low/100 - 2*block - meta - bytesIn(pool.Retired)
 	keep := s.lru(s.reportedRoots(), budget)
 	if len(keep) == len(s.Objects) {

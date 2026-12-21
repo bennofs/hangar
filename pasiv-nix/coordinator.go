@@ -78,6 +78,9 @@ func (c Config) Coordinator(args []string) {
 	}
 	if c.managed() {
 		go c.maintenance()
+		if c.FetcherCache {
+			go c.refreshFetchers()
+		}
 	}
 	listener := c.listen()
 	defer listener.Close()

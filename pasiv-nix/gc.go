@@ -205,6 +205,8 @@ func (s *Store) collectLocked(roots []string) {
 	// indexes. Even previously pinned extents wait for fresh reports.
 	require(load(s.State+"/tail", &end), "missing allocation journal")
 	used := append(kept.blocks(), merged.metadata()...)
+	slots := s.fetcherSlots()
+	used = append(used, slots.Active, slots.Spare)
 	used = append(used, s.pool().Free...)
 	s.Retired = subtract([]Extent{{2 * block, end - 2*block}}, ranges(used))
 	s.Deltas = nil

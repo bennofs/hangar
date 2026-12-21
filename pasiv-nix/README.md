@@ -73,6 +73,28 @@ contents to PATH and load `/etc/pasiv-nix-registration` with
 `NIX_STATE_DIR=$State/nix-state`. Keep that image available after StoreFS
 takes over. The tools initrd uses the VM’s configured memory.
 
+### Shared flake fetcher cache
+
+New managed coordinators enable `"FetcherCache":true`. At startup and
+45 minutes after each attempt, the coordinator runs
+`nix flake metadata --refresh nixpkgs` in a fresh private cache and store.
+It publishes the cache as an EROFS image in the arena. Only the coordinator
+chooses the flake and schedules refreshes. An unsuccessful refresh leaves
+the previous image available. The first client may start before publication.
+
+During guest evaluation, the tools VM copies the advertised image from
+read-only PMEM, verifies its digest and mounts a private writable overlay.
+Nix can update its own SQLite database and fetch other inputs without
+changing the shared image. Package installs still use `nix build nixpkgs#ATTR`.
+Local evaluation skips this step. If no usable image is available, Nix
+fetches as usual. Two rotating slots each hold up to 256 MiB and count
+toward arena usage. A client cannot supply an image or trigger a refresh.
+
+Existing templates retain their installed boot scripts and binaries. Use
+a fresh namespace to try the updated bootstrap without replacing a store.
+
+### Dynamic enrollment
+
 For dynamic enrollment start with an empty arena, a dedicated WireGuard
 interface with a persistent private key and the coordinator address
 configured on it. Use a dedicated IPv4 /24. For example:
