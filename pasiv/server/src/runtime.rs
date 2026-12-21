@@ -248,7 +248,10 @@ pub fn stream(v: &Vm, msg: &Guest) -> Result<UnixStream> {
 }
 pub fn guest(v: &Vm, msg: Guest) -> Result<String> {
     let stream = stream(v, &msg)?;
-    if matches!(msg, Guest::Ready) {
+    if matches!(msg, Guest::Uplink(_)) {
+        // DHCP and the initial StoreFS publication can both block.
+        stream.set_read_timeout(Some(Duration::from_secs(90)))?;
+    } else if matches!(msg, Guest::Ready) {
         stream.set_read_timeout(Some(Duration::from_secs(35)))?;
     }
     let mut r = BufReader::new(stream);

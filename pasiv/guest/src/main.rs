@@ -774,6 +774,31 @@ fn launch(job: Job, defaults: &Defaults, mode: Launch) -> Result<Frame> {
     Ok(Frame::Exit(0))
 }
 static EXIT: Mutex<Option<(i32, Option<Instant>)>> = Mutex::new(None);
+// Only enrolled disks opt in. In particular the tools initrd contains
+// the helper too, but doesn't have a client until prepare starts one.
+fn nix_boot(action: &str) -> Result<()> {
+    let mut children = DIRECT_CHILDREN.lock().unwrap();
+    let mut child = Command::new("/bin/pasiv-nix-boot")
+        .arg(action)
+        .stdin(Stdio::null())
+        .spawn()?;
+    let pid = child.id() as i32;
+    children.insert(pid);
+    drop(children);
+    let status = child.wait();
+    DIRECT_CHILDREN.lock().unwrap().remove(&pid);
+    ensure!(status?.success(), "pasiv-nix-boot {action} failed");
+    Ok(())
+}
+
+fn shutdown_nix() {
+    if std::path::Path::new("/run/pasiv-nix-active").exists()
+        && let Err(error) = nix_boot("shutdown")
+    {
+        eprintln!("pasiv: failed to report final Nix roots: {error:#}");
+    }
+}
+
 fn serve(s: UnixStream, defaults: Option<&Defaults>, systemd_error: &str) -> Result<()> {
     let mut r = BufReader::new(s.try_clone()?);
     let request = recv(&mut r)?;
@@ -788,6 +813,13 @@ fn serve(s: UnixStream, defaults: Option<&Defaults>, systemd_error: &str) -> Res
         }
         Guest::Uplink(link) => {
             uplink(link)?;
+            // The broker has attached PMEM and configured the NIC, but
+            // image init is still waiting for the Ready handshake.
+            if std::path::Path::new("/etc/pasiv-nix-client").exists()
+                && !std::path::Path::new("/run/pasiv-nix-active").exists()
+            {
+                nix_boot("restore")?;
+            }
             Frame::Exit(0)
         }
         Guest::PmemScan(rescan) => {
@@ -820,6 +852,7 @@ fn serve(s: UnixStream, defaults: Option<&Defaults>, systemd_error: &str) -> Res
             Frame::Exit(0)
         }
         Guest::Poweroff => {
+            shutdown_nix();
             if defaults.is_none() {
                 image::poweroff()?;
             } else {
@@ -927,6 +960,15 @@ fn poweroff() -> Result<()> {
         thread::sleep(Duration::from_millis(25));
     }
     rustix::fs::sync();
+    if std::path::Path::new("/run/pasiv-nix-disk").exists() {
+        // Release StoreFS (or the coordinator overlay) before its backing
+        // filesystem. The tools VM keeps these mounts across exec calls.
+        for path in ["/nix/store", "/tmp", "/nix/var", "/var/lib", "/mnt"] {
+            if let Err(error) = mount::unmount(path, mount::UnmountFlags::empty()) {
+                eprintln!("pasiv: unmount {path}: {error}");
+            }
+        }
+    }
     system::reboot(RebootCommand::PowerOff)?;
     Ok(())
 }
@@ -1000,6 +1042,7 @@ fn main() -> Result<()> {
         let mut signals = signal_hook::iterator::Signals::new([SIGUSR2, SIGTERM])?;
         thread::spawn(move || {
             for signal in signals.forever() {
+                shutdown_nix();
                 rustix::fs::sync();
                 let _ = system::reboot(if signal == SIGTERM {
                     RebootCommand::Restart

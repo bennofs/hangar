@@ -271,7 +271,10 @@ proc scenario(op: string, point = "", mode = discover): seq[string] =
     unit = "pasiv-supervisor-" & source & ".service"
     socket = store / (source & ".sock")
     fields = %*{"vm": source}
-    if op in ["kill", "checkpoint", "restore", "resize"]:
+    if op == "resize":
+      prepare(source)
+      api("start", %*{"vm": source})
+    elif op in ["kill", "checkpoint", "restore"]:
       api("start", %*{"vm": source, "initrd": true})
     else:
       # Warm the supervisor so discovery and replay both begin at the command.
@@ -615,7 +618,8 @@ block:
       if op == "start": expectError(op, %*{"vm":source,"initrd":true})
       else: expectError(op, %*{"vm": source})
 
-  api("start", %*{"vm": source, "initrd": true})
+  prepare(source)
+  api("start", %*{"vm": source, "exec": true})
   let guest = source
   exec(guest, "echo lock.main.launch > /run/pasiv-fault")
   let reply = raw("exec", %*{"vm": guest, "main": true, "args": ["true"]})

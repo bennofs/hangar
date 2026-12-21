@@ -70,24 +70,24 @@ time and init settings on each template restore. Only then does Linux discover
 the current disk. UEFI, Windows and explicit full checkpoint restores bypass this path.
 
 Each backend has one slot under `/var/lib/pasiv/templates` per nested KVM
-setting, initrd (tools or installed Linux), and interface count. Cloud
-Hypervisor also has a slot per fixed RAM size because copy-on-write restore
-requires fixed RAM. A hash inside the slot covers
-the guest and VMM store paths, host kernel and CPU features, and virtual
-hardware including interface count and disk capacity. Supervisors share
+setting, initrd (tools or installed Linux), and interface count. Cloud Hypervisor
+also has a slot per fixed RAM size. A hash inside
+the slot covers the guest and VMM store paths, host kernel and CPU features,
+and virtual hardware including interface count and disk capacity. Supervisors share
 a read lock during restore. On a mismatch one supervisor rebuilds the same
 slot under an exclusive lock and writes the hash last. Allow temporary disk
-space for a full guest RAM image during generation. Firecracker captures only
-boot RAM and plugs additional memory after restore, so different targets
-share one template.
+space for a full guest RAM image during generation. Firecracker guests share
+one template across RAM targets for each boot mode.
+Tools boots expose full host RAM immediately on both backends. The host
+allocates physical pages on demand. The disk boot's memory target has no
+effect on the tools initrd.
 Both enable balloon free-page reporting and deflation on OOM.
 
-Set `spec.memory_mib` to the desired plugged RAM in MiB. Zero (the default)
+Set `spec.memory_mib` to the desired disk boot RAM in MiB. Zero (the default)
 uses host capacity. Explicit targets range from 256 MiB to host capacity.
-Firecracker accepts multiples of 2 MiB and keeps at least 512 MiB plugged
-during a tools initrd boot. Cloud Hypervisor uses fixed RAM, so change it
-only while stopped without a full checkpoint and provide at least 512 MiB
-for a tools boot.
+Firecracker accepts multiples of 2 MiB. Live updates can unplug only memory
+added after boot. Cloud Hypervisor uses fixed RAM, so change it only while
+stopped without a full checkpoint.
 
 Firecracker applies the target at boot, restore, supervisor recovery and live
 update. Fresh Linux, container and exec workloads with no balloon target can
@@ -151,6 +151,32 @@ an acknowledgement or final frame. The tools initrd still uses broker
 `exec` and `attach`.
 
 **No fixed allocations**: By default guests see the full host RAM, disk and CPU capacity. Pasiv enforces no quotas for now. Keep it easy to add resource limits via systemd slices later.
+
+### Shared Nix store guests
+
+The extended tools initrd supplies an EROFS bootstrap closure for
+`/bin/pasiv-nix-boot`. Enrollment initializes a blank ext4 disk. Subsequent
+commands in the same boot install the image init and realize workloads
+through the client daemon. NixOS updates reuse the enrollment and atomically
+replace the system GC root after a successful build.
+
+Automatically provisioned coordinators and clients use outbound uplinks
+on eth0. Each client has an untagged eth1 link to a dedicated VLAN on
+the coordinator's eth1 trunk. Reserve 10.78.0.0/24 for these links and
+10.77.0.0/24 for WireGuard. The coordinator binds enrollment to
+10.78.0.1:9601 on loopback before any clients exist. For VLANs 1 through
+253, `coordinator-link VID` routes 10.78.0.(VID + 1)/32 through eth1.VID.
+`enroll-link VID VM_ID` assigns that address to the client and routes
+10.78.0.1/32 through eth1 for enrollment and WireGuard. Unreachable
+routes prevent fallback to eth0. Both sides restore the links from disk.
+`coordinator-unlink VID` removes the VLAN and its saved configuration.
+Explicit external coordinators still use `enroll HOST:PORT VM_ID`.
+
+On an enrolled disk the guest restores WireGuard and StoreFS after PMEM
+attachment and uplink setup, before releasing image init. The NixOS daemon
+keeps a writable mount namespace so stage 2 can remount its own store
+read-only. Graceful shutdown reports the final roots before terminating
+the daemon. Forced VM termination cannot provide this report.
 
 ## Networking and lifecycle
 

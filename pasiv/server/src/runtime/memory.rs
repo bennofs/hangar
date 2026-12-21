@@ -1,7 +1,5 @@
 use super::*;
 
-// The tools initrd needs room for both the compressed archive and its
-// expanded filesystem before Linux can load the virtio-mem driver.
 pub fn boot_mib(v: &Vm) -> u64 {
     // Cloud Hypervisor cannot restore virtio-mem with CopyOnWrite.
     // Free page reporting is independent of memory hotplug.
@@ -10,9 +8,8 @@ pub fn boot_mib(v: &Vm) -> u64 {
         return memory;
     }
     memory.min(match v.mode() {
-        BootMode::Initrd => 512,
         BootMode::Linux | BootMode::Exec | BootMode::Container | BootMode::Systemd => 256,
-        BootMode::Uefi | BootMode::Windows => memory,
+        BootMode::Initrd | BootMode::Uefi | BootMode::Windows => memory,
     })
 }
 
@@ -289,6 +286,28 @@ mod tests {
     }
 
     #[test]
+    fn tools_ignore_disk_memory_targets() -> Result<()> {
+        for backend in [Backend::Firecracker, Backend::CloudHypervisor] {
+            let mut v = Vm::new("tools", Machine::default())?;
+            v.machine.backend = backend;
+            v.live.active = Some(BootMode::Initrd);
+            for requested in [0, 256, 1536] {
+                v.machine.memory_mib = requested;
+                supervisor::capacity(&mut v)?;
+                let host = supervisor::host_capacity()?.1;
+                // No VMM socket exists here. Tools must never request hotplug.
+                boot(&mut v, &Start::Cold)?;
+                assert_eq!(v.live.plugged_mib, Some(host));
+                assert_eq!(target_mib(&v), host);
+            }
+            v.live.active = Some(BootMode::Container);
+            supervisor::capacity(&mut v)?;
+            assert_eq!(target_mib(&v), 1536);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn memory_limits() {
         let mut vm = Vm::new("test", Machine::default()).unwrap();
         let v = &mut vm;
@@ -297,7 +316,7 @@ mod tests {
         v.machine.memory_mib = 256;
         assert_eq!(target_mib(v), 256);
         v.live.active = Some(BootMode::Initrd);
-        assert_eq!(target_mib(v), 512);
+        assert_eq!(target_mib(v), 4098);
         for mib in [1, 254, 513, 4100] {
             v.machine.memory_mib = mib;
             assert!(validate(&v.machine, v.live.memory).is_err());

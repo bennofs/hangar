@@ -266,9 +266,12 @@ pub fn host_capacity() -> Result<(u16, u64)> {
     };
     Ok((cpus, memory))
 }
-fn capacity(v: &mut Vm) -> Result<()> {
+pub(super) fn capacity(v: &mut Vm) -> Result<()> {
     (v.live.cpus, v.live.memory) = host_capacity()?;
-    if v.machine.backend == Backend::CloudHypervisor && v.machine.memory_mib != 0 {
+    if v.mode() != BootMode::Initrd
+        && v.machine.backend == Backend::CloudHypervisor
+        && v.machine.memory_mib != 0
+    {
         v.live.memory = v.machine.memory_mib;
     }
     Ok(())
@@ -300,11 +303,9 @@ fn monitor(v: &mut Vm) {
     });
 }
 fn boot(v: &mut Vm, mode: BootMode, restore: bool) -> Result<()> {
-    ensure!(
-        mode != BootMode::Initrd || v.live.memory >= 512,
-        "initrd requires 512 MiB"
-    );
     v.live.active = Some(mode);
+    // A temporary tools boot and the next disk boot can have different RAM.
+    capacity(v)?;
 
     let start = if restore {
         Start::Restore(v.checkpoint.context("no checkpoint")?.dir(v).join("state"))

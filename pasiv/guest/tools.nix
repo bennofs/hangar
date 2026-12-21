@@ -48,6 +48,7 @@ pkgs.runCommand "pasiv-initrd-tools" {
   ssl-cert-file = /etc/ssl/certs/ca-certificates.crt
   nix-path = nixpkgs=flake:nixpkgs
   EOF
+  install -m755 ${./nix-boot.sh} bin/pasiv-nix-boot
   find . -exec touch -h -d @1 {} +
   find . | sort | cpio --quiet --reproducible --owner 0:0 -o -H newc | gzip -n -1 > "$out"
 ''

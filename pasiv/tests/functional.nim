@@ -41,6 +41,17 @@ example "Boot a blank disk into the tools initrd and run a command":
   doAssert stream.receive()["Exit"] == %0
   stream.close()
 
+  exec(resourceId.str, """
+    set -e
+    test -x /bin/pasiv-nix-boot
+    if test -f /etc/pasiv-nix-bootstrap.erofs; then
+      printf test-token | pasiv-nix-boot coordinator-init https://weir.example
+      test "$(stat -c %a /var/lib/pasiv-nix/token)" = 600
+      test -s /var/lib/pasiv-nix/wg.key
+      if pasiv-nix-boot coordinator-init https://weir.example </dev/null; then exit 1; fi
+      test "$(cat /var/lib/pasiv-nix/token)" = test-token
+    fi
+  """)
   api("stop", %*{"vm": resourceId})
   api("delete", %*{"kind": "vm", "id": resourceId})
 
@@ -132,7 +143,7 @@ example "Save and look up named metadata":
 
 # Image defaults and process streams
 
-example "Sync explicitly and resize plugged RAM":
+example "Tools use host RAM and disk boots honor the configured target":
   expectError("create", %*{"kind": "vm", "spec": {"memory_mib": 512, "balloon_mib": 512}})
   if hostMiB() >= 1024:
     for backend in ["firecracker", "cloud-hypervisor"]:
@@ -141,7 +152,11 @@ example "Sync explicitly and resize plugged RAM":
       updateVm(id, 1, spec)
       api("start", %*{"vm": id, "initrd": true})
       doAssert api("sync", %*{"vm": id}) == newJObject()
-      doAssert status(id)["memory_mib"] == %768
+      doAssert status(id)["memory_mib"] == %hostMiB()
+      api("stop", %*{"vm": id})
+      prepare(id)
+      api("start", %*{"vm": id, "exec": true})
+      eventually status(id)["memory_mib"] == %768
       spec["memory_mib"] = %512
       if backend == "firecracker":
         let changed = updateVm(id, 2, spec)
@@ -155,7 +170,7 @@ example "Sync explicitly and resize plugged RAM":
         expectError("update", %*{"kind": "vm", "id": id, "generation": 2, "spec": spec})
       destroy(id)
 
-example "Reuse boot RAM across targets and retain distinct hardware templates":
+example "Reuse tools templates across disk RAM targets with the same NIC count":
   if hostMiB() >= 1024:
     let templates = store / "templates"
     let marker = templates / "firecracker-plain-tools-2nic" / "hash"
@@ -166,7 +181,7 @@ example "Reuse boot RAM across targets and retain distinct hardware templates":
     for count in [10, 2, 10]:
       updateVm(id, vm(id)["generation"].getInt, %*{"interfaces": count, "memory_mib": 768})
       api("start", %*{"vm": id, "initrd": true})
-      doAssert status(id)["memory_mib"] == %768
+      doAssert status(id)["memory_mib"] == %hostMiB()
       doAssert getLastModificationTime(marker) == built
       doAssert fileExists(templates / ("firecracker-plain-tools-" & $count & "nic") / "hash")
       api("stop", %*{"vm": id})
@@ -705,7 +720,9 @@ if existsEnv("PASIV_SNAPSHOTS"):
 
   example "Save a running guest and resume it with a new memory target":
     let id = createVm(%*{"memory_mib": 512})
-    api("start", %*{"vm": id, "initrd": true})
+    prepare(id)
+    api("start", %*{"vm": id})
+    eventually status(id)["memory_mib"] == %512
     exec(id, "echo saved >/tmp/message")
     api("pause", %*{"vm": id})
     doAssert state(id) == "paused"
