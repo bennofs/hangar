@@ -1,4 +1,4 @@
-package main
+package pasivnix
 
 import (
 	"os"
@@ -16,7 +16,7 @@ func TestStoreRoute(t *testing.T) {
 	}
 	name := strings.Repeat("a", 32) + "-" + strings.Repeat("b", 211)
 	r := storeRoute(assertEROFS, prefix+name)
-	if unsafe.Sizeof(r) != 272 || unsafe.Offsetof(r.DataOffset) != 264 || unsafe.Sizeof(daxQuery{}) != 528 {
+	if unsafe.Sizeof(r) != 272 || unsafe.Offsetof(r.DataOffset) != 264 || unsafe.Sizeof(daxQuery{}) != 16 || unsafe.Offsetof(daxQuery{}.Extents) != 8 || unsafe.Sizeof(Extent{}) != 16 {
 		t.Fatal("incorrect StoreFS ABI")
 	}
 	if r.DataOffset != 0 || r.FD != -2 || r.Flags != 0 || string(r.Name[:len(name)]) != name || r.Name[len(name)] != 0 {
@@ -74,11 +74,11 @@ func TestActiveImages(t *testing.T) {
 func TestPinSnapshotSkipsInterruptedPrune(t *testing.T) {
 	c := Config{State: t.TempDir()}
 	save(c.State+"/mounted", Mounted{Boot: bootID(), Round: 1, Generation: 2})
-	if _, ok := c.pinSnapshot(2, nil); ok {
+	if _, ok := c.pinSnapshot(2); ok {
 		t.Fatal("scanned a different round")
 	}
 	save(c.State+"/pending-view", pendingView{Boot: bootID(), Prune: true})
-	if _, ok := c.pinSnapshot(1, nil); ok {
+	if _, ok := c.pinSnapshot(1); ok {
 		t.Fatal("scanned during interrupted prune")
 	}
 }

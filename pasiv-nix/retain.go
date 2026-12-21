@@ -1,4 +1,4 @@
-package main
+package pasivnix
 
 import (
 	"fmt"
@@ -103,9 +103,8 @@ type Ack struct {
 	Pins    []Extent
 }
 
-// Fetch candidates outside client.lock, then validate the checkpoint again.
 // An interrupted prune can have dropped routes still needed by replay.
-func (c Config) pinSnapshot(round int, candidates []Extent) (Request, bool) {
+func (c Config) pinSnapshot(round int) (Request, bool) {
 	defer lock(c.State + "/client.lock")()
 	m := c.mounted()
 	if !m.active() || m.Round != round || load(c.State+"/pending-view", &pendingView{}) {
@@ -114,7 +113,7 @@ func (c Config) pinSnapshot(round int, candidates []Extent) (Request, bool) {
 	root := c.openRoot(true, false)
 	defer unix.Close(root)
 	_, metadata := c.activeImages()
-	pins := c.storePins(root, candidates, m.publishedPins(metadata))
+	pins := c.storePins(root, m.publishedPins(metadata))
 	return Request{Op: "pins", Since: m.Generation, Round: round, Pins: pins}, true
 }
 
@@ -127,13 +126,7 @@ func (c Config) acknowledge() {
 	if m.Round == 0 || !m.active() || (!prev.Pending && prev.Round == m.Round && len(prev.Pins) == 0) {
 		return
 	}
-	candidates := prev.Pins
-	if prev.Round != m.Round {
-		reply := c.rpc(Request{Op: "retired", Since: m.Generation, Round: m.Round}, nil)
-		require(reply.Candidates != nil && reply.Candidates.Round == m.Round, "missing retired ranges")
-		candidates = reply.Candidates.Pins
-	}
-	req, ok := c.pinSnapshot(m.Round, candidates)
+	req, ok := c.pinSnapshot(m.Round)
 	if !ok {
 		return
 	}
@@ -141,7 +134,7 @@ func (c Config) acknowledge() {
 		return
 	}
 	// The coordinator may commit even if the reply is lost. Persist the
-	// smaller scan set first and retry pending reports, including empty ones.
+	// snapshot first and retry pending reports, including empty ones.
 	ack := Ack{Round: req.Round, Pins: req.Pins, Pending: true}
 	save(path, ack)
 	c.rpc(req, nil)

@@ -8,9 +8,18 @@ manages Pasiv resources. Only disposable builder VMs execute derivations. A buil
 
 ## Build and guest support
 
-Run `nix build ./pasiv-nix` from the repository root. The package includes
-the Go service at `bin/pasiv-nix`, the C++ adapter under `libexec` and the
-build weir at `share/pasiv-nix/pasiv_nix.wasm`. The weir is built from
+Run `nix build ./pasiv-nix` from the repository root for the combined
+test package. Deploy each component separately with its flake output.
+
+| Output | Entrypoint | Responsibility |
+| --- | --- | --- |
+| `#coordinator` | `pasiv-nix-coordinator serve` | Authenticate clients, schedule builds, publish results and manage the arena |
+| `#client` | `pasiv-nix-client daemon` | Serve local Nix sessions, mount StoreFS, upload inputs and report pins |
+| `#builder` | `pasiv-nix-builder ENCODED_JOB` | Execute one assignment in a disposable VM |
+| `#weir` | `share/pasiv-nix/pasiv_nix.wasm` | Create the builder and clone results via Weirwall |
+
+The client and coordinator packages include the native adapter under
+`libexec`. The weir is built from
 `pasiv-nix/weir` against the existing `weirwall/weir` SDK in this checkout.
 Include both directories in a sparse checkout. To build just the policy,
 run `nix build ./pasiv-nix#weir` from the repository root. Install
@@ -39,7 +48,7 @@ in {
 ```
 
 Preserve custom network options when overriding the service. Start with
-fresh VMs. Install the binary at `/usr/local/bin/pasiv-nix` in the builder
+fresh VMs. Install the binary at `/usr/local/bin/pasiv-nix-builder` in the builder
 template. Put `nix`, `nix-instantiate`, `nix-store`, `dmsetup` and `mkfs.ext4` in guest
 PATH. Use an ext4 root with an ordinary directory at `/nix/store`. The client
 and worker run as root in the VM's shared mount namespace. Give this service
@@ -87,9 +96,17 @@ device paths can replace the corresponding byte counts in guests.
    `size_bytes = 1099511627776`, attach it as PMEM, and grant each client
    VM ID `ro` access. Start with a blank volume. Each client imports
    `{"vm":"COORDINATOR_ID","volume":"store"}` in one PMEM slot.
-3. Configure an authenticated command transport to the coordinator. Each
-   connection starts one process per request. Reserve stdin and stdout for
-   the protocol. The client example assumes an SSH alias and a forced command.
+3. Provision a dedicated WireGuard interface on each client and the
+   coordinator. Keep private keys in the host's WireGuard configuration.
+   Install `wg` from wireguard-tools on both sides. The services need
+   privileges to inspect peers and bind sockets to the interface.
+   Use one unique tunnel address per VM. In this example the coordinator
+   owns `10.77.0.1` and the client owns `10.77.0.2`. Set the client's
+   AllowedIPs for the coordinator peer to `10.77.0.1/32` and the coordinator's
+   AllowedIPs for the client peer to `10.77.0.2/32`. Configure the client's
+   peer endpoint with the coordinator's external UDP address. Install the
+   tunnel routes and bring up both interfaces before starting the services.
+   IPv6 peers require exact `/128` routes.
 4. Deploy the `pasiv_nix` weir using [Weirwall](../weirwall/GUIDE.md). Keep
    the Pasiv socket private to Weirwall. Bind the weir to the namespace,
    coordinator VM ID, builder template ID and result size chosen above.
@@ -116,6 +133,8 @@ Coordinator configuration
 
 ```json
 {"Role":"coordinator","State":"/var/lib/pasiv-nix","VolumeBytes":1099511627776,
+ "WireGuard":"wg0","Address":"10.77.0.1:9600",
+ "AppendOnlyClients":["CLIENT_WIREGUARD_PUBLIC_KEY"],
  "ResultBytes":17179869184,"WeirwallURL":"https://weirwall.example",
  "Weir":"build","CredentialFile":"/etc/pasiv-nix/build-credential",
  "TrustedCaches":["https://cache.nixos.org"]}
@@ -128,8 +147,21 @@ any reverse proxy. The coordinator needs HTTPS access and CA certificates
 to use binary caches. Leave `TrustedCaches` empty to build from source.
 Cache keys come from the coordinator's Nix `trusted-public-keys` setting.
 
-Expose only `pasiv-nix serve` to authorized clients. Separate invocations
-share the same catalog and advisory locks. Keep the state directory and
+Run `pasiv-nix-coordinator serve` under a supervisor. Replace key
+placeholders with base64 public keys from `wg show wg0 public-key` on
+the corresponding VM. Both ends bind TCP sockets to the configured
+device with `SO_BINDTODEVICE`. Before dialing, the client checks the
+destination against `CoordinatorKey`. On accept the server maps the
+source address through `wg show wg0 allowed-ips` and checks its allowlist.
+Missing, overlapping or subnet matches fail closed. Use stable peer
+assignments, disable forwarding and address translation on this interface,
+and stop services before changing routes or peers. WireGuard provides
+authentication and encryption for this link. Keep the Weirwall credential
+and its separate build transport on the coordinator.
+
+Each connection streams one request, including any binary uploads and
+progress or error frames. Concurrent sessions share file locks and durable
+state. Keep the state directory and
 the volume together. Never reset the allocation journal on a populated
 volume. Do not restore an older coordinator checkpoint against a live arena.
 
@@ -144,13 +176,14 @@ Client configuration:
 
 ```json
 {"Role":"client","State":"/var/lib/pasiv-nix","VolumeBytes":1099511627776,
- "Coordinator":["ssh","-T","cache-coordinator","pasiv-nix","serve"]}
+ "WireGuard":"wg0","Address":"10.77.0.1:9600",
+ "CoordinatorKey":"COORDINATOR_WIREGUARD_PUBLIC_KEY"}
 ```
 
 ### Client daemon
 
 Stop the distribution's Nix daemon and its socket activation unit on this
-guest. Run `pasiv-nix daemon` under a supervisor with root privileges in
+guest. Run `pasiv-nix-client daemon` under a supervisor with root privileges in
 the shared guest mount namespace. It mounts the initial store, serves
 `/nix/var/nix/daemon-socket/socket` and starts independent upload and
 publication loops. The socket accepts local users as untrusted Nix clients.
@@ -175,7 +208,7 @@ normal Nix state directory so it finds the standard socket.
 The daemon starts one adapter process per connection. Nix handles the
 handshake, worker protocol, local path queries, additions and result links.
 Additions enqueue immutable paths for background upload. The daemon checks
-for publications every second. `pasiv-nix sync` explicitly flushes the queue
+for publications every second. `pasiv-nix-client sync` explicitly flushes the queue
 and updates the mount. For ordinary input-addressed builds that allow substitution,
 the adapter asks the coordinator for just the missing requested outputs.
 A signed cache hit can complete while the input closure is still uploading.
@@ -260,14 +293,14 @@ A coordinator failure surfaces as a Nix error, including for `preferLocalBuild`.
 ## Garbage collection
 
 GC is opt-in. Start with a blank arena, fresh persistent state and the
-updated client initrd including `loop`. Set `"Clients":["alice","bob"]` on
-the coordinator before the first publication. Include **every** persistent
-reader. Bind each identity to its own authenticated forced command, e.g.
-`pasiv-nix serve alice`. Never let callers choose the argument. Each identity
-must belong to a single VM with a trusted reporting daemon. Membership is
-fixed for the life of this arena. Without `Clients` the arena stays append-only.
+updated client initrd including `loop`. Replace `AppendOnlyClients` with
+`"Clients":["ALICE_PUBLIC_KEY","BOB_PUBLIC_KEY"]` before first publication.
+Include **every** persistent reader. The authenticated WireGuard public
+key is the GC identity. Each key must belong to a single VM with a trusted
+reporting daemon. Membership and order are fixed for the life of this arena.
+Never share a private key or replace a member's key on a live GC arena.
 
-Run `pasiv-nix gc /nix/store/... /nix/store/...` on the coordinator to keep
+Run `pasiv-nix-coordinator gc /nix/store/... /nix/store/...` on the coordinator to keep
 those paths and their reference closure globally available. **With no
 arguments this evicts the entire global catalog.** Client roots stay local.
 Leave space for a new merged image and its registration and tree indexes.
@@ -302,16 +335,19 @@ even across a daemon restart. Private loop devices record an empty range.
 Registration data and tree indexes can be recycled independently once
 clients have switched catalogs.
 
-The client verifies the recorded store mount ID and queries the remaining
-retired candidates with the privileged `STORE_PINS` ioctl on the StoreFS
-root. StoreFS derives reachable file blocks from EROFS for retired routes
+The client verifies the recorded mount ID and asks the privileged
+`STORE_PINS` ioctl on the StoreFS root for a complete snapshot of pinned
+raw-volume byte extents. It doubles the buffer and retries on `ENOSPC`. StoreFS derives reachable file blocks from EROFS for retired routes
 with surviving references. An unread file or an open directory with
 unvisited descendants still protects its data while unrelated retired
-paths in the same layer can release theirs. The bitmap also covers DAX
+paths in the same layer can release theirs. The snapshot also covers DAX
 pages held by `vmsplice` after the last file and mapping close.
 The scan holds `client.lock` and skips interrupted updates until replay
 finishes. Coordinator requests run outside the scan lock.
-Within a round a client can only release pins.
+The coordinator intersects the combined report with the still-retired
+ranges before enforcing that a client can only release pins within a round.
+It persists accepted reports alongside the allocator. A restarted client
+can repeat a snapshot without reacquiring recycled ranges.
 When all members have acknowledged the round,
 the coordinator recycles unpinned retired space, including obsolete metadata
 and unused reservations. Reuse does not shrink the host backing file.
@@ -354,8 +390,16 @@ duplicate requests and a simulated Weirwall upgrade stream. Socket tests exercis
 stock Nix commands, result links, selected outputs, import from derivation,
 cache hits and failure without local fallback.
 
+To test real WireGuard traffic, peer authorization and concurrent requests
+on a Linux host with user namespaces, iproute2 and wireguard-tools, run
+
+```sh
+go test -c -o /tmp/pasiv-nix.test
+unshare -Urnm sh -c '. ./test-wireguard.sh; trap "kill $PN_CLIENT_PID" EXIT; /tmp/pasiv-nix.test -test.run WireGuard'
+```
+
 On an x86-64 Debian KVM host with Go, Nix, dmsetup, e2fsprogs, erofs-utils, Python 3,
-GNU find, cpio, zstd and Cloud Hypervisor, run `./guest-test.sh /path/to/extended-guest /nix/store/...-nix-2.35.6`.
+GNU find, iproute2, wireguard-tools, util-linux, cpio, zstd and Cloud Hypervisor, run `./guest-test.sh /path/to/extended-guest /nix/store/...-nix-2.35.6`.
 An optional third argument specifies the Cloud Hypervisor executable.
 For older test initrds, set `PN_LOOP` to a matching `loop.ko.xz`.
 The script uses 64 MiB sparse StoreFS images on 128 MiB scratch disks.

@@ -1,4 +1,4 @@
-package main
+package pasivnix
 
 import (
 	"archive/tar"
@@ -23,7 +23,7 @@ import (
 // The test endpoint substitutes for VM provisioning and clone-range only.
 // Each assignment runs the packaged worker in a fresh mount namespace and DB.
 func guestWorkers(t *testing.T) *atomic.Int32 {
-	c := Config{State: "/state/coordinator", Role: "coordinator", Volume: "/dev/pmem0", Clients: []string{"writer"}, ResultBytes: 8 << 20}
+	c := Config{State: "/state/coordinator", Role: "coordinator", Volume: "/dev/pmem0", Clients: []string{os.Getenv("PN_WRITER")}, ResultBytes: 8 << 20}
 	check(os.Mkdir(c.State, 0700))
 	var jobs atomic.Int32
 	testWeir(t, &c, func(job Job, enc *cbor.Encoder, dec *cbor.Decoder) {
@@ -35,7 +35,7 @@ func guestWorkers(t *testing.T) *atomic.Int32 {
 		check(os.WriteFile(d+"/config", jsonBytes(worker), 0600))
 		f := must(os.Create(worker.Result))
 		defer f.Close()
-		cmd := exec.Command("pasiv-nix", "worker", base64.RawStdEncoding.EncodeToString(jsonBytes(job)))
+		cmd := exec.Command("pasiv-nix-builder", base64.RawStdEncoding.EncodeToString(jsonBytes(job)))
 		cmd.Env = append(os.Environ(), "PASIV_NIX_CONFIG="+d+"/config", "NIX_REMOTE=local", "NIX_LOG_DIR="+d+"/log")
 		cmd.SysProcAttr = &syscall.SysProcAttr{Cloneflags: unix.CLONE_NEWNS}
 		log, err := cmd.CombinedOutput()

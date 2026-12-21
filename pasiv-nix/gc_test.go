@@ -1,10 +1,12 @@
-package main
+package pasivnix
 
 import (
 	"os"
 	"slices"
 	"strings"
 	"testing"
+
+	"golang.org/x/sys/unix"
 )
 
 func TestGC(t *testing.T) {
@@ -43,7 +45,7 @@ func TestGC(t *testing.T) {
 		t.Fatalf("expected old metadata, got %d", got)
 	}
 	s.report("a", 2, 2, nil)
-	rejected(t, func() { s.report("a", 2, 2, []Extent{pin}) })
+	s.report("a", 2, 2, []Extent{pin}) // already released, ignored
 	if s.reserve(block) != pin.Offset {
 		t.Fatal("no extent reuse")
 	}
@@ -129,73 +131,43 @@ func FuzzPinReports(f *testing.F) {
 	})
 }
 
-func TestRetiredCandidates(t *testing.T) {
+func TestPinSnapshotRecovery(t *testing.T) {
 	s := fixture(t)
 	s.Clients = []string{"a", "b"}
 	s.Round, s.Generation = 2, 3
-	s.Retired = []Extent{{2 * block, 5 * block}}
-	rejected(t, func() { s.candidates("x", 2, 3) })
-	rejected(t, func() { s.candidates("a", 1, 3) })
-	if !slices.Equal(s.candidates("a", 2, 3), s.Retired) {
-		t.Fatal("missing initial candidates")
-	}
-	held := []Extent{{3 * block, block}}
-	s.report("a", 2, 3, held)
-	if !slices.Equal(s.candidates("a", 2, 3), held) || !slices.Equal(s.candidates("b", 2, 3), s.Retired) {
-		t.Fatal("recovery must honor each client's last accepted report")
-	}
-	s.report("a", 2, 3, nil)
-	if len(s.candidates("a", 2, 3)) != 0 {
-		t.Fatal("reacquired released pages")
+	s.Members = s.Clients
+	s.Retired = []Extent{{3 * block, 2 * block}, {6 * block, block}}
+	save(s.State+"/catalog", s.Catalog)
+	s.report("a", 2, 3, []Extent{{2 * block, 2 * block}, {5 * block, 4 * block}})
+	s.report("b", 2, 3, []Extent{{4 * block, block}})
+	restarted := openStore(s.Config)
+	defer restarted.f.Close()
+	rejected(t, func() { restarted.report("a", 2, 3, []Extent{{3 * block, 2 * block}}) })
+	restarted.report("a", 2, 3, []Extent{{5 * block, 4 * block}})
+	restarted.report("a", 2, 3, []Extent{{2 * block, 2 * block}, {5 * block, 4 * block}})
+	if !slices.Equal(s.pool().Reports["a"], []Extent{{6 * block, block}}) {
+		t.Fatal("live or recycled blocks entered report")
 	}
 }
 
 func TestScanPins(t *testing.T) {
-	candidates := []Extent{{2 * block, 4100 * block}}
-	var queried []Extent
-	got := scanPins(candidates, nil, func(q *daxQuery) {
-		queried = append(queried, Extent{int64(q.Offset), int64(q.Count) * block})
-		if len(queried) == 1 {
-			q.Busy[0] = 1 | 1<<63
-			q.Busy[1] = 1
-			q.Busy[63] = 1 << 63
-		} else {
-			q.Busy[0] = 7
+	var first int
+	got := scanPins([]Extent{{3 * block, block}}, func(buf []Extent) (uint32, unix.Errno) {
+		if first == 0 {
+			first = len(buf)
+			buf[0] = Extent{8 * block, block}
+			return 0, unix.ENOSPC
 		}
-	})
-	if !slices.Equal(queried, []Extent{{2 * block, 4096 * block}, {4098 * block, 4 * block}}) {
-		t.Fatalf("queries %v", queried)
-	}
-	if !slices.Equal(got, []Extent{{2 * block, block}, {65 * block, 2 * block}, {4097 * block, 4 * block}}) {
-		t.Fatalf("pins %v", got)
-	}
-	// Recheck every remaining pin. Nothing else can be acquired this round.
-	queried = nil
-	next := scanPins(got, nil, func(q *daxQuery) {
-		queried = append(queried, Extent{int64(q.Offset), int64(q.Count) * block})
-		if q.Offset == 2*block {
-			q.Busy[0] = 1
+		if len(buf) != 2*first {
+			t.Fatal("expected doubled capacity")
 		}
+		buf[0], buf[1] = Extent{4 * block, block}, Extent{2 * block, block}
+		return 2, 0
 	})
-	if !slices.Equal(queried, got) || !slices.Equal(next, []Extent{{2 * block, block}}) {
-		t.Fatalf("recheck %v -> %v", queried, next)
-	}
-	rejected(t, func() { scanPins(got, nil, func(q *daxQuery) { panic("query failed") }) })
-}
-
-func TestScanPublishedPins(t *testing.T) {
-	candidates := []Extent{{3 * block, 5 * block}}
-	held := []Extent{{2 * block, 2 * block}, {6 * block, 3 * block}}
-	got := scanPins(candidates, held, func(q *daxQuery) {
-		if q.Offset != 4*block || q.Count != 2 {
-			t.Fatalf("unexpected scan %d + %d pages", q.Offset, q.Count)
-		}
-		q.Busy[0] = 2
-	})
-	if !slices.Equal(got, []Extent{{3 * block, block}, {5 * block, 3 * block}}) {
+	if !slices.Equal(got, []Extent{{2 * block, 3 * block}}) {
 		t.Fatalf("combined pins %v", got)
 	}
-	if next := scanPins(got, []Extent{{2 * block, 10 * block}}, func(*daxQuery) { t.Fatal("queried held range") }); !slices.Equal(next, got) {
-		t.Fatalf("reacquired released blocks %v", next)
-	}
+	rejected(t, func() { scanPins(nil, func([]Extent) (uint32, unix.Errno) { return 0, unix.EIO }) })
+	rejected(t, func() { scanPins(nil, func(b []Extent) (uint32, unix.Errno) { return uint32(len(b) + 1), 0 }) })
+	rejected(t, func() { scanPins(nil, func(b []Extent) (uint32, unix.Errno) { return 1, 0 }) })
 }

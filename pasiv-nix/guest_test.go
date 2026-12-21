@@ -1,4 +1,4 @@
-package main
+package pasivnix
 
 import (
 	"encoding/base64"
@@ -23,7 +23,7 @@ func TestGuest(t *testing.T) {
 		t.Skip("requires disposable guest")
 	}
 	reader := strings.Contains(string(must(os.ReadFile("/proc/cmdline"))), "pn.reader")
-	c := Config{Clients: []string{"reader", "writer"}, State: "/state", Volume: "/dev/pmem0", Result: "/tmp/result"}
+	c := Config{Clients: []string{os.Getenv("PN_READER"), os.Getenv("PN_WRITER")}, State: "/state", Volume: "/dev/pmem0", Result: "/tmp/result"}
 	t.Setenv("NIX_STATE_DIR", "/state/nix-state")
 	extra := prefix + strings.Repeat("0", 32) + "-extra"
 	dir := extra + "-dir"
@@ -34,7 +34,7 @@ func TestGuest(t *testing.T) {
 	if !reader {
 		s := openStore(c)
 		defer s.f.Close()
-		s.adapter = filepath.Join(filepath.Dir(must(exec.LookPath("pasiv-nix"))), "../libexec/pasiv-nix-adapter")
+		s.adapter = filepath.Join(filepath.Dir(must(exec.LookPath("pasiv-nix-client"))), "../libexec/pasiv-nix-adapter")
 		importer := drvImporter{s: s}
 		defer importer.close()
 		obj := importer.add(drv, show("/state/eval", drv)[filepath.Base(drv)])
@@ -48,7 +48,7 @@ func TestGuest(t *testing.T) {
 		worker := Config{State: "/state/worker", Role: "builder", Volume: c.Volume, Result: c.Result}
 		check(os.WriteFile("/tmp/worker.json", jsonBytes(worker), 0600))
 		job := Job{Drv: drv, Outputs: []string{obj.Plan.Outputs["out"].Path}, View: s.view(0)}
-		cmd := exec.Command("pasiv-nix", "worker", base64.RawStdEncoding.EncodeToString(jsonBytes(job)))
+		cmd := exec.Command("pasiv-nix-builder", base64.RawStdEncoding.EncodeToString(jsonBytes(job)))
 		cmd.Env = append(os.Environ(), "PASIV_NIX_CONFIG=/tmp/worker.json")
 		cmd.SysProcAttr = &syscall.SysProcAttr{Cloneflags: unix.CLONE_NEWNS}
 		cmd.Stderr = os.Stderr
@@ -297,17 +297,17 @@ func testGuestDaemon(t *testing.T, coordinator Config) {
 		require(client.latest(before.Generation).Reset, "expected delta overflow")
 	}()
 	last := prefix + strings.Repeat("0", 32) + "-gap-9"
-	run(nil, "env", "PASIV_NIX_CONFIG=/tmp/client.json", "pasiv-nix", "refresh", last)
+	run(nil, "env", "PASIV_NIX_CONFIG=/tmp/client.json", "nsenter", "-t", os.Getenv("PN_CLIENT_PID"), "-n", "pasiv-nix-client", "refresh", last)
 	run(nil, "nix-store", "--check-validity", last)
 	require(string(must(os.ReadFile(last))) == string(must(os.ReadFile("/etc/passwd"))), "missing catch-up data")
 	require(os.SameFile(must(fd.Stat()), must(os.Stat(path))), "catch-up replaced existing inode")
 	t.Log("caught up after ten missed publications")
-	run(nil, "env", "PASIV_NIX_CONFIG=/tmp/coordinator.json", "pasiv-nix", "gc")
+	run(nil, "env", "PASIV_NIX_CONFIG=/tmp/coordinator.json", "pasiv-nix-coordinator", "gc")
 	for i := 0; i < 200; i++ {
 		s := openStore(coordinator)
 		pool := s.pool()
 		s.f.Close()
-		if pins, ok := pool.Reports["writer"]; ok {
+		if pins, ok := pool.Reports[os.Getenv("PN_WRITER")]; ok {
 			require(len(pins) > 0 && client.mounted().Private[path] != nil, "missing runtime pin")
 			protected := false
 			for _, l := range before.Layers {
@@ -343,7 +343,7 @@ func testGuestDaemon(t *testing.T, coordinator Config) {
 					current := openStore(coordinator)
 					p := current.pool()
 					current.f.Close()
-					if got, ok := p.Reports["writer"]; ok && p.Round == round && slices.Equal(got, want) {
+					if got, ok := p.Reports[os.Getenv("PN_WRITER")]; ok && p.Round == round && slices.Equal(got, want) {
 						return
 					}
 					time.Sleep(50 * time.Millisecond)
@@ -351,7 +351,7 @@ func testGuestDaemon(t *testing.T, coordinator Config) {
 				t.Fatalf("round %d did not converge to pins %v", round, want)
 			}
 			waitPins(pool.Round, []Extent{page})
-			run(nil, "env", "PASIV_NIX_CONFIG=/tmp/coordinator.json", "pasiv-nix", "gc")
+			run(nil, "env", "PASIV_NIX_CONFIG=/tmp/coordinator.json", "pasiv-nix-coordinator", "gc")
 			current := openStore(coordinator)
 			round := current.Round
 			current.f.Close()
@@ -382,12 +382,19 @@ func deliverResult(coordinator Config, f *os.File, length int64, enc *cbor.Encod
 	check(enc.Encode(buildEvent{Done: true}))
 }
 func startGuestDaemon(t *testing.T, coordinator Config) Config {
+	coordinator.Address = "10.77.0.1:9600"
+	coordinator.WireGuard = "wg-server"
 	check(os.WriteFile("/tmp/coordinator.json", jsonBytes(coordinator), 0600))
 	client := Config{State: "/state/client", Role: "client", Volume: coordinator.Volume,
-		Coordinator: []string{"env", "PASIV_NIX_CONFIG=/tmp/coordinator.json", "pasiv-nix", "serve", "writer"}}
+		WireGuard: "wg-client", Address: coordinator.Address, CoordinatorKey: os.Getenv("PN_SERVER")}
+	server := exec.Command("pasiv-nix-coordinator", "serve")
+	server.Env = append(os.Environ(), "PASIV_NIX_CONFIG=/tmp/coordinator.json")
+	server.Stderr = os.Stderr
+	check(server.Start())
+	t.Cleanup(func() { server.Process.Kill(); server.Wait() })
 	check(os.WriteFile("/tmp/client.json", jsonBytes(client), 0600))
 	t.Setenv("PASIV_NIX_CONFIG", "/tmp/client.json")
-	daemon := exec.Command("pasiv-nix", "daemon")
+	daemon := exec.Command("nsenter", "-t", os.Getenv("PN_CLIENT_PID"), "-n", "pasiv-nix-client", "daemon")
 	daemon.Stderr = os.Stderr
 	check(daemon.Start())
 	t.Cleanup(func() { daemon.Process.Kill(); daemon.Wait() })

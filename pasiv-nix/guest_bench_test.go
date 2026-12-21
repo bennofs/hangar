@@ -1,4 +1,4 @@
-package main
+package pasivnix
 
 import (
 	"os"
@@ -87,13 +87,12 @@ func withGuestPaths(t *testing.T, run func(*testing.T, int, int, string, string,
 	dir := must(os.Open(subtree))
 	defer dir.Close()
 	check(unix.Close(direct))
-	candidates := ranges(append(l.metadata(), trees.blocks()...))
 	wait := func(want []Extent) {
 		t.Helper()
 		deadline := time.Now().Add(5 * time.Second)
 		for {
 			_, metadata := c.activeImages()
-			got := c.storePins(root, candidates, ranges(metadata))
+			got := c.storePins(root, metadata)
 			if slices.Equal(got, want) {
 				return
 			}
@@ -104,7 +103,7 @@ func withGuestPaths(t *testing.T, run func(*testing.T, int, int, string, string,
 		}
 	}
 	// Live publications contribute no kernel pins. Only EROFS metadata
-	// stays busy in userspace, even though the candidates include DB and index.
+	// stays busy in userspace.
 	wait([]Extent{l.Meta})
 	check(updateRoutes(root, []route{storeRoute(dropRoute, prefix+name), storeRoute(dropRoute, cold), storeRoute(dropRoute, subtree)}))
 	survivors := Trees{cold: trees[cold], subtree: trees[subtree]}

@@ -1,4 +1,4 @@
-package main
+package pasivnix
 
 import (
 	"fmt"
@@ -122,17 +122,6 @@ func (s *Store) checkClient(id string, round, gen int) {
 	require(round > 0 && round == s.Round && gen >= round && gen <= s.Generation, "stale GC report")
 }
 
-// Recover the last accepted ceiling even if the client's local journal
-// was lost. Before its first report nothing retired can have been freed.
-func (s *Store) candidates(id string, round, gen int) []Extent {
-	s.checkClient(id, round, gen)
-	p := s.pool()
-	if prev, ok := p.Reports[id]; ok {
-		return subtract(p.Retired, subtract(p.Retired, prev))
-	}
-	return p.Retired
-}
-
 func (s *Store) report(id string, round, gen int, pins []Extent) {
 	s.checkClient(id, round, gen)
 	for _, e := range pins {
@@ -140,7 +129,9 @@ func (s *Store) report(id string, round, gen int, pins []Extent) {
 	}
 	defer lock(s.State + "/allocation.lock")()
 	p := s.pool()
-	pins = ranges(pins)
+	// Local snapshots include live metadata and blocks already recycled.
+	// Only still-retired ranges belong to this round's monotone report.
+	pins = subtract(p.Retired, subtract(p.Retired, ranges(pins)))
 	if prev, ok := p.Reports[id]; ok {
 		require(len(subtract(pins, prev)) == 0, "cannot acquire new retired blocks")
 	}

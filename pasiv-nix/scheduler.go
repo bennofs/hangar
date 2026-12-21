@@ -1,4 +1,4 @@
-package main
+package pasivnix
 
 import (
 	"bufio"
@@ -6,8 +6,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"os"
-	"os/exec"
 	"sort"
 	"strings"
 )
@@ -181,13 +179,6 @@ func (s *Store) build(drv string, launch func(Job) Extent) []string {
 	return outputs
 }
 
-func command(argv []string) *exec.Cmd {
-	require(len(argv) > 0, "missing transport command")
-	cmd := exec.Command(argv[0], argv[1:]...)
-	cmd.Stderr = os.Stderr
-	return cmd
-}
-
 // Newline-framed control messages with explicitly sized binary source bodies.
 type Request struct {
 	Round    int      `json:",omitempty"`
@@ -204,9 +195,8 @@ type Upload struct {
 	Drv    json.RawMessage
 }
 type Response struct {
-	Candidates *Ack `json:",omitempty"`
-	Paths      []string
-	View       View
+	Paths []string
+	View  View
 }
 
 func message(r *bufio.Reader, v any) {
@@ -281,10 +271,6 @@ func (s *Store) serve(in io.Reader, out io.Writer) {
 		}
 	case "build":
 		reply.Paths = s.build(req.Path, s.launch)
-	case "retired":
-		reply.Candidates = &Ack{Round: req.Round, Pins: s.candidates(s.peer, req.Round, req.Since)}
-		send(out, frame{Result: &reply})
-		return
 	case "pins":
 		s.report(s.peer, req.Round, req.Since, req.Pins)
 	case "catchup":

@@ -133,8 +133,7 @@ impl Pasiv<'_> {
         )
         .await?;
         let args = Value::Array(vec![
-            text("/usr/local/bin/pasiv-nix"),
-            text("worker"),
+            text("/usr/local/bin/pasiv-nix-builder"),
             Value::Text(job),
         ]);
         let conn = self.request(

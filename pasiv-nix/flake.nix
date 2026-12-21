@@ -40,23 +40,32 @@
             install -Dm755 adapter "$out/libexec/pasiv-nix-adapter"
           '';
         };
-      in {
-        inherit adapter weir;
-        default = pkgs.buildGoModule {
+        component = role: pkgs.buildGoModule {
           pname = "pasiv-nix";
           version = "0.1.0";
           src = ./.;
           vendorHash = "sha256-tL6z8FKp+ehOx3+Qm28iuKVchaMF7d29/CDuxC+CGHA=";
           env.CGO_ENABLED = 0;
+          subPackages = [ "cmd/pasiv-nix-${role}" ];
+          doCheck = role == "coordinator";
           nativeCheckInputs = [ pkgs.erofs-utils pkgs.nix ];
-          preCheck = ''
+          checkPhase = ''
             export PN_ADAPTER=${adapter}/libexec/pasiv-nix-adapter
+            go test ./...
           '';
-          postInstall = ''
-            mkdir -p "$out/libexec" "$out/share"
-            ln -s ${weir}/share/pasiv-nix "$out/share/pasiv-nix"
+          postInstall = pkgs.lib.optionalString (role != "builder") ''
+            mkdir -p "$out/libexec"
             ln -s ${adapter}/libexec/pasiv-nix-adapter "$out/libexec/"
           '';
+        };
+        client = component "client";
+        coordinator = component "coordinator";
+        builder = component "builder";
+      in {
+        inherit adapter weir client coordinator builder;
+        default = pkgs.symlinkJoin {
+          name = "pasiv-nix";
+          paths = [ client coordinator builder weir ];
         };
       });
   };

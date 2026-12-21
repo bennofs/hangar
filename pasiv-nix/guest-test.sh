@@ -9,6 +9,7 @@ package=${PN_PACKAGE:-$(nix build --no-link --print-out-paths .)}
 tmp=$(mktemp -d)
 trap 'chmod -R u+w "$tmp"; rm -rf "$tmp"' EXIT
 mkdir "$tmp/tree"
+cp test-wireguard.sh "$tmp/tree/"
 CGO_ENABLED=0 go test -c -o "$tmp/tree/test"
 (
   cd "$tmp/tree"
@@ -48,6 +49,11 @@ CGO_ENABLED=0 go test -c -o "$tmp/tree/test"
   cp /etc/mke2fs.conf etc/
   cp /usr/bin/find bin/gnu-find
   { ldd /usr/sbin/dmsetup; ldd /usr/sbin/mkfs.ext4; ldd /usr/sbin/losetup; ldd /usr/bin/find; } | grep -o '/[^ ]*' | sort -u | xargs cp -L --parents -t .
+  for tool in ip wg nsenter unshare; do
+    rm -f "bin/$tool"
+    cp -L "$(command -v "$tool")" "bin/$tool"
+    ldd "bin/$tool" | grep -o '/[^ ]*' | sort -u | xargs cp -L --parents -t .
+  done
   echo 'root:x:0:0:root:/root:/bin/sh' >etc/passwd
   echo 'root:x:0:' >etc/group
   cat >etc/nix.conf <<'NIX'
@@ -84,6 +90,9 @@ case "$(cat /proc/cmdline)" in
 esac
 case "$testname" in
   TestGuest|TestGuestCompatibility)
+    modprobe wireguard || poweroff -f
+    . /test-wireguard.sh
+    set +eu
     device=$(losetup -r -f --show /etc/pasiv-nix-bootstrap.erofs) || poweroff -f
     mount -t erofs -o ro "$device" /nix/store || poweroff -f
     losetup -d "$device" || poweroff -f
@@ -97,6 +106,9 @@ INIT
   chmod +x init
   find . | cpio --quiet -o -H newc | zstd -1 -T2 >"$tmp/initrd"
 )
+# Release the boot closure and unpacked initrd before both VMs allocate RAM.
+chmod -R u+w "$tmp/boot" "$tmp/tree"
+rm -rf "$tmp/boot" "$tmp/tree" "$tmp/fixtures"
 truncate -s 256M "$tmp/store"
 boot() {
   timeout "${PN_TIMEOUT:-240}s" "$vmm" --kernel "$guest/kernel" --initramfs "$tmp/initrd" \

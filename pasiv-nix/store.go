@@ -1,4 +1,4 @@
-package main
+package pasivnix
 
 import (
 	"bytes"
@@ -16,15 +16,16 @@ import (
 )
 
 type Config struct {
-	Role                              string
-	WeirwallURL, Weir, CredentialFile string
-	TrustedCaches                     []string
-	Clients                           []string
-	peer                              string
-	Socket                            string
-	State, Volume, Result             string
-	Coordinator                       []string
-	ResultBytes, VolumeBytes          int64
+	Role                               string
+	WeirwallURL, Weir, CredentialFile  string
+	TrustedCaches                      []string
+	Clients                            []string
+	peer                               string
+	Socket                             string
+	State, Volume, Result              string
+	WireGuard, Address, CoordinatorKey string
+	AppendOnlyClients                  []string
+	ResultBytes, VolumeBytes           int64
 }
 type Tombstone struct{ Hash, Source string }
 

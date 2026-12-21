@@ -1,4 +1,4 @@
-package main
+package pasivnix
 
 import (
 	"bufio"
@@ -17,17 +17,9 @@ type Info struct {
 }
 
 func (c Config) rpc(req Request, inputs map[string]Info) Response {
-	cmd := command(c.Coordinator)
-	in := must(cmd.StdinPipe())
-	out := bufio.NewReader(must(cmd.StdoutPipe()))
-	check(cmd.Start())
-	defer func() {
-		if cmd.ProcessState == nil {
-			in.Close()
-			cmd.Process.Kill()
-			cmd.Wait()
-		}
-	}()
+	in := c.dialCoordinator()
+	defer in.Close()
+	out := bufio.NewReader(in)
 	enc := json.NewEncoder(in)
 	check(enc.Encode(req))
 	if req.Op == "sync" {
@@ -75,10 +67,8 @@ func (c Config) rpc(req Request, inputs map[string]Info) Response {
 			}()
 		}
 	}
-	check(in.Close())
 	reply := receive(out, printStatus).Result
 	require(reply != nil, "invalid coordinator response")
-	check(cmd.Wait())
 	return *reply
 }
 
@@ -182,7 +172,14 @@ func (c Config) refresh() {
 
 // These commands run only in the client VM. The native adapter calls realise
 // on a miss and waits for registration before it answers the Nix client.
-func (c Config) client(op string, args []string) {
+func (c Config) Client(argv []string) {
+	require(len(argv) > 0, "usage: pasiv-nix-client daemon|sync|prune")
+	op, args := argv[0], argv[1:]
+	switch op {
+	case "daemon", "sync", "prune", "realise", "refresh":
+	default:
+		panic("unknown client command")
+	}
 	check(os.MkdirAll(c.State+"/queue", 0700))
 	if op == "daemon" {
 		c.daemon()
