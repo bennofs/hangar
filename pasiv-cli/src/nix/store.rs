@@ -1,9 +1,46 @@
 //! Namespace-local Nix infrastructure. Publish the store only after it is ready.
 use super::*;
 
-const STORE: &str = "_nix_store";
+pub(super) const STORE: &str = "_nix_store";
 const TEMPLATE: &str = "_nix_builder";
 const STORE_BYTES: u64 = 1 << 40;
+
+pub(super) fn parse_size(input: &str) -> Result<u64> {
+    let (number, unit) = input.split_at(
+        input
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(input.len()),
+    );
+    let multiplier = match unit.to_ascii_lowercase().as_str() {
+        "" | "b" => 1,
+        "k" | "kib" => 1 << 10,
+        "m" | "mib" => 1 << 20,
+        "g" | "gib" => 1 << 30,
+        "t" | "tib" => 1 << 40,
+        _ => bail!("Expected bytes or a KiB, MiB, GiB or TiB suffix"),
+    };
+    number
+        .parse::<u64>()
+        .ok()
+        .and_then(|n| n.checked_mul(multiplier))
+        .filter(|n| (1..=STORE_BYTES).contains(n))
+        .context("Store size must be between 1 byte and 1 TiB")
+}
+
+pub(super) fn size(api: &Api, vm: &Value, bytes: Option<u64>) -> Result<u64> {
+    let value = bytes.map(|n| n.to_string());
+    let mut args = vec!["/bin/pasiv-nix-coordinator", "store-size"];
+    args.extend(value.as_deref());
+    let output = Builder { api, vm }
+        .exec(&args, io::empty())
+        .context("Could not access the Nix store size")?;
+    let size = std::str::from_utf8(&output)?
+        .trim()
+        .parse::<u64>()
+        .context("Invalid Nix store size response")?;
+    ensure!((1..=STORE_BYTES).contains(&size), "Invalid Nix store size");
+    Ok(size)
+}
 
 fn serve(api: &Api, vm: &Value, start: bool) -> Result<Value> {
     if start {

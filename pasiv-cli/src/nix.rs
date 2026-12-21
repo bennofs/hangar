@@ -16,9 +16,16 @@ struct StoreOptions {
 }
 
 #[derive(Args)]
-#[command(group(clap::ArgGroup::new("source").required(true).args(["flake", "packages", "nixos"])))]
+#[command(group(clap::ArgGroup::new("source").requires("vm").args(["flake", "packages", "nixos"])))]
 pub struct Nix {
-    vm: String,
+    #[arg(requires = "source", required_unless_present_any = ["store_size", "show_store_size"])]
+    vm: Option<String>,
+    /// Set the managed store GC capacity in bytes or binary units (e.g. 64GiB, max 1TiB)
+    #[arg(long, value_name = "SIZE", value_parser = store::parse_size, conflicts_with = "coordinator")]
+    store_size: Option<u64>,
+    /// Print the managed store GC capacity in bytes
+    #[arg(long, conflicts_with_all = ["vm", "source", "store_size", "coordinator"])]
+    show_store_size: bool,
     #[command(flatten)]
     store: StoreOptions,
     /// Use devShells.<system>.<name> from a locked local flake
@@ -34,15 +41,15 @@ pub struct Nix {
     #[arg(long, env = "PASIV_NIX_COORDINATOR", value_name = "HOST:PORT")]
     coordinator: Option<String>,
     /// Evaluate on the host and transfer derivations and sources
-    #[arg(long)]
+    #[arg(long, requires = "vm")]
     local_eval: bool,
     /// Run in the background and print the VM ID (automatic for NixOS)
-    #[arg(short, long)]
+    #[arg(short, long, requires = "vm")]
     detach: bool,
     /// Allocate a terminal (default true)
-    #[arg(short,long,num_args=0..=1,require_equals=true,default_missing_value="true")]
+    #[arg(short,long,requires="vm",num_args=0..=1,require_equals=true,default_missing_value="true")]
     tty: Option<bool>,
-    #[arg(last = true)]
+    #[arg(last = true, requires = "vm")]
     command: Vec<String>,
 }
 
@@ -260,10 +267,19 @@ impl Source {
 impl Nix {
     pub fn run(self, c: &Catalog) -> Result<()> {
         let api = c.api;
-        let existing = c.lookup(&self.vm)?;
+        for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+            signal_hook::flag::register(signal, &INTERRUPTED)?;
+        }
+        let Some(name) = self.vm.as_deref() else {
+            c.find(store::STORE)?;
+            let store = store::ensure_running(c, &self.store)?;
+            println!("{}", store::size(api, &store, self.store_size)?);
+            return Ok(());
+        };
+        let existing = c.lookup(name)?;
         let nixos = self.nixos.is_some();
         ensure!(
-            !matches!(self.vm.as_str(), "_nix_store" | "_nix_builder"),
+            !matches!(name, "_nix_store" | "_nix_builder"),
             "Reserved Nix VM name"
         );
         if let Some(vm) = existing {
@@ -275,33 +291,37 @@ impl Nix {
                     && vm["spec"]["frozen"] != true
                     && vm["spec"]["pmem_links"]["0"]["volume"] == "store",
                 "{} already exists and cannot be updated as a NixOS VM",
-                self.vm
+                name
             );
             ensure!(
                 matches!(vm["status"]["state"].as_str(), Some("running" | "stopped")),
                 "Stop or resume the VM first"
             );
         } else {
-            c.destination(&self.vm)?;
+            c.destination(name)?;
         }
         let source = Source::new(&self)?;
         let kind = source.kind;
-        for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
-            signal_hook::flag::register(signal, &INTERRUPTED)?;
-        }
         let fresh = existing.is_none();
         let store = match existing {
             None if self.coordinator.is_none() => Some(store::ensure_running(c, &self.store)?),
             Some(vm)
-                if c.lookup("_nix_store")?
+                if c.lookup(store::STORE)?
                     .is_some_and(|store| vm["spec"]["pmem_links"]["0"]["vm"] == store["vm"]) =>
             {
-                let store = store::ensure_running(c, &self.store)?;
-                links::resume(api, &store, vm)?;
-                Some(store)
+                Some(store::ensure_running(c, &self.store)?)
             }
             _ => None,
         };
+        if let Some(bytes) = self.store_size {
+            let store = store
+                .as_ref()
+                .context("--store-size requires a managed Nix coordinator")?;
+            store::size(api, store, Some(bytes))?;
+        }
+        if let (Some(store), Some(vm)) = (&store, existing) {
+            links::resume(api, store, vm)?;
+        }
         let mut vm = match existing {
             Some(vm) => {
                 if vm["status"]["state"] == "running" {
@@ -389,7 +409,7 @@ impl Nix {
                 spec["init_args"] = json!([if nixos { "systemd" } else { "container" }]);
                 spec["tty"] = json!(!nixos && tty);
                 vm = api.mutate("update", &vm, json!({"spec":spec}))?;
-                c.bind_name(&vm, &self.vm, json!({"nix":kind}))?;
+                c.bind_name(&vm, name, json!({"nix":kind}))?;
             }
             vm = api.start(&vm, false, !self.command.is_empty())?;
             Ok(())
@@ -430,6 +450,61 @@ mod store;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn store_size_commands() {
+        use clap::FromArgMatches;
+        let parse = |args: &[&str]| {
+            let matches = Nix::augment_args(clap::Command::new("nix"))
+                .mut_arg("coordinator", |arg| arg.env(None::<&str>))
+                .try_get_matches_from(["nix"].into_iter().chain(args.iter().copied()))?;
+            Nix::from_arg_matches(&matches)
+        };
+        for args in [
+            &["--store-size", "64GiB"][..],
+            &["vm", "--store-size", "64GiB", "--packages", "hello"],
+            &["vm", "--nixos", ".#host", "--store-size", "64GiB"],
+        ] {
+            let nix = parse(args).unwrap();
+            assert_eq!(nix.store_size, Some(64 << 30));
+        }
+        parse(&["--show-store-size"]).unwrap();
+        parse(&["vm", "--packages", "hello", "--", "hello"]).unwrap();
+        for args in [
+            &[][..],
+            &["vm"],
+            &["--packages", "hello"],
+            &["vm", "--store-size", "1"],
+            &["--store-size", "1", "--flake", ".#dev"],
+            &["--show-store-size", "vm", "--packages", "hello"],
+            &["--show-store-size", "--store-size", "1"],
+            &["--show-store-size", "--coordinator", "host:9601"],
+            &["--store-size", "1", "--coordinator", "host:9601"],
+            &["--store-size", "1", "-d"],
+            &["--store-size", "1", "--", "hello"],
+        ] {
+            assert!(parse(args).is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn store_size_bounds() {
+        assert_eq!(store::parse_size("1").unwrap(), 1);
+        assert_eq!(store::parse_size("1TiB").unwrap(), 1 << 40);
+        for size in [
+            "0",
+            "0G",
+            "-1",
+            "1099511627777",
+            "1025GiB",
+            "16777217TiB",
+            "GiB",
+            "1.5G",
+            "1foo",
+        ] {
+            assert!(store::parse_size(size).is_err(), "{size}");
+        }
+    }
 
     #[test]
     #[ignore = "requires host Nix and a writable Nix store"]

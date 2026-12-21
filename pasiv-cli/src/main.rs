@@ -73,7 +73,7 @@ enum Op {
 
     /// Create a frozen VM from an OCI archive, registry, raw file or HTTPS URL
     Import(import::Import),
-    /// Create a Nix VM or update an installed NixOS configuration
+    /// Create a Nix VM, update NixOS or manage the shared store size
     Nix(nix::Nix),
     #[command(about = "Export a stopped or frozen VM as a sparse disk or state directory\n")]
     Export { vm: String, path: PathBuf },

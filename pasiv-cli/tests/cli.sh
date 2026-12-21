@@ -413,7 +413,20 @@ pasiv remove-volume "$vm" scratch
 if [[ ${PASIV_TEST_NIX:-} == 1 ]]; then
   example '13. Start a Nix environment and reuse the installed disk'
   pasiv rm "$vm"
-  pasiv nix "$vm" -d --packages hello git
+  if [[ -z ${PASIV_NIX_COORDINATOR:-} ]]; then
+    # This capacity sets garbage collection thresholds for the shared store.
+    # It leaves the volume size unchanged and does not cap allocations.
+    # Supply bytes or binary units (KiB, MiB, GiB, TiB), up to 1 TiB.
+    pasiv nix "$vm" -d --store-size 128GiB --packages hello git
+    test "$(pasiv nix --show-store-size)" = "$((128 << 30))"
+
+    # Change the capacity while the client runs. Both standalone commands
+    # print the effective size in bytes and require an existing managed store.
+    test "$(pasiv nix --store-size 256GiB)" = "$((256 << 30))"
+    test "$(pasiv nix --show-store-size)" = "$((256 << 30))"
+  else
+    pasiv nix "$vm" -d --packages hello git
+  fi
   # Each managed client gets a direct link on eth1 to a separate store VLAN.
   # Both use eth0 for outbound access. The next provisioning reclaims VLANs
   # from deleted clients. Up to 253 managed clients can share one store.
