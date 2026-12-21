@@ -263,10 +263,6 @@ fn namespace_rules(ns: &str) -> Result<()> {
  iifname "tap0" oifname "uplink" accept
  iifname "uplink" oifname "tap0" accept
  }
- chain input { type filter hook input priority filter; policy accept;
- # tap0 input is intentionally open so guests can reach DHCP/RA and host services in netns.
- iifname "br*" drop
- }
 }"#,
     )
 }
@@ -301,6 +297,59 @@ fn setup(ns: &str) -> Result<()> {
     ])
 }
 
+// Batch mode stops at the first error. Only generated device names and
+// validated numeric IDs enter the batch.
+fn net_batch(program: &str, ns: &str, batch: &str) -> Result<()> {
+    let mut child = Command::new(program)
+        .args(["-n", ns, "-batch", "-"])
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("starting {program} batch"))?;
+    let write = child.stdin.take().unwrap().write_all(batch.as_bytes());
+    check_output(program, &child.wait_with_output()?).context("configuring VM network")?;
+    write.context("writing VM network configuration")
+}
+
+// Replace the whole ingress decision atomically. Chain 1 is only reachable
+// in trunk mode, so old VLAN rules cannot intercept tagged frames on a direct
+// link. When a veth disappears Linux invalidates its mirred redirects. A new
+// link replaces the same handle even if the previous peer went away first.
+fn selector(tap: &str, action: &str) -> String {
+    format!("filter replace dev {tap} ingress pref 1 handle 1 flower skip_hw action {action}\n")
+}
+
+// Forward at ingress, before host or bridge protocol handlers can consume
+// frames. Only a tagged endpoint modifies the frame, by exactly one tag.
+fn connect(ns: &str, dev: &str, key: &str) -> Result<()> {
+    let (port, vlan) = key
+        .split_once('.')
+        .map_or((key, None), |(p, v)| (p, Some(v)));
+    let tap = format!("tap{port}");
+    let push = vlan
+        .map(|vid| format!("vlan push id {vid} action "))
+        .unwrap_or_default();
+    let mut batch = format!("qdisc add dev {dev} clsact\n");
+    writeln!(
+        batch,
+        "filter add dev {dev} ingress matchall skip_hw action {push}mirred egress redirect dev {tap}"
+    )?;
+    if let Some(vid) = vlan {
+        writeln!(
+            batch,
+            "filter replace dev {tap} ingress chain 1 pref 1 protocol 802.1Q handle {vid} flower skip_hw vlan_id {vid} action vlan pop action mirred egress redirect dev {dev}"
+        )?;
+        batch.push_str(&selector(&tap, "goto chain 1"));
+    } else {
+        batch.push_str(&selector(
+            &tap,
+            &format!("mirred egress redirect dev {dev}"),
+        ));
+    }
+    net_batch("tc", ns, &batch)?;
+    ip(&["-n", ns, "link", "set", dev, "up"])
+}
+
 pub fn tap(v: &Vm) -> Result<()> {
     let ns = v.iface();
     ip(&[
@@ -311,25 +360,20 @@ pub fn tap(v: &Vm) -> Result<()> {
         "-qw",
         "net.ipv6.conf.default.disable_ipv6=1",
     ])?;
-    // Enter the namespace once. Batch mode stops at the first error,
-    // leaving the usual namespace teardown to remove partial devices.
-    let mut batch = String::new();
+    let mut taps = String::new();
+    let mut filters = String::new();
     for i in 0..v.machine.interfaces {
-        writeln!(batch, "tuntap add dev tap{i} mode tap user {}", v.live.uid)?;
-        writeln!(batch, "link add br{i} up type bridge mcast_snooping 0")?;
-        if i != 0 || v.lease.is_none() {
-            writeln!(batch, "link set tap{i} master br{i} up")?;
-        }
+        writeln!(taps, "tuntap add dev tap{i} mode tap user {}", v.live.uid)?;
+        writeln!(taps, "link set tap{i} up")?;
+        writeln!(filters, "qdisc add dev tap{i} clsact")?;
+        writeln!(
+            filters,
+            "filter add dev tap{i} ingress chain 1 pref 2 matchall skip_hw action drop"
+        )?;
+        filters.push_str(&selector(&format!("tap{i}"), "drop"));
     }
-    let mut child = Command::new("ip")
-        .args(["-n", &ns, "-batch", "-"])
-        .stdin(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .context("starting ip batch")?;
-    let write = child.stdin.take().unwrap().write_all(batch.as_bytes());
-    check_output("ip", &child.wait_with_output()?).context("setting up VM taps")?;
-    write.context("writing VM tap configuration")?;
+    net_batch("ip", &ns, &taps)?;
+    net_batch("tc", &ns, &filters)?;
     if let Some(lease) = v.lease {
         configure_tap(v, lease)?;
     }
@@ -342,7 +386,16 @@ pub fn configure_tap(v: &Vm, lease: Lease) -> Result<()> {
     let ns = v.iface();
     let local = |args: &[&str]| ip(&[&["-n", &ns][..], args].concat());
     let [guest, gateway, _, gateway6] = lease.addresses(v.mac_bytes(0));
-    local(&["link", "set", "tap0", "nomaster"])?;
+    // Stop peer traffic in both directions before exposing the host stack.
+    for name in devices(&ns)?
+        .peers
+        .keys()
+        .filter(|n| *n == "peer0" || n.starts_with("peer0."))
+    {
+        local(&["link", "del", name])?;
+    }
+    local(&["link", "set", "tap0", "alias", "uplink"])?;
+    net_batch("tc", &ns, &selector("tap0", "pass"))?;
     local(&["link", "set", "tap0", "address", "02:02:02:02:02:03", "up"])?;
     ip(&[
         "netns",
@@ -404,7 +457,9 @@ pub fn disconnect(v: &Vm) -> Result<()> {
         "net.ipv6.conf.tap0.disable_ipv6=1",
         "net.ipv4.conf.tap0.proxy_arp=0",
     ])?;
-    ip(&["-n", &ns, "link", "set", "tap0", "master", "br0", "up"])?;
+    net_batch("tc", &ns, &selector("tap0", "drop"))?;
+    ip(&["-n", &ns, "link", "set", "tap0", "alias", "peer"])?;
+    ip(&["-n", &ns, "link", "set", "tap0", "up"])?;
     Ok(())
 }
 
@@ -425,23 +480,32 @@ fn reciprocal(v: &Vm, i: &str, link: &Link, other: &Vm) -> bool {
         && other
             .machine
             .links
-            .get(&link.interface.to_string())
-            .is_some_and(|back| back.vm == v.id && back.interface.to_string() == i)
+            .get(&link.key())
+            .is_some_and(|back| back.vm == v.id && back.key() == i)
 }
 
-fn devices(ns: &str) -> Result<BTreeMap<String, String>> {
+#[derive(Default)]
+struct Devices {
+    peers: BTreeMap<String, String>,
+    uplink: bool,
+}
+
+fn devices(ns: &str) -> Result<Devices> {
     let devices: Value =
         serde_json::from_str(&run(Command::new("ip").args(["-n", ns, "-j", "link"]))?)?;
-    let mut peers = BTreeMap::new();
+    let mut result = Devices::default();
     for d in devices.as_array().context("ip link")? {
         if let Some(name) = d["ifname"].as_str().filter(|n| n.starts_with("peer")) {
-            peers.insert(
+            result.peers.insert(
                 name.into(),
                 d["ifalias"].as_str().unwrap_or_default().into(),
             );
         }
+        if d["ifname"] == "tap0" && d["ifalias"] == "uplink" {
+            result.uplink = true;
+        }
     }
-    Ok(peers)
+    Ok(result)
 }
 
 // Both ends carry the full opposite endpoint as an alias. An incomplete
@@ -449,7 +513,7 @@ fn devices(ns: &str) -> Result<BTreeMap<String, String>> {
 pub fn wire(v: &Vm) -> Result<()> {
     let c = db()?;
     let left = v.iface();
-    let mut current = devices(&left)?;
+    let mut current = devices(&left)?.peers;
     let mut create = Vec::new();
     for (i, link) in &v.machine.links {
         let Some(other) = global_vm(&c, &link.vm)? else {
@@ -459,36 +523,40 @@ pub fn wire(v: &Vm) -> Result<()> {
             continue;
         }
         let x = format!("peer{i}");
-        let alias = format!("{}:{}", other.id, link.interface);
+        let alias = format!("{}:{}", other.id, link.key());
         if current.get(&x) == Some(&alias) {
             current.remove(&x);
         } else {
-            create.push((other.iface(), x, alias, i, link.interface));
+            create.push((other.iface(), x, alias, i, link));
         }
     }
     for name in current.keys() {
         ip(&["-n", &left, "link", "del", name])?;
     }
-    for (right, x, alias, i, j) in create {
+    for (right, x, alias, i, link) in create {
+        let j = link.key();
         let y = format!("peer{j}");
-        if devices(&right)?.contains_key(&y) {
+        // A live update can release the network lock for guest DHCP before
+        // committing. Never override a staged uplink or mix the two modes.
+        let remote = devices(&right)?;
+        let base = format!("peer{}", link.interface);
+        let conflict = if link.vlan.is_some() {
+            remote.peers.contains_key(&base)
+        } else {
+            let prefix = format!("{base}.");
+            remote.peers.keys().any(|name| name.starts_with(&prefix))
+        };
+        if conflict || (link.interface == 0 && remote.uplink) {
+            continue;
+        }
+        if remote.peers.contains_key(&y) {
             ip(&["-n", &right, "link", "del", &y])?;
         }
         ip(&[
             "-n", &left, "link", "add", &x, "type", "veth", "peer", "name", &y, "netns", &right,
         ])?;
-        for (ns, dev, k) in [(&left, &x, i.clone()), (&right, &y, j.to_string())] {
-            ip(&[
-                "-n",
-                ns,
-                "link",
-                "set",
-                dev,
-                "master",
-                &format!("br{k}"),
-                "up",
-            ])?;
-        }
+        connect(&left, &x, i)?;
+        connect(&right, &y, &j)?;
         ip(&[
             "-n",
             &right,
@@ -549,20 +617,22 @@ mod tests {
         b.state = "paused".into();
         let link = Link {
             vm: b.id.clone(),
-            interface: 2,
+            interface: 1,
+            vlan: Some(47),
         };
-        assert!(!reciprocal(&a, "0", &link, &b));
+        assert!(!reciprocal(&a, "0.12", &link, &b));
         b.machine.links.insert(
-            "2".into(),
+            "1.47".into(),
             Link {
                 vm: a.id.clone(),
                 interface: 0,
+                vlan: Some(12),
             },
         );
-        assert!(reciprocal(&a, "0", &link, &b));
-        assert!(!reciprocal(&a, "1", &link, &b));
+        assert!(reciprocal(&a, "0.12", &link, &b));
+        assert!(!reciprocal(&a, "0.13", &link, &b));
         b.state = "stopped".into();
-        assert!(!reciprocal(&a, "0", &link, &b));
+        assert!(!reciprocal(&a, "0.12", &link, &b));
         Ok(())
     }
     #[test]

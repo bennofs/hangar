@@ -280,6 +280,10 @@ fn uplink(link: Uplink) -> Result<()> {
     if matches!(link, Uplink::Offline) {
         return Ok(());
     }
+    if matches!(link, Uplink::Trunk) {
+        ip_command("link set eth0 up")?;
+        return Ok(());
+    }
     let script = "/run/pasiv-dhcp";
     fs::write(script, include_bytes!("dhcp.sh"))?;
     fs::set_permissions(script, fs::Permissions::from_mode(0o755))?;

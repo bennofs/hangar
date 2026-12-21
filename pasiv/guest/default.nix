@@ -74,7 +74,7 @@ in pkgs.runCommand "pasiv-guest" {
   # Load the block driver separately with automatic probing disabled.
   echo af_packet virtio_pci virtio_mmio virtio_net virtio_balloon \
       virtio_mem cbc virtio_pmem nd_pmem virtio_rng vmw_vsock_virtio_transport ext4 xfs crc32c btrfs overlay tun veth \
-      bridge wireguard nf_tables ${pkgs.lib.optionalString (!arm) "vmgenid"} > boot-modules
+      bridge 8021q wireguard nf_tables ${pkgs.lib.optionalString (!arm) "vmgenid"} > boot-modules
   for mod in $(cat boot-modules) virtio_blk dummy ${pkgs.lib.optionalString (!arm) "kvm-intel kvm-amd"}; do
     modprobe -d ${kernel.modules} -S "$release" --show-depends "$mod"
   done | awk '$1=="insmod" && !seen[$2]++ {print $2}' | while read -r path; do

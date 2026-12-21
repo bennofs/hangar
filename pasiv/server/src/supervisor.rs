@@ -328,6 +328,8 @@ fn guest_link(v: &Vm) -> Result<()> {
         Uplink::Host
     } else if v.machine.links.contains_key("0") {
         Uplink::Peer
+    } else if v.machine.eth0_trunk() {
+        Uplink::Trunk
     } else {
         Uplink::Offline
     };
@@ -639,8 +641,9 @@ impl Vm {
     fn update_network(&mut self, next: &mut Vm) -> Result<()> {
         let mut c = db()?;
         let change_host = self.lease.is_some() != (next.machine.uplink != Access::None);
-        let change_guest =
-            change_host || self.machine.links.get("0") != next.machine.links.get("0");
+        let change_guest = change_host
+            || self.machine.eth0_trunk() != next.machine.eth0_trunk()
+            || self.machine.links.get("0") != next.machine.links.get("0");
         let candidate = if change_host && self.lease.is_none() {
             Some(free_lease(&c)?)
         } else {

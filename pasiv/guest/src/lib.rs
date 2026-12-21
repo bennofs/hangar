@@ -42,6 +42,7 @@ pub enum Uplink {
     Offline,
     Host,
     Peer,
+    Trunk,
 }
 
 #[derive(Serialize, Deserialize)]

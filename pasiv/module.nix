@@ -24,7 +24,7 @@ in {
   };
   config = lib.mkIf cfg.enable {
     environment.systemPackages = [ package ];
-    boot.kernelModules = [ "kvm" "fuse" "tun" "bridge" "nf_tables" "nft_masq" ];
+    boot.kernelModules = [ "kvm" "fuse" "tun" "sch_ingress" "cls_flower" "cls_matchall" "act_mirred" "act_vlan" "act_gact" "nf_tables" "nft_masq" ];
     boot.kernel.sysctl = {
       "net.ipv4.ip_forward" = 1;
       "net.ipv6.conf.all.forwarding" = 1;

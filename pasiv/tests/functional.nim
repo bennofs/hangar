@@ -19,7 +19,7 @@ example "Create a VM and inspect its resource":
   doAssert machine["status"]["memory_mib"].kind == JNull
   expectError("sync", %*{"vm": vmId})
   doAssert machine["spec"]["nested"] == %false
-  doAssert machine["spec"]["interfaces"] == %10
+  doAssert machine["spec"]["interfaces"] == %2
   doAssert machine["spec"]["mode"] == %"container"
   doAssert machine["spec"]["checkpoint"] == %"full"
   doAssert machine["generation"] == %1
@@ -158,7 +158,7 @@ example "Sync explicitly and resize plugged RAM":
 example "Reuse boot RAM across targets and retain distinct hardware templates":
   if hostMiB() >= 1024:
     let templates = store / "templates"
-    let marker = templates / "firecracker-plain-tools-10nic" / "hash"
+    let marker = templates / "firecracker-plain-tools-2nic" / "hash"
     let id = createVm()
     api("start", %*{"vm": id, "initrd": true})
     let built = getLastModificationTime(marker)
@@ -201,7 +201,8 @@ example "Reuse the pre-disk checkpoint and keep late module loading available":
     exec(id, "test -d /sys/module/" & transport)
     exec(id, """
       set -e
-      test -d /sys/class/net/eth9
+      test -d /sys/class/net/eth1
+      test ! -d /sys/class/net/eth2
       test "$(cat /sys/bus/virtio/drivers_autoprobe)" = 1
       test -e /sys/module/lifecycle/parameters/fork_seed
       for driver in ext4 virtio_blk virtio_net virtio_balloon virtio_mem xfs btrfs overlay wireguard; do
@@ -232,7 +233,7 @@ example "Reuse the pre-disk checkpoint and keep late module loading available":
     eventually status(id)["memory_mib"] == %hostMiB()
     let boot = exec(id, "cat /proc/sys/kernel/random/boot_id")
     let fixed = if backend == "firecracker": "" else: "-" & $hostMiB() & "mib"
-    let slot = store / "templates" / (backend & "-plain-linux-10nic" & fixed)
+    let slot = store / "templates" / (backend & "-plain-linux-2nic" & fixed)
     let backing = slot / "state" / (if backend == "firecracker": "ram" else: "memory-ranges")
     let before = getFileInfo(backing).id
     api("stop", %*{"vm": id})
@@ -488,11 +489,11 @@ example "Copy a VM with metadata-only export and override the copy":
 # Independent VMs and reciprocal links
 
 example "Reconcile exact reciprocal links across namespaces":
-  let a = createVm()
+  let a = createVm(%*{"interfaces":4})
   let other = "peer-" & a
   var b: string
   inNamespace other:
-    b = createVm()
+    b = createVm(%*{"interfaces":3})
     api("start", %*{"vm": b, "initrd": true})
     exec(b, "ip link set eth2 up; ip addr add 192.0.2.2/24 dev eth2")
   let links = %*{"1":{"vm":b, "interface":2}}
@@ -530,6 +531,41 @@ example "Reconcile exact reciprocal links across namespaces":
   doAssert vm(a)["spec"]["links"]["1"] == links["1"]
   exec(a, "! " & ping)
   destroy(a)
+
+example "Translate independent VLANs on eth0 and preserve guest tags on direct links":
+  let a = createVm()
+  let b = createVm(%*{"backend":"cloud-hypervisor"})
+  change(a, %*{"links":{"0.12":{"vm":b,"interface":1,"vlan":47},
+                       "0.13":{"vm":b,"interface":1,"vlan":48}}})
+  change(b, %*{"links":{"1.47":{"vm":a,"interface":0,"vlan":12},
+                       "1.48":{"vm":a,"interface":0,"vlan":13}}})
+  for id in [a, b]:
+    api("start", %*{"vm":id,"initrd":true})
+  proc vlan(id, parent, tag, address: string) =
+    let dev = parent & "." & tag
+    exec(id, "set -e; ip link add link " & parent & " name " & dev &
+      " type vlan id " & tag & "; ip link set " & dev & " up; ip addr add " & address & "/24 dev " & dev)
+  exec(b, "ip link set eth1 up")
+  vlan(a, "eth0", "12", "192.0.2.1")
+  vlan(a, "eth0", "13", "198.51.100.1")
+  vlan(b, "eth1", "47", "192.0.2.2")
+  vlan(b, "eth1", "48", "198.51.100.2")
+  let first = "ping -c1 -W1 192.0.2.2"
+  let second = "ping -c1 -W1 198.51.100.2"
+  exec(a, first)
+  exec(a, second)
+  change(b, %*{"links":{"1.47":{"vm":a,"interface":0,"vlan":13},
+                       "1.48":{"vm":a,"interface":0,"vlan":13}}})
+  exec(a, "! " & first)
+  exec(a, second)
+  exec(a, "ip link del eth0.12; ip link del eth0.13")
+  change(a, %*{"uplink":"outbound","links":{"1":{"vm":b,"interface":1}}})
+  change(b, %*{"links":{"1":{"vm":a,"interface":1}}})
+  exec(a, "ip link set eth1 up")
+  vlan(a, "eth1", "47", "192.0.2.1")
+  exec(a, first)
+  destroy(a)
+  destroy(b)
 
 example "Copy a VM into another namespace":
   let source = createVm()
@@ -856,7 +892,7 @@ example "Validate link endpoints and follow one VM through deletion":
     expectError("update", %*{"kind":"vm","id":id,"generation":1,"spec":{"links":links}})
   let w = request("get", %*{"watch":true,"kind":"vm","id":id})
   doAssert vm(id) == w.receive()
-  let updated = updateVm(id, 1, %*{"interfaces":2})
+  let updated = updateVm(id, 1, %*{"interfaces":3})
   doAssert w.receive() == updated
   deleteVm(id)
   doAssert w.receive() == %*{"deleted":true,"vm":id}

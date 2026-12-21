@@ -161,6 +161,17 @@ enum Start {
 struct Link {
     vm: String,
     interface: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    vlan: Option<u16>,
+}
+
+impl Link {
+    fn key(&self) -> String {
+        match self.vlan {
+            Some(vid) => format!("{}.{vid}", self.interface),
+            None => self.interface.to_string(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
@@ -208,6 +219,10 @@ fn require_extension(identifier: &str, allowed: &[String]) -> Result<()> {
 }
 
 impl Machine {
+    fn eth0_trunk(&self) -> bool {
+        self.links.keys().any(|key| key.starts_with("0."))
+    }
+
     fn check_extensions(&self, next: &Self, allowed: &[String]) -> Result<()> {
         for (key, value) in &next.extensions {
             ensure!(
@@ -244,7 +259,7 @@ impl Default for Machine {
             uplink: Access::None,
             frozen: false,
             links: Default::default(),
-            interfaces: 10,
+            interfaces: 2,
             volumes: BTreeMap::from([("root".into(), Volume::default())]),
             disk: VolumeRef {
                 volume: "root".into(),
@@ -433,9 +448,27 @@ impl Vm {
         );
         volumes::validate(self)?;
         for (key, peer) in &m.links {
-            let i = key.parse::<u8>().context("invalid interface")?;
+            let (port, vlan) = key
+                .split_once('.')
+                .map_or((key.as_str(), None), |(p, v)| (p, Some(v)));
+            let i = port.parse::<u8>().context("invalid interface")?;
+            if let Some(tag) = vlan {
+                let vid = tag.parse::<u16>().context("invalid VLAN")?;
+                ensure!(
+                    vid.to_string() == tag && (1..=4094).contains(&vid),
+                    "invalid VLAN"
+                );
+                ensure!(
+                    !m.links.contains_key(port),
+                    "cannot mix direct and VLAN links on one interface"
+                );
+            }
             ensure!(
-                i.to_string() == *key && i < m.interfaces && (i != 0 || m.uplink == Access::None),
+                peer.vlan.is_none_or(|vid| (1..=4094).contains(&vid)),
+                "invalid peer VLAN"
+            );
+            ensure!(
+                i.to_string() == port && i < m.interfaces && (i != 0 || m.uplink == Access::None),
                 "unavailable interface"
             );
             ensure!(!peer.vm.is_empty() && peer.vm != self.id, "invalid peer");
@@ -635,7 +668,7 @@ mod tests {
                 "{invalid}"
             );
         }
-        assert_eq!(spec.interfaces, 10);
+        assert_eq!(spec.interfaces, 2);
         let explicit: Machine = serde_json::from_value(json!({"interfaces": 5})).unwrap();
         assert_eq!(explicit.interfaces, 5);
         assert!(serde_json::from_value::<Machine>(json!({"vm":"v","extra":0})).is_err());
@@ -652,11 +685,30 @@ mod tests {
         assert!(v.validate().is_err());
         v.machine.uplink = Access::None;
         let mut link = v.machine.links.remove("0").unwrap();
-        for key in ["01", "10", "-1", "256"] {
+        for key in [
+            "01", "2", "-1", "256", "0.", "1.0", "1.4095", "1.01", "1.1.1", "01.2", "2.1",
+        ] {
             v.machine.links.insert(key.into(), link.clone());
             assert!(v.validate().is_err());
             v.machine.links.clear();
         }
+        link.vlan = Some(4094);
+        for key in ["0.1", "0.4094", "1"] {
+            v.machine.links.insert(key.into(), link.clone());
+        }
+        v.validate()?;
+        v.machine.uplink = Access::Shared;
+        assert!(v.validate().is_err());
+        v.machine.uplink = Access::None;
+        v.machine.links.insert("0".into(), link.clone());
+        assert!(v.validate().is_err());
+        v.machine.links.clear();
+        for vid in [0, 4095] {
+            link.vlan = Some(vid);
+            v.machine.links.insert("1".into(), link.clone());
+            assert!(v.validate().is_err());
+        }
+        link.vlan = None;
         link.vm = v.id.clone();
         v.machine.links.insert("1".into(), link);
         assert!(v.validate().is_err());
