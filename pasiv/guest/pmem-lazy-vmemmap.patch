@@ -279,11 +279,12 @@ diff --git a/mm/sparse-vmemmap.c b/mm/sparse-vmemmap.c
 index 032a814..a48f98d 100644
 --- a/mm/sparse-vmemmap.c
 +++ b/mm/sparse-vmemmap.c
-@@ -39,6 +39,7 @@
+@@ -39,6 +39,8 @@
   */
  /* Get a ref on the head page struct page, for ZONE_DEVICE compound pages */
  #define VMEMMAP_POPULATE_PAGEREF	0x0001
 +#define VMEMMAP_POPULATE_FSDAX_SHARED	0x0002
++#include <linux/export.h>
  
  #include "internal.h"
  
@@ -297,7 +298,7 @@ index 032a814..a48f98d 100644
  		set_pte_at(&init_mm, addr, pte, entry);
  	}
  	return pte;
-@@ -302,6 +304,57 @@ int __meminit vmemmap_populate_basepages(unsigned long start, unsigned long end,
+@@ -302,6 +305,58 @@ int __meminit vmemmap_populate_basepages(unsigned long start, unsigned long end,
  	return vmemmap_populate_range(start, end, node, altmap, -1, 0);
  }
  
@@ -350,6 +351,7 @@ index 032a814..a48f98d 100644
 +
 +	return 0;
 +}
++EXPORT_SYMBOL_GPL(vmemmap_materialize_page);
 +#endif /* CONFIG_ZONE_DEVICE */
 +
  /*

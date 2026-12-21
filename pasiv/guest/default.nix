@@ -31,6 +31,19 @@ let
     "$STRIP" -g fs/overlayfs/overlay.ko
     xz --check=crc32 -c fs/overlayfs/overlay.ko > "$out"
   '';
+  # Keep EROFS separate so changing it only rebuilds the module.
+  erofs = pkgs.runCommandCC "pasiv-erofs.ko.xz" {
+    nativeBuildInputs = kernel.moduleBuildDependencies ++ [ pkgs.xz ];
+  } ''
+    build=${kernel.dev}/lib/modules/${kernel.modDirVersion}/build
+    grep -qx CONFIG_EROFS_FS=m "$build/.config"
+    tar -xf ${kernel.src} --strip-components=1 \
+      linux-${kernel.version}/fs/erofs
+    patch -p1 --fuzz=0 < ${./erofs-shared-dax.patch}
+    make -C "$build" M="$PWD/fs/erofs" -j"$NIX_BUILD_CORES" modules
+    "$STRIP" -g fs/erofs/erofs.ko
+    xz --check=crc32 -c fs/erofs/erofs.ko > "$out"
+  '';
   lifecycle = pkgs.runCommandCC "pasiv-lifecycle.ko" {
     nativeBuildInputs = kernel.moduleBuildDependencies;
   } ''
@@ -80,9 +93,12 @@ in pkgs.runCommand "pasiv-guest" {
   done | awk '$1=="insmod" && !seen[$2]++ {print $2}' | while read -r path; do
     cp "$path" "$modules/"
   done
-  # Replace the stock driver before generating indexes for both initrds.
+  # Replace the stock drivers before generating indexes for both initrds.
   test -f "$modules/overlay.ko.xz"
   cp --remove-destination ${overlay} "$modules/overlay.ko.xz"
+  if test -f "$modules/erofs.ko.xz"; then
+    cp --remove-destination ${erofs} "$modules/erofs.ko.xz"
+  fi
   cp ${kernel.modules}/"$modules"/modules.{builtin,builtin.modinfo,order} "$modules/"
   depmod -b "$PWD" "$release"
   rm "$modules"/modules.{builtin.modinfo,order}
