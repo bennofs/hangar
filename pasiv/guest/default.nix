@@ -12,9 +12,6 @@ let
     kernelPatches = (prev.kernelPatches or []) ++ [{
       name = "pmem-lazy-vmemmap";
       patch = ./pmem-lazy-vmemmap.patch;
-    } {
-      name = "storefs-link";
-      patch = ./storefs-link.patch;
     }] ++ pkgs.lib.optional arm {
       name = "pmem-lazy-vmemmap-arm64";
       patch = ./pmem-lazy-vmemmap-arm64.patch;
@@ -34,6 +31,22 @@ let
     "$STRIP" -g fs/overlayfs/overlay.ko
     xz --check=crc32 -c fs/overlayfs/overlay.ko > "$out"
   '';
+  storefsSrc = pkgs.linkFarm "storefs-src" (map (name: {
+    inherit name;
+    path = ./. + "/${name}";
+  }) [ "storefs.c" "storefs.h" "storefs.patch" "erofs-shared-dax.patch" ]);
+  storefs = pkgs.runCommandCC "pasiv-storefs.ko.xz" {
+    nativeBuildInputs = kernel.moduleBuildDependencies ++ [ pkgs.xz ];
+  } ''
+    build=${kernel.dev}/lib/modules/${kernel.modDirVersion}/build
+    grep -Eq '^CONFIG_EXT4_FS=(m|y)$' "$build/.config"
+    tar -xf ${kernel.src} --strip-components=1 \
+      linux-${kernel.version}/fs/{ext4,erofs}
+    bash ${./storefs-prepare.sh} ${storefsSrc}
+    make -C "$build" M="$PWD/fs/ext4" -j"$NIX_BUILD_CORES" modules
+    "$STRIP" -g fs/ext4/storefs.ko
+    xz --check=crc32 -c fs/ext4/storefs.ko > "$out"
+  '';
   # Keep EROFS separate so changing it only rebuilds the module.
   erofs = pkgs.runCommandCC "pasiv-erofs.ko.xz" {
     nativeBuildInputs = kernel.moduleBuildDependencies ++ [ pkgs.xz ];
@@ -49,15 +62,6 @@ let
     "$STRIP" -g fs/erofs/erofs.ko
     xz --check=crc32 -c fs/erofs/erofs.ko > "$out"
   '';
-  storefs = pkgs.runCommandCC "pasiv-storefs.ko" {
-    nativeBuildInputs = kernel.moduleBuildDependencies;
-  } ''
-    cp ${./storefs.c} storefs.c
-    echo 'obj-m := storefs.o' > Makefile
-    make -C ${kernel.dev}/lib/modules/${kernel.modDirVersion}/build M="$PWD" modules
-    "$STRIP" -g storefs.ko
-    cp storefs.ko "$out"
-  '';
   lifecycle = pkgs.runCommandCC "pasiv-lifecycle.ko" {
     nativeBuildInputs = kernel.moduleBuildDependencies;
   } ''
@@ -68,7 +72,7 @@ let
   '';
 in pkgs.runCommand "pasiv-guest" {
   nativeBuildInputs = with pkgs; [ kmod cpio zstd gzip ];
-  passthru = { inherit kernel storefs; };
+  passthru = { inherit kernel; };
 } ''
   mkdir -p $out tree/sbin
   cp ${init}/bin/pasiv-init tree/init
@@ -100,16 +104,22 @@ in pkgs.runCommand "pasiv-guest" {
   set -o pipefail
   # Load the block driver separately with automatic probing disabled.
   echo af_packet virtio_pci virtio_mmio virtio_net virtio_balloon \
-      virtio_mem cbc virtio_pmem nd_pmem virtio_rng vmw_vsock_virtio_transport ext4 xfs crc32c btrfs overlay tun veth \
+      virtio_mem cbc virtio_pmem nd_pmem virtio_rng vmw_vsock_virtio_transport xfs crc32c btrfs overlay tun veth \
       bridge 8021q wireguard nf_tables ${pkgs.lib.optionalString (!arm) "vmgenid"} > boot-modules
+  if ! grep -Fxq kernel/fs/ext4/ext4.ko ${kernel.modules}/"$modules/modules.builtin"; then
+    echo ext4 >> boot-modules
+  fi
   for mod in $(cat boot-modules) virtio_blk dummy ${pkgs.lib.optionalString (!arm) "kvm-intel kvm-amd"}; do
     modprobe -d ${kernel.modules} -S "$release" --show-depends "$mod"
   done | awk '$1=="insmod" && !seen[$2]++ {print $2}' | while read -r path; do
     cp "$path" "$modules/"
   done
-  # Replace the stock drivers before generating indexes for both initrds.
   test -f "$modules/overlay.ko.xz"
   cp --remove-destination ${overlay} "$modules/overlay.ko.xz"
+  # ext4 and StoreFS share the JBD2 and mbcache dependencies. Stage
+  # StoreFS separately since the stock module tree has no entry for it.
+  cp ${storefs} "$modules/storefs.ko.xz"
+  echo storefs >> boot-modules
   if test -f "$modules/erofs.ko.xz"; then
     cp --remove-destination ${erofs} "$modules/erofs.ko.xz"
   fi

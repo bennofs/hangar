@@ -1,0 +1,213 @@
+--- a/fs/ext4/Makefile
++++ b/fs/ext4/Makefile
+@@ -3 +3 @@
+-# Makefile for the linux ext4-filesystem routines.
++# StoreFS combines private ext4 and EROFS objects in a single module.
+@@ -6 +6,4 @@
+-obj-$(CONFIG_EXT4_FS) += ext4.o
++# Separate module, even with CONFIG_EXT4_FS=y. Compile trace calls as
++# stubs so the stock driver owns all ext4 tracepoints.
++ccflags-y += -DNOTRACE
++obj-m := storefs.o
+@@ -8 +11 @@
+-ext4-y	:= balloc.o bitmap.o block_validity.o dir.o ext4_jbd2.o extents.o \
++storefs-y	:= balloc.o bitmap.o block_validity.o dir.o ext4_jbd2.o extents.o \
+@@ -15,6 +18,8 @@
+-ext4-$(CONFIG_EXT4_FS_POSIX_ACL)	+= acl.o
+-ext4-$(CONFIG_EXT4_FS_SECURITY)		+= xattr_security.o
+-ext4-inode-test-objs			+= inode-test.o
+-obj-$(CONFIG_EXT4_KUNIT_TESTS)		+= ext4-inode-test.o
+-ext4-$(CONFIG_FS_VERITY)		+= verity.o
+-ext4-$(CONFIG_FS_ENCRYPTION)		+= crypto.o
++storefs-$(CONFIG_EXT4_FS_POSIX_ACL)	+= acl.o
++storefs-$(CONFIG_EXT4_FS_SECURITY)		+= xattr_security.o
++storefs-$(CONFIG_FS_VERITY)		+= verity.o
++storefs-$(CONFIG_FS_ENCRYPTION)		+= crypto.o
++
++storefs-y += store.o image/data.o image/inode.o image/dir.o image/namei.o \
++             image/xattr.o image/helpers.o
++storefs-$(CONFIG_EROFS_FS_BACKED_BY_FILE) += image/fileio.o
+--- a/fs/ext4/ext4.h
++++ b/fs/ext4/ext4.h
+@@ -1515,0 +1516,2 @@
++#include "storefs.h"
++
+@@ -1519,0 +1522 @@
++	struct storefs store;
+--- a/fs/ext4/namei.c
++++ b/fs/ext4/namei.c
+@@ -1764 +1764 @@
+-static struct dentry *ext4_lookup(struct inode *dir, struct dentry *dentry, unsigned int flags)
++struct inode *ext4_lookup_inode(struct inode *dir, struct dentry *dentry)
+@@ -1806,0 +1807,7 @@
++	return inode;
++}
++
++static struct dentry *ext4_lookup(struct inode *dir, struct dentry *dentry, unsigned int flags)
++{
++	struct inode *inode = ext4_lookup_inode(dir, dentry);
++
+@@ -3140,0 +3148,3 @@
++	if (unlikely(storefs_is_image(d_inode(dentry))))
++		return -EROFS;
++
+@@ -3300,0 +3311,3 @@
++	if (unlikely(storefs_is_image(d_inode(dentry))))
++		return -EROFS;
++
+@@ -3496,0 +3510,3 @@
++	if (unlikely(storefs_is_image(inode)))
++		return -EROFS;
++
+@@ -4192,0 +4209,4 @@
++
++	if (unlikely(storefs_is_image(d_inode(old_dentry)) ||
++	    storefs_is_image(d_inode(new_dentry)) || storefs_is_image(new_dir)))
++		return -EROFS;
+--- a/fs/ext4/super.c
++++ b/fs/ext4/super.c
+@@ -60 +59,0 @@
+-#define CREATE_TRACE_POINTS
+@@ -132,29 +131,2 @@
+-#if !defined(CONFIG_EXT2_FS) && !defined(CONFIG_EXT2_FS_MODULE) && defined(CONFIG_EXT4_USE_FOR_EXT2)
+-static struct file_system_type ext2_fs_type = {
+-	.owner			= THIS_MODULE,
+-	.name			= "ext2",
+-	.init_fs_context	= ext4_init_fs_context,
+-	.parameters		= ext4_param_specs,
+-	.kill_sb		= ext4_kill_sb,
+-	.fs_flags		= FS_REQUIRES_DEV,
+-};
+-MODULE_ALIAS_FS("ext2");
+-MODULE_ALIAS("ext2");
+-#define IS_EXT2_SB(sb) ((sb)->s_type == &ext2_fs_type)
+-#else
+-#define IS_EXT2_SB(sb) (0)
+-#endif
+-
+-
+-static struct file_system_type ext3_fs_type = {
+-	.owner			= THIS_MODULE,
+-	.name			= "ext3",
+-	.init_fs_context	= ext4_init_fs_context,
+-	.parameters		= ext4_param_specs,
+-	.kill_sb		= ext4_kill_sb,
+-	.fs_flags		= FS_REQUIRES_DEV,
+-};
+-MODULE_ALIAS_FS("ext3");
+-MODULE_ALIAS("ext3");
+-#define IS_EXT3_SB(sb) ((sb)->s_type == &ext3_fs_type)
+-
++#define IS_EXT2_SB(sb) 0
++#define IS_EXT3_SB(sb) 0
+@@ -1497 +1469 @@
+-	ext4_inode_cachep = kmem_cache_create_usercopy("ext4_inode_cache",
++	ext4_inode_cachep = kmem_cache_create_usercopy("storefs_ext4_inode_cache",
+@@ -1629 +1601 @@
+-static const struct super_operations ext4_sops = {
++const struct super_operations ext4_sops = {
+@@ -5550 +5522,6 @@
+-	generic_set_sb_d_ops(sb);
++	if (ext4_has_feature_casefold(sb) || ext4_has_feature_encrypt(sb)) {
++		iput(root);
++		err = -EOPNOTSUPP;
++		goto failed_mount4;
++	}
++	set_default_d_op(sb, &storefs_root_dops);
+@@ -5740,0 +5718,5 @@
++struct storefs *storefs_info(struct super_block *sb)
++{
++	return &EXT4_SB(sb)->store;
++}
++
+@@ -5783 +5765 @@
+-	return 0;
++	return storefs_setup(sb);
+@@ -7375,13 +7356,0 @@
+-static inline void register_as_ext2(void)
+-{
+-	int err = register_filesystem(&ext2_fs_type);
+-	if (err)
+-		printk(KERN_WARNING
+-		       "EXT4-fs: Unable to register as ext2 (%d)\n", err);
+-}
+-
+-static inline void unregister_as_ext2(void)
+-{
+-	unregister_filesystem(&ext2_fs_type);
+-}
+-
+@@ -7399,2 +7367,0 @@
+-static inline void register_as_ext2(void) { }
+-static inline void unregister_as_ext2(void) { }
+@@ -7404,13 +7370,0 @@
+-static inline void register_as_ext3(void)
+-{
+-	int err = register_filesystem(&ext3_fs_type);
+-	if (err)
+-		printk(KERN_WARNING
+-		       "EXT4-fs: Unable to register as ext3 (%d)\n", err);
+-}
+-
+-static inline void unregister_as_ext3(void)
+-{
+-	unregister_filesystem(&ext3_fs_type);
+-}
+-
+@@ -7441 +7395 @@
+-static struct file_system_type ext4_fs_type = {
++static struct file_system_type storefs_type = {
+@@ -7443 +7397 @@
+-	.name			= "ext4",
++	.name			= "storefs",
+@@ -7447 +7401 @@
+-	.fs_flags		= FS_REQUIRES_DEV | FS_ALLOW_IDMAP | FS_MGTIME,
++	.fs_flags		= FS_REQUIRES_DEV | FS_MGTIME,
+@@ -7449 +7403 @@
+-MODULE_ALIAS_FS("ext4");
++MODULE_ALIAS_FS("storefs");
+@@ -7496,3 +7450 @@
+-	register_as_ext3();
+-	register_as_ext2();
+-	err = register_filesystem(&ext4_fs_type);
++	err = storefs_init();
+@@ -7500,0 +7453,3 @@
++	err = register_filesystem(&storefs_type);
++	if (!err)
++		return 0;
+@@ -7502 +7457 @@
+-	return 0;
++	storefs_exit();
+@@ -7504,2 +7458,0 @@
+-	unregister_as_ext2();
+-	unregister_as_ext3();
+@@ -7530,3 +7483,2 @@
+-	unregister_as_ext2();
+-	unregister_as_ext3();
+-	unregister_filesystem(&ext4_fs_type);
++	unregister_filesystem(&storefs_type);
++	storefs_exit();
+@@ -7545 +7497 @@
+-MODULE_DESCRIPTION("Fourth Extended Filesystem");
++MODULE_DESCRIPTION("StoreFS with writable ext4 and immutable EROFS objects");
+--- a/fs/ext4/sysfs.c
++++ b/fs/ext4/sysfs.c
+@@ -51 +51 @@
+-static const char proc_dirname[] = "fs/ext4";
++static const char proc_dirname[] = "fs/storefs";
+@@ -620 +620 @@
+-	ext4_root = kobject_create_and_add("ext4", fs_kobj);
++	ext4_root = kobject_create_and_add("storefs", fs_kobj);
+--- a/fs/ext4/mballoc.c
++++ b/fs/ext4/mballoc.c
+@@ -419,3 +419,3 @@
+-	"ext4_groupinfo_1k", "ext4_groupinfo_2k", "ext4_groupinfo_4k",
+-	"ext4_groupinfo_8k", "ext4_groupinfo_16k", "ext4_groupinfo_32k",
+-	"ext4_groupinfo_64k", "ext4_groupinfo_128k"
++	"storefs_groupinfo_1k", "storefs_groupinfo_2k", "storefs_groupinfo_4k",
++	"storefs_groupinfo_8k", "storefs_groupinfo_16k", "storefs_groupinfo_32k",
++	"storefs_groupinfo_64k", "storefs_groupinfo_128k"
+@@ -7189,3 +7188,0 @@
+-#ifdef CONFIG_EXT4_KUNIT_TESTS
+-#include "mballoc-test.c"
+-#endif
