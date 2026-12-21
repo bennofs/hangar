@@ -16,6 +16,65 @@ async fn start(listener: TcpListener, routes: Router) -> String {
     url
 }
 
+#[test]
+fn listen_config() -> Result<()> {
+    let parse = |listen: Value| {
+        serde_json::from_value::<Config>(json!({
+            "listen": listen, "database": "db", "key_file": "key", "max_instances": 1
+        }))
+    };
+    let local: SocketAddr = "127.0.0.1:8080".parse()?;
+    let peer: SocketAddr = "[fd00::1234]:8080".parse()?;
+    assert_eq!(parse(json!(local))?.listen, [local]);
+    assert_eq!(parse(json!([local, peer]))?.listen, [local, peer]);
+    assert!(parse(json!([])).is_err());
+    assert!(parse(json!([local, "bad"])).is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn listen_binding_requires_every_address() -> Result<()> {
+    let occupied = TcpListener::bind("127.0.0.1:0").await?;
+    let address = occupied.local_addr()?;
+    let error = bind_listeners(&["127.0.0.1:0".parse()?, address])
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains(&address.to_string()));
+    Ok(())
+}
+
+#[tokio::test]
+async fn listeners_share_sessions() -> Result<()> {
+    let (mut config, _provider, _dir) = fixture().await?;
+    config.weirs.clear();
+    config.oidc.as_mut().unwrap().weirs = [connect::NAME.to_owned()].into();
+    config.listen = vec!["127.0.0.1:0".parse()?, "[::1]:0".parse()?];
+    let listeners = bind_listeners(&config.listen).await?;
+    let ipv4 = listeners[0].local_addr()?;
+    let ipv6 = listeners[1].local_addr()?;
+    let app = Server::open(config).await?;
+    let server = tokio::spawn(serve_listeners(listeners, router(app)));
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()?;
+    let session: Value = client
+        .post(format!("http://{ipv4}/session"))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let response = client
+        .get(format!("http://{ipv6}/session"))
+        .bearer_auth(session["access_token"].as_str().unwrap())
+        .send()
+        .await?;
+    assert_eq!(response.status(), Status::ACCEPTED);
+    server.abort();
+    Ok(())
+}
+
 fn profile() -> Value {
     json!({"sub":"alice", "groups":["one","two"], "name":"Alice"})
 }

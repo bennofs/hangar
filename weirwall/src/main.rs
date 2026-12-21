@@ -70,10 +70,29 @@ fn static_weirs<'de, D: serde::Deserializer<'de>>(
     })
 }
 
+fn listen_addresses<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<SocketAddr>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Listen {
+        One(SocketAddr),
+        Many(Vec<SocketAddr>),
+    }
+    match Listen::deserialize(deserializer)? {
+        Listen::One(address) => Ok(vec![address]),
+        Listen::Many(addresses) if addresses.is_empty() => {
+            Err(serde::de::Error::custom("listen must not be empty"))
+        }
+        Listen::Many(addresses) => Ok(addresses),
+    }
+}
+
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Config {
-    listen: SocketAddr,
+    #[serde(deserialize_with = "listen_addresses")]
+    listen: Vec<SocketAddr>,
     #[serde(default)]
     public_url: String,
     oidc: Option<oauth::Config>,
@@ -735,12 +754,34 @@ fn client() -> Result<reqwest::Client> {
         .build()?)
 }
 
+async fn bind_listeners(addresses: &[SocketAddr]) -> Result<Vec<TcpListener>> {
+    let mut listeners = Vec::with_capacity(addresses.len());
+    for address in addresses {
+        let listener = TcpListener::bind(address)
+            .await
+            .with_context(|| format!("binding {address}"))?;
+        listeners.push(listener);
+    }
+    Ok(listeners)
+}
+
+async fn serve_listeners(listeners: Vec<TcpListener>, routes: Router) -> Result<()> {
+    let mut servers = tokio::task::JoinSet::new();
+    for listener in listeners {
+        let routes = routes.clone();
+        servers.spawn(async move { axum::serve(listener, routes).await });
+    }
+    while let Some(result) = servers.join_next().await {
+        result??;
+    }
+    Ok(())
+}
+
 async fn serve(path: &str) -> Result<()> {
     let config: Config = serde_json::from_slice(&fs::read(path)?)?;
-    let listener = TcpListener::bind(config.listen).await?;
+    let listeners = bind_listeners(&config.listen).await?;
     let app = Server::open(config).await?;
-    axum::serve(listener, router(app)).await?;
-    Ok(())
+    serve_listeners(listeners, router(app)).await
 }
 
 async fn bridge(url: &str, path: &str) -> Result<()> {

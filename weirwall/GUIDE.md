@@ -86,8 +86,19 @@ startup to support static upstreams. Each subject stores a
 digest of its issuer and client ID. Weirwall refuses to open grants from another
 registration, including subjects whose credentials have been disabled.
 
-Run `target/debug/weirwall serve weirwall.json`. The listener speaks HTTP. For HTTP-only
-use, set `listen` to a reachable address and use the same origin, such as
+Run `target/debug/weirwall serve weirwall.json`. Set `listen` to one socket
+address or a nonempty array. To serve both IPv4 localhost and a NetBird IPv6
+address, replace the example IPv6 address below with the one assigned to
+this host and keep the brackets.
+
+```json
+"listen": ["127.0.0.1:8080", "[fd00::1234]:8080"]
+```
+
+All listeners serve HTTP and share the same sessions, credentials, weirs and
+`public_url`. If any address cannot be bound, startup fails.
+
+For HTTP-only use, choose a reachable origin, such as
 `http://weirwall.lan:8080`, for `public_url`, `WEIRWALL_URL` and the bridge.
 Register `http://weirwall.lan:8080/callback` with a provider that accepts HTTP
 redirects. If the provider also runs over HTTP, set `oidc.issuer` to its
