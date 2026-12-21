@@ -135,6 +135,7 @@ func (c Config) flush(roots []string) {
 	c.push(roots)
 }
 func (c Config) advance() {
+	c.replay()
 	m := c.mounted()
 	if !m.active() {
 		v := c.manifest().view(0)
@@ -235,6 +236,7 @@ func (c Config) client(op string, args []string) {
 			r = c.rpc(Request{Op: "build", Path: args[0], Since: since}, nil)
 		}
 		defer lock(c.State + "/client.lock")()
+		c.replay()
 		if gen := c.mounted().Generation; gen < r.View.Generation {
 			if !r.View.Reset {
 				require(gen >= since && len(r.View.Layers) == r.View.Generation-since, "invalid delta sequence")

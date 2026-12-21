@@ -1,10 +1,18 @@
-# Enable the extra drivers in the same Pasiv kernel and initrd. Keep
-# Pasiv's overlay module, PMEM patches, module indexes and VMM closure intact.
+# Resolve upstream dependencies first. The out-of-tree storefs module
+# belongs in the guest index and boot list only.
 pasiv:
 let
+  depmod = ''depmod -b "$PWD" "$release"'';
   guest = pasiv.guest.overrideAttrs (old: {
-    buildCommand = assert builtins.match ".*btrfs overlay tun.*" old.buildCommand != null;
-      builtins.replaceStrings [ "btrfs overlay tun" ] [ "btrfs overlay erofs dm-mod loop tun" ] old.buildCommand;
+    buildCommand = assert builtins.match ".*btrfs overlay tun.*depmod -b.*" old.buildCommand != null;
+      builtins.replaceStrings [ "btrfs overlay tun" depmod ] [
+        "btrfs overlay erofs dm-mod loop tun"
+        ''
+          cp ${pasiv.guest.storefs} "$modules/storefs.ko"
+          echo storefs >> boot-modules
+          ${depmod}
+        ''
+      ] old.buildCommand;
   });
 in pasiv.overrideAttrs (old: {
   passthru = old.passthru // { inherit guest; };

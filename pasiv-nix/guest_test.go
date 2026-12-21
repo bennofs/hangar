@@ -1,7 +1,7 @@
 package main
 
 import (
-	"github.com/fxamacker/cbor/v2"
+	"encoding/base64"
 	"io"
 	"os"
 	"os/exec"
@@ -9,9 +9,11 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
+	"github.com/fxamacker/cbor/v2"
 	"golang.org/x/sys/unix"
 )
 
@@ -24,6 +26,10 @@ func TestGuest(t *testing.T) {
 	c := Config{Clients: []string{"reader", "writer"}, State: "/state", Volume: "/dev/pmem0", Result: "/tmp/result"}
 	t.Setenv("NIX_STATE_DIR", "/state/nix-state")
 	extra := prefix + strings.Repeat("0", 32) + "-extra"
+	dir := extra + "-dir"
+	link := extra + "-link"
+	covered := extra + "-boot"
+	check(os.WriteFile(covered, []byte("bootstrap"), 0444))
 	expr := `derivation {name="guest";system=builtins.currentSystem;builder="/bin/sh";args=["-c" "echo ok > $out"];preferLocalBuild=true;}`
 	drv := run(nil, "nix-instantiate", "--store", "/state/eval", "-E", expr)
 	if !reader {
@@ -35,9 +41,19 @@ func TestGuest(t *testing.T) {
 		obj := importer.add(drv, show("/state/eval", drv)[filepath.Base(drv)])
 		s.publish(map[string]*Object{drv: obj})
 		time.Sleep(2 * time.Second)
-		s.publish(map[string]*Object{extra: s.local("/etc/passwd")})
+		check(os.MkdirAll("/tmp/subtree/sub", 0755))
+		check(os.WriteFile("/tmp/subtree/sub/file", []byte("nested"), 0444))
+		check(os.Symlink("relative", "/tmp/link"))
+		s.publish(map[string]*Object{extra: s.local("/etc/passwd"), dir: s.local("/tmp/subtree"), link: s.local("/tmp/link"), covered: s.local("/etc/group")})
 		check(os.WriteFile(c.Result, nil, 0600))
-		c.worker(Job{Drv: drv, Outputs: []string{obj.Plan.Outputs["out"].Path}, View: s.view(0)})
+		worker := Config{State: "/state/worker", Role: "builder", Volume: c.Volume, Result: c.Result}
+		check(os.WriteFile("/tmp/worker.json", jsonBytes(worker), 0600))
+		job := Job{Drv: drv, Outputs: []string{obj.Plan.Outputs["out"].Path}, View: s.view(0)}
+		cmd := exec.Command("pasiv-nix", "worker", base64.RawStdEncoding.EncodeToString(jsonBytes(job)))
+		cmd.Env = append(os.Environ(), "PASIV_NIX_CONFIG=/tmp/worker.json")
+		cmd.SysProcAttr = &syscall.SysProcAttr{Cloneflags: unix.CLONE_NEWNS}
+		cmd.Stderr = os.Stderr
+		check(cmd.Run())
 		f := must(os.Open(c.Result))
 		defer f.Close()
 		tree := unpack(f, 0, must(f.Stat()).Size(), 1)[0]
@@ -45,19 +61,31 @@ func TestGuest(t *testing.T) {
 		testGuestDaemon(t, c)
 		return
 	}
-	wait := func(i int) {
+	wait := func(i int) View {
 		deadline := time.Now().Add(15 * time.Second)
 		for time.Now().Before(deadline) {
 			v := c.latest(i - 1)
 			if v.Generation >= i {
+				require(!v.Reset, "guest missed delta window")
+				v.Generation = i
+				v.Layers = v.Layers[:1]
 				c.install(v)
-				return
+				return v
 			}
 			time.Sleep(30 * time.Millisecond)
 		}
 		t.Fatalf("did not observe generation %d", i)
+		return View{}
 	}
 	c.install(View{})
+	require(string(must(os.ReadFile(covered))) == "bootstrap", "missing bootstrap")
+	if _, err := os.Lstat(link); !os.IsNotExist(err) {
+		t.Fatal("expected negative dentry")
+	}
+	check(os.WriteFile(extra, []byte("shadowed"), 0444))
+	check(os.MkdirAll(dir+"/sub", 0755))
+	check(os.WriteFile(dir+"/sub/file", []byte("nested"), 0444))
+	backing := holdTree(t, dir)
 	local := run(nil, "nix-instantiate", "--store", "local", "-E", strings.Replace(expr, "guest", "local", 1))
 	wait(1)
 	fd := must(os.Open(drv))
@@ -66,11 +94,139 @@ func TestGuest(t *testing.T) {
 	check(unix.Statx(unix.AT_FDCWD, drv, 0, unix.STATX_BASIC_STATS, &st))
 	require(st.Attributes&unix.STATX_ATTR_DAX != 0, "DAX was disabled")
 	t.Log("DAX enabled on read-only guest")
-	wait(2)
+	before := c.mounted()
+	v := wait(2)
+	testGuestRoutes(t, c, before, v, backing, extra, dir, link, covered)
 	require(os.SameFile(must(fd.Stat()), must(os.Stat(drv))), "publication changed inode")
-	require(len(must(os.ReadFile(extra))) > 0, "new path missing")
+
 	require(string(readAt(fd, 0, 7)) == "Derive(", "old fd lost")
 	require(len(must(os.ReadFile(local))) > 0, "lost pending local entry")
+}
+
+func testGuestRoutes(t *testing.T, c Config, before Mounted, v View, backing heldTree, extra, dir, link, covered string) {
+	t.Helper()
+	count := 0
+	for _, line := range strings.Split(string(must(os.ReadFile("/proc/self/mountinfo"))), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 5 {
+			continue
+		}
+		require(!strings.HasPrefix(fields[4], prefix) && !strings.Contains(line, " - erofs "), "attached lower mount")
+		if fields[4] == target {
+			count++
+			require(strings.Contains(line, " - storefs "), "unexpected store mount")
+		}
+	}
+	require(count == 1, "expected one store mount")
+	require(string(must(os.ReadFile(extra))) == string(must(os.ReadFile("/etc/passwd"))), "stale backing")
+	require(must(os.Readlink(link)) == "relative", "changed top-level symlink")
+	require(string(must(os.ReadFile(covered))) == string(must(os.ReadFile("/etc/group"))), "bootstrap not covered")
+	routedTree := holdTree(t, dir)
+	require(!os.SameFile(must(backing.top.Stat()), must(routedTree.top.Stat())), "local tree not promoted")
+	for _, d := range []*os.File{backing.top, backing.sub} {
+		require(must(os.Readlink("/proc/self/fd/"+strconv.Itoa(int(d.Fd())))) == d.Name(), "promotion unlinked an open directory")
+	}
+	check(unix.Close(must(unix.Openat(int(backing.sub.Fd()), "file", unix.O_RDONLY, 0))))
+	// Simulate process loss after ioctl, before mounted was written.
+	save(c.State+"/pending-view", pendingView{bootID(), v, false})
+	save(c.State+"/mounted", before)
+	c.replay()
+	require(os.SameFile(must(routedTree.top.Stat()), must(os.Stat(dir))), "replay changed routed inode")
+	root := must(unix.Open(target, unix.O_DIRECTORY|unix.O_CLOEXEC, 0))
+	defer unix.Close(root)
+	err := updateRoutes(root, []route{storeRoute(dropRoute, dir), storeRoute(assertEROFS, extra+"-absent")})
+	require(err == unix.ENOENT && routed(root, dir), "partial route commit")
+	original := bootstrap()
+	defer original.Close()
+	routes := c.retireRoutes(int(original.Fd()), []string{extra, dir, link, covered})
+	check(updateRoutes(root, routes))
+	check(updateRoutes(root, routes))
+	for _, p := range []string{dir, extra, link} {
+		if _, err := os.Lstat(p); !os.IsNotExist(err) {
+			t.Fatal("route survived removal", p)
+		}
+	}
+	require(!routed(root, covered) && string(must(os.ReadFile(covered))) == "bootstrap", "bootstrap not restored")
+	// A detached image still held by open files must block overlapping mounts.
+	images := c.activeImages()
+	volume := must(os.Open(c.Volume))
+	defer volume.Close()
+	rejected(t, func() { images.add(index(volume, v.Layers[0]).blocks()) })
+	backing.checkRemoved(t)
+	routedTree.checkRemoved(t)
+	// Publish a different immutable subtree under exactly the same name.
+	parent := t.TempDir()
+	replacement := parent + "/" + filepath.Base(dir) + "/sub"
+	check(os.MkdirAll(replacement, 0755))
+	check(os.WriteFile(replacement+"/file", []byte("replacement"), 0444))
+	src := must(os.Open(parent))
+	defer src.Close()
+	check(updateRoutes(root, []route{storeRoute(int(src.Fd()), dir)}))
+	require(string(must(os.ReadFile(dir+"/sub/file"))) == "replacement", "missing replacement")
+	backing.checkRemoved(t)
+	routedTree.checkRemoved(t)
+	check(updateRoutes(root, []route{storeRoute(dropRoute, dir)}))
+	t.Log("verified detached routes, replay, removal and bootstrap restoration")
+}
+
+type heldTree struct {
+	top, sub, file *os.File
+	data           []byte
+}
+
+func holdTree(t *testing.T, dir string) heldTree {
+	t.Helper()
+	open := func(p string) *os.File {
+		f := must(os.Open(p))
+		t.Cleanup(func() { check(f.Close()) })
+		return f
+	}
+	tree := heldTree{top: open(dir), sub: open(dir + "/sub"), file: open(dir + "/sub/file")}
+	tree.data = must(unix.Mmap(int(tree.file.Fd()), 0, 6, unix.PROT_READ, unix.MAP_SHARED))
+	t.Cleanup(func() { check(unix.Munmap(tree.data)) })
+	require(string(tree.data) == "nested", "initial mmap failed")
+	return tree
+}
+
+func (tree heldTree) checkRemoved(t *testing.T) {
+	t.Helper()
+	for _, f := range []*os.File{tree.top, tree.sub, tree.file} {
+		var st unix.Stat_t
+		check(unix.Fstat(int(f.Fd()), &st))
+		if st.Nlink != 0 {
+			t.Errorf("%s still has %d links", f.Name(), st.Nlink)
+		}
+		path := must(os.Readlink("/proc/self/fd/" + strconv.Itoa(int(f.Fd()))))
+		if path != f.Name()+" (deleted)" {
+			t.Errorf("unexpected deleted path %q", path)
+		}
+	}
+	cwd := must(os.Open("."))
+	defer cwd.Close()
+	defer cwd.Chdir()
+	for d, child := range map[*os.File]string{tree.top: "sub", tree.sub: "file"} {
+		fd := int(d.Fd())
+		childFD, err := unix.Openat(fd, child, unix.O_RDONLY, 0)
+		if childFD >= 0 {
+			unix.Close(childFD)
+		}
+		if err != unix.ENOENT {
+			t.Errorf("%s lookup after removal: %v", d.Name(), err)
+		}
+		for _, name := range []string{".", ".."} {
+			check(unix.Close(must(unix.Openat(fd, name, unix.O_DIRECTORY|unix.O_RDONLY, 0))))
+		}
+		must(d.Seek(0, 0))
+		if entries := must(d.Readdirnames(-1)); len(entries) != 0 {
+			t.Errorf("%s still lists %v", d.Name(), entries)
+		}
+		check(unix.Fchdir(fd))
+		if wd, err := unix.Getwd(); err != unix.ENOENT {
+			t.Errorf("getcwd in %s returned %q, %v", d.Name(), wd, err)
+		}
+		check(cwd.Chdir())
+	}
+	require(string(readAt(tree.file, 0, 6)) == "nested" && string(tree.data) == "nested", "lost removed file or mapping")
 }
 
 // Exercise the packaged daemon, coordinator, result ingestion and mount

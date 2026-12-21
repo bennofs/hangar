@@ -4,13 +4,13 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
-	"golang.org/x/sys/unix"
 	"os"
-	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 const target = "/nix/store"
@@ -28,11 +28,15 @@ func mountFD(ctx int, flags int) int {
 	check(unix.FsconfigCreate(ctx))
 	return must(unix.Fsmount(ctx, unix.FSMOUNT_CLOEXEC, flags))
 }
-func (c Config) lower(l Layer, round int, source string, pins []Extent) int {
+func (c Config) lower(l Layer, source string, images *imageSet, pins []Extent) int {
 	name := fmt.Sprintf("pn-%d-%d-%d", os.Getpid(), l.Meta.Offset, time.Now().UnixNano())
-	if (l.Index.Length > 0 || source != c.Volume) && c.Role != "builder" {
-		check(os.MkdirAll(c.State+"/devices", 0700))
-		save(c.State+"/devices/"+name, DeviceLease{round, l, pins})
+	if c.Role == "builder" {
+		// Disposable workers have separate state, including in the VM tests.
+		name = "worker-" + name
+	} else {
+		require(pins != nil, "missing store image footprint")
+		images.add(pins)
+		save(c.State+"/devices/"+name, DeviceLease{pins})
 	}
 	sectors := l.Meta.Length / 512
 	table := fmt.Sprintf("0 %d linear %s %d\n%d %d linear %s 0", sectors, source, l.Meta.Offset/512, sectors, l.Data/512, c.Volume)
@@ -59,7 +63,7 @@ func bootID() string {
 }
 func (m Mounted) active() bool { return m.Boot == bootID() }
 
-// Each path is materialised before its referrers. Self references are
+// Validate the registration graph before publication. Self references are
 // legal, and references outside this batch are already installed.
 func publicationOrder(db []byte) []string {
 	refs := map[string][][]byte{}
@@ -97,27 +101,55 @@ func publicationOrder(db []byte) []string {
 	return order
 }
 
+// A reset on a live client supplies a catalog for GC plus a separate
+// increment. An empty increment means there is nothing new to mount.
+func (v View) mountLayers(active bool) []Layer {
+	if !active || !v.Reset {
+		return v.Layers
+	}
+	if v.Increment.DB.Length == 0 {
+		return nil
+	}
+	return []Layer{v.Increment}
+}
+
 func (c Config) install(v View) { c.rotate(v, false) }
 
-func (c Config) rotate(v View, prune bool) {
+type pendingView struct {
+	Boot  string
+	View  View
+	Prune bool
+}
+
+// Finish the exact interrupted increment before asking for a newer one.
+// In particular, a catch-up may have different image boundaries.
+func (c Config) replay() {
+	var p pendingView
+	if load(c.State+"/pending-view", &p) && p.Boot == bootID() {
+		c.apply(p.View, p.Prune, true)
+	}
+}
+
+func (c Config) rotate(v View, prune bool) { c.apply(v, prune, false) }
+
+func (c Config) apply(v View, prune, replay bool) {
 	m := c.mounted()
 	active := m.active()
 	if !prune && active && m.Generation == v.Generation {
+		if replay {
+			check(os.Remove(c.State + "/pending-view"))
+		}
 		return
 	}
 	require(v.Generation >= m.Generation, "publication rollback")
 	volume := must(os.Open(c.Volume))
 	defer volume.Close()
-	if !active {
-		c.storeRoot()
-	}
-	layers := v.Layers
-	if active && v.Reset {
-		// Never mount a merged image over an active DAX store.
-		layers = nil
-		if v.Increment.DB.Length > 0 {
-			layers = []Layer{v.Increment}
-		}
+	images := c.activeImages()
+	root := c.openRoot(active, images.busy)
+	defer unix.Close(root)
+	bootBusy := !active && images.busy
+	if !replay {
+		save(c.State+"/pending-view", pendingView{bootID(), v, prune})
 	}
 	readDB := func(l Layer) []byte {
 		if l.DB.Length == 0 {
@@ -137,7 +169,7 @@ func (c Config) rotate(v View, prune bool) {
 	var db bytes.Buffer
 	var order []string
 	sources := map[string]Layer{}
-	for _, l := range layers {
+	for _, l := range v.mountLayers(active) {
 		b := readDB(l)
 		for _, p := range publicationOrder(b) {
 			order = append(order, p)
@@ -145,6 +177,11 @@ func (c Config) rotate(v View, prune bool) {
 			known[p] = true
 		}
 		db.Write(b)
+	}
+	var dead []string
+	priorPrivate := map[string]bool{}
+	for p := range m.Private {
+		priorPrivate[p] = true
 	}
 	collect := v.Round > m.Round && c.Role != "builder"
 	if collect || prune {
@@ -163,7 +200,7 @@ func (c Config) rotate(v View, prune bool) {
 		m.Private = retain(retired, known)
 		for p := range retired {
 			if !known[p] && m.Private[p] == nil {
-				removePath(p)
+				dead = append(dead, p)
 			}
 		}
 	} else {
@@ -173,28 +210,51 @@ func (c Config) rotate(v View, prune bool) {
 			}
 		}
 	}
+	var routes []route
+	if len(dead) > 0 {
+		original := bootstrap()
+		defer original.Close()
+		routes = c.retireRoutes(int(original.Fd()), dead)
+	}
 	if !active && len(m.Private) > 0 {
-		fd := c.privateLower(m.Private, v.Round)
-		defer unix.Close(fd)
-		for p := range m.Private {
-			bindPath(fd, p)
+		missing := Trees{}
+		for p, n := range m.Private {
+			if replay && routed(root, p) {
+				routes = append(routes, storeRoute(assertEROFS, p))
+			} else {
+				missing[p] = n
+			}
+		}
+		if len(missing) > 0 {
+			require(!bootBusy, "private image still in use during boot")
+			fd := c.privateLower(missing, &images)
+			defer unix.Close(fd)
+			for p := range missing {
+				routes = append(routes, storeRoute(fd, p))
+			}
 		}
 	}
 	fds := map[Layer]int{}
-	// Deltas are chronological and each references only itself or earlier deltas.
 	for _, p := range order {
-		if mountedEROFS(p) {
+		if (replay || active && (priorPrivate[p] || v.Reset)) && routed(root, p) {
+			routes = append(routes, storeRoute(assertEROFS, p))
 			continue
 		}
 		l := sources[p]
 		fd, ok := fds[l]
 		if !ok {
-			fd = c.lower(l, v.Round, c.Volume, nil)
+			require(!bootBusy, "cannot mount boot image while previous images are active")
+			var pins []Extent
+			if c.Role != "builder" {
+				pins = ranges(append(l.metadata(), index(volume, l).blocks()...))
+			}
+			fd = c.lower(l, c.Volume, &images, pins)
 			defer unix.Close(fd)
 			fds[l] = fd
 		}
-		bindPath(fd, p)
+		routes = append(routes, storeRoute(fd, p))
 	}
+	check(updateRoutes(root, routes))
 	// A single database transaction publishes the complete mounted closure.
 	register("local", db.Bytes())
 	if c.Role == "client" {
@@ -212,6 +272,7 @@ func (c Config) rotate(v View, prune bool) {
 	m.Boot = bootID()
 	m.Generation = v.Generation
 	save(c.State+"/mounted", m)
+	check(os.Remove(c.State + "/pending-view"))
 }
 
 func (c Config) worker(job Job) {
@@ -229,101 +290,4 @@ func (c Config) worker(job Job) {
 	f := must(os.OpenFile(c.Result, os.O_RDWR, 0))
 	defer f.Close()
 	fmt.Println(pack(f, job.Outputs))
-}
-
-// Give the VM one stable writable directory for local Nix inputs. Clone
-// /nix without submounts so only the image's bootstrap runtime is inherited.
-func (c Config) storeRoot() {
-	if c.Role == "builder" {
-		// Isolate the worker before covering any inherited shared store.
-		check(unix.Mount("", "/", "", unix.MS_REC|unix.MS_PRIVATE, ""))
-	}
-	dir := c.State + "/store"
-	check(os.MkdirAll(dir, 0755))
-	base := must(unix.OpenTree(unix.AT_FDCWD, "/nix", unix.OPEN_TREE_CLONE|unix.OPEN_TREE_CLOEXEC))
-	defer unix.Close(base)
-	original := must(unix.Openat(base, "store", unix.O_DIRECTORY|unix.O_CLOEXEC, 0))
-	root := os.NewFile(uintptr(original), "bootstrap")
-	defer root.Close()
-	names := must(root.Readdirnames(-1))
-	if !os.SameFile(must(os.Stat(dir)), must(os.Stat(target))) {
-		check(unix.Mount(dir, target, "", unix.MS_BIND, ""))
-		check(unix.Mount("", target, "", unix.MS_PRIVATE, ""))
-		// Stock Nix unshares its mount namespace before evaluation. Propagate
-		// new binds to those already-running evaluators.
-		if c.Role == "client" {
-			check(unix.Mount("", target, "", unix.MS_SHARED, ""))
-		}
-	}
-	for _, name := range names {
-		if storePattern.MatchString(prefix + name) {
-			bindPath(original, prefix+name)
-		}
-	}
-}
-
-func mountedEROFS(p string) bool {
-	st, err := os.Lstat(p)
-	if os.IsNotExist(err) {
-		return false
-	}
-	check(err)
-	if st.Mode()&os.ModeSymlink != 0 {
-		return false
-	}
-	var fs unix.Statfs_t
-	check(unix.Statfs(p, &fs))
-	return fs.Type == 0xe0f5e1e2
-}
-
-func bindPath(root int, p string) {
-	pathName(p)
-	name := filepath.Base(p)
-	var src unix.Stat_t
-	check(unix.Fstatat(root, name, &src, unix.AT_SYMLINK_NOFOLLOW))
-	if src.Mode&unix.S_IFMT == unix.S_IFLNK {
-		// Ordinary bind mounts follow symlinks. Preserve the literal target.
-		buf := make([]byte, block)
-		n := must(unix.Readlinkat(root, name, buf))
-		require(n < len(buf), "long symlink")
-		if existing, err := os.Readlink(p); err == nil {
-			require(existing == string(buf[:n]), "conflicting symlink")
-		} else {
-			check(os.Symlink(string(buf[:n]), p))
-		}
-		return
-	}
-	dir := src.Mode&unix.S_IFMT == unix.S_IFDIR
-	require(dir || src.Mode&unix.S_IFMT == unix.S_IFREG, "invalid bind source")
-	if st, err := os.Lstat(p); os.IsNotExist(err) {
-		if dir {
-			check(os.Mkdir(p, 0555))
-		} else {
-			check(must(os.OpenFile(p, os.O_CREATE|os.O_EXCL, 0444)).Close())
-		}
-	} else {
-		check(err)
-		require(dir && st.IsDir() || !dir && st.Mode().IsRegular(), "conflicting mountpoint")
-	}
-	fd := must(unix.OpenTree(root, name, unix.OPEN_TREE_CLONE|unix.OPEN_TREE_CLOEXEC|unix.AT_SYMLINK_NOFOLLOW))
-	defer unix.Close(fd)
-	check(unix.MoveMount(fd, "", unix.AT_FDCWD, p, unix.MOVE_MOUNT_F_EMPTY_PATH))
-}
-
-func removePath(p string) {
-	pathName(p)
-	if mountedEROFS(p) {
-		check(unix.Unmount(p, unix.MNT_DETACH))
-	}
-	// Leave any underlying bootstrap bind in place.
-	var st, parent unix.Statx_t
-	check(unix.Statx(unix.AT_FDCWD, target, 0, unix.STATX_MNT_ID, &parent))
-	err := unix.Statx(unix.AT_FDCWD, p, unix.AT_SYMLINK_NOFOLLOW, unix.STATX_MNT_ID, &st)
-	if err == unix.ENOENT {
-		return
-	}
-	check(err)
-	if st.Mnt_id == parent.Mnt_id {
-		check(os.RemoveAll(p))
-	}
 }

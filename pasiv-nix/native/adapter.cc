@@ -22,7 +22,7 @@ using namespace nix;
 namespace fs = std::filesystem;
 
 // A session never holds this across a coordinator request. Rotation takes
-// LOCK_EX on the same inode while it freezes the upper and installs a view.
+// LOCK_EX on the same inode while it installs a view.
 struct Writer {
     AutoCloseFD fd;
     explicit Writer(const fs::path & state)
@@ -55,7 +55,7 @@ void importDerivations(const std::string & root)
     }
 }
 
-// Only invalidate dead registrations. The client detaches dead binds and removes the
+// Only invalidate dead registrations. The client removes dead routes and shadowed
 // names, and the coordinator owns all physical reclamation.
 class RotationStore final : public LocalStore {
 public:

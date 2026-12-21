@@ -17,7 +17,8 @@ run `nix build ./pasiv-nix#weir` from the repository root. Install
 the complete package closure on clients and cache-enabled coordinators so
 the service can find its adapter and matching Nix libraries. Use the
 original Nix 2.35 CLI with derivation JSON v4 and 4 KiB guest pages.
-The guest needs virtio-pmem, nd_pmem, dm-mod and EROFS with DAX.
+The guest needs virtio-pmem, nd_pmem, dm-mod, EROFS with DAX and the
+matching Pasiv storefs module.
 
 The flake exports `lib.withStore` to add the extra modules to Pasiv's
 existing initrd build. Given the two flake inputs, use the resulting server
@@ -41,9 +42,10 @@ template. Put `nix`, `nix-instantiate`, `nix-store` and `dmsetup` in guest
 PATH. Use an ext4 root with an ordinary directory at `/nix/store`. The client
 and worker run as root in the VM's shared mount namespace. Give this service
 exclusive control over store writes and disable unrelated build daemons.
-The bootstrap runtime is bound from the guest image into the writable
-store root under `State/store`. Start with fresh client state when migrating
-from OverlayFS. Upgrade the coordinator and clients together.
+Keep `State/store` on ext4. Storefs routes bootstrap names to the guest
+image and all ordinary local writes to that backing directory. Upgrade the
+coordinator, guest and clients together. Start with fresh state and a fresh
+arena when migrating from releases without per-image tree indexes.
 
 ## Provisioning
 
@@ -198,16 +200,29 @@ A coordinator failure surfaces as a Nix error, including for `preferLocalBuild`.
   the coordinator builds a catch-up image containing only live objects
   published since that client's generation. The merged registration and
   tree indexes can still be read for GC without mounting the merged image.
-* The client binds each file or directory from a detached EROFS mount
-  into `/nix/store` in dependency order. A top-level symlink is recreated
-  literally. The daemon loads registrations in one batch after installing
-  the whole closure. A direct lookup before registration may see an empty
-  mountpoint. Shared propagation lets running Nix evaluators receive new
-  mounts even when they have cloned the mount namespace.
-* Each published file or directory at the store root consumes one mount.
-  Size `fs.mount-max` for the store and bootstrap paths in each namespace.
-  Local inputs covered by a bind still occupy space on the client disk
-  until their paths are collected.
+* Each client keeps one storefs mount at `/nix/store`. The client hands
+  detached EROFS mount descriptors to the root ioctl. One atomic update
+  publishes the complete set of files, directories and literal symlinks.
+  Evaluators that cloned the mount namespace share the same route table.
+  The daemon then loads registrations in one database transaction.
+  When mounting storefs, the client restores the guest image's store owner,
+  group and mode (including the sticky bit) on the writable ext4 directory,
+  even when reusing persistent state.
+* Before creating a device, the client checks its aligned PMEM file blocks
+  and metadata against every active device lease, including private images,
+  earlier increments in the batch and devices held by open files after GC.
+  This check runs under the client lock, including for append-only stores.
+  Each lease is persisted before device creation. A conflict blocks the
+  update until the old device disappears. A merged image is only a boot
+  baseline when no previous images are active.
+* On a same-boot restart the client replays the journaled view first.
+  It verifies existing EROFS routes with the kernel and reuses their
+  original inodes. An interrupted update can therefore finish registration
+  without mounting its image again. GC deletes shadowed local copies before
+  removing routes and restores any bootstrap names they covered.
+  Existing file descriptors and mappings stay readable. Removed directories
+  appear empty and cannot be used to open children, even if the same name
+  is published again.
 
 ## Garbage collection
 
@@ -231,7 +246,7 @@ worker is destroyed and no clone remains in flight before clearing the lease.
 Each client independently runs Nix's collector over the disappeared paths.
 The adapter invalidates dead database entries while retaining runtime,
 profile, result and temporary roots and dependencies of local inputs.
-A running client leaves all surviving binds on their original devices,
+A running client leaves all surviving routes on their original devices,
 including private paths. On reboot it reconstructs the private paths from
 local EROFS metadata using an autoclearing loop device and dm-linear with
 the original PMEM file blocks. These reconstructed paths use buffered reads.
@@ -241,7 +256,7 @@ paths and reports zero physical bytes freed.
 
 Each GC starts a new round identified by its generation. Normal publications
 do not restart the round. After switching, clients send the installed
-generation and coalesced physical ranges. A surviving bind or open descriptor pins its device’s
+generation and coalesced physical ranges. A surviving route or open descriptor pins its device’s
 metadata and all file ranges reachable through it until deferred removal
 completes. A single surviving path can retain a whole layer until reboot or final release. Within a round a
 client can only release pins. When all members have acknowledged the round,
@@ -286,7 +301,7 @@ duplicate requests and a simulated Weirwall upgrade stream. Socket tests exercis
 stock Nix commands, result links, selected outputs, import from derivation,
 cache hits and failure without local fallback.
 
-On an x86-64 Debian KVM host with Go, Nix, dmsetup, cpio, zstd and Cloud
+On an x86-64 Debian KVM host with Go, Nix, dmsetup, e2fsprogs, GNU find, cpio, zstd and Cloud
 Hypervisor, run `./guest-test.sh /path/to/extended-guest /nix/store/...-nix-2.35.6`.
 An optional third argument specifies the Cloud Hypervisor executable.
 For older test initrds, set `PN_LOOP` to a matching `loop.ko.xz`.
@@ -296,7 +311,42 @@ runs the packaged daemon and coordinator with a simulated build weir and
 checks that stock commands see and reuse a published result. It retains
 the same inode across ten missed publications and collection and drops the private pins after close. The reader
 uses discard-writes mapping, checks DAX and verifies incremental publication with a pending
-local derivation and an open descriptor. This test bypasses the Pasiv service.
+local derivation and an open descriptor. It checks the mount namespace,
+negative lookup invalidation, failed batch atomicity, interrupted publication,
+bootstrap restoration and recursive deletion with open files, mappings and
+nested directory descriptors. This test bypasses the Pasiv service.
+
+A separate guest checks root metadata across remounts, GNU find traversal,
+directory offsets and inode numbers, hardlinks, deleted directory descriptors,
+writable file operations and cached lookup. It also checks that an open file
+pins a retired image and the lease disappears after close. To run just these
+checks, set `PN_GUEST_ONLY=vfs`.
+
+### Cached pathname benchmark
+
+Run `PN_GUEST_ONLY=bench ./guest-test.sh /path/to/extended-guest /nix/store/...-nix-2.35.6`
+with the same optional VMM argument. This boots a two-vCPU guest with a blank
+arena. The test publishes a single DAX image and retains its detached root
+descriptor for direct EROFS measurements. Both sides use relative paths
+from directory descriptors. The short hit is a file under a routed name.
+The symlink case follows a relative link to that file. The writable case
+compares a local file with direct ext4 lookup. The deep hit adds 16 directory
+components. Misses cover a missing child
+and a missing store name. Two workers share the short hit in the parallel
+case.
+
+After 1,000 warm-up calls per filesystem and case, the test checks
+`openat2(RESOLVE_CACHED)` and times 11 pairs of 100,000 raw `statx` calls
+with `STATX_BASIC_STATS`, alternating which filesystem runs first. It prints
+each wall-clock sample in ns/op, both medians, and the median of the paired
+storefs/direct ratios. The parallel numbers measure elapsed time divided
+by total calls across both workers. The test checks returned type, size
+and errors and races lookups against 500 publication/removal cycles.
+The VFS and benchmark guests require cached symlink resolution by default.
+Only for an older guest kernel missing the RCU symlink patch, set
+`PN_UNPATCHED_GUEST=1` to allow `EAGAIN` on storefs symlinks. The test
+reports the unverified fast path and checks blocking resolution instead.
+Timing has no pass threshold. Keep the host idle when comparing revisions.
 
 ### Differential compatibility and discovery
 

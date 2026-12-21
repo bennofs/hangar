@@ -15,9 +15,10 @@ CGO_ENABLED=0 go test -c -o "$tmp/tree/test"
   zstdcat "$guest/initrd" | cpio --quiet -id
   mkdir -p dev sys proc tmp root var etc state nix/store
   nix-store -qR "$nix" "$package" | xargs cp -a --parents -t .
-  # The test initramfs uses Debian's dmsetup and its dynamic dependencies.
+  # The test initramfs uses Debian's dmsetup, GNU find and their dynamic dependencies.
   cp /usr/sbin/dmsetup bin/
-  ldd /usr/sbin/dmsetup | grep -o '/[^ ]*' | xargs cp -L --parents -t .
+  cp /usr/bin/find bin/gnu-find
+  { ldd /usr/sbin/dmsetup; ldd /usr/bin/find; } | grep -o '/[^ ]*' | sort -u | xargs cp -L --parents -t .
   echo 'root:x:0:0:root:/root:/bin/sh' >etc/passwd
   echo 'root:x:0:' >etc/group
   cat >etc/nix.conf <<'NIX'
@@ -27,6 +28,8 @@ build-users-group =
 substituters =
 NIX
   if [[ -n ${PN_LOOP:-} ]]; then xz -dc "$PN_LOOP" >loop.ko; fi
+  truncate -s 128M state.img
+  /usr/sbin/mkfs.ext4 -q -F state.img
   rm init
   cat >init <<'INIT'
 #!/bin/sh
@@ -36,21 +39,25 @@ mount -t sysfs sys /sys
 mount -t devtmpfs dev /dev
 mkdir -p /dev/pts /dev/shm
 mount -t devpts devpts /dev/pts
-mount -t tmpfs tmpfs /state
 mount -t tmpfs tmpfs /tmp
-for m in virtio_pci virtio_pmem nd_pmem dm-mod erofs overlay; do modprobe "$m"; done
+for m in virtio_pci virtio_pmem nd_pmem dm-mod erofs overlay ext4 storefs; do modprobe "$m" || poweroff -f; done
 if test -f /loop.ko; then insmod /loop.ko; else modprobe loop; fi
+losetup /dev/loop0 /state.img || poweroff -f
+mount -t ext4 /dev/loop0 /state || poweroff -f
 ip link set lo up
 sleep 0.3
 case "$(cat /proc/cmdline)" in
+  *pn.vfs*) testname=TestGuestVFS ;;
+  *pn.bench*) testname=TestGuestPaths ;;
   *pn.compat*) testname=TestGuestCompatibility ;;
   *) testname=TestGuest ;;
 esac
-PN_SEED=@seed@ PN_CASES=@cases@ PN_DISPOSABLE_GUEST=1 /test -test.run "^$testname\$" -test.v
+PN_UNPATCHED_GUEST=@unpatched@ PN_SEED=@seed@ PN_CASES=@cases@ PN_DISPOSABLE_GUEST=1 /test -test.run "^$testname\$" -test.v
 poweroff -f
 INIT
   [[ ${PN_SEED:-1} =~ ^[0-9]+$ && ${PN_CASES:-6} =~ ^[1-9][0-9]*$ ]]
-  sed -i "s/@seed@/${PN_SEED:-1}/;s/@cases@/${PN_CASES:-6}/;s|@nix@|$nix|;s|@package@|$package|" init
+  [[ ${PN_UNPATCHED_GUEST:-0} =~ ^[01]$ ]]
+  sed -i "s/@unpatched@/${PN_UNPATCHED_GUEST:-0}/;s/@seed@/${PN_SEED:-1}/;s/@cases@/${PN_CASES:-6}/;s|@nix@|$nix|;s|@package@|$package|" init
   chmod +x init
   find . | cpio --quiet -o -H newc | zstd -1 -T2 >"$tmp/initrd"
 )
@@ -63,8 +70,8 @@ boot() {
   cat "$tmp/$1.log"
   grep -q '^PASS' "$tmp/$1.log" && grep -q 'PASS: TestGuest' "$tmp/$1.log"
 }
-if [[ ${PN_GUEST_ONLY:-} == compat ]]; then
-  boot compat off
+if [[ ${PN_GUEST_ONLY:-} == compat || ${PN_GUEST_ONLY:-} == bench || ${PN_GUEST_ONLY:-} == vfs ]]; then
+  boot "$PN_GUEST_ONLY" off
   exit
 fi
 boot reader on &
@@ -73,7 +80,9 @@ sleep 1
 status=0
 boot writer off || status=1
 wait "$reader" || status=1
-truncate -s 0 "$tmp/store"
-truncate -s 256M "$tmp/store"
-boot compat off || status=1
+for testname in compat vfs; do
+  truncate -s 0 "$tmp/store"
+  truncate -s 256M "$tmp/store"
+  boot "$testname" off || status=1
+done
 exit "$status"

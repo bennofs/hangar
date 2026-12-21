@@ -41,7 +41,7 @@ func retain(candidates Trees, known map[string]bool) Trees {
 
 // The unnamed file lives on the client's state filesystem. LOOP_AUTOCLEAR
 // keeps it alive exactly while the dm target references it.
-func (c Config) privateLower(t Trees, round int) int {
+func (c Config) privateLower(t Trees, images *imageSet) int {
 	end := must(os.Stat(c.Volume)).Size()
 	if end == 0 {
 		volume := must(os.Open(c.Volume))
@@ -64,16 +64,61 @@ func (c Config) privateLower(t Trees, round int) int {
 	loop := must(os.Open(fmt.Sprintf("/dev/loop%d", id)))
 	defer loop.Close()
 	check(unix.IoctlLoopConfigure(int(loop.Fd()), &unix.LoopConfig{Fd: uint32(file.Fd()), Info: unix.LoopInfo64{Flags: unix.LO_FLAGS_READ_ONLY | unix.LO_FLAGS_AUTOCLEAR}}))
-	return c.lower(Layer{Meta: Extent{Length: int64(len(data))}, Data: end}, round, loop.Name(), t.blocks())
+	return c.lower(Layer{Meta: Extent{Length: int64(len(data))}, Data: end}, loop.Name(), images, append([]Extent{}, t.blocks()...))
 }
 
 // Journal before creating each device, including intermediate mounts that
 // may survive an interrupted rotation. A deferred dm removal completes only
 // after the last open file, mmap and detached mount releases the device.
 type DeviceLease struct {
-	Round int
-	Layer Layer
-	Pins  []Extent
+	Pins []Extent
+}
+
+// Serialized by client.lock. Deferred removal keeps the device visible
+// through the last detached dirfd, mmap or route, even across a crash.
+func (c Config) activeImages() imageSet {
+	if c.Role == "builder" {
+		return imageSet{}
+	}
+	check(os.MkdirAll(c.State+"/devices", 0700))
+	active := map[string]bool{}
+	for _, name := range strings.Fields(run(nil, "dmsetup", "info", "-c", "--noheadings", "-o", "name")) {
+		if strings.HasPrefix(name, "pn-") {
+			active[name] = true
+		}
+	}
+	var images imageSet
+	for _, e := range must(os.ReadDir(c.State + "/devices")) {
+		if strings.HasPrefix(e.Name(), ".") {
+			continue
+		}
+		path := c.State + "/devices/" + e.Name()
+		if !active[e.Name()] {
+			check(os.Remove(path))
+			continue
+		}
+		var d DeviceLease
+		require(load(path, &d) && d.Pins != nil, "missing device footprint")
+		images.pins = append(images.pins, d.Pins...)
+		images.busy = true
+		delete(active, e.Name())
+	}
+	require(len(active) == 0, "active store device without a lease")
+	images.pins = ranges(images.pins)
+	return images
+}
+
+type imageSet struct {
+	pins []Extent
+	busy bool
+}
+
+// Compare the actual EROFS file blocks and metadata, not the whole
+// dm-linear address space. Include earlier images from this same rotation.
+func (images *imageSet) add(pins []Extent) {
+	require(slices.Equal(subtract(pins, images.pins), pins), "store image overlaps an active device")
+	images.pins = ranges(append(images.pins, pins...))
+	images.busy = true
 }
 
 type Ack struct {
@@ -91,31 +136,8 @@ func (c Config) pinSnapshot(prev Ack) (Request, bool) {
 	if !prev.Pending && prev.Round == m.Round && len(prev.Pins) == 0 {
 		return Request{}, false
 	}
-	active := map[string]bool{}
-	for _, name := range strings.Fields(run(nil, "dmsetup", "info", "-c", "--noheadings", "-o", "name")) {
-		active[name] = true
-	}
-	volume := must(os.Open(c.Volume))
-	defer volume.Close()
-	pins := m.Private.blocks()
-	for _, e := range must(os.ReadDir(c.State + "/devices")) {
-		if strings.HasPrefix(e.Name(), ".") {
-			continue
-		}
-		path := c.State + "/devices/" + e.Name()
-		if !active[e.Name()] {
-			check(os.Remove(path))
-			continue
-		}
-		var d DeviceLease
-		require(load(path, &d), "missing device journal")
-		if d.Round < m.Round && d.Layer.Index.Length > 0 {
-			d.Pins = append(d.Layer.metadata(), index(volume, d.Layer).blocks()...)
-			d.Layer = Layer{}
-			save(path, d)
-		}
-		pins = append(pins, d.Pins...)
-	}
+	images := c.activeImages()
+	pins := append(images.pins, m.Private.blocks()...)
 	return Request{Op: "pins", Since: m.Generation, Round: m.Round, Pins: ranges(pins)}, true
 }
 

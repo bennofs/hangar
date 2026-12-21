@@ -89,13 +89,12 @@ func (s *Store) layer(objects map[string]*Object, end int64) Layer {
 	if len(objects) > 0 {
 		l.DB = s.append(registration(objects))
 	}
-	if len(s.Clients) > 0 {
-		trees := Trees{}
-		for p, o := range objects {
-			trees[p] = o.Tree
-		}
-		l.Index = s.append(must(cbor.Marshal(trees)))
+	// Even append-only clients need an exact pre-mount footprint.
+	trees := Trees{}
+	for p, o := range objects {
+		trees[p] = o.Tree
 	}
+	l.Index = s.append(must(cbor.Marshal(trees)))
 	return l
 }
 
