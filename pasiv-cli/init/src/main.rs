@@ -602,11 +602,14 @@ fn nix_active() -> bool {
 
 // The failed VM may be discarded as soon as the server reads our error.
 // Only forward a bounded diagnostic from the Nix client, never the full log.
-fn nix_client_error(log: impl Read) -> Option<String> {
+fn nix_startup_error(log: impl Read) -> Option<String> {
     let mut text = String::new();
     log.take(2048).read_to_string(&mut text).ok()?;
     text.lines().rev().find_map(|line| {
-        let detail = line.strip_prefix("pasiv-nix-client: ")?.trim();
+        let detail = line
+            .strip_prefix("pasiv-nix-client: ")
+            .or_else(|| line.strip_prefix("pasiv-nix-boot: "))?
+            .trim();
         (!detail.is_empty() && !detail.contains(char::is_control)).then(|| detail.to_owned())
     })
 }
@@ -614,19 +617,33 @@ fn nix_client_error(log: impl Read) -> Option<String> {
 fn nix_boot(action: &str) -> Result<()> {
     // Keep the orphan reaper from collecting our helper before wait().
     let mut direct = DIRECT_CHILDREN.lock().unwrap();
-    let mut child = Command::new("/bin/pasiv-nix-boot").arg(action).spawn()?;
+    let mut command = Command::new("/bin/pasiv-nix-boot");
+    if action == "restore" {
+        command.stderr(Stdio::piped());
+    }
+    let mut child = command.arg(action).spawn()?;
     let pid = child.id() as i32;
     direct.insert(pid);
     drop(direct);
+    // Restore can fail before the daemon creates its log. Drain the pipe
+    // even after the diagnostic limit so a verbose helper can exit.
+    let boot_error = child.stderr.take().and_then(|mut stderr| {
+        let detail = nix_startup_error(&mut stderr);
+        let _ = std::io::copy(&mut stderr, &mut std::io::sink());
+        detail
+    });
     let result = child.wait();
     DIRECT_CHILDREN.lock().unwrap().remove(&pid);
     let status = result?;
     if !status.success() {
         if action == "restore"
             && let Ok(log) = File::open("/run/pasiv-nix.log")
-            && let Some(detail) = nix_client_error(log)
+            && let Some(detail) = nix_startup_error(log)
         {
             anyhow::bail!("Nix restore failed: {detail}");
+        }
+        if let Some(detail) = boot_error {
+            anyhow::bail!("Nix {action} failed: {detail}");
         }
         anyhow::bail!("Nix {action} failed ({status})");
     }
@@ -806,14 +823,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn report_only_nix_client_startup_errors() {
+    fn report_only_nix_startup_errors() {
+        assert_eq!(
+            nix_startup_error(&b"pasiv-nix-boot: missing store PMEM\n"[..]).as_deref(),
+            Some("missing store PMEM")
+        );
         let log = b"unrelated output\npasiv-nix-client: invalid store path\n";
         assert_eq!(
-            nix_client_error(&log[..]).as_deref(),
+            nix_startup_error(&log[..]).as_deref(),
             Some("invalid store path")
         );
-        assert_eq!(nix_client_error(&b"pasiv-nix-client: bad\x1b[0m"[..]), None);
-        assert_eq!(nix_client_error(&b"other log output"[..]), None);
+        assert_eq!(
+            nix_startup_error(&b"pasiv-nix-client: bad\x1b[0m"[..]),
+            None
+        );
+        assert_eq!(nix_startup_error(&b"other log output"[..]), None);
     }
 
     #[test]

@@ -466,7 +466,8 @@ fn nixos_update_reuses_disk_and_only_uploads_tracked_flake_files() {
     std::fs::write(dir.path().join("secret"), "never-share").unwrap();
     let reference = format!("{}#host", dir.path().display());
     for (fail, managed) in [(true, false), (false, false), (false, true)] {
-        let out = run(&["nix", "host", "--nixos", &reference], |l| {
+        let flag = if managed { "--system" } else { "--nixos" };
+        let out = run(&["nix", "host", flag, &reference], |l| {
             let s = accept(l);
             assert_eq!(request(&s)["kind"], "namespace");
             let mut vm = json!({"vm":"host","spec":{"mode":"linux","init_args":["systemd"],"pmem_links":{"0":{"vm":"owner","volume":"store"}}},"status":{"state":"running"}});

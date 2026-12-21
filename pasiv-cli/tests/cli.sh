@@ -490,7 +490,8 @@ if [[ ${PASIV_TEST_NIX:-} == 1 ]]; then
   # Set PASIV_TEST_NIXOS to a locked reference such as .#host. Repeat nix
   # after editing the flake to update the same VM. run boots its last system.
   if [[ -n ${PASIV_TEST_NIXOS:-} ]]; then
-    id=$(pasiv nix "$vm" --nixos "$PASIV_TEST_NIXOS")
+    # --system is an alias for --nixos. Both report the configuration name.
+    id=$(pasiv nix "$vm" --system "$PASIV_TEST_NIXOS")
     test "$(pasiv nix "$vm" --nixos "$PASIV_TEST_NIXOS")" = "$id"
     pasiv stop "$vm"
     pasiv run "$vm" -d

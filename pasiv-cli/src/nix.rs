@@ -51,7 +51,7 @@ pub struct Nix {
     #[arg(long, num_args=1.., value_name="ATTR")]
     packages: Vec<String>,
     /// Install or update nixosConfigurations.<name> and boot systemd
-    #[arg(long, value_name="DIR#NAME", conflicts_with_all=["command","tty"])]
+    #[arg(long, visible_alias="system", value_name="DIR#NAME", conflicts_with_all=["command","tty"])]
     nixos: Option<String>,
     /// Coordinator address reachable from the guest
     #[arg(long, env = "PASIV_NIX_COORDINATOR", value_name = "HOST:PORT")]
@@ -245,6 +245,11 @@ impl Source {
     }
 
     fn prepare(self, builder: &Builder, system: Option<&str>, progress: &Progress) -> Result<()> {
+        let target = match self.kind {
+            "nixos" => format!("NixOS system {}", self.names[0]),
+            "devshell" => format!("development shell {}", self.names[0]),
+            _ => format!("nixpkgs#{}", self.names.join(" nixpkgs#")),
+        };
         let (mode, values, file) = if let Some(system) = system {
             let targets = match self.dir {
                 Some(dir) => {
@@ -264,17 +269,13 @@ impl Source {
                     .map(|name| format!("nixpkgs#.legacyPackages.{system}.{name}"))
                     .collect(),
             };
-            progress.stage("Evaluating and exporting Nix inputs locally");
+            progress.stage(format!("Evaluating and exporting {target} locally"));
             let (drvs, export) = local_inputs(targets)?;
             (format!("local-{}", self.kind), drvs, Some(export))
         } else {
             (self.kind.to_owned(), self.names, self.archive)
         };
-        progress.stage(match self.kind {
-            "nixos" => "Building the NixOS system",
-            "devshell" => "Preparing the Nix development shell",
-            _ => "Installing Nix packages",
-        });
+        progress.stage(format!("Preparing {target} in the guest"));
         let mut args = vec![BOOT, "prepare", &mode];
         args.extend(values.iter().map(String::as_str));
         match file {

@@ -7,7 +7,7 @@ use std::{
 };
 
 pub(crate) struct Progress {
-    tx: Sender<Option<&'static str>>,
+    tx: Sender<Option<String>>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -18,7 +18,7 @@ impl Progress {
             let start = Instant::now();
             let delay = Duration::from_secs(1);
             let mut next = start + delay;
-            let mut stage = "Connecting to Pasiv";
+            let mut stage = String::from("Connecting to Pasiv");
             loop {
                 match rx.recv_timeout(next.saturating_duration_since(Instant::now())) {
                     Ok(Some(message)) => {
@@ -41,8 +41,8 @@ impl Progress {
         }
     }
 
-    pub(crate) fn stage(&self, message: &'static str) {
-        let _ = self.tx.send(Some(message));
+    pub(crate) fn stage(&self, message: impl Into<String>) {
+        let _ = self.tx.send(Some(message.into()));
     }
 }
 
