@@ -17,20 +17,6 @@ let
       patch = ./pmem-lazy-vmemmap-arm64.patch;
     };
   });
-  # Keep OverlayFS separate so changing it only rebuilds the module.
-  overlay = pkgs.runCommandCC "pasiv-overlay.ko.xz" {
-    nativeBuildInputs = kernel.moduleBuildDependencies ++ [ pkgs.xz ];
-  } ''
-    build=${kernel.dev}/lib/modules/${kernel.modDirVersion}/build
-    grep -qx CONFIG_OVERLAY_FS=m "$build/.config"
-    tar -xf ${kernel.src} --strip-components=1 \
-      linux-${kernel.version}/fs/overlayfs \
-      linux-${kernel.version}/Documentation/filesystems/overlayfs.rst
-    patch -p1 --fuzz=0 < ${./overlay-root-cache.patch}
-    make -C "$build" M="$PWD/fs/overlayfs" -j"$NIX_BUILD_CORES" modules
-    "$STRIP" -g fs/overlayfs/overlay.ko
-    xz --check=crc32 -c fs/overlayfs/overlay.ko > "$out"
-  '';
   storefsSrc = pkgs.linkFarm "storefs-src" (map (name: {
     inherit name;
     path = ./. + "/${name}";
@@ -114,8 +100,6 @@ in pkgs.runCommand "pasiv-guest" {
   done | awk '$1=="insmod" && !seen[$2]++ {print $2}' | while read -r path; do
     cp "$path" "$modules/"
   done
-  test -f "$modules/overlay.ko.xz"
-  cp --remove-destination ${overlay} "$modules/overlay.ko.xz"
   # ext4 and StoreFS share the JBD2 and mbcache dependencies. Stage
   # StoreFS separately since the stock module tree has no entry for it.
   cp ${storefs} "$modules/storefs.ko.xz"

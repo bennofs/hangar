@@ -212,17 +212,6 @@ example "Reuse the pre-disk checkpoint and keep late module loading available":
       test ! -d /sys/module/dummy
       ip link add dev late0 type dummy
       test -d /sys/module/dummy
-      # The stock driver cannot mount with Pasiv's lower root cache.
-      mkdir /run/layers /run/merged
-      mount -t tmpfs tmpfs /run/layers
-      mkdir /run/layers/low /run/layers/high
-      echo low >/run/layers/low/item
-      echo high >/run/layers/high/item
-      mount -t overlay -o lowerdir=/run/layers/high:/run/layers/low,lower_root_cache=on overlay /run/merged
-      test "$(ls /run/merged)" = item
-      test "$(cat /run/merged/item)" = high
-      umount /run/merged
-      umount /run/layers
       ip link add dev wg0 type wireguard
       test -d /sys/class/net/wg0
       test -d /sys/module/wireguard
