@@ -27,5 +27,8 @@ func (c Config) Builder(argv []string) {
 	}
 	f := must(os.OpenFile(c.Result, os.O_RDWR, 0))
 	defer f.Close()
-	fmt.Println(pack(f, job.Outputs))
+	length := pack(f, job.Outputs)
+	// Flush the shared result device before handing it to the coordinator.
+	check(f.Sync())
+	fmt.Println(length)
 }

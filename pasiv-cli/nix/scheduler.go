@@ -265,19 +265,25 @@ func (s *Store) serve(in io.Reader, out io.Writer) {
 		importer := drvImporter{s: s}
 		defer importer.close()
 		pending := map[string]*Object{}
+		var batch []string
 		for _, p := range missing {
 			var u Upload
 			message(r, &u)
 			var obj *Object
 			if strings.HasSuffix(p, ".drv") {
+				// libnix needs every referenced source before writing a derivation.
+				s.registerSources(batch)
+				batch = batch[:0]
 				obj = importer.add(p, u.Drv)
 			} else {
 				obj = s.addSource(p, u, r)
+				batch = append(batch, p)
 			}
 			s.Objects[p] = obj
 			pending[p] = obj
 		}
 		importer.close()
+		s.registerSources(batch)
 		s.publish(pending)
 	case "substitute":
 		require(len(req.Paths) > 0 && len(req.Paths) <= 256, "invalid substitution request")

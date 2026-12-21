@@ -32,6 +32,7 @@ func (c Config) rpc(req Request, inputs map[string]Info) Response {
 		response := receive(out, printStatus)
 		missing := response.Missing
 		var drvs map[string]json.RawMessage
+		var scratch *os.File
 		for i, p := range missing {
 			if len(missing) > 10 && (i%25 == 0 || i+1 == len(missing)) {
 				printStatus(fmt.Sprintf("Pasiv: uploading input %d of %d (%s)", i+1, len(missing), filepath.Base(p)))
@@ -64,14 +65,15 @@ func (c Config) rpc(req Request, inputs map[string]Info) Response {
 			u.Flat = kind == "flat" || strings.HasPrefix(info.CA, "fixed:sha256:")
 			u.Infer = info.CA == "" && kind == ""
 			require(u.Infer || u.Text || u.Flat || kind == "source" || strings.HasPrefix(info.CA, "fixed:r:sha256:"), "unsupported input or client build output: "+p)
-			func() {
-				f := must(os.CreateTemp("", "source-"))
-				defer os.Remove(f.Name())
-				defer f.Close()
-				u.Length = pack(f, []string{p})
-				check(enc.Encode(u))
-				must(io.CopyN(in, io.NewSectionReader(f, 0, u.Length), u.Length))
-			}()
+			if scratch == nil {
+				scratch = must(os.CreateTemp("", "source-"))
+				defer os.Remove(scratch.Name())
+				defer scratch.Close()
+			}
+			u.Length = pack(scratch, []string{p})
+			check(enc.Encode(u))
+			must(io.CopyN(in, io.NewSectionReader(scratch, 0, u.Length), u.Length))
+			check(scratch.Truncate(0))
 		}
 	}
 	reply := receive(out, printStatus).Result
@@ -86,7 +88,7 @@ func (c Config) push(roots []string) {
 	args := []string{"nix", "path-info", "--store", "local", "--json", "--json-format", "1", "--recursive"}
 	check(json.Unmarshal([]byte(run(nil, append(args, roots...)...)), &paths))
 	seen := map[string]bool{}
-	var order []string
+	var leaves, order []string
 	var visit func(string)
 	visit = func(p string) {
 		if seen[p] {
@@ -98,11 +100,18 @@ func (c Config) push(roots []string) {
 		for _, dep := range info.References {
 			visit(dep)
 		}
-		order = append(order, p)
+		// Send independent sources together so the coordinator can register
+		// them in one transaction. Keep all other inputs in dependency order.
+		if len(info.References) == 0 && !strings.HasSuffix(p, ".drv") {
+			leaves = append(leaves, p)
+		} else {
+			order = append(order, p)
+		}
 	}
 	for _, p := range roots {
 		visit(p)
 	}
+	order = append(leaves, order...)
 	c.rpc(Request{Op: "sync", Paths: order}, paths)
 	for _, p := range order {
 		dequeue(c.State, filepath.Base(p))

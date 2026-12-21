@@ -99,7 +99,6 @@ func pack(f *os.File, paths []string) int64 {
 	le.PutUint64(header[8:], uint64(pos))
 	le.PutUint64(header[16:], uint64(size))
 	put(f, 0, header)
-	check(f.Sync())
 	return pos + align(size)
 }
 

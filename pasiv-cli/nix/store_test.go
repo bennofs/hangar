@@ -143,10 +143,10 @@ func TestNixGraph(t *testing.T) {
 	t.Setenv("NIX_STATE_DIR", s.State+"/state")
 	t.Setenv("HOME", s.State)
 	root := s.State + "/client"
-	expr := `let make = name: input: derivation {inherit name input; system = "x86_64-linux"; builder = "/bin/false"; preferLocalBuild = true;}; in make "second" (make "first" (builtins.toFile "src" "abc"))`
+	expr := `let make = name: input: derivation {inherit name input; system = "x86_64-linux"; builder = "/bin/false"; preferLocalBuild = true;}; in make "second" (make "first" [ (builtins.toFile "src" "abc") (builtins.toFile "other" "def") ])`
 	drv := run(nil, "nix-instantiate", "--store", root, "-E", expr)
 	all := strings.Fields(run(nil, "nix-store", "--store", root, "-qR", drv))
-	if len(all) != 3 {
+	if len(all) != 4 {
 		t.Fatal(all)
 	}
 	var input bytes.Buffer
@@ -164,7 +164,7 @@ func TestNixGraph(t *testing.T) {
 		check(f.Close())
 	}
 	s.serve(&input, io.Discard)
-	if len(s.Objects) != 3 {
+	if len(s.Objects) != 4 {
 		t.Fatal("missing inputs")
 	}
 	check(os.WriteFile(s.State+"/result", []byte("ok"), 0644))
@@ -187,7 +187,7 @@ func TestNixGraph(t *testing.T) {
 	}
 	wg.Wait()
 	s.refresh()
-	if count.Load() != 2 || len(s.Objects) != 5 {
+	if count.Load() != 2 || len(s.Objects) != 6 {
 		t.Fatal(count.Load(), len(s.Objects))
 	}
 	if s.Generation != 3 {
@@ -359,7 +359,7 @@ func TestChannelManifest(t *testing.T) {
 	s := fixture(t)
 	ref := prefix + strings.Repeat("b", 32) + "-nixpkgs"
 	// A published builder output is absent from the private validation DB.
-	s.Objects[ref] = s.local(t.TempDir())
+	s.publish(map[string]*Object{ref: s.local(t.TempDir())})
 	src := s.State + "/env-manifest.nix"
 	check(os.WriteFile(src, []byte(ref), 0444))
 	digest := sha256.Sum256([]byte(ref))
@@ -367,7 +367,19 @@ func TestChannelManifest(t *testing.T) {
 	f := must(os.CreateTemp(s.State, "pack-"))
 	defer f.Close()
 	u := Upload{Text: true, Refs: []string{ref}, Length: pack(f, []string{src})}
-	s.addSource(path, u, io.NewSectionReader(f, 0, u.Length))
+	var input bytes.Buffer
+	enc := json.NewEncoder(&input)
+	req := Request{Op: "sync", Paths: []string{ref, path}}
+	check(enc.Encode(req))
+	check(enc.Encode(u))
+	must(io.CopyN(&input, f, u.Length))
+	s.serve(&input, io.Discard)
+	// Repeating the sync must require no uploads or new publication.
+	check(enc.Encode(req))
+	s.serve(&input, io.Discard)
+	if s.Generation != 2 {
+		t.Fatal("republished unchanged inputs")
+	}
 	if run(nil, "nix-store", "--store", s.State+"/nix", "-q", "--references", path) != ref {
 		t.Fatal("missing channel reference")
 	}

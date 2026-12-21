@@ -196,15 +196,21 @@ func (s *Store) addSource(p string, u Upload, r io.Reader) *Object {
 	}
 	obj.Refs = refs
 	obj.Source = kind
+	return obj
+}
+
+func (s *Store) registerSources(paths []string) {
+	if len(paths) == 0 {
+		return
+	}
 	// Channel manifests are text inputs referencing a realised output.
 	// The validation store normally only sees sources and derivations, so
 	// register the catalog's reference closure in the same DB transaction.
-	registrations := map[string]*Object{p: obj}
-	for ref := range s.closure(refs) {
+	registrations := map[string]*Object{}
+	for ref := range s.closure(paths) {
 		registrations[ref] = s.Objects[ref]
 	}
 	register(s.State+"/nix", registration(registrations))
-	return obj
 }
 
 func checkFixed(f *os.File, obj *Object, o Output) {
