@@ -417,11 +417,16 @@ if [[ ${PASIV_TEST_NIX:-} == 1 ]]; then
     # This capacity sets garbage collection thresholds for the shared store.
     # It leaves the volume size unchanged and does not cap allocations.
     # Supply bytes or binary units (KiB, MiB, GiB, TiB), up to 1 TiB.
+    # Set the capacity before creating any clients. This creates the managed
+    # store if needed. --show-store-size requires an existing store.
+    test "$(pasiv nix --store-size 64GiB)" = "$((64 << 30))"
+    test "$(pasiv nix --show-store-size)" = "$((64 << 30))"
+
     pasiv nix "$vm" -d --store-size 128GiB --packages hello git
     test "$(pasiv nix --show-store-size)" = "$((128 << 30))"
 
     # Change the capacity while the client runs. Both standalone commands
-    # print the effective size in bytes and require an existing managed store.
+    # print the effective size in bytes.
     test "$(pasiv nix --store-size 256GiB)" = "$((256 << 30))"
     test "$(pasiv nix --show-store-size)" = "$((256 << 30))"
   else

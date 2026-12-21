@@ -20,7 +20,7 @@ struct StoreOptions {
 pub struct Nix {
     #[arg(requires = "source", required_unless_present_any = ["store_size", "show_store_size"])]
     vm: Option<String>,
-    /// Set the managed store GC capacity in bytes or binary units (e.g. 64GiB, max 1TiB)
+    /// Set GC capacity in bytes or binary units (e.g. 64GiB, max 1TiB), creating the managed store if needed
     #[arg(long, value_name = "SIZE", value_parser = store::parse_size, conflicts_with = "coordinator")]
     store_size: Option<u64>,
     /// Print the managed store GC capacity in bytes
@@ -271,7 +271,9 @@ impl Nix {
             signal_hook::flag::register(signal, &INTERRUPTED)?;
         }
         let Some(name) = self.vm.as_deref() else {
-            c.find(store::STORE)?;
+            if self.show_store_size {
+                c.find(store::STORE)?;
+            }
             let store = store::ensure_running(c, &self.store)?;
             println!("{}", store::size(api, &store, self.store_size)?);
             return Ok(());
