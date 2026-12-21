@@ -90,7 +90,9 @@ fn main() -> Result<()> {
         }
         Some("reload") => return network::reload_firewall(),
         Some("--help") => {
-            println!("pasivd [--ipv4-subnet CIDR] [--ipv6-subnet CIDR]");
+            println!(
+                "pasivd [--ipv4-subnet CIDR] [--ipv6-subnet CIDR] [--weirwall-address IP:PORT]"
+            );
             return Ok(());
         }
         _ => (),
@@ -401,6 +403,7 @@ impl Vm {
                 "checkpoint":self.saved(),"checkpoint_slot":self.checkpoint,
                 "checkpoint_boot":self.live.saved_mode,
                 "boot":self.live.active.filter(|_|self.live.running),
+                "weirwall_url":network::weirwall::url(POOL.get().and_then(|p| p.weirwall), self.lease),
                 "network":self.lease.map(|l| l.addresses(self.mac_bytes(0)))
             }
         })

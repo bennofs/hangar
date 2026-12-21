@@ -2,6 +2,7 @@
 //! The host firewall is installed before the uplink is brought up.
 use super::*;
 pub mod advertisements;
+pub mod weirwall;
 use std::fmt::Write as _;
 use std::process::Stdio;
 fn ip(args: &[&str]) -> Result<()> {
@@ -47,7 +48,7 @@ pub fn prepare(v: &Vm) -> Result<()> {
 
     ip(&["netns", "add", &h])?;
     fault_point!("network.namespace");
-    namespace_rules(&h)?;
+    apply(Some(&h), &namespace_rules(""))?;
     attach(v)
 }
 
@@ -63,6 +64,17 @@ pub fn attach(v: &Vm) -> Result<()> {
     // Link-local next hops work for both families (RFC 5549). The host
     // routes the same guest addresses regardless of which side owns them.
     ip(&["-6", "addr", "add", "fe80::1/64", "dev", &h, "nodad"])?;
+    let target = startup_pool()?.weirwall;
+    if let Some(target) = target {
+        apply(
+            Some(&h),
+            &namespace_rules(&weirwall::router_rules(target, lease)),
+        )?;
+        if target.ip().is_loopback() {
+            run(Command::new("sysctl")
+                .args(["-qw", &format!("net.ipv4.conf.{h}.route_localnet=1")]))?;
+        }
+    }
     policy(v)?;
     fault_point!("network.firewall");
     ip(&["link", "set", &h, "up"])?;
@@ -90,6 +102,7 @@ pub fn policy(v: &Vm) -> Result<()> {
             &lease.guest.to_string(),
             &lease.prefix(),
             v.machine.uplink,
+            startup_pool()?.weirwall,
         ),
     )
 }
@@ -108,18 +121,24 @@ fn incoming_rules(incoming: &str) -> String {
     format!(
         r#"
 add table inet pasiv
+add map inet pasiv vm_nat {{ type ifname : verdict; }}
 add map inet pasiv vm_input {{ type ifname : verdict; }}
 add map inet pasiv vm_out {{ type ifname : verdict; }}
 add map inet pasiv vm_in {{ type ifname : verdict; }}
+add chain inet pasiv pre {{ type nat hook prerouting priority dstnat; policy accept; }}
 add chain inet pasiv input {{ type filter hook input priority -100; policy accept; }}
 add chain inet pasiv post {{ type nat hook postrouting priority srcnat; policy accept; }}
 add chain inet pasiv forward {{ type filter hook forward priority -100; policy accept; }}
 add chain inet pasiv incoming
+flush chain inet pasiv pre
 flush chain inet pasiv input
 flush chain inet pasiv post
 flush chain inet pasiv forward
 flush chain inet pasiv incoming
 table inet pasiv {{
+ chain pre {{
+  iifname vmap @vm_nat
+ }}
  chain input {{
   iifname vmap @vm_input
  }}
@@ -141,12 +160,15 @@ table inet pasiv {{
 fn remove_rules(h: &str) -> String {
     format!(
         r#"add table inet pasiv
+add map inet pasiv vm_nat {{ type ifname : verdict; }}
 add map inet pasiv vm_input {{ type ifname : verdict; }}
 add map inet pasiv vm_out {{ type ifname : verdict; }}
 add map inet pasiv vm_in {{ type ifname : verdict; }}
+destroy element inet pasiv vm_nat {{ "{h}" }}
 destroy element inet pasiv vm_input {{ "{h}" }}
 destroy element inet pasiv vm_out {{ "{h}" }}
 destroy element inet pasiv vm_in {{ "{h}" }}
+destroy chain inet pasiv nat_{h}
 destroy chain inet pasiv in_{h}
 destroy chain inet pasiv out_{h}
 destroy chain inet pasiv fwd_in_{h}
@@ -156,7 +178,18 @@ destroy chain inet pasiv fwd_in_{h}
 
 // Host-originated packets never traverse the forward hook.
 // Return from out_* on VM-to-VM traffic so forward also checks fwd_in_*.
-fn host_rules(h: &str, guest: &str, prefix: &str, access: Access) -> String {
+fn host_rules(
+    h: &str,
+    guest: &str,
+    prefix: &str,
+    access: Access,
+    target: Option<std::net::SocketAddr>,
+) -> String {
+    let weirwall::Rules {
+        nat,
+        input,
+        forward,
+    } = weirwall::host_rules(h, guest, prefix, target);
     let peer_policy = if access == Access::Shared {
         "accept"
     } else {
@@ -167,6 +200,7 @@ fn host_rules(h: &str, guest: &str, prefix: &str, access: Access) -> String {
         r#"{remove}table inet pasiv {{
  chain in_{h} {{
   icmpv6 type {{ nd-neighbor-solicit, nd-neighbor-advert }} accept
+  {input}
   ip saddr {guest} ct direction reply ct state established accept
   ip6 saddr {prefix} ct direction reply ct state established accept
   drop
@@ -176,6 +210,7 @@ fn host_rules(h: &str, guest: &str, prefix: &str, access: Access) -> String {
   ip6 saddr != {prefix} drop
   oifname "pz*" return
   ct direction reply ct state established accept
+  {forward}
   ip daddr {{ 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/3 }} drop
   ip6 daddr != 2000::/3 drop
   accept
@@ -188,6 +223,7 @@ fn host_rules(h: &str, guest: &str, prefix: &str, access: Access) -> String {
   drop
  }}
 }}
+{nat}
 add element inet pasiv vm_input {{ "{h}" : jump in_{h} }}
 add element inet pasiv vm_out {{ "{h}" : jump out_{h} }}
 add element inet pasiv vm_in {{ "{h}" : jump fwd_in_{h} }}
@@ -255,15 +291,16 @@ fn advertise(v: &Vm, lease: Lease) -> Result<()> {
     start_unit(&mut cmd, "starting DHCP router")?;
     Ok(())
 }
-fn namespace_rules(ns: &str) -> Result<()> {
-    apply(
-        Some(ns),
-        r#"table inet pasiv {
- chain forward { type filter hook forward priority filter; policy drop;
+fn namespace_rules(extra: &str) -> String {
+    format!(
+        r#"destroy table inet pasiv
+table inet pasiv {{
+ chain forward {{ type filter hook forward priority filter; policy drop;
  iifname "tap0" oifname "uplink" accept
  iifname "uplink" oifname "tap0" accept
- }
-}"#,
+ }}
+ {extra}
+}}"#
     )
 }
 
@@ -419,7 +456,7 @@ pub fn configure_tap(v: &Vm, lease: Lease) -> Result<()> {
         "dev",
         "tap0",
     ])?;
-    let router6 = std::net::Ipv6Addr::from(u128::from(lease.subnet) + 1);
+    let router6 = lease.router6();
     local(&[
         "-6",
         "addr",
@@ -445,6 +482,7 @@ pub fn disconnect(v: &Vm) -> Result<()> {
     let ns = v.iface();
     unlink(v)?;
     apply(None, &remove_rules(&ns))?;
+    apply(Some(&ns), &namespace_rules(""))?;
     runtime::release_transient_units(&[format!("pasiv-dhcp-{}.service", v.id)])?;
     ip(&["-n", &ns, "link", "set", "tap0", "down"])?;
     ip(&["-n", &ns, "addr", "flush", "dev", "tap0"])?;
@@ -637,7 +675,7 @@ mod tests {
     }
     #[test]
     fn outbound_accepts_only_peer_replies() {
-        let rules = host_rules("pz1", "10.0.0.1", "fd00::/64", Access::Outbound);
+        let rules = host_rules("pz1", "10.0.0.1", "fd00::/64", Access::Outbound, None);
         assert!(rules.contains(
             r#"iifname "pz*" ct direction reply ct state established accept
   iifname "pz*" drop"#
@@ -652,6 +690,7 @@ mod tests {
             "10.192.0.2",
             "fd84:7061:7370::/64",
             Access::Shared,
+            None,
         );
         assert!(rules.contains("oifname \"pz*\" return"));
         assert!(!rules.contains("oifname \"pz*\" accept"));

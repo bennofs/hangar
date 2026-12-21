@@ -1,7 +1,7 @@
 //! Allocate a fixed IPv4 address and a routed SLAAC /64 per uplink.
 //! Keep the lease with the VM so daemon restarts never renumber live guests.
 use super::*;
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 
 #[derive(Debug, Clone, Copy)]
 pub struct Pool {
@@ -9,6 +9,7 @@ pub struct Pool {
     bits4: u8,
     v6: Ipv6Addr,
     bits6: u8,
+    pub weirwall: Option<SocketAddr>,
 }
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
 pub struct Lease {
@@ -18,6 +19,9 @@ pub struct Lease {
     pub subnet: Ipv6Addr,
 }
 impl Lease {
+    pub fn router6(self) -> Ipv6Addr {
+        Ipv6Addr::from(u128::from(self.subnet) + 1)
+    }
     pub fn addresses(self, [a, b, c, d, e, f]: [u8; 6]) -> [String; 4] {
         // Linux SLAAC uses the modified EUI-64 of the restored guest NIC.
         let iid = u64::from_be_bytes([a ^ 2, b, c, 0xff, 0xfe, d, e, f]);
@@ -33,24 +37,40 @@ impl Lease {
     }
 }
 impl Pool {
-    pub fn args(self) -> [String; 2] {
-        [
+    pub fn args(self) -> Vec<String> {
+        let mut args = vec![
             format!("--ipv4-subnet={}/{}", self.v4, self.bits4),
             format!("--ipv6-subnet={}/{}", self.v6, self.bits6),
-        ]
+        ];
+        if let Some(address) = self.weirwall {
+            args.push(format!("--weirwall-address={address}"));
+        }
+        args
     }
     pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Self> {
         let mut ipv4 = "10.192.0.0/10".to_owned();
         let mut ipv6 = "fd84:7061:7370::/44".to_owned();
+        let mut weirwall = None;
         let mut args = args.into_iter();
         while let Some(opt) = args.next() {
             let (flag, value) = match opt.split_once('=') {
                 Some((k, v)) => (k, v.to_owned()),
-                None => (opt.as_str(), args.next().context("expected subnet CIDR")?),
+                None => (opt.as_str(), args.next().context("expected option value")?),
             };
             match flag {
                 "--ipv4-subnet" => ipv4 = value,
                 "--ipv6-subnet" => ipv6 = value,
+                "--weirwall-address" => {
+                    let address: SocketAddr = value.parse().context("expected Weirwall IP:port")?;
+                    ensure!(
+                        !address.ip().is_unspecified()
+                            && !address.ip().is_multicast()
+                            && address.port() != 0
+                            && !matches!(address, SocketAddr::V6(v6) if v6.ip().is_loopback() || v6.scope_id() != 0 || v6.ip().to_ipv4_mapped().is_some()),
+                        "expected a concrete Weirwall endpoint"
+                    );
+                    weirwall = Some(address);
+                }
                 _ => bail!("unknown option {flag}"),
             }
         }
@@ -61,6 +81,7 @@ impl Pool {
             bits4: b.parse()?,
             v6: c.parse()?,
             bits6: d.parse()?,
+            weirwall,
         };
         ensure!(
             (1..=30).contains(&pool.bits4) && u32::from(pool.v4) << (pool.bits4) == 0,

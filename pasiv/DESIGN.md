@@ -178,6 +178,35 @@ A VM has two interfaces by default. Change the count while stopped without a che
 - Cold start uses current disks. Restore requires a stopped VM and uses writable clones of the checkpoint disks. Preserve the checkpoint until explicitly discarded or replaced. Host reboot recovery is outside the daemon’s scope.
 - Inside each VM network namespace, only a host uplink passes TAP traffic into the network stack for routing and DHCP/RA. Other TAPs redirect to peers or drop frames at ingress. Host isolation is enforced in a single `table inet pasiv` using `vmap` verdict maps (`vm_input`, `vm_out`, `vm_in`) dispatching to per-VM chains (`in_*`, `out_*`, `fwd_in_*`). VM-to-VM forwarding rules return from `out_*` so `fwd_in_*` also enforces the destination policy.
 
+### Optional Weirwall forwarding
+
+Set `services.pasiv.weirwallAddress = "127.0.0.1:8080";` on NixOS or pass
+`--weirwall-address 127.0.0.1:8080` to `pasivd`. Use a numeric host socket
+address. The default is disabled. For a routed IPv6 service such as a
+NetBird peer, use a bracketed address like `[fd95::12]:8080`. Use IPv4 for
+host loopback. The target must safely accept requests from all outbound
+and shared VMs and authenticate callers as appropriate.
+
+With a lease, `status.weirwall_url` advertises the gateway of the target
+family, for example `http://10.192.0.1:1055` or `http://[fd84:7061:7370::1]:1055`.
+Without a lease or configuration it is null. The IPv6 address is the first
+host address of the VM's /64. The router namespace DNATs only TCP 1055
+arriving on tap0 for this gateway. Its forward filter blocks direct access
+to the translated endpoint. The host checks the lease source and exact
+destination and port. Routed traffic uses normal host masquerading, including
+IPv6 ULA targets. A local service sees the guest source address.
+
+For IPv4 loopback the router translates to `169.254.105.5:1055` and the
+host's per-interface `vm_nat` entry translates that hop to the service.
+Only the host veth enables `route_localnet`. The NixOS module admits these
+DNAT connections through its input firewall. Other host firewalls must
+permit the corresponding traffic. Detach removes the veth and forwarding
+rules. Reloading incoming rules preserves each VM's policy.
+
+Supervisors survive broker restarts and retain their startup configuration.
+Before changing this option, stop affected VMs and let their supervisors
+exit, then restart the daemon and start the VMs again.
+
 ## Volumes
 
 A volume belongs to a VM ID and has a name of 1–128 ASCII letters, digits,
