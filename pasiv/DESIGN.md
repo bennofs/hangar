@@ -113,7 +113,9 @@ cannot guarantee that a workload survives sustained memory pressure.
 
 **Guest modules** — The guest checks the root filesystem signature after
 restore and tries the other supported filesystems if necessary. The tools
-initrd can mount a freshly formatted disk without specifying its type.
+initrd leaves the disk unmounted. Tools can mount a freshly formatted disk
+without specifying its type and build disk contents with the static Nix CLI.
+The standard guest preloads EROFS, device mapper, loop and StoreFS.
 
 The guest build packages a compressed subset of the kernel modules with their
 dependencies and aliases. To add a driver, include its name in the module list
@@ -137,7 +139,7 @@ The image init should suppress its default workload when `PASIV_EXEC=1`.
 Start `/run/pasiv-agent` without arguments and with null stdin. It listens
 on vsock 1024 for infrastructure requests. After identity and network setup,
 the agent creates `/run/pasiv-start`. Publish `ok` or an error message in
-`/run/pasiv-ready` within 30 seconds. A full restore resumes PID 1 and
+`/run/pasiv-ready` within 90 seconds. A full restore resumes PID 1 and
 checks the existing readiness marker after refreshing identity and networking.
 Publish a decimal exit code in `/run/pasiv-exit` to end the VM. For graceful
 shutdown the agent runs an executable `/run/pasiv-poweroff` if present or
@@ -151,32 +153,6 @@ an acknowledgement or final frame. The tools initrd still uses broker
 `exec` and `attach`.
 
 **No fixed allocations**: By default guests see the full host RAM, disk and CPU capacity. Pasiv enforces no quotas for now. Keep it easy to add resource limits via systemd slices later.
-
-### Shared Nix store guests
-
-The extended tools initrd supplies an EROFS bootstrap closure for
-`/bin/pasiv-nix-boot`. Enrollment initializes a blank ext4 disk. Subsequent
-commands in the same boot install the image init and realize workloads
-through the client daemon. NixOS updates reuse the enrollment and atomically
-replace the system GC root after a successful build.
-
-Automatically provisioned coordinators and clients use outbound uplinks
-on eth0. Each client has an untagged eth1 link to a dedicated VLAN on
-the coordinator's eth1 trunk. Reserve 10.78.0.0/24 for these links and
-10.77.0.0/24 for WireGuard. The coordinator binds enrollment to
-10.78.0.1:9601 on loopback before any clients exist. For VLANs 1 through
-253, `coordinator-link VID` routes 10.78.0.(VID + 1)/32 through eth1.VID.
-`enroll-link VID VM_ID` assigns that address to the client and routes
-10.78.0.1/32 through eth1 for enrollment and WireGuard. Unreachable
-routes prevent fallback to eth0. Both sides restore the links from disk.
-`coordinator-unlink VID` removes the VLAN and its saved configuration.
-Explicit external coordinators still use `enroll HOST:PORT VM_ID`.
-
-On an enrolled disk the guest restores WireGuard and StoreFS after PMEM
-attachment and uplink setup, before releasing image init. The NixOS daemon
-keeps a writable mount namespace so stage 2 can remount its own store
-read-only. Graceful shutdown reports the final roots before terminating
-the daemon. Forced VM termination cannot provide this report.
 
 ## Networking and lifecycle
 

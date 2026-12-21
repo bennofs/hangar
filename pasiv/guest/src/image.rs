@@ -11,7 +11,7 @@ fn marker(path: &Path) -> Result<Option<String>> {
 }
 
 pub fn ready(run: &Path) -> Result<()> {
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + IMAGE_READY_TIMEOUT;
     fs::write(run.join("pasiv-start"), b"")?;
     let ready = run.join("pasiv-ready");
     loop {

@@ -249,10 +249,11 @@ pub fn stream(v: &Vm, msg: &Guest) -> Result<UnixStream> {
 pub fn guest(v: &Vm, msg: Guest) -> Result<String> {
     let stream = stream(v, &msg)?;
     if matches!(msg, Guest::Uplink(_)) {
-        // DHCP and the initial StoreFS publication can both block.
+        // DHCP can block during uplink setup.
         stream.set_read_timeout(Some(Duration::from_secs(90)))?;
     } else if matches!(msg, Guest::Ready) {
-        stream.set_read_timeout(Some(Duration::from_secs(35)))?;
+        // Give the agent time to report its own readiness timeout.
+        stream.set_read_timeout(Some(IMAGE_READY_TIMEOUT + Duration::from_secs(5)))?;
     }
     let mut r = BufReader::new(stream);
     let mut out = vec![];

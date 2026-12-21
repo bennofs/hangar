@@ -88,7 +88,7 @@ in pkgs.runCommand "pasiv-guest" {
   set -o pipefail
   # Load the block driver separately with automatic probing disabled.
   echo af_packet virtio_pci virtio_mmio virtio_net virtio_balloon \
-      virtio_mem cbc virtio_pmem nd_pmem virtio_rng vmw_vsock_virtio_transport xfs crc32c btrfs overlay tun veth \
+      virtio_mem cbc virtio_pmem nd_pmem virtio_rng vmw_vsock_virtio_transport xfs crc32c btrfs overlay erofs dm-mod loop tun veth \
       bridge 8021q wireguard nf_tables ${pkgs.lib.optionalString (!arm) "vmgenid"} > boot-modules
   if ! grep -Fxq kernel/fs/ext4/ext4.ko ${kernel.modules}/"$modules/modules.builtin"; then
     echo ext4 >> boot-modules
@@ -102,9 +102,7 @@ in pkgs.runCommand "pasiv-guest" {
   # StoreFS separately since the stock module tree has no entry for it.
   cp ${storefs} "$modules/storefs.ko.xz"
   echo storefs >> boot-modules
-  if test -f "$modules/erofs.ko.xz"; then
-    cp --remove-destination ${erofs} "$modules/erofs.ko.xz"
-  fi
+  cp --remove-destination ${erofs} "$modules/erofs.ko.xz"
   cp ${kernel.modules}/"$modules"/modules.{builtin,builtin.modinfo,order} "$modules/"
   depmod -b "$PWD" "$release"
   rm "$modules"/modules.{builtin.modinfo,order}

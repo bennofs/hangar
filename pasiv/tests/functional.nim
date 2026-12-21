@@ -43,14 +43,8 @@ example "Boot a blank disk into the tools initrd and run a command":
 
   exec(resourceId.str, """
     set -e
-    test -x /bin/pasiv-nix-boot
-    if test -f /etc/pasiv-nix-bootstrap.erofs; then
-      printf test-token | pasiv-nix-boot coordinator-init https://weir.example
-      test "$(stat -c %a /var/lib/pasiv-nix/token)" = 600
-      test -s /var/lib/pasiv-nix/wg.key
-      if pasiv-nix-boot coordinator-init https://weir.example </dev/null; then exit 1; fi
-      test "$(cat /var/lib/pasiv-nix/token)" = test-token
-    fi
+    test -x /bin/nix
+    if mountpoint -q /mnt; then exit 1; fi
   """)
   api("stop", %*{"vm": resourceId})
   api("delete", %*{"kind": "vm", "id": resourceId})
@@ -220,7 +214,7 @@ example "Reuse the pre-disk checkpoint and keep late module loading available":
       test ! -d /sys/class/net/eth2
       test "$(cat /sys/bus/virtio/drivers_autoprobe)" = 1
       test -e /sys/module/lifecycle/parameters/fork_seed
-      for driver in ext4 virtio_blk virtio_net virtio_balloon virtio_mem xfs btrfs overlay wireguard; do
+      for driver in ext4 virtio_blk virtio_net virtio_balloon virtio_mem xfs btrfs overlay wireguard storefs erofs dm_mod loop; do
         test -d /sys/module/$driver
       done
       # No distribution modprobe or udev. The kernel requests rtnl-link-dummy.
