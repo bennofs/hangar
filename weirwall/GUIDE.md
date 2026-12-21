@@ -86,17 +86,30 @@ startup to support static upstreams. Each subject stores a
 digest of its issuer and client ID. Weirwall refuses to open grants from another
 registration, including subjects whose credentials have been disabled.
 
-Run `target/debug/weirwall serve weirwall.json`. Set `listen` to one socket
-address or a nonempty array. To serve both IPv4 localhost and a NetBird IPv6
-address, replace the example IPv6 address below with the one assigned to
-this host and keep the brackets.
+Run `target/debug/weirwall serve weirwall.json` with a single socket address
+in `listen` for standalone use.
 
-```json
-"listen": ["127.0.0.1:8080", "[fd00::1234]:8080"]
+For systemd socket activation, omit `listen` and put each TCP address in a
+`ListenStream=` line in `weirwall.socket`. To serve both IPv4 localhost and
+a NetBird IPv6 address, replace the example IPv6 address with this host's
+address and keep the brackets.
+
+```ini
+[Socket]
+ListenStream=127.0.0.1:8080
+ListenStream=[fd00::1234]:8080
+Accept=no
+
+[Install]
+WantedBy=sockets.target
 ```
 
-All listeners serve HTTP and share the same sessions, credentials, weirs and
-`public_url`. If any address cannot be bound, startup fails.
+Set `ExecStart=/usr/local/bin/weirwall serve /etc/weirwall.json` in the
+`[Service]` section of `weirwall.service`, adjusting the paths as needed.
+Run `systemctl daemon-reload` and `systemctl enable --now weirwall.socket`.
+The first connection starts the service. All sockets serve HTTP and share
+sessions, credentials, weirs and `public_url`. Startup fails if both
+`listen` and inherited sockets are supplied, or if neither is available.
 
 For HTTP-only use, choose a reachable origin, such as
 `http://weirwall.lan:8080`, for `public_url`, `WEIRWALL_URL` and the bridge.

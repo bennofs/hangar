@@ -18,27 +18,31 @@ async fn start(listener: TcpListener, routes: Router) -> String {
 
 #[test]
 fn listen_config() -> Result<()> {
-    let parse = |listen: Value| {
-        serde_json::from_value::<Config>(json!({
-            "listen": listen, "database": "db", "key_file": "key", "max_instances": 1
-        }))
-    };
+    let mut config = json!({"database": "db", "key_file": "key", "max_instances": 1});
+    assert_eq!(
+        serde_json::from_value::<Config>(config.clone())?.listen,
+        None
+    );
     let local: SocketAddr = "127.0.0.1:8080".parse()?;
-    let peer: SocketAddr = "[fd00::1234]:8080".parse()?;
-    assert_eq!(parse(json!(local))?.listen, [local]);
-    assert_eq!(parse(json!([local, peer]))?.listen, [local, peer]);
-    assert!(parse(json!([])).is_err());
-    assert!(parse(json!([local, "bad"])).is_err());
+    config["listen"] = json!(local);
+    assert_eq!(
+        serde_json::from_value::<Config>(config.clone())?.listen,
+        Some(local)
+    );
+    config["listen"] = json!([local]);
+    assert!(serde_json::from_value::<Config>(config).is_err());
     Ok(())
 }
 
 #[tokio::test]
-async fn listen_binding_requires_every_address() -> Result<()> {
-    let occupied = TcpListener::bind("127.0.0.1:0").await?;
-    let address = occupied.local_addr()?;
-    let error = bind_listeners(&["127.0.0.1:0".parse()?, address])
-        .await
-        .unwrap_err();
+async fn listen_requires_one_source() -> Result<()> {
+    let local = "127.0.0.1:0".parse()?;
+    assert!(listeners(None, vec![]).await.is_err());
+    let activated = std::net::TcpListener::bind(local)?;
+    assert!(listeners(Some(local), vec![activated]).await.is_err());
+    let bound = listeners(Some(local), vec![]).await?;
+    let address = bound[0].local_addr()?;
+    let error = listeners(Some(address), vec![]).await.unwrap_err();
     assert!(error.to_string().contains(&address.to_string()));
     Ok(())
 }
@@ -48,8 +52,12 @@ async fn listeners_share_sessions() -> Result<()> {
     let (mut config, _provider, _dir) = fixture().await?;
     config.weirs.clear();
     config.oidc.as_mut().unwrap().weirs = [connect::NAME.to_owned()].into();
-    config.listen = vec!["127.0.0.1:0".parse()?, "[::1]:0".parse()?];
-    let listeners = bind_listeners(&config.listen).await?;
+    config.listen = None;
+    let activated = vec![
+        std::net::TcpListener::bind("127.0.0.1:0")?,
+        std::net::TcpListener::bind("[::1]:0")?,
+    ];
+    let listeners = listeners(config.listen, activated).await?;
     let ipv4 = listeners[0].local_addr()?;
     let ipv6 = listeners[1].local_addr()?;
     let app = Server::open(config).await?;

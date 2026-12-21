@@ -70,29 +70,10 @@ fn static_weirs<'de, D: serde::Deserializer<'de>>(
     })
 }
 
-fn listen_addresses<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Vec<SocketAddr>, D::Error> {
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum Listen {
-        One(SocketAddr),
-        Many(Vec<SocketAddr>),
-    }
-    match Listen::deserialize(deserializer)? {
-        Listen::One(address) => Ok(vec![address]),
-        Listen::Many(addresses) if addresses.is_empty() => {
-            Err(serde::de::Error::custom("listen must not be empty"))
-        }
-        Listen::Many(addresses) => Ok(addresses),
-    }
-}
-
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Config {
-    #[serde(deserialize_with = "listen_addresses")]
-    listen: Vec<SocketAddr>,
+    listen: Option<SocketAddr>,
     #[serde(default)]
     public_url: String,
     oidc: Option<oauth::Config>,
@@ -754,15 +735,51 @@ fn client() -> Result<reqwest::Client> {
         .build()?)
 }
 
-async fn bind_listeners(addresses: &[SocketAddr]) -> Result<Vec<TcpListener>> {
-    let mut listeners = Vec::with_capacity(addresses.len());
-    for address in addresses {
+fn activated_listeners() -> Result<Vec<std::net::TcpListener>> {
+    // Read and clear activation variables before Tokio starts worker threads.
+    if env::var("LISTEN_PID").ok().and_then(|pid| pid.parse().ok()) != Some(std::process::id()) {
+        return Ok(Vec::new());
+    }
+    let mut fds = listenfd::ListenFd::from_env();
+    (0..fds.len())
+        .map(|index| {
+            fds.take_tcp_listener(index)
+                .with_context(|| format!("invalid systemd TCP socket {index}"))?
+                .context("missing systemd socket")
+        })
+        .collect()
+}
+
+async fn listeners(
+    address: Option<SocketAddr>,
+    activated: Vec<std::net::TcpListener>,
+) -> Result<Vec<TcpListener>> {
+    if let Some(address) = address {
+        ensure!(
+            activated.is_empty(),
+            "omit listen when using systemd socket activation"
+        );
         let listener = TcpListener::bind(address)
             .await
             .with_context(|| format!("binding {address}"))?;
-        listeners.push(listener);
+        return Ok(vec![listener]);
     }
-    Ok(listeners)
+    ensure!(
+        !activated.is_empty(),
+        "set listen or use systemd socket activation"
+    );
+    activated
+        .into_iter()
+        .enumerate()
+        .map(|(index, listener)| {
+            ensure!(
+                socket2::SockRef::from(&listener).is_listener()?,
+                "systemd socket {index} is not listening"
+            );
+            listener.set_nonblocking(true)?;
+            Ok(TcpListener::from_std(listener)?)
+        })
+        .collect()
 }
 
 async fn serve_listeners(listeners: Vec<TcpListener>, routes: Router) -> Result<()> {
@@ -777,13 +794,15 @@ async fn serve_listeners(listeners: Vec<TcpListener>, routes: Router) -> Result<
     Ok(())
 }
 
-async fn serve(path: &str) -> Result<()> {
+#[tokio::main]
+async fn serve(path: &str, activated: Vec<std::net::TcpListener>) -> Result<()> {
     let config: Config = serde_json::from_slice(&fs::read(path)?)?;
-    let listeners = bind_listeners(&config.listen).await?;
+    let listeners = listeners(config.listen, activated).await?;
     let app = Server::open(config).await?;
     serve_listeners(listeners, router(app)).await
 }
 
+#[tokio::main]
 async fn bridge(url: &str, path: &str) -> Result<()> {
     oauth::validate_url(url)?;
     let token = env::var("WEIRWALL_TOKEN")?;
@@ -836,15 +855,10 @@ fn main() -> Result<()> {
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--compile-weir")) {
         compiler::worker();
     }
-    run()
-}
-
-#[tokio::main]
-async fn run() -> Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
     match args.as_slice() {
-        [cmd, path] if cmd == "serve" => serve(path).await,
-        [cmd, url, path] if cmd == "bridge" => bridge(url, path).await,
+        [cmd, path] if cmd == "serve" => serve(path, activated_listeners()?),
+        [cmd, url, path] if cmd == "bridge" => bridge(url, path),
         _ => anyhow::bail!("usage: weirwall serve CONFIG | weirwall bridge URL SOCKET"),
     }
 }

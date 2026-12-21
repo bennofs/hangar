@@ -29,6 +29,8 @@ tokio = {version="1",features=["full"]}
 wasmparser = "0.236"
 wasmtime = {version="=36.0.24",default-features=false,features=["cranelift","runtime","component-model"]}
 libc = "0.2"
+listenfd = "1"
+socket2 = {version="0.6",features=["all"]}
 zstd = "0.13"
 seccompiler = "0.5"
 
