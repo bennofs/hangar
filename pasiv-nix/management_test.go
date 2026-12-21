@@ -124,6 +124,34 @@ func TestDynamicMembers(t *testing.T) {
 	}
 }
 
+func TestStoreSize(t *testing.T) {
+	s := fixture(t)
+	s.EnrollmentAddress = ":9601"
+	command := func(args ...string) string {
+		t.Helper()
+		out := must(os.CreateTemp(t.TempDir(), "stdout"))
+		defer out.Close()
+		defer func(stdout *os.File) { os.Stdout = stdout }(os.Stdout)
+		os.Stdout = out
+		s.Coordinator(append([]string{"store-size"}, args...))
+		return string(must(os.ReadFile(out.Name())))
+	}
+	physical := fmt.Sprint(s.capacity)
+	if command() != physical+"\n" || command("1") != "1\n" || command() != "1\n" {
+		t.Fatal("wrong default or persisted size")
+	}
+	for _, arg := range []string{"0", "-1", "1K", "1.5", fmt.Sprint(s.capacity + 1), "18446744073709551616"} {
+		rejected(t, func() { command(arg) })
+	}
+	rejected(t, func() { command("2", "3") })
+	if command() != "1\n" || s.reserve(block) != 2*block || must(s.f.Stat()).Size() != s.capacity {
+		t.Fatal("invalid update changed size or logical capacity affected allocation")
+	}
+	if command(physical) != physical+"\n" {
+		t.Fatal("cannot restore physical capacity")
+	}
+}
+
 func TestAutoGCAndReboot(t *testing.T) {
 	s := fixture(t)
 	check(os.Mkdir(s.State+"/reports", 0700))
@@ -149,9 +177,15 @@ func TestAutoGCAndReboot(t *testing.T) {
 	if keep := s.lru(s.reportedRoots(), 192*block); len(keep) != 3 || slices.Contains(keep, a) {
 		t.Fatal(keep)
 	}
-	s.capacity = 320 * block
 	s.GCHigh = 80
 	s.GCLow = 70
+	s.autoCollect()
+	if s.Round != 0 {
+		t.Fatal("unexpected collection at physical capacity")
+	}
+	admin := s.Config
+	admin.Clients = nil
+	admin.Coordinator([]string{"store-size", fmt.Sprint(320 * block)})
 	// A failed state lookup may never stand in for a stopped VM.
 	s.autoCollect()
 	if s.Objects[a] != nil || len(s.Objects) != 3 || len(s.pool().Free) != 0 {

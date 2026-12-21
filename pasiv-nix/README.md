@@ -386,6 +386,13 @@ live roots can prevent reaching the target. Leave room for a merged
 catalog. `pasiv-nix-coordinator gc [keep-path ...]` performs a manual cut,
 keeping the given paths in addition to the reported roots.
 
+`pasiv-nix-coordinator store-size` prints the capacity used for both GC
+thresholds in decimal bytes. It defaults to the physical arena size.
+`pasiv-nix-coordinator store-size BYTES` accepts a positive decimal byte
+count up to that size, saves it atomically in `State` and prints the new
+value. The next maintenance cycle picks it up without a restart. This
+setting neither resizes the volume nor limits allocations.
+
 Clients report Nix's live paths and kernel pins every 30 seconds. After
 quiescing Nix users, run `pasiv-nix-client shutdown` while the daemon and
 tunnel are still up. It finishes pending publications, freezes rotation,

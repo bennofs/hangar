@@ -147,6 +147,15 @@ func (s *Store) lru(roots []string, budget int64) []string {
 	return keep
 }
 
+func (s *Store) gcCapacity() int64 {
+	var size int64
+	if !load(s.State+"/store-size", &size) {
+		return s.capacity
+	}
+	require(size > 0 && size <= s.capacity, "invalid stored GC capacity")
+	return size
+}
+
 func (s *Store) autoCollect() {
 	defer lock(s.State + "/gc.lock")()
 	s.refresh()
@@ -165,12 +174,13 @@ func (s *Store) autoCollect() {
 	var end int64
 	require(load(s.State+"/tail", &end), "missing allocation journal")
 	high, low := s.thresholds()
+	capacity := s.gcCapacity()
 	used := end - bytesIn(pool.Free)
-	if used*100 < s.capacity*high {
+	if used*100 < capacity*high {
 		return
 	}
 	meta := bytesIn(s.Merged.metadata())
-	budget := s.capacity*low/100 - 2*block - meta - bytesIn(pool.Retired)
+	budget := capacity*low/100 - 2*block - meta - bytesIn(pool.Retired)
 	keep := s.lru(s.reportedRoots(), budget)
 	if len(keep) == len(s.Objects) {
 		trees := Trees{}

@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"slices"
+	"strconv"
 )
 
 func (c Config) authorizedKeys() []string {
@@ -37,6 +38,18 @@ func (c Config) Coordinator(args []string) {
 	}
 	s := openStore(c)
 	defer s.f.Close()
+	if len(args) > 0 && args[0] == "store-size" {
+		require(len(args) <= 2, "usage: pasiv-nix-coordinator store-size [BYTES]")
+		if len(args) == 2 {
+			size := int64(must(strconv.ParseUint(args[1], 10, 63)))
+			require(size > 0 && size <= s.capacity, "store size must be positive and within arena capacity")
+			save(s.State+"/store-size", size)
+			fmt.Println(size)
+		} else {
+			fmt.Println(s.gcCapacity())
+		}
+		return
+	}
 	if c.dynamic() && len(args) > 0 {
 		switch args[0] {
 		case "list":
@@ -56,7 +69,7 @@ func (c Config) Coordinator(args []string) {
 		s.collect(args[1:])
 		return
 	}
-	require(len(args) == 1 && args[0] == "serve", "usage: pasiv-nix-coordinator serve|gc [keep-path ...]|list|add VM_ID PUBLIC_KEY|delete VM_ID")
+	require(len(args) == 1 && args[0] == "serve", "usage: pasiv-nix-coordinator serve|gc [keep-path ...]|store-size [BYTES]|list|add VM_ID PUBLIC_KEY|delete VM_ID")
 	if c.dynamic() {
 		s.restorePeers()
 		l := must(net.Listen("tcp", c.EnrollmentAddress))
