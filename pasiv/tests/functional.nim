@@ -239,6 +239,45 @@ example "Reuse the pre-disk checkpoint and keep late module loading available":
     doAssert exec(id, "cat /proc/sys/kernel/random/boot_id") != boot
     destroy(id)
 
+example "Run image PID 1 with a separate infrastructure agent":
+  for backend in ["firecracker", "cloud-hypervisor"]:
+    let id = createVm(%*{"backend":backend, "mode":"linux", "tty":true,
+                         "init_args":["one argument", "two"]})
+    prepare(id, """
+cat >/mnt/.pasiv-init <<'INIT'
+#!/bin/sh
+export PATH=/bin
+trap 'poweroff -f' USR2
+/run/pasiv-agent </dev/null &
+while ! test -e /run/pasiv-start; do sleep 0.01; done
+if test "$$:$#:$1:$2:$PASIV_TTY" != "1:2:one argument:two:1"; then
+  echo "incorrect init arguments" >/run/pasiv-ready
+else
+  echo ok >/run/pasiv-ready
+fi
+if test "$PASIV_EXEC" = 0; then echo 17 >/run/pasiv-exit; fi
+while :; do sleep 0.1; done
+INIT
+chmod +x /mnt/.pasiv-init
+echo invalid >/mnt/.pasiv.json
+""")
+    api("start", %*{"vm":id,"exec":true})
+    expectError("exec", %*{"vm":id,"args":["true"],"main":false})
+    for port in [1024, 1026]:
+      expectError("vsock", %*{"vm":id,"port":port})
+    api("sync", %*{"vm":id})
+    if existsEnv("PASIV_SNAPSHOTS"):
+      api("checkpoint", %*{"vm":id})
+      api("stop", %*{"vm":id})
+      api("restore", %*{"vm":id})
+      api("sync", %*{"vm":id})
+      api("discard", %*{"vm":id})
+    api("stop", %*{"vm":id})
+    api("start", %*{"vm":id})
+    eventually state(id) == "stopped"
+    doAssert status(id)["exit"][0] == %17
+    deleteVm(id)
+
 example "Prepare a disk and boot its default command":
   let id = createVm()
   # prepare installs BusyBox and runs this script against the mounted disk.

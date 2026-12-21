@@ -123,6 +123,7 @@ enum BootMode {
     Exec,
     #[default]
     Container,
+    Linux,
     Systemd,
     Uefi,
     Windows,
@@ -191,6 +192,7 @@ struct Machine {
     interfaces: u8,
     volumes: BTreeMap<String, Volume>,
     disk: VolumeRef,
+    init_args: Vec<String>,
     pmems: u8,
     pmem_links: BTreeMap<String, VolumeRef>,
 }
@@ -248,6 +250,7 @@ impl Default for Machine {
                 volume: "root".into(),
                 vm: None,
             },
+            init_args: Vec::new(),
             pmems: 0,
             pmem_links: BTreeMap::new(),
         }
@@ -332,6 +335,10 @@ struct Vm {
 impl Vm {
     fn mode(&self) -> BootMode {
         self.live.active.unwrap_or(self.machine.mode)
+    }
+    fn linux_init(&self) -> bool {
+        self.machine.mode == BootMode::Linux
+            && matches!(self.mode(), BootMode::Linux | BootMode::Exec)
     }
     fn saved(&self) -> Checkpoint {
         match (self.checkpoint, self.live.saved_mode) {

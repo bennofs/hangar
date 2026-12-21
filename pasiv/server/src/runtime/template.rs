@@ -188,12 +188,22 @@ pub(super) fn resume(v: &Vm) -> Result<()> {
         }
     };
     send(
-        &mut stream,
+        stream.get_mut(),
         &BootIdentity {
             seed: random(32)?,
             realtime: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?,
             systemd: v.mode() == BootMode::Systemd,
+            init: v.linux_init().then(|| ImageInit {
+                args: v.machine.init_args.clone(),
+                exec: v.mode() == BootMode::Exec,
+                tty: v.machine.tty,
+            }),
         },
     )?;
-    recv::<()>(&mut BufReader::new(stream)).context("initializing clone identity")
+    if let Some(error) =
+        recv::<Option<String>>(&mut stream).context("initializing clone identity")?
+    {
+        bail!("{error}");
+    }
+    Ok(())
 }

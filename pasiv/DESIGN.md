@@ -29,7 +29,7 @@ Each VM has a globally unique ID and an independent supervisor. API requests
 address it within its namespace. Reciprocal network links and volume imports use global IDs. Neither grants control of the remote VM.
 
 **VMs** have one virtio block disk, optional virtio-pmem slots and host-matched vCPUs. The backend is Firecracker or Cloud Hypervisor.
-Persistent modes are container, systemd, UEFI and Windows. A temporary start can boot the VM into the tools initrd or the installed filesystem with the image command suppressed. Use exec for custom commands. Main exec workloads survive disconnection and support attach.
+Persistent modes are linux, container, systemd, UEFI and Windows. A temporary start can boot the VM into the tools initrd or the installed filesystem with the image command suppressed. Use exec for custom commands. Main exec workloads survive disconnection and support attach.
 Each VM selects none, disk or full checkpoint capture. Restore resumes full checkpoints and cold boots disk checkpoints from saved storage.
 
 The VM spec boolean `exportable` defaults to true. Copies inherit it and
@@ -61,12 +61,12 @@ inner VM because the backends may not preserve nested CPU state.
 
 **Metadata and watches** — A metadata object belongs to one extension. Its owner is either `"global"` or `{"vm":"<id>"}` in the same namespace. Named objects are unique by extension and name within a namespace. VMs and metadata objects have independent generations. Lifecycle events publish the affected VM. Restore increments the generation if it changes the volume spec. Status and host capacity are read-only.
 
-**Shared Linux boot** — Container, exec, systemd and tools boots start from
+**Shared Linux boot** — Linux, container, exec, systemd and tools boots start from
 a host-local, read-only memory checkpoint. The first boot builds it in the
 usual VMM sandbox with a blank disk and no uplink. The guest preloads common
 drivers, including filesystems and networking, and waits on vsock before
 loading virtio-blk. The broker supplies fresh randomness, wall time and the
-systemd choice on each restore. Only then does Linux discover the current
+init settings on each template restore. Only then does Linux discover the current
 disk. UEFI, Windows and explicit full checkpoint restores bypass this path.
 
 Each backend has one slot under `/var/lib/pasiv/templates` per nested KVM
@@ -122,6 +122,31 @@ even in an image without kmod. In the tools initrd, use `modprobe dummy`.
 
 **Guest agent and metrics**: Pasiv has a guest agent to support exec functionality (also with tty) inside initrd, container and systemd guests.
 
+### Image-provided Linux init
+
+With `"mode":"linux"`, install an executable `/.pasiv-init` on the root disk.
+After mounting the disk, the initrd exposes the static infrastructure agent
+at `/run/pasiv-agent` and executes the image init as PID 1 with the strings
+in `spec.init_args` (default `[]`). `PASIV_TTY` reflects `spec.tty` and
+`PASIV_EXEC` reflects the one-boot `start.exec` flag. Both use `1` or `0`.
+The image init should suppress its default workload when `PASIV_EXEC=1`.
+
+Start `/run/pasiv-agent` without arguments and with null stdin. It listens
+on vsock 1024 for infrastructure requests. After identity and network setup,
+the agent creates `/run/pasiv-start`. Publish `ok` or an error message in
+`/run/pasiv-ready` within 30 seconds. A full restore resumes PID 1 and
+checks the existing readiness marker after refreshing identity and networking.
+Publish a decimal exit code in `/run/pasiv-exit` to end the VM. For graceful
+shutdown the agent runs an executable `/run/pasiv-poweroff` if present or
+sends SIGUSR2 to PID 1.
+
+The image owns the workload protocol on vsock 1025. Send the usual version
+and namespace with `{"op":"vsock","vm":"…","port":1025}`. Only this port
+is available on running Linux image boots. Connection failures return a
+broker error. Success switches immediately to a raw duplex stream without
+an acknowledgement or final frame. The tools initrd still uses broker
+`exec` and `attach`.
+
 **No fixed allocations**: By default guests see the full host RAM, disk and CPU capacity. Pasiv enforces no quotas for now. Keep it easy to add resource limits via systemd slices later.
 
 ## Networking and lifecycle
@@ -140,7 +165,7 @@ A VM has ten interfaces by default. Change the count while stopped without a che
 - The guest agent runs BusyBox udhcpc on connected eth0 and lets Linux process router advertisements. It refreshes networking on restore and when the endpoint changes. Wire links before launching container commands, and start upstream services first when boot depends on them. For a host uplink, wait up to eight seconds for DHCP and a usable SLAAC address. For a peer link, wait up to five seconds for DHCP and continue discovery in the background. Firmware guests manage their own networking.
 - Use CBOR sequences on Pasiv streams. With `watch` enabled on `get` or `get_by_name`, send initial state first, then deliver changes without a gap. Status changes preserve the VM generation.
 - Record main workload exit codes and timestamps.
-- Persistent VM modes are `container`, `systemd`, `uefi` and `windows`. Temporary `start` flags (`initrd`, `exec`) override only the VM for one boot: `initrd` boots the fixed tools initrd to prepare the root filesystem, and `exec` boots the installed filesystem with the `/.pasiv.json` default command suppressed. Container mode boots the guest initrd and launches the default command configured in `/.pasiv.json`.
+- Persistent VM modes are `linux`, `container`, `systemd`, `uefi` and `windows`. Temporary `start` flags (`initrd`, `exec`) override only the VM for one boot: `initrd` boots the fixed tools initrd to prepare the root filesystem, and `exec` boots the installed filesystem with the default command suppressed. Container mode boots the guest initrd and launches the default command configured in `/.pasiv.json`.
 - Windows requires Cloud Hypervisor on x86-64.
 - Cold start uses current disks. Restore requires a stopped VM and uses writable clones of the checkpoint disks. Preserve the checkpoint until explicitly discarded or replaced. Host reboot recovery is outside the daemon’s scope.
 - Inside each VM network namespace, `tap0` input is intentionally open so guests can reach namespace services (such as DHCP/RA), while bridge input from `br*` is dropped. Host isolation is enforced in a single `table inet pasiv` using `vmap` verdict maps (`vm_input`, `vm_out`, `vm_in`) dispatching to per-VM chains (`in_*`, `out_*`, `fwd_in_*`). VM-to-VM forwarding rules return from `out_*` so `fwd_in_*` also enforces the destination policy.
@@ -277,7 +302,7 @@ snapshots created before the device was added because they lack its state.
 ## CBOR v1 API
 
 - **Envelope**: Unix socket `/run/pasiv.sock`, definite-length CBOR sequence items with no length prefix. Requests carry `{"version": 1, "namespace": "<name>", "op": "<op>", ...}`. The namespace can be omitted or empty for `list_namespaces`. Errors return `{"error": "<message>"}`.
-- **Broker ops**: `list_namespaces` (optional `prefix`), `get` (`kind`: `namespace` | `vm` | `metadata`, `id`, optional `watch`), `get_by_name` (`extension`, `name`, optional `watch`), `create` (`kind`: `vm` | `metadata`, `spec`), `update` (`kind`: `vm` | `metadata`, `id`, `generation`, `spec`), `delete` (`kind`: `vm` | `metadata`, `id`), `metrics` (namespace summary), `exec` (`vm`, `args`, `main`, optional `tty`), `attach` (`vm`).
+- **Broker ops**: `list_namespaces` (optional `prefix`), `get` (`kind`: `namespace` | `vm` | `metadata`, `id`, optional `watch`), `get_by_name` (`extension`, `name`, optional `watch`), `create` (`kind`: `vm` | `metadata`, `spec`), `update` (`kind`: `vm` | `metadata`, `id`, `generation`, `spec`), `delete` (`kind`: `vm` | `metadata`, `id`), `metrics` (namespace summary), `exec` (`vm`, `args`, `main`, optional `tty`), `attach` (`vm`), `vsock` (`vm`, `port`).
 - Only VM specs have an `extensions` map. Each key has a nonempty extension name and a nonempty path separated by the first slash, such as `app/theme/v1`. Values may be any JSON value, including null. Copies inherit the entire map.
 - `create`, `update`, `replace` and `delete` accept a top-level `allowed_extensions` array of exact extension names, defaulting to `[]`. For example, `{"op":"create","kind":"vm","allowed_extensions":["app"],"spec":{"extensions":{"app/theme/v1":{"dark":true}}}}` sets an app preference. A request must list every extension whose keys it adds, changes or removes. Full VM updates remove omitted keys. Send unchanged entries back to preserve them without listing their names. Replacement compares the source and target specs. Deleting a VM removes its inline keys with the owner and needs no extension list.
 - Standalone metadata create, update and direct delete also require the extension name. Both `app` and `app/cli/v1` require `"app"`. Deleting an owner still cascades to its metadata. Permission failures leave the entire request unapplied.

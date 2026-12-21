@@ -27,6 +27,14 @@ pub struct BootIdentity {
     pub seed: String,
     pub realtime: std::time::Duration,
     pub systemd: bool,
+    pub init: Option<ImageInit>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct ImageInit {
+    pub args: Vec<String>,
+    pub exec: bool,
+    pub tty: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -51,6 +59,7 @@ pub enum Guest {
     Poweroff,
     Metrics,
     Status,
+    Ready,
     Systemd,
 }
 #[derive(Serialize, Deserialize)]

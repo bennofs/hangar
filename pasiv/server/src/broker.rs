@@ -77,9 +77,40 @@ fn dispatch(client: &UnixStream) -> Result<()> {
             let vm = load(&db()?, ns, op.target())?;
             submit(&vm, VmCommand::Control(op))
         }
+        Operation::Broker(BrokerOp::Vsock { vm, port }) => {
+            ensure!(port == 1025, "unsupported guest port");
+            let v = load(&db()?, ns, &vm)?;
+            ensure!(
+                v.state == "running" && v.live.running && v.linux_init(),
+                "workload unavailable"
+            );
+            runtime::verify(&v)?;
+            let guest = runtime::connect_guest(&v, port)?;
+            return relay(input, guest);
+        }
         Operation::Broker(op) => handle_request(client, input, ns, op),
     };
     reply(client, result)
+}
+
+// Keep both readers: either handshake can read the first payload bytes.
+// Once connected, EOF and I/O errors must never append a broker frame.
+fn relay(mut input: BufReader<UnixStream>, mut guest: BufReader<UnixStream>) -> Result<()> {
+    use std::{io::copy, net::Shutdown};
+    input.get_ref().set_read_timeout(None)?;
+    guest.get_ref().set_read_timeout(None)?;
+    guest.get_ref().set_write_timeout(None)?;
+    let mut upstream = guest.get_ref().try_clone()?;
+    let mut downstream = input.get_ref().try_clone()?;
+    thread::scope(|scope| {
+        scope.spawn(move || {
+            let _ = copy(&mut input, &mut upstream);
+            let _ = upstream.shutdown(Shutdown::Write);
+        });
+        let _ = copy(&mut guest, &mut downstream);
+        let _ = downstream.shutdown(Shutdown::Write);
+    });
+    Ok(())
 }
 
 fn validate_request(r: &Request) -> Result<()> {
@@ -105,6 +136,7 @@ fn handle_request(
 ) -> Result<Value> {
     let mut catalog = db()?;
     match op {
+        BrokerOp::Vsock { .. } => unreachable!("raw stream handled in dispatch"),
         BrokerOp::ListNamespaces { prefix } => {
             Ok(json!(list_namespaces(&catalog, prefix.as_deref())?))
         }
@@ -258,7 +290,7 @@ fn open_guest(c: &Connection, ns: &str, vm: &str, msg: Guest) -> Result<UnixStre
     let machine = load(c, ns, vm)?;
     let v = &machine;
     ensure!(
-        v.state == "running" && v.live.running && !v.mode().firmware(),
+        v.state == "running" && v.live.running && !v.mode().firmware() && !v.linux_init(),
         "agent unavailable"
     );
     if matches!(msg, Guest::Main(_)) {
@@ -388,6 +420,39 @@ fn connect_supervisor(machine: &Vm) -> Result<UnixStream> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn raw_relay_preserves_handshake_read_ahead_and_half_closes() -> Result<()> {
+        use std::{io::BufRead, net::Shutdown};
+        let (mut client, input) = UnixStream::pair()?;
+        let (mut peer, guest) = UnixStream::pair()?;
+        let mut input = BufReader::new(input);
+        let mut guest = BufReader::new(guest);
+        let mut request = serde_cbor::to_vec(&json!({
+            "version":1, "namespace":"test", "op":"vsock", "vm":"v", "port":1025
+        }))?;
+        request.extend_from_slice(b"\x00\xffinput");
+        client.write_all(&request)?;
+        client.shutdown(Shutdown::Write)?;
+        let request: Request = recv(&mut input)?;
+        assert!(matches!(
+            request.op,
+            Operation::Broker(BrokerOp::Vsock { port: 1025, .. })
+        ));
+        peer.write_all(b"OK 42\noutput\xff")?;
+        guest.read_line(&mut String::new())?;
+        assert!(!input.buffer().is_empty() && !guest.buffer().is_empty());
+        let worker = thread::spawn(move || relay(input, guest));
+        let mut bytes = vec![];
+        peer.read_to_end(&mut bytes)?;
+        assert_eq!(bytes, b"\x00\xffinput");
+        peer.write_all(b"tail")?;
+        peer.shutdown(Shutdown::Write)?;
+        bytes.clear();
+        client.read_to_end(&mut bytes)?;
+        assert_eq!(bytes, b"output\xfftail");
+        worker.join().unwrap()
+    }
+
     #[test]
     fn list_namespaces_request() -> Result<()> {
         for (fields, owner) in [

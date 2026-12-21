@@ -11,7 +11,7 @@ pub fn boot_mib(v: &Vm) -> u64 {
     }
     memory.min(match v.mode() {
         BootMode::Initrd => 512,
-        BootMode::Exec | BootMode::Container | BootMode::Systemd => 256,
+        BootMode::Linux | BootMode::Exec | BootMode::Container | BootMode::Systemd => 256,
         BootMode::Uefi | BootMode::Windows => memory,
     })
 }

@@ -224,25 +224,33 @@ fn read_header_line(r: &mut impl BufRead, line: &mut String, limit: usize) -> Re
     ensure!(n <= limit, "oversized API headers");
     Ok(n)
 }
-fn connect_guest(v: &Vm, port: u32) -> Result<UnixStream> {
+pub fn connect_guest(v: &Vm, port: u32) -> Result<BufReader<UnixStream>> {
     let mut s = socket(v, "vsock").context("connecting to guest vsock")?;
     // Firecracker reads the handshake in one receive. Formatting directly
     // into the socket can send the prefix before the port and newline.
     s.write_all(format!("CONNECT {port}\n").as_bytes())?;
     let mut line = String::new();
-    BufReader::new((&s).take(128))
+    let mut s = BufReader::new(s);
+    (&mut s)
+        .take(128)
         .read_line(&mut line)
         .with_context(|| format!("VM {} waiting for vsock CONNECT {port}", v.id))?;
-    ensure!(line.starts_with("OK "), "vsock not ready");
+    ensure!(
+        line.starts_with("OK ") && line.ends_with('\n'),
+        "vsock not ready"
+    );
     Ok(s)
 }
 pub fn stream(v: &Vm, msg: &Guest) -> Result<UnixStream> {
-    let s = connect_guest(v, 1024)?;
+    let s = connect_guest(v, 1024)?.into_inner();
     send(&s, msg)?;
     Ok(s)
 }
 pub fn guest(v: &Vm, msg: Guest) -> Result<String> {
     let stream = stream(v, &msg)?;
+    if matches!(msg, Guest::Ready) {
+        stream.set_read_timeout(Some(Duration::from_secs(35)))?;
+    }
     let mut r = BufReader::new(stream);
     let mut out = vec![];
     loop {

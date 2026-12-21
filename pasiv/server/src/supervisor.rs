@@ -278,7 +278,7 @@ fn capacity(v: &mut Vm) -> Result<()> {
 fn monitor(v: &mut Vm) {
     if !matches!(
         v.mode(),
-        BootMode::Initrd | BootMode::Exec | BootMode::Container
+        BootMode::Initrd | BootMode::Exec | BootMode::Container | BootMode::Linux
     ) || v.live.exit.is_some()
     {
         return;
@@ -337,7 +337,9 @@ fn guest_link(v: &Vm) -> Result<()> {
 
 fn launch(v: &mut Vm, restore: bool) -> Result<()> {
     guest_link(v)?;
-    if !restore {
+    if v.linux_init() {
+        runtime::guest(v, Guest::Ready)?;
+    } else if !restore {
         match v.mode() {
             BootMode::Container => {
                 runtime::guest(v, Guest::Launch { tty: v.machine.tty })?;

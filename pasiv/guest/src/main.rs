@@ -1,4 +1,5 @@
 //! Guest-only init and independent vsock sessions.
+mod image;
 mod memory;
 mod modules;
 use anyhow::{Context, Result, ensure};
@@ -62,8 +63,9 @@ fn init() -> Result<(bool, bool)> {
         identity.realtime.try_into()?,
     )?;
     modules::resume(&identity.seed)?;
-    send(&mut socket, &())?;
-    drop(socket);
+    if identity.init.is_none() {
+        send(&mut socket, &None::<String>)?;
+    }
     for _ in 0..200 {
         if fs::metadata("/dev/vda").is_ok() {
             break;
@@ -82,6 +84,10 @@ fn init() -> Result<(bool, bool)> {
         None
     } else {
         mount_root()?;
+        if identity.init.is_some() {
+            File::create("/root/run/pasiv-agent")?;
+            mount::mount_bind("/init", "/root/run/pasiv-agent")?;
+        }
         fs::remove_file("/init")?;
         Some(modules::open()?)
     };
@@ -97,6 +103,22 @@ fn init() -> Result<(bool, bool)> {
     }
     if fs::create_dir("/tmp").is_ok() {
         fs::set_permissions("/tmp", fs::Permissions::from_mode(0o1777))?;
+    }
+    if let Some(init) = identity.init {
+        // Report missing image setup through the boot socket, before the
+        // supervisor starts waiting for an agent that cannot come up.
+        let executable = fs::metadata("/.pasiv-init")
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0);
+        let error = "linux boot requires executable /.pasiv-init on the guest disk";
+        send(&mut socket, &(!executable).then_some(error))?;
+        ensure!(executable, "{error}");
+        drop(socket);
+        return Err(Command::new("/.pasiv-init")
+            .args(init.args)
+            .env("PASIV_EXEC", if init.exec { "1" } else { "0" })
+            .env("PASIV_TTY", if init.tty { "1" } else { "0" })
+            .exec())
+        .context("executing /.pasiv-init");
     }
     Ok((initrd, identity.systemd))
 }
@@ -724,9 +746,10 @@ fn launch(job: Job, defaults: &Defaults, mode: Launch) -> Result<Frame> {
     Ok(Frame::Exit(0))
 }
 static EXIT: Mutex<Option<(i32, Option<Instant>)>> = Mutex::new(None);
-fn serve(s: UnixStream, defaults: &Defaults, systemd_error: &str) -> Result<()> {
+fn serve(s: UnixStream, defaults: Option<&Defaults>, systemd_error: &str) -> Result<()> {
     let mut r = BufReader::new(s.try_clone()?);
     let request = recv(&mut r)?;
+    let workload = || defaults.context("workload RPC unavailable on infrastructure agent");
     let attached = matches!(request, Guest::Main(_) | Guest::Attach);
     let response = match request {
         Guest::Identity(h, macs) => {
@@ -769,17 +792,30 @@ fn serve(s: UnixStream, defaults: &Defaults, systemd_error: &str) -> Result<()> 
             Frame::Exit(0)
         }
         Guest::Poweroff => {
-            poweroff()?;
+            if defaults.is_none() {
+                image::poweroff()?;
+            } else {
+                poweroff()?;
+            }
             Frame::Exit(0)
         }
         Guest::Sync => {
             rustix::fs::sync();
             Frame::Exit(0)
         }
+        Guest::Ready => {
+            ensure!(defaults.is_none(), "image init required");
+            image::ready(std::path::Path::new("/run"))?;
+            Frame::Exit(0)
+        }
         Guest::Status => {
-            let code = guest_lock!(EXIT.lock().unwrap(), "lock.exit.status").and_then(
-                |(code, deadline)| deadline.is_none_or(|t| Instant::now() >= t).then_some(code),
-            );
+            let code = if defaults.is_none() {
+                image::status(std::path::Path::new("/run"))?
+            } else {
+                guest_lock!(EXIT.lock().unwrap(), "lock.exit.status").and_then(
+                    |(code, deadline)| deadline.is_none_or(|t| Instant::now() >= t).then_some(code),
+                )
+            };
             send(&s, &Frame::Data(serde_json::to_vec(&code)?))?;
             Frame::Exit(0)
         }
@@ -799,21 +835,26 @@ fn serve(s: UnixStream, defaults: &Defaults, systemd_error: &str) -> Result<()> 
         }
         Guest::Main(job) => {
             ensure!(std::process::id() == 1, "Pasiv init required");
-            launch(job, defaults, Launch::Main(Some((r, s.try_clone()?))))?
+            launch(job, workload()?, Launch::Main(Some((r, s.try_clone()?))))?
         }
-        Guest::Run(job) => launch(job, defaults, Launch::Exec((r, s.try_clone()?)))?,
-        Guest::Attach => attach(
-            r,
-            Arc::new(s.try_clone()?),
-            guest_lock!(MAIN.lock().unwrap(), "lock.main.attach"),
-        )?,
+        Guest::Run(job) => launch(job, workload()?, Launch::Exec((r, s.try_clone()?)))?,
+        Guest::Attach => {
+            workload()?;
+            attach(
+                r,
+                Arc::new(s.try_clone()?),
+                guest_lock!(MAIN.lock().unwrap(), "lock.main.attach"),
+            )?
+        }
         Guest::Launch { tty } => {
+            let defaults = workload()?;
             if defaults.args.is_empty() {
                 return send(&s, &Frame::Exit(0));
             }
             launch(Job { tty, args: vec![] }, defaults, Launch::Main(None))?
         }
         Guest::Systemd => {
+            workload()?;
             ensure!(systemd_error.is_empty(), "{systemd_error}");
             ensure!(
                 fs::read_to_string("/proc/1/comm")?.trim() == "systemd",
@@ -911,6 +952,9 @@ fn start_systemd() -> Result<()> {
 }
 
 fn main() -> Result<()> {
+    if std::process::id() != 1 && std::env::args_os().len() == 1 {
+        return listen(None, String::new());
+    }
     let mut systemd_error = String::new();
     let initrd = if std::env::args_os()
         .nth(1)
@@ -946,7 +990,7 @@ fn main() -> Result<()> {
         }
         initrd
     };
-    let defaults = Arc::new(if initrd {
+    let defaults = if initrd {
         Defaults {
             env: vec![
                 "PATH=/root/.nix-profile/bin:/bin".into(),
@@ -966,7 +1010,12 @@ fn main() -> Result<()> {
             },
             Err(e) => return Err(e.into()),
         }
-    });
+    };
+    listen(Some(defaults), systemd_error)
+}
+
+fn listen(defaults: Option<Defaults>, systemd_error: String) -> Result<()> {
+    let defaults = defaults.map(Arc::new);
     let systemd_error = Arc::new(systemd_error);
     let listener = listener(1024)?;
     loop {
@@ -978,7 +1027,7 @@ fn main() -> Result<()> {
         let systemd_error = systemd_error.clone();
         thread::spawn(move || {
             if let Ok(peer) = s.try_clone()
-                && let Err(e) = serve(peer, &defaults, &systemd_error)
+                && let Err(e) = serve(peer, defaults.as_deref(), &systemd_error)
             {
                 let _ = send(&s, &Frame::Error(format!("{e:#}").into_bytes()));
                 let _ = send(&s, &Frame::Exit(127));
@@ -991,6 +1040,22 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn infrastructure_agent_rejects_workload_requests() -> Result<()> {
+        for request in [
+            Guest::Run(Job::default()),
+            Guest::Main(Job::default()),
+            Guest::Attach,
+            Guest::Launch { tty: false },
+            Guest::Systemd,
+        ] {
+            let (client, server) = UnixStream::pair()?;
+            send(&client, &request)?;
+            assert!(serve(server, None, "").is_err());
+        }
+        Ok(())
+    }
 
     #[test]
     fn drain_keeps_newest_bytes_across_streams() {
