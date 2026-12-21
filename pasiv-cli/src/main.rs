@@ -633,6 +633,7 @@ fn run() -> Result<()> {
         namespace,
         op,
     } = Cli::parse();
+    let progress = matches!(op, Op::Nix(_)).then(nix::Progress::new);
     let auth = matches!(op, Op::Login | Op::Logout);
     if weirwall_url.is_none() && (auth || socket.is_none()) {
         weirwall_url = configured_weirwall_url()?;
@@ -696,6 +697,9 @@ fn run() -> Result<()> {
         };
         return c.copy(source, dest, &Catalog::load(&target)?);
     }
+    if let Some(progress) = &progress {
+        progress.stage("Loading the VM catalog");
+    }
     let c = Catalog::load(&api)?;
     match op {
         Op::Ls { json, .. } => c.list(json),
@@ -703,7 +707,7 @@ fn run() -> Result<()> {
         Op::Run(run) => c.run(run),
         Op::Freeze { vm } => c.freeze(&vm),
         Op::Import(args) => args.run(&c),
-        Op::Nix(args) => args.run(&c),
+        Op::Nix(args) => args.run(&c, progress.unwrap()),
         Op::Export { vm, path } => export::export(&c, &vm, &path),
         Op::InstallInit { vm } => import::install_init(&api, c.find(&vm)?),
         Op::Attach { vm } => api.process(c.find(&vm)?, Process::Attach),

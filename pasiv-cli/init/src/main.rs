@@ -600,6 +600,17 @@ fn nix_active() -> bool {
     std::path::Path::new("/run/pasiv-nix-active").exists()
 }
 
+// The failed VM may be discarded as soon as the server reads our error.
+// Only forward a bounded diagnostic from the Nix client, never the full log.
+fn nix_client_error(log: impl Read) -> Option<String> {
+    let mut text = String::new();
+    log.take(2048).read_to_string(&mut text).ok()?;
+    text.lines().rev().find_map(|line| {
+        let detail = line.strip_prefix("pasiv-nix-client: ")?.trim();
+        (!detail.is_empty() && !detail.contains(char::is_control)).then(|| detail.to_owned())
+    })
+}
+
 fn nix_boot(action: &str) -> Result<()> {
     // Keep the orphan reaper from collecting our helper before wait().
     let mut direct = DIRECT_CHILDREN.lock().unwrap();
@@ -609,7 +620,16 @@ fn nix_boot(action: &str) -> Result<()> {
     drop(direct);
     let result = child.wait();
     DIRECT_CHILDREN.lock().unwrap().remove(&pid);
-    ensure!(result?.success(), "Nix {action} failed");
+    let status = result?;
+    if !status.success() {
+        if action == "restore"
+            && let Ok(log) = File::open("/run/pasiv-nix.log")
+            && let Some(detail) = nix_client_error(log)
+        {
+            anyhow::bail!("Nix restore failed: {detail}");
+        }
+        anyhow::bail!("Nix {action} failed ({status})");
+    }
     Ok(())
 }
 
@@ -784,6 +804,17 @@ fn boot() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn report_only_nix_client_startup_errors() {
+        let log = b"unrelated output\npasiv-nix-client: invalid store path\n";
+        assert_eq!(
+            nix_client_error(&log[..]).as_deref(),
+            Some("invalid store path")
+        );
+        assert_eq!(nix_client_error(&b"pasiv-nix-client: bad\x1b[0m"[..]), None);
+        assert_eq!(nix_client_error(&b"other log output"[..]), None);
+    }
 
     #[test]
     fn entrypoint_wraps_commands_without_reparsing_arguments() -> Result<()> {

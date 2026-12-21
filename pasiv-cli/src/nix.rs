@@ -244,7 +244,7 @@ impl Source {
         }
     }
 
-    fn prepare(self, builder: &Builder, system: Option<&str>) -> Result<()> {
+    fn prepare(self, builder: &Builder, system: Option<&str>, progress: &Progress) -> Result<()> {
         let (mode, values, file) = if let Some(system) = system {
             let targets = match self.dir {
                 Some(dir) => {
@@ -264,11 +264,17 @@ impl Source {
                     .map(|name| format!("nixpkgs#.legacyPackages.{system}.{name}"))
                     .collect(),
             };
+            progress.stage("Evaluating and exporting Nix inputs locally");
             let (drvs, export) = local_inputs(targets)?;
             (format!("local-{}", self.kind), drvs, Some(export))
         } else {
             (self.kind.to_owned(), self.names, self.archive)
         };
+        progress.stage(match self.kind {
+            "nixos" => "Building the NixOS system",
+            "devshell" => "Preparing the Nix development shell",
+            _ => "Installing Nix packages",
+        });
         let mut args = vec![BOOT, "prepare", &mode];
         args.extend(values.iter().map(String::as_str));
         match file {
@@ -281,7 +287,7 @@ impl Source {
 }
 
 impl Nix {
-    pub fn run(self, c: &Catalog) -> Result<()> {
+    pub fn run(self, c: &Catalog, progress: Progress) -> Result<()> {
         let api = c.api;
         for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
             signal_hook::flag::register(signal, &INTERRUPTED)?;
@@ -290,7 +296,8 @@ impl Nix {
             if self.show_store_size {
                 c.find(store::STORE)?;
             }
-            let store = store::ensure_running(c, &self.store)?;
+            let store = store::ensure_running(c, &self.store, &progress)?;
+            progress.stage("Checking Nix store capacity");
             println!("{}", store::size(api, &store.vm, self.store_size)?);
             return Ok(());
         };
@@ -318,44 +325,52 @@ impl Nix {
         } else {
             c.destination(name)?;
         }
+        progress.stage("Preparing Nix inputs");
         let source = Source::new(&self)?;
         let kind = source.kind;
         let fresh = existing.is_none();
         let managed = match existing {
-            None if self.coordinator.is_none() => Some(store::ensure_running(c, &self.store)?),
+            None if self.coordinator.is_none() => {
+                Some(store::ensure_running(c, &self.store, &progress)?)
+            }
             Some(vm)
                 if c.lookup(store::STORE)?
                     .is_some_and(|store| vm["spec"]["pmem_links"]["0"]["vm"] == store["vm"]) =>
             {
-                Some(store::ensure_running(c, &self.store)?)
+                Some(store::ensure_running(c, &self.store, &progress)?)
             }
             _ => None,
         };
         let store = managed.as_ref().map(|store| &store.vm);
         if let Some(bytes) = self.store_size {
             let store = store.context("--store-size requires a managed Nix coordinator")?;
+            progress.stage("Setting Nix store capacity");
             store::size(api, store, Some(bytes))?;
         }
         if let (Some(store), Some(vm)) = (store, existing) {
+            progress.stage("Restoring the Nix store network link");
             links::resume(api, store, vm)?;
         }
         let mut vm = match existing {
             Some(vm) => {
                 if vm["status"]["state"] == "running" {
+                    progress.stage("Stopping the VM for a NixOS update");
                     api.mutate("stop", vm, json!({}))?;
                 }
                 vm.clone()
             }
-            None => store::client(c, managed.as_ref(), &self.store)?,
+            None => store::client(c, managed.as_ref(), &self.store, &progress)?,
         };
         let tty = self.tty.unwrap_or(true);
         let mut tools = false;
         let result = (|| -> Result<()> {
             let vlan = if fresh && let Some(store) = store {
+                progress.stage("Connecting the VM to the Nix store network");
                 Some(links::connect(api, store, &mut vm)?.to_string())
             } else {
                 None
             };
+            progress.stage("Booting the tools VM and mounting the Nix disk");
             vm = start_tools(api, &vm)?;
             tools = true;
             let id = vm["vm"].as_str().context("Missing VM ID")?;
@@ -368,6 +383,7 @@ impl Nix {
                         self.coordinator.as_deref().context("Missing coordinator")?,
                     ),
                 };
+                progress.stage("Enrolling the VM with the Nix coordinator");
                 let output = builder
                     .exec(&[BOOT, op, target, id], io::empty())
                     .context("Nix enrollment failed")?;
@@ -381,10 +397,12 @@ impl Nix {
                         && store.is_none_or(|store| store["vm"] == owner),
                     "Invalid coordinator VM ID"
                 );
+                progress.stage("Attaching the shared Nix store");
                 let mut spec = vm["spec"].clone();
                 spec["pmem_links"]["0"] = json!({"vm":owner,"volume":"store"});
                 vm = api.mutate("update", &vm, json!({"spec":spec}))?;
             } else {
+                progress.stage("Resuming NixOS enrollment");
                 builder
                     .exec(&[BOOT, "resume", id], io::empty())
                     .context("Could not resume NixOS enrollment")?;
@@ -392,6 +410,7 @@ impl Nix {
             let builder = Builder { api, vm: &vm };
             let mut system = None;
             if fresh || self.local_eval {
+                progress.stage("Preparing the Nix guest system");
                 let platform = builder.platform()?;
                 if fresh {
                     builder
@@ -407,11 +426,13 @@ impl Nix {
                 }
             }
             // Report the final roots even when a NixOS update failed midway.
-            let prepared = source.prepare(&builder, system);
+            let prepared = source.prepare(&builder, system, &progress);
+            progress.stage("Reporting Nix roots and shutting down the client");
             let shutdown = builder
                 .exec(&[BOOT, "shutdown"], io::empty())
                 .context("Could not shut down the Nix client");
             prepared.and(shutdown)?;
+            progress.stage("Stopping the tools VM");
             api.mutate("stop", &vm, json!({}))?;
             tools = false;
             ensure!(
@@ -420,16 +441,19 @@ impl Nix {
             );
             if fresh {
                 let mut spec = vm["spec"].clone();
+                progress.stage("Saving the Nix guest configuration");
                 spec["mode"] = json!("linux");
                 spec["init_args"] = json!([if nixos { "systemd" } else { "container" }]);
                 spec["tty"] = json!(!nixos && tty);
                 vm = api.mutate("update", &vm, json!({"spec":spec}))?;
                 c.bind_name(&vm, name, json!({"nix":kind}))?;
             }
+            progress.stage("Booting the guest and restoring the Nix store");
             vm = api.start(&vm, false, !self.command.is_empty())?;
             Ok(())
         })();
         if let Err(e) = result {
+            progress.stage("Cleaning up the failed Nix setup");
             if fresh {
                 if let Some(store) = store
                     && let Err(cleanup) = links::release(api, store, &vm, None)
@@ -442,6 +466,7 @@ impl Nix {
             }
             return Err(e);
         }
+        drop(progress);
         if !self.command.is_empty() {
             api.process(
                 &vm,
@@ -460,6 +485,8 @@ impl Nix {
 }
 
 mod links;
+mod progress;
+pub(crate) use progress::Progress;
 mod store;
 
 #[cfg(test)]

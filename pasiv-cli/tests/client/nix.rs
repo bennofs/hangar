@@ -18,6 +18,10 @@ fn exec(l: &TcpListener, id: &str, args: Value, output: &str, status: i32) -> Ve
         request(&s),
         json!({"op":"exec","vm":id,"version":1,"args":args,"main":false})
     );
+    if args[1] == "enroll" {
+        // Hold the explicit coordinator response long enough for a progress update.
+        std::thread::sleep(std::time::Duration::from_millis(1250));
+    }
     receive_exec(&s, output, status)
 }
 
@@ -262,6 +266,12 @@ fn explicit_coordinator_and_fresh_vm_only() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert_eq!(out.stdout, b"new\n");
+    let progress = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        progress.contains("Enrolling the VM with the Nix coordinator"),
+        "{progress}"
+    );
+    assert!(progress.contains("s elapsed)"), "{progress}");
     let out = run(&["nix", "builder", "--packages", "git"], state);
     assert!(String::from_utf8_lossy(&out.stderr).contains("already exists"));
 }

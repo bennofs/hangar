@@ -424,6 +424,8 @@ if [[ ${PASIV_TEST_NIX:-} == 1 ]]; then
     # This capacity sets garbage collection thresholds for the shared store.
     # It leaves the volume size unchanged and does not cap allocations.
     # Supply bytes or binary units (KiB, MiB, GiB, TiB), up to 1 TiB.
+    # Slow setup steps report their current stage and elapsed time to stderr.
+    # Capture stdout to get just the capacity or the detached VM ID.
     # Set the capacity before creating any clients. This creates the managed
     # store if needed. --show-store-size requires an existing store.
     test "$(pasiv nix --store-size 64GiB)" = "$((64 << 30))"

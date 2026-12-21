@@ -96,7 +96,7 @@ fstrim /mnt >&2 || true
 umount /mnt
 "#;
 
-fn template(c: &Catalog, options: &StoreOptions) -> Result<Value> {
+fn template(c: &Catalog, options: &StoreOptions, progress: &Progress) -> Result<Value> {
     let previous = c.lookup(TEMPLATE)?;
     if let Some(vm) = previous {
         ensure!(
@@ -128,16 +128,18 @@ fn template(c: &Catalog, options: &StoreOptions) -> Result<Value> {
         .context("Use the packaged CLI or set PASIV_NIX_BOOTSTRAP_SRC to a trusted pasiv-nix source archive")?;
     let source = File::open(path).with_context(|| format!("Cannot read {}", path.display()))?;
     let api = c.api;
+    progress.stage("Creating the Nix builder VM");
     let vm = api.create(&json!({
         "mode":"linux", "init_args":["container"], "uplink":"outbound",
         "volumes":{"root":{}}, "disk":{"volume":"root"}
     }))?;
     let build = (|| -> Result<Value> {
-        eprintln!("pasiv: Building the Nix bootstrap image in {TEMPLATE}");
+        progress.stage("Building the Nix bootstrap image in _nix_builder");
         api.start(&vm, true, false)?;
         Builder { api, vm: &vm }
             .exec(&["sh", "-c", BOOTSTRAP], source)
             .context("Could not build the Nix bootstrap image in the tools VM")?;
+        progress.stage("Freezing the Nix builder template");
         let stopped = api.mutate("stop", &vm, json!({}))?;
         let frozen = c.freeze_vm(&stopped)?;
         c.bind_name(&frozen, TEMPLATE, json!({"nix":"builder","bootstrap":2}))?;
@@ -149,7 +151,10 @@ fn template(c: &Catalog, options: &StoreOptions) -> Result<Value> {
         }
         Ok(frozen)
     })();
-    build.inspect_err(|_| import::discard_vm(api, &vm))
+    build.inspect_err(|_| {
+        progress.stage("Removing the failed Nix builder VM");
+        import::discard_vm(api, &vm);
+    })
 }
 
 pub(super) struct Managed {
@@ -174,12 +179,15 @@ pub(super) fn client(
     c: &Catalog,
     managed: Option<&Managed>,
     options: &StoreOptions,
+    progress: &Progress,
 ) -> Result<Value> {
     // The catalog predates any template created by this invocation.
-    match managed {
-        Some(store) => provision(c.api, &store.template, false),
-        None => provision(c.api, &template(c, options)?, false),
-    }
+    let builder = match managed {
+        Some(store) => &store.template,
+        None => &template(c, options, progress)?,
+    };
+    progress.stage("Creating the Nix guest from the builder template");
+    provision(c.api, builder, false)
 }
 
 fn validate_guest_url(url: &str) -> Result<()> {
@@ -200,7 +208,11 @@ fn validate_guest_url(url: &str) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn ensure_running(c: &Catalog, options: &StoreOptions) -> Result<Managed> {
+pub(super) fn ensure_running(
+    c: &Catalog,
+    options: &StoreOptions,
+    progress: &Progress,
+) -> Result<Managed> {
     let api = c.api;
     if let Some(vm) = c.lookup(STORE)? {
         let data = c.record(vm);
@@ -214,11 +226,12 @@ pub(super) fn ensure_running(c: &Catalog, options: &StoreOptions) -> Result<Mana
                 && vm["spec"]["volumes"]["store"]["size_bytes"] == STORE_BYTES,
             "Cannot use {STORE} as the Nix coordinator. Legacy shared stores require fresh Nix infrastructure"
         );
-        let builder = template(c, options)?;
+        let builder = template(c, options, progress)?;
         ensure!(
             data["template"] == builder["vm"],
             "Nix builder template changed"
         );
+        progress.stage("Waiting for the Nix coordinator to be ready");
         let vm = match vm["status"]["state"].as_str() {
             Some("running") if vm["status"]["boot"] == "initrd" => serve(api, vm, false),
             Some("stopped") => serve(api, &start_tools(api, vm)?, true),
@@ -244,7 +257,8 @@ pub(super) fn ensure_running(c: &Catalog, options: &StoreOptions) -> Result<Mana
         .or(option_env!("PASIV_NIX_WEIR_WASM").map(Path::new))
         .context("Use the packaged CLI or set --weir-wasm to a trusted pasiv_nix.wasm")?;
     let wasm = fs::read(path).with_context(|| format!("Cannot read {}", path.display()))?;
-    let builder = template(c, options)?;
+    let builder = template(c, options, progress)?;
+    progress.stage("Creating the shared Nix store VM");
     let vm = provision(api, &builder, true)?;
     let mut grant = None;
     let result = (|| -> Result<Value> {
@@ -260,6 +274,7 @@ pub(super) fn ensure_running(c: &Catalog, options: &StoreOptions) -> Result<Mana
             validate_guest_url(url)?;
             url
         };
+        progress.stage("Granting the Nix coordinator access to Pasiv");
         let token = client.delegate(
             &wasm,
             json!({
@@ -268,14 +283,17 @@ pub(super) fn ensure_running(c: &Catalog, options: &StoreOptions) -> Result<Mana
             }),
         )?;
         let token = grant.insert(token);
+        progress.stage("Initializing the shared Nix store");
         Builder { api, vm: &vm }
             .exec(&[BOOT, "coordinator-init", url], token.as_bytes())
             .context("Could not initialize Nix store")?;
+        progress.stage("Starting the Nix coordinator");
         serve(api, &vm, true)?;
         c.bind_name(&vm, STORE, json!({"nix":"store","template":builder["vm"]}))?;
         Ok(vm)
     })();
     if result.is_err() {
+        progress.stage("Cleaning up the failed Nix coordinator");
         if let Some(token) = grant
             && let Err(error) = client.revoke(&token)
         {

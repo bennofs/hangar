@@ -1,0 +1,56 @@
+//! One clock for the whole setup, even when individual RPCs are quick.
+use std::{
+    io::{self, Write},
+    sync::mpsc::{self, RecvTimeoutError, Sender},
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+
+pub(crate) struct Progress {
+    tx: Sender<Option<&'static str>>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl Progress {
+    pub(crate) fn new() -> Self {
+        let (tx, rx) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            let start = Instant::now();
+            let delay = Duration::from_secs(1);
+            let mut next = start + delay;
+            let mut stage = "Connecting to Pasiv";
+            loop {
+                match rx.recv_timeout(next.saturating_duration_since(Instant::now())) {
+                    Ok(Some(message)) => {
+                        stage = message;
+                        // A new stage can bring a reminder forward, never postpone it.
+                        next = next.min(Instant::now() + delay);
+                    }
+                    Ok(None) | Err(RecvTimeoutError::Disconnected) => return,
+                    Err(RecvTimeoutError::Timeout) => {
+                        let elapsed = start.elapsed().as_secs();
+                        let _ = writeln!(io::stderr(), "pasiv: {stage} ({elapsed}s elapsed)");
+                        next = Instant::now() + Duration::from_secs(10);
+                    }
+                }
+            }
+        });
+        Self {
+            tx,
+            worker: Some(worker),
+        }
+    }
+
+    pub(crate) fn stage(&self, message: &'static str) {
+        let _ = self.tx.send(Some(message));
+    }
+}
+
+impl Drop for Progress {
+    fn drop(&mut self) {
+        let _ = self.tx.send(None);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
