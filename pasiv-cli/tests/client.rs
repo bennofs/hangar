@@ -30,6 +30,8 @@ fn boot_a_blank_vm_in_the_tools_initrd() {
             "768",
             "--pmems",
             "2",
+            "--interfaces",
+            "3",
         ],
         |listener| {
             state(listener);
@@ -38,6 +40,7 @@ fn boot_a_blank_vm_in_the_tools_initrd() {
             assert_eq!(request_vm["kind"], "vm");
             assert_eq!(request_vm["spec"]["memory_mib"], 768);
             assert_eq!(request_vm["spec"]["pmems"], 2);
+            assert_eq!(request_vm["spec"]["interfaces"], 3);
             assert_eq!(request_vm["spec"]["disk"], json!({"volume":"root"}));
             assert_eq!(request_vm["spec"]["volumes"], json!({"root":{}}));
             assert_eq!(request_vm["spec"]["guest_checkpoint"], false);
@@ -71,7 +74,9 @@ fn create_a_vm_with_settings_only_exports() {
         let output = run(&args, |listener| {
             state(listener);
             let create = accept(listener);
-            assert_eq!(request(&create)["spec"]["exportable"], false);
+            let create_request = request(&create);
+            assert_eq!(create_request["spec"]["exportable"], false);
+            assert_eq!(create_request["spec"]["interfaces"], 2);
             reply(&create, json!({"error":"test create failure"}));
         });
         assert!(String::from_utf8_lossy(&output.stderr).contains("test create failure"));
@@ -838,7 +843,23 @@ fn networking_updates_only_the_local_declaration() {
             json!({"0":{"vm":peer,"interface":3}}),
             "none",
         ),
+        (
+            vec!["link", "builder", "1.12", peer, "1.47"],
+            json!({"1.12":{"vm":peer,"interface":1,"vlan":47}}),
+            "none",
+        ),
+        (
+            vec!["link", "builder", "0.4094", peer, "1"],
+            json!({"0.4094":{"vm":peer,"interface":1}}),
+            "none",
+        ),
+        (
+            vec!["link", "builder", "0", peer, "1.1"],
+            json!({"0":{"vm":peer,"interface":1,"vlan":1}}),
+            "none",
+        ),
         (vec!["unlink", "builder", "1"], json!({}), "none"),
+        (vec!["unlink", "builder", "1.12"], json!({}), "none"),
         (vec!["network", "builder", "shared"], json!({}), "shared"),
     ] {
         let out = run(&args, |l| {
@@ -846,7 +867,7 @@ fn networking_updates_only_the_local_declaration() {
             request(&catalog);
             let mut initial = json!({"4":{"vm":"other","interface":5}});
             if args[0] == "unlink" {
-                initial["1"] = json!({"vm":peer,"interface":3});
+                initial[args[2]] = json!({"vm":peer,"interface":3});
             }
             reply(
                 &catalog,
@@ -865,6 +886,17 @@ fn networking_updates_only_the_local_declaration() {
             reply(&s, json!({}));
         });
         assert!(out.status.success());
+    }
+}
+
+#[test]
+fn invalid_vlan_endpoints_fail_during_argument_parsing() {
+    for endpoint in ["1.0", "1.4095", "1.", "1.2.3", ".12", "256.1"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_pasiv"))
+            .args(["link", "builder", "0", "peer", endpoint])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{endpoint}");
     }
 }
 
@@ -899,6 +931,11 @@ fn volume_edits_preserve_unrelated_settings() {
             json!({"root":{},"data":{"share":{}}}),
         ),
         (vec!["update", "v", "--pmems", "2"], "pmems", json!(2)),
+        (
+            vec!["update", "v", "--interfaces", "3"],
+            "interfaces",
+            json!(3),
+        ),
         (
             vec!["pmem", "v", "0", "data"],
             "pmem_links",
@@ -2124,8 +2161,14 @@ fn explicit_socket_skips_weirwall_and_preserves_namespace() {
         json!({"cpus":2})
     );
 
-    drop(listener);
+    // A concurrent fork can briefly keep the listener alive until exec.
+    // Unlink the socket so the second connection must fail at connect().
+    std::fs::remove_file(&path).unwrap();
     let output = cmd.output().unwrap();
     assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("pasiv.sock"));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(&format!("Could not connect to {}", path.display())),
+        "unexpected stderr: {stderr}"
+    );
 }

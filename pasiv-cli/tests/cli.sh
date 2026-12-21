@@ -43,8 +43,8 @@ pasiv list --json | jq -e --arg id "$id" --arg name "$vm" \
 # Discover all accessible namespaces and show each VM's full namespace.
 pasiv ls --all --json | jq -e --arg id "$id" \
   'any(.[]; .id == $id and (.namespace | length > 0))' >/dev/null
-# Blank VMs have ten interfaces. Interface 0 can be a peer link or the uplink.
-pasiv inspect "$vm" | jq -e --arg id "$id" '.spec.interfaces == 10 and .vm == $id' >/dev/null
+# Blank VMs have two interfaces. Interface 0 can be a peer link or the uplink.
+pasiv inspect "$vm" | jq -e --arg id "$id" '.spec.interfaces == 2 and .vm == $id' >/dev/null
 pasiv metrics "$id" | jq -e '.capacity_bytes > 0' >/dev/null
 
 # Guests cannot request checkpoints by default. Grant this permission only
@@ -182,15 +182,38 @@ pasiv inspect "$copy" | jq -e '.spec.guest_checkpoint and (.spec.exportable == f
 # Each end declares its local interface, the peer's global VM ID and the
 # peer's interface. Only the exact reverse declaration connects the pair.
 # For another namespace, run the second command with --namespace there.
+# A direct link uses the whole interface. Pasiv carries Ethernet frames
+# unchanged, including any VLAN tags added by the guests.
 id=$(pasiv inspect "$vm" | jq -er .vm)
-pasiv link "$vm" 0 "$peer" 2
-pasiv link "$copy" 2 "$id" 0
-pasiv inspect "$vm" | jq -e --arg peer "$peer" '.spec.links["0"] == {vm:$peer, interface:2}' >/dev/null
+pasiv link "$vm" 0 "$peer" 1
+pasiv link "$copy" 1 "$id" 0
+pasiv inspect "$vm" | jq -e --arg peer "$peer" '.spec.links["0"] == {vm:$peer, interface:1}' >/dev/null
 pasiv unlink "$vm" 0
-pasiv inspect "$copy" | jq -e --arg id "$id" '.spec.links["2"] == {vm:$id, interface:0}' >/dev/null
-pasiv unlink "$copy" 2
+pasiv inspect "$copy" | jq -e --arg id "$id" '.spec.links["1"] == {vm:$id, interface:0}' >/dev/null
+pasiv unlink "$copy" 1
+
+# Use interface.VLAN to carry several peers on one interface. Configure the
+# matching VLAN subinterfaces in each guest. VLAN IDs (1–4094) are local.
+pasiv link "$vm" 1.12 "$peer" 1.47
+pasiv link "$copy" 1.47 "$id" 1.12
+pasiv inspect "$vm" | jq -e --arg peer "$peer" '.spec.links["1.12"] == {vm:$peer, interface:1, vlan:47}' >/dev/null
+# A VLAN endpoint can also connect to a direct endpoint. Each interface
+# allows one direct link or multiple VLAN links. Mixing both on the same
+# interface is rejected. Disable the uplink before using interface 0.
+pasiv link "$vm" 1.13 "$peer" 0
+pasiv link "$copy" 0 "$id" 1.13
+expect_failure pasiv link "$vm" 1 "$peer" 0
+pasiv unlink "$vm" 1.12
+pasiv inspect "$vm" | jq -e '.spec.links | keys == ["1.13"]' >/dev/null
+pasiv unlink "$copy" 1.47
+pasiv unlink "$vm" 1.13
+pasiv unlink "$copy" 0
 pasiv kill "$vm"
 pasiv inspect "$vm" | jq -e '.state == "stopped"' >/dev/null
+# Choose the number of interfaces at creation with run --interfaces, or
+# change it while the VM is stopped without a checkpoint.
+pasiv update "$vm" --interfaces 3
+pasiv inspect "$vm" | jq -e '.spec.interfaces == 3' >/dev/null
 pasiv rm "$vm"
 
 pasiv kill "$copy"

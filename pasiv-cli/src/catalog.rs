@@ -18,7 +18,11 @@ pub(super) fn configure_vm(
     enabled: Option<bool>,
     memory_mib: Option<u64>,
     pmems: Option<u8>,
+    interfaces: Option<u8>,
 ) -> Result<()> {
+    if let Some(count) = interfaces {
+        spec["interfaces"] = json!(count);
+    }
     if let Some(count) = pmems {
         spec["pmems"] = json!(count);
     }
@@ -302,17 +306,29 @@ impl<'a> Catalog<'a> {
         self.api.mutate("update", vm, json!({"spec":spec}))?;
         Ok(())
     }
-    pub fn link(&self, target: &str, interface: u8, peer: Option<(String, u8)>) -> Result<()> {
+    pub fn link(
+        &self,
+        target: &str,
+        local: Endpoint,
+        peer: Option<(String, Endpoint)>,
+    ) -> Result<()> {
         let vm = self.find(target)?;
         ensure!(!frozen(vm), "cannot change networking on a frozen VM");
         let mut spec = vm["spec"].clone();
-        let key = interface.to_string();
+        let key = match local.vlan {
+            Some(tag) => format!("{}.{tag}", local.interface),
+            None => local.interface.to_string(),
+        };
         if let Some((peer, remote)) = peer {
             ensure!(
-                interface != 0 || spec["uplink"] == "none",
+                local.interface != 0 || spec["uplink"] == "none",
                 "Disable the uplink before linking interface 0"
             );
-            spec["links"][key] = json!({"vm":peer,"interface":remote});
+            let mut link = json!({"vm":peer,"interface":remote.interface});
+            if let Some(vlan) = remote.vlan {
+                link["vlan"] = json!(vlan);
+            }
+            spec["links"][key] = link;
         } else if let Some(links) = spec["links"].as_object_mut() {
             links.remove(&key);
         }
@@ -353,6 +369,7 @@ impl<'a> Catalog<'a> {
                         && r.guest_checkpoint.is_none()
                         && r.memory_mib.is_none()
                         && r.pmems.is_none()
+                        && r.interfaces.is_none()
                         && r.uplink.is_none()
                         && (r.tty.is_none() || !r.command.is_empty()),
                     "cannot reconfigure a running VM"
@@ -398,7 +415,7 @@ impl<'a> Catalog<'a> {
                 json!({
                     "mode":"linux","init_args":["container"],"backend":"firecracker","nested":false,"checkpoint":"full","tty":false,
                     "volumes":{"root":{}},"disk":{"volume":"root"},"pmems":0,"pmem_links":{},
-                    "interfaces":10,"uplink":"none","links":{},"frozen":false,"guest_checkpoint":false,"exportable":true
+                    "interfaces":2,"uplink":"none","links":{},"frozen":false,"guest_checkpoint":false,"exportable":true
                 })
             },
             |vm| vm["spec"].clone(),
@@ -443,7 +460,13 @@ impl<'a> Catalog<'a> {
         if let Some(policy) = &r.checkpoint {
             cfg["checkpoint"] = json!(policy);
         }
-        configure_vm(&mut cfg, r.guest_checkpoint, r.memory_mib, r.pmems)?;
+        configure_vm(
+            &mut cfg,
+            r.guest_checkpoint,
+            r.memory_mib,
+            r.pmems,
+            r.interfaces,
+        )?;
         if let Some(backend) = r.backend {
             cfg["backend"] = json!(backend);
         } else if firmware {

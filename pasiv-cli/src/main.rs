@@ -38,6 +38,31 @@ struct Cli {
     op: Op,
 }
 
+#[derive(Clone)]
+struct Endpoint {
+    interface: u8,
+    vlan: Option<u16>,
+}
+
+impl std::str::FromStr for Endpoint {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        let (interface, vlan) = match s.split_once('.') {
+            Some((interface, tag)) => {
+                let vlan = tag.parse::<u16>().context("Expected interface.VLAN")?;
+                ensure!((1..=4094).contains(&vlan), "VLAN must be 1–4094");
+                (interface, Some(vlan))
+            }
+            None => (s, None),
+        };
+        Ok(Self {
+            interface: interface.parse().context("Expected a numeric interface")?,
+            vlan,
+        })
+    }
+}
+
 #[derive(Subcommand)]
 enum Op {
     /// Print the private login link and wait for browser approval
@@ -105,7 +130,7 @@ enum Op {
     Update {
         vm: String,
         /// Allow this VM to request checkpoints (requires full checkpoints)
-        #[arg(long, action=clap::ArgAction::Set, num_args=0..=1, require_equals=true, default_missing_value="true", required_unless_present_any=["memory_mib","pmems"])]
+        #[arg(long, action=clap::ArgAction::Set, num_args=0..=1, require_equals=true, default_missing_value="true", required_unless_present_any=["memory_mib","pmems","interfaces"])]
         guest_checkpoint: Option<bool>,
         /// Memory in MiB (0 = host capacity). Live on Firecracker, cold boot only on Cloud Hypervisor
         #[arg(long)]
@@ -113,6 +138,9 @@ enum Op {
         /// Number of persistent memory slots
         #[arg(long)]
         pmems: Option<u8>,
+        /// Number of network interfaces (requires a stopped VM without a checkpoint)
+        #[arg(long)]
+        interfaces: Option<u8>,
     },
     #[command(about = "Show a VM by name or ID\n")]
     Inspect { vm: String },
@@ -137,14 +165,19 @@ enum Op {
     /// Declare one end of a link. The peer must declare the exact reverse link.
     Link {
         vm: String,
-        /// Local interface number (0 is available without an uplink)
-        interface: u8,
+        /// Local interface or interface.VLAN (1–4094). Interface 0 requires no uplink.
+        interface: Endpoint,
         /// Global VM ID, including for peers in other namespaces
         peer: String,
-        peer_interface: u8,
+        /// Peer interface or interface.VLAN. The two VLAN IDs may differ.
+        peer_interface: Endpoint,
     },
     /// Remove the local end of a link
-    Unlink { vm: String, interface: u8 },
+    Unlink {
+        vm: String,
+        /// Local interface or interface.VLAN
+        interface: Endpoint,
+    },
     /// Create or resize an owned volume, preserving its grants
     Volume {
         vm: String,
@@ -275,6 +308,9 @@ struct Run {
     /// Number of persistent memory slots
     #[arg(help_heading = "VM settings", long)]
     pmems: Option<u8>,
+    /// Number of network interfaces (default 2, inherited on copy)
+    #[arg(help_heading = "VM settings", long)]
+    interfaces: Option<u8>,
     /// Enable or disable nested virtualization on x86-64
     #[arg(help_heading = "VM settings", long,num_args=0..=1,require_equals=true,default_missing_value="true")]
     nested: Option<bool>,
@@ -728,8 +764,9 @@ fn run() -> Result<()> {
             guest_checkpoint,
             memory_mib,
             pmems,
+            interfaces,
         } => c.edit(&vm, |spec| {
-            catalog::configure_vm(spec, guest_checkpoint, memory_mib, pmems)
+            catalog::configure_vm(spec, guest_checkpoint, memory_mib, pmems, interfaces)
         }),
         Op::Volume {
             vm,
