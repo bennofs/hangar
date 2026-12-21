@@ -175,6 +175,68 @@ fn provision(api: &Api, template: &Value, coordinator: bool) -> Result<Value> {
         .inspect_err(|_| import::discard_vm(api, &vm))
 }
 
+pub(super) const CLIENT: &str = "_nix_client";
+
+// Freeze only the disk. In particular no secrets, PMEM references, network
+// leases, running processes or guest random state can cross client boundaries.
+pub(super) fn prepared_client(c: &Catalog, store: &Managed, progress: &Progress) -> Result<Value> {
+    let api = c.api;
+    let builder = &store.template;
+    use sha2::{Digest, Sha256};
+    let script = include_bytes!("../../nix/nix-boot.sh");
+    let mut hash = Sha256::new();
+    hash.update(script);
+    for arch in ["amd64", "arm64"] {
+        hash.update(import::GuestPlatform::for_arch(arch)?.init);
+    }
+    let version = format!("{:x}", hash.finalize());
+    let previous = c.lookup(CLIENT)?;
+    if let Some(vm) = previous {
+        let data = c.record(vm);
+        ensure!(
+            data["nix"] == "client-template"
+                && data["template"] == builder["vm"]
+                && vm["spec"]["frozen"] == true
+                && vm["status"]["state"] == "stopped"
+                && vm["spec"]["pmem_links"]["0"].is_null()
+                && vm["spec"]["links"]["1"].is_null()
+                && vm["checkpoint"] != "full",
+            "Incompatible {CLIENT}. Check the frozen client template"
+        );
+    }
+    let seed = if let Some(vm) = previous.filter(|vm| c.record(vm)["version"] == version) {
+        vm.clone()
+    } else {
+        progress.stage("Preparing the reusable Nix client disk");
+        let vm = provision(api, builder, false)?;
+        (|| -> Result<Value> {
+            let tools = start_tools(api, &vm)?;
+            let guest = Builder { api, vm: &tools };
+            let platform = guest.platform()?;
+            // Existing builders retain their original boot script. Update
+            // only the private client copy, never the running coordinator.
+            guest.exec(&["sh", "-ec", "cat > /mnt/bin/pasiv-nix-boot"], &script[..])?;
+            guest
+                .exec(&[BOOT, "seed-client"], platform.init)
+                .context("Could not initialize the Nix client template")?;
+            let stopped = api.mutate("stop", &tools, json!({}))?;
+            let frozen = c.freeze_vm(&stopped)?;
+            c.bind_name(
+                &frozen,
+                CLIENT,
+                json!({"nix":"client-template","template":builder["vm"],"version":version}),
+            )?;
+            if let Some(old) = previous {
+                eprintln!("pasiv: Retained the previous {CLIENT} as VM {}", old["vm"]);
+            }
+            Ok(frozen)
+        })()
+        .inspect_err(|_| import::discard_vm(api, &vm))?
+    };
+    progress.stage("Copying the prepared Nix client disk");
+    api.mutate("copy", &seed, json!({}))
+}
+
 pub(super) fn client(
     c: &Catalog,
     managed: Option<&Managed>,

@@ -407,7 +407,11 @@ pasiv remove-volume "$vm" scratch
 # image with outbound access. For a development CLI set PASIV_NIX_BOOTSTRAP_SRC
 # to a trusted source tar with flake.nix, flake.lock and nix-boot.sh at its root.
 # Each disk carries its own /bin/pasiv-nix-boot alongside the image.
-# The CLI freezes _nix_builder and copies it for each client and build.
+# The CLI freezes _nix_builder for builds. With a managed store it also
+# prepares _nix_client once. This frozen disk has no network or store link.
+# Every launch boots a new copy and enrolls it with a fresh identity.
+# On a terminal, Nix shows native build and download counters on stderr
+# for --packages, --flake and --system. Set PASIV_NIX_TIMINGS=1 for timings.
 # With Weirwall it also copies the template to create the managed _nix_store.
 # Use a fresh namespace for deployments with a legacy shared _nix_store.
 # The CLI does not migrate those stores or their enrolled clients.
@@ -438,6 +442,9 @@ if [[ ${PASIV_TEST_NIX:-} == 1 ]]; then
 
     pasiv nix "$vm" -d --store-size 128GiB --packages hello git
     test "$(pasiv inspect _nix_builder | jq -er .vm)" = "$builder"
+    seed=$(pasiv inspect _nix_client | jq -er '
+      select(.frozen and .status.state == "stopped" and .checkpoint == "none"
+             and .spec.links == {} and .spec.pmem_links == {}) | .vm')
     test "$(pasiv nix --show-store-size)" = "$((128 << 30))"
 
     # Change the capacity while the client runs. Both standalone commands
@@ -471,6 +478,9 @@ if [[ ${PASIV_TEST_NIX:-} == 1 ]]; then
 
   # Separate the guest command from package names with --.
   pasiv nix "$vm" --tty=false --packages hello -- hello
+  if [[ -z ${PASIV_NIX_COORDINATOR:-} ]]; then
+    test "$(pasiv inspect _nix_client | jq -er .vm)" = "$seed"
+  fi
   pasiv rm "$vm"
 
   # Point PASIV_TEST_FLAKE at a locked flake with a devShell named dev.

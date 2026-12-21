@@ -48,7 +48,7 @@ fn edit<T>(
     bail!("Too many concurrent Nix coordinator updates")
 }
 
-fn configure(api: &Api, store: &Value, op: &str, vid: u16) -> Result<()> {
+pub(super) fn configure(api: &Api, store: &Value, op: &str, vid: u16) -> Result<()> {
     Builder { api, vm: store }
         .exec(&[BOOT, op, &vid.to_string()], io::empty())
         .with_context(|| format!("Failed to run {op} for VLAN {vid}"))?;
@@ -118,7 +118,6 @@ pub(super) fn connect(api: &Api, store: &Value, client: &mut Value) -> Result<u1
     );
     spec["links"]["1"] = json!({"vm":store["vm"],"interface":1,"vlan":vid});
     *client = api.mutate("update", client, json!({"spec":spec}))?;
-    configure(api, store, "coordinator-link", vid)?;
     Ok(vid)
 }
 

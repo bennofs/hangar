@@ -144,7 +144,7 @@ pub(super) struct GuestPlatform {
 }
 
 impl GuestPlatform {
-    fn for_arch(arch: &str) -> Result<Self> {
+    pub(super) fn for_arch(arch: &str) -> Result<Self> {
         match arch {
             "x86_64" | "amd64" => Ok(Self {
                 oci_arch: "amd64",
@@ -229,7 +229,7 @@ fn receive(r: UnixStream) -> Result<Vec<u8>> {
     }
 }
 
-fn exec_stream(r: UnixStream, input: impl Read + Send) -> Result<Vec<u8>> {
+pub(super) fn exec_stream(r: UnixStream, input: impl Read + Send) -> Result<Vec<u8>> {
     let socket = r.try_clone()?;
     thread::scope(|scope| {
         let sender = scope.spawn(|| {

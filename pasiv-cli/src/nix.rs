@@ -1,9 +1,39 @@
-//! Provision through the tools initrd. Only the installed disk is used by run.
+//! Provision managed clients directly on their installed disk.
 use super::*;
 use import::{Builder, INTERRUPTED};
-use std::{io::Seek, os::unix::ffi::OsStrExt, process::Stdio, sync::atomic::Ordering};
+use std::{
+    io::{IsTerminal, Seek},
+    os::unix::ffi::OsStrExt,
+    process::Stdio,
+    sync::atomic::Ordering,
+};
 
 const BOOT: &str = "/mnt/bin/pasiv-nix-boot";
+
+const INSTALLED_BOOT: &str = "/bin/pasiv-nix-boot";
+
+struct Client<'a> {
+    guest: Builder<'a>,
+    installed: bool,
+}
+
+impl Client<'_> {
+    fn exec(&self, args: &[&str], input: impl Read + Send) -> Result<Vec<u8>> {
+        if !self.installed {
+            return self.guest.exec(args, input);
+        }
+        let job = Job {
+            args: args.iter().map(|arg| arg.to_string()).collect(),
+            tty: false,
+        };
+        let socket = self.guest.api.workload(self.guest.vm, Guest::Run(job))?;
+        import::exec_stream(socket, input)
+    }
+
+    fn boot(&self) -> &'static str {
+        if self.installed { INSTALLED_BOOT } else { BOOT }
+    }
+}
 
 fn start_tools(api: &Api, vm: &Value) -> Result<Value> {
     let vm = api.start(vm, true, false)?;
@@ -244,7 +274,7 @@ impl Source {
         }
     }
 
-    fn prepare(self, builder: &Builder, system: Option<&str>, progress: &Progress) -> Result<()> {
+    fn prepare(self, builder: &Client, system: Option<&str>, progress: &Progress) -> Result<()> {
         let target = match self.kind {
             "nixos" => format!("NixOS system {}", self.names[0]),
             "devshell" => format!("development shell {}", self.names[0]),
@@ -276,7 +306,18 @@ impl Source {
             (self.kind.to_owned(), self.names, self.archive)
         };
         progress.stage(format!("Preparing {target} in the guest"));
-        let mut args = vec![BOOT, "prepare", &mode];
+        let mut args = Vec::new();
+        let columns;
+        if io::stderr().is_terminal() && std::env::var("TERM").as_deref() != Ok("dumb") {
+            let width = rustix::termios::tcgetwinsize(io::stderr())
+                .map(|w| w.ws_col)
+                .unwrap_or(0);
+            columns = format!("PASIV_NIX_COLUMNS={}", if width == 0 { 80 } else { width });
+            args.extend(["/bin/env", columns.as_str()]);
+            progress.stage("");
+            eprintln!("pasiv: Preparing {target} in the guest");
+        }
+        args.extend([builder.boot(), "prepare", &mode]);
         args.extend(values.iter().map(String::as_str));
         match file {
             Some(data) => builder.exec(&args, data),
@@ -305,7 +346,7 @@ impl Nix {
         let existing = c.lookup(name)?;
         let nixos = self.nixos.is_some();
         ensure!(
-            !matches!(name, "_nix_store" | "_nix_builder"),
+            !matches!(name, "_nix_store" | "_nix_builder" | store::CLIENT),
             "Reserved Nix VM name"
         );
         if let Some(vm) = existing {
@@ -352,6 +393,9 @@ impl Nix {
             progress.stage("Restoring the Nix store network link");
             links::resume(api, store, vm)?;
         }
+        // An existing coordinator can service a prepared client. Keep
+        // standalone enrollment and initial namespace setup compatible.
+        let installed = fresh && managed.is_some() && c.lookup(store::STORE)?.is_some();
         let mut vm = match existing {
             Some(vm) => {
                 if vm["status"]["state"] == "running" {
@@ -360,6 +404,7 @@ impl Nix {
                 }
                 vm.clone()
             }
+            None if installed => store::prepared_client(c, managed.as_ref().unwrap(), &progress)?,
             None => store::client(c, managed.as_ref(), &self.store, &progress)?,
         };
         let tty = self.tty.unwrap_or(true);
@@ -367,15 +412,38 @@ impl Nix {
         let result = (|| -> Result<()> {
             let vlan = if fresh && let Some(store) = store {
                 progress.stage("Connecting the VM to the Nix store network");
-                Some(links::connect(api, store, &mut vm)?.to_string())
+                if installed {
+                    vm["spec"]["tty"] = json!(!nixos && tty);
+                }
+                let vid = links::connect(api, store, &mut vm)?;
+                if installed {
+                    progress.stage("Booting the prepared Nix client");
+                    // The coordinator can configure its end of the VLAN while
+                    // the client boots. Join before enrollment or cleanup.
+                    thread::scope(|scope| -> Result<()> {
+                        let link =
+                            scope.spawn(|| links::configure(api, store, "coordinator-link", vid));
+                        vm = api.start(&vm, false, true)?;
+                        link.join()
+                            .map_err(|_| anyhow::anyhow!("Nix network setup panicked"))?
+                    })?;
+                } else {
+                    links::configure(api, store, "coordinator-link", vid)?;
+                }
+                Some(vid.to_string())
             } else {
                 None
             };
-            progress.stage("Booting the tools VM and mounting the Nix disk");
-            vm = start_tools(api, &vm)?;
-            tools = true;
+            if !installed {
+                progress.stage("Booting the tools VM and mounting the Nix disk");
+                vm = start_tools(api, &vm)?;
+                tools = true;
+            }
             let id = vm["vm"].as_str().context("Missing VM ID")?;
-            let builder = Builder { api, vm: &vm };
+            let builder = Client {
+                guest: Builder { api, vm: &vm },
+                installed,
+            };
             if fresh {
                 let (op, target) = match vlan.as_deref() {
                     Some(vid) => ("enroll-link", vid),
@@ -386,7 +454,7 @@ impl Nix {
                 };
                 progress.stage("Enrolling the VM with the Nix coordinator");
                 let output = builder
-                    .exec(&[BOOT, op, target, id], io::empty())
+                    .exec(&[builder.boot(), op, target, id], io::empty())
                     .context("Nix enrollment failed")?;
                 let owner = std::str::from_utf8(&output)?.trim();
                 ensure!(
@@ -408,12 +476,16 @@ impl Nix {
                     .exec(&[BOOT, "resume", id], io::empty())
                     .context("Could not resume NixOS enrollment")?;
             }
-            let builder = Builder { api, vm: &vm };
+            let builder = Client {
+                guest: Builder { api, vm: &vm },
+                installed,
+            };
             let mut system = None;
-            if fresh || self.local_eval {
+            if (fresh && !installed) || self.local_eval {
                 progress.stage("Preparing the Nix guest system");
-                let platform = builder.platform()?;
-                if fresh {
+                let arch = builder.exec(&["uname", "-m"], io::empty())?;
+                let platform = import::GuestPlatform::for_arch(std::str::from_utf8(&arch)?.trim())?;
+                if fresh && !installed {
                     builder
                         .exec(&[BOOT, "install-init"], platform.init)
                         .context("Could not install /.pasiv-init")?;
@@ -428,12 +500,22 @@ impl Nix {
             }
             // Report the final roots even when a NixOS update failed midway.
             let prepared = source.prepare(&builder, system, &progress);
+            if installed && !nixos {
+                prepared?;
+                ensure!(
+                    !INTERRUPTED.load(Ordering::Relaxed),
+                    "Nix setup interrupted"
+                );
+                progress.stage("Starting the Nix environment");
+                c.bind_name(&vm, name, json!({"nix":kind}))?;
+                return Ok(());
+            }
             progress.stage("Reporting Nix roots and shutting down the client");
             let shutdown = builder
-                .exec(&[BOOT, "shutdown"], io::empty())
+                .exec(&[builder.boot(), "shutdown"], io::empty())
                 .context("Could not shut down the Nix client");
             prepared.and(shutdown)?;
-            progress.stage("Stopping the tools VM");
+            progress.stage("Stopping the provisioning VM");
             api.mutate("stop", &vm, json!({}))?;
             tools = false;
             ensure!(
@@ -468,7 +550,7 @@ impl Nix {
             return Err(e);
         }
         drop(progress);
-        if !self.command.is_empty() {
+        if !self.command.is_empty() || (installed && !nixos) {
             api.process(
                 &vm,
                 Process::Main {

@@ -16,6 +16,7 @@ impl Progress {
         let (tx, rx) = mpsc::channel();
         let worker = thread::spawn(move || {
             let start = Instant::now();
+            let trace = std::env::var_os("PASIV_NIX_TIMINGS").is_some();
             let delay = Duration::from_secs(1);
             let mut next = start + delay;
             let mut stage = String::from("Connecting to Pasiv");
@@ -23,13 +24,18 @@ impl Progress {
                 match rx.recv_timeout(next.saturating_duration_since(Instant::now())) {
                     Ok(Some(message)) => {
                         stage = message;
+                        if trace && !stage.is_empty() {
+                            eprintln!("pasiv: {:.3}s {stage}", start.elapsed().as_secs_f64());
+                        }
                         // A new stage can bring a reminder forward, never postpone it.
                         next = next.min(Instant::now() + delay);
                     }
                     Ok(None) | Err(RecvTimeoutError::Disconnected) => return,
                     Err(RecvTimeoutError::Timeout) => {
                         let elapsed = start.elapsed().as_secs();
-                        let _ = writeln!(io::stderr(), "pasiv: {stage} ({elapsed}s elapsed)");
+                        if !stage.is_empty() {
+                            let _ = writeln!(io::stderr(), "pasiv: {stage} ({elapsed}s elapsed)");
+                        }
                         next = Instant::now() + Duration::from_secs(10);
                     }
                 }

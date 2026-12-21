@@ -141,7 +141,14 @@ func (c Config) advance() {
 		reply := c.rpc(Request{Op: "online", Boot: bootID()}, nil)
 		online = &reply.View
 		if reply.Fetcher != nil && os.Getenv("PASIV_NIX_FETCHER_CACHE") == "1" {
-			safe(func() { c.copyFetcher(*reply.Fetcher, "/run/pasiv-fetcher.erofs") })
+			// This uses a separate metadata descriptor. Mount and register
+			// the store concurrently, but finish verification before serving.
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				safe(func() { c.copyFetcher(*reply.Fetcher, "/run/pasiv-fetcher.erofs") })
+			}()
+			defer func() { <-done }()
 		}
 	}
 	c.replay()

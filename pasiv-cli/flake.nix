@@ -20,7 +20,10 @@
             flake.lock *.nix nix-boot.sh go.mod go.sum *.go cmd native
         '';
         cli = {
-          src = craneLib.cleanCargoSource ./.;
+          src = pkgs.lib.cleanSourceWith {
+            src = ./.;
+            filter = path: type: craneLib.filterCargoSources path type || path == toString ./nix/nix-boot.sh;
+          };
           strictDeps = true;
         };
         init = arch: cross:

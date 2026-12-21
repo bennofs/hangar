@@ -751,10 +751,18 @@ fn boot() -> Result<()> {
             let mut signals = signal_hook::iterator::Signals::new([SIGUSR2, SIGTERM])?;
             thread::spawn(move || {
                 for signal in signals.forever() {
-                    if nix_active()
-                        && let Err(error) = nix_boot("shutdown")
-                    {
-                        eprintln!("pasiv: {error:#}");
+                    if nix_active() {
+                        if let Err(error) = nix_boot("shutdown") {
+                            eprintln!("pasiv: {error:#}");
+                        }
+                        // Interactive Bash ignores SIGTERM. Hang up the Nix
+                        // console on explicit poweroff, including detached shells.
+                        if signal == SIGUSR2
+                            && let Some(Main::Running(job)) = MAIN.lock().unwrap().as_ref()
+                            && job.tty
+                        {
+                            let _ = process::kill_process(job.pid, Signal::HUP);
+                        }
                     }
                     if signal == SIGUSR2 {
                         let _ = poweroff();

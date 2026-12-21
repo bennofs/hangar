@@ -58,6 +58,19 @@ of the stopped template. Keep the template free of credentials and
 role-specific state. The coordinator can start new builders after the CLI
 exits. Restarting a VM reuses the bootstrap on its own disk.
 
+With an existing managed store, the CLI prepares a frozen disk named
+`_nix_client` once from the builder. It contains the guest init, a formatted
+sparse StoreFS image and the bootstrap database. It has no client identity,
+WireGuard key, peer link, attached store or running VM. Each launch boots
+a fresh copy, enrolls it and attaches the store before evaluating in place.
+Package and development shells start on that boot. NixOS reboots into
+systemd after preparing the selected system. The CLI refreshes the disk
+when its init or boot script changes.
+
+On a terminal the guest runs Nix with a private PTY for native progress
+counters. The command's stdout stays separate for scripts and system paths.
+Set `PASIV_NIX_TIMINGS=1` to print elapsed time at each setup step.
+
 For tools boots, the CLI mounts the disk at `/mnt` and runs
 `/mnt/bin/pasiv-nix-boot` to prepare the VM. On a normal boot, the client
 init detects `/etc/pasiv-nix-client` and runs `/bin/pasiv-nix-boot restore`
@@ -82,10 +95,13 @@ It publishes the cache as an EROFS image in the arena. Only the coordinator
 chooses the flake and schedules refreshes. An unsuccessful refresh leaves
 the previous image available. The first client may start before publication.
 
-During guest evaluation, the tools VM copies the advertised image from
+During guest evaluation, the client copies the advertised image from
 read-only PMEM, verifies its digest and mounts a private writable overlay.
 Nix can update its own SQLite database and fetch other inputs without
-changing the shared image. Package installs still use `nix build nixpkgs#ATTR`.
+changing the shared image. For one package, `nix eval --read-only` can resolve a
+cached single output without writing the build graph. Nix validates that
+path and registers a root. Misses and other package selections use
+`nix build nixpkgs#ATTR`.
 Local evaluation skips this step. If no usable image is available, Nix
 fetches as usual. Two rotating slots each hold up to 256 MiB and count
 toward arena usage. A client cannot supply an image or trigger a refresh.
@@ -305,7 +321,9 @@ normal Nix state directory so it finds the standard socket.
 
 The daemon starts one adapter process per connection. Nix handles the
 handshake, worker protocol, local path queries, additions and result links.
-Additions enqueue immutable paths for background upload. The daemon checks
+Additions enqueue immutable paths for background upload. The uploader waits
+15 seconds after startup so a short shell can exit without a speculative
+upload. A build miss synchronizes its required inputs immediately. The daemon checks
 for publications every second. `pasiv-nix-client sync` explicitly flushes the queue
 and updates the mount. For ordinary input-addressed builds that allow substitution,
 the adapter asks the coordinator for just the missing requested outputs.

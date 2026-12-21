@@ -2,6 +2,7 @@ package pasivnix
 
 import (
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -60,6 +61,15 @@ func (c Config) frozen() bool {
 	return load(c.State+"/shutdown", &v) && v.Boot == bootID()
 }
 
+// Even --print-live deletes and prints non-store entries. Never send
+// filesystem housekeeping names as roots. Other entries still go through
+// the coordinator's strict store path validation.
+func liveRoots(output string) []string {
+	return slices.DeleteFunc(strings.Fields(output), func(p string) bool {
+		return p == prefix+trash || p == prefix+"lost+found"
+	})
+}
+
 func (c Config) reportRoots(final bool) {
 	defer lock(c.State + "/ack.lock")()
 	defer lock(c.State + "/client.lock")()
@@ -71,9 +81,11 @@ func (c Config) reportRoots(final bool) {
 	}
 	m := c.mounted()
 	require(m.active() && !load(c.State+"/pending-view", &pendingView{}), "incomplete publication")
-	roots := strings.Fields(run(nil, "nix-store", "--store", "local", "--gc", "--print-live"))
 	root := c.openRoot(true, false)
 	defer unix.Close(root)
+	// client.lock excludes route retirement while Nix removes the trash.
+	roots := liveRoots(run(nil, "nix-store", "--store", "local", "--gc", "--print-live"))
+	ensureTrash(root)
 	_, meta := c.activeImages()
 	pins := c.storePins(root, m.publishedPins(meta))
 	req := Request{Op: "roots", Boot: m.Boot, Since: m.Generation, Round: m.Round, Roots: roots, Pins: pins}

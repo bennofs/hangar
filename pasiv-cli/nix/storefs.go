@@ -65,6 +65,10 @@ func prepareRoot(root int, original unix.Stat_t) {
 	// chown may clear set-ID bits, so restore the full guest mode last.
 	check(unix.Fchown(root, int(original.Uid), int(original.Gid)))
 	check(unix.Fchmod(root, uint32(original.Mode)&07777))
+	ensureTrash(root)
+}
+
+func ensureTrash(root int) {
 	if err := unix.Mkdirat(root, trash, 0700); err != unix.EEXIST {
 		check(err)
 	}

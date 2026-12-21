@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"syscall"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -42,10 +43,20 @@ func (c Config) daemon() {
 	listener := must(net.ListenUnix("unix", &net.UnixAddr{Name: c.Socket, Net: "unix"}))
 	defer listener.Close()
 	check(os.Chmod(c.Socket, 0666))
-	go periodically(c.refresh)
+	go func() {
+		// The initial refresh just completed synchronously.
+		time.Sleep(time.Second)
+		periodically(c.refresh)
+	}()
 	go periodically(c.acknowledge)
 	go c.periodicReports()
-	go periodically(func() { c.flush(nil) })
+	// Let short-lived shells finish without racing a speculative upload
+	// of the entire evaluation. Realisation misses still push their input
+	// closure synchronously, and explicit sync is unaffected.
+	go func() {
+		time.Sleep(15 * time.Second)
+		periodically(func() { c.flush(nil) })
+	}()
 	c.accept(listener, adapter, helper)
 }
 

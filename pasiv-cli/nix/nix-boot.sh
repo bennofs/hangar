@@ -233,7 +233,7 @@ UNIT
     ln -s ../pasiv-nix.service "$units/multi-user.target.wants/"
 }
 
-# Only the tools VM uses the seed. Keep SQLite journals, Git locks and
+# Keep SQLite journals, Git locks and
 # newly fetched inputs on a private writable overlay.
 fetcher_cache() {
     [ -s /run/pasiv-fetcher.erofs ] || return 0
@@ -245,11 +245,55 @@ fetcher_cache() {
     echo "Pasiv: using the coordinator's nixpkgs flake cache" >&2
 }
 
+# Nix enables its native activity display only on a terminal. Give it a
+# private PTY after consuming the upload. Preserve stdout for system paths
+# and print-dev-env, and never interpolate flake arguments into shell code.
+run_nix() (
+    if [ -z "${PASIV_NIX_COLUMNS:-}" ]; then exec nix "$@"; fi
+    tmp=$(mktemp -d)
+    trap 'rm -rf "$tmp"' EXIT
+    printf '%s\0' "$@" > "$tmp/args"
+    export tmp TERM=xterm-256color
+    export SHELL=$(command -v bash)
+    script -qef -c '
+        stty cols "$PASIV_NIX_COLUMNS" rows 24 -onlcr
+        mapfile -d "" -t args < "$tmp/args"
+        exec nix --log-format bar "${args[@]}" > "$tmp/out"
+    ' /dev/null </dev/null >&2 || exit $?
+    cat "$tmp/out"
+)
+
+# A private copy of the builder disk can be initialized before it has an
+# identity, network peer or store. The volume snapshot shares these blocks.
+seed_client() {
+    install_disk
+    rm /mnt/etc/pasiv-nix-client
+    cat > /mnt/.pasiv-init
+    chmod 755 /mnt/.pasiv-init
+    mkdir -p "$state/upper" "$state/work"
+    mount -t overlay overlay -o "lowerdir=/nix/store,upperdir=$state/upper,workdir=$state/work" /nix/store
+    local_store --load-db < /etc/pasiv-nix-registration
+    truncate -s 256G "$state/store.img"
+    mkfs.ext4 -q -F -b 4096 -E nodiscard,assume_storage_prezeroed=1,lazy_journal_init=1 "$state/store.img"
+    # The first boot starts without a workload. After provisioning, the
+    # standard entrypoint is persisted for all subsequent cold boots.
+    cat > /mnt/bin/pasiv-nix-entry <<'ENTRY'
+#!/run/busybox sh
+if [ ! -f /etc/pasiv-nix-env ]; then exec "$@"; fi
+exec /bin/bash -c 'declare -ar pasiv_args=("$@"); source /etc/pasiv-nix-env && exec "${pasiv_args[@]}"' pasiv-nix "$@"
+ENTRY
+    chmod 755 /mnt/bin/pasiv-nix-entry
+    cat > /mnt/.pasiv.json <<JSON
+{"args":["/bin/bash"],"env":["HOME=/root","USER=root","SHELL=/bin/bash","PATH=$PATH:/usr/bin","NIX_REMOTE=daemon"],"dir":"/","entrypoint":["/bin/pasiv-nix-entry"]}
+JSON
+    touch /mnt/etc/pasiv-nix-seed
+}
+
 prepare() {
     kind=$1
     shift
     [ "$#" -gt 0 ] || fail "missing workload"
-    [ -x /mnt/.pasiv-init ] || fail "install-init required"
+    [ -x "$root"/.pasiv-init ] || fail "install-init required"
     case "$kind" in
         packages|devshell|nixos) export PASIV_NIX_FETCHER_CACHE=1 ;;
     esac
@@ -258,7 +302,7 @@ prepare() {
         start_client connect
     else
         start_client enrolled
-        local_store --load-db < /etc/pasiv-nix-registration
+        if [ -n "$root" ]; then local_store --load-db < /etc/pasiv-nix-registration; fi
     fi
     fetcher_cache || echo "Pasiv: could not mount the fetcher cache, using local Nix fetching" >&2
     case "$kind" in
@@ -290,41 +334,69 @@ prepare() {
                 [ "$#" = 1 ] || fail "expected one system derivation"
                 set -- "$1^out"
             fi
-            system=$(nix build --no-link --print-out-paths "$@")
+            system=$(run_nix build --no-link --print-out-paths "$@")
             [ -x "$system/init" ] || fail "missing NixOS stage 2"
             # One atomic rename selects the boot target and its GC root.
             # Keep the old target intact through evaluation and realization.
             if [ ! -f /run/pasiv-nix-resume ]; then
                 ln -s "$roots/system" /nix/var/nix/profiles/system
-                ln -s /nix/var/nix/profiles/system/init /mnt/sbin/init
-                touch /mnt/etc/pasiv-nix-nixos
-                echo '{"env":["HOME=/root","PATH=/run/current-system/sw/bin:/bin","NIX_REMOTE=daemon"]}' > /mnt/.pasiv.json
+                ln -s /nix/var/nix/profiles/system/init "$root"/sbin/init
+                touch "$root"/etc/pasiv-nix-nixos
+                echo '{"env":["HOME=/root","PATH=/run/current-system/sw/bin:/bin","NIX_REMOTE=daemon"]}' > "$root"/.pasiv.json
             fi
             ln -sfn "$system" "$roots/system.next"
             mv -Tf "$roots/system.next" "$roots/system"
             return
             ;;
         devshell|local-devshell)
-            nix print-dev-env --profile "$roots/devshell" "$@" > /mnt/etc/pasiv-nix-env
+            run_nix print-dev-env --profile "$roots/devshell" "$@" > "$root"/etc/pasiv-nix-env
             ;;
         packages|local-packages)
-            i=0
             for pkg do
+                shift
                 if [ "$kind" = packages ]; then pkg="nixpkgs#$pkg"; else pkg="$pkg^*"; fi
-                i=$((i + 1))
-                nix build --out-link "$roots/package-$i" "$pkg"
+                set -- "$@" "$pkg"
             done
-            echo 'for p in /nix/var/nix/gcroots/package-*; do export PATH="$p/bin:$PATH"; done' > /mnt/etc/pasiv-nix-env
+            # For a single-output cache hit, read-only evaluation avoids
+            # registering hundreds of build-time derivations. Still let Nix
+            # validate the path and register its GC root. A miss or a complex
+            # installable follows the normal flake build path.
+            if [ "$kind" = packages ] && [ "$#" = 1 ] && [ -n "${XDG_CACHE_HOME:-}" ]; then
+                out=$(run_nix eval --read-only --raw --apply '
+                    p: if p.type or "" == "derivation" && p.outputs or [] == ["out"]
+                       then p.outPath else ""
+                ' "$1") || out=
+                case "$out" in
+                    /nix/store/*) if [ -e "$out" ]; then set -- "$out"; fi ;;
+                esac
+            fi
+            run_nix build --out-link "$roots/package-1" "$@"
+            echo 'for p in /nix/var/nix/gcroots/package-*; do export PATH="$p/bin:$PATH"; done' > "$root"/etc/pasiv-nix-env
             ;;
     esac
-    cat > /mnt/.pasiv.json <<JSON
+    write_defaults
+}
+
+write_defaults() {
+    cat > "$root"/.pasiv.json <<JSON
 {"args":["/bin/bash"],"env":["HOME=/root","USER=root","SHELL=/bin/bash","PATH=$PATH:/usr/bin","NIX_REMOTE=daemon"],"dir":"/","entrypoint":["/bin/bash","-c","declare -ar pasiv_args=(\"\$@\"); source /etc/pasiv-nix-env && exec \"\${pasiv_args[@]}\"","pasiv-nix"]}
 JSON
 }
 
+root=/mnt
+if [ "$0" = /bin/pasiv-nix-boot ]; then root=; fi
 case "${1:-}" in
     restore) [ ! -f /run/pasiv-nix-active ] || exit 0 ;;
-    enroll|enroll-link|coordinator-init|builder) disk new ;;
+    enroll|enroll-link)
+        if [ -n "$root" ]; then
+            disk new
+        else
+            [ -f /etc/pasiv-nix-seed ] || fail "expected an unenrolled client"
+            "$bb" rm /etc/pasiv-nix-seed
+            "$bb" touch /run/pasiv-nix-disk /etc/pasiv-nix-client
+        fi
+        ;;
+    seed-client|coordinator-init|builder) disk new ;;
     resume) disk resume "$2" ;;
     coordinator-serve) [ -f /run/pasiv-nix-disk ] || disk existing ;;
     coordinator-ready)
@@ -345,6 +417,7 @@ case "${1:-}" in
 esac
 bootstrap
 case "$1" in
+    seed-client) seed_client ;;
     enroll|enroll-link)
         [ "$#" = 3 ] && [ -n "$3" ] || fail "expected endpoint and VM ID"
         if [ "$1" = enroll-link ]; then
@@ -352,14 +425,14 @@ case "$1" in
             [ "${#3}" = 24 ] || fail "invalid VM ID"
             client_link "$2"
         fi
-        install_disk
+        if [ -n "$root" ]; then install_disk; fi
         if [ "$1" = enroll-link ]; then
             printf '%s\n' "$2" > "$state/peer-vid"
             set -- enroll "$peer:9601" "$3"
         fi
         echo "$3" > "$state/vm-id"
         id=$(pasiv-nix-client enroll "$2" "$3")
-        cp /etc/pasiv-nix.json /mnt/etc/
+        if [ -n "$root" ]; then cp /etc/pasiv-nix.json /mnt/etc/; fi
         printf '%s\n' "$id"
         ;;
     resume)
