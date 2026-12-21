@@ -20,7 +20,7 @@ fn start_tools(api: &Api, vm: &Value) -> Result<Value> {
 
 #[derive(Args)]
 struct StoreOptions {
-    /// Weirwall origin reachable from the new coordinator
+    /// Override the Weirwall origin advertised to the new coordinator
     #[arg(long, env = "PASIV_NIX_GUEST_WEIRWALL_URL")]
     guest_weirwall_url: Option<String>,
     /// Trusted pasiv-nix source tar for building the template in development

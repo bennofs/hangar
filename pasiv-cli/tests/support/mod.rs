@@ -23,6 +23,7 @@ pub(super) fn run_with_input(
             format!("http://{}", listener.local_addr().unwrap()),
         )
         .env("WEIRWALL_TOKEN", "access_test")
+        .env_remove("PASIV_NIX_GUEST_WEIRWALL_URL")
         .env("PASIV_NAMESPACE", "test")
         .args(args)
         .stdin(stdin)

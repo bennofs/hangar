@@ -182,6 +182,24 @@ pub(super) fn client(
     }
 }
 
+fn validate_guest_url(url: &str) -> Result<()> {
+    let origin = reqwest::Url::parse(url).context("Invalid guest Weirwall URL")?;
+    ensure!(
+        matches!(origin.scheme(), "http" | "https")
+            && origin.username().is_empty()
+            && origin.password().is_none()
+            && origin.path() == "/"
+            && origin.query().is_none()
+            && origin.fragment().is_none(),
+        "Expected an HTTP(S) Weirwall origin"
+    );
+    ensure!(
+        !matches!(origin.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")),
+        "Set --guest-weirwall-url to a Weirwall origin reachable from the VM"
+    );
+    Ok(())
+}
+
 pub(super) fn ensure_running(c: &Catalog, options: &StoreOptions) -> Result<Managed> {
     let api = c.api;
     if let Some(vm) = c.lookup(STORE)? {
@@ -216,24 +234,10 @@ pub(super) fn ensure_running(c: &Catalog, options: &StoreOptions) -> Result<Mana
             "Creating {STORE} needs authenticated Weirwall access. Use --weirwall-url without PASIV_SOCKET or supply --coordinator"
         )
     };
-    let url = options
-        .guest_weirwall_url
-        .as_deref()
-        .unwrap_or_else(|| client.origin());
-    let origin = reqwest::Url::parse(url).context("Invalid guest Weirwall URL")?;
-    ensure!(
-        matches!(origin.scheme(), "http" | "https")
-            && origin.username().is_empty()
-            && origin.password().is_none()
-            && origin.path() == "/"
-            && origin.query().is_none()
-            && origin.fragment().is_none(),
-        "Expected an HTTP(S) Weirwall origin"
-    );
-    ensure!(
-        !matches!(origin.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")),
-        "Set --guest-weirwall-url to a Weirwall origin reachable from the VM"
-    );
+    let explicit_url = options.guest_weirwall_url.as_deref();
+    if let Some(url) = explicit_url {
+        validate_guest_url(url)?;
+    }
     let path = options
         .weir_wasm
         .as_deref()
@@ -245,6 +249,17 @@ pub(super) fn ensure_running(c: &Catalog, options: &StoreOptions) -> Result<Mana
     let mut grant = None;
     let result = (|| -> Result<Value> {
         let vm = start_tools(api, &vm)?;
+        let url = if let Some(url) = explicit_url {
+            url
+        } else {
+            let url = match &vm["status"]["weirwall_url"] {
+                Value::Null => client.origin(),
+                Value::String(url) => url,
+                _ => bail!("Invalid guest Weirwall URL"),
+            };
+            validate_guest_url(url)?;
+            url
+        };
         let token = client.delegate(
             &wasm,
             json!({

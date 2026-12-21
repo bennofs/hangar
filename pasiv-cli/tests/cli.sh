@@ -411,8 +411,11 @@ pasiv remove-volume "$vm" scratch
 # With Weirwall it also copies the template to create the managed _nix_store.
 # Use a fresh namespace for deployments with a legacy shared _nix_store.
 # The CLI does not migrate those stores or their enrolled clients.
-# If the login URL is loopback, set PASIV_NIX_GUEST_WEIRWALL_URL to an
-# origin reachable from the store VM. For an existing coordinator, use
+# When creating the store, pasiv uses the Weirwall origin advertised by the
+# started VM (http://<gateway>:1055 with forwarding enabled), falling back
+# to the login origin. If that origin is unreachable from the VM, override it
+# with --guest-weirwall-url or PASIV_NIX_GUEST_WEIRWALL_URL.
+# For an existing coordinator, use
 # --coordinator HOST:9601 or PASIV_NIX_COORDINATOR (also works over a socket).
 if [[ ${PASIV_TEST_NIX:-} == 1 ]]; then
   example '13. Start a Nix environment and reuse the installed disk'

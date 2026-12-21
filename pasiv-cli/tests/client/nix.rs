@@ -266,6 +266,62 @@ fn explicit_coordinator_and_fresh_vm_only() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("already exists"));
 }
 
+fn start_store(l: &TcpListener, advertised: Option<Value>) -> Value {
+    state(l);
+    seed_template(l);
+    copy_template(l, "store-id");
+    let s = accept(l);
+    let spec = request(&s)["spec"].clone();
+    assert_eq!(spec["volumes"]["store"]["size_bytes"], 1u64 << 40);
+    assert_eq!(spec["pmem_links"]["0"], json!({"volume":"store"}));
+    assert_eq!(spec["uplink"], "outbound");
+    assert_eq!(spec["interfaces"], 2);
+    let mut vm = json!({"vm":"store-id","spec":spec,"generation":1,"status":{"boot":"initrd"}});
+    reply(&s, vm.clone());
+    if let Some(url) = advertised {
+        vm["status"]["weirwall_url"] = url;
+    }
+    assert_eq!(call(l, "start", "store-id", &vm)["initrd"], true);
+    mount_disk(l, "store-id");
+    vm
+}
+
+#[test]
+fn invalid_guest_origin_discards_store_before_delegation() {
+    let source = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(source.path(), b"pinned-source").unwrap();
+    let path = source.path().to_str().unwrap();
+    // Missing and null advertisements fall back to the test server's loopback origin.
+    for (advertised, error) in [
+        (None, "reachable from the VM"),
+        (Some(Value::Null), "reachable from the VM"),
+        (
+            Some(json!("https://guest.example/path")),
+            "HTTP(S) Weirwall origin",
+        ),
+        (Some(json!(false)), "Invalid guest Weirwall URL"),
+    ] {
+        let out = run(
+            &[
+                "nix",
+                "--bootstrap-src",
+                path,
+                "--weir-wasm",
+                path,
+                "--store-size",
+                "64GiB",
+            ],
+            |l| {
+                start_store(l, advertised);
+                call(l, "kill", "store-id", &json!({}));
+                call(l, "delete", "store-id", &json!({}));
+            },
+        );
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains(error));
+    }
+}
+
 #[test]
 fn automatic_store_delegates_only_to_the_scoped_weir_and_revokes_on_failure() {
     let wasm = tempfile::NamedTempFile::new().unwrap();
@@ -284,28 +340,18 @@ fn automatic_store_delegates_only_to_the_scoped_weir_and_revokes_on_failure() {
             source.path().to_str().unwrap(),
             "--weir-wasm",
             wasm.path().to_str().unwrap(),
-            "--guest-weirwall-url",
-            "https://guest.example",
         ];
-        if size_only {
+        let gateway = "http://192.0.2.1:1055";
+        let expected_url = if size_only {
+            args.extend(["--guest-weirwall-url", "https://guest.example"]);
             args.extend(["--store-size", "64GiB"]);
+            "https://guest.example"
         } else {
             args.extend(["packages", "-d", "--packages", "hello", "git"]);
-        }
+            gateway
+        };
         let out = run(&args, |l| {
-            state(l);
-            seed_template(l);
-            copy_template(l, "store-id");
-            let s = accept(l);
-            let spec = request(&s)["spec"].clone();
-            assert_eq!(spec["volumes"]["store"]["size_bytes"], 1u64 << 40);
-            assert_eq!(spec["pmem_links"]["0"], json!({"volume":"store"}));
-            assert_eq!(spec["uplink"], "outbound");
-            assert_eq!(spec["interfaces"], 2);
-            let vm = json!({"vm":"store-id","spec":spec,"generation":1,"status":{"boot":"initrd"}});
-            reply(&s, vm.clone());
-            assert_eq!(call(l, "start", "store-id", &vm)["initrd"], true);
-            mount_disk(l, "store-id");
+            let vm = start_store(l, Some(json!(gateway)));
             let (s, headers) = http(l, "POST /weir", None);
             assert!(headers.contains("application/cbor"));
             let Cbor::Map(reg) = recv_frame(&s) else {
@@ -332,7 +378,7 @@ fn automatic_store_delegates_only_to_the_scoped_weir_and_revokes_on_failure() {
             let input = exec(
                 l,
                 "store-id",
-                json!([BOOT, "coordinator-init", "https://guest.example"]),
+                json!([BOOT, "coordinator-init", expected_url]),
                 "",
                 i32::from(fail),
             );
