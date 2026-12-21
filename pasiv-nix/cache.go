@@ -56,7 +56,7 @@ func (s *Store) streamCache(adapter, cache string, paths []string) map[string]*O
 	// One full-duplex socket per independent NAR stream. The control
 	// pipes carry only metadata, selection and live Nix activity events.
 	var sockets []*os.File
-	for range 8 {
+	for range min(16, cap(s.poolSlots)) {
 		pair := must(unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0))
 		local, peer := os.NewFile(uintptr(pair[0]), "parser"), os.NewFile(uintptr(pair[1]), "cache")
 		defer local.Close()
@@ -84,7 +84,13 @@ func (s *Store) streamCache(adapter, cache string, paths []string) map[string]*O
 		var infos map[string]cachePath
 		message(r, &infos)
 		selected := s.missingCachePaths(paths, infos)
-		lanes := min(len(sockets), len(selected))
+		if s.claims != nil && len(selected) > 0 {
+			s.releaseCache = s.claims.claim(selected)
+			s.refresh()
+			selected = s.missingCachePaths(paths, infos)
+		}
+		lanes, release := s.poolSlots.borrow(min(len(sockets), len(selected)))
+		defer release()
 		check(json.NewEncoder(stdin).Encode(struct {
 			Paths []string
 			Lanes int
@@ -234,7 +240,10 @@ func (s *Store) missingCachePaths(outputs []string, infos map[string]cachePath) 
 }
 
 func (s *Store) substitute(drv string, outputs []string) bool {
-	defer s.lockOutput(outputs[0])()
+	for _, p := range outputs {
+		defer s.lockOutput(p)()
+	}
+	defer s.poolSlots.acquire()()
 	s.refresh()
 	var missing []string
 	for _, p := range outputs {
@@ -250,6 +259,12 @@ func (s *Store) substitute(drv string, outputs []string) bool {
 		label = outputs[0]
 	}
 	status(s.events, "Pasiv: checking trusted caches for "+label)
+	defer func() {
+		if s.releaseCache != nil {
+			s.releaseCache()
+			s.releaseCache = nil
+		}
+	}()
 	records := s.fetch(missing)
 	if records == nil {
 		return false

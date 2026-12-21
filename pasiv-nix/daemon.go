@@ -44,6 +44,7 @@ func (c Config) daemon() {
 	check(os.Chmod(c.Socket, 0666))
 	go periodically(c.refresh)
 	go periodically(c.acknowledge)
+	go c.periodicReports()
 	go periodically(func() { c.flush(nil) })
 	c.accept(listener, adapter, helper)
 }

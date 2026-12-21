@@ -80,7 +80,7 @@ func (c Config) apply(v View, prune, replay bool) {
 	pub := readPublication(volume, v, active, newRound)
 	collect := newRound && c.Role != "builder"
 	require(!collect || v.Reset, "collection requires a full catalog")
-	candidates := m.retentionCandidates(volume, collect)
+	candidates := c.bootCandidates(m, volume, collect)
 	private, dead := retainedPaths(candidates, pub.known, collect, prune)
 	if !active {
 		m.Reused = nil

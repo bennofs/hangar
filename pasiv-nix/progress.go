@@ -17,6 +17,7 @@ type frame struct {
 	Sources  map[string]string `json:",omitempty"`
 	Activity json.RawMessage   `json:",omitempty"`
 	Build    string            `json:",omitempty"`
+	Finished string            `json:",omitempty"`
 	Built    bool              `json:",omitempty"`
 	Status   string            `json:",omitempty"`
 	Error    string            `json:",omitempty"`

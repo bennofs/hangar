@@ -92,7 +92,8 @@ class PasivStore final : public LocalStore {
         // is always a plain Status string, even when it looks like Nix JSON.
         Activity root(*logger, actRealise);
         std::map<ActivityId, Activity> transfers;
-        std::optional<Activity> builds, building;
+        std::optional<Activity> builds;
+        std::map<std::string, Activity> building;
         uint64_t completed = 0;
         std::string pending, tail;
         auto emit = [&](std::string line) {
@@ -109,13 +110,13 @@ class PasivStore final : public LocalStore {
             } else if (msg.contains("Build")) {
                 auto drv = msg.at("Build").get<std::string>();
                 if (!builds) builds.emplace(*logger, actBuilds, Logger::Fields{}, root.id);
-                building.emplace(*logger, lvlInfo, actBuild, "building '" + drv + "'",
+                building.try_emplace(drv, *logger, lvlInfo, actBuild, "building '" + drv + "'",
                     Logger::Fields{drv, "Pasiv", uint64_t(1), uint64_t(1)}, builds->id);
-                builds->progress(completed, completed + 1, 1);
-            } else if (msg.contains("Built") && building) {
-                building.reset();
+                builds->progress(completed, completed + building.size(), building.size());
+            } else if (msg.contains("Built") && !building.empty()) {
+                building.erase(msg.value("Finished", building.begin()->first));
                 ++completed;
-                builds->progress(completed, completed);
+                builds->progress(completed, completed + building.size(), building.size());
             } else {
                 emit(msg.at("Status").get<std::string>());
             }
@@ -139,7 +140,7 @@ class PasivStore final : public LocalStore {
                          .standardOut = &output});
             if (!pending.empty()) throw Error("truncated Pasiv progress event");
         } catch (const ExecError &) {
-            if (building) builds->progress(completed, completed + 1, 0, 1);
+            if (!building.empty()) builds->progress(completed, completed + building.size(), 0, building.size());
             if (tail.empty()) throw;
             if (verbosity >= lvlNotice)
                 throw Error("Pasiv %s failed for %s", op, printStorePath(path));

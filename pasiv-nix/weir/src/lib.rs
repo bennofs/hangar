@@ -12,6 +12,9 @@ type Result<T> = std::result::Result<T, Denial>;
 #[serde(deny_unknown_fields)]
 struct Config {
     namespace: String,
+    client_namespace: Option<String>,
+    #[serde(default)]
+    initrd_builder: bool,
     owner: String,
     template: String,
     result_bytes: u64,
@@ -21,6 +24,13 @@ struct Config {
 #[serde(deny_unknown_fields)]
 struct Start {
     job: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Client {
+    action: String,
+    vm: String,
 }
 
 #[derive(Deserialize)]
@@ -101,6 +111,74 @@ impl Pasiv<'_> {
         Err(Denial::new(409, "concurrent Pasiv volume updates"))
     }
 
+    // Keep the namespace and the sole editable grant in trusted configuration.
+    // Only the exact Pasiv lookup error means the VM no longer exists.
+    async fn client(&self, Client { action, vm }: Client) -> Result<()> {
+        if vm.len() != 24
+            || !vm
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            || vm == self.cfg.owner
+            || vm == self.cfg.template
+        {
+            return Err(Denial::new(400, "invalid client VM"));
+        }
+        let state = match action.as_str() {
+            "state" | "grant" => {
+                let ns = self
+                    .cfg
+                    .client_namespace
+                    .as_ref()
+                    .unwrap_or(&self.cfg.namespace);
+                let conn = self.ctx.open("pasiv");
+                conn.send(
+                    to_vec(&fields([
+                        ("namespace", text(ns)),
+                        ("version", Value::Integer(1)),
+                        ("op", text("get")),
+                        ("kind", text("vm")),
+                        ("id", text(&vm)),
+                    ]))
+                    .unwrap(),
+                );
+                let bytes = conn.recv().await?.ok_or_else(malformed)?;
+                let mut info: Fields = from_slice(&bytes).map_err(|_| malformed())?;
+                client_state(&mut info, &vm)?
+            }
+            "revoke" => "revoked".to_string(),
+            _ => return Err(Denial::new(400, "invalid client action")),
+        };
+        if action == "grant" && state == "deleted" {
+            return Err(Denial::new(404, "unknown client VM"));
+        }
+        if action != "state" {
+            self.edit(&self.cfg.owner, |spec| {
+                let store = child(child(spec, "volumes")?, "store")?;
+                let share = map(store
+                    .entry(text("share"))
+                    .or_insert_with(|| Value::Map(Fields::new())))?;
+                if share.get(&text(&vm)).is_some_and(|x| *x != text("ro")) {
+                    return Err(Denial::new(409, "conflicting store grant"));
+                }
+                if action == "grant" {
+                    share.insert(text(&vm), text("ro"));
+                } else {
+                    share.remove(&text(&vm));
+                }
+                Ok(())
+            })
+            .await?;
+        }
+        self.ctx.respond(
+            to_vec(&fields([
+                ("state", text(&state)),
+                ("owner", text(&self.cfg.owner)),
+            ]))
+            .unwrap(),
+        );
+        Ok(())
+    }
+
     async fn destroy(&self, vm: &str) -> Result<()> {
         let args = fields([("kind", text("vm")), ("id", text(vm))]);
         let mut info = self.call("get", args.clone()).await?;
@@ -129,13 +207,28 @@ impl Pasiv<'_> {
         .await?;
         self.call(
             "start",
-            fields([("vm", text(vm)), ("exec", Value::Bool(true))]),
+            fields([
+                ("vm", text(vm)),
+                (
+                    if self.cfg.initrd_builder {
+                        "initrd"
+                    } else {
+                        "exec"
+                    },
+                    Value::Bool(true),
+                ),
+            ]),
         )
         .await?;
-        let args = Value::Array(vec![
-            text("/usr/local/bin/pasiv-nix-builder"),
-            Value::Text(job),
-        ]);
+        let args = Value::Array(if self.cfg.initrd_builder {
+            vec![
+                text("/bin/pasiv-nix-boot"),
+                text("builder"),
+                Value::Text(job),
+            ]
+        } else {
+            vec![text("/usr/local/bin/pasiv-nix-builder"), Value::Text(job)]
+        });
         let conn = self.request(
             "exec",
             fields([
@@ -280,9 +373,37 @@ fn destination(bytes: &[u8], length: u64) -> Result<u64> {
     Ok(offset)
 }
 
+fn client_state(info: &mut Fields, vm: &str) -> Result<String> {
+    if let Some(error) = info.get(&text("error")) {
+        if *error == text("unknown VM") && info.len() == 1 {
+            return Ok("deleted".into());
+        }
+        return Err(Denial::new(502, "client VM lookup failed"));
+    }
+    if info.get(&text("vm")) != Some(&text(vm)) {
+        return Err(malformed());
+    }
+    let status = child(info, "status")?;
+    let Some(Value::Text(state)) = status.get(&text("state")) else {
+        return Err(malformed());
+    };
+    Ok(if state == "stopped"
+        && status.get(&text("running")) == Some(&Value::Bool(false))
+        && status.get(&text("checkpoint")) == Some(&text("none"))
+    {
+        "stopped"
+    } else {
+        "active"
+    }
+    .into())
+}
+
 pub async fn handle(ctx: &Context, input: Bytes) -> Result<()> {
     let cfg: Config = serde_cbor::value::from_value(ctx.env().configuration)
         .map_err(|_| Denial::new(500, "invalid Pasiv Nix configuration"))?;
+    if let Ok(client) = from_slice::<Client>(&input) {
+        return Pasiv { ctx, cfg }.client(client).await;
+    }
     let err = || Denial::new(400, "expected a base64 job");
     let Start { job } = from_slice(&input).map_err(|_| err())?;
     if job.is_empty()
@@ -301,6 +422,30 @@ weirwall_weir::export!(handle);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn client_lookup_fails_closed() {
+        for error in ["unknown VM: backend", "permission denied", "timeout"] {
+            assert!(client_state(&mut fields([("error", text(error))]), "vm").is_err());
+        }
+        assert_eq!(
+            client_state(&mut fields([("error", text("unknown VM"))]), "vm").unwrap(),
+            "deleted"
+        );
+        for (state, checkpoint, expected) in [
+            ("paused", false, "active"),
+            ("stopped", true, "active"),
+            ("stopped", false, "stopped"),
+        ] {
+            let status = fields([
+                ("state", text(state)),
+                ("running", Value::Bool(false)),
+                ("checkpoint", text(if checkpoint { "full" } else { "none" })),
+            ]);
+            let mut info = fields([("vm", text("vm")), ("status", Value::Map(status))]);
+            assert_eq!(client_state(&mut info, "vm").unwrap(), expected);
+        }
+    }
 
     #[test]
     fn only_release_the_current_builders_grants() {

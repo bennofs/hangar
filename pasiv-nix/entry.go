@@ -13,6 +13,10 @@ func Run(role string, start func(Config, []string)) {
 			os.Exit(1)
 		}
 	}()
+	if role == "client" && len(os.Args) > 1 && os.Args[1] == "enroll" {
+		enroll(os.Args[2:])
+		return
+	}
 	c := config()
 	require(c.Role == role, "wrong role in configuration")
 	check(os.Setenv("NIX_STATE_DIR", c.State+"/nix-state"))

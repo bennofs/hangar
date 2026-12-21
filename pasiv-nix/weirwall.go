@@ -18,9 +18,16 @@ import (
 // Exchange a coordinator-only credential for one named weir. Neither this
 // process nor the client needs permission to invoke the Pasiv API directly.
 func (c Config) weirStream() io.ReadWriteCloser {
-	require(c.WeirwallURL != "" && c.Weir != "" && c.CredentialFile != "", "coordinator has no configured build weir")
+	require(c.WeirwallURL != "", "coordinator has no configured build weir")
 	base := strings.TrimRight(c.WeirwallURL, "/")
-	credential := strings.TrimSpace(string(must(os.ReadFile(c.CredentialFile))))
+	file := c.WeirTokenFile
+	if file != "" {
+		require(c.Weir == "" && c.CredentialFile == "", "conflicting Weirwall credentials")
+	} else {
+		require(c.Weir != "" && c.CredentialFile != "", "missing Weirwall credentials")
+		file = c.CredentialFile
+	}
+	credential := strings.TrimSpace(string(must(os.ReadFile(file))))
 	require(credential != "", "empty Weirwall credential")
 	// The upgraded stream can live for the duration of a build. Bound only
 	// connection establishment and headers, and never redirect credentials.
@@ -29,20 +36,24 @@ func (c Config) weirStream() io.ReadWriteCloser {
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
 	defer client.CloseIdleConnections()
-	req := must(http.NewRequest("POST", base+"/session/token", bytes.NewReader(jsonBytes(map[string]string{"weir": c.Weir}))))
-	req.Header.Set("Authorization", "Bearer "+credential)
-	req.Header.Set("Content-Type", "application/json")
-	res := must(client.Do(req))
-	defer res.Body.Close()
-	require(res.StatusCode == http.StatusOK, "Weirwall session: "+res.Status)
-	var session struct{ Token string }
-	check(json.NewDecoder(io.LimitReader(res.Body, 65536)).Decode(&session))
-	require(session.Token != "", "Weirwall returned an empty token")
-	req = must(http.NewRequest("GET", base+"/stream", nil))
-	req.Header.Set("Authorization", "Bearer "+session.Token)
+	token := credential
+	if c.WeirTokenFile == "" {
+		req := must(http.NewRequest("POST", base+"/session/token", bytes.NewReader(jsonBytes(map[string]string{"weir": c.Weir}))))
+		req.Header.Set("Authorization", "Bearer "+credential)
+		req.Header.Set("Content-Type", "application/json")
+		res := must(client.Do(req))
+		defer res.Body.Close()
+		require(res.StatusCode == http.StatusOK, "Weirwall session: "+res.Status)
+		var session struct{ Token string }
+		check(json.NewDecoder(io.LimitReader(res.Body, 65536)).Decode(&session))
+		require(session.Token != "", "Weirwall returned an empty token")
+		token = session.Token
+	}
+	req := must(http.NewRequest("GET", base+"/stream", nil))
+	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Connection", "Upgrade")
 	req.Header.Set("Upgrade", "weirwall/1")
-	res = must(client.Do(req))
+	res := must(client.Do(req))
 	stream, ok := res.Body.(io.ReadWriteCloser)
 	if res.StatusCode != http.StatusSwitchingProtocols || !ok || !strings.EqualFold(res.Header.Get("Upgrade"), "weirwall/1") {
 		res.Body.Close()
@@ -64,7 +75,7 @@ func (s *Store) launch(job Job) Extent {
 	defer conn.Close()
 	dec, enc := cbor.NewDecoder(conn), cbor.NewEncoder(conn)
 	var lease string
-	if len(s.Clients) > 0 {
+	if s.managed() {
 		f := must(os.CreateTemp(s.State+"/builders", "job-"))
 		lease = f.Name()
 		check(f.Close())

@@ -1,6 +1,7 @@
 package pasivnix
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -9,6 +10,10 @@ import (
 )
 
 func (c Config) authorizedKeys() []string {
+	if c.dynamic() {
+		require(len(c.Clients) == 0 && len(c.AppendOnlyClients) == 0, "dynamic clients cannot be mixed with static clients")
+		return nil
+	}
 	keys := c.Clients
 	if len(keys) == 0 {
 		keys = c.AppendOnlyClients
@@ -25,22 +30,50 @@ func (c Config) authorizedKeys() []string {
 
 func (c Config) Coordinator(args []string) {
 	keys := c.authorizedKeys()
-	if len(c.Clients) > 0 {
+	if c.managed() {
+		c.thresholds()
+		check(os.MkdirAll(c.State+"/reports", 0700))
 		check(os.MkdirAll(c.State+"/builders", 0700))
 	}
 	s := openStore(c)
 	defer s.f.Close()
+	if c.dynamic() && len(args) > 0 {
+		switch args[0] {
+		case "list":
+			check(json.NewEncoder(os.Stdout).Encode(append([]member{}, s.Peers...)))
+			return
+		case "add":
+			require(len(args) == 3, "add VM_ID PUBLIC_KEY")
+			check(json.NewEncoder(os.Stdout).Encode(s.addMember(args[1], args[2])))
+			return
+		case "delete":
+			require(len(args) == 2, "delete VM_ID")
+			s.deleteMember(args[1], false)
+			return
+		}
+	}
 	if len(args) > 0 && args[0] == "gc" {
 		s.collect(args[1:])
 		return
 	}
-	require(len(args) == 1 && args[0] == "serve", "usage: pasiv-nix-coordinator serve|gc [keep-path ...]")
+	require(len(args) == 1 && args[0] == "serve", "usage: pasiv-nix-coordinator serve|gc [keep-path ...]|list|add VM_ID PUBLIC_KEY|delete VM_ID")
+	if c.dynamic() {
+		s.restorePeers()
+		l := must(net.Listen("tcp", c.EnrollmentAddress))
+		defer l.Close()
+		go c.enrollments(l)
+	}
+	if c.managed() {
+		go c.maintenance()
+	}
 	listener := c.listen()
 	defer listener.Close()
 	c.acceptClients(listener, keys)
 }
 
 func (c Config) acceptClients(l net.Listener, keys []string) {
+	c.poolSlots = c.workerPool()
+	c.claims = &cacheClaims{}
 	for {
 		conn, err := l.Accept()
 		if err != nil {
@@ -63,7 +96,7 @@ func (c Config) session(conn net.Conn, keys []string) {
 		}
 	}()
 	c.peer = c.wireGuardPeer(conn.RemoteAddr().(*net.TCPAddr).AddrPort().Addr().Unmap())
-	require(slices.Contains(keys, c.peer), "unauthorized WireGuard peer")
+	require(c.dynamic() || slices.Contains(keys, c.peer), "unauthorized WireGuard peer")
 	s := openStore(c)
 	defer s.f.Close()
 	s.serve(conn, conn)

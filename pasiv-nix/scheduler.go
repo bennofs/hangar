@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -102,7 +103,7 @@ func (p *Plan) allowSubstitutes() bool {
 	return !ok || v == "1"
 }
 
-func (s *Store) build(drv string, launch func(Job) Extent) []string {
+func (s *Store) realise(drv string, g *buildGraph) []string {
 	pathName(drv)
 	o := s.Objects[drv]
 	require(o != nil && o.Plan != nil, "unregistered derivation")
@@ -126,9 +127,9 @@ func (s *Store) build(drv string, launch func(Job) Extent) []string {
 	if len(s.TrustedCaches) > 0 && plan.allowSubstitutes() && s.substitute(drv, outputs) {
 		return outputs
 	}
+	g.dependencies(plan)
 	for input, spec := range plan.Inputs.Drvs {
 		dep := prefix + input
-		s.build(dep, launch)
 		for _, name := range spec.Outputs {
 			inputs = append(inputs, s.Objects[dep].Plan.Outputs[name].Path)
 		}
@@ -140,6 +141,7 @@ func (s *Store) build(drv string, launch func(Job) Extent) []string {
 	for _, p := range outputs {
 		defer s.lockOutput(p)()
 	}
+	defer s.poolSlots.acquire()()
 	s.refresh()
 	if complete() {
 		return outputs
@@ -154,11 +156,19 @@ func (s *Store) build(drv string, launch func(Job) Extent) []string {
 	if s.events != nil {
 		send(s.events, frame{Build: drv})
 	}
+	launch := g.launch
+	if launch == nil {
+		launch = s.launch
+	}
 	extent := launch(Job{Drv: drv, Outputs: outputs, View: s.view(0)})
 	trees := unpack(s.f, extent.Offset, extent.Length, len(outputs))
+	verified := make([]*Object, len(outputs))
+	s.poolSlots.verify(len(outputs), func(i int) {
+		verified[i] = inspect(s.f, trees[i], candidates)
+	})
 	records := map[string]*Object{}
 	for i, p := range outputs {
-		obj := inspect(s.f, trees[i], candidates)
+		obj := verified[i]
 		obj.Drv = drv
 		records[p] = obj
 		if old := s.Objects[p]; old != nil {
@@ -174,13 +184,16 @@ func (s *Store) build(drv string, launch func(Job) Extent) []string {
 	status(s.events, "Pasiv: publishing "+drv)
 	s.publish(records)
 	if s.events != nil {
-		send(s.events, frame{Built: true})
+		send(s.events, frame{Built: true, Finished: drv})
 	}
 	return outputs
 }
 
 // Newline-framed control messages with explicitly sized binary source bodies.
 type Request struct {
+	Boot     string   `json:",omitempty"`
+	Roots    []string `json:",omitempty"`
+	Private  []Extent `json:",omitempty"`
 	Round    int      `json:",omitempty"`
 	Pins     []Extent `json:",omitempty"`
 	Op, Path string
@@ -190,6 +203,7 @@ type Request struct {
 type Upload struct {
 	Refs   []string
 	Text   bool
+	Infer  bool `json:",omitempty"`
 	Flat   bool `json:",omitempty"`
 	Length int64
 	Drv    json.RawMessage
@@ -216,9 +230,12 @@ func message(r *bufio.Reader, v any) {
 }
 func (s *Store) serve(in io.Reader, out io.Writer) {
 	defer reportFailure(out)
-	if len(s.Clients) > 0 {
+	if s.managed() {
 		defer shared(s.State + "/gc.lock")()
 		s.refresh()
+		if s.dynamic() {
+			require(slices.Contains(s.Clients, s.peer), "unknown dynamic peer")
+		}
 	}
 	s.events = out
 	r := bufio.NewReader(in)
@@ -270,7 +287,11 @@ func (s *Store) serve(in io.Reader, out io.Writer) {
 			reply.Paths = req.Paths
 		}
 	case "build":
-		reply.Paths = s.build(req.Path, s.launch)
+		reply.Paths = s.build(req.Path, nil)
+	case "online", "roots", "shutdown":
+		if s.managed() {
+			s.recordClient(req)
+		}
 	case "pins":
 		s.report(s.peer, req.Round, req.Since, req.Pins)
 	case "catchup":
@@ -294,6 +315,17 @@ func (s *Store) serve(in io.Reader, out io.Writer) {
 	default:
 		panic(fmt.Errorf("unknown operation"))
 	}
+	if s.managed() {
+		switch req.Op {
+		case "sync":
+			s.touch(req.Paths)
+		case "build", "substitute":
+			s.touch(reply.Paths)
+		}
+	}
 	reply.View = s.updates(req.Since)
+	if req.Op == "online" {
+		reply.View = s.view(0)
+	}
 	send(out, frame{Result: &reply})
 }

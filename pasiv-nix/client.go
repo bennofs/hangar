@@ -19,6 +19,10 @@ type Info struct {
 func (c Config) rpc(req Request, inputs map[string]Info) Response {
 	in := c.dialCoordinator()
 	defer in.Close()
+	switch req.Op {
+	case "online", "roots", "shutdown", "pins":
+		check(in.SetDeadline(time.Now().Add(time.Minute)))
+	}
 	out := bufio.NewReader(in)
 	enc := json.NewEncoder(in)
 	check(enc.Encode(req))
@@ -56,7 +60,8 @@ func (c Config) rpc(req Request, inputs map[string]Info) Response {
 			kind := response.Sources[p]
 			u.Text = kind == "text" || strings.HasPrefix(info.CA, "text:sha256:")
 			u.Flat = kind == "flat" || strings.HasPrefix(info.CA, "fixed:sha256:")
-			require(u.Text || u.Flat || kind == "source" || strings.HasPrefix(info.CA, "fixed:r:sha256:"), "unsupported input or client build output: "+p)
+			u.Infer = info.CA == "" && kind == ""
+			require(u.Infer || u.Text || u.Flat || kind == "source" || strings.HasPrefix(info.CA, "fixed:r:sha256:"), "unsupported input or client build output: "+p)
 			func() {
 				f := must(os.CreateTemp("", "source-"))
 				defer os.Remove(f.Name())
@@ -112,6 +117,9 @@ func (c Config) flush(roots []string) {
 	// unrelated evaluations. Inputs are immutable and the coordinator
 	// coalesces overlapping publications after checking their NAR hashes.
 	if roots == nil {
+		if c.frozen() {
+			return
+		}
 		defer lock(c.State + "/upload.lock")()
 		for _, e := range must(os.ReadDir(c.State + "/queue")) {
 			if !strings.HasPrefix(e.Name(), ".") {
@@ -125,10 +133,23 @@ func (c Config) flush(roots []string) {
 	c.push(roots)
 }
 func (c Config) advance() {
+	require(!c.frozen(), "client shut down")
+	// Do not fall back to an older manifest slot after a clean stop.
+	// Its metadata may already have been reclaimed.
+	var online *View
+	if c.VM != "" && !c.mounted().active() {
+		reply := c.rpc(Request{Op: "online", Boot: bootID()}, nil)
+		online = &reply.View
+	}
 	c.replay()
 	m := c.mounted()
 	if !m.active() {
-		v := c.manifest().view(0)
+		var v View
+		if online != nil {
+			v = *online
+		} else {
+			v = c.manifest().view(0)
+		}
 		require(v.Generation >= m.Generation, "missing boot manifest")
 		c.install(v)
 		return
@@ -167,7 +188,9 @@ func periodically(task func()) {
 
 func (c Config) refresh() {
 	defer lock(c.State + "/client.lock")()
-	c.advance()
+	if !c.frozen() {
+		c.advance()
+	}
 }
 
 // These commands run only in the client VM. The native adapter calls realise
@@ -176,6 +199,12 @@ func (c Config) Client(argv []string) {
 	require(len(argv) > 0, "usage: pasiv-nix-client daemon|sync|prune")
 	op, args := argv[0], argv[1:]
 	switch op {
+	case "connect":
+		c.connect()
+		return
+	case "shutdown":
+		c.reportRoots(true)
+		return
 	case "daemon", "sync", "prune", "realise", "refresh":
 	default:
 		panic("unknown client command")
@@ -233,6 +262,7 @@ func (c Config) Client(argv []string) {
 			r = c.rpc(Request{Op: "build", Path: args[0], Since: since}, nil)
 		}
 		defer lock(c.State + "/client.lock")()
+		require(!c.frozen(), "client shut down")
 		c.replay()
 		if gen := c.mounted().Generation; gen < r.View.Generation {
 			if !r.View.Reset {

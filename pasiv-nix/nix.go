@@ -159,7 +159,7 @@ func (d *drvImporter) add(p string, raw json.RawMessage) *Object {
 }
 func (s *Store) addSource(p string, u Upload, r io.Reader) *Object {
 	refs, length := u.Refs, u.Length
-	require(!(u.Text && u.Flat) && (u.Text || len(refs) == 0), "invalid source method or references")
+	require(!(u.Text && u.Flat) && (u.Text || u.Infer || len(refs) == 0), "invalid source method or references")
 	require(!strings.HasSuffix(p, ".drv"), "expected source")
 	sort.Strings(refs)
 	for i, ref := range refs {
@@ -167,9 +167,20 @@ func (s *Store) addSource(p string, u Upload, r io.Reader) *Object {
 	}
 	pos := s.reserve(length)
 	must(io.CopyN(io.NewOffsetWriter(s.f, pos), r, length))
+	defer s.poolSlots.acquire()()
 	tree := unpack(s.f, pos, length, 1)[0]
 	obj := inspect(s.f, tree, nil)
 	kind, digest := "source", must(hex.DecodeString(obj.Hash))
+	// nix-store --import drops content-address metadata. Derive the
+	// method by validating the complete identity, never from a client hash.
+	if u.Infer {
+		require(!u.Text && !u.Flat, "ambiguous source method")
+		if len(refs) != 0 || sourcePath(kind, pathName(p), digest, nil) != p {
+			u.Text = sourcePath("text", pathName(p), flat(s.f, tree, sha256.New()), refs) == p
+			u.Flat = !u.Text
+			require(!u.Flat || len(refs) == 0, "invalid imported references")
+		}
+	}
 	if u.Text {
 		kind = "text"
 		digest = flat(s.f, tree, sha256.New())

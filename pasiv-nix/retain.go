@@ -107,7 +107,7 @@ type Ack struct {
 func (c Config) pinSnapshot(round int) (Request, bool) {
 	defer lock(c.State + "/client.lock")()
 	m := c.mounted()
-	if !m.active() || m.Round != round || load(c.State+"/pending-view", &pendingView{}) {
+	if c.frozen() || !m.active() || m.Round != round || load(c.State+"/pending-view", &pendingView{}) {
 		return Request{}, false
 	}
 	root := c.openRoot(true, false)

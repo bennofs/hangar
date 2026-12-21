@@ -124,9 +124,15 @@ func (s *Store) checkClient(id string, round, gen int) {
 
 func (s *Store) report(id string, round, gen int, pins []Extent) {
 	s.checkClient(id, round, gen)
+	s.validatePins(pins)
+	s.acceptPins(id, pins)
+}
+func (s *Store) validatePins(pins []Extent) {
 	for _, e := range pins {
 		require(e.Offset >= 2*block && e.Length > 0 && e.Offset%block == 0 && e.Length%block == 0 && e.Offset <= s.capacity-e.Length, "invalid pin")
 	}
+}
+func (s *Store) acceptPins(id string, pins []Extent) {
 	defer lock(s.State + "/allocation.lock")()
 	p := s.pool()
 	// Local snapshots include live metadata and blocks already recycled.
@@ -135,7 +141,9 @@ func (s *Store) report(id string, round, gen int, pins []Extent) {
 	if prev, ok := p.Reports[id]; ok {
 		require(len(subtract(pins, prev)) == 0, "cannot acquire new retired blocks")
 	}
-	p.Reports[id] = pins
+	if id != "" {
+		p.Reports[id] = pins
+	}
 	var held []Extent
 	for _, client := range s.Clients {
 		xs, ok := p.Reports[client]
@@ -151,12 +159,15 @@ func (s *Store) report(id string, round, gen int, pins []Extent) {
 	save(s.State+"/pool", p)
 }
 
-// Only the coordinator operator can start a collection. All RPCs hold
+// Manual and automatic collections take the exclusive lease. All RPCs hold
 // shared leases, including the complete lifetime of a builder and its clone.
 func (s *Store) collect(roots []string) {
 	defer lock(s.State + "/gc.lock")()
 	s.refresh()
-	require(len(s.Clients) > 0 && s.Merged.Index.Length > 0, "GC requires a managed store")
+	s.collectLocked(append(roots, s.reportedRoots()...))
+}
+func (s *Store) collectLocked(roots []string) {
+	require(s.managed() && s.Merged.Index.Length > 0, "GC requires a managed store")
 	require(len(must(os.ReadDir(s.State+"/builders"))) == 0, "unresolved builder lease")
 	live := s.closure(roots)
 	if s.Evicted == nil {
@@ -191,6 +202,7 @@ func (s *Store) collect(roots []string) {
 	check(s.f.Sync())
 	save(s.State+"/catalog", s.Catalog)
 	s.announce()
+	s.releaseStopped()
 	fmt.Printf("generation %d: retired %d paths, kept %d; awaiting client pins\n", s.Generation, dead, len(live))
 }
 

@@ -16,6 +16,12 @@ import (
 )
 
 type Config struct {
+	claims                             *cacheClaims
+	Workers, GCHigh, GCLow             int
+	poolSlots                          workers
+	EnrollmentAddress, WeirTokenFile   string
+	WireGuardPort                      uint16
+	ClientIP, Endpoint, VM             string
 	Role                               string
 	WeirwallURL, Weir, CredentialFile  string
 	TrustedCaches                      []string
@@ -30,6 +36,7 @@ type Config struct {
 type Tombstone struct{ Hash, Source string }
 
 type Object struct {
+	Created   int64  `cbor:",omitempty"`
 	Published int    `cbor:",omitempty"`
 	Source    string `cbor:",omitempty"`
 	Tree      *Node
@@ -52,6 +59,8 @@ type View struct {
 	Layers     []Layer
 }
 type Catalog struct {
+	Peers      []member
+	Dynamic    bool
 	Round      int
 	Retired    []Extent
 	Evicted    map[string]Tombstone
@@ -62,6 +71,7 @@ type Catalog struct {
 	Deltas     []Layer
 }
 type Store struct {
+	releaseCache func()
 	Config
 	*Catalog
 	f        *os.File
@@ -79,7 +89,7 @@ func lock(path string) func() {
 // Cache imports and disposable builders share the same output locks.
 // A waiter may never start any download or build activities of its own.
 func (s *Store) lockOutput(p string) func() {
-	path := s.State + "/" + p[len(prefix):len(prefix)+32] + ".lock"
+	path := s.State + "/" + p[len(prefix):] + ".lock"
 	f := must(os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600))
 	err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB)
 	if err == nil {
@@ -124,6 +134,9 @@ func load(path string, v any) bool {
 	return true
 }
 func openStore(c Config) *Store {
+	if c.poolSlots == nil {
+		c.poolSlots = c.workerPool()
+	}
 	f := must(os.OpenFile(c.Volume, os.O_RDWR, 0))
 	s := &Store{Config: c, f: f, adapter: filepath.Join(filepath.Dir(must(os.Executable())), "../libexec/pasiv-nix-adapter"), capacity: must(f.Seek(0, io.SeekEnd))}
 	require(s.capacity > 0 && s.capacity < 1<<44, "invalid arena capacity")
@@ -133,17 +146,22 @@ func openStore(c Config) *Store {
 func (s *Store) refresh() {
 	catalog := &Catalog{Objects: map[string]*Object{}}
 	load(s.State+"/catalog", catalog)
-	if catalog.Generation == 0 {
+	if s.dynamic() {
+		require(catalog.Dynamic || catalog.Generation == 0 && len(catalog.Members) == 0, "cannot change membership mode")
+		catalog.Dynamic = true
+		require(len(catalog.Members) == len(catalog.Peers), "invalid membership")
+		s.Clients = catalog.Members
+	} else if catalog.Generation == 0 && !catalog.Dynamic {
 		catalog.Members = s.Clients
 	}
-	require(slices.Equal(catalog.Members, s.Clients), "GC membership changed")
+	require(catalog.Dynamic == s.dynamic() && slices.Equal(catalog.Members, s.Clients), "GC membership changed")
 	s.Catalog = catalog
 }
 func (s *Store) reserve(size int64) int64 {
 	// Commit allocation before dispatching a clone. Never reuse space after disconnect.
 	defer lock(s.State + "/allocation.lock")()
 	require(size > 0 && size%block == 0, "invalid reservation")
-	if len(s.Clients) > 0 {
+	if s.managed() {
 		var pool Pool
 		load(s.State+"/pool", &pool)
 		for i, e := range pool.Free {
@@ -195,6 +213,7 @@ func (s *Store) publish(records map[string]*Object) {
 			delete(s.Evicted, p)
 		}
 		obj.Published = s.Generation + 1
+		obj.Created = time.Now().UnixNano()
 		fresh[p] = obj
 		s.Objects[p] = obj
 	}
@@ -261,6 +280,9 @@ func config() Config {
 	path := os.Getenv("PASIV_NIX_CONFIG")
 	if path == "" {
 		path = "/etc/pasiv-nix.json"
+		if _, err := os.Stat(path); os.IsNotExist(err) {
+			path = clientState + "/client.json"
+		}
 	}
 	var c Config
 	check(json.Unmarshal(must(os.ReadFile(path)), &c))

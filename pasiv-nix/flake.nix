@@ -2,7 +2,10 @@
   description = "Pasiv shared Nix store";
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
   outputs = { self, nixpkgs }: {
-    lib.withStore = import ./with-store.nix;
+    lib.withStore = pasiv: import ./with-store.nix {
+      pkgs = nixpkgs.legacyPackages.${pasiv.system};
+      inherit (self.packages.${pasiv.system}) client coordinator builder;
+    } pasiv;
     checks = nixpkgs.lib.mapAttrs (_: packages: { compatibility = packages.default; }) self.packages;
     packages = nixpkgs.lib.genAttrs [ "x86_64-linux" "aarch64-linux" ] (system:
       let
@@ -40,24 +43,28 @@
             install -Dm755 adapter "$out/libexec/pasiv-nix-adapter"
           '';
         };
-        component = role: pkgs.buildGoModule {
+        # Compile the common Go packages once. Each role still has its own
+        # runtime closure and builders do not depend on the adapter.
+        binaries = pkgs.buildGoModule {
           pname = "pasiv-nix";
           version = "0.1.0";
           src = ./.;
           vendorHash = "sha256-tL6z8FKp+ehOx3+Qm28iuKVchaMF7d29/CDuxC+CGHA=";
           env.CGO_ENABLED = 0;
-          subPackages = [ "cmd/pasiv-nix-${role}" ];
-          doCheck = role == "coordinator";
+          subPackages = map (role: "cmd/pasiv-nix-${role}") [ "builder" "client" "coordinator" ];
+          doCheck = true;
           nativeCheckInputs = [ pkgs.erofs-utils pkgs.nix ];
           checkPhase = ''
             export PN_ADAPTER=${adapter}/libexec/pasiv-nix-adapter
             go test ./...
           '';
-          postInstall = pkgs.lib.optionalString (role != "builder") ''
-            mkdir -p "$out/libexec"
-            ln -s ${adapter}/libexec/pasiv-nix-adapter "$out/libexec/"
-          '';
         };
+        component = role: pkgs.runCommand "pasiv-nix-${role}" {} (''
+          install -Dm755 ${binaries}/bin/pasiv-nix-${role} "$out/bin/pasiv-nix-${role}"
+        '' + pkgs.lib.optionalString (role != "builder") ''
+          mkdir -p "$out/libexec"
+          ln -s ${adapter}/libexec/pasiv-nix-adapter "$out/libexec/"
+        '');
         client = component "client";
         coordinator = component "coordinator";
         builder = component "builder";

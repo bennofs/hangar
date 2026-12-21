@@ -61,9 +61,76 @@ allocate blocks. Never mount this image a second time. Upgrade the
 coordinator, guest and clients together. Use a fresh arena when migrating
 from releases without per-image tree indexes.
 
-## Provisioning
+## Managed enrollment and tools boot
 
-Before first boot, prepare the bootstrap image separately for each client
+`lib.withStore` includes the client, coordinator, builder, native adapter,
+Nix and system tools in the tools initrd. Its EROFS image at
+`/etc/pasiv-nix-bootstrap.erofs` contains store basenames at the root.
+Mount it temporarily at `/nix/store`, prepend `/etc/pasiv-nix-path`'s
+contents to PATH and load `/etc/pasiv-nix-registration` with
+`nix-store --store local --load-db` and the role's
+`NIX_STATE_DIR=$State/nix-state`. Keep that image available after StoreFS
+takes over. The tools initrd uses the VM’s configured memory.
+
+For dynamic enrollment start with an empty arena, a dedicated WireGuard
+interface with a persistent private key and the coordinator address
+configured on it. Use a dedicated IPv4 /24. For example:
+
+```json
+{"Role":"coordinator","State":"/var/lib/pasiv-nix","VolumeBytes":1099511627776,
+ "WireGuard":"wg0","Address":"10.77.0.1:9600","WireGuardPort":51820,
+ "EnrollmentAddress":"0.0.0.0:9601","Workers":8,"GCHigh":85,"GCLow":70,
+ "ResultBytes":17179869184,"WeirwallURL":"https://weirwall.example",
+ "WeirTokenFile":"/var/lib/pasiv-nix/weir-token",
+ "TrustedCaches":["https://cache.nixos.org"]}
+```
+
+`WeirTokenFile` contains a delegated bearer for the scoped weir. It goes
+directly to `/stream` and excludes `Weir` and `CredentialFile`. Use the
+weir configuration below with `"initrd_builder":true` for tools boot.
+This starts a disposable template copy in initrd mode and runs
+`/bin/pasiv-nix-boot builder JOB`. Set `client_namespace` if client VMs
+belong to a different namespace. The upstream must authorize both
+namespaces. Keep the namespace assignments fixed throughout the arena's
+lifetime.
+
+**Anyone who can reach the TCP enrollment port can enroll.** There is
+no proof of VM ownership or authentication of the initial exchange.
+Restrict reachability to a trusted network. Each request supplies a
+WireGuard public key and an existing VM ID in the configured client
+namespace. Duplicate keys and VM IDs are refused. The coordinator persists
+the assignment, grants read-only access to `store` and installs an exact
+WireGuard host route. UDP 51820 is the default tunnel port. The service
+restores peers and grants at startup. An interrupted enrollment can leave
+a reserved membership. Inspect and delete that entry before retrying.
+
+In the client guest, `pasiv-nix-client enroll HOST:9601 VM_ID` needs no
+existing configuration. It creates a private key in
+`/var/lib/pasiv-nix/wg.key`, writes `client.json` there and
+`/etc/pasiv-nix.json`, configures the tunnel and prints only the
+coordinator VM ID. Attach its `store` volume read-only and link the
+device at `/dev/pasiv-nix-store`. Persist the state directory and recreate
+the device link on boot. Run `pasiv-nix-client connect` to restore the
+tunnel before starting the daemon. It uses the numeric endpoint learned
+at enrollment. The daemon requires connectivity for its boot handshake.
+
+Run these commands locally on the coordinator through `pasiv exec`:
+
+```sh
+pasiv-nix-coordinator list
+pasiv-nix-coordinator add VM_ID WIREGUARD_PUBLIC_KEY
+pasiv-nix-coordinator delete VM_ID
+```
+
+The add command prints the tunnel assignment as JSON. Detach or stop
+clients before deletion and discard their old state before reenrolling.
+Removal revokes the grant and peer. The periodic sweep prunes only after
+the scoped weir confirms the exact VM is absent. Lookup, transport and
+authorization failures leave membership intact.
+
+## Manual provisioning with static clients
+
+For installations without the tools initrd, prepare the bootstrap image separately for each client
 and builder template. Run these commands as root in the guest image after
 installing Nix and its dependencies, while the original store is idle and
 before mounting StoreFS. Use `mkfs.erofs` from erofs-utils with its default
@@ -217,7 +284,20 @@ cache misses go through the full input synchronization and scheduling path.
 The adapter waits for the publication to become visible before returning.
 A coordinator failure surfaces as a Nix error, including for `preferLocalBuild`. Import from derivation follows the same build path.
 
+For a trusted local evaluation pipeline, import the exported derivation
+closure with `NIX_STATE_DIR=/var/lib/pasiv-nix/nix-state nix-store --store local --import`
+and invoke `pasiv-nix-client realise /nix/store/....drv`. The coordinator
+reconstructs omitted content-address metadata by validating the uploaded
+bytes and references. Use the daemon for `nix print-dev-env` so its
+environment derivation goes through the coordinator.
+
 ## Publication and trust
+
+`Workers` defaults to eight across all connections. Independent inputs of
+one derivation can run concurrently. Shared dependencies run once per
+graph, and output locks coalesce work across requests. Dependency waits
+do not hold worker slots. Cache transfers and verification share the same
+limit. Publication remains serialized.
 
 * Evaluation writes local inputs directly into the writable store root. Uploads send missing objects in
   dependency order. The coordinator recomputes source identities and asks
@@ -231,7 +311,7 @@ A coordinator failure surfaces as a Nix error, including for `preferLocalBuild`.
   native adapter checks the signatures of the entire runtime closure
   using the coordinator's Nix keys. Existing catalog entries must match
   the signed NAR hashes and sizes. Nix streams the remaining decompressed
-  NARs over up to eight parallel sockets to the coordinator, which parses
+  NARs over available worker slots (up to 16 sockets per batch) to the coordinator, which parses
   canonical trees, hashes the stream and writes aligned file extents into
   PMEM in one pass.
   The client receives download, import and verification progress. The
@@ -292,19 +372,34 @@ A coordinator failure surfaces as a Nix error, including for `preferLocalBuild`.
 
 ## Garbage collection
 
-GC is opt-in. Start with a blank arena, fresh persistent state and the
-updated client initrd including `loop`. Replace `AppendOnlyClients` with
-`"Clients":["ALICE_PUBLIC_KEY","BOB_PUBLIC_KEY"]` before first publication.
-Include **every** persistent reader. The authenticated WireGuard public
-key is the GC identity. Each key must belong to a single VM with a trusted
-reporting daemon. Membership and order are fixed for the life of this arena.
-Never share a private key or replace a member's key on a live GC arena.
+Dynamic enrollment enables managed GC. For fixed membership, set
+`"Clients":["ALICE_PUBLIC_KEY","BOB_PUBLIC_KEY"]` instead of
+`AppendOnlyClients` before first publication. Include every persistent
+reader. Never mix membership modes or share a private key.
 
-Run `pasiv-nix-coordinator gc /nix/store/... /nix/store/...` on the coordinator to keep
-those paths and their reference closure globally available. **With no
-arguments this evicts the entire global catalog.** Client roots stay local.
-Leave space for a new merged image and its registration and tree indexes.
-The operator chooses when to run GC. It waits for active requests and
+Every 30 seconds the coordinator checks allocated space minus reusable
+extents. At `GCHigh` percent (default 85), it keeps client roots and their
+reference closures, then the most recently used remaining closures that
+fit the `GCLow` target (default 70). Publication, sync, realization and
+root reports update recency. Metadata, pending pins, large closures and
+live roots can prevent reaching the target. Leave room for a merged
+catalog. `pasiv-nix-coordinator gc [keep-path ...]` performs a manual cut,
+keeping the given paths in addition to the reported roots.
+
+Clients report Nix's live paths and kernel pins every 30 seconds. After
+quiescing Nix users, run `pasiv-nix-client shutdown` while the daemon and
+tunnel are still up. It finishes pending publications, freezes rotation,
+persists the names needed for reboot and waits for acknowledgement of its
+final roots and private file ranges. Proceed directly to poweroff. A
+dynamic client with an acknowledged shutdown can release other obsolete
+ranges only when Pasiv confirms it is stopped without a checkpoint.
+A fresh boot invalidates that shutdown before accessing PMEM. Recovery
+uses the local name list and private trees instead of recycled indexes.
+Suspended VMs, crashes, missing reports and failed state lookups cannot
+substitute for a clean shutdown. Static clients still need to report
+each new round.
+
+GC takes the exclusive coordinator lease. It waits for active requests and
 blocks new ones during publication. A disconnected weir leaves a durable
 lease in `State/builders` that blocks GC until the operator verifies that the
 worker is destroyed and no clone remains in flight before clearing the lease.
