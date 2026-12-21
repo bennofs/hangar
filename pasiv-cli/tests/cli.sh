@@ -440,7 +440,17 @@ if [[ ${PASIV_TEST_NIX:-} == 1 ]]; then
     pasiv stop _nix_store
     test "$(pasiv nix --show-store-size)" = "$((64 << 30))"
 
+    # Prime one single-use client. Repeating --prewarm keeps the same VM.
+    # No package has been selected yet. The next launch claims that VM.
+    pasiv nix --prewarm
+    ready=$(pasiv inspect _nix_ready | jq -er 'select(.state == "running") | .vm')
+    pasiv nix --prewarm
+    test "$(pasiv inspect _nix_ready | jq -er .vm)" = "$ready"
     pasiv nix "$vm" -d --store-size 128GiB --packages hello git
+    test "$(pasiv inspect "$vm" | jq -er .vm)" = "$ready"
+    # Automatic refill uses a new identity. Wait for it before inspecting.
+    pasiv nix --prewarm
+    test "$(pasiv inspect _nix_ready | jq -er .vm)" != "$ready"
     test "$(pasiv inspect _nix_builder | jq -er .vm)" = "$builder"
     seed=$(pasiv inspect _nix_client | jq -er '
       select(.frozen and .status.state == "stopped" and .checkpoint == "none"

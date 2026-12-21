@@ -228,6 +228,17 @@ impl<'a> Catalog<'a> {
         self.save_record(vm, json!({"source":from}))
             .context("VM replaced, but could not save its source")
     }
+    pub(super) fn name_binding(&self, vm: &Value) -> Option<&Value> {
+        self.names.get(id(vm))
+    }
+
+    pub(super) fn reserve_name(&self, vm: &Value, name: &str, data: Value) -> Result<Value> {
+        self.api.call(
+            "create",
+            json!({"kind":"metadata","spec":{"extension":KEY,"owner":{"vm":id(vm)},"data":data,"name":format!("{NAME}{name}")}}),
+        )
+    }
+
     pub(super) fn bind_name(&self, vm: &Value, name: &str, data: Value) -> Result<()> {
         let owner = json!({"vm":id(vm)});
         self.create_record(vm, data)?;
@@ -237,10 +248,7 @@ impl<'a> Catalog<'a> {
             spec["owner"] = owner;
             self.api.mutate("update", binding, json!({"spec":spec}))?;
         } else {
-            self.api.call(
-                "create",
-                json!({"kind":"metadata","spec":{"extension":KEY,"owner":owner,"data":{},"name":format!("{NAME}{name}")}}),
-            )?;
+            self.reserve_name(vm, name, json!({}))?;
         }
         Ok(())
     }

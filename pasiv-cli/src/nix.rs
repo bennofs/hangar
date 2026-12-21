@@ -64,8 +64,11 @@ struct StoreOptions {
 #[derive(Args)]
 #[command(group(clap::ArgGroup::new("source").requires("vm").args(["flake", "packages", "nixos"])))]
 pub struct Nix {
-    #[arg(requires = "source", required_unless_present_any = ["store_size", "show_store_size"])]
+    #[arg(requires = "source", required_unless_present_any = ["store_size", "show_store_size", "prewarm"])]
     vm: Option<String>,
+    /// Prepare one unused client for the next managed launch
+    #[arg(long, conflicts_with_all = ["vm","coordinator","store_size","show_store_size"])]
+    prewarm: bool,
     /// Set GC capacity in bytes or binary units (e.g. 64GiB, max 1TiB), creating the managed store if needed
     #[arg(long, value_name = "SIZE", value_parser = store::parse_size, conflicts_with = "coordinator")]
     store_size: Option<u64>,
@@ -328,11 +331,84 @@ impl Source {
     }
 }
 
+fn provision(
+    c: &Catalog,
+    vm: &mut Value,
+    store: Option<&Value>,
+    coordinator: Option<&str>,
+    installed: bool,
+    tty: bool,
+    progress: &Progress,
+) -> Result<()> {
+    let api = c.api;
+    let vlan = if let Some(store) = store {
+        progress.stage("Connecting the VM to the Nix store network");
+        if installed {
+            vm["spec"]["tty"] = json!(tty);
+        }
+        // A coordinator created by --prewarm is newer than the initial catalog.
+        let initial = (installed && c.lookup(store::STORE)?.is_some()).then_some(c);
+        let vid = links::connect(api, store, vm, initial)?;
+        if installed {
+            progress.stage("Booting the prepared Nix client");
+            // The coordinator can configure its end of the VLAN while
+            // the client boots. Join before enrollment or cleanup.
+            thread::scope(|scope| -> Result<()> {
+                let id = vm["vm"].as_str().context("Missing client ID")?.to_owned();
+                let link = scope.spawn(move || links::bind_client(api, store, vid, &id));
+                *vm = api.start(vm, false, true)?;
+                link.join()
+                    .map_err(|_| anyhow::anyhow!("Nix network setup panicked"))?
+            })?;
+        } else {
+            links::configure(api, store, "coordinator-link", vid)?;
+        }
+        Some(vid.to_string())
+    } else {
+        None
+    };
+    if !installed {
+        progress.stage("Booting the tools VM and mounting the Nix disk");
+        *vm = start_tools(api, vm)?;
+    }
+    let id = vm["vm"].as_str().context("Missing VM ID")?;
+    let builder = Client {
+        guest: Builder { api, vm },
+        installed,
+    };
+    let (op, target) = match vlan.as_deref() {
+        Some(vid) => ("enroll-link", vid),
+        None => ("enroll", coordinator.context("Missing coordinator")?),
+    };
+    progress.stage("Enrolling the VM with the Nix coordinator");
+    let output = builder
+        .exec(&[builder.boot(), op, target, id], io::empty())
+        .context("Nix enrollment failed")?;
+    let owner = std::str::from_utf8(&output)?.trim();
+    ensure!(
+        !owner.is_empty()
+            && owner
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+            && owner != id
+            && store.is_none_or(|store| store["vm"] == owner),
+        "Invalid coordinator VM ID"
+    );
+    progress.stage("Attaching the shared Nix store");
+    let mut spec = vm["spec"].clone();
+    spec["pmem_links"]["0"] = json!({"vm":owner,"volume":"store"});
+    *vm = api.mutate("update", vm, json!({"spec":spec}))?;
+    Ok(())
+}
+
 impl Nix {
     pub fn run(self, c: &Catalog, progress: Progress) -> Result<()> {
         let api = c.api;
         for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
             signal_hook::flag::register(signal, &INTERRUPTED)?;
+        }
+        if self.prewarm {
+            return warm::fill(c, &self.store, &progress);
         }
         let Some(name) = self.vm.as_deref() else {
             if self.show_store_size {
@@ -346,7 +422,10 @@ impl Nix {
         let existing = c.lookup(name)?;
         let nixos = self.nixos.is_some();
         ensure!(
-            !matches!(name, "_nix_store" | "_nix_builder" | store::CLIENT),
+            !matches!(
+                name,
+                "_nix_store" | "_nix_builder" | store::CLIENT | warm::NAME
+            ),
             "Reserved Nix VM name"
         );
         if let Some(vm) = existing {
@@ -399,6 +478,12 @@ impl Nix {
         // An existing coordinator can service a prepared client. Keep
         // standalone enrollment and initial namespace setup compatible.
         let installed = fresh && managed.is_some() && c.lookup(store::STORE)?.is_some();
+        let warm = if installed && warm::enabled() {
+            warm::claim(c, store.unwrap(), &progress)?
+        } else {
+            None
+        };
+        let claimed = warm.is_some();
         let mut vm = match existing {
             Some(vm) => {
                 if vm["status"]["state"] == "running" {
@@ -407,77 +492,32 @@ impl Nix {
                 }
                 vm.clone()
             }
+            None if claimed => warm.unwrap(),
             None if installed => store::prepared_client(c, managed.as_ref().unwrap(), &progress)?,
             None => store::client(c, managed.as_ref(), &self.store, &progress)?,
         };
         let tty = self.tty.unwrap_or(true);
         let mut tools = false;
         let result = (|| -> Result<()> {
-            let vlan = if fresh && let Some(store) = store {
-                progress.stage("Connecting the VM to the Nix store network");
-                if installed {
-                    vm["spec"]["tty"] = json!(!nixos && tty);
-                }
-                let vid = links::connect(api, store, &mut vm, installed.then_some(c))?;
-                if installed {
-                    progress.stage("Booting the prepared Nix client");
-                    // The coordinator can configure its end of the VLAN while
-                    // the client boots. Join before enrollment or cleanup.
-                    thread::scope(|scope| -> Result<()> {
-                        let id = vm["vm"].as_str().context("Missing client ID")?.to_owned();
-                        let link = scope.spawn(move || links::bind_client(api, store, vid, &id));
-                        vm = api.start(&vm, false, true)?;
-                        link.join()
-                            .map_err(|_| anyhow::anyhow!("Nix network setup panicked"))?
-                    })?;
-                } else {
-                    links::configure(api, store, "coordinator-link", vid)?;
-                }
-                Some(vid.to_string())
-            } else {
-                None
-            };
-            if !installed {
+            if !fresh {
                 progress.stage("Booting the tools VM and mounting the Nix disk");
                 vm = start_tools(api, &vm)?;
                 tools = true;
-            }
-            let id = vm["vm"].as_str().context("Missing VM ID")?;
-            let builder = Client {
-                guest: Builder { api, vm: &vm },
-                installed,
-            };
-            if fresh {
-                let (op, target) = match vlan.as_deref() {
-                    Some(vid) => ("enroll-link", vid),
-                    None => (
-                        "enroll",
-                        self.coordinator.as_deref().context("Missing coordinator")?,
-                    ),
-                };
-                progress.stage("Enrolling the VM with the Nix coordinator");
-                let output = builder
-                    .exec(&[builder.boot(), op, target, id], io::empty())
-                    .context("Nix enrollment failed")?;
-                let owner = std::str::from_utf8(&output)?.trim();
-                ensure!(
-                    !owner.is_empty()
-                        && owner
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-                        && owner != id
-                        && store.is_none_or(|store| store["vm"] == owner),
-                    "Invalid coordinator VM ID"
-                );
-                progress.stage("Attaching the shared Nix store");
-                let mut spec = vm["spec"].clone();
-                spec["pmem_links"]["0"] = json!({"vm":owner,"volume":"store"});
-                vm = api.mutate("update", &vm, json!({"spec":spec}))?;
-            } else {
                 progress.stage("Resuming NixOS enrollment");
-                builder
+                let id = vm["vm"].as_str().context("Missing VM ID")?;
+                Builder { api, vm: &vm }
                     .exec(&[BOOT, "resume", id], io::empty())
                     .context("Could not resume NixOS enrollment")?;
+            } else if !claimed {
+                provision(
+                    c,
+                    &mut vm,
+                    store,
+                    self.coordinator.as_deref(),
+                    installed,
+                    !nixos && tty,
+                    &progress,
+                )?;
             }
             let builder = Client {
                 guest: Builder { api, vm: &vm },
@@ -538,6 +578,14 @@ impl Nix {
             vm = api.start(&vm, false, !self.command.is_empty())?;
             Ok(())
         })();
+        if fresh
+            && (claimed || result.is_ok())
+            && let Some(store) = store
+            && warm::enabled()
+            && let Err(e) = warm::refill(store)
+        {
+            eprintln!("pasiv: Could not start Nix client refill ({e})");
+        }
         if let Err(e) = result {
             progress.stage("Cleaning up the failed Nix setup");
             if fresh {
@@ -572,6 +620,7 @@ impl Nix {
 
 mod links;
 mod progress;
+mod warm;
 pub(crate) use progress::Progress;
 mod store;
 
@@ -596,11 +645,15 @@ mod tests {
             let nix = parse(args).unwrap();
             assert_eq!(nix.store_size, Some(64 << 30));
         }
+        assert!(parse(&["--prewarm"]).unwrap().prewarm);
         parse(&["--show-store-size"]).unwrap();
         parse(&["vm", "--packages", "hello", "--", "hello"]).unwrap();
         for args in [
             &[][..],
             &["vm"],
+            &["--prewarm", "vm", "--packages", "hello"],
+            &["--prewarm", "--show-store-size"],
+            &["--prewarm", "--coordinator", "host:9601"],
             &["--packages", "hello"],
             &["vm", "--store-size", "1"],
             &["--store-size", "1", "--flake", ".#dev"],

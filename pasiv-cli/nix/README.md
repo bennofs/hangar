@@ -61,8 +61,19 @@ exits. Restarting a VM reuses the bootstrap on its own disk.
 With an existing managed store, the CLI prepares a frozen disk named
 `_nix_client` once from the builder. It contains the guest init, a formatted
 sparse StoreFS image and the bootstrap database. It has no client identity,
-WireGuard key, peer link, attached store or running VM. Each launch boots
-a fresh copy, enrolls it and attaches the store before evaluating in place.
+WireGuard key, peer link, attached store or running VM.
+
+The CLI keeps one unused client named `_nix_ready` per managed namespace.
+Run `pasiv nix --prewarm` to prepare it ahead of the first launch.
+The client boots from a fresh disk copy, enrolls, attaches the store and
+starts its daemon. It reads flake metadata offline without evaluating any
+packages. A launch takes exclusive ownership by deleting the unique name
+binding. A separate CLI process prepares the next client in the background.
+If the slot is empty or still warming, the launch boots its own fresh copy.
+A used client never goes back into the slot. The standby consumes one VLAN
+and a running VM. Set `PASIV_NIX_PREWARM=0` to bypass automatic claim and
+refill. Stop and remove an existing standby to release its resources.
+
 Package and development shells start on that boot. NixOS reboots into
 systemd after preparing the selected system. The CLI refreshes the disk
 when its init or boot script changes.
@@ -104,10 +115,10 @@ clients and clients without a direct mount use a verified private copy.
 If no image is available, Nix fetches as usual.
 
 The guest uses a private writable overlay for fetcher updates. Package
-evaluation runs in the client on every launch. For one package,
-`nix eval --read-only` can resolve an existing single output without
-writing the build graph. Nix validates the path and registers a root.
-Misses and other package selections use `nix build nixpkgs#ATTR`.
+evaluation runs in the client on every launch. The guest uses a single
+`nix build --out-link` invocation to resolve flake attributes, realize the
+requested outputs and register GC roots. The native Nix evaluation cache
+remains private to that client.
 Explicit local evaluation skips the guest fetcher cache.
 
 The coordinator also prepares an isolated SQLite store database from the

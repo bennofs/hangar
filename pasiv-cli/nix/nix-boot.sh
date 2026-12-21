@@ -302,7 +302,14 @@ prepare() {
     case "$kind" in
         packages|devshell|nixos) export PASIV_NIX_FETCHER_CACHE=1 ;;
     esac
-    if [ -f /run/pasiv-nix-resume ]; then
+    if [ -f /run/pasiv-nix-ready ]; then
+        rm /run/pasiv-nix-ready
+        [ -S "$socket" ] && kill -0 "$(cat /run/pasiv-nix-active)" || fail "warm daemon unavailable"
+        export NIX_REMOTE=daemon
+        if $bb mountpoint -q /run/pasiv-fetcher/cache; then
+            export XDG_CACHE_HOME=/run/pasiv-fetcher/cache
+        fi
+    elif [ -f /run/pasiv-nix-resume ]; then
         case "$kind" in nixos|local-nixos) ;; *) fail "expected NixOS update" ;; esac
         start_client connect
     else
@@ -310,7 +317,9 @@ prepare() {
         start_client enrolled
         if [ -n "$root" ]; then local_store --load-db < /etc/pasiv-nix-registration; fi
     fi
-    fetcher_cache || echo "Pasiv: could not mount the fetcher cache, using local Nix fetching" >&2
+    if [ -z "${XDG_CACHE_HOME:-}" ]; then
+        fetcher_cache || echo "Pasiv: could not mount the fetcher cache, using local Nix fetching" >&2
+    fi
     case "$kind" in
         local-*)
             for drv do
@@ -363,19 +372,6 @@ prepare() {
                 if [ "$kind" = packages ]; then pkg="nixpkgs#$pkg"; else pkg="$pkg^*"; fi
                 set -- "$@" "$pkg"
             done
-            # For a single-output cache hit, read-only evaluation avoids
-            # registering hundreds of build-time derivations. Still let Nix
-            # validate the path and register its GC root. A miss or a complex
-            # installable follows the normal flake build path.
-            if [ "$kind" = packages ] && [ "$#" = 1 ] && [ -n "${XDG_CACHE_HOME:-}" ]; then
-                out=$(run_nix eval --read-only --raw --apply '
-                    p: if p.type or "" == "derivation" && p.outputs or [] == ["out"]
-                       then p.outPath else ""
-                ' "$1") || out=
-                case "$out" in
-                    /nix/store/*) if [ -e "$out" ]; then set -- "$out"; fi ;;
-                esac
-            fi
             run_nix build --out-link "$roots/package-1" "$@"
             echo 'for p in /nix/var/nix/gcroots/package-*; do export PATH="$p/bin:$PATH"; done' > "$root"/etc/pasiv-nix-env
             ;;
@@ -453,6 +449,18 @@ case "$1" in
         [ -s /mnt/.pasiv-init.new ] || fail "empty init"
         chmod 755 /mnt/.pasiv-init.new
         mv -Tf /mnt/.pasiv-init.new /mnt/.pasiv-init
+        ;;
+    prewarm)
+        [ -z "$root" ] && [ -f /run/pasiv-nix-disk ] || fail "expected an enrolled client"
+        export PASIV_NIX_FRESH=1 PASIV_NIX_FETCHER_CACHE=1
+        start_client enrolled
+        fetcher_cache || echo "Pasiv: fetcher cache unavailable" >&2
+        # Open the fetcher database and registry without network access,
+        # evaluating outputs or reading a user-supplied flake.
+        if [ -n "${XDG_CACHE_HOME:-}" ]; then
+            nix flake metadata --offline --no-write-lock-file --json nixpkgs >/dev/null || true
+        fi
+        touch /run/pasiv-nix-ready
         ;;
     prepare)
         [ -f /run/pasiv-nix-disk ] || fail "disk is not mounted"

@@ -182,14 +182,8 @@ pub(super) const CLIENT: &str = "_nix_client";
 pub(super) fn prepared_client(c: &Catalog, store: &Managed, progress: &Progress) -> Result<Value> {
     let api = c.api;
     let builder = &store.template;
-    use sha2::{Digest, Sha256};
+    let version = client_version()?;
     let script = include_bytes!("../../nix/nix-boot.sh");
-    let mut hash = Sha256::new();
-    hash.update(script);
-    for arch in ["amd64", "arm64"] {
-        hash.update(import::GuestPlatform::for_arch(arch)?.init);
-    }
-    let version = format!("{:x}", hash.finalize());
     let previous = c.lookup(CLIENT)?;
     if let Some(vm) = previous {
         let data = c.record(vm);
@@ -378,4 +372,15 @@ pub(super) fn ensure_running(
         vm,
         template: builder,
     })
+}
+
+pub(super) fn client_version() -> Result<String> {
+    use sha2::{Digest, Sha256};
+    let script = include_bytes!("../../nix/nix-boot.sh");
+    let mut hash = Sha256::new();
+    hash.update(script);
+    for arch in ["amd64", "arm64"] {
+        hash.update(import::GuestPlatform::for_arch(arch)?.init);
+    }
+    Ok(format!("{:x}", hash.finalize()))
 }
