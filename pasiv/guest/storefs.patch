@@ -24,7 +24,7 @@
 +storefs-$(CONFIG_FS_VERITY)		+= verity.o
 +storefs-$(CONFIG_FS_ENCRYPTION)		+= crypto.o
 +
-+storefs-y += store.o image/data.o image/inode.o image/dir.o image/namei.o \
++storefs-y += store.o pasiv-dax.o image/data.o image/inode.o image/dir.o image/namei.o \
 +             image/xattr.o image/helpers.o
 +storefs-$(CONFIG_EROFS_FS_BACKED_BY_FILE) += image/fileio.o
 --- a/fs/ext4/ext4.h

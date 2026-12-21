@@ -1,23 +1,36 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* Residual references on immutable store extents after retiring their mounts. */
+/* StoreFS route coverage and residual references on immutable DAX extents. */
 #include <linux/blkdev.h>
-#include <linux/compat.h>
+#include <linux/interval_tree.h>
 #include <linux/dax.h>
 #include <linux/file.h>
 #include <linux/memremap.h>
-#include <linux/miscdevice.h>
 #include <linux/module.h>
-#include <linux/user_namespace.h>
 
-struct pasiv_dax_query {
-	__s32 fd;
-	__u32 count;
-	__u64 offset;
-	__u64 busy[64];
-};
+#include "storefs.h"
 
-#define PASIV_DAX_QUERY _IOWR(0xb7, 1, struct pasiv_dax_query)
-static_assert(PASIV_DAX_QUERY == 0xc210b701);
+/*
+ * Retired managed routes use the same arena. Sample them before residual folios so
+ * eviction cannot hand off a pin to a pipe between the two observations.
+ * The caller excludes new publications of the ranges being reclaimed.
+ */
+static void snapshot_routes(struct storefs *s, struct pasiv_dax_query *q)
+{
+	unsigned long base = q->offset >> PAGE_SHIFT;
+	unsigned long first = base, last = base + q->count - 1;
+	struct interval_tree_node *pin;
+
+	guard(mutex)(&s->pins_lock);
+	while (first <= last &&
+	       (pin = interval_tree_iter_first(&s->pins, first, last))) {
+		unsigned long start = max(first, pin->start);
+		unsigned long end = min(last, pin->last);
+
+		bitmap_set((unsigned long *)q->busy, start - base, end - start + 1);
+		/* Skip duplicate coverage, from shared data blocks. */
+		first = end + 1;
+	}
+}
 
 static int pasiv_dax_scan(struct block_device *bdev, struct pasiv_dax_query *q)
 {
@@ -74,21 +87,11 @@ out:
 	return err;
 }
 
-static int pasiv_dax_open(struct inode *inode, struct file *file)
+long storefs_pins(struct storefs *s, void __user *user)
 {
-	return ns_capable(&init_user_ns, CAP_SYS_ADMIN) ? 0 : -EPERM;
-}
-
-static long pasiv_dax_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
-{
-	struct pasiv_dax_query q;
-	void __user *user = (void __user *)arg;
+	struct pasiv_dax_query q = {};
 	int err;
 
-	if (!ns_capable(&init_user_ns, CAP_SYS_ADMIN))
-		return -EPERM;
-	if (cmd != PASIV_DAX_QUERY)
-		return -ENOTTY;
 	if (PAGE_SIZE != 4096)
 		return -EOPNOTSUPP;
 	if (copy_from_user(&q, user, offsetof(struct pasiv_dax_query, busy)))
@@ -103,23 +106,9 @@ static long pasiv_dax_ioctl(struct file *file, unsigned int cmd, unsigned long a
 	if (!S_ISBLK(file_inode(fd_file(volume))->i_mode))
 		return -ENOTBLK;
 
-	memset(q.busy, 0, sizeof(q.busy));
+	snapshot_routes(s, &q);
 	err = pasiv_dax_scan(file_bdev(fd_file(volume)), &q);
 	if (err)
 		return err;
 	return copy_to_user(user, &q, sizeof(q)) ? -EFAULT : 0;
 }
-
-static const struct file_operations pasiv_dax_fops = {
-	.owner = THIS_MODULE,
-	.open = pasiv_dax_open,
-	.unlocked_ioctl = pasiv_dax_ioctl,
-	.compat_ioctl = compat_ptr_ioctl,
-};
-
-struct miscdevice pasiv_dax_device = {
-	.minor = MISC_DYNAMIC_MINOR,
-	.name = "pasiv-dax",
-	.fops = &pasiv_dax_fops,
-	.mode = 0600,
-};

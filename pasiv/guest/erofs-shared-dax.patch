@@ -11,9 +11,6 @@ overlapping dm-linear EROFS mounts without patching fs/dax.c, while
 preserving normal struct page mappings for GUP, O_DIRECT, ptrace, and
 MAP_PRIVATE CoW.
 
-Register the privileged Pasiv page reference query with the store guest's
-EROFS module so it remains available after the last mount is gone.
-
 ---
 diff --git a/fs/erofs/data.c b/fs/erofs/data.c
 index 244437a..740ca15 100644
@@ -130,55 +127,9 @@ index 244437a..740ca15 100644
  }
  #else
 diff --git a/fs/erofs/super.c b/fs/erofs/super.c
-index e6725e9..33c14ae 100644
 --- a/fs/erofs/super.c
 +++ b/fs/erofs/super.c
-@@ -5,6 +5,7 @@
-  * Copyright (C) 2021, Alibaba Cloud
-  */
- #include <linux/statfs.h>
-+#include <linux/miscdevice.h>
- #include <linux/seq_file.h>
- #include <linux/crc32c.h>
- #include <linux/fs_context.h>
-@@ -949,6 +950,8 @@
- };
- MODULE_ALIAS_FS("erofs");
- 
-+extern struct miscdevice pasiv_dax_device;
-+
- static int __init erofs_module_init(void)
- {
- 	int err;
-@@ -974,6 +977,10 @@
- 	if (err)
- 		goto sysfs_err;
- 
-+	err = misc_register(&pasiv_dax_device);
-+	if (err)
-+		goto device_err;
-+
- 	err = register_filesystem(&erofs_fs_type);
- 	if (err)
- 		goto fs_err;
-@@ -981,6 +988,8 @@
- 	return 0;
- 
- fs_err:
-+	misc_deregister(&pasiv_dax_device);
-+device_err:
- 	erofs_exit_sysfs();
- sysfs_err:
- 	z_erofs_exit_subsystem();
-@@ -994,6 +1003,7 @@
- static void __exit erofs_module_exit(void)
- {
- 	unregister_filesystem(&erofs_fs_type);
-+	misc_deregister(&pasiv_dax_device);
- 
- 	/* Ensure all RCU free inodes / pclusters are safe to be destroyed. */
- 	rcu_barrier();
-@@ -1058,8 +1068,14 @@
+@@ -1058,8 +1058,14 @@
  static void erofs_evict_inode(struct inode *inode)
  {
  #ifdef CONFIG_FS_DAX

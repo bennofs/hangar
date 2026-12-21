@@ -7,7 +7,7 @@ src=${1:-$(dirname "$(realpath "$0")")}
 
 # Register only StoreFS. Keep ext4's on-disk format and private types.
 patch -p1 --fuzz=0 < "$src/storefs.patch"
-cp "$src/storefs.h" fs/ext4/
+cp "$src/storefs.h" "$src/pasiv-dax.c" fs/ext4/
 cp "$src/storefs.c" fs/ext4/store.c
 
 # KMEM_CACHE derives its global slab name from the structure name.
