@@ -4,6 +4,11 @@ let
   arm = pkgs.stdenv.hostPlatform.isAarch64;
   # Lazy FS-DAX metadata changes core MM and the DAX fault path.
   kernel = pkgs.linux_6_18.override (prev: {
+    structuredExtraConfig = (prev.structuredExtraConfig or {}) // import ./drivers.nix {
+      inherit (pkgs) lib;
+      inherit arm;
+      commonConfig = pkgs.linux_6_18.commonStructuredConfig;
+    };
     kernelPatches = (prev.kernelPatches or []) ++ [{
       name = "pmem-lazy-vmemmap";
       patch = ./pmem-lazy-vmemmap.patch;
