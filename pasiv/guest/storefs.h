@@ -7,9 +7,23 @@
 	kmem_cache_create("storefs_" #type, sizeof(struct type), \
 			  __alignof__(struct type), flags, NULL)
 
+struct route_pin {
+	struct rb_node node;
+	struct route_pin *next;
+	unsigned long start, end; /* raw arena pages, end exclusive */
+	bool released;
+};
+
+static inline bool pin_less(struct rb_node *a, const struct rb_node *b)
+{
+	return rb_entry(a, struct route_pin, node)->start <
+	       rb_entry(b, struct route_pin, node)->start;
+}
+
 struct storefs {
+	struct mutex scan_lock;
 	struct mutex pins_lock;
-	struct rb_root_cached pins;
+	struct rb_root pins;
 	struct rb_root routes;	/* root i_rwsem */
 	struct mutex images_lock;
 	struct rb_root images;
@@ -19,13 +33,18 @@ struct storefs {
 struct pasiv_dax_query {
 	__s32 fd;
 	__u32 count;
-	__u64 offset;
-	__u64 busy[64];
+	__u64 extents;
 };
 
-#define STORE_PINS _IOWR(0xb7, 3, struct pasiv_dax_query)
-static_assert(STORE_PINS == 0xc210b703);
+struct pasiv_dax_extent {
+	__u64 offset;
+	__u64 length;
+};
 
+#define STORE_PINS _IOWR(0xb7, 4, struct pasiv_dax_query)
+static_assert(STORE_PINS == 0xc010b704);
+
+void storefs_free_pins(struct route_pin *pin);
 long storefs_pins(struct storefs *s, void __user *user);
 
 extern const struct super_operations ext4_sops;

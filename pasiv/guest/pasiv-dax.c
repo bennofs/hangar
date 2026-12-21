@@ -1,104 +1,175 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* StoreFS route coverage and residual references on immutable DAX extents. */
 #include <linux/blkdev.h>
-#include <linux/interval_tree.h>
 #include <linux/dax.h>
 #include <linux/file.h>
 #include <linux/memremap.h>
 #include <linux/module.h>
+#include <linux/slab.h>
 
 #include "storefs.h"
 
-/*
- * Retired managed routes use the same arena. Sample them before residual folios so
- * eviction cannot hand off a pin to a pipe between the two observations.
- * The caller excludes new publications of the ranges being reclaimed.
+/* Detach only ranges whose last route reference is already gone. Routes
+ * released during the scan stay in the tree and are reported in full this
+ * time. Neither publication nor eviction has to wait for the DAX walk.
  */
-static void snapshot_routes(struct storefs *s, struct pasiv_dax_query *q)
+static struct route_pin *take_released(struct storefs *s)
 {
-	unsigned long base = q->offset >> PAGE_SHIFT;
-	unsigned long first = base, last = base + q->count - 1;
-	struct interval_tree_node *pin;
+	struct route_pin *head = NULL, **tail = &head;
+	struct rb_node *node, *next;
 
 	guard(mutex)(&s->pins_lock);
-	while (first <= last &&
-	       (pin = interval_tree_iter_first(&s->pins, first, last))) {
-		unsigned long start = max(first, pin->start);
-		unsigned long end = min(last, pin->last);
+	for (node = rb_first(&s->pins); node; node = next) {
+		struct route_pin *pin = rb_entry(node, struct route_pin, node);
 
-		bitmap_set((unsigned long *)q->busy, start - base, end - start + 1);
-		/* Skip duplicate coverage, from shared data blocks. */
-		first = end + 1;
+		next = rb_next(node);
+		if (!pin->released)
+			continue;
+		rb_erase(node, &s->pins);
+		*tail = pin;
+		tail = &pin->next;
 	}
+	*tail = NULL;
+	return head;
 }
 
-static int pasiv_dax_scan(struct block_device *bdev, struct pasiv_dax_query *q)
+static int scan_range(struct dax_device *dax, unsigned long first,
+		      unsigned long end, struct route_pin **busy)
 {
-	struct dax_device *dax;
 	struct dev_pagemap *pgmap;
-	unsigned long pfn;
-	u64 start, size = bdev_nr_bytes(bdev);
+	unsigned long pfn, i;
+	struct route_pin *run = NULL;
 	long nr;
-	int id, err = -ENXIO;
+	int err = -ENXIO;
 
-	/* Only nd_pmem guarantees a contiguous, device-owned FS-DAX range. */
-	if (bdev_is_partition(bdev) ||
-	    strcmp(module_name(bdev->bd_disk->fops->owner), "nd_pmem"))
-		return -ENODEV;
-	if (q->offset >= size || q->count > (size - q->offset) / PAGE_SIZE)
-		return -EINVAL;
-
-	dax = fs_dax_get_by_bdev(bdev, &start, NULL, NULL);
-	if (!dax)
-		return -ENODEV;
-	id = dax_read_lock();
-	if (start)
-		goto out;
-	nr = dax_direct_access(dax, q->offset >> PAGE_SHIFT, q->count,
-			       DAX_ACCESS, NULL, &pfn);
-	if (nr != q->count) {
-		err = nr < 0 ? nr : -EIO;
-		goto out;
-	}
-
+	nr = dax_direct_access(dax, first, end - first, DAX_ACCESS, NULL, &pfn);
+	if (nr != end - first)
+		return nr < 0 ? nr : -EIO;
 	pgmap = get_dev_pagemap(pfn);
 	if (!pgmap)
-		goto out;
+		return -ENXIO;
 	if (pgmap->type != MEMORY_DEVICE_FS_DAX || !pgmap->owner ||
 	    pgmap->owner != dax_get_private(dax) || pgmap->nr_range != 1 ||
 	    pfn < PHYS_PFN(pgmap->range.start) ||
 	    pfn + nr - 1 > PHYS_PFN(pgmap->range.end))
 		goto put;
 
-	/*
-	 * Unfaulted pages share a read-only zero-refcount template. Never
-	 * take a page reference or materialize metadata to sample it. The
-	 * caller must prevent new mappings while reclaiming the extent.
+	/* Unfaulted pages share a zero-refcount template. Never take a page
+	 * reference or materialize metadata. Keep only the still-busy runs.
 	 */
-	for (unsigned int i = 0; i < q->count; i++)
-		if (folio_ref_count(pfn_folio(pfn + i)))
-			q->busy[i / 64] |= BIT_ULL(i % 64);
+	for (i = 0; i < nr; i++) {
+		if (!(i & 4095))
+			cond_resched();
+		if (!folio_ref_count(pfn_folio(pfn + i))) {
+			run = NULL;
+			continue;
+		}
+		if (!run) {
+			run = kmalloc(sizeof(*run), GFP_KERNEL);
+			if (!run) {
+				err = -ENOMEM;
+				goto put;
+			}
+			run->start = first + i;
+			run->released = true;
+			run->next = *busy;
+			*busy = run;
+		}
+		run->end = first + i + 1;
+	}
 	err = 0;
 put:
 	put_dev_pagemap(pgmap);
-out:
+	return err;
+}
+
+static int scan_released(struct block_device *bdev, struct route_pin *pin,
+			 struct route_pin **busy)
+{
+	struct dax_device *dax;
+	u64 start, pages = bdev_nr_bytes(bdev) >> PAGE_SHIFT;
+	int id, err = 0;
+
+	/* Only nd_pmem guarantees a contiguous, device-owned FS-DAX range. */
+	if (bdev_is_partition(bdev) ||
+	    strcmp(module_name(bdev->bd_disk->fops->owner), "nd_pmem"))
+		return -ENODEV;
+	dax = fs_dax_get_by_bdev(bdev, &start, NULL, NULL);
+	if (!dax)
+		return -ENODEV;
+	id = dax_read_lock();
+	if (start)
+		err = -ENXIO;
+	while (pin && !err) {
+		unsigned long first = pin->start, end = pin->end;
+
+		/* Shared file data and duplicate hardlinks need only one scan. */
+		pin = pin->next;
+		while (pin && pin->start <= end) {
+			end = max(end, pin->end);
+			pin = pin->next;
+		}
+		err = end > pages ? -EINVAL : scan_range(dax, first, end, busy);
+	}
 	dax_read_unlock(id);
 	fs_put_dax(dax, NULL);
 	return err;
 }
 
+static int snapshot_pins(struct storefs *s, struct block_device *bdev,
+			 struct pasiv_dax_extent *out, u32 *count)
+{
+	struct route_pin *released, *busy = NULL, *pin;
+	struct rb_node *node;
+	u32 n = 0;
+	int err;
+
+	/* Serialize queries while candidates are detached. On a scan error
+	 * restore all candidates, including those we haven't visited yet.
+	 */
+	guard(mutex)(&s->scan_lock);
+	released = take_released(s);
+	err = scan_released(bdev, released, &busy);
+	if (err)
+		swap(busy, released);
+	storefs_free_pins(released);
+
+	guard(mutex)(&s->pins_lock);
+	for (pin = busy; pin; pin = pin->next)
+		rb_add(&pin->node, &s->pins, pin_less);
+	if (err)
+		return err;
+
+	for (node = rb_first(&s->pins); node; node = rb_next(node)) {
+		u64 start, end;
+
+		pin = rb_entry(node, struct route_pin, node);
+		start = (u64)pin->start << PAGE_SHIFT;
+		end = (u64)pin->end << PAGE_SHIFT;
+		if (n && start <= out[n - 1].offset + out[n - 1].length) {
+			struct pasiv_dax_extent *prev = &out[n - 1];
+
+			prev->length = max(prev->length, end - prev->offset);
+			continue;
+		}
+		if (n == *count)
+			return -ENOSPC;
+		out[n++] = (struct pasiv_dax_extent) { start, end - start };
+	}
+	*count = n;
+	return 0;
+}
+
 long storefs_pins(struct storefs *s, void __user *user)
 {
-	struct pasiv_dax_query q = {};
+	struct pasiv_dax_extent *out __free(kvfree) = NULL;
+	struct pasiv_dax_query q;
 	int err;
 
 	if (PAGE_SIZE != 4096)
 		return -EOPNOTSUPP;
-	if (copy_from_user(&q, user, offsetof(struct pasiv_dax_query, busy)))
+	if (copy_from_user(&q, user, sizeof(q)))
 		return -EFAULT;
-	if (!q.count || q.count > ARRAY_SIZE(q.busy) * 64 ||
-	    !IS_ALIGNED(q.offset, PAGE_SIZE))
-		return -EINVAL;
 
 	CLASS(fd, volume)(q.fd);
 	if (fd_empty(volume) || !(fd_file(volume)->f_mode & FMODE_READ))
@@ -106,9 +177,14 @@ long storefs_pins(struct storefs *s, void __user *user)
 	if (!S_ISBLK(file_inode(fd_file(volume))->i_mode))
 		return -ENOTBLK;
 
-	snapshot_routes(s, &q);
-	err = pasiv_dax_scan(file_bdev(fd_file(volume)), &q);
+	out = kvmalloc_array(q.count, sizeof(*out), GFP_KERNEL);
+	if (!out)
+		return -ENOMEM;
+	err = snapshot_pins(s, file_bdev(fd_file(volume)), out, &q.count);
 	if (err)
 		return err;
-	return copy_to_user(user, &q, sizeof(q)) ? -EFAULT : 0;
+	if (copy_to_user(u64_to_user_ptr(q.extents), out, q.count * sizeof(*out)) ||
+	    copy_to_user(user, &q, sizeof(q)))
+		return -EFAULT;
+	return 0;
 }

@@ -11,7 +11,6 @@
 #include <linux/capability.h>
 #include <linux/dax.h>
 #include <linux/fs_context.h>
-#include <linux/interval_tree.h>
 #include <linux/magic.h>
 #include <linux/module.h>
 #include <linux/mount.h>
@@ -69,11 +68,6 @@ struct image {
 	unsigned int users;
 	u64 base;
 	u64 data_offset;
-};
-
-struct route_pin {
-	struct interval_tree_node range;
-	struct route_pin *next;
 };
 
 struct route {
@@ -165,8 +159,9 @@ static int stage_file(struct image *image, struct inode *inode,
 	pin = kmalloc(sizeof(*pin), GFP_KERNEL);
 	if (!pin)
 		return -ENOMEM;
-	pin->range.start = vi->startblk - base;
-	pin->range.last = pin->range.start + pages - 1;
+	pin->start = vi->startblk - base;
+	pin->end = pin->start + pages;
+	pin->released = false;
 	pin->next = *pins;
 	*pins = pin;
 	return 0;
@@ -270,7 +265,7 @@ static int stage_route(struct route *r, struct route_pin **pins)
 	return err;
 }
 
-static void free_pins(struct route_pin *pin)
+void storefs_free_pins(struct route_pin *pin)
 {
 	while (pin) {
 		struct route_pin *next = pin->next;
@@ -290,9 +285,8 @@ static void put_route(struct route *r)
 
 		guard(mutex)(&s->pins_lock);
 		for (pin = r->pins; pin; pin = pin->next)
-			interval_tree_remove(&pin->range, &s->pins);
+			pin->released = true;
 	}
-	free_pins(r->pins);
 	if (r->image)
 		put_image(r->image);
 	path_put(&r->path);
@@ -451,7 +445,7 @@ static void apply_change(struct dentry *root, struct rb_root *routes, struct cha
 		old->pins = c->pins;
 		c->pins = NULL;
 		for (struct route_pin *p = old->pins; p; p = p->next)
-			interval_tree_insert(&p->range, &old->image->store->pins);
+			rb_add(&p->node, &old->image->store->pins, pin_less);
 	} else if (next->bootstrap && old) {
 		if (published(old) && !old->fallback) {
 			old->fallback = next;
@@ -483,9 +477,8 @@ static int publish(struct dentry *root, struct change *changes, u32 count)
 	u32 i;
 	int err = 0;
 
-	/* The tree owns one reference. Without another, no inode can
-	 * acquire a new reference while root lookup is excluded. Stage
-	 * coverage privately so a failed walk leaves the batch untouched.
+	/* Even an already evicted inode may have left DAX pages in a pipe.
+	 * Stage every managed removal privately so failed walks are atomic.
 	 */
 	inode_lock(d_inode(root));
 	for (i = 0; i < count; i++) {
@@ -500,7 +493,7 @@ static int publish(struct dentry *root, struct change *changes, u32 count)
 			goto out;
 		}
 		if (changes[i].op == STORE_REMOVE && published(old) &&
-		    old->image->data_offset && refcount_read(&old->refs) > 1) {
+		    old->image->data_offset) {
 			err = stage_route(old, &changes[i].pins);
 			if (err)
 				goto out;
@@ -673,7 +666,7 @@ static long store_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 			shrink_dcache_parent(changes[i].dropped);
 			dput(changes[i].dropped);
 		}
-		free_pins(changes[i].pins);
+		storefs_free_pins(changes[i].pins);
 		put_route(changes[i].request);
 		put_route(changes[i].removed);
 	}
@@ -1108,11 +1101,14 @@ static void store_put_super(struct super_block *sb)
 {
 	struct storefs *s = storefs_info(sb);
 	struct route *r, *tmp;
+	struct route_pin *pin, *next;
 
 	rbtree_postorder_for_each_entry_safe(r, tmp, &s->routes, node) {
 		put_route(r->fallback);
 		put_route(r);
 	}
+	rbtree_postorder_for_each_entry_safe(pin, next, &s->pins, node)
+		kfree(pin);
 	ext4_sops.put_super(sb);
 }
 
@@ -1183,6 +1179,7 @@ int storefs_setup(struct super_block *sb)
 		return -EOPNOTSUPP;
 	mutex_init(&s->images_lock);
 	mutex_init(&s->pins_lock);
+	mutex_init(&s->scan_lock);
 	sb->s_op = &store_sops;
 	sb->s_export_op = NULL;
 	sb->s_xattr = store_xattrs;
