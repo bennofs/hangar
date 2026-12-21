@@ -120,14 +120,15 @@ store_device() {
     while :; do
         device=
         for size in /sys/block/pmem*/size; do
-            [ -f "$size" ] && [ "$(cat "$size")" -gt 4096 ] || continue
+            [ -f "$size" ] && read -r sectors < "$size" && [ "$sectors" -gt 4096 ] || continue
             [ -z "$device" ] || fail "ambiguous store PMEM"
-            device=/dev/$(basename "${size%/size}")
+            devdir=${size%/size}
+            device=/dev/${devdir##*/}
         done
         [ -b "$device" ] && break
-        [ "$tries" -lt 50 ] || fail "missing store PMEM"
+        [ "$tries" -lt 250 ] || fail "missing store PMEM"
         tries=$((tries + 1))
-        sleep 0.1
+        "$bb" sleep 0.02
     done
     ln -sfn "$device" /dev/pasiv-nix-store
 }
@@ -167,8 +168,8 @@ share_nix_roots() {
 
 start_client() {
     [ ! -f /run/pasiv-nix-active ] || fail "client already running"
-    store_device
     share_nix_roots
+    store_device
     if [ "$1" = connect ]; then connect_client; fi
     mkdir -p "${socket%/*}"
     rm -f "$socket"
@@ -236,10 +237,14 @@ UNIT
 # Keep SQLite journals, Git locks and
 # newly fetched inputs on a private writable overlay.
 fetcher_cache() {
-    [ -s /run/pasiv-fetcher.erofs ] || return 0
     base=/run/pasiv-fetcher
+    [ -s /run/pasiv-fetcher.erofs ] || $bb mountpoint -q "$base/lower" || return 0
     mkdir -p "$base/lower" "$base/upper" "$base/work" "$base/cache" || return 1
-    mount -t erofs -o loop,ro,nodev,nosuid /run/pasiv-fetcher.erofs "$base/lower" || return 1
+    if ! $bb mountpoint -q "$base/lower"; then
+        mount -t erofs -o loop,ro,nodev,nosuid /run/pasiv-fetcher.erofs "$base/lower" || return 1
+    else
+        echo "Pasiv: mounted the coordinator's flake cache from PMEM" >&2
+    fi
     mount -t overlay overlay -o "lowerdir=$base/lower,upperdir=$base/upper,workdir=$base/work" "$base/cache" || return 1
     export XDG_CACHE_HOME="$base/cache"
     echo "Pasiv: using the coordinator's nixpkgs flake cache" >&2
@@ -301,6 +306,7 @@ prepare() {
         case "$kind" in nixos|local-nixos) ;; *) fail "expected NixOS update" ;; esac
         start_client connect
     else
+        if [ -z "$root" ]; then export PASIV_NIX_FRESH=1; fi
         start_client enrolled
         if [ -n "$root" ]; then local_store --load-db < /etc/pasiv-nix-registration; fi
     fi
@@ -431,6 +437,7 @@ case "$1" in
             set -- enroll "$peer:9601" "$3"
         fi
         echo "$3" > "$state/vm-id"
+        if [ -z "$root" ]; then export PASIV_NIX_FRESH=1; fi
         id=$(pasiv-nix-client enroll "$2" "$3")
         if [ -n "$root" ]; then cp /etc/pasiv-nix.json /mnt/etc/; fi
         printf '%s\n' "$id"
@@ -472,7 +479,15 @@ JSON
         [ -s "$state/coordinator.json" ] || fail "missing coordinator configuration"
         if [ "$1" = coordinator-link ]; then
             coordinator_link "$2"
-            touch "$state/links/$2"
+            # Install the binding before the CLI lets the peer enroll.
+            if [ -n "${PASIV_NIX_ENROLL_VM:-}" ]; then
+                case "$PASIV_NIX_ENROLL_VM" in *[!0-9a-f]*) fail "invalid peer VM" ;; esac
+                [ "${#PASIV_NIX_ENROLL_VM}" = 24 ] || fail "invalid peer VM"
+                printf '%s\n' "$PASIV_NIX_ENROLL_VM" > "$state/link-$2.tmp"
+                mv -f "$state/link-$2.tmp" "$state/links/$2"
+            else
+                touch "$state/links/$2"
+            fi
         else
             rm -f "$state/links/$2"
             if ip link show dev "eth1.$2" >/dev/null 2>&1; then

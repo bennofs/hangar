@@ -16,10 +16,18 @@ fn managed(spec: &Value, key: &str) -> bool {
 fn edit<T>(
     api: &Api,
     store: &Value,
+    mut initial: Option<&Catalog>,
     mut change: impl FnMut(&Catalog, &mut Value) -> Result<T>,
 ) -> Result<T> {
     for _ in 0..32 {
-        let catalog = Catalog::load(api)?;
+        let reloaded;
+        let catalog = match initial.take() {
+            Some(catalog) => catalog,
+            None => {
+                reloaded = Catalog::load(api)?;
+                &reloaded
+            }
+        };
         let current = catalog.find(store["vm"].as_str().context("Missing coordinator ID")?)?;
         let mut spec = current["spec"].clone();
         ensure!(
@@ -31,7 +39,7 @@ fn edit<T>(
                 && spec["interfaces"].as_u64().unwrap_or(0) >= 2,
             "Nix coordinator configuration changed"
         );
-        let result = change(&catalog, &mut spec)?;
+        let result = change(catalog, &mut spec)?;
         if spec == current["spec"] {
             return Ok(result);
         }
@@ -55,10 +63,37 @@ pub(super) fn configure(api: &Api, store: &Value, op: &str, vid: u16) -> Result<
     Ok(())
 }
 
+// Only a trusted CLI session can set this binding. Use an environment
+// variable so older coordinators can still configure the same VLAN.
+pub(super) fn bind_client(api: &Api, store: &Value, vid: u16, id: &str) -> Result<()> {
+    Builder { api, vm: store }
+        .exec(
+            &[
+                "sh",
+                "-ec",
+                r#"i=0
+        until "$1" coordinator-ready; do
+            i=$((i + 1))
+            [ "$i" -lt 120 ] || exit 1
+            sleep 0.25
+        done
+        export PASIV_NIX_ENROLL_VM="$3"
+        exec "$1" coordinator-link "$2""#,
+                "pasiv",
+                BOOT,
+                &vid.to_string(),
+                id,
+            ],
+            io::empty(),
+        )
+        .context("Could not prepare the coordinator for enrollment")?;
+    Ok(())
+}
+
 // The client VM stays alive until after cleanup. Other allocators cannot
 // reclaim its reservations between coordinator-unlink and the spec update.
 pub(super) fn release(api: &Api, store: &Value, client: &Value, keep: Option<u16>) -> Result<()> {
-    edit(api, store, |_, spec| {
+    edit(api, store, None, |_, spec| {
         for vid in VIDS {
             let key = format!("1.{vid}");
             if Some(vid) != keep && managed(spec, &key) && spec["links"][&key] == peer(client) {
@@ -74,14 +109,24 @@ pub(super) fn release(api: &Api, store: &Value, client: &Value, keep: Option<u16
     })
 }
 
-pub(super) fn connect(api: &Api, store: &Value, client: &mut Value) -> Result<u16> {
-    let (vid, stale) = edit(api, store, |catalog, spec| {
+// A fresh copy cannot be in the first catalog. Its generation-checked
+// update below proves it is still present. A conflict reloads both peers.
+pub(super) fn connect(
+    api: &Api,
+    store: &Value,
+    client: &mut Value,
+    initial: Option<&Catalog>,
+) -> Result<u16> {
+    let mut just_copied = initial.is_some();
+    let (vid, stale) = edit(api, store, initial, |catalog, spec| {
         ensure!(
             spec["links"]["1"].is_null(),
             "Coordinator interface 1 is occupied"
         );
         let id = client["vm"].as_str().context("Missing client ID")?;
-        ensure!(catalog.find(id)?["vm"] == id, "Nix client disappeared");
+        if !std::mem::take(&mut just_copied) {
+            ensure!(catalog.find(id)?["vm"] == id, "Nix client disappeared");
+        }
         let mut stale = Vec::new();
         let mut free = None;
         for vid in VIDS {

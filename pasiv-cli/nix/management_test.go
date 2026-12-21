@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
@@ -322,4 +323,19 @@ func TestEnrollmentDuringSync(t *testing.T) {
 		t.Fatal("blocks still fenced after both clients reported")
 	}
 	rejected(t, func() { s.journalMember(vm, key) })
+}
+
+func TestEnrollmentBinding(t *testing.T) {
+	c := Config{State: t.TempDir()}
+	check(os.Mkdir(c.State+"/links", 0700))
+	vm := strings.Repeat("a", 24)
+	ip := netip.MustParseAddr("10.78.0.4")
+	if c.boundLink(ip, vm) {
+		t.Fatal("missing link trusted")
+	}
+	check(os.WriteFile(c.State+"/links/3", []byte(vm+"\n"), 0600))
+	if !c.boundLink(ip, vm) || c.boundLink(netip.MustParseAddr("10.77.0.4"), vm) {
+		t.Fatal("incorrect VLAN binding")
+	}
+	rejected(t, func() { c.boundLink(ip, strings.Repeat("b", 24)) })
 }

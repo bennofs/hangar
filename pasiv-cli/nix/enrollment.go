@@ -11,9 +11,11 @@ import (
 	"path/filepath"
 	"regexp"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/fxamacker/cbor/v2"
+	"golang.org/x/sys/unix"
 )
 
 const clientState = "/var/lib/pasiv-nix"
@@ -89,6 +91,35 @@ func (s *Store) journalMember(vm, key string) member {
 }
 
 func (s *Store) addMember(vm, key string) welcome {
+	return s.enrollMember(vm, key, false)
+}
+
+// The CLI supplies the VM ID to the coordinator via authenticated exec while
+// the VM boots. The peer address is fixed by the VLAN and strict rp_filter.
+// Never let the connecting guest nominate a different VM on a bound link.
+func (c Config) boundLink(addr netip.Addr, vm string) bool {
+	addr = addr.Unmap()
+	if !addr.Is4() || !netip.MustParsePrefix("10.78.0.0/24").Contains(addr) {
+		return false
+	}
+	vid := int(addr.As4()[3]) - 1
+	if vid < 1 || vid > 253 {
+		return false
+	}
+	data, err := os.ReadFile(c.State + "/links/" + strconv.Itoa(vid))
+	if os.IsNotExist(err) {
+		return false
+	}
+	check(err)
+	expected := strings.TrimSpace(string(data))
+	if expected == "" {
+		return false
+	}
+	require(expected == vm, "unexpected VM on enrollment VLAN")
+	return true
+}
+
+func (s *Store) enrollMember(vm, key string, bound bool) welcome {
 	require(vmID.MatchString(vm), "invalid VM ID")
 	checkKey(key)
 	public := run(nil, "wg", "show", s.WireGuard, "public-key")
@@ -97,14 +128,19 @@ func (s *Store) addMember(vm, key string) welcome {
 	// Fence collection and deletion through grant and route installation.
 	// Syncs and builds hold compatible shared leases for their entire RPC.
 	defer shared(s.State + "/gc.lock")()
-	state := s.clientVM("state", vm)
-	require(state.State == "active" || state.State == "stopped", "unknown client VM")
+	// The grant operation also validates VM existence. An unbound
+	// enrollment still needs a preflight before journaling the claimed ID.
+	if !bound {
+		state := s.clientVM("state", vm)
+		require(state.State == "active" || state.State == "stopped", "unknown client VM")
+	}
 	// Journal the identity before external changes. An interrupted add remains
 	// fenced in the GC set and startup can repeat both idempotent operations.
 	p := s.journalMember(vm, key)
-	s.clientVM("grant", vm)
+	grant := s.clientVM("grant", vm)
+	require(grant.State == "active" || grant.State == "stopped", "unknown client VM")
 	s.configurePeer(p)
-	return welcome{Owner: state.Owner, Key: public, IP: p.IP, Address: s.Address, Port: s.wgPort()}
+	return welcome{Owner: grant.Owner, Key: public, IP: p.IP, Address: s.Address, Port: s.wgPort()}
 }
 
 func (c Config) wgPort() uint16 {
@@ -174,7 +210,8 @@ func (c Config) enrollments(l net.Listener) {
 			message(bufio.NewReader(io.LimitReader(conn, 4096)), &p)
 			s := openStore(c)
 			defer s.f.Close()
-			check(json.NewEncoder(conn).Encode(s.addMember(p.VM, p.Key)))
+			bound := c.boundLink(conn.RemoteAddr().(*net.TCPAddr).AddrPort().Addr(), p.VM)
+			check(json.NewEncoder(conn).Encode(s.enrollMember(p.VM, p.Key, bound)))
 		}()
 	}
 }
@@ -196,6 +233,23 @@ func enroll(args []string) {
 	require(len(args) == 2 && vmID.MatchString(args[1]), "usage: pasiv-nix-client enroll HOST:PORT VM_ID")
 	check(os.MkdirAll(clientState, 0700))
 	defer lock(clientState + "/enroll.lock")()
+	// A fresh disk has only the local bootstrap. Mount it while the
+	// coordinator authorizes the peer. No PMEM or shared data is read
+	// before online. The daemon verifies the mount ID and retries on failure.
+	if os.Getenv("PASIV_NIX_FRESH") == "1" {
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			safe(func() {
+				c := Config{State: clientState, Role: "client"}
+				defer lock(clientState + "/client.lock")()
+				require(c.mounted().Boot == "", "expected a fresh client")
+				busy, _ := c.activeImages()
+				unix.Close(c.openRoot(false, busy))
+			})
+		}()
+		defer func() { <-done }()
+	}
 	key := clientState + "/wg.key"
 	if _, err := os.Stat(key); os.IsNotExist(err) {
 		writeFile(key, []byte(run(nil, "wg", "genkey")+"\n"))

@@ -95,16 +95,27 @@ It publishes the cache as an EROFS image in the arena. Only the coordinator
 chooses the flake and schedules refreshes. An unsuccessful refresh leaves
 the previous image available. The first client may start before publication.
 
-During guest evaluation, the client copies the advertised image from
-read-only PMEM, verifies its digest and mounts a private writable overlay.
-Nix can update its own SQLite database and fetch other inputs without
-changing the shared image. For one package, `nix eval --read-only` can resolve a
-cached single output without writing the build graph. Nix validates that
-path and registers a root. Misses and other package selections use
-`nix build nixpkgs#ATTR`.
-Local evaluation skips this step. If no usable image is available, Nix
-fetches as usual. Two rotating slots each hold up to 256 MiB and count
-toward arena usage. A client cannot supply an image or trigger a refresh.
+Managed clients mount the image directly from read-only PMEM. The coordinator
+records the VM ID before issuing a mount lease and keeps old images until
+Pasiv confirms every reader has stopped without a checkpoint or been deleted.
+A client cannot release another reader’s lease or supply an image.
+Images are limited to 256 MiB each and count toward arena usage. Older
+clients and clients without a direct mount use a verified private copy.
+If no image is available, Nix fetches as usual.
+
+The guest uses a private writable overlay for fetcher updates. Package
+evaluation runs in the client on every launch. For one package,
+`nix eval --read-only` can resolve an existing single output without
+writing the build graph. Nix validates the path and registers a root.
+Misses and other package selections use `nix build nixpkgs#ATTR`.
+Explicit local evaluation skips the guest fetcher cache.
+
+The coordinator also prepares an isolated SQLite store database from the
+bootstrap registration and the published store catalog. It checks for a
+new generation every five seconds. Fresh clients verify the generation,
+schema, bootstrap and checksum before installing a private copy. Missing
+or incompatible snapshots fall back to normal registration. Returning
+clients always keep their private database and unpublished paths.
 
 Existing templates retain their installed boot scripts and binaries. Use
 a fresh namespace to try the updated bootstrap without replacing a store.
@@ -134,8 +145,12 @@ belong to a different namespace. The upstream must authorize both
 namespaces. Keep the namespace assignments fixed throughout the arena's
 lifetime.
 
-**Anyone who can reach the TCP enrollment port can enroll.** There is
-no proof of VM ownership or authentication of the initial exchange.
+During managed startup the CLI binds the expected VM ID to the coordinator
+VLAN through authenticated exec while the new VM boots. The coordinator
+checks the source address against this binding and the grant operation
+validates that the VM exists. The guest generates its own WireGuard key.
+Unbound TCP enrollment has no proof of VM ownership or authentication of
+the initial exchange.
 Restrict reachability to a trusted network. Each request supplies a
 WireGuard public key and an existing VM ID in the configured client
 namespace. Duplicate keys and VM IDs are refused. Enrollment can proceed

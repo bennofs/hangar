@@ -180,7 +180,7 @@ func (s *Store) autoCollect() {
 		return
 	}
 	slots := s.fetcherSlots()
-	meta := bytesIn(s.Merged.metadata()) + slots.Active.Length + slots.Spare.Length
+	meta := bytesIn(s.Merged.metadata()) + bytesIn(slots.extents()) + s.databaseSeed().Data.Length
 	budget := capacity*low/100 - 2*block - meta - bytesIn(pool.Retired)
 	keep := s.lru(s.reportedRoots(), budget)
 	if len(keep) == len(s.Objects) {

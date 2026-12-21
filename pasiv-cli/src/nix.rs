@@ -338,7 +338,7 @@ impl Nix {
             if self.show_store_size {
                 c.find(store::STORE)?;
             }
-            let store = store::ensure_running(c, &self.store, &progress)?;
+            let store = store::ensure_running(c, false, &self.store, &progress)?;
             progress.stage("Checking Nix store capacity");
             println!("{}", store::size(api, &store.vm, self.store_size)?);
             return Ok(());
@@ -372,14 +372,17 @@ impl Nix {
         let kind = source.kind;
         let fresh = existing.is_none();
         let managed = match existing {
-            None if self.coordinator.is_none() => {
-                Some(store::ensure_running(c, &self.store, &progress)?)
-            }
+            None if self.coordinator.is_none() => Some(store::ensure_running(
+                c,
+                self.store_size.is_none(),
+                &self.store,
+                &progress,
+            )?),
             Some(vm)
                 if c.lookup(store::STORE)?
                     .is_some_and(|store| vm["spec"]["pmem_links"]["0"]["vm"] == store["vm"]) =>
             {
-                Some(store::ensure_running(c, &self.store, &progress)?)
+                Some(store::ensure_running(c, false, &self.store, &progress)?)
             }
             _ => None,
         };
@@ -415,14 +418,14 @@ impl Nix {
                 if installed {
                     vm["spec"]["tty"] = json!(!nixos && tty);
                 }
-                let vid = links::connect(api, store, &mut vm)?;
+                let vid = links::connect(api, store, &mut vm, installed.then_some(c))?;
                 if installed {
                     progress.stage("Booting the prepared Nix client");
                     // The coordinator can configure its end of the VLAN while
                     // the client boots. Join before enrollment or cleanup.
                     thread::scope(|scope| -> Result<()> {
-                        let link =
-                            scope.spawn(|| links::configure(api, store, "coordinator-link", vid));
+                        let id = vm["vm"].as_str().context("Missing client ID")?.to_owned();
+                        let link = scope.spawn(move || links::bind_client(api, store, vid, &id));
                         vm = api.start(&vm, false, true)?;
                         link.join()
                             .map_err(|_| anyhow::anyhow!("Nix network setup panicked"))?

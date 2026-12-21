@@ -206,7 +206,8 @@ func (s *Store) collectLocked(roots []string) {
 	require(load(s.State+"/tail", &end), "missing allocation journal")
 	used := append(kept.blocks(), merged.metadata()...)
 	slots := s.fetcherSlots()
-	used = append(used, slots.Active, slots.Spare)
+	used = append(used, slots.extents()...)
+	used = append(used, s.databaseSeed().Data)
 	used = append(used, s.pool().Free...)
 	s.Retired = subtract([]Extent{{2 * block, end - 2*block}}, ranges(used))
 	s.Deltas = nil

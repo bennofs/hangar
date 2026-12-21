@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 type Info struct {
@@ -138,14 +140,21 @@ func (c Config) advance() {
 	// Its metadata may already have been reclaimed.
 	var online *View
 	if c.VM != "" && !c.mounted().active() {
-		reply := c.rpc(Request{Op: "online", Boot: bootID()}, nil)
+		wantCache := os.Getenv("PASIV_NIX_FETCHER_CACHE") == "1"
+		reply := c.rpc(Request{Op: "online", Boot: bootID(), DirectFetcher: wantCache}, nil)
 		online = &reply.View
-		if reply.Fetcher != nil && os.Getenv("PASIV_NIX_FETCHER_CACHE") == "1" {
+		if reply.Fetcher != nil && wantCache {
 			// This uses a separate metadata descriptor. Mount and register
 			// the store concurrently, but finish verification before serving.
 			done := make(chan struct{})
 			go func() {
 				defer close(done)
+				if reply.Fetcher.Direct {
+					safe(func() { c.mountFetcher(*reply.Fetcher) })
+					if unix.Access("/run/pasiv-fetcher/lower/nix", unix.F_OK) == nil {
+						return
+					}
+				}
 				safe(func() { c.copyFetcher(*reply.Fetcher, "/run/pasiv-fetcher.erofs") })
 			}()
 			defer func() { <-done }()

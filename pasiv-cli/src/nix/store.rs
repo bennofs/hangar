@@ -272,6 +272,7 @@ fn validate_guest_url(url: &str) -> Result<()> {
 
 pub(super) fn ensure_running(
     c: &Catalog,
+    check_during_boot: bool,
     options: &StoreOptions,
     progress: &Progress,
 ) -> Result<Managed> {
@@ -293,6 +294,16 @@ pub(super) fn ensure_running(
             data["template"] == builder["vm"],
             "Nix builder template changed"
         );
+        if check_during_boot
+            && vm["status"]["state"] == "running"
+            && vm["status"]["boot"] == "initrd"
+        {
+            // bind_client checks readiness in the same exec as VLAN setup.
+            return Ok(Managed {
+                vm: vm.clone(),
+                template: builder,
+            });
+        }
         progress.stage("Waiting for the Nix coordinator to be ready");
         let vm = match vm["status"]["state"].as_str() {
             Some("running") if vm["status"]["boot"] == "initrd" => serve(api, vm, false),

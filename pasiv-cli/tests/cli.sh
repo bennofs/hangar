@@ -476,7 +476,10 @@ if [[ ${PASIV_TEST_NIX:-} == 1 ]]; then
   pasiv stop "$vm"
   pasiv rm "$vm"
 
-  # Separate the guest command from package names with --.
+  # Separate the guest command from package names with --. Even with
+  # a warm store, this new client evaluates nixpkgs#hello itself. A PMEM
+  # cache mount and a private store database snapshot can speed up setup.
+  # The coordinator publishes inputs and store registrations only.
   pasiv nix "$vm" --tty=false --packages hello -- hello
   if [[ -z ${PASIV_NIX_COORDINATOR:-} ]]; then
     test "$(pasiv inspect _nix_client | jq -er .vm)" = "$seed"

@@ -191,14 +191,15 @@ func (s *Store) realise(drv string, g *buildGraph) []string {
 
 // Newline-framed control messages with explicitly sized binary source bodies.
 type Request struct {
-	Boot     string   `json:",omitempty"`
-	Roots    []string `json:",omitempty"`
-	Private  []Extent `json:",omitempty"`
-	Round    int      `json:",omitempty"`
-	Pins     []Extent `json:",omitempty"`
-	Op, Path string
-	Paths    []string
-	Since    int
+	DirectFetcher bool     `json:",omitempty"`
+	Boot          string   `json:",omitempty"`
+	Roots         []string `json:",omitempty"`
+	Private       []Extent `json:",omitempty"`
+	Round         int      `json:",omitempty"`
+	Pins          []Extent `json:",omitempty"`
+	Op, Path      string
+	Paths         []string
+	Since         int
 }
 type Upload struct {
 	Refs   []string
@@ -329,8 +330,9 @@ func (s *Store) serve(in io.Reader, out io.Writer) {
 	if req.Op == "online" {
 		reply.View = s.view(0)
 		if s.FetcherCache {
-			if image := s.fetcherSlots().Current; image.Data.Length > 0 {
-				reply.Fetcher = &image
+			reply.Fetcher = s.offerFetcher(req.DirectFetcher)
+			if db := s.databaseSeed(); db.Generation != 0 && db.Generation == s.Generation {
+				reply.View.Database = &db
 			}
 		}
 	}

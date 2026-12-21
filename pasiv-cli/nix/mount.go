@@ -132,6 +132,13 @@ func (c Config) apply(v View, prune, replay bool) {
 		}
 	}
 	check(updateRoutes(root, routes))
+	if !active && !replay && m.Boot == "" && c.Role == "client" && v.Database != nil &&
+		v.Reset && v.Database.Generation == v.Generation && os.Getenv("PASIV_NIX_FRESH") == "1" {
+		safe(func() {
+			v.Database.install(volume, c.State, must(os.ReadFile("/etc/pasiv-nix-registration")))
+			pub.db = nil
+		})
+	}
 	register("local", pub.db)
 
 	if c.Role == "client" {

@@ -53,6 +53,7 @@ type Layer struct {
 	Data            int64
 }
 type View struct {
+	Database   *databaseSeed `json:",omitempty" cbor:",omitempty"`
 	Increment  Layer
 	Round      int
 	Generation int

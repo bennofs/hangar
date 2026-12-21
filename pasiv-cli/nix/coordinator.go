@@ -80,6 +80,7 @@ func (c Config) Coordinator(args []string) {
 		go c.maintenance()
 		if c.FetcherCache {
 			go c.refreshFetchers()
+			go c.refreshDatabases()
 		}
 	}
 	listener := c.listen()
