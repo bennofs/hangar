@@ -13,9 +13,8 @@ import (
 func index(volume *os.File, l Layer) Trees {
 	e := l.Index
 	require(e.Length > 0, "missing managed layer index")
-	check(unix.Fadvise(int(volume.Fd()), e.Offset, align(e.Length), unix.FADV_DONTNEED))
 	var trees Trees
-	check(stateDecoder.Unmarshal(readAt(volume, e.Offset, e.Length), &trees))
+	check(stateDecoder.Unmarshal(readMetadata(volume, e), &trees))
 	return trees
 }
 

@@ -289,10 +289,17 @@ paths and reports zero physical bytes freed.
 
 Each GC starts a new round identified by its generation. Normal publications
 do not restart the round. After switching, clients send the installed
-generation and coalesced physical ranges. A surviving route or open descriptor pins its device’s
-metadata and all file ranges reachable through it until deferred removal
-completes. A single surviving path can retain a whole layer until reboot or final release. Within a round a
-client can only release pins. When all members have acknowledged the round,
+generation and coalesced physical ranges. Clients read manifests, registration
+data and tree indexes with direct I/O because another VM can reuse a block
+without invalidating the local page cache. A surviving route or open descriptor
+pins its device’s metadata and all file ranges reachable through it until
+deferred removal completes. A single surviving path can retain a whole layer.
+
+Even after device removal, a pipe filled by `vmsplice` can hold DAX pages.
+Clients query `/dev/pasiv-dax` for residual references on retired pages
+outside their leases. This is safe only while no new mapping can reach
+those pages. Within a round a client can only release pins.
+When all members have acknowledged the round,
 the coordinator recycles unpinned retired space, including obsolete metadata
 and unused reservations. Reuse does not shrink the host backing file.
 A missing or suspended member delays reclamation indefinitely.

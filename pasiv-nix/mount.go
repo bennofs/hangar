@@ -66,7 +66,7 @@ func (c Config) apply(v View, prune, replay bool) {
 	}
 	require(v.Generation >= m.Generation, "publication rollback")
 
-	volume := must(os.Open(c.Volume))
+	volume := c.openMetadata()
 	defer volume.Close()
 	images := c.activeImages()
 	root := c.openRoot(active, images.busy)
@@ -156,8 +156,7 @@ func readPublication(volume *os.File, v View, active, newRound bool) publication
 		if l.DB.Length == 0 {
 			return nil
 		}
-		check(unix.Fadvise(int(volume.Fd()), l.DB.Offset, align(l.DB.Length), unix.FADV_DONTNEED))
-		return readAt(volume, l.DB.Offset, l.DB.Length)
+		return readMetadata(volume, l.DB)
 	}
 	pub := publication{known: map[string]bool{}}
 	if active && newRound {

@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 	"unsafe"
+
+	"golang.org/x/sys/unix"
 )
 
 func TestStoreRoute(t *testing.T) {
@@ -26,7 +28,12 @@ func TestImageFootprints(t *testing.T) {
 	start := s.reserve(3 * block)
 	s.publish(map[string]*Object{p: {Tree: &Node{Kind: 'd', Children: []*Node{{Kind: 'f', Name: []byte("file"), Offset: start, Size: block + 1}}}}})
 	l := s.Merged
-	blocks := index(s.f, l).blocks()
+	volume := s.openMetadata()
+	defer volume.Close()
+	if must(unix.FcntlInt(volume.Fd(), unix.F_GETFL, 0))&unix.O_DIRECT == 0 {
+		t.Fatal("metadata reads must bypass the page cache")
+	}
+	blocks := index(volume, l).blocks()
 	if !slices.Equal(blocks, []Extent{{start, 2 * block}}) {
 		t.Fatalf("append-only footprint %v", blocks)
 	}
@@ -99,7 +106,9 @@ func TestLivePublication(t *testing.T) {
 	s.publish(map[string]*Object{fresh: s.local(t.TempDir())})
 	delta := s.Deltas[len(s.Deltas)-1]
 	v := View{Reset: true, Layers: []Layer{s.Merged}, Increment: delta}
-	pub := readPublication(s.f, v, true, true)
+	volume := s.openMetadata()
+	defer volume.Close()
+	pub := readPublication(volume, v, true, true)
 	if len(pub.layers) != 1 || pub.layers[0].layer != delta || !slices.Equal(pub.layers[0].paths, []string{fresh}) {
 		t.Fatalf("unexpected layers: %+v", pub.layers)
 	}

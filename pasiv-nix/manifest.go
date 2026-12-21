@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"crypto/sha256"
+	"os"
+	"unsafe"
 
 	"github.com/fxamacker/cbor/v2"
 	"golang.org/x/sys/unix"
@@ -28,14 +30,30 @@ func (s *Store) announce() {
 	put(s.f, int64(s.Generation%2)*block, slot)
 	check(s.f.Sync())
 }
+
+// Other VMs can overwrite recycled blocks without invalidating our page
+// cache. A stale index can omit live file blocks from a device lease.
+// FADV_DONTNEED is advisory, so bypass the cache for all publication reads.
+func (c Config) openMetadata() *os.File {
+	return must(os.OpenFile(c.Volume, os.O_RDONLY|unix.O_DIRECT, 0))
+}
+
+func readMetadata(volume *os.File, e Extent) []byte {
+	// O_DIRECT requires aligned addresses and lengths. Only the logical
+	// bytes belong to the record, even when the last block was reused.
+	n := align(e.Length)
+	buf := make([]byte, n+block-1)
+	start := -uintptr(unsafe.Pointer(unsafe.SliceData(buf))) & (block - 1)
+	data := buf[start:][:n]
+	_, err := volume.ReadAt(data, e.Offset)
+	check(err)
+	return data[:e.Length:e.Length]
+}
+
 func (c Config) manifest() *Catalog {
-	// Bypass guest page cache. A read of the previous publication must never
-	// permanently hide a new generation posted by another VM.
-	fd := must(unix.Open(c.Volume, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_DIRECT, 0))
-	defer unix.Close(fd)
-	buf := must(unix.Mmap(-1, 0, 2*block, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_PRIVATE|unix.MAP_ANONYMOUS))
-	defer unix.Munmap(buf)
-	require(must(unix.Pread(fd, buf, 0)) == len(buf), "short manifest read")
+	volume := c.openMetadata()
+	defer volume.Close()
+	buf := readMetadata(volume, Extent{0, 2 * block})
 	var best Manifest
 	for _, b := range [][]byte{buf[:block], buf[block:]} {
 		sum := sha256.Sum256(b[32:])

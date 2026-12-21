@@ -170,7 +170,7 @@ func testGuestRoutes(t *testing.T, c Config, before Mounted, v View, backing hel
 	require(!routed(root, covered) && string(must(os.ReadFile(covered))) == "bootstrap", "bootstrap not restored")
 	// A detached image still held by open files must block overlapping mounts.
 	images := c.activeImages()
-	volume := must(os.Open(c.Volume))
+	volume := c.openMetadata()
 	defer volume.Close()
 	rejected(t, func() { images.add(index(volume, v.Layers[0]).blocks()) })
 	backing.checkRemoved(t)
