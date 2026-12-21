@@ -243,15 +243,15 @@ func TestTornManifest(t *testing.T) {
 	}
 }
 
-func TestFreezeUpperShadowsLocal(t *testing.T) {
-	upper, local := t.TempDir(), t.TempDir()
-	name := strings.Repeat("a", 32) + "-flake-registry.json"
-	check(os.WriteFile(upper+"/"+name, []byte("upper"), 0444))
-	check(os.WriteFile(local+"/"+name, []byte("old"), 0444))
-	frozen := freeze(Mounted{Upper: upper, Local: []string{local}}, t.TempDir()+"/frozen", map[string]bool{})
-	if len(frozen) != 1 || string(must(os.ReadFile(frozen[0]+"/"+name))) != "upper" {
-		t.Fatal("wrong overlay priority")
+func TestPublicationOrder(t *testing.T) {
+	a, b, c := prefix+strings.Repeat("a", 32)+"-a", prefix+strings.Repeat("b", 32)+"-b", prefix+strings.Repeat("c", 32)+"-c"
+	db := registration(map[string]*Object{a: {Refs: []string{b, c}}, b: {Refs: []string{b, c}}, c: {}})
+	if got := strings.Join(publicationOrder(db), ","); got != strings.Join([]string{c, b, a}, ",") {
+		t.Fatal(got)
 	}
+	rejected(t, func() {
+		publicationOrder(registration(map[string]*Object{a: {Refs: []string{b}}, b: {Refs: []string{a}}}))
+	})
 }
 
 func TestLiveOutputWait(t *testing.T) {

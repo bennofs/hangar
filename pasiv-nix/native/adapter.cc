@@ -55,7 +55,7 @@ void importDerivations(const std::string & root)
     }
 }
 
-// Only invalidate dead registrations. The overlay rotation removes the
+// Only invalidate dead registrations. The client detaches dead binds and removes the
 // names, and the coordinator owns all physical reclamation.
 class RotationStore final : public LocalStore {
 public:

@@ -17,8 +17,7 @@ run `nix build ./pasiv-nix#weir` from the repository root. Install
 the complete package closure on clients and cache-enabled coordinators so
 the service can find its adapter and matching Nix libraries. Use the
 original Nix 2.35 CLI with derivation JSON v4 and 4 KiB guest pages.
-The guest needs
-the Pasiv overlay root cache patch, virtio-pmem, nd_pmem, dm-mod and EROFS.
+The guest needs virtio-pmem, nd_pmem, dm-mod and EROFS with DAX.
 
 The flake exports `lib.withStore` to add the extra modules to Pasiv's
 existing initrd build. Given the two flake inputs, use the resulting server
@@ -42,7 +41,9 @@ template. Put `nix`, `nix-instantiate`, `nix-store` and `dmsetup` in guest
 PATH. Use an ext4 root with an ordinary directory at `/nix/store`. The client
 and worker run as root in the VM's shared mount namespace. Give this service
 exclusive control over store writes and disable unrelated build daemons.
-The bootstrap runtime remains visible as the bottom lower layer.
+The bootstrap runtime is bound from the guest image into the writable
+store root under `State/store`. Start with fresh client state when migrating
+from OverlayFS. Upgrade the coordinator and clients together.
 
 ## Provisioning
 
@@ -160,7 +161,7 @@ A coordinator failure surfaces as a Nix error, including for `preferLocalBuild`.
 
 ## Publication and trust
 
-* Evaluation writes into a private upper. Uploads send missing objects in
+* Evaluation writes local inputs directly into the writable store root. Uploads send missing objects in
   dependency order. The coordinator recomputes source identities and asks
   one libnix process per upload to validate and canonicalize derivations
   before scheduling. There is
@@ -192,11 +193,21 @@ A coordinator failure surfaces as a Nix error, including for `preferLocalBuild`.
 * Each generation includes a merged EROFS prefix and a delta pointing to
   the same arena data through read-only dm-linear devices. Two alternating
   checksummed manifest pages advertise committed generations. A fresh client
-  uses the merged prefix. An existing client can replay up to eight deltas.
-  Detached lower mounts feed a new overlay with `lower_root_cache=on`.
-  Pending local objects survive in a frozen directory of hard links.
-  A private base bind enables atomic replacement with `MOVE_MOUNT_BENEATH`
-  and lazy detachment, even on an initramfs root.
+  uses the merged prefix at boot. An active client mounts only increments.
+  If more than eight publications were missed or a collection intervened,
+  the coordinator builds a catch-up image containing only live objects
+  published since that client's generation. The merged registration and
+  tree indexes can still be read for GC without mounting the merged image.
+* The client binds each file or directory from a detached EROFS mount
+  into `/nix/store` in dependency order. A top-level symlink is recreated
+  literally. The daemon loads registrations in one batch after installing
+  the whole closure. A direct lookup before registration may see an empty
+  mountpoint. Shared propagation lets running Nix evaluators receive new
+  mounts even when they have cloned the mount namespace.
+* Each published file or directory at the store root consumes one mount.
+  Size `fs.mount-max` for the store and bootstrap paths in each namespace.
+  Local inputs covered by a bind still occupy space on the client disk
+  until their paths are collected.
 
 ## Garbage collection
 
@@ -220,18 +231,19 @@ worker is destroyed and no clone remains in flight before clearing the lease.
 Each client independently runs Nix's collector over the disappeared paths.
 The adapter invalidates dead database entries while retaining runtime,
 profile, result and temporary roots and dependencies of local inputs.
-The client writes only EROFS metadata into a temporary file under `State`.
-An autoclearing read-only loop device and dm-linear combine it with the
-original PMEM file blocks. Global layers retain DAX. The mixed private
-device uses buffered reads. Run `nix store gc` on a client to rescan and
+A running client leaves all surviving binds on their original devices,
+including private paths. On reboot it reconstructs the private paths from
+local EROFS metadata using an autoclearing loop device and dm-linear with
+the original PMEM file blocks. These reconstructed paths use buffered reads.
+Run `nix store gc` on a client to rescan and
 drop dead private paths between global collections. It cannot evict global
 paths and reports zero physical bytes freed.
 
 Each GC starts a new round identified by its generation. Normal publications
 do not restart the round. After switching, clients send the installed
-generation and coalesced physical ranges. A detached device pins its
+generation and coalesced physical ranges. A surviving bind or open descriptor pins its device’s
 metadata and all file ranges reachable through it until deferred removal
-completes. This can temporarily retain a whole layer. Within a round a
+completes. A single surviving path can retain a whole layer until reboot or final release. Within a round a
 client can only release pins. When all members have acknowledged the round,
 the coordinator recycles unpinned retired space, including obsolete metadata
 and unused reservations. Reuse does not shrink the host backing file.
@@ -282,8 +294,8 @@ The script boots two disposable VMs with a temporary shared PMEM file.
 The writer exercises publication and the worker in one test VM. It also
 runs the packaged daemon and coordinator with a simulated build weir and
 checks that stock commands see and reuse a published result. It retains
-an open output during collection and drops the private pins after close. The reader
-uses discard-writes mapping, checks DAX and verifies rotation with a pending
+the same inode across ten missed publications and collection and drops the private pins after close. The reader
+uses discard-writes mapping, checks DAX and verifies incremental publication with a pending
 local derivation and an open descriptor. This test bypasses the Pasiv service.
 
 ### Differential compatibility and discovery
@@ -323,14 +335,3 @@ The GC fuzzer compares the durable free and retired extents with a per-page
 model after each report from three clients. Go saves minimized failures in
 `testdata/fuzz`. Increase `PN_TIMEOUT` (seconds per VM) for larger guest runs.
 Replay the original seed range if a failure depends on earlier publications.
-
-### Known compatibility failure found by this suite
-
-The disposable guest currently fails `TestGuestCompatibility/pasiv/ifd`.
-The same import from derivation succeeds with stock Nix. The Pasiv client
-builds and publishes the requested output, then the still-running
-`nix-instantiate` reports that the output path does not exist. This is
-consistent with the evaluator retaining a directory handle across a
-`/nix/store` mount replacement. The test stays failing so a later mount
-or evaluator fix must demonstrate the expected behavior. Other cases in
-the subtest continue running and passed in the first single-seed run.

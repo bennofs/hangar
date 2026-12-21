@@ -28,7 +28,7 @@ func (s *Store) announce() {
 	put(s.f, int64(s.Generation%2)*block, slot)
 	check(s.f.Sync())
 }
-func (c Config) latest(since int) View {
+func (c Config) manifest() *Catalog {
 	// Bypass guest page cache. A read of the previous publication must never
 	// permanently hide a new generation posted by another VM.
 	fd := must(unix.Open(c.Volume, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_DIRECT, 0))
@@ -49,8 +49,9 @@ func (c Config) latest(since int) View {
 			best = m
 		}
 	}
-	if best.Generation < since {
-		return View{Generation: since}
-	}
-	return (&Catalog{Round: best.Round, Generation: best.Generation, Merged: best.Merged, Deltas: best.Deltas}).view(since)
+	return &Catalog{Round: best.Round, Generation: best.Generation, Merged: best.Merged, Deltas: best.Deltas}
+}
+
+func (c Config) latest(since int) View {
+	return c.manifest().updates(since)
 }

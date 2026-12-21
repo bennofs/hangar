@@ -21,16 +21,7 @@ func index(volume *os.File, l Layer) Trees {
 
 // Let libnix arbitrate temporary roots, persistent links, /proc and
 // referrers from pending local objects using its normal GC protocol.
-func retain(volume *os.File, m Mounted, known map[string]bool) Trees {
-	candidates := m.Private
-	if candidates == nil {
-		candidates = Trees{}
-	}
-	for _, l := range m.Layers {
-		for p, t := range index(volume, l) {
-			candidates[p] = t
-		}
-	}
+func retain(candidates Trees, known map[string]bool) Trees {
 	var input strings.Builder
 	for p := range candidates {
 		if !known[p] {

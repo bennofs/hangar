@@ -29,13 +29,14 @@ type Config struct {
 type Tombstone struct{ Hash, Source string }
 
 type Object struct {
-	Source string `cbor:",omitempty"`
-	Tree   *Node
-	Hash   string
-	Size   int64
-	Refs   []string
-	Drv    string
-	Plan   *Plan
+	Published int    `cbor:",omitempty"`
+	Source    string `cbor:",omitempty"`
+	Tree      *Node
+	Hash      string
+	Size      int64
+	Refs      []string
+	Drv       string
+	Plan      *Plan
 }
 type Extent struct{ Offset, Length int64 }
 type Layer struct {
@@ -43,6 +44,7 @@ type Layer struct {
 	Data            int64
 }
 type View struct {
+	Increment  Layer
 	Round      int
 	Generation int
 	Reset      bool
@@ -191,6 +193,7 @@ func (s *Store) publish(records map[string]*Object) {
 			require(old.Hash == obj.Hash, "conflicting retained store object")
 			delete(s.Evicted, p)
 		}
+		obj.Published = s.Generation + 1
 		fresh[p] = obj
 		s.Objects[p] = obj
 	}
@@ -219,15 +222,25 @@ func (s *Store) publish(records map[string]*Object) {
 	s.announce()
 }
 func (s *Catalog) view(since int) View {
+	if since != 0 {
+		return s.updates(since)
+	}
+	v := View{Generation: s.Generation, Round: s.Round}
+	if s.Generation > 0 {
+		v.Reset = true
+		v.Layers = []Layer{s.Merged}
+	}
+	return v
+}
+
+// A running client may have started with an empty store.
+func (s *Catalog) updates(since int) View {
 	v := View{Generation: s.Generation, Round: s.Round}
 	if since == s.Generation {
 		return v
 	}
-	if since <= 0 || since > s.Generation || s.Generation-since > len(s.Deltas) {
-		v.Reset = true
-		if s.Generation > 0 {
-			v.Layers = []Layer{s.Merged}
-		}
+	if since < 0 || since > s.Generation || s.Generation-since > len(s.Deltas) {
+		return s.view(0)
 	} else {
 		v.Layers = s.Deltas[len(s.Deltas)-(s.Generation-since):]
 	}

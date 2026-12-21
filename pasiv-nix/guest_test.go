@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -65,6 +66,7 @@ func TestGuest(t *testing.T) {
 	require(st.Attributes&unix.STATX_ATTR_DAX != 0, "DAX was disabled")
 	t.Log("DAX enabled on read-only guest")
 	wait(2)
+	require(os.SameFile(must(fd.Stat()), must(os.Stat(drv))), "publication changed inode")
 	require(len(must(os.ReadFile(extra))) > 0, "new path missing")
 	require(string(readAt(fd, 0, 7)) == "Derive(", "old fd lost")
 	require(len(must(os.ReadFile(local))) > 0, "lost pending local entry")
@@ -93,6 +95,24 @@ func testGuestDaemon(t *testing.T, coordinator Config) {
 	before := client.mounted()
 	fd := must(os.Open(path))
 	defer fd.Close()
+	// Hold off the poller until the coordinator has overwritten the whole
+	// delta window. A live client must only map the newly added files.
+	func() {
+		defer lock(client.State + "/client.lock")()
+		s := openStore(coordinator)
+		defer s.f.Close()
+		for i := range 10 {
+			p := prefix + strings.Repeat("0", 32) + "-gap-" + strconv.Itoa(i)
+			s.publish(map[string]*Object{p: s.local("/etc/passwd")})
+		}
+		require(client.latest(before.Generation).Reset, "expected delta overflow")
+	}()
+	last := prefix + strings.Repeat("0", 32) + "-gap-9"
+	run(nil, "env", "PASIV_NIX_CONFIG=/tmp/client.json", "pasiv-nix", "refresh", last)
+	run(nil, "nix-store", "--check-validity", last)
+	require(string(must(os.ReadFile(last))) == string(must(os.ReadFile("/etc/passwd"))), "missing catch-up data")
+	require(os.SameFile(must(fd.Stat()), must(os.Stat(path))), "catch-up replaced existing inode")
+	t.Log("caught up after ten missed publications")
 	run(nil, "env", "PASIV_NIX_CONFIG=/tmp/coordinator.json", "pasiv-nix", "gc")
 	for i := 0; i < 200; i++ {
 		s := openStore(coordinator)
@@ -106,7 +126,8 @@ func testGuestDaemon(t *testing.T, coordinator Config) {
 					protected = true
 				}
 			}
-			require(protected, "lost detached device lease")
+			require(protected, "lost device lease")
+			require(os.SameFile(must(fd.Stat()), must(os.Stat(path))), "GC replaced retained inode")
 			require(string(must(os.ReadFile(path))) == "from-weir", "private layer inaccessible")
 			require(string(readAt(fd, 0, 9)) == "from-weir", "detached file inaccessible")
 			t.Log("runtime path retained across global collection")

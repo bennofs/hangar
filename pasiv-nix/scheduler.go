@@ -204,9 +204,8 @@ type Upload struct {
 	Drv    json.RawMessage
 }
 type Response struct {
-	Paths   []string
-	View    View
-	Changes []Layer `json:",omitempty"`
+	Paths []string
+	View  View
 }
 
 func message(r *bufio.Reader, v any) {
@@ -283,16 +282,27 @@ func (s *Store) serve(in io.Reader, out io.Writer) {
 		reply.Paths = s.build(req.Path, s.launch)
 	case "pins":
 		s.report(s.peer, req.Round, req.Since, req.Pins)
+	case "catchup":
+		require(req.Since >= 0 && req.Since <= s.Generation, "invalid generation")
+		reply.View = s.view(0)
+		missing := map[string]*Object{}
+		for p, o := range s.Objects {
+			if o.Published > req.Since || o.Published == 0 {
+				missing[p] = o
+			}
+		}
+		if len(missing) > 0 {
+			var end int64
+			require(load(s.State+"/tail", &end), "missing allocation journal")
+			reply.View.Increment = s.layer(missing, end)
+			check(s.f.Sync())
+		}
+		send(out, frame{Result: &reply})
+		return
 	case "view":
 	default:
 		panic(fmt.Errorf("unknown operation"))
 	}
-	reply.View = s.view(req.Since)
-	if req.Op == "build" || req.Op == "substitute" {
-		if !reply.View.Reset {
-			reply.Changes = reply.View.Layers
-		}
-		reply.View = s.view(0)
-	}
+	reply.View = s.updates(req.Since)
 	send(out, frame{Result: &reply})
 }

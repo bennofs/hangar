@@ -136,23 +136,25 @@ func (c Config) flush(roots []string) {
 }
 func (c Config) advance() {
 	m := c.mounted()
-	v := c.latest(m.Generation)
-	if v.Generation == m.Generation {
-		v.Round = m.Round
+	if !m.active() {
+		v := c.manifest().view(0)
+		require(v.Generation >= m.Generation, "missing boot manifest")
+		c.install(v)
+		return
 	}
-	if !v.Reset && len(v.Layers)+len(m.Layers) > 9 {
-		// Compact the mount without replaying the full store database.
-		// If a writer raced the second read, only the full view is safe.
-		merged := c.latest(0)
-		if merged.Generation == v.Generation {
-			c.installWithDB(merged, v.Layers)
-			return
-		}
-		if merged.Generation > v.Generation {
-			v = merged
-		} else {
-			return
-		}
+	v := c.latest(m.Generation)
+	if v.Generation > m.Generation {
+		c.advanceTo(m.Generation, v)
+	}
+}
+
+// A merged view is a catalog only after boot. Ask for the missing subset
+// when the PMEM ring no longer covers the client's generation.
+func (c Config) advanceTo(since int, v View) {
+	if v.Reset {
+		minimum := v.Generation
+		v = c.rpc(Request{Op: "catchup", Since: since}, nil).View
+		require(v.Generation >= minimum && v.Reset, "stale catchup")
 	}
 	c.install(v)
 }
@@ -194,7 +196,7 @@ func (c Config) client(op string, args []string) {
 		c.advance()
 		m := c.mounted()
 		if len(m.Private) > 0 {
-			c.rotate(View{Generation: m.Generation, Round: m.Round}, nil, true)
+			c.rotate(View{Generation: m.Generation, Round: m.Round}, true)
 			kept := c.mounted().Private
 			for p := range m.Private {
 				if kept[p] == nil {
@@ -233,15 +235,12 @@ func (c Config) client(op string, args []string) {
 			r = c.rpc(Request{Op: "build", Path: args[0], Since: since}, nil)
 		}
 		defer lock(c.State + "/client.lock")()
-		if c.mounted().Generation < r.View.Generation {
-			c.advance()
-			if gen := c.mounted().Generation; gen < r.View.Generation {
-				if gen >= since && len(r.Changes) == r.View.Generation-since {
-					c.installWithDB(r.View, r.Changes[gen-since:])
-				} else {
-					c.install(r.View)
-				}
+		if gen := c.mounted().Generation; gen < r.View.Generation {
+			if !r.View.Reset {
+				require(gen >= since && len(r.View.Layers) == r.View.Generation-since, "invalid delta sequence")
+				r.View.Layers = r.View.Layers[gen-since:]
 			}
+			c.advanceTo(gen, r.View)
 		}
 		for _, p := range r.Paths {
 			pathName(p)
