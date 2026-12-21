@@ -48,6 +48,17 @@ let
     tpmSupport = pkgs.stdenv.hostPlatform.isx86_64;
   };
   firmware = if pkgs.stdenv.hostPlatform.isAarch64 then "CLOUDHV_EFI.fd" else "CLOUDHV.fd";
+  # The 1 TiB Nix store exceeds Firecracker's 512 GiB guest address range
+  # shared by virtio-pmem and virtio-mem. Only actual devices consume mappings.
+  firecracker = pkgs.firecracker.overrideAttrs (old: {
+    postPatch = (old.postPatch or "") + ''
+      for arch in x86_64 aarch64; do
+        substituteInPlace "src/vmm/src/arch/$arch/layout.rs" \
+          --replace-fail 'pub const PAST_64BITS_MMIO_SIZE: u64 = 512 << 30;' \
+                         'pub const PAST_64BITS_MMIO_SIZE: u64 = 32 << 40;'
+      done
+    '';
+  });
   # Only x86-64 VMs use the TPM. Keep the stock VMM on AArch64.
   cloudHypervisor = pkgs.cloud-hypervisor.overrideAttrs (old: lib.optionalAttrs pkgs.stdenv.hostPlatform.isx86_64 {
     patches = (old.patches or []) ++ [ ./cloud-hypervisor-tpm.patch ];
@@ -61,7 +72,7 @@ let
       rm -rf "$out/libexec/installed-tests"
     '';
   });
-  vmms = [ pkgs.firecracker cloudHypervisor ];
+  vmms = [ firecracker cloudHypervisor ];
   closure = rootPaths: "${pkgs.closureInfo { inherit rootPaths; }}/store-paths";
 in pkgs.runCommand "pasiv" {
   nativeBuildInputs = [ pkgs.makeWrapper ];
