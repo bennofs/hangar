@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -131,19 +132,49 @@ func testGuestDaemon(t *testing.T, coordinator Config) {
 			require(string(must(os.ReadFile(path))) == "from-weir", "private layer inaccessible")
 			require(string(readAt(fd, 0, 9)) == "from-weir", "detached file inaccessible")
 			t.Log("runtime path retained across global collection")
+			// Leave just a pipe buffer referencing the DAX page. In the
+			// second round even the device journal will already be gone.
+			page := Extent{client.mounted().Private[path].Offset, block}
+			data := must(unix.Mmap(int(fd.Fd()), 0, block, unix.PROT_READ, unix.MAP_SHARED))
+			r, w, err := os.Pipe()
+			check(err)
+			defer r.Close()
+			defer w.Close()
+			iov := unix.Iovec{Base: &data[0]}
+			iov.SetLen(9)
+			require(must(unix.Vmsplice(int(w.Fd()), []unix.Iovec{iov}, 0)) == 9, "short vmsplice")
+			check(unix.Munmap(data))
 			check(fd.Close())
 			run(nil, "nix", "store", "gc")
 			if _, err := os.Lstat(path); !os.IsNotExist(err) {
 				t.Fatal("dead private path still visible")
 			}
-			for j := 0; j < 100; j++ {
-				if len(s.pool().Reports["writer"]) == 0 {
-					t.Log("released private pins")
-					return
+			waitPins := func(round int, want []Extent) {
+				t.Helper()
+				for j := 0; j < 200; j++ {
+					current := openStore(coordinator)
+					p := current.pool()
+					current.f.Close()
+					if got, ok := p.Reports["writer"]; ok && p.Round == round && slices.Equal(got, want) {
+						return
+					}
+					time.Sleep(50 * time.Millisecond)
 				}
-				time.Sleep(50 * time.Millisecond)
+				t.Fatalf("round %d did not converge to pins %v", round, want)
 			}
-			t.Fatal("private pins not released")
+			waitPins(pool.Round, []Extent{page})
+			run(nil, "env", "PASIV_NIX_CONFIG=/tmp/coordinator.json", "pasiv-nix", "gc")
+			current := openStore(coordinator)
+			round := current.Round
+			current.f.Close()
+			require(round > pool.Round, "missing second collection")
+			waitPins(round, []Extent{page})
+			buf := make([]byte, 9)
+			must(io.ReadFull(r, buf))
+			require(string(buf) == "from-weir", "vmsplice data changed")
+			waitPins(round, nil)
+			t.Log("released vmsplice pin after two collections")
+			return
 		}
 		time.Sleep(50 * time.Millisecond)
 	}

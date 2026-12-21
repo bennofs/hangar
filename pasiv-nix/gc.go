@@ -118,9 +118,24 @@ func (s *Store) pool() Pool {
 	}
 	return p
 }
-func (s *Store) report(id string, round, gen int, pins []Extent) {
+func (s *Store) checkClient(id string, round, gen int) {
 	require(id != "" && slices.Contains(s.Clients, id), "unknown GC client")
 	require(round > 0 && round == s.Round && gen >= round && gen <= s.Generation, "stale GC report")
+}
+
+// Recover the last accepted ceiling even if the client's local journal
+// was lost. Before its first report nothing retired can have been freed.
+func (s *Store) candidates(id string, round, gen int) []Extent {
+	s.checkClient(id, round, gen)
+	p := s.pool()
+	if prev, ok := p.Reports[id]; ok {
+		return subtract(p.Retired, subtract(p.Retired, prev))
+	}
+	return p.Retired
+}
+
+func (s *Store) report(id string, round, gen int, pins []Extent) {
+	s.checkClient(id, round, gen)
 	for _, e := range pins {
 		require(e.Offset >= 2*block && e.Length > 0 && e.Offset%block == 0 && e.Length%block == 0 && e.Offset <= s.capacity-e.Length, "invalid pin")
 	}

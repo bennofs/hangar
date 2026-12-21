@@ -38,6 +38,8 @@ func (c Config) daemon() {
 	} else if !os.IsNotExist(err) {
 		check(err)
 	}
+	// An empty publication may have created no devices before the first GC.
+	check(os.MkdirAll(c.State+"/devices", 0700))
 	c.refresh()
 	listener := must(net.ListenUnix("unix", &net.UnixAddr{Name: c.Socket, Net: "unix"}))
 	defer listener.Close()

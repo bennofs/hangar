@@ -204,8 +204,9 @@ type Upload struct {
 	Drv    json.RawMessage
 }
 type Response struct {
-	Paths []string
-	View  View
+	Candidates *Ack `json:",omitempty"`
+	Paths      []string
+	View       View
 }
 
 func message(r *bufio.Reader, v any) {
@@ -280,6 +281,10 @@ func (s *Store) serve(in io.Reader, out io.Writer) {
 		}
 	case "build":
 		reply.Paths = s.build(req.Path, s.launch)
+	case "retired":
+		reply.Candidates = &Ack{Round: req.Round, Pins: s.candidates(s.peer, req.Round, req.Since)}
+		send(out, frame{Result: &reply})
+		return
 	case "pins":
 		s.report(s.peer, req.Round, req.Since, req.Pins)
 	case "catchup":

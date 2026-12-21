@@ -128,3 +128,59 @@ func FuzzPinReports(f *testing.F) {
 		}
 	})
 }
+
+func TestRetiredCandidates(t *testing.T) {
+	s := fixture(t)
+	s.Clients = []string{"a", "b"}
+	s.Round, s.Generation = 2, 3
+	s.Retired = []Extent{{2 * block, 5 * block}}
+	rejected(t, func() { s.candidates("x", 2, 3) })
+	rejected(t, func() { s.candidates("a", 1, 3) })
+	if !slices.Equal(s.candidates("a", 2, 3), s.Retired) {
+		t.Fatal("missing initial candidates")
+	}
+	held := []Extent{{3 * block, block}}
+	s.report("a", 2, 3, held)
+	if !slices.Equal(s.candidates("a", 2, 3), held) || !slices.Equal(s.candidates("b", 2, 3), s.Retired) {
+		t.Fatal("recovery must honor each client's last accepted report")
+	}
+	s.report("a", 2, 3, nil)
+	if len(s.candidates("a", 2, 3)) != 0 {
+		t.Fatal("reacquired released pages")
+	}
+}
+
+func TestScanPins(t *testing.T) {
+	candidates := []Extent{{2 * block, 4100 * block}}
+	leases := []Extent{{block, 2 * block}, {4100 * block, 3 * block}}
+	var queried []Extent
+	got := scanPins(candidates, leases, func(q *daxQuery) {
+		queried = append(queried, Extent{int64(q.Offset), int64(q.Count) * block})
+		if len(queried) == 1 {
+			q.Busy[0] = 1 << 63
+			q.Busy[1] = 1
+			q.Busy[63] = 1 << 63
+		} else {
+			q.Busy[0] = 1
+		}
+	})
+	if !slices.Equal(queried, []Extent{{3 * block, 4096 * block}, {4099 * block, block}}) {
+		t.Fatalf("queries %v", queried)
+	}
+	if !slices.Equal(got, []Extent{{2 * block, block}, {66 * block, 2 * block}, {4098 * block, 4 * block}}) {
+		t.Fatalf("pins %v", got)
+	}
+	// Once devices disappear, recheck every remaining pin, including
+	// formerly leased pages. Nothing else can be acquired this round.
+	queried = nil
+	next := scanPins(got, nil, func(q *daxQuery) {
+		queried = append(queried, Extent{int64(q.Offset), int64(q.Count) * block})
+		if q.Offset == 2*block {
+			q.Busy[0] = 1
+		}
+	})
+	if !slices.Equal(queried, got) || !slices.Equal(next, []Extent{{2 * block, block}}) {
+		t.Fatalf("recheck %v -> %v", queried, next)
+	}
+	rejected(t, func() { scanPins(got, nil, func(q *daxQuery) { panic("query failed") }) })
+}

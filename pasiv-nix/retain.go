@@ -77,19 +77,18 @@ type DeviceLease struct {
 }
 
 type Ack struct {
-	Round int
-	Pins  []Extent
+	Pending bool `json:",omitempty"`
+	Round   int
+	Pins    []Extent
 }
 
-func (c Config) pinSnapshot() (Request, bool) {
+func (c Config) pinSnapshot(prev Ack) (Request, bool) {
 	defer lock(c.State + "/client.lock")()
 	m := c.mounted()
-	var prev Ack
 	if m.Round == 0 || !m.active() {
 		return Request{}, false
 	}
-	load(c.State+"/ack", &prev)
-	if prev.Round == m.Round && len(prev.Pins) == 0 {
+	if !prev.Pending && prev.Round == m.Round && len(prev.Pins) == 0 {
 		return Request{}, false
 	}
 	active := map[string]bool{}
@@ -117,17 +116,33 @@ func (c Config) pinSnapshot() (Request, bool) {
 		}
 		pins = append(pins, d.Pins...)
 	}
-	pins = ranges(pins)
-	if prev.Round == m.Round && slices.Equal(prev.Pins, pins) {
-		return Request{}, false
-	}
-	return Request{Op: "pins", Since: m.Generation, Round: m.Round, Pins: pins}, true
+	return Request{Op: "pins", Since: m.Generation, Round: m.Round, Pins: ranges(pins)}, true
 }
+
 func (c Config) acknowledge() {
-	req, ok := c.pinSnapshot()
+	defer lock(c.State + "/ack.lock")()
+	path := c.State + "/dax-ack"
+	var prev Ack
+	load(path, &prev)
+	req, ok := c.pinSnapshot(prev)
 	if !ok {
 		return
 	}
+	candidates := prev.Pins
+	if prev.Round != req.Round {
+		reply := c.rpc(Request{Op: "retired", Since: req.Since, Round: req.Round}, nil)
+		require(reply.Candidates != nil && reply.Candidates.Round == req.Round, "missing retired ranges")
+		candidates = reply.Candidates.Pins
+	}
+	req.Pins = c.daxPins(candidates, req.Pins)
+	if !prev.Pending && prev.Round == req.Round && slices.Equal(prev.Pins, req.Pins) {
+		return
+	}
+	// The coordinator may commit even if the reply is lost. Persist the
+	// smaller scan set first and retry pending reports, including empty ones.
+	ack := Ack{Round: req.Round, Pins: req.Pins, Pending: true}
+	save(path, ack)
 	c.rpc(req, nil)
-	save(c.State+"/ack", Ack{req.Round, req.Pins})
+	ack.Pending = false
+	save(path, ack)
 }
