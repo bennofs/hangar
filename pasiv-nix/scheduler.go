@@ -230,6 +230,10 @@ func message(r *bufio.Reader, v any) {
 }
 func (s *Store) serve(in io.Reader, out io.Writer) {
 	defer reportFailure(out)
+	// An idle connection has no arena state to protect yet.
+	r := bufio.NewReader(in)
+	var req Request
+	message(r, &req)
 	if s.managed() {
 		defer shared(s.State + "/gc.lock")()
 		s.refresh()
@@ -238,9 +242,6 @@ func (s *Store) serve(in io.Reader, out io.Writer) {
 		}
 	}
 	s.events = out
-	r := bufio.NewReader(in)
-	var req Request
-	message(r, &req)
 	reply := Response{}
 	switch req.Op {
 	case "sync":

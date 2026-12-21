@@ -215,33 +215,21 @@ func TestDelegatedWeirShutdown(t *testing.T) {
 	s.Peers = []member{{VM: strings.Repeat("b", 24), Key: "key"}}
 	s.Round, s.Generation = 2, 2
 	s.Retired = []Extent{{2 * block, 3 * block}}
+	s.Dynamic = true
+	s.Members = s.Clients
+	save(s.State+"/catalog", s.Catalog)
 	held := []Extent{{3 * block, block}}
 	save(s.reportPath("key"), clientReport{Boot: "one", Shutdown: true, Private: held})
 	var stopped atomic.Bool
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/stream" || r.Header.Get("Authorization") != "Bearer delegated" {
-			http.Error(w, "invalid auth", 403)
-			return
-		}
-		conn, b, err := w.(http.Hijacker).Hijack()
-		check(err)
-		defer conn.Close()
-		fmt.Fprint(conn, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: weirwall/1\r\n\r\n")
-		var req map[string]string
-		check(cbor.NewDecoder(b).Decode(&req))
+	testClientWeir(t, s, func(req map[string]string) string {
 		if req["action"] != "state" {
 			t.Error(req)
 		}
-		state := "active"
 		if stopped.Load() {
-			state = "stopped"
+			return "stopped"
 		}
-		check(cbor.NewEncoder(conn).Encode(vmReply{Owner: strings.Repeat("c", 24), State: state}))
-	}))
-	defer server.Close()
-	s.WeirwallURL = server.URL
-	s.WeirTokenFile = s.State + "/token"
-	check(os.WriteFile(s.WeirTokenFile, []byte("delegated\n"), 0600))
+		return "active"
+	})
 	s.releaseStopped()
 	if len(s.pool().Free) != 0 {
 		t.Fatal("active VM released")
@@ -253,4 +241,85 @@ func TestDelegatedWeirShutdown(t *testing.T) {
 	}
 	s.Weir = "named"
 	rejected(t, func() { s.weirStream() })
+}
+
+func testClientWeir(t *testing.T, s *Store, reply func(map[string]string) string) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/stream" || r.Header.Get("Authorization") != "Bearer delegated" {
+			http.Error(w, "invalid auth", 403)
+			return
+		}
+		conn, b, err := w.(http.Hijacker).Hijack()
+		check(err)
+		defer conn.Close()
+		fmt.Fprint(conn, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: weirwall/1\r\n\r\n")
+		var req map[string]string
+		check(cbor.NewDecoder(b).Decode(&req))
+		state := reply(req)
+		check(cbor.NewEncoder(conn).Encode(vmReply{Owner: strings.Repeat("c", 24), State: state}))
+	}))
+	t.Cleanup(server.Close)
+	s.WeirwallURL = server.URL
+	s.WeirTokenFile = s.State + "/token"
+	check(os.WriteFile(s.WeirTokenFile, []byte("delegated\n"), 0600))
+}
+
+func TestEnrollmentDuringSync(t *testing.T) {
+	s := fixture(t)
+	s.EnrollmentAddress = ":9601"
+	s.Address = "10.77.0.1:9600"
+	s.refresh()
+	s.Round, s.Generation = 1, 1
+	s.Retired = []Extent{{2 * block, block}}
+	s.Peers = []member{{VM: strings.Repeat("a", 24), Key: "first", IP: "10.77.0.2"}}
+	s.Members = []string{"first"}
+	save(s.State+"/catalog", s.Catalog)
+	s.refresh()
+	testClientWeir(t, s, func(req map[string]string) string {
+		if req["action"] != "state" && req["action"] != "grant" {
+			t.Error(req)
+		}
+		return "active"
+	})
+	public := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{1}, 32))
+	check(os.WriteFile(s.State+"/wg", []byte("#!/bin/sh\necho "+public+"\n"), 0700))
+	check(os.WriteFile(s.State+"/ip", []byte("#!/bin/sh\nexit 0\n"), 0700))
+	t.Setenv("PATH", s.State)
+	key := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{2}, 32))
+	vm := strings.Repeat("b", 24)
+	enrolling := openStore(s.Config)
+	defer enrolling.f.Close()
+
+	// A stalled upload holds a shared lease. Maintenance is already
+	// waiting for an exclusive lease when another client connects.
+	release := shared(s.State + "/gc.lock")
+	waiting, collected := make(chan struct{}), make(chan struct{})
+	go func() {
+		close(waiting)
+		defer close(collected)
+		defer lock(s.State + "/gc.lock")()
+	}()
+	defer func() { release(); <-collected }()
+	<-waiting
+	done := make(chan welcome, 1)
+	go func() { done <- enrolling.addMember(vm, key) }()
+	select {
+	case w := <-done:
+		if w.IP != "10.77.0.3" {
+			t.Fatal(w)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("enrollment waited for the upload")
+	}
+	// The reporting RPC captured its membership before the new client joined.
+	s.report("first", 1, 1, nil)
+	if len(s.pool().Free) != 0 {
+		t.Fatal("reclaimed blocks without the new client")
+	}
+	s.refresh()
+	s.report(key, 1, 1, nil)
+	if !slices.Equal(s.pool().Free, s.Retired) {
+		t.Fatal("blocks still fenced after both clients reported")
+	}
+	rejected(t, func() { s.journalMember(vm, key) })
 }

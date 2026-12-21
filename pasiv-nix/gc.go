@@ -144,8 +144,20 @@ func (s *Store) acceptPins(id string, pins []Extent) {
 	if id != "" {
 		p.Reports[id] = pins
 	}
+	clients := s.Clients
+	if s.dynamic() {
+		// Enrollment can commit after the RPC captured its catalog snapshot.
+		// Read just the current membership under the same allocation lock.
+		var current struct {
+			Dynamic bool
+			Round   int
+			Members []string
+		}
+		require(load(s.State+"/catalog", &current) && current.Dynamic && current.Round == s.Round, "invalid membership catalog")
+		clients = current.Members
+	}
 	var held []Extent
-	for _, client := range s.Clients {
+	for _, client := range clients {
 		xs, ok := p.Reports[client]
 		if !ok {
 			save(s.State+"/pool", p)

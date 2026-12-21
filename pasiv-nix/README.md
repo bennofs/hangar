@@ -100,9 +100,11 @@ lifetime.
 no proof of VM ownership or authentication of the initial exchange.
 Restrict reachability to a trusted network. Each request supplies a
 WireGuard public key and an existing VM ID in the configured client
-namespace. Duplicate keys and VM IDs are refused. The coordinator persists
-the assignment, grants read-only access to `store` and installs an exact
-WireGuard host route. UDP 51820 is the default tunnel port. The service
+namespace. Duplicate keys and VM IDs are refused. Enrollment can proceed
+during syncs and builds. It shares the GC lease with those requests and
+serializes the membership update with catalog publication and pin reclamation.
+The coordinator persists the assignment, grants read-only access to
+`store` and installs an exact WireGuard host route. UDP 51820 is the default tunnel port. The service
 restores peers and grants at startup. An interrupted enrollment can leave
 a reserved membership. Inspect and delete that entry before retrying.
 

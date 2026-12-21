@@ -73,20 +73,35 @@ func (c Config) configurePeer(p member) {
 	run(nil, "ip", "route", "replace", p.IP+"/32", "dev", c.WireGuard)
 }
 
-func (s *Store) addMember(vm, key string) welcome {
-	defer lock(s.State + "/gc.lock")()
+// Serialize address assignment with other enrollments and catalog writers.
+// Never hold the publication lock across Weirwall or WireGuard calls.
+func (s *Store) journalMember(vm, key string) member {
+	defer lock(s.State + "/publish.lock")()
 	s.refresh()
 	p := s.allocateMember(vm, key)
+	s.Peers = append(s.Peers, p)
+	s.Members = append(s.Members, key)
+	// Pin reclamation must see either the old membership before this commit
+	// or the new one, even when its RPC began before enrollment.
+	defer lock(s.State + "/allocation.lock")()
+	save(s.State+"/catalog", s.Catalog)
+	return p
+}
+
+func (s *Store) addMember(vm, key string) welcome {
+	require(vmID.MatchString(vm), "invalid VM ID")
+	checkKey(key)
 	public := run(nil, "wg", "show", s.WireGuard, "public-key")
 	checkKey(public)
 	require(key != public, "coordinator WireGuard key")
+	// Fence collection and deletion through grant and route installation.
+	// Syncs and builds hold compatible shared leases for their entire RPC.
+	defer shared(s.State + "/gc.lock")()
 	state := s.clientVM("state", vm)
 	require(state.State == "active" || state.State == "stopped", "unknown client VM")
 	// Journal the identity before external changes. An interrupted add remains
 	// fenced in the GC set and startup can repeat both idempotent operations.
-	s.Peers = append(s.Peers, p)
-	s.Members = append(s.Members, key)
-	save(s.State+"/catalog", s.Catalog)
+	p := s.journalMember(vm, key)
 	s.clientVM("grant", vm)
 	s.configurePeer(p)
 	return welcome{Owner: state.Owner, Key: public, IP: p.IP, Address: s.Address, Port: s.wgPort()}
