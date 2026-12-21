@@ -330,8 +330,8 @@ fn pipe_input_and_output_through_exec() {
             state(l);
             let s = accept(l);
             assert_eq!(
-                request(&s),
-                json!({"version":1,"op":"exec","vm":"src","args":["cat"],"tty":false,"main":false})
+                workload(&s, "src"),
+                json!({"Run":{"args":["cat"],"tty":false}})
             );
             child.stdin.take().unwrap().write_all(b"hello").unwrap();
             let input = recv_frame(&s);
@@ -573,7 +573,7 @@ fn run_records_the_source_before_starting_the_copy() {
         assert_eq!(request(&s), json!({"version":1,"op":"copy","vm":"old"}));
         reply(
             &s,
-            json!({"vm":"new","spec":{"mode":"container","frozen":false}}),
+            json!({"vm":"new","spec":{"mode":"linux","init_args":["container"],"frozen":false}}),
         );
         let update = accept(l);
         let req = request(&update);
@@ -610,12 +610,22 @@ fn custom_run_uses_one_time_boot_and_attached_main_exec() {
                 request(&start),
                 json!({"version":1,"op":"start","vm":"src",flag:true})
             );
-            reply(&start, json!({"vm":"src"}));
-            let exec = accept(l);
-            assert_eq!(
-                request(&exec),
-                json!({"version":1,"op":"exec","vm":"src","main":true,"args":["sh","-c","echo hello; exit 23"],"tty":tty})
+            reply(
+                &start,
+                json!({"vm":"src","spec":{"mode":"linux"},"status":{"boot":if initrd {"initrd"} else {"exec"}}}),
             );
+            let exec = accept(l);
+            if initrd {
+                assert_eq!(
+                    request(&exec),
+                    json!({"version":1,"op":"exec","vm":"src","main":true,"args":["sh","-c","echo hello; exit 23"],"tty":tty})
+                );
+            } else {
+                assert_eq!(
+                    workload(&exec, "src"),
+                    json!({"Main":{"args":["sh","-c","echo hello; exit 23"],"tty":tty}})
+                );
+            }
             reply(&exec, json!({"Attached":tty}));
             frame_data(&exec, b"hello\n");
             reply(&exec, json!({"Exit":23}));
@@ -628,6 +638,58 @@ fn custom_run_uses_one_time_boot_and_attached_main_exec() {
         });
         assert_eq!(out.status.code(), Some(23));
         assert_eq!(out.stdout, b"hello\n");
+    }
+}
+
+#[test]
+fn switch_linux_workloads_and_temporarily_skip_systemd() {
+    for (before, flag, after) in [
+        ("container", "--systemd", "systemd"),
+        ("systemd", "--linux", "container"),
+        ("systemd", "--no-command", "systemd"),
+    ] {
+        let out = run(&["run", "src", flag, "-d"], |l| {
+            let s = accept(l);
+            assert_eq!(request(&s)["kind"], "namespace");
+            let vm = json!({"vm":"src","generation":1,"spec":{"mode":"linux","init_args":[before],"tty":false},"status":{"state":"stopped"}});
+            reply(&s, json!({"metadata":[],"vms":[vm]}));
+            if before != after {
+                let s = accept(l);
+                let update = request(&s);
+                assert_eq!(update["op"], "update");
+                assert_eq!(update["spec"]["mode"], "linux");
+                assert_eq!(update["spec"]["init_args"], json!([after]));
+                reply(&s, vm.clone());
+            }
+            let s = accept(l);
+            let start = request(&s);
+            assert_eq!(start["op"], "start");
+            assert_eq!(start["exec"] == true, flag == "--no-command");
+            reply(&s, vm);
+        });
+        assert!(out.status.success(), "{:?}", out.stderr);
+    }
+}
+
+#[test]
+fn legacy_and_tools_attachments_use_the_broker() {
+    for (mode, boot) in [
+        ("linux", "initrd"),
+        ("container", "exec"),
+        ("systemd", "systemd"),
+    ] {
+        let out = run(&["attach", "src"], |l| {
+            let s = accept(l);
+            assert_eq!(request(&s)["kind"], "namespace");
+            reply(
+                &s,
+                json!({"metadata":[],"vms":[{"vm":"src","spec":{"mode":mode},"status":{"boot":boot}}]}),
+            );
+            let s = accept(l);
+            assert_eq!(request(&s), json!({"version":1,"op":"attach","vm":"src"}));
+            reply(&s, json!({"error":"no running main workload"}));
+        });
+        assert!(String::from_utf8_lossy(&out.stderr).contains("no running workload"));
     }
 }
 
@@ -662,8 +724,8 @@ fn run_on_running_vm_executes_a_secondary_command() {
         running_vm(l);
         let exec = accept(l);
         assert_eq!(
-            request(&exec),
-            json!({"version":1,"op":"exec","vm":"p","main":false,"args":["bash","-l","--help"],"tty":true})
+            workload(&exec, "p"),
+            json!({"Run":{"args":["bash","-l","--help"],"tty":true}})
         );
         assert_eq!(recv_frame(&exec), serde_cbor::Value::Text("Eof".into()));
         reply(&exec, json!({"Exit":23}));
@@ -677,11 +739,14 @@ fn detached_main_waits_for_confirmation_without_sending_eof() {
         state(l);
         let start = accept(l);
         assert_eq!(request(&start)["exec"], true);
-        reply(&start, json!({"vm":"src"}));
+        reply(
+            &start,
+            json!({"vm":"src","spec":{"mode":"linux"},"status":{"boot":"exec"}}),
+        );
         let exec = accept(l);
         assert_eq!(
-            request(&exec),
-            json!({"version":1,"op":"exec","vm":"src","main":true,"args":["sh"],"tty":true})
+            workload(&exec, "src"),
+            json!({"Main":{"args":["sh"],"tty":true}})
         );
         reply(&exec, json!({"Attached":true}));
         let frame: Value =
@@ -757,7 +822,7 @@ fn freeze_updates_the_existing_vm_in_place() {
         assert_eq!(
             request(&s),
             json!({"op":"update","version":1,"kind":"vm",
-            "id":"src","generation":3,"spec":{"frozen":true,"mode":"container","links":{},"uplink":"none"}})
+            "id":"src","generation":3,"spec":{"frozen":true,"mode":"linux","init_args":["container"],"links":{},"uplink":"none"}})
         );
         reply(&s, json!({"vm":"src","generation":4}));
     });
@@ -936,6 +1001,61 @@ fn remove_by_name_deletes_the_vm() {
     assert!(out.status.success());
 }
 
+fn guest_arch(l: &TcpListener, arch: &str) {
+    let s = accept(l);
+    assert_eq!(request(&s)["args"], json!(["uname", "-m"]));
+    assert_eq!(recv_frame(&s), serde_cbor::Value::Text("Eof".into()));
+    frame_data(&s, format!("{arch}\n").into_bytes());
+    reply(&s, json!({"Exit":0}));
+}
+
+fn check_install(l: &TcpListener, mode: &str, machine: u16) {
+    use serde_cbor::Value as Cbor;
+    let s = accept(l);
+    let req = request(&s);
+    assert_eq!(req["op"], "exec");
+    assert_eq!(req["args"][4], mode);
+    assert!(
+        req["args"][2]
+            .as_str()
+            .unwrap()
+            .contains("/mnt/.pasiv-init")
+    );
+    let mut image = Vec::new();
+    loop {
+        match recv_frame(&s) {
+            Cbor::Text(t) if t == "Eof" => break,
+            Cbor::Map(mut m) => {
+                let Some(Cbor::Bytes(data)) = m.remove(&Cbor::Text("Data".into())) else {
+                    panic!()
+                };
+                image.extend(data);
+            }
+            _ => panic!(),
+        }
+    }
+    assert!(image.starts_with(b"\x7fELF"));
+    assert_eq!(image[18..20], machine.to_le_bytes());
+    assert_eq!(req["args"][5], image.len().to_string());
+    reply(&s, json!({"Exit":0}));
+}
+
+#[test]
+fn install_init_requires_running_tools() {
+    assert!(!run(&["install-init", "builder"], state).status.success());
+    let out = run(&["install-init", "src"], |l| {
+        let s = accept(l);
+        assert_eq!(request(&s)["kind"], "namespace");
+        reply(
+            &s,
+            json!({"metadata":[],"vms":[{"vm":"src","status":{"state":"running","boot":"initrd"}}]}),
+        );
+        guest_arch(l, "aarch64");
+        check_install(l, "manual", 183);
+    });
+    assert!(out.status.success(), "{:?}", out.stderr);
+}
+
 // 4. Import a disk, export a checkpoint and copy between namespaces.
 
 #[test]
@@ -949,7 +1069,7 @@ fn import_boots_tools_and_runs_helper_as_secondary_process() {
             let s = accept(l);
             assert_eq!(
                 request(&s),
-                json!({"version":1,"op":"create","kind":"vm","spec":{"uplink":"outbound"}})
+                json!({"version":1,"op":"create","kind":"vm","spec":{"mode":"linux","init_args":["container"],"uplink":"outbound"}})
             );
             let mut vm = json!({"vm":"new","generation":1,"spec":{"uplink":"outbound","extensions":{"other/key":null}}});
             reply(&s, vm.clone());
@@ -1062,7 +1182,7 @@ fn import_oci_archive_verifies_blobs_and_unpacks_defaults() {
             let s = accept(l);
             assert_eq!(
                 request(&s),
-                json!({"version":1,"op":"create","kind":"vm","spec":{"uplink":"none"}})
+                json!({"version":1,"op":"create","kind":"vm","spec":{"mode":"linux","init_args":["container"],"uplink":"none"}})
             );
             let vm = json!({"vm":"new","generation":1,"spec":{"links":{},"frozen":false}});
             reply(&s, vm.clone());
@@ -1073,6 +1193,7 @@ fn import_oci_archive_verifies_blobs_and_unpacks_defaults() {
             );
             reply(&s, vm.clone());
 
+            guest_arch(l, "x86_64");
             // 1. prepare
             let s = accept(l);
             let req = request(&s);
@@ -1139,7 +1260,10 @@ fn import_oci_archive_verifies_blobs_and_unpacks_defaults() {
             assert_eq!(recv_frame(&s), serde_cbor::Value::Text("Eof".into()));
             reply(&s, json!({"Exit":0}));
 
-            // 6. unpack
+            // 6. Install the CLI's static init before unpacking the image.
+            check_install(l, "oci", 62);
+
+            // 7. unpack
             let s = accept(l);
             let req = request(&s);
             assert!(
@@ -1375,7 +1499,7 @@ fn clone_update_uses_the_destination_vm() {
             reply(
                 &s,
                 json!({"vm":"new","generation":1,
-            "spec":{"mode":"container","extensions":{"other/settings":42}}}),
+            "spec":{"mode":"linux","init_args":["container"],"extensions":{"other/settings":42}}}),
             );
             let s = accept(l);
             let update = request(&s);
@@ -1520,7 +1644,7 @@ fn detach_works_during_reconnect() {
         state(l);
         drop(attachment(l));
         let pending = accept(l);
-        assert_eq!(request(&pending)["op"], "attach");
+        assert_eq!(workload(&pending, "src"), "Attach");
         child.stdin.as_mut().unwrap().write_all(&[16, 17]).unwrap();
         let mut byte = [0];
         assert_eq!((&pending).read(&mut byte).unwrap(), 0);
@@ -1538,11 +1662,11 @@ fn disconnect_outside_interactive_attach_is_a_readable_failure() {
         let output = run(args, |l| {
             state(l);
             let s = accept(l);
-            let req = request(&s);
-            if req["op"] == "attach" {
+            let req = workload(&s, "src");
+            if req == "Attach" {
                 reply(&s, json!({"Attached":false}));
             } else {
-                assert_eq!(req["tty"], true);
+                assert_eq!(req["Run"]["tty"], true);
             }
             let _: Value =
                 serde::Deserialize::deserialize(&mut serde_cbor::Deserializer::from_reader(&s))
@@ -1575,7 +1699,7 @@ fn reconnect_stops_on_authentication_failure_or_invalid_reply() {
                 );
             } else {
                 let mut s = accept(l);
-                assert_eq!(request(&s)["vm"], "src");
+                assert_eq!(workload(&s, "src"), "Attach");
                 s.write_all(&[0xff]).unwrap();
             }
         });

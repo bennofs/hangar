@@ -9,13 +9,31 @@
   outputs = { self, nixpkgs, crane }: {
     packages = nixpkgs.lib.genAttrs [ "x86_64-linux" "aarch64-linux" ] (system:
       let
-        craneLib = crane.mkLib nixpkgs.legacyPackages.${system};
-      in rec {
-        default = pasiv;
-        pasiv = craneLib.buildPackage {
+        pkgs = nixpkgs.legacyPackages.${system};
+        craneLib = crane.mkLib pkgs;
+        cli = {
           src = craneLib.cleanCargoSource ./.;
           strictDeps = true;
         };
+        init = arch: cross:
+          let
+            native = system == "${arch}-linux";
+            guest = crane.mkLib (if native then pkgs.pkgsStatic else cross);
+          in guest.buildPackage ({
+            src = guest.cleanCargoSource ./init;
+            strictDeps = true;
+            doCheck = false;
+          } // pkgs.lib.optionalAttrs (!native) {
+            # Use the cached musl cross toolchain, but link without a guest loader.
+            RUSTFLAGS = "-C target-feature=+crt-static";
+          });
+      in rec {
+        default = pasiv;
+        pasiv = craneLib.buildPackage (cli // {
+          cargoArtifacts = craneLib.buildDepsOnly cli;
+          PASIV_CLI_INIT_X86_64 = "${init "x86_64" pkgs.pkgsCross.musl64}/bin/pasiv-cli-init";
+          PASIV_CLI_INIT_AARCH64 = "${init "aarch64" pkgs.pkgsCross.aarch64-multiplatform-musl}/bin/pasiv-cli-init";
+        });
       });
   };
 }

@@ -8,7 +8,7 @@ use std::net::Shutdown;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 const WORK: &str = "/mnt/.pasiv-build";
-const DEFAULT_PATH: &str = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+use protocol::{DEFAULT_PATH, Defaults};
 
 const RAW_SCRIPT: &str = r#"set -eu
 sectors=$(cat /sys/block/vda/size)
@@ -105,7 +105,7 @@ for e in rootfs/* rootfs/.[!.]* rootfs/..?*; do
   [ -e "$e" ] || [ -L "$e" ] || continue
   name=${e#rootfs/}
   case "$name" in
-    .pasiv-build|.pasiv.json) echo "image contains reserved path $name" >&2; exit 1 ;;
+    .pasiv-build|.pasiv.json|.pasiv-init) echo "image contains reserved path $name" >&2; exit 1 ;;
   esac
   if [ -e "/mnt/$name" ] || [ -L "/mnt/$name" ]; then
     echo "target path already exists: $name" >&2
@@ -120,6 +120,40 @@ sync
 (fstrim /mnt >&2 || true)
 umount /mnt >&2
 "#;
+
+struct GuestPlatform {
+    oci_arch: &'static str,
+    init: &'static [u8],
+}
+
+// Only mount the root ourselves for a manual installation. During an OCI
+// import the freshly formatted filesystem is already mounted at /mnt.
+const INSTALL_INIT: &str = r#"set -eu
+if [ "$1" = manual ]; then
+  mount /dev/vda /mnt
+fi
+tmp=
+cleanup() {
+  if [ -n "$tmp" ]; then rm -f "$tmp"; fi
+  if [ "$1" = manual ]; then umount /mnt; fi
+}
+trap 'cleanup "$1"' EXIT
+tmp=$(mktemp /mnt/.pasiv-init.XXXXXX)
+cat > "$tmp"
+test "$(stat -c %s "$tmp")" = "$2"
+chmod 755 "$tmp"
+mv -fT "$tmp" /mnt/.pasiv-init
+sync
+"#;
+
+pub(super) fn install_init(api: &Api, vm: &Value) -> Result<()> {
+    ensure!(
+        vm["status"]["boot"] == "initrd" && vm["status"]["state"] == "running",
+        "Start the VM with pasiv run VM --initrd -d before installing init"
+    );
+    let builder = Builder { api, vm };
+    builder.install("manual", builder.platform()?.init)
+}
 
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 
@@ -267,14 +301,6 @@ fn verify_blob_bytes(bytes: &[u8], expected_hex: &str, expected_size: u64) -> Re
     Ok(())
 }
 
-#[derive(Serialize)]
-struct Defaults {
-    args: Vec<String>,
-    env: Vec<String>,
-    dir: String,
-    user: String,
-}
-
 fn build_defaults(config: &Value) -> Result<Defaults> {
     let cfg = &config["config"];
     let list = |k: &str| -> Result<Vec<String>> {
@@ -333,6 +359,37 @@ impl Builder<'_> {
         exec_stream(r, input)
     }
 
+    fn platform(&self) -> Result<GuestPlatform> {
+        let arch = self.exec(&["uname", "-m"], io::empty())?;
+        match std::str::from_utf8(&arch)?.trim() {
+            "x86_64" => Ok(GuestPlatform {
+                oci_arch: "amd64",
+                init: include_bytes!(env!("PASIV_CLI_INIT_X86_64")),
+            }),
+            "aarch64" => Ok(GuestPlatform {
+                oci_arch: "arm64",
+                init: include_bytes!(env!("PASIV_CLI_INIT_AARCH64")),
+            }),
+            other => bail!("Unsupported guest architecture: {other}"),
+        }
+    }
+
+    fn install(&self, mode: &str, init: &[u8]) -> Result<()> {
+        self.exec(
+            &[
+                "sh",
+                "-c",
+                INSTALL_INIT,
+                "sh",
+                mode,
+                &init.len().to_string(),
+            ],
+            init,
+        )
+        .context("Could not install /.pasiv-init")?;
+        Ok(())
+    }
+
     fn fetch_blob(&self, desc: &Value) -> Result<Vec<u8>> {
         let (hex, size) = parse_descriptor(desc)?;
         let path = format!("{WORK}/oci/blobs/sha256/{hex}");
@@ -343,6 +400,7 @@ impl Builder<'_> {
 
     fn import_oci(
         &self,
+        platform: GuestPlatform,
         fs_kind: &str,
         source_arg: &str,
         input: impl Read + Send,
@@ -382,6 +440,13 @@ impl Builder<'_> {
         let config_bytes = self.fetch_blob(&manifest["config"])?;
         let config: Value = serde_json::from_slice(&config_bytes)
             .context("Could not parse OCI config from the VM")?;
+        if let Some(arch) = config["architecture"].as_str() {
+            ensure!(
+                arch == platform.oci_arch,
+                "OCI image architecture {arch} does not match guest {}",
+                platform.oci_arch
+            );
+        }
         let defaults = build_defaults(&config)?;
 
         let layers = manifest["layers"]
@@ -399,18 +464,23 @@ impl Builder<'_> {
             )?;
         }
 
+        self.install("oci", platform.init)?;
         let defaults_json = serde_json::to_vec(&defaults)?;
         self.exec(&["sh", "-c", UNPACK_SCRIPT], Cursor::new(defaults_json))?;
         Ok((manifest_digest, json!(defaults.args)))
     }
 }
-fn local_pull(source: &str) -> Result<File> {
+fn local_pull(source: &str, arch: &str) -> Result<File> {
     let d = tempfile::tempdir()?;
     let path = d.path().join("archive");
     ensure!(
         Command::new("skopeo")
             .env_remove("WEIRWALL_TOKEN")
             .args([
+                "--override-os",
+                "linux",
+                "--override-arch",
+                arch,
                 "copy",
                 "--preserve-digests",
                 source,
@@ -426,6 +496,7 @@ fn local_pull(source: &str) -> Result<File> {
 enum Source {
     Archive(File),
     Registry(String),
+    ClientPull(String),
     Raw(File, u64),
     Https(String),
 }
@@ -437,7 +508,7 @@ impl Source {
                 "Use docker:// followed by an image name and omit --raw"
             );
             return if client_pull {
-                Ok(Self::Archive(local_pull(&source)?))
+                Ok(Self::ClientPull(source))
             } else {
                 Ok(Self::Registry(source))
             };
@@ -506,7 +577,7 @@ impl Import {
             signal_hook::flag::register(signal, &INTERRUPTED)?;
         }
         let api = c.api;
-        let mut vm = api.create(&json!({"uplink":if online {"outbound"} else {"none"}}))?;
+        let mut vm = api.create(&json!({"mode":"linux","init_args":["container"],"uplink":if online {"outbound"} else {"none"}}))?;
 
         let result = (|| -> Result<Value> {
             api.start(&vm, true, false)?;
@@ -530,13 +601,31 @@ impl Import {
                     );
                     (hash, Some(n), Value::Null)
                 }
+                Source::ClientPull(reference) => {
+                    let platform = builder.platform()?;
+                    let file = local_pull(&reference, platform.oci_arch)?;
+                    let (hash, command) = builder.import_oci(
+                        platform,
+                        kind.get_name(),
+                        "",
+                        file,
+                        digest.as_deref(),
+                    )?;
+                    (hash, None, command)
+                }
                 Source::Archive(file) => {
-                    let (hash, command) =
-                        builder.import_oci(kind.get_name(), "", file, digest.as_deref())?;
+                    let (hash, command) = builder.import_oci(
+                        builder.platform()?,
+                        kind.get_name(),
+                        "",
+                        file,
+                        digest.as_deref(),
+                    )?;
                     (hash, None, command)
                 }
                 Source::Registry(reference) => {
                     let (hash, command) = builder.import_oci(
+                        builder.platform()?,
                         kind.get_name(),
                         &reference,
                         io::empty(),

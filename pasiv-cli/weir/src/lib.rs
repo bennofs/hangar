@@ -221,7 +221,7 @@ mod tests {
             json!({"op":"get","kind":"vm","id":"v"}),
             json!({"op":"get","kind":"metadata","id":"m"}),
             json!({"op":"get_by_name","extension":"e","name":"n"}),
-            json!({"op":"create","kind":"vm","spec":{"mode":"container"}}),
+            json!({"op":"create","kind":"vm","spec":{"mode":"linux","init_args":["container"]}}),
             json!({"op":"update","kind":"vm","id":"v","generation":1,"spec":{"uplink":"shared"}}),
             json!({"op":"create","kind":"metadata","spec":{"extension":"e","owner":{"vm":"p"},"data":{}}}),
             json!({"op":"create","kind":"metadata","spec":{"extension":"e","name":"n","owner":"global","data":{}}}),
@@ -253,6 +253,7 @@ mod tests {
             json!({"op":"exec","vm":"v","args":["sh"],"main":false}),
             json!({"op":"exec","vm":"v","args":["sh"],"main":true,"tty":true}),
             json!({"op":"attach","vm":"v"}),
+            json!({"op":"vsock","vm":"v","port":1025}),
         ] {
             req["namespace"] = json!("alice::default");
             req["version"] = json!(1);
@@ -307,6 +308,7 @@ mod tests {
             json!({"op":"exec","vm":"v","args":[0],"main":false}),
             json!({"op":"exec","vm":"v","args":["sh"]}),
             json!({"op":"attach","vm":"v","tty":false}),
+            json!({"op":"vsock","vm":"v","port":-1}),
             json!({"op":"start","id":"v"}),
             json!({"op":"kill","id":"p","vm":"v"}),
             json!({"op":"metrics","id":"p"}),

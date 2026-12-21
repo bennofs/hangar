@@ -96,6 +96,9 @@ enum Op {
         command: Vec<String>,
     },
 
+    /// Install or update /.pasiv-init on an unmounted Linux disk in a running tools VM
+    InstallInit { vm: String },
+
     /// Connect to the selected workload (Ctrl-P Ctrl-Q to detach)
     Attach { vm: String },
     /// Change a VM's settings
@@ -300,19 +303,9 @@ struct Run {
     command: Vec<String>,
 }
 
-#[derive(Serialize, Deserialize)]
-enum Frame {
-    Data(#[serde(with = "serde_bytes")] Vec<u8>),
-    Error(#[serde(with = "serde_bytes")] Vec<u8>),
-    Eof,
-    Attached(bool),
-    Detach,
-    Detached,
-    Interrupt,
-    Size(u16, u16),
-    Exit(i32),
-    ShellExit(i32),
-}
+#[path = "../init/src/protocol.rs"]
+mod protocol;
+use protocol::{Frame, Guest, Job};
 
 enum Transport {
     Local {
@@ -384,6 +377,16 @@ fn recv_limited<T: serde::de::DeserializeOwned>(r: &mut impl Read, limit: u64) -
         Reply::Ok(v) => Ok(v),
     }
 }
+// A temporary exec boot still uses the installed init. The tools initrd
+// and pre-image-init VMs keep the broker's original session protocol.
+fn image_init(vm: &Value) -> bool {
+    match vm["status"]["boot"].as_str() {
+        Some("linux") => true,
+        None | Some("exec") => vm["spec"]["mode"] == "linux",
+        _ => false,
+    }
+}
+
 enum Process {
     Attach,
     Exec {
@@ -443,8 +446,17 @@ impl Api {
         };
         self.mutate("start", vm, options)
     }
+    fn workload(&self, vm: &Value, request: Guest) -> Result<UnixStream> {
+        let stream = self.open("vsock", json!({"vm":vm["vm"], "port":protocol::PORT}))?;
+        send(&stream, &request)?;
+        Ok(stream)
+    }
     fn attach(&self, vm: &Value) -> Result<(BufReader<UnixStream>, bool)> {
-        Self::attachment(self.open("attach", json!({"vm":vm}))?)
+        Self::attachment(if !image_init(vm) {
+            self.open("attach", json!({"vm":vm["vm"]}))?
+        } else {
+            self.workload(vm, Guest::Attach)?
+        })
     }
     fn attachment(stream: UnixStream) -> Result<(BufReader<UnixStream>, bool)> {
         let mut reader = BufReader::new(stream);
@@ -463,10 +475,24 @@ impl Api {
         let attached = !matches!(process, Process::Exec { .. });
         let detach = matches!(process, Process::Main { detach: true, .. });
         let (mut reader, tty) = match process {
-            Process::Attach => self.attach(&vm["vm"])?,
+            Process::Attach => self.attach(vm)?,
             Process::Exec { args, tty } | Process::Main { args, tty, .. } => {
-                let req = json!({"vm":vm["vm"], "args":args, "tty":tty,"main":attached});
-                let stream = self.open("exec", req)?;
+                let stream = if !image_init(vm) {
+                    self.open(
+                        "exec",
+                        json!({"vm":vm["vm"], "args":args, "tty":tty,"main":attached}),
+                    )?
+                } else {
+                    let job = Job { args, tty };
+                    self.workload(
+                        vm,
+                        if attached {
+                            Guest::Main(job)
+                        } else {
+                            Guest::Run(job)
+                        },
+                    )?
+                };
                 if attached {
                     Self::attachment(stream)?
                 } else {
@@ -484,7 +510,7 @@ impl Api {
                 }
             }
         }
-        let target = attached.then(|| (self.clone(), vm["vm"].clone()));
+        let target = attached.then(|| (self.clone(), vm.clone()));
         let exit = terminal::interactive(reader, tty, target)?;
         if exit.is_some() && attached {
             // The supervisor records the exit and shuts down asynchronously.
@@ -639,6 +665,7 @@ fn run() -> Result<()> {
         Op::Freeze { vm } => c.freeze(&vm),
         Op::Import(args) => args.run(&c),
         Op::Export { vm, path } => export::export(&c, &vm, &path),
+        Op::InstallInit { vm } => import::install_init(&api, c.find(&vm)?),
         Op::Attach { vm } => api.process(c.find(&vm)?, Process::Attach),
         Op::Exec {
             vm,

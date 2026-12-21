@@ -35,6 +35,15 @@ pub(super) fn configure_vm(
     Ok(())
 }
 
+// Preserve the CLI's workload names while the server sees only a Linux boot.
+fn workload_mode(cfg: &Value) -> &str {
+    match cfg["mode"].as_str() {
+        Some("linux") if cfg["init_args"][0] == "systemd" => "systemd",
+        Some("linux") => "container",
+        mode => mode.unwrap_or_default(),
+    }
+}
+
 fn frozen(vm: &Value) -> bool {
     vm["spec"]["frozen"] == true
 }
@@ -149,7 +158,7 @@ impl<'a> Catalog<'a> {
         };
         v["cpus"] = self.global["cpus"].clone();
         v["backend"] = cfg["backend"].clone();
-        v["mode"] = cfg["mode"].clone();
+        v["mode"] = json!(workload_mode(cfg));
         v["boot"] = status["boot"].clone();
         v["command"] = self.record(vm)["details"]["command"].clone();
         v["uplink"] = cfg["uplink"].clone();
@@ -161,7 +170,7 @@ impl<'a> Catalog<'a> {
             v["restore"] = cfg.clone();
             v["restore"]["command"] = v["command"].clone();
             for mode in ["initrd", "systemd", "uefi", "windows"] {
-                v["restore"][mode] = json!(cfg["mode"] == mode);
+                v["restore"][mode] = json!(workload_mode(cfg) == mode);
             }
             for key in ["digest", "fs", "size"] {
                 v[key] = self.record(vm)["details"][key].clone();
@@ -389,7 +398,7 @@ impl<'a> Catalog<'a> {
         let mut cfg = source.map_or_else(
             || {
                 json!({
-                    "mode":"container","backend":"firecracker","nested":false,"checkpoint":"full","tty":false,
+                    "mode":"linux","init_args":["container"],"backend":"firecracker","nested":false,"checkpoint":"full","tty":false,
                     "volumes":{"root":{}},"disk":{"volume":"root"},"pmems":0,"pmem_links":{},
                     "interfaces":10,"uplink":"none","links":{},"frozen":false,"guest_checkpoint":false,"exportable":true
                 })
@@ -407,18 +416,26 @@ impl<'a> Catalog<'a> {
         } else {
             None
         };
-        if let Some(mode) = mode
-            && cfg["mode"] != mode
-        {
-            cfg["mode"] = json!(mode);
-            cfg["tty"] = json!(false);
+        if let Some(mode) = mode {
+            if workload_mode(&cfg) != mode {
+                cfg["tty"] = json!(false);
+            }
+            if matches!(mode, "container" | "systemd") {
+                cfg["mode"] = json!("linux");
+                cfg["init_args"] = json!([mode]);
+            } else {
+                cfg["mode"] = json!(mode);
+                cfg.as_object_mut().unwrap().remove("init_args");
+            }
+        } else if cfg["mode"] == "linux" && cfg["init_args"][0].is_null() {
+            cfg["init_args"] = json!(["container"]);
         }
         let firmware = matches!(cfg["mode"].as_str(), Some("uefi" | "windows"));
         let temporary = r.initrd
             || r.no_command
             || !r.command.is_empty()
-            || (r.tty == Some(true) && cfg["mode"] == "systemd" && !r.systemd);
-        let managed = temporary || (!firmware && cfg["mode"] != "systemd");
+            || (r.tty == Some(true) && workload_mode(&cfg) == "systemd" && !r.systemd);
+        let managed = temporary || (!firmware && workload_mode(&cfg) != "systemd");
         if let Some(nested) = r.nested {
             cfg["nested"] = json!(nested);
         }

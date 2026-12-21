@@ -78,7 +78,7 @@ make_oci_archive() (
     printf '{"mediaType":"application/vnd.oci.image.%s","digest":"sha256:%s","size":%s}' "$2" "$digest" "$(stat -c%s "$1")"
   }
   arch=amd64
-  if [[ $(uname -m) == aarch64 ]]; then arch=arm64; fi
+  if [[ $1 == aarch64 ]]; then arch=arm64; fi
   layer=$(blob layer layer.v1.tar)
   cat >config <<EOF
 {"architecture":"$arch","os":"linux","config":{"Cmd":["/bin/busybox","echo","from-oci"]},"rootfs":{"type":"layers","diff_ids":[$(jq .digest <<<"$layer")]}}

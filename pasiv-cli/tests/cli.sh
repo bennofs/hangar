@@ -74,6 +74,7 @@ pasiv inspect "$vm" | jq -e '.spec.guest_checkpoint == false' >/dev/null
 test "$(pasiv exec --tty=false "$vm" cat /proc/sys/kernel/random/boot_id)" = "$boot"
 
 # Save a binary from the guest for the offline image example below.
+guest_arch=$(pasiv exec --tty=false "$vm" uname -m)
 pasiv exec --tty=false "$vm" cat /bin/busybox >"$tmp/busybox"
 
 example '3. Copy a running VM and freeze the copy as an image'
@@ -95,10 +96,14 @@ pasiv rm "$image"
 
 example '4. Import an OCI image and run its default command twice'
 
+# OCI import installs /.pasiv-init for the tools VM's CPU architecture.
+# Copies inherit it. With --client-pull the CLI also fetches the Linux
+# image for that CPU, even when the CLI runs on a different architecture.
 # Build a tiny local archive whose default command prints "from-oci".
-make_oci_archive
+make_oci_archive "$guest_arch"
 pasiv import "$image" "$tmp/archive.tar"
 test "$(pasiv run "$vm" --tty=false -f "$image")" = from-oci
+pasiv inspect "$vm" | jq -e '.spec.mode == "linux" and .spec.init_args == ["container"]' >/dev/null
 original=$(pasiv inspect "$vm" | jq -er .id)
 
 # Repeating --from with the same source reuses the stopped VM.
@@ -110,6 +115,24 @@ test "$(pasiv run "$vm" --tty=false /bin/busybox echo ready)" = ready
 pasiv stop "$vm"
 pasiv rm "$vm"
 pasiv rm "$image"
+
+# Optionally set SYSTEMD_IMAGE to the Pasiv systemd.raw test fixture.
+# Raw imports keep their original bytes. Install init in a writable copy.
+if [[ -n ${SYSTEMD_IMAGE:-} ]]; then
+  example 'Start systemd and request shutdown as soon as the VM is ready'
+  pasiv import "$image" "$SYSTEMD_IMAGE" --raw
+  pasiv run "$vm" -f "$image" --initrd --memory-mib 512 -d
+  pasiv install-init "$vm"
+  pasiv stop "$vm"
+  pasiv run "$vm" --systemd -d
+  timeout 30 pasiv stop "$vm"
+  # The fixture's poweroff unit writes this file during clean shutdown.
+  pasiv run "$vm" --no-command
+  pasiv exec --tty=false "$vm" /bin/busybox test -e /poweroff-requested
+  pasiv stop "$vm"
+  pasiv rm "$vm"
+  pasiv rm "$image"
+fi
 
 example '5. Detach from a terminal and return to the same command'
 
@@ -127,8 +150,14 @@ example '6. Restart a VM and connect two independent VMs'
 
 pasiv run "$vm" --initrd --blank -d
 prepare_guest_disk "$vm"
+# For a manually prepared root, an older image or a raw Linux filesystem,
+# start a writable copy with --initrd -d and leave /dev/vda unmounted.
+# Install (or update) the CLI init before restarting into the installed root.
+# Raw imports preserve the source bytes, including firmware disks.
+pasiv install-init "$vm"
 boot=$(pasiv exec --tty=false "$vm" cat /proc/sys/kernel/random/boot_id)
 pasiv restart "$vm"
+pasiv exec "$vm" test -x /.pasiv-init
 rebooted=$(pasiv exec --tty=false "$vm" cat /proc/sys/kernel/random/boot_id)
 test -n "$rebooted"
 test "$rebooted" != "$boot"

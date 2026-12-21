@@ -87,8 +87,8 @@ pub(super) fn state(listener: &TcpListener) {
                 {"extension":"other","name":"name/base","spec":{"extension":"other","name":"name/base","owner":"global","data":{}}}
             ],
             "vms":[
-                {"vm":"old","generation":2,"spec":{"frozen":true,"mode":"container"}},
-                {"vm":"src","generation":3,"spec":{"frozen":false,"links":{},"mode":"container","uplink":"none"},"status":{"state":"stopped","checkpoint":"full"}}
+                {"vm":"old","generation":2,"spec":{"frozen":true,"mode":"linux","init_args":["container"]}},
+                {"vm":"src","generation":3,"spec":{"frozen":false,"links":{},"mode":"linux","init_args":["container"],"uplink":"none"},"status":{"state":"stopped","checkpoint":"full"}}
             ]
         }),
     );
@@ -100,7 +100,7 @@ pub(super) fn running_vm(l: &TcpListener) {
     reply(
         &s,
         json!({
-            "vms":[{"vm":"p","spec":{"frozen":false},"status":{"state":"running"}}],
+            "vms":[{"vm":"p","spec":{"mode":"linux","init_args":["container"],"frozen":false},"status":{"state":"running","boot":"linux"}}],
             "metadata":[
                 {"extension":"pasiv/cli/v1","name":"name/test","spec":{"owner":{"vm":"p"}}},
                 {"extension":"pasiv/cli/v1","metadata":"m","generation":2,
@@ -120,9 +120,17 @@ pub(super) fn record(l: &TcpListener, data: Value) {
     reply(&s, json!({"generation":1}));
 }
 
+pub(super) fn workload(s: &TcpStream, vm: &str) -> Value {
+    assert_eq!(
+        request(s),
+        json!({"version":1,"op":"vsock","vm":vm,"port":1025})
+    );
+    serde::Deserialize::deserialize(&mut serde_cbor::Deserializer::from_reader(s)).unwrap()
+}
+
 pub(super) fn attachment(l: &TcpListener) -> TcpStream {
     let s = accept(l);
-    assert_eq!(request(&s), json!({"version":1,"op":"attach","vm":"src"}));
+    assert_eq!(workload(&s, "src"), "Attach");
     reply(&s, json!({"Attached":true}));
     s
 }

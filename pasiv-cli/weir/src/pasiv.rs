@@ -73,6 +73,10 @@ pub(crate) enum BrokerOp {
         #[serde(default)]
         tty: bool,
     },
+    Vsock {
+        vm: String,
+        port: u32,
+    },
     Attach {
         vm: String,
     },
