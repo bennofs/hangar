@@ -114,7 +114,7 @@ impl<'a> Catalog<'a> {
         })
     }
 
-    fn record(&self, vm: &Value) -> &Value {
+    pub(super) fn record(&self, vm: &Value) -> &Value {
         self.records
             .get(id(vm))
             .map(|r| &r["spec"]["data"])
@@ -124,7 +124,7 @@ impl<'a> Catalog<'a> {
         let key = self.names.get(id(vm))?["name"].as_str()?;
         key.strip_prefix(NAME)
     }
-    fn lookup(&self, target: &str) -> Result<Option<&Value>> {
+    pub(super) fn lookup(&self, target: &str) -> Result<Option<&Value>> {
         ensure!(!target.contains('/'), "expected a VM name or VM ID");
         Ok(self
             .vms
@@ -196,9 +196,7 @@ impl<'a> Catalog<'a> {
     }
     pub fn destination(&self, name: &str) -> Result<String> {
         validate(name)?;
-        if let Some(vm) = self.lookup(name)? {
-            ensure!(frozen(vm), "{name} already exists");
-        }
+        ensure!(self.lookup(name)?.is_none(), "{name} already exists");
         Ok(name.into())
     }
     fn create_record(&self, vm: &Value, data: Value) -> Result<()> {
@@ -226,7 +224,7 @@ impl<'a> Catalog<'a> {
         self.save_record(vm, json!({"source":from}))
             .context("VM replaced, but could not save its source")
     }
-    fn bind_name(&self, vm: &Value, name: &str, data: Value) -> Result<()> {
+    pub(super) fn bind_name(&self, vm: &Value, name: &str, data: Value) -> Result<()> {
         let owner = json!({"vm":id(vm)});
         self.create_record(vm, data)?;
         if let Some(old) = self.lookup(name)? {
@@ -242,7 +240,7 @@ impl<'a> Catalog<'a> {
         }
         Ok(())
     }
-    fn freeze_vm(&self, vm: &Value) -> Result<Value> {
+    pub(super) fn freeze_vm(&self, vm: &Value) -> Result<Value> {
         let mut spec = vm["spec"].clone();
         spec["frozen"] = json!(true);
         self.api.mutate("update", vm, json!({"spec":spec}))

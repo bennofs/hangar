@@ -7,6 +7,7 @@ use std::io::{Cursor, Seek};
 use std::net::Shutdown;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+const INIT_VM: &str = "_internal_cli";
 const WORK: &str = "/mnt/.pasiv-build";
 use protocol::{DEFAULT_PATH, Defaults};
 
@@ -64,12 +65,21 @@ printf '%s %s\n' "$size" "$hash"
 "#;
 
 const PREPARE_SCRIPT: &str = r#"set -eu
+# Save the init from our private disk copy before formatting it. Restore
+# the zeroed prefix assumed by mkfs.ext4's assume_storage_prezeroed.
+init=$(mktemp)
+trap 'rm -f "$init"' EXIT
+head -c "$3" /dev/vda > "$init"
+printf '%s  %s\n' "$4" "$init" | sha256sum -c - >&2
+dd if=/dev/zero of=/dev/vda bs=4096 count=$((($3 + 4095) / 4096)) status=none
 case "$1" in
   ext4) mkfs.ext4 -q -F -m 0 -i 262144 -J size=64 -E nodiscard,assume_storage_prezeroed=1,lazy_journal_init=1 /dev/vda >&2 ;;
   xfs) mkfs.xfs -q -f -K -l size=64m /dev/vda >&2 ;;
   *) echo "unknown filesystem" >&2; exit 1 ;;
 esac
 mount -t "$1" /dev/vda /mnt >&2
+cp "$init" /mnt/.pasiv-init
+chmod 755 /mnt/.pasiv-init
 mkdir /mnt/.pasiv-build
 cd /mnt/.pasiv-build
 if [ -z "${2:-}" ]; then
@@ -100,7 +110,14 @@ done
 
 const UNPACK_SCRIPT: &str = r#"set -eu
 cd /mnt/.pasiv-build
-TMPDIR=/mnt/.pasiv-build umoci raw unpack --image oci:root rootfs >&2
+export TMPDIR=/mnt/.pasiv-build
+tag=root
+if [ "$1" = docker ]; then
+  # Keep the verified source digest and reuse its layers under an OCI tag.
+  skopeo --insecure-policy copy --format oci oci:oci:root oci:oci:unpack </dev/null >&2
+  tag=unpack
+fi
+umoci raw unpack --image "oci:$tag" rootfs >&2
 for e in rootfs/* rootfs/.[!.]* rootfs/..?*; do
   [ -e "$e" ] || [ -L "$e" ] || continue
   name=${e#rootfs/}
@@ -126,21 +143,37 @@ struct GuestPlatform {
     init: &'static [u8],
 }
 
-// Only mount the root ourselves for a manual installation. During an OCI
-// import the freshly formatted filesystem is already mounted at /mnt.
+impl GuestPlatform {
+    fn for_arch(arch: &str) -> Result<Self> {
+        match arch {
+            "x86_64" | "amd64" => Ok(Self {
+                oci_arch: "amd64",
+                init: include_bytes!(env!("PASIV_CLI_INIT_X86_64")),
+            }),
+            "aarch64" | "arm64" => Ok(Self {
+                oci_arch: "arm64",
+                init: include_bytes!(env!("PASIV_CLI_INIT_AARCH64")),
+            }),
+            other => bail!("Unsupported guest architecture: {other}"),
+        }
+    }
+
+    fn init_hash(&self) -> String {
+        format!("{:x}", Sha256::digest(self.init))
+    }
+}
+
 const INSTALL_INIT: &str = r#"set -eu
-if [ "$1" = manual ]; then
-  mount /dev/vda /mnt
-fi
+mount /dev/vda /mnt
 tmp=
 cleanup() {
   if [ -n "$tmp" ]; then rm -f "$tmp"; fi
-  if [ "$1" = manual ]; then umount /mnt; fi
+  umount /mnt
 }
-trap 'cleanup "$1"' EXIT
+trap cleanup EXIT
 tmp=$(mktemp /mnt/.pasiv-init.XXXXXX)
 cat > "$tmp"
-test "$(stat -c %s "$tmp")" = "$2"
+test "$(stat -c %s "$tmp")" = "$1"
 chmod 755 "$tmp"
 mv -fT "$tmp" /mnt/.pasiv-init
 sync
@@ -152,7 +185,14 @@ pub(super) fn install_init(api: &Api, vm: &Value) -> Result<()> {
         "Start the VM with pasiv run VM --initrd -d before installing init"
     );
     let builder = Builder { api, vm };
-    builder.install("manual", builder.platform()?.init)
+    let init = builder.platform()?.init;
+    builder
+        .exec(
+            &["sh", "-c", INSTALL_INIT, "sh", &init.len().to_string()],
+            init,
+        )
+        .context("Could not install /.pasiv-init")?;
+    Ok(())
 }
 
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
@@ -326,6 +366,7 @@ fn build_defaults(config: &Value) -> Result<Defaults> {
 
 #[derive(Args)]
 pub struct Import {
+    /// New VM name. Existing names, including frozen images, are rejected.
     name: String,
     source: String,
     /// Root filesystem for OCI images (default ext4)
@@ -361,33 +402,7 @@ impl Builder<'_> {
 
     fn platform(&self) -> Result<GuestPlatform> {
         let arch = self.exec(&["uname", "-m"], io::empty())?;
-        match std::str::from_utf8(&arch)?.trim() {
-            "x86_64" => Ok(GuestPlatform {
-                oci_arch: "amd64",
-                init: include_bytes!(env!("PASIV_CLI_INIT_X86_64")),
-            }),
-            "aarch64" => Ok(GuestPlatform {
-                oci_arch: "arm64",
-                init: include_bytes!(env!("PASIV_CLI_INIT_AARCH64")),
-            }),
-            other => bail!("Unsupported guest architecture: {other}"),
-        }
-    }
-
-    fn install(&self, mode: &str, init: &[u8]) -> Result<()> {
-        self.exec(
-            &[
-                "sh",
-                "-c",
-                INSTALL_INIT,
-                "sh",
-                mode,
-                &init.len().to_string(),
-            ],
-            init,
-        )
-        .context("Could not install /.pasiv-init")?;
-        Ok(())
+        GuestPlatform::for_arch(std::str::from_utf8(&arch)?.trim())
     }
 
     fn fetch_blob(&self, desc: &Value) -> Result<Vec<u8>> {
@@ -407,7 +422,16 @@ impl Builder<'_> {
         expected_digest: Option<&str>,
     ) -> Result<(String, Value)> {
         let index_bytes = self.exec(
-            &["sh", "-c", PREPARE_SCRIPT, "sh", fs_kind, source_arg],
+            &[
+                "sh",
+                "-c",
+                PREPARE_SCRIPT,
+                "sh",
+                fs_kind,
+                source_arg,
+                &platform.init.len().to_string(),
+                &platform.init_hash(),
+            ],
             input,
         )?;
         let index: Value = serde_json::from_slice(&index_bytes)
@@ -464,9 +488,17 @@ impl Builder<'_> {
             )?;
         }
 
-        self.install("oci", platform.init)?;
+        let format = if desc["mediaType"] == "application/vnd.docker.distribution.manifest.v2+json"
+        {
+            "docker"
+        } else {
+            "oci"
+        };
         let defaults_json = serde_json::to_vec(&defaults)?;
-        self.exec(&["sh", "-c", UNPACK_SCRIPT], Cursor::new(defaults_json))?;
+        self.exec(
+            &["sh", "-c", UNPACK_SCRIPT, "sh", format],
+            Cursor::new(defaults_json),
+        )?;
         Ok((manifest_digest, json!(defaults.args)))
     }
 }
@@ -542,6 +574,86 @@ impl Source {
     }
 }
 
+fn discard_vm(api: &Api, vm: &Value) {
+    let _ = api.mutate("kill", vm, json!({}));
+    if let Err(cleanup) = api.mutate("delete", vm, json!({})) {
+        eprintln!(
+            "pasiv: Could not delete temporary import VM {}: {}",
+            vm["vm"],
+            error::message(&cleanup)
+        );
+    }
+}
+
+fn cached_init(c: &Catalog) -> Result<Option<Value>> {
+    let Some(vm) = c.lookup(INIT_VM)? else {
+        return Ok(None);
+    };
+    let details = &c.record(vm)["details"];
+    let arch = details["init_arch"]
+        .as_str()
+        .context("_internal_cli already exists and is not an init cache")?;
+    let platform = GuestPlatform::for_arch(arch)?;
+    if details["digest"] != format!("sha256:{}", platform.init_hash()) {
+        return Ok(None);
+    }
+
+    // Another import may have claimed the name and still be uploading.
+    let mut current = vm.clone();
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while current["spec"]["frozen"] != true {
+        ensure!(!INTERRUPTED.load(Ordering::Relaxed), "import interrupted");
+        ensure!(
+            std::time::Instant::now() < deadline,
+            "Timed out waiting for _internal_cli to freeze"
+        );
+        thread::sleep(Duration::from_millis(250));
+        let fresh = Catalog::load(c.api)?;
+        let Some(next) = fresh.lookup(INIT_VM)? else {
+            return Ok(None);
+        };
+        ensure!(
+            next["vm"] == vm["vm"],
+            "The init cache changed during import"
+        );
+        current = next.clone();
+    }
+    Ok(Some(current))
+}
+
+// Store the guest binary at byte zero of a frozen disk. Each import gets a
+// writable server-side copy, so no client upload is needed on cache hits.
+fn init_vm(c: &Catalog) -> Result<Value> {
+    if let Some(vm) = cached_init(c)? {
+        return Ok(vm);
+    }
+    let api = c.api;
+    let vm = api.create(&json!({"mode":"linux","init_args":["container"],"uplink":"none"}))?;
+    let upload = (|| -> Result<Value> {
+        api.start(&vm, true, false)?;
+        let builder = Builder { api, vm: &vm };
+        let platform = builder.platform()?;
+        let details = json!({
+            "init_arch": platform.oci_arch,
+            "digest": format!("sha256:{}", platform.init_hash()),
+            "size": platform.init.len()
+        });
+        // The unique name (or generation check on upgrade) elects one uploader.
+        if let Err(err) = c.bind_name(&vm, INIT_VM, json!({"details":details})) {
+            let winner = cached_init(&Catalog::load(api)?)?.ok_or(err)?;
+            discard_vm(api, &vm);
+            return Ok(winner);
+        }
+        builder.exec(
+            &["dd", "of=/dev/vda", "bs=65536", "conv=fsync", "status=none"],
+            platform.init,
+        )?;
+        api.mutate("stop", &vm, json!({}))?;
+        c.freeze_vm(&vm)
+    })();
+    upload.inspect_err(|_| discard_vm(api, &vm))
+}
+
 impl Import {
     pub fn run(self, c: &Catalog) -> Result<()> {
         let Self {
@@ -555,6 +667,10 @@ impl Import {
         if let Some(ref expected) = digest {
             parse_sha256(expected)?;
         }
+        ensure!(
+            name != INIT_VM,
+            "{INIT_VM} is reserved for the CLI init cache"
+        );
         let name = c.destination(&name)?;
         let mut source = Source::resolve(source, raw, client_pull)?;
         if let Source::Raw(ref mut file, _) = source
@@ -577,9 +693,18 @@ impl Import {
             signal_hook::flag::register(signal, &INTERRUPTED)?;
         }
         let api = c.api;
-        let mut vm = api.create(&json!({"mode":"linux","init_args":["container"],"uplink":if online {"outbound"} else {"none"}}))?;
+        let mut vm = if raw {
+            api.create(&json!({"mode":"linux","init_args":["container"],"uplink":if online {"outbound"} else {"none"}}))?
+        } else {
+            api.mutate("copy", &init_vm(c)?, json!({}))?
+        };
 
         let result = (|| -> Result<Value> {
+            if online && !raw {
+                let mut spec = vm["spec"].clone();
+                spec["uplink"] = json!("outbound");
+                vm = api.mutate("update", &vm, json!({"spec":spec}))?;
+            }
             api.start(&vm, true, false)?;
             let builder = Builder { api, vm: &vm };
             let kind = fs.unwrap_or_default().to_possible_value().unwrap();
@@ -645,20 +770,7 @@ impl Import {
             let details = json!({"digest":hash,"fs":(!raw).then(||kind.get_name()),"size":length,"command":command});
             Ok(details)
         })();
-        let details = match result {
-            Ok(details) => details,
-            Err(e) => {
-                let _ = api.mutate("kill", &vm, json!({}));
-                if let Err(cleanup) = api.mutate("delete", &vm, json!({})) {
-                    eprintln!(
-                        "pasiv: Could not delete temporary import VM {}: {}",
-                        vm["vm"],
-                        error::message(&cleanup)
-                    );
-                }
-                return Err(e);
-            }
-        };
+        let details = result.inspect_err(|_| discard_vm(api, &vm))?;
         let report = json!({"id":vm["vm"],"digest":details["digest"]});
         c.finish_import(&vm, name, details)?;
         print_json(report)

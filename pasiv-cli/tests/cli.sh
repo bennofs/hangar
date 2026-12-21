@@ -102,6 +102,17 @@ example '4. Import an OCI image and run its default command twice'
 # Build a tiny local archive whose default command prints "from-oci".
 make_oci_archive "$guest_arch"
 pasiv import "$image" "$tmp/archive.tar"
+# The first OCI import caches the CLI init in a frozen VM in this namespace.
+# Later imports copy that VM until the embedded init changes.
+cache=$(pasiv inspect _internal_cli | jq -er 'select(.frozen) | .id')
+# A Docker v2 manifest keeps its original digest through conversion to OCI.
+manifest=$(jq -er '.manifests[0].digest' "$tmp/oci/index.json")
+pasiv import "$copy" "$tmp/docker.tar" --digest "$manifest"
+test "$(pasiv inspect "$copy" | jq -er .digest)" = "$manifest"
+test "$(pasiv inspect _internal_cli | jq -er .id)" = "$cache"
+test "$(pasiv run "$vm" --tty=false -f "$copy")" = from-oci
+pasiv rm "$vm"
+pasiv rm "$copy"
 test "$(pasiv run "$vm" --tty=false -f "$image")" = from-oci
 pasiv inspect "$vm" | jq -e '.spec.mode == "linux" and .spec.init_args == ["container"]' >/dev/null
 original=$(pasiv inspect "$vm" | jq -er .id)
@@ -258,18 +269,17 @@ expect_failure pasiv attach "$copy" </dev/null
 pasiv rm "$copy"
 pasiv rm "$image"
 
-example '9. Replace a raw image by name and protect an existing export'
+example '9. Protect existing images and exports'
 
 dd if=/dev/urandom of="$tmp/raw" bs=512 count=32 status=none
 digest=$(sha256sum "$tmp/raw" | cut -d' ' -f1)
 pasiv import "$image" "$tmp/raw" --raw --digest "sha256:$digest"
-old_image=$(pasiv inspect "$image" | jq -er .id)
+original=$(pasiv inspect "$image" | jq -er .id)
 
-# Reimporting moves the name. The old image remains accessible by ID.
-pasiv import "$image" "$tmp/raw" --raw
-pasiv inspect "$old_image" | jq -e '.name == null and .size == 16384' >/dev/null
-pasiv rm "$old_image"
-unset old_image
+# Import requires an unused name, even when the existing VM is frozen.
+expect_failure pasiv import "$image" "$tmp/raw" --raw
+grep -Fq 'already exists' "$tmp/failure"
+test "$(pasiv inspect "$image" | jq -er .id)" = "$original"
 
 pasiv export "$image" "$tmp/export"
 cmp "$tmp/raw" "$tmp/export"

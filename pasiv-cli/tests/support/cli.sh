@@ -3,7 +3,6 @@ tmp=$(mktemp -d)
 vm=cli-${tmp##*.}
 image=$vm-image
 copy=$vm-copy
-old_image=
 
 cleanup() {
   local name
@@ -11,9 +10,6 @@ cleanup() {
     pasiv kill "$name" 2>/dev/null || true
     pasiv rm "$name" 2>/dev/null || true
   done
-  if [[ -n ${old_image:-} ]]; then
-    pasiv rm "$old_image" 2>/dev/null || true
-  fi
   rm -rf "$tmp"
 }
 trap cleanup EXIT
@@ -75,16 +71,26 @@ make_oci_archive() (
     local digest
     digest=$(sha256sum "$1" | cut -d' ' -f1)
     cp "$1" "oci/blobs/sha256/$digest"
-    printf '{"mediaType":"application/vnd.oci.image.%s","digest":"sha256:%s","size":%s}' "$2" "$digest" "$(stat -c%s "$1")"
+    printf '{"mediaType":"application/vnd.%s","digest":"sha256:%s","size":%s}' "$2" "$digest" "$(stat -c%s "$1")"
   }
   arch=amd64
   if [[ $1 == aarch64 ]]; then arch=arm64; fi
-  layer=$(blob layer layer.v1.tar)
+  layer=$(blob layer oci.image.layer.v1.tar)
   cat >config <<EOF
 {"architecture":"$arch","os":"linux","config":{"Cmd":["/bin/busybox","echo","from-oci"]},"rootfs":{"type":"layers","diff_ids":[$(jq .digest <<<"$layer")]}}
 EOF
-  echo '{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":'"$(blob config config.v1+json)"',"layers":['"$layer"']}' >manifest
+  echo '{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":'"$(blob config oci.image.config.v1+json)"',"layers":['"$layer"']}' >manifest
   echo '{"imageLayoutVersion":"1.0.0"}' >oci/oci-layout
-  echo '{"schemaVersion":2,"manifests":['"$(blob manifest manifest.v1+json)"']}' >oci/index.json
+  echo '{"schemaVersion":2,"manifests":['"$(blob manifest oci.image.manifest.v1+json)"']}' >oci/index.json
   tar -C oci -cf archive.tar blobs index.json oci-layout
+
+  # Registry pulls can preserve a Docker v2 manifest inside an OCI layout.
+  gzip -c layer >layer.gz
+  layer=$(blob layer.gz docker.image.rootfs.diff.tar.gzip)
+  config=$(blob config docker.container.image.v1+json)
+  jq -n --argjson layer "$layer" --argjson config "$config" \
+    '{schemaVersion:2,mediaType:"application/vnd.docker.distribution.manifest.v2+json",config:$config,layers:[$layer]}' >manifest
+  descriptor=$(blob manifest docker.distribution.manifest.v2+json)
+  jq -n --argjson desc "$descriptor" '{schemaVersion:2,manifests:[$desc]}' >oci/index.json
+  tar -C oci -cf docker.tar blobs index.json oci-layout
 )

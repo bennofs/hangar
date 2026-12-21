@@ -1009,18 +1009,22 @@ fn guest_arch(l: &TcpListener, arch: &str) {
     reply(&s, json!({"Exit":0}));
 }
 
-fn check_install(l: &TcpListener, mode: &str, machine: u16) {
+fn check_install(l: &TcpListener, cache: bool, machine: u16) -> Vec<u8> {
     use serde_cbor::Value as Cbor;
     let s = accept(l);
     let req = request(&s);
     assert_eq!(req["op"], "exec");
-    assert_eq!(req["args"][4], mode);
-    assert!(
-        req["args"][2]
-            .as_str()
-            .unwrap()
-            .contains("/mnt/.pasiv-init")
-    );
+    if cache {
+        assert_eq!(req["args"][0], "dd");
+        assert_eq!(req["args"][1], "of=/dev/vda");
+    } else {
+        assert!(
+            req["args"][2]
+                .as_str()
+                .unwrap()
+                .contains("/mnt/.pasiv-init")
+        );
+    }
     let mut image = Vec::new();
     loop {
         match recv_frame(&s) {
@@ -1036,8 +1040,11 @@ fn check_install(l: &TcpListener, mode: &str, machine: u16) {
     }
     assert!(image.starts_with(b"\x7fELF"));
     assert_eq!(image[18..20], machine.to_le_bytes());
-    assert_eq!(req["args"][5], image.len().to_string());
+    if !cache {
+        assert_eq!(req["args"][4], image.len().to_string());
+    }
     reply(&s, json!({"Exit":0}));
+    image
 }
 
 #[test]
@@ -1051,12 +1058,22 @@ fn install_init_requires_running_tools() {
             json!({"metadata":[],"vms":[{"vm":"src","status":{"state":"running","boot":"initrd"}}]}),
         );
         guest_arch(l, "aarch64");
-        check_install(l, "manual", 183);
+        check_install(l, false, 183);
     });
     assert!(out.status.success(), "{:?}", out.stderr);
 }
 
 // 4. Import a disk, export a checkpoint and copy between namespaces.
+
+#[test]
+fn import_rejects_existing_frozen_and_writable_destinations() {
+    for name in ["base", "builder"] {
+        let output = run(&["import", name, "docker://example.test/image"], state);
+        assert!(!output.status.success());
+        let err = String::from_utf8_lossy(&output.stderr);
+        assert!(err.contains(&format!("{name} already exists")), "{err}");
+    }
+}
 
 #[test]
 fn import_boots_tools_and_runs_helper_as_secondary_process() {
@@ -1154,7 +1171,7 @@ fn import_oci_archive_verifies_blobs_and_unpacks_defaults() {
     let manifest_hex = format!("{:x}", Sha256::digest(&manifest_bytes));
     let manifest_digest = format!("sha256:{manifest_hex}");
     let nested_index_bytes = serde_json::to_vec(&json!({
-        "manifests": [{"digest": manifest_digest, "size": manifest_bytes.len()}]
+        "manifests": [{"mediaType":"application/vnd.docker.distribution.manifest.v2+json","digest": manifest_digest, "size": manifest_bytes.len()}]
     }))
     .unwrap();
     let nested_index_hex = format!("{:x}", Sha256::digest(&nested_index_bytes));
@@ -1167,154 +1184,205 @@ fn import_oci_archive_verifies_blobs_and_unpacks_defaults() {
     }))
     .unwrap();
 
-    let output = run(
-        &[
-            "import",
-            "ociimg",
-            archive.to_str().unwrap(),
-            "--fs",
-            "xfs",
-            "--digest",
-            &manifest_digest,
-        ],
-        |l| {
+    let mut cached = None;
+    let mut serve = |l: &TcpListener| {
+        let seed = json!({"vm":"seed","generation":2,"spec":{"frozen":true}});
+        if let Some(details) = &cached {
+            let s = accept(l);
+            assert_eq!(request(&s)["kind"], "namespace");
+            reply(
+                &s,
+                json!({"vms":[seed],"metadata":[
+                    {"extension":"pasiv/cli/v1","name":"name/_internal_cli","spec":{"owner":{"vm":"seed"}}},
+                    {"extension":"pasiv/cli/v1","spec":{"owner":{"vm":"seed"},"data":{"details":details}}}
+                ]}),
+            );
+        } else {
             state(l);
             let s = accept(l);
             assert_eq!(
                 request(&s),
                 json!({"version":1,"op":"create","kind":"vm","spec":{"mode":"linux","init_args":["container"],"uplink":"none"}})
             );
-            let vm = json!({"vm":"new","generation":1,"spec":{"links":{},"frozen":false}});
-            reply(&s, vm.clone());
+            reply(
+                &s,
+                json!({"vm":"seed","generation":1,"spec":{"frozen":false}}),
+            );
             let s = accept(l);
             assert_eq!(
                 request(&s),
-                json!({"version":1,"op":"start","vm":"new","initrd":true})
+                json!({"version":1,"op":"start","vm":"seed","initrd":true})
             );
-            reply(&s, vm.clone());
-
+            reply(&s, json!({}));
             guest_arch(l, "x86_64");
-            // 1. prepare
             let s = accept(l);
-            let req = request(&s);
-            let args = req["args"].as_array().unwrap();
-            assert_eq!(args[0], "sh");
-            assert_eq!(args[1], "-c");
-            assert!(args[2].as_str().unwrap().contains("skopeo"));
-            assert_eq!(args[3], "sh");
-            assert_eq!(args[4], "xfs");
-            assert_eq!(args[5], "");
-            assert_eq!(recv_frame(&s), frame_bytes("Data", b"fake-oci-archive"));
-            assert_eq!(recv_frame(&s), serde_cbor::Value::Text("Eof".into()));
-            frame_data(&s, index_bytes.clone());
-            reply(&s, json!({"Exit":0}));
-
-            // 2. nested index blob
+            let details = request(&s)["spec"]["data"]["details"].clone();
+            reply(&s, json!({}));
             let s = accept(l);
-            assert_eq!(
-                request(&s)["args"],
-                json!([
-                    "cat",
-                    format!("/mnt/.pasiv-build/oci/blobs/sha256/{nested_index_hex}")
-                ])
-            );
-            assert_eq!(recv_frame(&s), serde_cbor::Value::Text("Eof".into()));
-            frame_data(&s, nested_index_bytes.clone());
-            reply(&s, json!({"Exit":0}));
-
-            // 3. manifest blob
-            let s = accept(l);
-            assert_eq!(
-                request(&s)["args"],
-                json!([
-                    "cat",
-                    format!("/mnt/.pasiv-build/oci/blobs/sha256/{manifest_hex}")
-                ])
-            );
-            assert_eq!(recv_frame(&s), serde_cbor::Value::Text("Eof".into()));
-            frame_data(&s, manifest_bytes.clone());
-            reply(&s, json!({"Exit":0}));
-
-            // 4. config blob
-            let s = accept(l);
-            assert_eq!(
-                request(&s)["args"],
-                json!([
-                    "cat",
-                    format!("/mnt/.pasiv-build/oci/blobs/sha256/{config_hex}")
-                ])
-            );
-            assert_eq!(recv_frame(&s), serde_cbor::Value::Text("Eof".into()));
-            frame_data(&s, config_bytes.clone());
-            reply(&s, json!({"Exit":0}));
-
-            // 5. verify layers
-            let s = accept(l);
-            let req = request(&s);
-            assert!(req["args"][2].as_str().unwrap().contains("sha256sum -c -"));
-            assert!(req["args"][2].as_str().unwrap().contains("stat -c %s"));
-            assert_eq!(
-                recv_frame(&s),
-                frame_bytes("Data", format!("{} {layer_hex}\n", layer_bytes.len()))
-            );
-            assert_eq!(recv_frame(&s), serde_cbor::Value::Text("Eof".into()));
-            reply(&s, json!({"Exit":0}));
-
-            // 6. Install the CLI's static init before unpacking the image.
-            check_install(l, "oci", 62);
-
-            // 7. unpack
-            let s = accept(l);
-            let req = request(&s);
-            assert!(
-                req["args"][2]
-                    .as_str()
-                    .unwrap()
-                    .contains("umoci raw unpack")
-            );
-            let defaults_frame = recv_frame(&s);
-            let serde_cbor::Value::Map(map) = defaults_frame else {
-                panic!("expected Data frame")
-            };
-            let serde_cbor::Value::Bytes(defaults_raw) =
-                map.get(&serde_cbor::Value::Text("Data".into())).unwrap()
-            else {
-                panic!("expected byte string")
-            };
-            let defaults: Value = serde_json::from_slice(defaults_raw).unwrap();
-            assert_eq!(defaults["args"], json!(["/bin/app", "--flag"]));
-            assert_eq!(
-                defaults["env"],
-                json!([
-                    "FOO=bar",
-                    "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-                ])
-            );
-            assert_eq!(defaults["dir"], "/app");
-            assert_eq!(defaults["user"], "1000");
-            assert_eq!(recv_frame(&s), serde_cbor::Value::Text("Eof".into()));
-            reply(&s, json!({"Exit":0}));
-
+            assert_eq!(request(&s)["spec"]["name"], "name/_internal_cli");
+            reply(&s, json!({}));
+            let init = check_install(l, true, 62);
             let s = accept(l);
             assert_eq!(request(&s)["op"], "stop");
-            reply(&s, vm.clone());
+            reply(&s, json!({}));
             let s = accept(l);
             assert_eq!(request(&s)["spec"]["frozen"], true);
-            reply(&s, vm);
-            record(
-                l,
-                json!({"details":{"digest":manifest_digest,"size":null,"fs":"xfs","command":["/bin/app","--flag"]}}),
+            reply(&s, seed);
+            assert_eq!(
+                details["digest"],
+                format!("sha256:{:x}", Sha256::digest(&init))
             );
-            let s = accept(l);
-            assert_eq!(request(&s)["spec"]["name"], "name/ociimg");
-            reply(&s, json!({}));
-        },
-    );
-    assert!(
-        output.status.success(),
-        "{:?}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+            cached = Some(details);
+        }
+        let s = accept(l);
+        assert_eq!(request(&s), json!({"version":1,"op":"copy","vm":"seed"}));
+        let vm = json!({"vm":"new","generation":1,"spec":{"links":{},"frozen":false}});
+        reply(&s, vm.clone());
+        let s = accept(l);
+        assert_eq!(
+            request(&s),
+            json!({"version":1,"op":"start","vm":"new","initrd":true})
+        );
+        reply(&s, vm.clone());
+
+        guest_arch(l, "x86_64");
+        // 1. prepare
+        let s = accept(l);
+        let req = request(&s);
+        let args = req["args"].as_array().unwrap();
+        assert_eq!(args[0], "sh");
+        assert_eq!(args[1], "-c");
+        assert!(args[2].as_str().unwrap().contains("skopeo"));
+        assert_eq!(args[3], "sh");
+        assert_eq!(args[4], "xfs");
+        assert_eq!(args[5], "");
+        assert_eq!(
+            format!("sha256:{}", args[7].as_str().unwrap()),
+            cached.as_ref().unwrap()["digest"]
+        );
+        assert_eq!(recv_frame(&s), frame_bytes("Data", b"fake-oci-archive"));
+        assert_eq!(recv_frame(&s), serde_cbor::Value::Text("Eof".into()));
+        frame_data(&s, index_bytes.clone());
+        reply(&s, json!({"Exit":0}));
+
+        // 2. nested index blob
+        let s = accept(l);
+        assert_eq!(
+            request(&s)["args"],
+            json!([
+                "cat",
+                format!("/mnt/.pasiv-build/oci/blobs/sha256/{nested_index_hex}")
+            ])
+        );
+        assert_eq!(recv_frame(&s), serde_cbor::Value::Text("Eof".into()));
+        frame_data(&s, nested_index_bytes.clone());
+        reply(&s, json!({"Exit":0}));
+
+        // 3. manifest blob
+        let s = accept(l);
+        assert_eq!(
+            request(&s)["args"],
+            json!([
+                "cat",
+                format!("/mnt/.pasiv-build/oci/blobs/sha256/{manifest_hex}")
+            ])
+        );
+        assert_eq!(recv_frame(&s), serde_cbor::Value::Text("Eof".into()));
+        frame_data(&s, manifest_bytes.clone());
+        reply(&s, json!({"Exit":0}));
+
+        // 4. config blob
+        let s = accept(l);
+        assert_eq!(
+            request(&s)["args"],
+            json!([
+                "cat",
+                format!("/mnt/.pasiv-build/oci/blobs/sha256/{config_hex}")
+            ])
+        );
+        assert_eq!(recv_frame(&s), serde_cbor::Value::Text("Eof".into()));
+        frame_data(&s, config_bytes.clone());
+        reply(&s, json!({"Exit":0}));
+
+        // 5. verify layers
+        let s = accept(l);
+        let req = request(&s);
+        assert!(req["args"][2].as_str().unwrap().contains("sha256sum -c -"));
+        assert!(req["args"][2].as_str().unwrap().contains("stat -c %s"));
+        assert_eq!(
+            recv_frame(&s),
+            frame_bytes("Data", format!("{} {layer_hex}\n", layer_bytes.len()))
+        );
+        assert_eq!(recv_frame(&s), serde_cbor::Value::Text("Eof".into()));
+        reply(&s, json!({"Exit":0}));
+
+        // 6. Convert the verified Docker manifest for umoci, without another upload.
+        let s = accept(l);
+        let req = request(&s);
+        assert_eq!(req["args"][4], "docker");
+        assert!(req["args"][2].as_str().unwrap().contains("--format oci"));
+        assert!(
+            req["args"][2]
+                .as_str()
+                .unwrap()
+                .contains("umoci raw unpack")
+        );
+        let defaults_frame = recv_frame(&s);
+        let serde_cbor::Value::Map(map) = defaults_frame else {
+            panic!("expected Data frame")
+        };
+        let serde_cbor::Value::Bytes(defaults_raw) =
+            map.get(&serde_cbor::Value::Text("Data".into())).unwrap()
+        else {
+            panic!("expected byte string")
+        };
+        let defaults: Value = serde_json::from_slice(defaults_raw).unwrap();
+        assert_eq!(defaults["args"], json!(["/bin/app", "--flag"]));
+        assert_eq!(
+            defaults["env"],
+            json!([
+                "FOO=bar",
+                "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+            ])
+        );
+        assert_eq!(defaults["dir"], "/app");
+        assert_eq!(defaults["user"], "1000");
+        assert_eq!(recv_frame(&s), serde_cbor::Value::Text("Eof".into()));
+        reply(&s, json!({"Exit":0}));
+
+        let s = accept(l);
+        assert_eq!(request(&s)["op"], "stop");
+        reply(&s, vm.clone());
+        let s = accept(l);
+        assert_eq!(request(&s)["spec"]["frozen"], true);
+        reply(&s, vm);
+        record(
+            l,
+            json!({"details":{"digest":manifest_digest,"size":null,"fs":"xfs","command":["/bin/app","--flag"]}}),
+        );
+        let s = accept(l);
+        assert_eq!(request(&s)["spec"]["name"], "name/ociimg");
+        reply(&s, json!({}));
+    };
+    for _ in 0..2 {
+        let output = run(
+            &[
+                "import",
+                "ociimg",
+                archive.to_str().unwrap(),
+                "--fs",
+                "xfs",
+                "--digest",
+                &manifest_digest,
+            ],
+            &mut serve,
+        );
+        assert!(
+            output.status.success(),
+            "{:?}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 }
 
 #[test]
