@@ -1,5 +1,5 @@
 //! One isolated tap, one preassigned IPv4 address and one SLAAC prefix.
-//! No lease database, relays, DNS listener or guest-controlled destinations.
+//! No lease database, relays, DNS listener or off-link replies.
 use super::*;
 use socket2::{Domain, Protocol, Socket, Type};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV6, UdpSocket};
@@ -104,6 +104,7 @@ pub fn serve(lease: Lease) -> Result<()> {
     let v6 = Socket::new(Domain::IPV6, Type::RAW, Some(Protocol::ICMPV6))?;
     v6.bind_device(Some(b"tap0"))?;
     v6.set_multicast_hops_v6(255)?;
+    v6.set_unicast_hops_v6(255)?;
     v6.set_multicast_if_v6(index)?;
     let v6 = UdpSocket::from(v6);
     let all_nodes = SocketAddrV6::new("ff02::1".parse()?, 0, 0, index);
@@ -112,11 +113,18 @@ pub fn serve(lease: Lease) -> Result<()> {
     let mut buf = [0; 2048];
     let mut next = Instant::now();
     let mut earliest = next;
+    let mut unicast_after = next;
+    let mut pending = None;
     if let Some(path) = env::var_os("NOTIFY_SOCKET") {
         UnixDatagram::unbound()?.send_to(b"READY=1", path)?;
     }
     loop {
-        let timeout = next.saturating_duration_since(Instant::now());
+        let deadline = if pending.is_some() {
+            next.min(unicast_after)
+        } else {
+            next
+        };
+        let timeout = deadline.saturating_duration_since(Instant::now());
         poll::poll(&mut fds, Some(timeout))?;
         if !fds[0].revents().is_empty() {
             let (n, src) = v4.recv_from(&mut buf)?;
@@ -139,10 +147,23 @@ pub fn serve(lease: Lease) -> Result<()> {
             if n >= 8
                 && buf[..2] == [133, 0]
                 && let std::net::IpAddr::V6(ip) = src.ip()
-                && (ip.is_unicast_link_local() || ip.is_unspecified())
             {
-                // Space multicast advertisements at least three seconds apart.
-                next = next.min(earliest.max(Instant::now() + Duration::from_millis(100)));
+                if ip.is_unicast_link_local() {
+                    // The initial multicast can precede guest link-up. Coalesce
+                    // requests from the single guest without delaying multicast.
+                    pending = Some(SocketAddrV6::new(ip, 0, 0, index));
+                } else if ip.is_unspecified() {
+                    // Multicast advertisements must be at least 3s apart.
+                    next = next.min(earliest.max(Instant::now() + Duration::from_millis(100)));
+                }
+            }
+        }
+        if Instant::now() >= unicast_after
+            && let Some(dest) = pending.take()
+        {
+            unicast_after = Instant::now() + Duration::from_millis(100);
+            if v6.send_to(&ra, dest).is_err() {
+                next = next.min(earliest);
             }
         }
         if Instant::now() >= next {

@@ -633,11 +633,16 @@ example "Connect and disconnect a running VM without rebooting":
   api("start", %*{"vm": peer, "initrd": true})
   api("start", %*{"vm": p, "initrd": true})
   let boot = exec(id, "cat /proc/sys/kernel/random/boot_id")
+  # Host setup must preserve guest IPv6 policy for later addresses and peer links.
+  let dad = "/proc/sys/net/ipv6/conf/eth0/accept_dad"
+  let delay = "/proc/sys/net/ipv6/conf/eth0/router_solicitation_delay"
+  exec(id, "echo 2 > " & dad & " && echo 3 > " & delay)
   for online in ["outbound","none","shared"]:
     let updated = updateVm(id, vm(id)["generation"].getInt, %*{"uplink": online})
     doAssert updated["status"]["running"].bval
     doAssert updated["spec"]["uplink"].str == online
     doAssert updated == vm(id)
+    exec(id, "grep -qx 2 " & dad & " && grep -qx 3 " & delay)
     if online != "none":
       doAssert network(p).len == 4
       exec(id, "ping -c1 -W5 " & addresses[0].str & " && ping6 -c3 -W2 " & addresses[2].str)

@@ -284,6 +284,31 @@ fn uplink(link: Uplink) -> Result<()> {
         ip_command("link set eth0 up")?;
         return Ok(());
     }
+    if !matches!(link, Uplink::Host) {
+        return start_dhcp(&mut client, false);
+    }
+
+    // Only this NIC and the router share the tap. The guest's EUI-64
+    // addresses cannot collide with the router's ::1. Skip DAD only while
+    // configuring them, preserving the guest policy for later addresses.
+    // There are no other guests whose router solicitations need staggering.
+    with_ipv6_setting_zero("accept_dad", || {
+        with_ipv6_setting_zero("router_solicitation_delay", || {
+            start_dhcp(&mut client, true)
+        })
+    })
+}
+
+fn with_ipv6_setting_zero(setting: &str, run: impl FnOnce() -> Result<()>) -> Result<()> {
+    let path = format!("/proc/sys/net/ipv6/conf/eth0/{setting}");
+    let previous = fs::read(&path)?;
+    fs::write(&path, "0")?;
+    let result = run();
+    fs::write(&path, previous)?;
+    result
+}
+
+fn start_dhcp(client: &mut Option<std::process::Child>, host: bool) -> Result<()> {
     let script = "/run/pasiv-dhcp";
     fs::write(script, include_bytes!("dhcp.sh"))?;
     fs::set_permissions(script, fs::Permissions::from_mode(0o755))?;
@@ -300,7 +325,6 @@ fn uplink(link: Uplink) -> Result<()> {
     drop(children);
     // A peer may still be starting or offer only IPv6. Keep retrying in
     // the background instead of blocking startup on an absent DHCP server.
-    let host = matches!(link, Uplink::Host);
     let deadline = Instant::now() + Duration::from_secs(if host { 8 } else { 5 });
     while Instant::now() < deadline {
         if std::path::Path::new("/run/pasiv-bound").exists() && (!host || slaac_ready()?) {
