@@ -4,7 +4,7 @@
 set -eu
 export HOME=/root PATH=/bin
 state=/var/lib/pasiv-nix
-roots=$state/nix-state/gcroots
+roots=/nix/var/nix/gcroots
 image=/etc/pasiv-nix-bootstrap.erofs
 socket=/nix/var/nix/daemon-socket/socket
 bb=/run/busybox
@@ -136,9 +136,34 @@ connect_client() {
     pasiv-nix-client connect
 }
 
+upgrade_nix_roots() {
+    # Older disks keep the selected system and indirect roots in the
+    # private tree. Preserve them before the bind mounts hide it.
+    if [ -L "$state/nix-state/gcroots/system" ]; then
+        cp -an "$state/nix-state/gcroots" "$state/nix-state/profiles" /nix/var/nix/
+        cp /bin/pasiv-nix-boot /mnt/bin/pasiv-nix-boot.new
+        mv -Tf /mnt/bin/pasiv-nix-boot.new /mnt/bin/pasiv-nix-boot
+        if [ "$(readlink /nix/var/nix/profiles/system)" = "$state/nix-state/gcroots/system" ]; then
+            ln -sfn "$roots/system" /nix/var/nix/profiles/system.next
+            mv -Tf /nix/var/nix/profiles/system.next /nix/var/nix/profiles/system
+        fi
+        mv "$state/nix-state/gcroots" "$state/legacy-gcroots"
+    fi
+}
+
+share_nix_roots() {
+    # Keep the database private, but scan the same roots and generations
+    # that NixOS and user tools create outside the daemon.
+    for dir in gcroots profiles; do
+        mkdir -p "/nix/var/nix/$dir" "$state/nix-state/$dir"
+        $bb mount -o bind "/nix/var/nix/$dir" "$state/nix-state/$dir"
+    done
+}
+
 start_client() {
     [ ! -f /run/pasiv-nix-active ] || fail "client already running"
     store_device
+    share_nix_roots
     if [ "$1" = connect ]; then connect_client; fi
     mkdir -p "${socket%/*}"
     rm -f "$socket"
@@ -215,7 +240,6 @@ prepare() {
         start_client enrolled
         local_store --load-db < /etc/pasiv-nix-registration
     fi
-    mkdir -p "$roots"
     case "$kind" in
         local-*)
             for drv do
@@ -250,7 +274,6 @@ prepare() {
             # One atomic rename selects the boot target and its GC root.
             # Keep the old target intact through evaluation and realization.
             if [ ! -f /run/pasiv-nix-resume ]; then
-                mkdir -p /nix/var/nix/profiles
                 ln -s "$roots/system" /nix/var/nix/profiles/system
                 ln -s /nix/var/nix/profiles/system/init /mnt/sbin/init
                 touch /mnt/etc/pasiv-nix-nixos
@@ -270,7 +293,7 @@ prepare() {
                 i=$((i + 1))
                 nix build --out-link "$roots/package-$i" "$pkg"
             done
-            echo 'for p in /var/lib/pasiv-nix/nix-state/gcroots/package-*; do export PATH="$p/bin:$PATH"; done' > /mnt/etc/pasiv-nix-env
+            echo 'for p in /nix/var/nix/gcroots/package-*; do export PATH="$p/bin:$PATH"; done' > /mnt/etc/pasiv-nix-env
             ;;
     esac
     cat > /mnt/.pasiv.json <<JSON
@@ -317,6 +340,7 @@ case "$1" in
         ;;
     resume)
         disk resume "$2"
+        upgrade_nix_roots
         cp "$state/client.json" /etc/pasiv-nix.json
         touch /run/pasiv-nix-resume
         ;;

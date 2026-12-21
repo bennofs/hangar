@@ -963,7 +963,18 @@ fn poweroff() -> Result<()> {
     if std::path::Path::new("/run/pasiv-nix-disk").exists() {
         // Release StoreFS (or the coordinator overlay) before its backing
         // filesystem. The tools VM keeps these mounts across exec calls.
-        for path in ["/nix/store", "/tmp", "/nix/var", "/var/lib", "/mnt"] {
+        for path in [
+            "/nix/store",
+            "/tmp",
+            "/nix/var",
+            "/var/lib/pasiv-nix/nix-state/profiles",
+            "/var/lib/pasiv-nix/nix-state/gcroots",
+            "/var/lib",
+            "/mnt",
+        ] {
+            if !std::path::Path::new(path).exists() {
+                continue;
+            }
             if let Err(error) = mount::unmount(path, mount::UnmountFlags::empty()) {
                 eprintln!("pasiv: unmount {path}: {error}");
             }
