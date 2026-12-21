@@ -9,10 +9,11 @@ manages Pasiv resources. Only disposable builder VMs execute derivations. A buil
 ## Build and guest support
 
 Run `nix build ./pasiv-nix` from the repository root for the combined
-test package. Deploy each component separately with its flake output.
+test package. The flake also exposes the components separately.
 
 | Output | Entrypoint | Responsibility |
 | --- | --- | --- |
+| `#bootstrap` | `pasiv-nix-bootstrap.erofs`, `pasiv-nix-path`, `pasiv-nix-registration` | Seed the managed VM template |
 | `#coordinator` | `pasiv-nix-coordinator serve` | Authenticate clients, schedule builds, publish results and manage the arena |
 | `#client` | `pasiv-nix-client daemon` | Serve local Nix sessions, mount StoreFS, upload inputs and report pins |
 | `#builder` | `pasiv-nix-builder ENCODED_JOB` | Execute one assignment in a disposable VM |
@@ -26,33 +27,12 @@ run `nix build ./pasiv-nix#weir` from the repository root. Install
 the complete package closure on clients and cache-enabled coordinators so
 the service can find its adapter and matching Nix libraries. Use the
 original Nix 2.35 CLI with derivation JSON v4 and 4 KiB guest pages.
-The guest needs virtio-pmem, nd_pmem, dm-mod, EROFS with DAX and the
-Pasiv guest kernel with the independent StoreFS module. Pasiv loads stock
-ext4 and StoreFS before checkpointing. The extended guest also preloads
-the loop, device mapper and EROFS drivers.
+The standard Pasiv guest provides the required kernel support, including
+virtio-pmem, nd_pmem, loop, device mapper, EROFS with DAX and StoreFS.
 
-The flake exports `lib.withStore` to add the extra modules to Pasiv's
-existing initrd build. Given the two flake inputs, use the resulting server
-package on the host for both startup and reload.
-
-```nix
-let
-  server = pasiv-nix.lib.withStore pasiv.packages.x86_64-linux.default;
-in {
-  environment.systemPackages = [ server ];
-  systemd.services.pasiv.serviceConfig = {
-    ExecStart = lib.mkForce "${server}/bin/pasivd --ipv4-subnet 10.192.0.0/10 --ipv6-subnet fd84:7061:7370::/44";
-    ExecReload = lib.mkForce "${server}/bin/pasivd reload";
-  };
-}
-```
-
-Preserve custom network options when overriding the service. Start with
-fresh VMs. Install the binary at `/usr/local/bin/pasiv-nix-builder` in the builder
-template. Put `nix`, `nix-instantiate`, `nix-store`, `dmsetup` and `mkfs.ext4` in guest
-PATH. Use an ext4 root with an ordinary directory at `/nix/store`. The client
-and worker run as root in the VM's shared mount namespace. Give this service
-exclusive control over store writes and disable unrelated build daemons.
+The client and worker run as root in the VM's shared mount namespace.
+Give this service exclusive control over store writes and disable unrelated
+build daemons.
 Use fresh state when upgrading from a directory-backed store. There is no
 automatic migration. The client or worker creates a private sparse 256 GiB
 `State/store.img` on first use and formats it as ext4. Existing images are
@@ -63,8 +43,29 @@ from releases without per-image tree indexes.
 
 ## Managed enrollment and tools boot
 
-`lib.withStore` includes the client, coordinator, builder, native adapter,
-Nix and system tools in the tools initrd. Its EROFS image at
+On first use, the packaged CLI sends the locked pasiv-nix source to the
+tools initrd of the builder template VM. Nix in that guest builds
+`#bootstrap` for the guest architecture. This requires outbound access to
+fetch the pinned inputs, dependencies and build tools. The resulting
+files go in `/etc` on the template disk. The CLI installs `nix-boot.sh`
+as `/bin/pasiv-nix-boot` on that disk. To initialize a managed store
+before creating the first client, run `pasiv nix --store-size 64GiB`.
+To build just the template files locally, run
+`nix build ./pasiv-nix#bootstrap` from the repository root.
+
+The coordinator, clients and disposable builders each start from a copy
+of the stopped template. Keep the template free of credentials and
+role-specific state. The coordinator can start new builders after the CLI
+exits. Restarting a VM reuses the bootstrap on its own disk.
+
+For tools boots, the CLI mounts the disk at `/mnt` and runs
+`/mnt/bin/pasiv-nix-boot` to prepare the VM. On a normal boot, the client
+init detects `/etc/pasiv-nix-client` and runs `/bin/pasiv-nix-boot restore`
+before starting the workload. The shutdown command reports final GC roots
+before the network goes down.
+
+The bootstrap contains the client, coordinator, builder, native adapter,
+Nix and system tools. Its EROFS image at
 `/etc/pasiv-nix-bootstrap.erofs` contains store basenames at the root.
 Mount it temporarily at `/nix/store`, prepend `/etc/pasiv-nix-path`'s
 contents to PATH and load `/etc/pasiv-nix-registration` with
@@ -88,8 +89,9 @@ configured on it. Use a dedicated IPv4 /24. For example:
 `WeirTokenFile` contains a delegated bearer for the scoped weir. It goes
 directly to `/stream` and excludes `Weir` and `CredentialFile`. Use the
 weir configuration below with `"initrd_builder":true` for tools boot.
-This starts a disposable template copy in initrd mode and runs
-`/bin/pasiv-nix-boot builder JOB`. Set `client_namespace` if client VMs
+This starts a disposable template copy in initrd mode, mounts its root
+disk at `/mnt` and runs `/mnt/bin/pasiv-nix-boot builder JOB`.
+Set `client_namespace` if client VMs
 belong to a different namespace. The upstream must authorize both
 namespaces. Keep the namespace assignments fixed throughout the arena's
 lifetime.
@@ -130,7 +132,12 @@ authorization failures leave membership intact.
 
 ## Manual provisioning with static clients
 
-For installations without the tools initrd, prepare the bootstrap image separately for each client
+For installations without the tools initrd, install the builder at
+`/usr/local/bin/pasiv-nix-builder` in the builder template. Put `nix`,
+`nix-instantiate`, `nix-store`, `dmsetup` and `mkfs.ext4` in the guest
+PATH. Use an ext4 root with an ordinary directory at `/nix/store`.
+
+Prepare the bootstrap image separately for each client
 and builder template. Run these commands as root in the guest image after
 installing Nix and its dependencies, while the original store is idle and
 before mounting StoreFS. Use `mkfs.erofs` from erofs-utils with its default
@@ -492,6 +499,11 @@ duplicate requests and a simulated Weirwall upgrade stream. Socket tests exercis
 stock Nix commands, result links, selected outputs, import from derivation,
 cache hits and failure without local fallback.
 
+Run `./tests/nix-roots.sh` to check that stage 2 and the reporter share
+GC roots, and `./tests/nix-links.sh` to check the boot script's VLAN and WireGuard
+setup. Both use Linux user namespaces and BusyBox. The first requires Nix,
+and the second requires iproute2, wireguard-tools, ping and Python 3.
+
 To test real WireGuard traffic, peer authorization and concurrent requests
 on a Linux host with user namespaces, iproute2 and wireguard-tools, run
 
@@ -501,7 +513,7 @@ unshare -Urnm sh -c '. ./test-wireguard.sh; trap "kill $PN_CLIENT_PID" EXIT; /tm
 ```
 
 On an x86-64 Debian KVM host with Go, Nix, dmsetup, e2fsprogs, erofs-utils, Python 3,
-GNU find, iproute2, wireguard-tools, util-linux, cpio, zstd and Cloud Hypervisor, run `./guest-test.sh /path/to/extended-guest /nix/store/...-nix-2.35.6`.
+GNU find, iproute2, wireguard-tools, util-linux, cpio, zstd and Cloud Hypervisor, run `./guest-test.sh /path/to/pasiv-guest /nix/store/...-nix-2.35.6`.
 An optional third argument specifies the Cloud Hypervisor executable.
 For older test initrds, set `PN_LOOP` to a matching `loop.ko.xz`.
 The script uses 64 MiB sparse StoreFS images on 128 MiB scratch disks.
@@ -528,7 +540,7 @@ checks, set `PN_GUEST_ONLY=vfs`.
 
 ### Cached pathname benchmark
 
-Run `PN_GUEST_ONLY=bench ./guest-test.sh /path/to/extended-guest /nix/store/...-nix-2.35.6`
+Run `PN_GUEST_ONLY=bench ./guest-test.sh /path/to/pasiv-guest /nix/store/...-nix-2.35.6`
 with the same optional VMM argument. This boots a two-vCPU guest with a blank
 arena. The test publishes a single DAX image and retains its detached root
 descriptor for direct EROFS measurements. Both sides use relative paths

@@ -2,10 +2,6 @@
   description = "Pasiv shared Nix store";
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
   outputs = { self, nixpkgs }: {
-    lib.withStore = pasiv: import ./with-store.nix {
-      pkgs = nixpkgs.legacyPackages.${pasiv.system};
-      inherit (self.packages.${pasiv.system}) client coordinator builder;
-    } pasiv;
     checks = nixpkgs.lib.mapAttrs (_: packages: { compatibility = packages.default; }) self.packages;
     packages = nixpkgs.lib.genAttrs [ "x86_64-linux" "aarch64-linux" ] (system:
       let
@@ -45,13 +41,14 @@
         };
         # Compile the common Go packages once. Each role still has its own
         # runtime closure and builders do not depend on the adapter.
+        roles = [ "builder" "client" "coordinator" ];
         binaries = pkgs.buildGoModule {
           pname = "pasiv-nix";
           version = "0.1.0";
           src = ./.;
           vendorHash = "sha256-tL6z8FKp+ehOx3+Qm28iuKVchaMF7d29/CDuxC+CGHA=";
           env.CGO_ENABLED = 0;
-          subPackages = map (role: "cmd/pasiv-nix-${role}") [ "builder" "client" "coordinator" ];
+          subPackages = map (role: "cmd/pasiv-nix-${role}") roles;
           doCheck = true;
           nativeCheckInputs = [ pkgs.erofs-utils pkgs.nix ];
           checkPhase = ''
@@ -59,17 +56,20 @@
             go test ./...
           '';
         };
-        component = role: pkgs.runCommand "pasiv-nix-${role}" {} (''
-          install -Dm755 ${binaries}/bin/pasiv-nix-${role} "$out/bin/pasiv-nix-${role}"
+        components = bins: pkgs.lib.genAttrs roles (role: pkgs.runCommand "pasiv-nix-${role}" {} (''
+          install -Dm755 ${bins}/bin/pasiv-nix-${role} "$out/bin/pasiv-nix-${role}"
         '' + pkgs.lib.optionalString (role != "builder") ''
           mkdir -p "$out/libexec"
           ln -s ${adapter}/libexec/pasiv-nix-adapter "$out/libexec/"
-        '');
-        client = component "client";
-        coordinator = component "coordinator";
-        builder = component "builder";
+        ''));
+        inherit (components binaries) client coordinator builder;
       in {
         inherit adapter weir client coordinator builder;
+        # Run compatibility checks on the packaged components, not every
+        # time the tools guest provisions a fresh namespace.
+        bootstrap = import ./bootstrap.nix ({
+          inherit pkgs;
+        } // components (binaries.overrideAttrs { doCheck = false; }));
         default = pkgs.symlinkJoin {
           name = "pasiv-nix";
           paths = [ client coordinator builder weir ];

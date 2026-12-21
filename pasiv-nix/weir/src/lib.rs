@@ -222,8 +222,10 @@ impl Pasiv<'_> {
         .await?;
         let args = Value::Array(if self.cfg.initrd_builder {
             vec![
-                text("/bin/pasiv-nix-boot"),
-                text("builder"),
+                text("/bin/sh"),
+                text("-ec"),
+                text(r#"mount -t ext4 /dev/vda /mnt; exec /mnt/bin/pasiv-nix-boot builder "$1""#),
+                text("sh"),
                 Value::Text(job),
             ]
         } else {
