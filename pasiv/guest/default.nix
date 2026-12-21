@@ -40,6 +40,8 @@ let
     tar -xf ${kernel.src} --strip-components=1 \
       linux-${kernel.version}/fs/erofs
     patch -p1 --fuzz=0 < ${./erofs-shared-dax.patch}
+    cp ${./pasiv-dax.c} fs/erofs/pasiv-dax.c
+    echo "erofs-objs += pasiv-dax.o" >> fs/erofs/Makefile
     make -C "$build" M="$PWD/fs/erofs" -j"$NIX_BUILD_CORES" modules
     "$STRIP" -g fs/erofs/erofs.ko
     xz --check=crc32 -c fs/erofs/erofs.ko > "$out"
