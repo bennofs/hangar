@@ -53,6 +53,11 @@ fn authorize(configuration: &Value, sub: Option<&str>, input: Bytes) -> Option<B
     {
         return None;
     }
+    if let Operation::Broker(BrokerOp::Vsock { port, .. }) = req.op
+        && port != 1025
+    {
+        return None;
+    }
     owned(&req.namespace).then_some(input)
 }
 
@@ -253,9 +258,6 @@ mod tests {
             json!({"op":"sync","vm":"v"}),
             json!({"op":"serial","vm":"v"}),
             json!({"op":"export","vm":"v"}),
-            json!({"op":"exec","vm":"v","args":["sh"],"main":false}),
-            json!({"op":"exec","vm":"v","args":["sh"],"main":true,"tty":true}),
-            json!({"op":"attach","vm":"v"}),
             json!({"op":"vsock","vm":"v","port":1025}),
         ] {
             req["namespace"] = json!("alice::default");
@@ -309,9 +311,10 @@ mod tests {
             json!({"op":"get","extra":false}),
             json!({"op":"create","spec":{"mode":"other"}}),
             json!({"op":"create","spec":{"interfaces":256}}),
-            json!({"op":"exec","vm":"v","args":[0],"main":false}),
-            json!({"op":"exec","vm":"v","args":["sh"]}),
-            json!({"op":"attach","vm":"v","tty":false}),
+            json!({"op":"exec","vm":"v","args":["sh"],"main":false}),
+            json!({"op":"exec","vm":"v","args":["sh"],"main":true,"tty":true}),
+            json!({"op":"attach","vm":"v"}),
+            json!({"op":"vsock","vm":"v","port":1024}),
             json!({"op":"vsock","vm":"v","port":-1}),
             json!({"op":"start","id":"v"}),
             json!({"op":"kill","id":"p","vm":"v"}),

@@ -12,27 +12,8 @@ const BOOT: &str = "/mnt/bin/pasiv-nix-boot";
 
 const INSTALLED_BOOT: &str = "/bin/pasiv-nix-boot";
 
-struct Client<'a> {
-    guest: Builder<'a>,
-    installed: bool,
-}
-
-impl Client<'_> {
-    fn exec(&self, args: &[&str], input: impl Read + Send) -> Result<Vec<u8>> {
-        if !self.installed {
-            return self.guest.exec(args, input);
-        }
-        let job = Job {
-            args: args.iter().map(|arg| arg.to_string()).collect(),
-            tty: false,
-        };
-        let socket = self.guest.api.workload(self.guest.vm, Guest::Run(job))?;
-        import::exec_stream(socket, input)
-    }
-
-    fn boot(&self) -> &'static str {
-        if self.installed { INSTALLED_BOOT } else { BOOT }
-    }
+fn boot(installed: bool) -> &'static str {
+    if installed { INSTALLED_BOOT } else { BOOT }
 }
 
 fn start_tools(api: &Api, vm: &Value) -> Result<Value> {
@@ -277,7 +258,13 @@ impl Source {
         }
     }
 
-    fn prepare(self, builder: &Client, system: Option<&str>, progress: &Progress) -> Result<()> {
+    fn prepare(
+        self,
+        builder: &Builder,
+        boot: &str,
+        system: Option<&str>,
+        progress: &Progress,
+    ) -> Result<()> {
         let target = match self.kind {
             "nixos" => format!("NixOS system {}", self.names[0]),
             "devshell" => format!("development shell {}", self.names[0]),
@@ -320,7 +307,7 @@ impl Source {
             progress.stage("");
             eprintln!("pasiv: Preparing {target} in the guest");
         }
-        args.extend([builder.boot(), "prepare", &mode]);
+        args.extend([boot, "prepare", &mode]);
         args.extend(values.iter().map(String::as_str));
         match file {
             Some(data) => builder.exec(&args, data),
@@ -372,17 +359,14 @@ fn provision(
         *vm = start_tools(api, vm)?;
     }
     let id = vm["vm"].as_str().context("Missing VM ID")?;
-    let builder = Client {
-        guest: Builder { api, vm },
-        installed,
-    };
+    let builder = Builder { api, vm };
     let (op, target) = match vlan.as_deref() {
         Some(vid) => ("enroll-link", vid),
         None => ("enroll", coordinator.context("Missing coordinator")?),
     };
     progress.stage("Enrolling the VM with the Nix coordinator");
     let output = builder
-        .exec(&[builder.boot(), op, target, id], io::empty())
+        .exec(&[boot(installed), op, target, id], io::empty())
         .context("Nix enrollment failed")?;
     let owner = std::str::from_utf8(&output)?.trim();
     ensure!(
@@ -517,10 +501,7 @@ impl Nix {
                     &progress,
                 )?;
             }
-            let builder = Client {
-                guest: Builder { api, vm: &vm },
-                installed,
-            };
+            let builder = Builder { api, vm: &vm };
             let mut system = None;
             if (fresh && !installed) || self.local_eval {
                 progress.stage("Preparing the Nix guest system");
@@ -540,7 +521,7 @@ impl Nix {
                 }
             }
             // Report the final roots even when a NixOS update failed midway.
-            let prepared = source.prepare(&builder, system, &progress);
+            let prepared = source.prepare(&builder, boot(installed), system, &progress);
             if installed && !nixos {
                 prepared?;
                 ensure!(
@@ -553,7 +534,7 @@ impl Nix {
             }
             progress.stage("Reporting Nix roots and shutting down the client");
             let shutdown = builder
-                .exec(&[builder.boot(), "shutdown"], io::empty())
+                .exec(&[boot(installed), "shutdown"], io::empty())
                 .context("Could not shut down the Nix client");
             prepared.and(shutdown)?;
             progress.stage("Stopping the provisioning VM");
@@ -602,14 +583,14 @@ impl Nix {
         if !self.command.is_empty() || (installed && !nixos) {
             api.process(
                 &vm,
-                Process::Main {
+                Guest::Main(Job {
                     args: self.command,
                     tty,
-                    detach: self.detach,
-                },
+                }),
+                self.detach,
             )?;
         } else if !nixos && !self.detach {
-            api.process(&vm, Process::Attach)?;
+            api.process(&vm, Guest::Attach, false)?;
         }
         println!("{}", vm["vm"].as_str().context("Missing VM ID")?);
         Ok(())

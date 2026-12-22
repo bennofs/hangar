@@ -46,11 +46,11 @@ fn serve(api: &Api, vm: &Value, start: bool) -> Result<Value> {
     if start {
         api.process(
             vm,
-            Process::Main {
+            Guest::Main(Job {
                 args: vec![BOOT.into(), "coordinator-serve".into()],
                 tty: false,
-                detach: true,
-            },
+            }),
+            true,
         )?;
     }
     let builder = Builder { api, vm };

@@ -66,19 +66,9 @@ pub(crate) enum BrokerOp {
         id: String,
     },
     Metrics {},
-    Exec {
-        vm: String,
-        args: Vec<String>,
-        main: bool,
-        #[serde(default)]
-        tty: bool,
-    },
     Vsock {
         vm: String,
         port: u32,
-    },
-    Attach {
-        vm: String,
     },
 }
 

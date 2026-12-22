@@ -14,10 +14,7 @@ fn call(l: &TcpListener, op: &str, vm: &str, result: &Value) -> Value {
 
 fn exec(l: &TcpListener, id: &str, args: Value, output: &str, status: i32) -> Vec<u8> {
     let s = accept(l);
-    assert_eq!(
-        request(&s),
-        json!({"op":"exec","vm":id,"version":1,"args":args,"main":false})
-    );
+    assert_eq!(helper(&s, id)["args"], args);
     if args[1] == "enroll" {
         // Hold the explicit coordinator response long enough for a progress update.
         std::thread::sleep(std::time::Duration::from_millis(1250));
@@ -76,9 +73,7 @@ fn seed_template(l: &TcpListener) {
     reply(&s, vm.clone());
     assert_eq!(call(l, "start", "builder-id", &vm)["initrd"], true);
     let s = accept(l);
-    let req = request(&s);
-    assert_eq!(req["op"], "exec");
-    assert_eq!(req["vm"], "builder-id");
+    let req = helper(&s, "builder-id");
     let script = req["args"][2].as_str().unwrap();
     assert!(script.contains("nix build") && script.contains("#bootstrap"));
     assert!(script.contains("cp /tmp/pasiv-nix/nix-boot.sh /mnt/bin/pasiv-nix-boot"));
@@ -423,9 +418,10 @@ fn automatic_store_delegates_only_to_the_scoped_weir_and_revokes_on_failure() {
                 return;
             }
             let s = accept(l);
-            let req = request(&s);
-            assert_eq!(req["main"], true);
-            assert_eq!(req["args"], json!([BOOT, "coordinator-serve"]));
+            assert_eq!(
+                workload(&s, "store-id"),
+                json!({"Main":{"args":[BOOT, "coordinator-serve"],"tty":false}})
+            );
             reply(&s, json!({"Attached":false}));
             assert_eq!(recv_frame(&s), Cbor::Text("Detach".into()));
             reply(&s, json!("Detached"));

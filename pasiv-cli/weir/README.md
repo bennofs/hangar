@@ -25,3 +25,9 @@ credential named `org` and the static prefix above, use
 `pasiv --namespace team::dev::east ls`. The same convention applies to
 `cp --to-namespace`. A CLI session with a different first component cannot
 address this prefix.
+
+For workload sessions, send a `vsock` request with the VM ID and port 1025.
+On the same stream, send a CBOR `Run`, `Main` or `Attach` request and exchange
+frames as defined in [the guest protocol](../init/src/protocol.rs). The tools
+initrd and the installed Linux init use this protocol, including temporary
+boots. Port 1024 is reserved for private VM control.

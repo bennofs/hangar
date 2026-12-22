@@ -82,12 +82,9 @@ pub(super) fn fill(c: &Catalog, options: &StoreOptions, progress: &Progress) -> 
     (|| -> Result<()> {
         provision(c, &mut vm, Some(&store.vm), None, true, true, progress)?;
         progress.stage("Starting the standby Nix daemon");
-        Client {
-            guest: Builder {
-                api: c.api,
-                vm: &vm,
-            },
-            installed: true,
+        Builder {
+            api: c.api,
+            vm: &vm,
         }
         .exec(&[INSTALLED_BOOT, "prewarm"], io::empty())?;
         Ok(())

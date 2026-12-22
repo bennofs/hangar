@@ -688,17 +688,10 @@ fn custom_run_uses_one_time_boot_and_attached_main_exec() {
                 json!({"vm":"src","spec":{"mode":"linux"},"status":{"boot":if initrd {"initrd"} else {"exec"}}}),
             );
             let exec = accept(l);
-            if initrd {
-                assert_eq!(
-                    request(&exec),
-                    json!({"version":1,"op":"exec","vm":"src","main":true,"args":["sh","-c","echo hello; exit 23"],"tty":tty})
-                );
-            } else {
-                assert_eq!(
-                    workload(&exec, "src"),
-                    json!({"Main":{"args":["sh","-c","echo hello; exit 23"],"tty":tty}})
-                );
-            }
+            assert_eq!(
+                workload(&exec, "src"),
+                json!({"Main":{"args":["sh","-c","echo hello; exit 23"],"tty":tty}})
+            );
             reply(&exec, json!({"Attached":tty}));
             frame_data(&exec, b"hello\n");
             reply(&exec, json!({"Exit":23}));
@@ -745,22 +738,18 @@ fn switch_linux_workloads_and_temporarily_skip_systemd() {
 }
 
 #[test]
-fn legacy_and_tools_attachments_use_the_broker() {
-    for (mode, boot) in [
-        ("linux", "initrd"),
-        ("container", "exec"),
-        ("systemd", "systemd"),
-    ] {
+fn attach_uses_the_guest_for_every_linux_boot() {
+    for boot in ["initrd", "exec", "linux"] {
         let out = run(&["attach", "src"], |l| {
             let s = accept(l);
             assert_eq!(request(&s)["kind"], "namespace");
             reply(
                 &s,
-                json!({"metadata":[],"vms":[{"vm":"src","spec":{"mode":mode},"status":{"boot":boot}}]}),
+                json!({"metadata":[],"vms":[{"vm":"src","spec":{"mode":"linux"},"status":{"boot":boot}}]}),
             );
             let s = accept(l);
-            assert_eq!(request(&s), json!({"version":1,"op":"attach","vm":"src"}));
-            reply(&s, json!({"error":"no running main workload"}));
+            assert_eq!(workload(&s, "src"), "Attach");
+            frame_error(&s, b"no running main workload");
         });
         assert!(String::from_utf8_lossy(&out.stderr).contains("no running workload"));
     }
@@ -1106,9 +1095,9 @@ fn remove_by_name_deletes_the_vm() {
     assert!(out.status.success());
 }
 
-fn guest_arch(l: &TcpListener, arch: &str) {
+fn guest_arch(l: &TcpListener, vm: &str, arch: &str) {
     let s = accept(l);
-    assert_eq!(request(&s)["args"], json!(["uname", "-m"]));
+    assert_eq!(helper(&s, vm)["args"], json!(["uname", "-m"]));
     assert_eq!(recv_frame(&s), serde_cbor::Value::Text("Eof".into()));
     frame_data(&s, format!("{arch}\n").into_bytes());
     reply(&s, json!({"Exit":0}));
@@ -1117,8 +1106,7 @@ fn guest_arch(l: &TcpListener, arch: &str) {
 fn check_install(l: &TcpListener, cache: bool, machine: u16) -> Vec<u8> {
     use serde_cbor::Value as Cbor;
     let s = accept(l);
-    let req = request(&s);
-    assert_eq!(req["op"], "exec");
+    let req = helper(&s, if cache { "seed" } else { "src" });
     if cache {
         assert_eq!(req["args"][0], "dd");
         assert_eq!(req["args"][1], "of=/dev/vda");
@@ -1162,7 +1150,7 @@ fn install_init_requires_running_tools() {
             &s,
             json!({"metadata":[],"vms":[{"vm":"src","status":{"state":"running","boot":"initrd"}}]}),
         );
-        guest_arch(l, "aarch64");
+        guest_arch(l, "src", "aarch64");
         check_install(l, false, 183);
     });
     assert!(out.status.success(), "{:?}", out.stderr);
@@ -1202,10 +1190,7 @@ fn import_boots_tools_and_runs_helper_as_secondary_process() {
             );
             reply(&s, vm.clone());
             let s = accept(l);
-            let req = request(&s);
-            assert_eq!(req["op"], "exec");
-            assert_eq!(req["vm"], "new");
-            assert_eq!(req["main"], false);
+            let req = helper(&s, "new");
             let args = req["args"].as_array().unwrap();
             assert_eq!(args[0], "sh");
             assert_eq!(args[1], "-c");
@@ -1320,7 +1305,7 @@ fn import_oci_archive_verifies_blobs_and_unpacks_defaults() {
                 json!({"version":1,"op":"start","vm":"seed","initrd":true})
             );
             reply(&s, json!({}));
-            guest_arch(l, "x86_64");
+            guest_arch(l, "seed", "x86_64");
             let s = accept(l);
             let details = request(&s)["spec"]["data"]["details"].clone();
             reply(&s, json!({}));
@@ -1351,10 +1336,10 @@ fn import_oci_archive_verifies_blobs_and_unpacks_defaults() {
         );
         reply(&s, vm.clone());
 
-        guest_arch(l, "x86_64");
+        guest_arch(l, "new", "x86_64");
         // 1. prepare
         let s = accept(l);
-        let req = request(&s);
+        let req = helper(&s, "new");
         let args = req["args"].as_array().unwrap();
         assert_eq!(args[0], "sh");
         assert_eq!(args[1], "-c");
@@ -1375,7 +1360,7 @@ fn import_oci_archive_verifies_blobs_and_unpacks_defaults() {
         // 2. nested index blob
         let s = accept(l);
         assert_eq!(
-            request(&s)["args"],
+            helper(&s, "new")["args"],
             json!([
                 "cat",
                 format!("/mnt/.pasiv-build/oci/blobs/sha256/{nested_index_hex}")
@@ -1388,7 +1373,7 @@ fn import_oci_archive_verifies_blobs_and_unpacks_defaults() {
         // 3. manifest blob
         let s = accept(l);
         assert_eq!(
-            request(&s)["args"],
+            helper(&s, "new")["args"],
             json!([
                 "cat",
                 format!("/mnt/.pasiv-build/oci/blobs/sha256/{manifest_hex}")
@@ -1401,7 +1386,7 @@ fn import_oci_archive_verifies_blobs_and_unpacks_defaults() {
         // 4. config blob
         let s = accept(l);
         assert_eq!(
-            request(&s)["args"],
+            helper(&s, "new")["args"],
             json!([
                 "cat",
                 format!("/mnt/.pasiv-build/oci/blobs/sha256/{config_hex}")
@@ -1413,7 +1398,7 @@ fn import_oci_archive_verifies_blobs_and_unpacks_defaults() {
 
         // 5. verify layers
         let s = accept(l);
-        let req = request(&s);
+        let req = helper(&s, "new");
         assert!(req["args"][2].as_str().unwrap().contains("sha256sum -c -"));
         assert!(req["args"][2].as_str().unwrap().contains("stat -c %s"));
         assert_eq!(
@@ -1425,7 +1410,7 @@ fn import_oci_archive_verifies_blobs_and_unpacks_defaults() {
 
         // 6. Convert the verified Docker manifest for umoci, without another upload.
         let s = accept(l);
-        let req = request(&s);
+        let req = helper(&s, "new");
         assert_eq!(req["args"][4], "docker");
         assert!(req["args"][2].as_str().unwrap().contains("--format oci"));
         assert!(

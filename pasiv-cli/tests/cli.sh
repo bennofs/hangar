@@ -139,8 +139,11 @@ original=$(pasiv inspect "$vm" | jq -er .id)
 # Repeating --from with the same source reuses the stopped VM.
 test "$(pasiv run "$vm" --tty=false -f "$image")" = from-oci
 test "$(pasiv inspect "$vm" | jq -er .id)" = "$original"
-# Boot without the default command. A command in a running VM leaves it running.
+# Boot without the default command. The image's /.pasiv-init accepts the same
+# exec and attach commands as the tools initrd. A secondary command leaves
+# the VM running.
 pasiv run "$vm" --no-command
+test "$(printf hello | pasiv exec --tty=false "$vm" /bin/busybox cat)" = hello
 test "$(pasiv run "$vm" --tty=false /bin/busybox echo ready)" = ready
 pasiv stop "$vm"
 pasiv rm "$vm"

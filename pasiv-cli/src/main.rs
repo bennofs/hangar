@@ -422,37 +422,13 @@ fn recv_limited<T: serde::de::DeserializeOwned>(r: &mut impl Read, limit: u64) -
         Reply::Ok(v) => Ok(v),
     }
 }
-// A temporary exec boot still uses the installed init. The tools initrd
-// and pre-image-init VMs keep the broker's original session protocol.
-fn image_init(vm: &Value) -> bool {
-    match vm["status"]["boot"].as_str() {
-        Some("linux") => true,
-        None | Some("exec") => vm["spec"]["mode"] == "linux",
-        _ => false,
-    }
-}
-
-enum Process {
-    Attach,
-    Exec {
-        args: Vec<String>,
-        tty: bool,
-    },
-    Main {
-        args: Vec<String>,
-        tty: bool,
-        detach: bool,
-    },
-}
 
 impl Api {
     fn open(&self, op: &str, mut req: Value) -> Result<UnixStream> {
         req["version"] = json!(1);
         req["namespace"] = json!(self.namespace);
         req["op"] = json!(op);
-        let s = self
-            .transport
-            .stream(matches!(op, "exec" | "vsock" | "attach"))?;
+        let s = self.transport.stream(op == "vsock")?;
         send(&s, &req)?;
         Ok(s)
     }
@@ -493,20 +469,17 @@ impl Api {
         };
         self.mutate("start", vm, options)
     }
-    fn workload(&self, vm: &Value, request: Guest) -> Result<UnixStream> {
+    fn workload(&self, vm: &Value, request: &Guest) -> Result<UnixStream> {
         let stream = self.open("vsock", json!({"vm":vm["vm"], "port":protocol::PORT}))?;
-        send(&stream, &request)?;
+        send(&stream, request)?;
         Ok(stream)
     }
-    fn attach(&self, vm: &Value) -> Result<(BufReader<UnixStream>, bool)> {
-        Self::attachment(if !image_init(vm) {
-            self.open("attach", json!({"vm":vm["vm"]}))?
-        } else {
-            self.workload(vm, Guest::Attach)?
-        })
-    }
-    fn attachment(stream: UnixStream) -> Result<(BufReader<UnixStream>, bool)> {
+    fn session(&self, vm: &Value, request: &Guest) -> Result<(BufReader<UnixStream>, bool)> {
+        let stream = self.workload(vm, request)?;
         let mut reader = BufReader::new(stream);
+        if let Guest::Run(job) = request {
+            return Ok((reader, job.tty));
+        }
         let tty = match recv(&mut reader)? {
             Frame::Attached(t) => t,
             Frame::Error(e) => return Err(error::remote(&String::from_utf8_lossy(&e))),
@@ -524,35 +497,9 @@ impl Api {
             }
         }
     }
-    fn process(&self, vm: &Value, process: Process) -> Result<()> {
-        let attached = !matches!(process, Process::Exec { .. });
-        let detach = matches!(process, Process::Main { detach: true, .. });
-        let (mut reader, tty) = match process {
-            Process::Attach => self.attach(vm)?,
-            Process::Exec { args, tty } | Process::Main { args, tty, .. } => {
-                let stream = if !image_init(vm) {
-                    self.open(
-                        "exec",
-                        json!({"vm":vm["vm"], "args":args, "tty":tty,"main":attached}),
-                    )?
-                } else {
-                    let job = Job { args, tty };
-                    self.workload(
-                        vm,
-                        if attached {
-                            Guest::Main(job)
-                        } else {
-                            Guest::Run(job)
-                        },
-                    )?
-                };
-                if attached {
-                    Self::attachment(stream)?
-                } else {
-                    (BufReader::new(stream), tty)
-                }
-            }
-        };
+    fn process(&self, vm: &Value, request: Guest, detach: bool) -> Result<()> {
+        let attached = !matches!(request, Guest::Run(_));
+        let (mut reader, tty) = self.session(vm, &request)?;
         if detach {
             send(reader.get_ref(), &Frame::Detach)?;
             loop {
@@ -717,23 +664,20 @@ fn run() -> Result<()> {
         Op::Nix(args) => args.run(&c, progress.unwrap()),
         Op::Export { vm, path } => export::export(&c, &vm, &path),
         Op::InstallInit { vm } => import::install_init(&api, c.find(&vm)?),
-        Op::Attach { vm } => api.process(c.find(&vm)?, Process::Attach),
+        Op::Attach { vm } => api.process(c.find(&vm)?, Guest::Attach, false),
         Op::Exec {
             vm,
             tty,
             command,
             main,
         } => {
-            let process = if main {
-                Process::Main {
-                    args: command,
-                    tty,
-                    detach: false,
-                }
+            let job = Job { args: command, tty };
+            let request = if main {
+                Guest::Main(job)
             } else {
-                Process::Exec { args: command, tty }
+                Guest::Run(job)
             };
-            api.process(c.find(&vm)?, process)
+            api.process(c.find(&vm)?, request, false)
         }
         Op::Kill { vm } => c.lifecycle("kill", &vm),
         Op::Restart { vm } => c.lifecycle("restart", &vm),

@@ -136,6 +136,13 @@ pub(super) fn workload(s: &TcpStream, vm: &str) -> Value {
     serde::Deserialize::deserialize(&mut serde_cbor::Deserializer::from_reader(s)).unwrap()
 }
 
+pub(super) fn helper(s: &TcpStream, vm: &str) -> Value {
+    let mut request = workload(s, vm);
+    let job = request["Run"].take();
+    assert_eq!(job["tty"], false);
+    job
+}
+
 pub(super) fn attachment(l: &TcpListener) -> TcpStream {
     let s = accept(l);
     assert_eq!(workload(&s, "src"), "Attach");

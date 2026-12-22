@@ -392,10 +392,11 @@ impl<'a> Catalog<'a> {
                 );
                 return self.api.process(
                     vm,
-                    Process::Exec {
+                    Guest::Run(Job {
                         args: r.command,
                         tty: r.tty.unwrap_or(true),
-                    },
+                    }),
+                    false,
                 );
             }
             ensure!(
@@ -542,15 +543,11 @@ impl<'a> Catalog<'a> {
         let vm = self.api.start(&vm, r.initrd, temporary && !r.initrd)?;
         if foreground || !command.is_empty() {
             let process = if command.is_empty() {
-                Process::Attach
+                Guest::Attach
             } else {
-                Process::Main {
-                    args: command,
-                    tty,
-                    detach,
-                }
+                Guest::Main(Job { args: command, tty })
             };
-            self.api.process(&vm, process)?;
+            self.api.process(&vm, process, detach)?;
         }
         println!("{}", id(&vm));
         Ok(())

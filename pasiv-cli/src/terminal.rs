@@ -207,7 +207,7 @@ fn retry_attach(api: &Api, vm: &Value) -> Result<(BufReader<UnixStream>, bool)> 
             Transport::Weirwall(client) => client.resume(&api.namespace),
             Transport::Local { .. } => Ok(()),
         }
-        .and_then(|_| api.attach(vm));
+        .and_then(|_| api.session(vm, &Guest::Attach));
         match result {
             Err(err) if error::temporary(&err) => {}
             // The guest may still be releasing the previous attachment.

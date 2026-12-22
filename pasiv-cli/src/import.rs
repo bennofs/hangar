@@ -249,7 +249,7 @@ fn receive(r: UnixStream) -> Result<Vec<u8>> {
     }
 }
 
-pub(super) fn exec_stream(r: UnixStream, input: impl Read + Send) -> Result<Vec<u8>> {
+fn exec_stream(r: UnixStream, input: impl Read + Send) -> Result<Vec<u8>> {
     let socket = r.try_clone()?;
     thread::scope(|scope| {
         let sender = scope.spawn(|| {
@@ -415,10 +415,11 @@ pub(super) struct Builder<'a> {
 }
 impl Builder<'_> {
     pub(super) fn exec(&self, args: &[&str], input: impl Read + Send) -> Result<Vec<u8>> {
-        let r = self
-            .api
-            .open("exec", json!({"vm":self.vm["vm"],"args":args,"main":false}))?;
-        exec_stream(r, input)
+        let job = Job {
+            args: args.iter().map(|arg| arg.to_string()).collect(),
+            tty: false,
+        };
+        exec_stream(self.api.workload(self.vm, &Guest::Run(job))?, input)
     }
 
     pub(super) fn platform(&self) -> Result<GuestPlatform> {

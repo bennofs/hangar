@@ -245,13 +245,12 @@ impl Pasiv<'_> {
             vec![text("/usr/local/bin/pasiv-nix-builder"), Value::Text(job)]
         });
         let conn = self.request(
-            "exec",
-            fields([
-                ("vm", text(vm)),
-                ("main", Value::Bool(false)),
-                ("args", args),
-            ]),
+            "vsock",
+            fields([("vm", text(vm)), ("port", Value::Integer(1025))]),
         );
+        let run = fields([("args", args), ("tty", Value::Bool(false))]);
+        conn.send(to_vec(&fields([("Run", Value::Map(run))])).unwrap());
+        conn.send(to_vec(&"Eof").unwrap());
         let mut output = Vec::new();
         loop {
             let mut frame = reply(&conn).await?;
