@@ -45,8 +45,15 @@ pub(super) fn run_with_input(
 }
 
 pub(super) fn accept(listener: &TcpListener) -> TcpStream {
-    let (socket, headers) = http(listener, "GET /stream", Some("access_test"));
-    upgrade(socket, &headers)
+    loop {
+        let (socket, headers) = read_http(listener, Some("access_test"));
+        if headers.starts_with("POST /session/keepalive HTTP/1.1\r\n") {
+            respond_on(socket, "200 OK", r#"{"expires_in":300}"#);
+            continue;
+        }
+        assert!(headers.starts_with("GET /stream HTTP/1.1\r\n"), "{headers}");
+        return upgrade(socket, &headers);
+    }
 }
 
 pub(super) fn request(socket: &TcpStream) -> Value {

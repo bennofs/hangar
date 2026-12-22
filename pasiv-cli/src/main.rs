@@ -364,9 +364,9 @@ impl Transport {
         })
     }
 
-    fn stream(&self) -> Result<UnixStream> {
+    fn stream(&self, keepalive: bool) -> Result<UnixStream> {
         match self {
-            Self::Weirwall(client) => client.stream(),
+            Self::Weirwall(client) => client.stream(keepalive),
             Self::Local { path, first } => {
                 if let Some(stream) = first.lock().unwrap().take() {
                     return Ok(stream);
@@ -444,7 +444,9 @@ impl Api {
         req["version"] = json!(1);
         req["namespace"] = json!(self.namespace);
         req["op"] = json!(op);
-        let s = self.transport.stream()?;
+        let s = self
+            .transport
+            .stream(matches!(op, "exec" | "vsock" | "attach"))?;
         send(&s, &req)?;
         Ok(s)
     }
@@ -896,6 +898,6 @@ mod tests {
             request,
             json!({"op":"metrics","version":1,"namespace":"default"})
         );
-        assert!(api.transport.stream().is_err());
+        assert!(api.transport.stream(false).is_err());
     }
 }

@@ -402,13 +402,46 @@ impl Client {
         Ok(())
     }
 
-    pub fn stream(&self) -> Result<UnixStream> {
+    async fn keepalive(http: &Http, url: &Url, token: &str) -> Result<Duration> {
+        let response = http
+            .post(url.join("session/keepalive")?)
+            .bearer_auth(token)
+            .send()
+            .await?;
+        check_availability(response.status())?;
+        ensure!(
+            response.status() == Status::OK,
+            "Could not keep your Weirwall session alive ({}). Check WEIRWALL_TOKEN or run pasiv login",
+            response.status()
+        );
+        #[derive(Deserialize)]
+        struct Lifetime {
+            expires_in: u32,
+        }
+        let lifetime = response.json::<Lifetime>().await?.expires_in;
+        ensure!(
+            lifetime > 0,
+            "Your Weirwall session has expired. Check WEIRWALL_TOKEN or run pasiv login"
+        );
+        // Renew halfway through the server's remaining lifetime. Cap the
+        // interval so a long build remains protected after network outages.
+        Ok(Duration::from_millis(
+            (u64::from(lifetime) * 500).clamp(500, 30_000),
+        ))
+    }
+
+    pub fn stream(&self, keepalive: bool) -> Result<UnixStream> {
         self.runtime.block_on(async {
             let token = self.token.lock().unwrap().clone();
+            let first_delay = if keepalive {
+                Some(Self::keepalive(&self.http, &self.url, &token).await?)
+            } else {
+                None
+            };
             let res = self
                 .http
                 .get(self.url.join("stream")?)
-                .bearer_auth(token)
+                .bearer_auth(&token)
                 .header(header::CONNECTION, "upgrade")
                 .header(header::UPGRADE, STREAM_PROTOCOL)
                 .send()
@@ -433,8 +466,32 @@ impl Client {
             let (socket, relay) = UnixStream::pair()?;
             relay.set_nonblocking(true)?;
             let mut relay = tokio::net::UnixStream::from_std(relay)?;
+            let http = self.http.clone();
+            let url = self.url.clone();
             tokio::spawn(async move {
+                let renewal = first_delay.map(|mut delay| tokio::spawn(async move {
+                    let mut warned = false;
+                    loop {
+                        tokio::time::sleep(delay).await;
+                        match Self::keepalive(&http, &url, &token).await {
+                            Ok(next) => {
+                                warned = false;
+                                delay = next;
+                            }
+                            Err(error) => {
+                                if !warned {
+                                    eprintln!("pasiv: Could not keep the active Weirwall stream alive: {}", crate::error::message(&error));
+                                    warned = true;
+                                }
+                                delay = Duration::from_secs(5);
+                            }
+                        }
+                    }
+                }));
                 let _ = tokio::io::copy_bidirectional(&mut relay, &mut stream).await;
+                if let Some(renewal) = renewal {
+                    renewal.abort();
+                }
             });
             Ok(socket)
         })

@@ -33,6 +33,8 @@ example '1. Boot a blank VM and run a command'
 id=$(pasiv run "$vm" --blank --initrd --memory-mib 512 -d)
 # run and exec allocate a terminal by default. Disable it for pipes,
 # binary data, exact line endings or separate standard error.
+# Long-running execs keep their Weirwall stream alive, including when
+# WEIRWALL_TOKEN supplies a scoped token.
 test "$(pasiv exec "$vm" printf hello)" = hello
 test "$(printf hello | pasiv exec --tty=false "$vm" cat)" = hello
 

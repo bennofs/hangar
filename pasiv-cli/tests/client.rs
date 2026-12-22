@@ -333,6 +333,9 @@ fn pipe_input_and_output_through_exec() {
         Stdio::piped(),
         |l, child| {
             state(l);
+            let (renewal, headers) = read_http(l, Some("access_test"));
+            assert!(headers.starts_with("POST /session/keepalive HTTP/1.1\r\n"));
+            respond_on(renewal, "200 OK", r#"{"expires_in":300}"#);
             let s = accept(l);
             assert_eq!(
                 workload(&s, "src"),
@@ -349,6 +352,55 @@ fn pipe_input_and_output_through_exec() {
     );
     assert!(output.status.success(), "{:?}", output.stderr);
     assert_eq!(output.stdout, b"hello");
+}
+
+#[test]
+fn exec_stops_when_the_session_cannot_be_kept_alive() {
+    let output = run(&["exec", "--tty=false", "builder", "cat"], |l| {
+        state(l);
+        respond(
+            l,
+            "POST /session/keepalive",
+            Some("access_test"),
+            "401 Unauthorized",
+            "",
+        );
+    });
+    assert!(!output.status.success());
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        error.contains("Could not keep your Weirwall session alive"),
+        "{error}"
+    );
+}
+
+#[test]
+fn active_exec_keeps_its_weirwall_stream_alive() {
+    let output = run(&["exec", "--tty=false", "builder", "cat"], |l| {
+        state(l);
+        respond(
+            l,
+            "POST /session/keepalive",
+            Some("access_test"),
+            "200 OK",
+            r#"{"expires_in":2}"#,
+        );
+        let stream = accept(l);
+        assert_eq!(
+            workload(&stream, "src"),
+            json!({"Run":{"args":["cat"],"tty":false}})
+        );
+        assert_eq!(recv_frame(&stream), serde_cbor::Value::Text("Eof".into()));
+        respond(
+            l,
+            "POST /session/keepalive",
+            Some("access_test"),
+            "200 OK",
+            r#"{"expires_in":2}"#,
+        );
+        reply(&stream, json!({"Exit":0}));
+    });
+    assert!(output.status.success(), "{:?}", output.stderr);
 }
 
 #[test]
@@ -1708,6 +1760,13 @@ fn reconnects_to_the_same_vm_after_a_partial_frame_and_temporary_outage() {
         drop(first);
         respond(
             l,
+            "POST /session/keepalive",
+            Some("access_test"),
+            "200 OK",
+            r#"{"expires_in":300}"#,
+        );
+        respond(
+            l,
             "GET /stream",
             Some("access_test"),
             "503 Service Unavailable",
@@ -1795,6 +1854,13 @@ fn reconnect_stops_on_authentication_failure_or_invalid_reply() {
                     .unwrap();
             drop(first);
             if expired {
+                respond(
+                    l,
+                    "POST /session/keepalive",
+                    Some("access_test"),
+                    "200 OK",
+                    r#"{"expires_in":300}"#,
+                );
                 respond(
                     l,
                     "GET /stream",
