@@ -227,8 +227,10 @@ pasiv inspect "$vm" | jq -e '.spec.links | keys == ["1.13"]' >/dev/null
 pasiv unlink "$copy" 1.47
 pasiv unlink "$vm" 1.13
 pasiv unlink "$copy" 0
+# Kill returns as soon as the power-off request succeeds. Before changing
+# settings, exporting, restoring or removing a VM, wait for cleanup to finish.
 pasiv kill "$vm"
-pasiv inspect "$vm" | jq -e '.state == "stopped"' >/dev/null
+wait_for_stop "$vm"
 # Choose the number of interfaces at creation with run --interfaces, or
 # change it while the VM is stopped without a checkpoint.
 pasiv update "$vm" --interfaces 3
@@ -236,6 +238,7 @@ pasiv inspect "$vm" | jq -e '.spec.interfaces == 3' >/dev/null
 pasiv rm "$vm"
 
 pasiv kill "$copy"
+wait_for_stop "$copy"
 pasiv export "$copy" "$tmp/settings"
 test "$(ls -A "$tmp/settings")" = settings.json
 jq -e '.spec.exportable == false' "$tmp/settings/settings.json" >/dev/null
@@ -263,6 +266,7 @@ if [[ ${PASIV_SNAPSHOTS:-} == 1 ]]; then
   pasiv inspect "$image" | jq -e '.state == "paused"' >/dev/null
   pasiv resume "$image"
   pasiv kill "$image"
+  wait_for_stop "$image"
   pasiv rm "$image"
 
   # The copy keeps its checkpoint even after the original discards it.
@@ -271,6 +275,7 @@ if [[ ${PASIV_SNAPSHOTS:-} == 1 ]]; then
     '.id == $id and .state == "stopped" and .checkpoint == "full"' >/dev/null
   pasiv discard "$vm"
   pasiv kill "$vm"
+  wait_for_stop "$vm"
   pasiv rm "$vm"
 
   pasiv restore "$copy"
@@ -282,9 +287,11 @@ if [[ ${PASIV_SNAPSHOTS:-} == 1 ]]; then
   pasiv run "$copy" --no-create --initrd -d
   pasiv inspect "$copy" | jq -e '.running and .checkpoint == "full"' >/dev/null
   pasiv kill "$copy"
+  wait_for_stop "$copy"
   pasiv restore "$copy"
   pasiv inspect "$copy" | jq -e '.running and .checkpoint == "full"' >/dev/null
   pasiv kill "$copy"
+  wait_for_stop "$copy"
   pasiv discard "$copy"
   expect_failure pasiv restore "$copy"
   pasiv rm "$copy"

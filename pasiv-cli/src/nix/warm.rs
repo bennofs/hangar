@@ -38,7 +38,6 @@ pub(super) fn fill(c: &Catalog, options: &StoreOptions, progress: &Progress) -> 
     }
     let store = store::ensure_running(c, true, options, progress)?;
     if c.lookup(NAME)?.is_some() {
-        let start = std::time::Instant::now();
         loop {
             let current = Catalog::load(c.api)?;
             let Some(vm) = current.lookup(NAME)? else {
@@ -63,8 +62,8 @@ pub(super) fn fill(c: &Catalog, options: &StoreOptions, progress: &Progress) -> 
                 continue;
             }
             ensure!(
-                start.elapsed() < Duration::from_secs(60),
-                "Timed out waiting for {NAME}"
+                !INTERRUPTED.load(Ordering::Relaxed),
+                "Nix prewarm interrupted"
             );
             thread::sleep(Duration::from_millis(250));
         }

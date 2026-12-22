@@ -205,7 +205,14 @@ fn provision_packages(l: &TcpListener, store: Option<Value>, wrong_owner: bool) 
             .unwrap()
             .remove("1.3");
         assert_eq!(call(l, "update", "store-id", &store)["spec"], store["spec"]);
-        call(l, "kill", "new", &json!({}));
+        call(l, "kill", "new", &json!({"status":{"state":"running"}}));
+        let watch = accept(l);
+        assert_eq!(
+            request(&watch),
+            json!({"op":"get","version":1,"kind":"vm","id":"new","watch":true})
+        );
+        reply(&watch, json!({"status":{"state":"stopping"}}));
+        reply(&watch, json!({"status":{"state":"stopped"}}));
         call(l, "delete", "new", &json!({}));
         return;
     }
@@ -323,7 +330,12 @@ fn invalid_guest_origin_discards_store_before_delegation() {
             ],
             |l| {
                 start_store(l, advertised);
-                call(l, "kill", "store-id", &json!({}));
+                call(
+                    l,
+                    "kill",
+                    "store-id",
+                    &json!({"status":{"state":"stopped"}}),
+                );
                 call(l, "delete", "store-id", &json!({}));
             },
         );
@@ -401,7 +413,12 @@ fn automatic_store_delegates_only_to_the_scoped_weir_and_revokes_on_failure() {
                     "204 No Content",
                     "",
                 );
-                call(l, "kill", "store-id", &json!({}));
+                call(
+                    l,
+                    "kill",
+                    "store-id",
+                    &json!({"status":{"state":"stopped"}}),
+                );
                 call(l, "delete", "store-id", &json!({}));
                 return;
             }
@@ -412,6 +429,7 @@ fn automatic_store_delegates_only_to_the_scoped_weir_and_revokes_on_failure() {
             reply(&s, json!({"Attached":false}));
             assert_eq!(recv_frame(&s), Cbor::Text("Detach".into()));
             reply(&s, json!("Detached"));
+            exec(l, "store-id", json!([BOOT, "coordinator-ready"]), "", 1);
             exec(l, "store-id", json!([BOOT, "coordinator-ready"]), "", 0);
             bind(
                 l,

@@ -1,7 +1,6 @@
 package pasivnix
 
 import (
-	"context"
 	"crypto/sha256"
 	"fmt"
 	"os"
@@ -139,9 +138,7 @@ func (c Config) refreshFetcher() {
 	dir := must(os.MkdirTemp("", "pasiv-fetcher-"))
 	defer os.RemoveAll(dir)
 	cache := dir + "/cache"
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, "nix", "--extra-experimental-features", "flakes", "--store", dir+"/store",
+	cmd := exec.Command("nix", "--extra-experimental-features", "flakes", "--store", dir+"/store",
 		"flake", "metadata", "--refresh", "--no-write-lock-file", "--json", "nixpkgs")
 	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + dir, "XDG_CACHE_HOME=" + cache,
 		"SSL_CERT_FILE=" + os.Getenv("SSL_CERT_FILE"), "NIX_CONFIG=experimental-features = nix-command flakes\nsubstituters =\nallow-import-from-derivation = false"}

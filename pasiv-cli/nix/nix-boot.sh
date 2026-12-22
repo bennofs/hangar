@@ -183,14 +183,12 @@ start_client() {
     fi
     "$@" pasiv-nix-client daemon </dev/null >/run/pasiv-nix.log 2>&1 &
     pid=$!
-    i=0
     until [ -S "$socket" ]; do
-        if ! kill -0 "$pid" 2>/dev/null || [ "$i" -ge 1200 ]; then
+        if ! kill -0 "$pid" 2>/dev/null; then
             cat /run/pasiv-nix.log >&2
             fail "daemon did not start"
         fi
         sleep 0.05
-        i=$((i + 1))
     done
     if [ -f /etc/pasiv-nix-nixos ]; then
         mount --make-rprivate /nix/store

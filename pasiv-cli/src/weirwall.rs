@@ -153,7 +153,7 @@ impl Client {
             .http1_only()
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
-            .timeout(Duration::from_secs(15))
+            .connect_timeout(Duration::from_secs(15))
             .build()?;
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
@@ -343,13 +343,19 @@ impl Client {
         }
         let mut interrupt = signal(SignalKind::interrupt())?;
         let started = tokio::time::Instant::now();
-        let res = self.http.post(session.clone()).send().await?;
-        ensure!(
-            res.status() == Status::OK,
-            "login failed ({})",
-            res.status()
-        );
-        let login: Login = res.json().await?;
+        let begin = async {
+            let res = self.http.post(session.clone()).send().await?;
+            ensure!(
+                res.status() == Status::OK,
+                "login failed ({})",
+                res.status()
+            );
+            Ok::<Login, anyhow::Error>(res.json().await?)
+        };
+        let login = tokio::select! {
+            result = begin => result?,
+            _ = interrupt.recv() => bail!("login cancelled"),
+        };
         let deadline = started + Duration::from_secs(login.expires_in.into());
         eprintln!("Open this link to sign in:");
         println!("{}", login.login_url);

@@ -82,7 +82,7 @@ enum Op {
     Run(Run),
     /// Request graceful shutdown
     Stop { vm: String },
-    /// Power off a VM
+    /// Request immediate power-off without waiting for cleanup
     Kill { vm: String },
     /// Restart a VM
     Restart { vm: String },
@@ -507,16 +507,22 @@ impl Api {
     }
     fn attachment(stream: UnixStream) -> Result<(BufReader<UnixStream>, bool)> {
         let mut reader = BufReader::new(stream);
-        reader
-            .get_ref()
-            .set_read_timeout(Some(Duration::from_secs(15)))?;
         let tty = match recv(&mut reader)? {
             Frame::Attached(t) => t,
             Frame::Error(e) => return Err(error::remote(&String::from_utf8_lossy(&e))),
             _ => bail!("Pasiv did not confirm the attachment"),
         };
-        reader.get_ref().set_read_timeout(None)?;
         Ok((reader, tty))
+    }
+    fn wait_stopped(&self, vm: &Value) -> Result<()> {
+        let mut watch =
+            BufReader::new(self.open("get", json!({"kind":"vm","id":vm["vm"],"watch":true}))?);
+        loop {
+            let event: Value = recv(&mut watch)?;
+            if event["status"]["state"] == "stopped" || event["deleted"] == true {
+                return Ok(());
+            }
+        }
     }
     fn process(&self, vm: &Value, process: Process) -> Result<()> {
         let attached = !matches!(process, Process::Exec { .. });
@@ -562,14 +568,7 @@ impl Api {
         if exit.is_some() && attached {
             // The supervisor records the exit and shuts down asynchronously.
             // Wait so a subsequent rm or run sees the completed transition.
-            let mut watch =
-                BufReader::new(self.open("get", json!({"kind":"vm","id":vm["vm"],"watch":true}))?);
-            loop {
-                let event: Value = recv(&mut watch)?;
-                if event["status"]["state"] == "stopped" || event["deleted"] == true {
-                    break;
-                }
-            }
+            self.wait_stopped(vm)?;
         }
         std::process::exit(exit.unwrap_or(0))
     }

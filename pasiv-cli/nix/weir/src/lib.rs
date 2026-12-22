@@ -184,6 +184,19 @@ impl Pasiv<'_> {
         let mut info = self.call("get", args.clone()).await?;
         if child(&mut info, "status")?.get(&text("state")) != Some(&text("stopped")) {
             self.call("kill", fields([("vm", text(vm))])).await?;
+            // Kill acknowledges the signal before the supervisor releases the volume.
+            let mut watch = args.clone();
+            watch.insert(text("watch"), Value::Bool(true));
+            let conn = self.request("get", watch);
+            loop {
+                let mut event = reply(&conn).await?;
+                if event.get(&text("deleted")) == Some(&Value::Bool(true)) {
+                    return Ok(());
+                }
+                if child(&mut event, "status")?.get(&text("state")) == Some(&text("stopped")) {
+                    break;
+                }
+            }
         }
         self.call("delete", args).await?;
         Ok(())

@@ -1210,6 +1210,7 @@ fn import_boots_tools_and_runs_helper_as_secondary_process() {
             assert_eq!(args[0], "sh");
             assert_eq!(args[1], "-c");
             assert!(args[2].as_str().unwrap().contains("curl"));
+            assert!(!args[2].as_str().unwrap().contains("--max-time"));
             assert!(args[2].as_str().unwrap().contains("conv=sparse,fsync"));
             let data = recv_frame(&s);
             assert_eq!(data, frame_bytes("Data", b"https://example.test/disk"));
@@ -1358,6 +1359,7 @@ fn import_oci_archive_verifies_blobs_and_unpacks_defaults() {
         assert_eq!(args[0], "sh");
         assert_eq!(args[1], "-c");
         assert!(args[2].as_str().unwrap().contains("skopeo"));
+        assert!(!args[2].as_str().unwrap().contains("--command-timeout"));
         assert_eq!(args[3], "sh");
         assert_eq!(args[4], "xfs");
         assert_eq!(args[5], "");
@@ -1959,6 +1961,21 @@ fn login_pending_rotation_logout_and_lost_response() {
             .spawn()
             .unwrap()
     };
+    // A server can stall before returning a login URL or cancellation token.
+    let child = start("login");
+    let (mut stalled, _) = http(&l, "POST /session", None);
+    assert!(
+        Command::new("kill")
+            .args(["-INT", &child.id().to_string()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert_eq!(stalled.read(&mut [0]).unwrap(), 0);
+    let output = child.wait_with_output().unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("cancelled"));
+
     let begin = |ttl: u32| {
         let child = start("login");
         respond(

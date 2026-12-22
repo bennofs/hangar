@@ -54,16 +54,17 @@ fn serve(api: &Api, vm: &Value, start: bool) -> Result<Value> {
         )?;
     }
     let builder = Builder { api, vm };
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    // The guest readiness probe exits 1 until the listener is up.
     loop {
         match builder.exec(&[BOOT, "coordinator-ready"], io::empty()) {
             Ok(_) => return Ok(vm.clone()),
             Err(error)
-                if INTERRUPTED.load(Ordering::Relaxed) || std::time::Instant::now() >= deadline =>
+                if !INTERRUPTED.load(Ordering::Relaxed)
+                    && matches!(error.downcast_ref(), Some(import::HelperExit(1))) =>
             {
-                return Err(error.context("Nix coordinator is unavailable"));
+                thread::sleep(Duration::from_millis(250));
             }
-            Err(_) => thread::sleep(Duration::from_millis(250)),
+            Err(error) => return Err(error.context("Nix coordinator is unavailable")),
         }
     }
 }

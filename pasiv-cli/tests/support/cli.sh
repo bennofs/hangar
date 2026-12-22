@@ -7,7 +7,7 @@ copy=$vm-copy
 cleanup() {
   local name
   for name in "$vm" "$image" "$copy"; do
-    pasiv kill "$name" 2>/dev/null || true
+    pasiv kill "$name" 2>/dev/null && wait_for_stop "$name" || true
     pasiv rm "$name" 2>/dev/null || true
   done
   rm -rf "$tmp"
@@ -34,6 +34,15 @@ expect_failure() {
     return 1
   fi
   test -s "$tmp/failure"
+}
+
+wait_for_stop() {
+  local state
+  while state=$(pasiv inspect "$1" | jq -er .state); do
+    [[ $state == stopped ]] && return 0
+    sleep .1
+  done
+  return 1
 }
 
 # The supervisor records the exit before completing shutdown.

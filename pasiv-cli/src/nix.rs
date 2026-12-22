@@ -404,9 +404,7 @@ fn provision(
 impl Nix {
     pub fn run(self, c: &Catalog, progress: Progress) -> Result<()> {
         let api = c.api;
-        for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
-            signal_hook::flag::register(signal, &INTERRUPTED)?;
-        }
+        import::handle_interrupts()?;
         if self.prewarm {
             return warm::fill(c, &self.store, &progress);
         }

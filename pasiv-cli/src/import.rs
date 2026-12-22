@@ -44,7 +44,7 @@ hp=
 sp=
 trap 'kill ${curl_pid:-} ${hp:-} ${sp:-} 2>/dev/null || true; rm -rf "$tmp"' EXIT
 mkfifo "$tmp/in" "$tmp/h" "$tmp/s"
-printf 'url = "%s"\n' "$url" | curl --disable --globoff --proto =https --proto-redir =https --location --fail --silent --show-error --max-time 3600 --cacert /etc/ssl/certs/ca-certificates.crt --write-out "%output{$tmp/status}%{response_code}" --config - > "$tmp/in" &
+printf 'url = "%s"\n' "$url" | curl --disable --globoff --proto =https --proto-redir =https --location --fail --silent --show-error --connect-timeout 30 --speed-limit 1 --speed-time 3600 --cacert /etc/ssl/certs/ca-certificates.crt --write-out "%output{$tmp/status}%{response_code}" --config - > "$tmp/in" &
 curl_pid=$!
 sha256sum "$tmp/h" > "$tmp/hash" &
 hp=$!
@@ -91,7 +91,7 @@ else
     *) echo "expected registry reference" >&2; exit 1 ;;
   esac
 fi
-TMPDIR=/mnt/.pasiv-build skopeo --tmpdir /mnt/.pasiv-build --insecure-policy --command-timeout 10m copy --src-no-creds --src-tls-verify=true --preserve-digests "$src" oci:oci:root >&2
+TMPDIR=/mnt/.pasiv-build skopeo --tmpdir /mnt/.pasiv-build --insecure-policy copy --src-no-creds --src-tls-verify=true --preserve-digests "$src" oci:oci:root >&2
 cat oci/index.json
 "#;
 
@@ -197,6 +197,15 @@ pub(super) fn install_init(api: &Api, vm: &Value) -> Result<()> {
 
 pub(super) static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 
+pub(super) fn handle_interrupts() -> Result<()> {
+    for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+        // A second signal can still terminate a blocked request or cleanup.
+        signal_hook::flag::register_conditional_shutdown(signal, 128 + signal, &INTERRUPTED)?;
+        signal_hook::flag::register(signal, &INTERRUPTED)?;
+    }
+    Ok(())
+}
+
 fn upload(w: &UnixStream, mut input: impl Read) -> Result<()> {
     let mut buf = vec![0; 256 << 10];
     loop {
@@ -207,6 +216,17 @@ fn upload(w: &UnixStream, mut input: impl Read) -> Result<()> {
         send(w, &Frame::Data(buf[..n].to_vec()))?;
     }
 }
+
+#[derive(Debug)]
+pub(super) struct HelperExit(pub i32);
+
+impl std::fmt::Display for HelperExit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "The guest helper stopped with exit code {}", self.0)
+    }
+}
+impl std::error::Error for HelperExit {}
+
 fn receive(r: UnixStream) -> Result<Vec<u8>> {
     let mut r = BufReader::new(r);
     let mut output = vec![];
@@ -221,7 +241,7 @@ fn receive(r: UnixStream) -> Result<Vec<u8>> {
             }
             Frame::Error(bytes) => io::stderr().write_all(&bytes)?,
             Frame::Exit(code) => {
-                ensure!(code == 0, "The guest helper stopped with exit code {code}");
+                ensure!(code == 0, HelperExit(code));
                 return Ok(output);
             }
             _ => bail!("The VM sent an unexpected message during upload"),
@@ -576,7 +596,12 @@ impl Source {
 }
 
 pub(super) fn discard_vm(api: &Api, vm: &Value) {
-    let _ = api.mutate("kill", vm, json!({}));
+    // Only internal cleanup depends on the asynchronous kill having finished.
+    if let Ok(killed) = api.mutate("kill", vm, json!({}))
+        && killed["status"]["state"] != "stopped"
+    {
+        let _ = api.wait_stopped(vm);
+    }
     if let Err(cleanup) = api.mutate("delete", vm, json!({})) {
         eprintln!(
             "pasiv: Could not delete temporary VM {}: {}",
@@ -601,13 +626,8 @@ fn cached_init(c: &Catalog) -> Result<Option<Value>> {
 
     // Another import may have claimed the name and still be uploading.
     let mut current = vm.clone();
-    let deadline = std::time::Instant::now() + Duration::from_secs(60);
     while current["spec"]["frozen"] != true {
         ensure!(!INTERRUPTED.load(Ordering::Relaxed), "import interrupted");
-        ensure!(
-            std::time::Instant::now() < deadline,
-            "Timed out waiting for _internal_cli to freeze"
-        );
         thread::sleep(Duration::from_millis(250));
         let fresh = Catalog::load(c.api)?;
         let Some(next) = fresh.lookup(INIT_VM)? else {
@@ -690,9 +710,7 @@ impl Import {
             _ => None,
         };
 
-        for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
-            signal_hook::flag::register(signal, &INTERRUPTED)?;
-        }
+        handle_interrupts()?;
         let api = c.api;
         let mut vm = if raw {
             api.create(&json!({"mode":"linux","init_args":["container"],"uplink":if online {"outbound"} else {"none"}}))?
