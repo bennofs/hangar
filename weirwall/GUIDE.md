@@ -21,8 +21,14 @@ rustup target add wasm32-unknown-unknown
 cargo build -p weirwall-weir --examples --release --target wasm32-unknown-unknown
 cargo build
 cargo test --workspace
+nim c -r tests/functional.nim target/debug/weirwall
 cargo test -- --ignored
 ```
+
+The Nim tutorial starts a local server, exchanges a static credential and
+uses both HTTP and the Unix socket bridge. To include private logs and
+delegation on a KVM host, run
+`tests/functional target/debug/weirwall target/wasm32-unknown-unknown/release/examples/log.wasm`.
 
 The ignored delegation tests need KVM and the example modules. They use a
 local OIDC provider and never contact a live Pasiv daemon.

@@ -1,1 +1,1 @@
-- The executable functional test suite in `tests/cli.sh` serves as the Pasiv CLI documentation. Write the tests as a step-by-step tutorial and update them when CLI behavior changes.
+- Write functional tests in Nim. Keep the step-by-step CLI documentation in `tests/functional.nim` current with CLI behavior.

@@ -1,3 +1,4 @@
+- Write functional tests in Nim. Keep the executable tutorial in `tests/functional.nim` and separate protocol helpers from examples.
 - Always work in a separate Git worktree on a task branch. Keep the main worktree clean.
 - When you're done, commit your changes, rebase the task branch onto main, and automatically fast-forward main to the rebased branch. Remove the task worktree and branch afterward.
 - When a follow-up request revises changes already committed in the same session, amend the original commit. Use `git commit --fixup` and `git rebase -i --autosquash` when needed. If the original commit is already on main, update main to the rewritten history while preserving intervening commits.

@@ -1,2 +1,6 @@
 /target
 /result
+
+/tests/functional
+/tests/pod
+/tests/runsc

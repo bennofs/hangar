@@ -291,9 +291,11 @@ cargo build --locked
 cargo test --locked
 # Linux with unprivileged user namespaces and iproute2
 cargo test --locked linux_udp_path_mtu -- --ignored
-python3 tests/process.py target/debug/relai
+nim c -r tests/functional.nim target/debug/relai
+nim c tests/pod.nim
+sudo unshare -n tests/pod target/debug/relai
 sh tests/full-disk.sh target/debug/relai
-python3 tests/runsc.py /path/to/runsc /path/to/static/busybox target/debug/relai
+nim c -r tests/runsc.nim /path/to/runsc /path/to/static/busybox target/debug/relai
 ```
 
 The full-disk test mounts a disposable 1 MiB tmpfs in a private Linux user

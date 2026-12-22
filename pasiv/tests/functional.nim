@@ -1,3 +1,7 @@
+## Run tests/run.sh root@TEST_HOST quick on a dedicated test host.
+## Use full for image, lease exhaustion, checkpoint and fault scenarios.
+## Each example owns its resources. Follow the first two before using the
+## shorthand in support.nim (createVm, exec, destroy) in later examples.
 import std/[os, osproc, strutils]
 import support
 
@@ -84,6 +88,27 @@ example "Read host capacity and namespace usage":
   doAssert resources["global"]["memory_mib"].getBiggestInt > 0
   let usage = api("metrics")
   doAssert usage["vms"].getInt == resources["vms"].len
+
+example "Change CPU scheduling without editing the VM spec":
+  let id = createVm()
+  let initial = vm(id)
+  doAssert initial["status"]["cpu_weight"] == %100
+  # The broker publishes CPU changes on the VM watch. A spec writer can
+  # still submit the generation it read before the weight changed.
+  let watch = request("get", %*{"kind":"vm", "id":id, "watch":true})
+  defer: watch.close()
+  doAssert watch.receive() == initial
+  for weight in [0, 10000, 100]:
+    let current = api("cpu", %*{"vm":id, "weight":weight})
+    doAssert current["status"]["cpu_weight"] == %weight
+    doAssert current["generation"] == initial["generation"]
+    doAssert watch.receive() == current
+  expectError("cpu", %*{"vm":id, "weight":10001})
+  doAssert vm(id) == initial
+  updateVm(id, initial["generation"].getInt, %*{"interfaces":3})
+  deleteVm(id)
+
+# Watches, extension permissions and named records
 
 example "Watch the VM through an update":
   let machine = api("create", %*{"kind": "vm", "spec": {}})
@@ -1054,6 +1079,27 @@ example "Check metadata ownership, name conflicts and deletion":
   expectError("get_by_name", lookup)
 
 # Namespace isolation and address allocation
+
+example "Discover only populated namespaces below an owner":
+  let owner = "tutorial-" & $getCurrentProcessId()
+  let child = owner & "::build"
+  let sibling = owner & "-other::build"
+  let filter = %*{"prefix":owner}
+  inNamespace sibling:
+    let unrelated = createVm()
+    defer: deleteVm(unrelated)
+    inNamespace child:
+      let id = createVm()
+      doAssert %child in api("list_namespaces")
+      doAssert api("list_namespaces", filter) == %*[child]
+      # Global metadata keeps the namespace visible after its last VM goes.
+      let record = api("create", %*{"kind":"metadata", "allowed_extensions":["app"],
+        "spec":{"extension":"app/v1", "owner":"global", "data":"nightly"}})
+      deleteVm(id)
+      doAssert api("list_namespaces", filter) == %*[child]
+      api("delete", %*{"kind":"metadata", "id":record["metadata"], "allowed_extensions":["app"]})
+      doAssert api("list_namespaces", filter) == newJArray()
+  expectError("list_namespaces", %*{"prefix":" "})
 
 example "Isolate resources and watches while sharing selected uplinks":
   let

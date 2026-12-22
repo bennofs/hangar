@@ -6,3 +6,5 @@
 
 /nix/result
 /nix/weir/target
+
+/tests/functional

@@ -573,8 +573,8 @@ cache hits and failure without local fallback.
 
 Run `./tests/nix-roots.sh` to check that stage 2 and the reporter share
 GC roots, and `./tests/nix-links.sh` to check the boot script's VLAN and WireGuard
-setup. Both use Linux user namespaces and BusyBox. The first requires Nix,
-and the second requires iproute2, wireguard-tools, ping and Python 3.
+setup. Both launch Nim examples in Linux user namespaces and require BusyBox.
+The first requires Nix, and the second requires iproute2, wireguard-tools and ping.
 
 To test real WireGuard traffic, peer authorization and concurrent requests
 on a Linux host with user namespaces, iproute2 and wireguard-tools, run

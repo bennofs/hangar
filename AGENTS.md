@@ -6,7 +6,7 @@
 - Each subagent owns implementation, builds, and tests within its assigned subproject.
 - The root agent runs tests that require interaction between subprojects. If they reveal integration issues, revise the affected subprojects’ implementation tasks and rerun the failing tests after fixes.
 - Have each subagent rebase to resolve conflicts and merge its work into `main`.
-- Include a functional test suite in every project. Write it as a tutorial that doubles as executable reference documentation.
+- Write every functional test suite in Nim. Keep each project’s main tutorial in `tests/functional.nim`. Write it as a tutorial that doubles as executable reference documentation.
 - Group functional tests into clearly named sections. Use readable examples that progress from basic usage to edge cases.
 - Run tests only when breakage is likely. Avoid duplicate builds and verification across agents.
 - Remove stale branches and worktrees.

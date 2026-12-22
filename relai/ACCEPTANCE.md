@@ -25,7 +25,8 @@ sockets or an authenticated provider.
 - Run as a standalone Linux gateway inside a Pasiv container VM. Keep
   the uplink separate and isolate peers on point-to-point interfaces,
   even with identical client addresses and transport tuples. Exercise
-  the gateway with `sudo unshare -n python3 tests/pod.py target/debug/relai`
+  the gateway with `nim c tests/pod.nim` followed by
+  `sudo unshare -n tests/pod target/debug/relai`
   on a Linux host with iproute2, util-linux and BusyBox.
 - Support rootless gVisor on Linux as a `runsc --passt-binary` replacement
   for outbound IPv4 only. Handle the version probe and launch flags. Exchange
