@@ -193,8 +193,9 @@ pasiv-nix-coordinator add VM_ID WIREGUARD_PUBLIC_KEY
 pasiv-nix-coordinator delete VM_ID
 ```
 
-The add command prints the tunnel assignment as JSON. Detach or stop
-clients before deletion and discard their old state before reenrolling.
+The add command prints the tunnel assignment as JSON. Detach the store with
+`pasiv unpmem VM_ID SLOT` before deleting the membership, even for stopped
+clients. Discard old client state before reenrolling.
 Removal revokes the grant and peer. The periodic sweep prunes only after
 the scoped weir confirms the exact VM is absent. Lookup, transport and
 authorization failures leave membership intact.

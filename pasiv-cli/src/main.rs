@@ -138,7 +138,7 @@ enum Op {
     /// Change a VM's settings
     Update {
         vm: String,
-        /// Allow this VM to request checkpoints (requires full checkpoints)
+        /// Allow this VM to request full checkpoints
         #[arg(long, action=clap::ArgAction::Set, num_args=0..=1, require_equals=true, default_missing_value="true", required_unless_present_any=["memory_mib","pmems","interfaces"])]
         guest_checkpoint: Option<bool>,
         /// Memory in MiB (0 = host capacity). Live on Firecracker, cold boot only on Cloud Hypervisor
@@ -158,6 +158,9 @@ enum Op {
     Checkpoint {
         #[arg(required = true, value_name = "VM")]
         targets: Vec<String>,
+        /// Capture RAM and disk, or disk alone
+        #[arg(long, default_value = "full", value_parser = ["full", "disk"])]
+        kind: String,
         /// Temporarily reduce memory for full Firecracker checkpoints. Interruption can leave targets reduced.
         #[arg(long)]
         compact: bool,
@@ -165,7 +168,12 @@ enum Op {
     /// Roll a stopped VM back to its checkpoint and run it
     Restore { vm: String },
     #[command(about = "Discard the checkpoint without changing the current disk or runtime\n")]
-    Discard { vm: String },
+    Discard {
+        vm: String,
+        /// Drop RAM only to keep a disk checkpoint, or discard everything
+        #[arg(long, default_value = "all", value_parser = ["ram", "all"])]
+        kind: String,
+    },
 
     /// Freeze a stopped VM in place
     Freeze { vm: String },
@@ -330,10 +338,7 @@ struct Run {
     #[arg(help_heading = "VM settings", long)]
     uplink: Option<Uplink>,
 
-    /// Select what to save for this VM during a checkpoint
-    #[arg(help_heading = "Checkpoints", long,value_parser=["none","disk","full"])]
-    checkpoint: Option<String>,
-    /// Allow this VM to request checkpoints (off by default, requires --checkpoint full)
+    /// Allow this VM to request full checkpoints (off by default)
     #[arg(help_heading = "Checkpoints", long,num_args=0..=1,require_equals=true,default_missing_value="true")]
     guest_checkpoint: Option<bool>,
 
@@ -442,7 +447,14 @@ impl Api {
     fn create(&self, spec: &Value) -> Result<Value> {
         self.call("create", json!({"kind":"vm","spec":spec}))
     }
-    fn mutate(&self, op: &str, target: &Value, mut fields: Value) -> Result<Value> {
+    fn mutate(&self, op: &str, target: &Value, fields: Value) -> Result<Value> {
+        let result = self.submit(op, target, fields)?;
+        if op == "update" && target.get("metadata").is_none() {
+            return self.wait_applied(result);
+        }
+        Ok(result)
+    }
+    fn submit(&self, op: &str, target: &Value, mut fields: Value) -> Result<Value> {
         if op == "update" {
             fields["generation"] = target["generation"].clone();
         }
@@ -487,9 +499,46 @@ impl Api {
         };
         Ok((reader, tty))
     }
+    fn watch_vm(&self, vm: &Value) -> Result<BufReader<UnixStream>> {
+        Ok(BufReader::new(self.open(
+            "get",
+            json!({"kind":"vm","id":vm["vm"],"watch":true}),
+        )?))
+    }
+    fn wait_applied(&self, vm: Value) -> Result<Value> {
+        let generation = &vm["generation"];
+        let applied = |event: &Value| -> Result<bool> {
+            ensure!(event["deleted"] != true, "VM deleted during update");
+            ensure!(
+                event["generation"] == *generation,
+                "VM update superseded by generation {}",
+                event["generation"]
+            );
+            let status = &event["status"];
+            if let Some(errors) = status["errors"].as_object().filter(|e| !e.is_empty()) {
+                let failures = errors
+                    .iter()
+                    .map(|(key, e)| format!("{key}: {}", e.as_str().unwrap_or("unknown error")))
+                    .collect::<Vec<_>>();
+                bail!("VM update failed: {}", failures.join("; "));
+            }
+            Ok(status
+                .get("applied_generation")
+                .is_none_or(|n| n == generation))
+        };
+        if applied(&vm)? {
+            return Ok(vm);
+        }
+        let mut watch = self.watch_vm(&vm)?;
+        loop {
+            let event = recv(&mut watch)?;
+            if applied(&event)? {
+                return Ok(event);
+            }
+        }
+    }
     fn wait_stopped(&self, vm: &Value) -> Result<()> {
-        let mut watch =
-            BufReader::new(self.open("get", json!({"kind":"vm","id":vm["vm"],"watch":true}))?);
+        let mut watch = self.watch_vm(vm)?;
         loop {
             let event: Value = recv(&mut watch)?;
             if event["status"]["state"] == "stopped" || event["deleted"] == true {
@@ -695,14 +744,21 @@ fn run() -> Result<()> {
         Op::Replace { vm, from, if_hash } => c.replace(&vm, &from, &if_hash),
         Op::Stop { vm } => c.lifecycle("stop", &vm),
         Op::Rm { vm } => c.lifecycle("delete", &vm),
-        Op::Checkpoint { targets, compact } => {
+        Op::Checkpoint {
+            targets,
+            kind,
+            compact,
+        } => {
             let vms = targets
                 .iter()
                 .map(|name| c.find(name))
                 .collect::<Result<Vec<_>>>()?;
-            api.checkpoint(&vms, compact)
+            api.checkpoint(&vms, &kind, compact)
         }
-        Op::Discard { vm } => c.lifecycle("discard", &vm),
+        Op::Discard { vm, kind } => {
+            api.mutate("discard", c.find(&vm)?, json!({"kind":kind}))?;
+            Ok(())
+        }
         Op::Restore { vm } => c.lifecycle("restore", &vm),
         Op::Metrics { vm: Some(ref vm) } | Op::Serial { ref vm } => {
             let req = json!({"vm":c.find(vm)?["vm"]});
@@ -729,7 +785,8 @@ fn run() -> Result<()> {
             pmems,
             interfaces,
         } => c.edit(&vm, |spec| {
-            catalog::configure_vm(spec, guest_checkpoint, memory_mib, pmems, interfaces)
+            catalog::configure_vm(spec, guest_checkpoint, memory_mib, pmems, interfaces);
+            Ok(())
         }),
         Op::Volume {
             vm,
@@ -786,7 +843,13 @@ fn run() -> Result<()> {
             volume,
             owner,
         } => c.edit(&vm, |spec| {
-            spec["pmem_links"][slot.to_string()] = volume_ref(volume, owner);
+            let link = &mut spec["pmem_links"][slot.to_string()];
+            let desired = volume_ref(volume, owner);
+            ensure!(
+                link.is_null() || *link == desired,
+                "Detach slot {slot} with pasiv unpmem before replacing it"
+            );
+            *link = desired;
             Ok(())
         }),
         Op::Unpmem { vm, slot } => c.edit(&vm, |spec| {

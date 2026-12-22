@@ -214,7 +214,11 @@ fn provision_packages(l: &TcpListener, store: Option<Value>, wrong_owner: bool) 
     assert!(exec(l, "new", enroll, "store-id\n", 0).is_empty());
     vm["spec"]["pmem_links"] = json!({"0":{"vm":"store-id","volume":"store"}});
     vm["generation"] = json!(vm["generation"].as_u64().unwrap() + 1);
-    assert_eq!(call(l, "update", "new", &vm)["spec"], vm["spec"]);
+    let attach = accept(l);
+    let req = request(&attach);
+    assert_eq!(req["op"], "update");
+    assert_eq!(req["spec"], vm["spec"]);
+    reconcile(l, &attach, &vm);
     exec(l, "new", json!(["uname", "-m"]), "x86_64\n", 0);
     let init = exec(l, "new", json!([BOOT, "install-init"]), "", 0);
     assert!(init.starts_with(b"\x7fELF"));

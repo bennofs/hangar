@@ -19,7 +19,7 @@ pub(super) fn configure_vm(
     memory_mib: Option<u64>,
     pmems: Option<u8>,
     interfaces: Option<u8>,
-) -> Result<()> {
+) {
     if let Some(count) = interfaces {
         spec["interfaces"] = json!(count);
     }
@@ -32,11 +32,6 @@ pub(super) fn configure_vm(
     if let Some(enabled) = enabled {
         spec["guest_checkpoint"] = json!(enabled);
     }
-    ensure!(
-        spec["guest_checkpoint"] != true || spec["checkpoint"] == "full",
-        "--guest-checkpoint requires --checkpoint full"
-    );
-    Ok(())
 }
 
 // Preserve the CLI's workload names while the server sees only a Linux boot.
@@ -373,7 +368,6 @@ impl<'a> Catalog<'a> {
                         && !r.windows
                         && r.backend.is_none()
                         && r.nested.is_none()
-                        && r.checkpoint.is_none()
                         && r.guest_checkpoint.is_none()
                         && r.memory_mib.is_none()
                         && r.pmems.is_none()
@@ -422,7 +416,7 @@ impl<'a> Catalog<'a> {
         let mut cfg = source.map_or_else(
             || {
                 json!({
-                    "mode":"linux","init_args":["container"],"backend":"firecracker","nested":false,"checkpoint":"full","tty":false,
+                    "mode":"linux","init_args":["container"],"backend":"firecracker","nested":false,"tty":false,
                     "volumes":{"root":{}},"disk":{"volume":"root"},"pmems":0,"pmem_links":{},
                     "interfaces":2,"uplink":"none","links":{},"frozen":false,"guest_checkpoint":false,"exportable":true
                 })
@@ -451,7 +445,7 @@ impl<'a> Catalog<'a> {
                 cfg["mode"] = json!(mode);
                 cfg.as_object_mut().unwrap().remove("init_args");
             }
-        } else if cfg["mode"] == "linux" && cfg["init_args"][0].is_null() {
+        } else if cfg["mode"] == "linux" && cfg["init_args"].is_null() {
             cfg["init_args"] = json!(["container"]);
         }
         let firmware = matches!(cfg["mode"].as_str(), Some("uefi" | "windows"));
@@ -466,16 +460,13 @@ impl<'a> Catalog<'a> {
         if let Some(exportable) = r.exportable {
             cfg["exportable"] = json!(exportable);
         }
-        if let Some(policy) = &r.checkpoint {
-            cfg["checkpoint"] = json!(policy);
-        }
         configure_vm(
             &mut cfg,
             r.guest_checkpoint,
             r.memory_mib,
             r.pmems,
             r.interfaces,
-        )?;
+        );
         if let Some(backend) = r.backend {
             cfg["backend"] = json!(backend);
         } else if firmware {

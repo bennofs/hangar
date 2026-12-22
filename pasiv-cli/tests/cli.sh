@@ -67,7 +67,7 @@ pasiv resume "$vm"
 test "$(pasiv exec "$vm" printf ready)" = ready
 
 # Guests cannot request checkpoints by default. Grant this permission only
-# to trusted VMs with full checkpoints.
+# to trusted VMs. Guest requests always capture full state.
 pasiv inspect "$vm" | jq -e '.spec.guest_checkpoint == false' >/dev/null
 boot=$(pasiv exec --tty=false "$vm" cat /proc/sys/kernel/random/boot_id)
 # Outbound permits Internet access and connections to shared VMs. Only
@@ -86,7 +86,10 @@ pasiv inspect "$vm" | jq -e '.spec.uplink == "none"' >/dev/null
 # which can differ when the guest cannot release all requested pages.
 pasiv inspect "$vm" | jq -e '.spec.memory_mib == 512 and .status.memory_mib >= 512' >/dev/null
 pasiv update "$vm" --memory-mib 0 --guest-checkpoint
-pasiv inspect "$vm" | jq -e '.spec.memory_mib == 0' >/dev/null
+# The CLI waits for Pasiv to submit the memory target. If a subsystem
+# fails, inspect .status.errors and the requested settings in .spec.
+pasiv inspect "$vm" | jq -e '.spec.memory_mib == 0 and
+  .status.applied_generation == .generation and .status.errors == {}' >/dev/null
 pasiv inspect "$vm" | jq -e '.spec.guest_checkpoint == true' >/dev/null
 pasiv update "$vm" --guest-checkpoint=false
 pasiv inspect "$vm" | jq -e '.spec.guest_checkpoint == false' >/dev/null
@@ -195,10 +198,9 @@ rebooted=$(pasiv exec --tty=false "$vm" cat /proc/sys/kernel/random/boot_id)
 test -n "$rebooted"
 test "$rebooted" != "$boot"
 
-# Only VMs with full checkpoints can request their own checkpoint.
-expect_failure pasiv run "$copy" --initrd --blank -d --checkpoint disk --guest-checkpoint
+# Grant guest capture permission independently of host checkpoint choices.
 # Exports normally include VM files. Restrict this VM and its copies to settings.json.
-peer=$(pasiv run "$copy" --initrd --blank -d --checkpoint full --guest-checkpoint --exportable false)
+peer=$(pasiv run "$copy" --initrd --blank -d --guest-checkpoint --exportable false)
 pasiv inspect "$copy" | jq -e '.spec.guest_checkpoint and (.spec.exportable == false)' >/dev/null
 
 # Each end declares its local interface, the peer's global VM ID and the
@@ -251,6 +253,10 @@ example '7. Copy a checkpoint and resume a waiting shell'
 if [[ ${PASIV_SNAPSHOTS:-} == 1 ]]; then
   pasiv run "$vm" --initrd --blank -d -- sh -c 'read line; printf second; exit 23'
   # Checkpoint syncs each managed guest, skipping firmware boots.
+  # Choose disk alone for a cold restore. The default also saves RAM.
+  pasiv checkpoint "$vm" --kind disk
+  pasiv inspect "$vm" | jq -e '.checkpoint == "disk"' >/dev/null
+  expect_failure pasiv checkpoint "$vm" --kind disk --compact
   pasiv checkpoint "$vm"
   # Optionally shrink full Firecracker guests for the duration of capture.
   # The CLI restores memory after capture, before waiting for publication.
@@ -295,6 +301,10 @@ if [[ ${PASIV_SNAPSHOTS:-} == 1 ]]; then
   pasiv inspect "$copy" | jq -e '.running and .checkpoint == "full"' >/dev/null
   pasiv kill "$copy"
   wait_for_stop "$copy"
+  # Dropping RAM twice still leaves a disk checkpoint. The default drops both.
+  pasiv discard "$copy" --kind ram
+  pasiv discard "$copy" --kind ram
+  pasiv inspect "$copy" | jq -e '.checkpoint == "disk"' >/dev/null
   pasiv discard "$copy"
   expect_failure pasiv restore "$copy"
   pasiv rm "$copy"
@@ -359,9 +369,12 @@ owner=$(cat "$tmp/second")
 consumer=$(cat "$tmp/first")
 expect_failure pasiv remove-volume "$vm" root
 pasiv volume "$copy" work 67108864
+# Pasiv assigns an immutable ID. Resize and share by name.
+work_id=$(pasiv inspect "$copy" | jq -er .spec.volumes.work.id)
 pasiv volume "$vm" scratch
 pasiv share "$copy" work "$consumer" ro
 pasiv volume "$copy" work 134217728
+test "$(pasiv inspect "$copy" | jq -er .spec.volumes.work.id)" = "$work_id"
 pasiv inspect "$copy" | jq -e --arg peer "$consumer" \
   '.spec.volumes.work | .size_bytes == 134217728 and .share[$peer] == "ro"' >/dev/null
 pasiv stop "$vm"
@@ -382,6 +395,10 @@ pasiv pmem "$vm" 0 scratch
 pasiv pmem "$vm" 1 work --owner "$owner"
 pasiv inspect "$vm" | jq -e --arg owner "$owner" \
   '.spec.pmem_links["0"].volume == "scratch" and .spec.pmem_links["1"].vm == $owner' >/dev/null
+# Clear a slot before replacing its volume. A stopped VM still requests
+# its configured volumes, so its grants cannot change yet.
+expect_failure pasiv pmem "$vm" 1 root
+expect_failure pasiv share "$copy" work "$consumer" ro
 pasiv unpmem "$vm" 1
 pasiv unpmem "$vm" 0
 pasiv update "$vm" --pmems 0
@@ -398,6 +415,8 @@ test -f "$tmp/volumes/disk"
 test -f "$tmp/volumes/volumes/scratch"
 test ! -e "$tmp/volumes/volumes/work"
 pasiv run "$vm" --initrd -d
+pasiv inspect "$vm" | jq -e --arg owner "$owner" \
+  '.status.disk | .reference.vm == $owner and .size_bytes == 134217728 and .access == "rw"' >/dev/null
 pasiv volume "$copy" work 268435456
 # Shrinking a block-only volume truncates it. This blank disk is unmounted.
 # With real data, shrink the guest filesystem and partitions first.
@@ -419,16 +438,20 @@ pasiv disk "$vm" root
 pasiv update "$vm" --pmems 1
 pasiv pmem "$vm" 0 work --owner "$owner"
 pasiv run "$vm" --initrd -d
+pasiv inspect "$vm" | jq -e '.status.pmem_links["0"].reference.volume == "work"' >/dev/null
+expect_failure pasiv share "$copy" work "$consumer" none
 expect_failure pasiv volume "$copy" work 67108864
 pasiv pause "$vm"
 expect_failure pasiv volume "$copy" work 67108864
 pasiv resume "$vm"
 pasiv stop "$vm"
 
-# Stopped consumers do not pin the volume. Clear the dangling assignment
-# before the next boot. Removing a volume permanently deletes its data.
-pasiv remove-volume "$copy" work
+# Clear the desired assignment before revoking the grant. Removing the
+# volume permanently deletes its data.
+expect_failure pasiv share "$copy" work "$consumer" none
 pasiv unpmem "$vm" 0
+pasiv share "$copy" work "$consumer" none
+pasiv remove-volume "$copy" work
 pasiv remove-volume "$vm" scratch
 
 # Set PASIV_TEST_NIX=1 to run these examples. The packaged CLI uploads pinned

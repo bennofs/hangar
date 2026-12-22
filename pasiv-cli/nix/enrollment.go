@@ -160,7 +160,7 @@ func (s *Store) deleteMember(vm string, prune bool) {
 		if prune && s.clientVM("state", vm).State != "deleted" {
 			return
 		}
-		// Pasiv refuses revocation while a live consumer still maps the volume.
+		// Pasiv refuses revocation while a consumer requests or maps the volume.
 		s.clientVM("revoke", vm)
 		run(nil, "wg", "set", s.WireGuard, "peer", p.Key, "remove")
 		if s.Round > 0 {

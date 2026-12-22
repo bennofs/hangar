@@ -7,10 +7,7 @@ fn managed(vm: &Value) -> bool {
 
 fn eligible(vm: &Value) -> bool {
     let spec = &vm["spec"];
-    spec["backend"] == "firecracker"
-        && spec["checkpoint"] == "full"
-        && spec["balloon_mib"] == 0
-        && vm["status"]["balloon_mib"] == 0
+    spec["backend"] == "firecracker" && spec["balloon_mib"] == 0 && vm["status"]["balloon_mib"] == 0
 }
 
 fn target_mib(metrics: &Value, configured: u64) -> Option<u64> {
@@ -40,18 +37,23 @@ impl Api {
     fn set_memory(&self, vm: &Value, mib: u64) -> Result<Value> {
         let mut spec = vm["spec"].clone();
         spec["memory_mib"] = json!(mib);
-        self.mutate("update", vm, json!({"spec":spec}))
+        self.submit("update", vm, json!({"spec":spec}))
     }
 
     fn restore_memory(&self, changed: &Value, original: u64) -> Result<()> {
-        if self.set_memory(changed, original).is_err() {
-            // Another writer may have changed an unrelated field, or the reply
-            // may have been lost. Only replace our own temporary target.
-            let latest = self.call("get", json!({"kind":"vm","id":changed["vm"]}))?;
-            if latest["spec"]["memory_mib"] == changed["spec"]["memory_mib"] {
-                self.set_memory(&latest, original)?;
+        let restored = match self.set_memory(changed, original) {
+            Ok(vm) => vm,
+            Err(_) => {
+                // Another writer may have changed an unrelated field, or the reply
+                // may have been lost. Only replace our own temporary target.
+                let latest = self.call("get", json!({"kind":"vm","id":changed["vm"]}))?;
+                if latest["spec"]["memory_mib"] != changed["spec"]["memory_mib"] {
+                    return Ok(());
+                }
+                self.set_memory(&latest, original)?
             }
-        }
+        };
+        self.wait_applied(restored)?;
         Ok(())
     }
 
@@ -64,7 +66,11 @@ impl Api {
             return Ok(());
         };
         match self.set_memory(vm, target) {
-            Ok(changed) => changes.push((changed, original)),
+            Ok(changed) => {
+                // Even a failed reconciliation leaves the reduced target in the spec.
+                changes.push((changed.clone(), original));
+                self.wait_applied(changed)?;
+            }
             Err(e) if error::temporary(&e) => {
                 // A lost response can hide a committed update. Recover only
                 // the expected next generation with the exact requested spec.
@@ -92,7 +98,8 @@ impl Api {
         Ok(())
     }
 
-    pub fn checkpoint(&self, vms: &[&Value], compact: bool) -> Result<()> {
+    pub fn checkpoint(&self, vms: &[&Value], kind: &str, compact: bool) -> Result<()> {
+        ensure!(!compact || kind == "full", "--compact requires --kind full");
         let mut ids = std::collections::HashSet::new();
         for vm in vms {
             let id = vm["vm"].as_str().context("Missing VM ID")?;
@@ -130,7 +137,7 @@ impl Api {
             }
             // Open every stream before waiting for any capture.
             for vm in vms {
-                let stream = self.open("checkpoint", json!({"vm":vm["vm"]}))?;
+                let stream = self.open("checkpoint", json!({"vm":vm["vm"],"kind":kind}))?;
                 streams.push((&vm["vm"], BufReader::new(stream)));
             }
             Ok(())

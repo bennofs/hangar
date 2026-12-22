@@ -43,6 +43,7 @@ fn boot_a_blank_vm_in_the_tools_initrd() {
             assert_eq!(request_vm["spec"]["interfaces"], 3);
             assert_eq!(request_vm["spec"]["disk"], json!({"volume":"root"}));
             assert_eq!(request_vm["spec"]["volumes"], json!({"root":{}}));
+            assert!(request_vm["spec"].get("checkpoint").is_none());
             assert_eq!(request_vm["spec"]["guest_checkpoint"], false);
             assert_eq!(request_vm["spec"]["exportable"], true);
             assert_eq!(request_vm["spec"]["uplink"], "none");
@@ -92,8 +93,7 @@ fn toggle_guest_checkpoints_on_a_running_vm() {
         let output = run(&["update", "v", flag], |listener| {
             let catalog = accept(listener);
             assert_eq!(request(&catalog)["kind"], "namespace");
-            let mut spec =
-                json!({"checkpoint":"full","guest_checkpoint":!enabled,"uplink":"outbound"});
+            let mut spec = json!({"guest_checkpoint":!enabled,"uplink":"outbound"});
             reply(
                 &catalog,
                 json!({
@@ -155,7 +155,7 @@ fn memory_update_preserves_other_settings() {
         let output = run(&args, |listener| {
             let catalog = accept(listener);
             request(&catalog);
-            let mut spec = json!({"checkpoint":"full","guest_checkpoint":true,"memory_mib":768,"extensions":{"other/settings":[1,null,{"a":false}]}});
+            let mut spec = json!({"guest_checkpoint":true,"memory_mib":768,"extensions":{"other/settings":[1,null,{"a":false}]}});
             reply(
                 &catalog,
                 json!({"metadata":[],"vms":[{"vm":"v","generation":7,"spec":spec}]}),
@@ -174,24 +174,71 @@ fn memory_update_preserves_other_settings() {
 }
 
 #[test]
-fn guest_checkpoints_require_full_checkpoints() {
-    for policy in ["none", "disk"] {
-        let output = run(
-            &[
-                "run",
-                "tools",
-                "--blank",
-                "--initrd",
-                "-d",
-                "--checkpoint",
-                policy,
-                "--guest-checkpoint",
-            ],
-            state,
-        );
-        assert!(!output.status.success());
-        assert!(String::from_utf8_lossy(&output.stderr).contains("requires --checkpoint full"));
+fn updates_follow_the_accepted_generation() {
+    for (event, error) in [
+        (
+            json!({"generation":4,"status":{"applied_generation":4,"memory_mib":1024}}),
+            "",
+        ),
+        (
+            json!({"generation":5,"status":{"applied_generation":4}}),
+            "superseded",
+        ),
+        (json!({"deleted":true}), "deleted"),
+        (
+            json!({"generation":4,"status":{"applied_generation":3,"errors":{"memory":"busy"}}}),
+            "memory: busy",
+        ),
+    ] {
+        let output = run(&["update", "builder", "--memory-mib", "512"], |l| {
+            state(l);
+            let update = accept(l);
+            assert_eq!(request(&update)["spec"]["init_args"], json!(["container"]));
+            let pending =
+                json!({"vm":"src","generation":4,"status":{"applied_generation":3,"errors":{}}});
+            reply(&update, pending.clone());
+            let watch = accept(l);
+            assert_eq!(
+                request(&watch),
+                json!({"version":1,"op":"get","kind":"vm","id":"src","watch":true})
+            );
+            reply(&watch, pending);
+            reply(&watch, event);
+        });
+        assert_eq!(output.status.success(), error.is_empty(), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stderr).contains(error));
     }
+}
+
+#[test]
+fn checkpoint_and_discard_choose_their_own_kind() {
+    for (args, kind) in [
+        (vec!["checkpoint", "builder", "--kind", "disk"], "disk"),
+        (vec!["discard", "builder", "--kind", "ram"], "ram"),
+        (vec!["discard", "builder"], "all"),
+    ] {
+        let output = run(&args, |l| {
+            state(l);
+            let socket = accept(l);
+            assert_eq!(
+                request(&socket),
+                json!({"version":1,"op":args[0],"vm":"src","kind":kind})
+            );
+            if args[0] == "checkpoint" {
+                reply(&socket, json!({"type":"captured"}));
+                reply(&socket, json!({"type":"done","vm":{"vm":"src"}}));
+            } else {
+                reply(&socket, json!({}));
+            }
+        });
+        assert!(output.status.success(), "{output:?}");
+    }
+    let output = run(
+        &["checkpoint", "builder", "--kind", "disk", "--compact"],
+        state,
+    );
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--compact requires --kind full"));
 }
 
 #[test]
@@ -405,9 +452,7 @@ fn active_exec_keeps_its_weirwall_stream_alive() {
 
 #[test]
 fn lifecycle_commands_omit_generation() {
-    for op in [
-        "stop", "kill", "restart", "pause", "resume", "discard", "restore",
-    ] {
+    for op in ["stop", "kill", "restart", "pause", "resume", "restore"] {
         let output = run(&[op, "builder"], |listener| {
             state(listener);
             let socket = accept(listener);
@@ -451,7 +496,11 @@ fn checkpoint_coordinates_running_and_paused_vms() {
             );
             let operation = |op: &str, id: &str| {
                 let s = accept(l);
-                assert_eq!(request(&s), json!({"version":1,"op":op,"vm":id}));
+                let mut expected = json!({"version":1,"op":op,"vm":id});
+                if op == "checkpoint" {
+                    expected["kind"] = json!("full");
+                }
+                assert_eq!(request(&s), expected);
                 s
             };
             reply(&operation("sync", "tools"), json!({}));
@@ -507,6 +556,7 @@ fn compact_restores_after_success_failure_and_concurrent_edits() {
         "uplink",
         "memory",
         "second-vm",
+        "reconcile",
         "group",
     ] {
         let args = if matches!(case, "second-vm" | "group") {
@@ -516,7 +566,7 @@ fn compact_restores_after_success_failure_and_concurrent_edits() {
         };
         let output = run(&args, |listener| {
             let mut vm = json!({"vm":"v","generation":7,
-                "spec":{"backend":"firecracker","memory_mib":0,"balloon_mib":0,"checkpoint":"full","uplink":"none"},
+                "spec":{"backend":"firecracker","memory_mib":0,"balloon_mib":0,"uplink":"none"},
                 "status":{"state":"running","boot":"container","balloon_mib":0}});
             let mut side = vm.clone();
             side["vm"] = json!("side");
@@ -544,6 +594,17 @@ fn compact_restores_after_success_failure_and_concurrent_edits() {
                 json!({"version":1,"op":"update","kind":"vm","id":"v","generation":7,"spec":vm["spec"]})
             );
             vm["generation"] = json!(8);
+            if case == "reconcile" {
+                vm["status"]["errors"] = json!({"memory":"failed to shrink"});
+                vm["status"]["applied_generation"] = json!(7);
+                reply(&s, vm);
+                let restore = accept(listener);
+                let update = request(&restore);
+                assert_eq!(update["generation"], 8);
+                assert_eq!(update["spec"]["memory_mib"], 0);
+                reply(&restore, json!({}));
+                return;
+            }
             reply(&s, vm.clone());
 
             let group_op = |op: &str| {
@@ -561,7 +622,7 @@ fn compact_restores_after_success_failure_and_concurrent_edits() {
                 let s = accept(listener);
                 assert_eq!(
                     request(&s),
-                    json!({"version":1,"op":"checkpoint","vm":"side"})
+                    json!({"version":1,"op":"checkpoint","kind":"full","vm":"side"})
                 );
                 reply(&s, json!({"type":"captured"}));
                 s
@@ -576,7 +637,7 @@ fn compact_restores_after_success_failure_and_concurrent_edits() {
             } else {
                 assert_eq!(
                     request(&capture),
-                    json!({"version":1,"op":"checkpoint","vm":"v"})
+                    json!({"version":1,"op":"checkpoint","kind":"full","vm":"v"})
                 );
                 if case == "failure" {
                     reply(&capture, json!({"error":"checkpoint failed"}));
@@ -629,7 +690,7 @@ fn compact_restores_after_success_failure_and_concurrent_edits() {
         });
         assert_eq!(
             output.status.success(),
-            !matches!(case, "failure" | "second-vm"),
+            !matches!(case, "failure" | "second-vm" | "reconcile"),
             "{case}: {:?}",
             output.stderr
         );
@@ -959,33 +1020,32 @@ fn invalid_vlan_endpoints_fail_during_argument_parsing() {
 
 #[test]
 fn volume_edits_preserve_unrelated_settings() {
-    let mut spec =
-        json!({"volumes":{"root":{}},"pmems":0,"pmem_links":{},"extensions":{"other/setting":42}});
+    let mut spec = json!({"volumes":{"root":{"id":"root-id"}},"pmems":0,"pmem_links":{},"extensions":{"other/setting":42}});
     for (args, key, expected) in [
         (
             vec!["volume", "v", "data"],
             "volumes",
-            json!({"root":{},"data":{"share":{}}}),
+            json!({"root":{"id":"root-id"},"data":{"share":{}}}),
         ),
         (
             vec!["share", "v", "data", "peer", "ro"],
             "volumes",
-            json!({"root":{},"data":{"share":{"peer":"ro"}}}),
+            json!({"root":{"id":"root-id"},"data":{"id":"data-id","share":{"peer":"ro"}}}),
         ),
         (
             vec!["volume", "v", "data", "8589934592"],
             "volumes",
-            json!({"root":{},"data":{"size_bytes":8589934592u64,"share":{"peer":"ro"}}}),
+            json!({"root":{"id":"root-id"},"data":{"id":"data-id","size_bytes":8589934592u64,"share":{"peer":"ro"}}}),
         ),
         (
             vec!["volume", "v", "data"],
             "volumes",
-            json!({"root":{},"data":{"share":{"peer":"ro"}}}),
+            json!({"root":{"id":"root-id"},"data":{"id":"data-id","share":{"peer":"ro"}}}),
         ),
         (
             vec!["share", "v", "data", "peer", "none"],
             "volumes",
-            json!({"root":{},"data":{"share":{}}}),
+            json!({"root":{"id":"root-id"},"data":{"id":"data-id","share":{}}}),
         ),
         (vec!["update", "v", "--pmems", "2"], "pmems", json!(2)),
         (
@@ -1017,7 +1077,7 @@ fn volume_edits_preserve_unrelated_settings() {
         (
             vec!["remove-volume", "v", "data"],
             "volumes",
-            json!({"root":{}}),
+            json!({"root":{"id":"root-id"}}),
         ),
     ] {
         let out = run(&args, |l| {
@@ -1033,7 +1093,13 @@ fn volume_edits_preserve_unrelated_settings() {
                 request(&update),
                 json!({"version":1,"op":"update","kind":"vm","id":"v","generation":7,"spec":spec})
             );
-            reply(&update, json!({}));
+            if spec["volumes"]["data"].is_object() {
+                spec["volumes"]["data"]["id"] = json!("data-id");
+            }
+            reply(
+                &update,
+                json!({"vm":"v","spec":spec,"generation":8,"status":{"applied_generation":8}}),
+            );
         });
         assert!(out.status.success(), "{out:?}");
     }
@@ -1214,7 +1280,7 @@ fn import_boots_tools_and_runs_helper_as_secondary_process() {
             );
             vm["generation"] = json!(2);
             vm["spec"]["uplink"] = json!("none");
-            reply(&s, vm.clone());
+            reconcile(l, &s, &vm);
             let s = accept(l);
             let freeze = request(&s);
             assert_eq!(freeze["generation"], 2);

@@ -151,12 +151,32 @@ pub(crate) enum SupervisorOp {
     },
     Checkpoint {
         vm: String,
+        #[serde(default)]
+        kind: CheckpointKind,
     },
     Discard {
         vm: String,
+        #[serde(default)]
+        kind: DiscardKind,
     },
 }
 
 fn destination<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
     String::deserialize(d).map(Some)
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum CheckpointKind {
+    #[default]
+    Full,
+    Disk,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum DiscardKind {
+    #[default]
+    All,
+    Ram,
 }

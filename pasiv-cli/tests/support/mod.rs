@@ -76,6 +76,20 @@ pub(super) fn reply(socket: &TcpStream, data: Value) {
     serde_cbor::to_writer(socket, &data).unwrap();
 }
 
+// A dependent command may proceed once the watch confirms this update.
+pub(super) fn reconcile(listener: &TcpListener, socket: &TcpStream, vm: &Value) {
+    let mut event = vm.clone();
+    event["status"]["applied_generation"] = json!(vm["generation"].as_u64().unwrap() - 1);
+    reply(socket, event.clone());
+    let watch = accept(listener);
+    assert_eq!(
+        request(&watch),
+        json!({"version":1,"op":"get","kind":"vm","id":vm["vm"],"watch":true})
+    );
+    event["status"]["applied_generation"] = vm["generation"].clone();
+    reply(&watch, event);
+}
+
 // The default namespace has a frozen base and a stopped builder.
 pub(super) fn state(listener: &TcpListener) {
     let s = accept(listener);

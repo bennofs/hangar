@@ -74,6 +74,24 @@ async fn reply(conn: &Connection<'_>) -> Result<Fields> {
     Ok(response)
 }
 
+fn applied(vm: &mut Fields, generation: i128) -> Result<bool> {
+    if vm.get(&text("deleted")) == Some(&Value::Bool(true)) {
+        return Err(Denial::new(409, "VM deleted during update"));
+    }
+    if vm.get(&text("generation")) != Some(&Value::Integer(generation)) {
+        return Err(Denial::new(409, "VM update superseded"));
+    }
+    let status = child(vm, "status")?;
+    if let Some(Value::Map(errors)) = status.get(&text("errors"))
+        && let Some((Value::Text(key), Value::Text(message))) = errors.first_key_value()
+    {
+        return Err(Denial::new(502, format!("{key}: {message}")));
+    }
+    Ok(status
+        .get(&text("applied_generation"))
+        .is_none_or(|n| *n == Value::Integer(generation)))
+}
+
 struct Pasiv<'a> {
     ctx: &'a Context,
     cfg: Config,
@@ -94,6 +112,15 @@ impl Pasiv<'_> {
     }
 
     async fn edit(&self, id: &str, change: impl Fn(&mut Fields) -> Result<()>) -> Result<()> {
+        self.wait_applied(id, self.submit_edit(id, change).await?)
+            .await
+    }
+
+    async fn submit_edit(
+        &self,
+        id: &str,
+        change: impl Fn(&mut Fields) -> Result<()>,
+    ) -> Result<Fields> {
         // Several builders can change the owner's grants concurrently. Reapply
         // just our change to a fresh spec on a generation conflict.
         for _ in 0..16 {
@@ -105,10 +132,36 @@ impl Pasiv<'_> {
             }
             match self.call("update", args).await {
                 Err(e) if e.message.starts_with("expected generation ") => continue,
-                result => return result.map(|_| ()),
+                result => return result,
             }
         }
         Err(Denial::new(409, "concurrent Pasiv volume updates"))
+    }
+
+    async fn wait_applied(&self, id: &str, mut vm: Fields) -> Result<()> {
+        if !vm.contains_key(&text("status")) {
+            return Ok(());
+        }
+        let Some(Value::Integer(generation)) = vm.get(&text("generation")).cloned() else {
+            return Err(malformed());
+        };
+        if applied(&mut vm, generation)? {
+            return Ok(());
+        }
+        let watch = self.request(
+            "get",
+            fields([
+                ("kind", text("vm")),
+                ("id", text(id)),
+                ("watch", Value::Bool(true)),
+            ]),
+        );
+        loop {
+            let mut event = reply(&watch).await?;
+            if applied(&mut event, generation)? {
+                return Ok(());
+            }
+        }
     }
 
     // Keep the namespace and the sole editable grant in trusted configuration.
@@ -303,28 +356,35 @@ impl Pasiv<'_> {
             return Err(malformed());
         };
         let volume = format!("result-{vm}");
-        let update = |action| {
-            self.edit(&self.cfg.owner, {
-                let vm = &vm;
-                let volume = &volume;
-                move |spec| grants(spec, vm, volume, self.cfg.result_bytes, action)
-            })
+        let owner = &self.cfg.owner;
+        let change = |action| {
+            let vm = &vm;
+            let volume = &volume;
+            move |spec: &mut Fields| grants(spec, vm, volume, self.cfg.result_bytes, action)
         };
-        if let Err(e) = update(Action::Grant).await {
-            self.destroy(&vm).await?;
-            return Err(e);
+        let grant = match self.submit_edit(owner, change(Action::Grant)).await {
+            Ok(grant) => grant,
+            Err(e) => {
+                self.destroy(&vm).await?;
+                return Err(e);
+            }
+        };
+        // Once accepted, even a failed reconciliation needs grant cleanup.
+        let result = async {
+            self.wait_applied(owner, grant).await?;
+            self.execute(&vm, &volume, job).await
         }
-        let result = self.execute(&vm, &volume, job).await;
+        .await;
         // Never clone a volume with a live writer. Revoke before disclosing
         // length and wait for an explicit reservation by the coordinator.
         self.destroy(&vm).await?;
         let published = async {
             let n = result?;
-            update(Action::Revoke).await?;
+            self.edit(owner, change(Action::Revoke)).await?;
             self.publish(&volume, n).await
         }
         .await;
-        update(Action::Remove).await?;
+        self.edit(owner, change(Action::Remove)).await?;
         published?;
         self.ctx
             .respond(to_vec(&fields([("done", Value::Bool(true))])).unwrap());
@@ -438,6 +498,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn updates_wait_for_their_own_generation() {
+        let mut vm = fields([
+            ("generation", Value::Integer(3)),
+            (
+                "status",
+                Value::Map(fields([("applied_generation", Value::Integer(2))])),
+            ),
+        ]);
+        assert!(!applied(&mut vm, 3).unwrap());
+        assert!(applied(&mut vm, 2).is_err());
+        let status = child(&mut vm, "status").unwrap();
+        status.insert(text("applied_generation"), Value::Integer(3));
+        assert!(applied(&mut vm, 3).unwrap());
+        child(&mut vm, "status")
+            .unwrap()
+            .insert(text("errors"), Value::Map(fields([("pmem", text("busy"))])));
+        assert_eq!(applied(&mut vm, 3).unwrap_err().message, "pmem: busy");
+        assert!(applied(&mut fields([("deleted", Value::Bool(true))]), 3).is_err());
+    }
+
+    #[test]
     fn client_lookup_fails_closed() {
         for error in ["unknown VM: backend", "permission denied", "timeout"] {
             assert!(client_state(&mut fields([("error", text(error))]), "vm").is_err());
@@ -464,7 +545,7 @@ mod tests {
     #[test]
     fn only_release_the_current_builders_grants() {
         let clients = fields([("client", text("ro"))]);
-        let store = fields([("share", Value::Map(clients))]);
+        let store = fields([("id", text("store-id")), ("share", Value::Map(clients))]);
         let volumes = fields([("store", Value::Map(store))]);
         let mut spec = fields([("volumes", Value::Map(volumes))]);
         let original = spec.clone();
