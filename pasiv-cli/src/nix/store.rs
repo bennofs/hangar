@@ -98,27 +98,18 @@ umount /mnt
 "#;
 
 fn template(c: &Catalog, options: &StoreOptions, progress: &Progress) -> Result<Value> {
-    let previous = c.lookup(TEMPLATE)?;
-    if let Some(vm) = previous {
+    if let Some(vm) = c.lookup(TEMPLATE)? {
         ensure!(
             c.record(vm)["nix"] == "builder"
+                && c.record(vm)["bootstrap"] == 2
+                && vm["spec"]["frozen"] == true
                 && vm["status"]["state"] == "stopped"
                 && vm["spec"]["uplink"] == "outbound"
                 && vm["spec"]["disk"]["vm"].is_null()
                 && vm["spec"]["disk"]["volume"] == "root",
             "Cannot use {TEMPLATE} as the Nix builder template"
         );
-        if c.record(vm)["bootstrap"] == 2 {
-            ensure!(vm["spec"]["frozen"] == true, "{TEMPLATE} must be frozen");
-            return Ok(vm.clone());
-        }
-        // A failed legacy initialization may have published a blank builder
-        // or a seed without a boot script.
-        // Rebind its name only after the new template is ready. Never format it.
-        ensure!(
-            c.record(vm)["bootstrap"].is_null() || c.record(vm)["bootstrap"] == 1,
-            "Incompatible Nix builder template. Use a fresh namespace"
-        );
+        return Ok(vm.clone());
     }
     ensure!(
         c.lookup(STORE)?.is_none(),
@@ -144,12 +135,6 @@ fn template(c: &Catalog, options: &StoreOptions, progress: &Progress) -> Result<
         let stopped = api.mutate("stop", &vm, json!({}))?;
         let frozen = c.freeze_vm(&stopped)?;
         c.bind_name(&frozen, TEMPLATE, json!({"nix":"builder","bootstrap":2}))?;
-        if let Some(old) = previous {
-            eprintln!(
-                "pasiv: Retained the previous {TEMPLATE} as VM {}",
-                old["vm"]
-            );
-        }
         Ok(frozen)
     })();
     build.inspect_err(|_| {
@@ -284,7 +269,7 @@ pub(super) fn ensure_running(
                 && link["volume"] == "store"
                 && link["vm"].is_null()
                 && vm["spec"]["volumes"]["store"]["size_bytes"] == STORE_BYTES,
-            "Cannot use {STORE} as the Nix coordinator. Legacy shared stores require fresh Nix infrastructure"
+            "Cannot use {STORE} as the Nix coordinator"
         );
         let builder = template(c, options, progress)?;
         ensure!(

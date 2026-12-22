@@ -15,6 +15,7 @@ struct Pair {
 #[derive(Deserialize)]
 struct Identity {
     sub: String,
+    weir: Option<String>,
     weirs: Option<Vec<String>>,
 }
 
@@ -282,14 +283,12 @@ impl Client {
                 res.status()
             );
             let identity = Self::identity(res).await?;
-            // Login sessions advertise current assignments. Scoped and legacy
-            // sessions can use their access token directly.
-            if let Some(weirs) = identity.weirs {
-                ensure!(
-                    weirs.iter().any(|name| name == "pasiv"),
-                    "Your Weirwall account does not have access to the pasiv weir"
-                );
-                access = self.pasiv_token(&access).await?;
+            match (identity.weir.as_deref(), identity.weirs) {
+                (Some("pasiv"), None) => {}
+                (None, Some(names)) if names.iter().any(|name| name == "pasiv") => {
+                    access = self.pasiv_token(&access).await?;
+                }
+                _ => bail!("Your Weirwall account does not have access to the pasiv weir"),
             }
             *self.token.lock().unwrap() = access;
             Ok(Some(identity.sub))

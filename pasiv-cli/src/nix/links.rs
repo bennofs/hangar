@@ -63,27 +63,10 @@ pub(super) fn configure(api: &Api, store: &Value, op: &str, vid: u16) -> Result<
     Ok(())
 }
 
-// Only a trusted CLI session can set this binding. Use an environment
-// variable so older coordinators can still configure the same VLAN.
 pub(super) fn bind_client(api: &Api, store: &Value, vid: u16, id: &str) -> Result<()> {
     Builder { api, vm: store }
         .exec(
-            &[
-                "sh",
-                "-ec",
-                r#"i=0
-        until "$1" coordinator-ready; do
-            i=$((i + 1))
-            [ "$i" -lt 120 ] || exit 1
-            sleep 0.25
-        done
-        export PASIV_NIX_ENROLL_VM="$3"
-        exec "$1" coordinator-link "$2""#,
-                "pasiv",
-                BOOT,
-                &vid.to_string(),
-                id,
-            ],
+            &[BOOT, "coordinator-link", &vid.to_string(), id],
             io::empty(),
         )
         .context("Could not prepare the coordinator for enrollment")?;
@@ -173,7 +156,7 @@ pub(super) fn resume(api: &Api, store: &Value, client: &Value) -> Result<()> {
         .as_u64()
         .and_then(|n| u16::try_from(n).ok())
         .filter(|n| VIDS.contains(n))
-        .context("Missing Nix VLAN. Recreate this legacy client")?;
+        .context("Missing Nix VLAN. Recreate this client")?;
     let key = format!("1.{vid}");
     ensure!(
         spec["uplink"] == "outbound"

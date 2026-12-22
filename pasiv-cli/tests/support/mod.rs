@@ -38,7 +38,7 @@ pub(super) fn run_with_input(
         "GET /session",
         Some("access_test"),
         "200 OK",
-        r#"{"sub":"alice"}"#,
+        r#"{"sub":"alice","weir":"pasiv"}"#,
     );
     serve(&listener, &mut child);
     child.wait_with_output().unwrap()

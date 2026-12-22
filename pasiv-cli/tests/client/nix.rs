@@ -542,7 +542,7 @@ fn nixos_update_reuses_disk_and_only_uploads_tracked_flake_files() {
 }
 
 #[test]
-fn legacy_shared_store_requires_fresh_infrastructure() {
+fn rejects_misconfigured_store() {
     let out = run(&["nix", "guest", "--packages", "hello"], |l| {
         call(
             l,
@@ -554,5 +554,5 @@ fn legacy_shared_store_requires_fresh_infrastructure() {
         );
     });
     assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("fresh Nix infrastructure"));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("as the Nix coordinator"));
 }

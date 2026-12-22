@@ -13,6 +13,11 @@ fail() { echo "pasiv-nix-boot: $*" >&2; exit 1; }
 
 peer=10.78.0.1
 
+validate_vm() {
+    case "$1" in *[!0-9a-f]*) fail "invalid VM ID" ;; esac
+    [ "${#1}" = 24 ] || fail "invalid VM ID"
+}
+
 validate_vid() {
     case "$1" in ''|0*|*[!0-9]*|????*) fail "invalid peer VLAN" ;; esac
     [ "$1" -le 253 ] || fail "invalid peer VLAN"
@@ -36,6 +41,11 @@ client_link() {
     addr=10.78.0.$(($1 + 1))
     ip address replace "$addr/32" dev eth1
     ip route replace "$peer/32" dev eth1 src "$addr"
+}
+
+coordinator_ready() {
+    # 0x2581 = 9601, TCP_LISTEN = 0x0A. Don't open a bogus enrollment.
+    /bin/awk '$2 == "01004E0A:2581" && $4 == "0A" { found=1 } END { exit !found }' /proc/net/tcp
 }
 
 coordinator_link() {
@@ -142,19 +152,6 @@ connect_client() {
         client_link "$(cat "$state/peer-vid")"
     fi
     pasiv-nix-client connect
-}
-
-upgrade_nix_roots() {
-    # Older disks keep the selected system and indirect roots in the
-    # private tree. Preserve them before the bind mounts hide it.
-    if [ -L "$state/nix-state/gcroots/system" ]; then
-        cp -an "$state/nix-state/gcroots" "$state/nix-state/profiles" /nix/var/nix/
-        if [ "$(readlink /nix/var/nix/profiles/system)" = "$state/nix-state/gcroots/system" ]; then
-            ln -sfn "$roots/system" /nix/var/nix/profiles/system.next
-            mv -Tf /nix/var/nix/profiles/system.next /nix/var/nix/profiles/system
-        fi
-        mv "$state/nix-state/gcroots" "$state/legacy-gcroots"
-    fi
 }
 
 share_nix_roots() {
@@ -407,10 +404,21 @@ case "${1:-}" in
     seed-client|coordinator-init|builder) disk new ;;
     resume) disk resume "$2" ;;
     coordinator-serve) [ -f /run/pasiv-nix-disk ] || disk existing ;;
-    coordinator-ready)
-        # 0x2581 = 9601, TCP_LISTEN = 0x0A. Don't open a bogus enrollment.
-        exec /bin/awk '$2 == "01004E0A:2581" && $4 == "0A" { found=1 } END { exit !found }' /proc/net/tcp
+    coordinator-ready) coordinator_ready; exit ;;
+    coordinator-link)
+        if [ "$#" = 3 ]; then
+            validate_vm "$3"
+            i=0
+            until coordinator_ready; do
+                i=$((i + 1))
+                [ "$i" -lt 120 ] || fail "coordinator not ready"
+                sleep 0.25
+            done
+        else
+            [ "$#" = 2 ] || fail "expected peer VLAN and optional VM ID"
+        fi
         ;;
+    coordinator-unlink) [ "$#" = 2 ] || fail "expected peer VLAN" ;;
     shutdown)
         [ -f /run/pasiv-nix-active ] || exit 0
         bootstrap
@@ -429,8 +437,7 @@ case "$1" in
     enroll|enroll-link)
         [ "$#" = 3 ] && [ -n "$3" ] || fail "expected endpoint and VM ID"
         if [ "$1" = enroll-link ]; then
-            case "$3" in *[!0-9a-f]*) fail "invalid VM ID" ;; esac
-            [ "${#3}" = 24 ] || fail "invalid VM ID"
+            validate_vm "$3"
             client_link "$2"
         fi
         if [ -n "$root" ]; then install_disk; fi
@@ -445,7 +452,6 @@ case "$1" in
         printf '%s\n' "$id"
         ;;
     resume)
-        upgrade_nix_roots
         cp "$state/client.json" /etc/pasiv-nix.json
         touch /run/pasiv-nix-resume
         ;;
@@ -488,16 +494,13 @@ case "$1" in
 JSON
         ;;
     coordinator-link|coordinator-unlink)
-        [ "$#" = 2 ] || fail "expected peer VLAN"
         validate_vid "$2"
         [ -s "$state/coordinator.json" ] || fail "missing coordinator configuration"
         if [ "$1" = coordinator-link ]; then
             coordinator_link "$2"
             # Install the binding before the CLI lets the peer enroll.
-            if [ -n "${PASIV_NIX_ENROLL_VM:-}" ]; then
-                case "$PASIV_NIX_ENROLL_VM" in *[!0-9a-f]*) fail "invalid peer VM" ;; esac
-                [ "${#PASIV_NIX_ENROLL_VM}" = 24 ] || fail "invalid peer VM"
-                printf '%s\n' "$PASIV_NIX_ENROLL_VM" > "$state/link-$2.tmp"
+            if [ "$#" = 3 ]; then
+                printf '%s\n' "$3" > "$state/link-$2.tmp"
                 mv -f "$state/link-$2.tmp" "$state/links/$2"
             else
                 touch "$state/links/$2"

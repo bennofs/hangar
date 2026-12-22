@@ -514,7 +514,6 @@ proc nixEnvironments() =
   # On a terminal, Nix shows native build and download counters on stderr
   # for --packages, --flake and --system. Set PASIV_NIX_TIMINGS=1 for timings.
   # With Weirwall it also copies the template to create the managed _nix_store.
-  # Use a fresh namespace for deployments with a legacy shared _nix_store.
   # The CLI does not migrate those stores or their enrolled clients.
   # When creating the store, pasiv uses the Weirwall origin advertised by the
   # started VM (http://<gateway>:1055 with forwarding enabled), falling back

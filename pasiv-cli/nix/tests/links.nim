@@ -81,7 +81,10 @@ proc tutorial() =
     let tag = $vid
     run("bridge vlan add dev server vid " & tag)
     run("bridge vlan add dev c" & tag & " vid " & tag & " pvid untagged")
-    for attempt in 1..2: run(store & "coordinator-link " & tag)
+    reject(store & "coordinator-link " & tag & " bad-id")
+    run(store & "coordinator-link " & tag & " " & vm)
+    run(store & "coordinator-link " & tag)
+    doAssert readFile("/run/store/links/" & tag).strip == vm
     createDir("/run/c" & tag)
     doAssert run(guest & boot & "enroll-link " & tag & " " & vm) == "owner"
     doAssert readFile("/run/c" & tag & "/peer-vid").strip == tag

@@ -2073,7 +2073,7 @@ fn login_pending_rotation_logout_and_lost_response() {
             "GET /session",
             Some("a"),
             "200 OK",
-            r#"{"sub":"alice"}"#,
+            r#"{"sub":"alice","weir":"pasiv"}"#,
         );
         let output = child.wait_with_output().unwrap();
         assert!(output.status.success());
@@ -2131,7 +2131,7 @@ fn login_pending_rotation_logout_and_lost_response() {
     for _ in 0..4 {
         let (socket, headers) = read_http(&l, Some("b"));
         if headers.starts_with("GET /session ") {
-            respond_on(socket, "200 OK", r#"{"sub":"alice"}"#);
+            respond_on(socket, "200 OK", r#"{"sub":"alice","weir":"pasiv"}"#);
         } else {
             assert!(headers.starts_with("GET /stream "));
             let socket = upgrade(socket, &headers);
@@ -2175,7 +2175,7 @@ fn rejects_ambiguous_subjects_and_invalid_upgrade() {
             "GET /session",
             Some("access_private"),
             "200 OK",
-            &json!({"sub":sub}).to_string(),
+            &json!({"sub":sub,"weir":"pasiv"}).to_string(),
         );
         if sub == "alice" {
             respond(&l, "GET /stream", Some("access_private"), "200 OK", "");
@@ -2218,7 +2218,7 @@ fn saved_login_uses_current_pasiv_assignment_after_refresh() {
         .spawn()
         .unwrap()
     };
-    let other = r#"{"sub":"alice","weir":"other","weirs":["other"]}"#;
+    let other = r#"{"sub":"alice","weirs":["other"]}"#;
     let mut login = start("login", None);
     respond(
         &l,
@@ -2273,6 +2273,12 @@ fn saved_login_uses_current_pasiv_assignment_after_refresh() {
         assert_eq!(request_in(&stream, "alice::default")["op"], "metrics");
         reply(&stream, json!({}));
         assert!(child.wait().unwrap().success());
+    }
+
+    for identity in [r#"{"sub":"alice"}"#, r#"{"sub":"alice","weir":"other"}"#] {
+        let child = start("metrics", Some("external"));
+        respond(&l, "GET /session", Some("external"), "200 OK", identity);
+        assert!(!child.wait_with_output().unwrap().status.success());
     }
 
     let mut child = start("metrics", Some("external"));
