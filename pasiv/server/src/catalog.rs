@@ -407,6 +407,17 @@ fn watch_events(
     initial: Value,
     mut seq: i64,
 ) -> Result<Value> {
+    // A live SQLite reader keeps the WAL inode in place. Arm before the
+    // first catch-up query, including commits racing the initial snapshot.
+    use rustix::fs::inotify::{self, CreateFlags, WatchFlags};
+    let changes = inotify::init(CreateFlags::CLOEXEC)?;
+    let wal = format!("{}-wal", c.path().context("missing catalog path")?);
+    inotify::add_watch(&changes, wal, WatchFlags::MODIFY)?;
+    // IN_MODIFY precedes publication of the WAL index. Cross the writer
+    // lock after arming and after every drain so even the last write of
+    // an in-flight transaction is visible. Never hold it while sending.
+    let barrier = || Transaction::new_unchecked(c, Immediate)?.commit();
+    barrier()?;
     s.set_write_timeout(Some(Duration::from_secs(30)))?;
     send(s, &initial)?;
     // A watch only needs the selected object's identity after the first frame.
@@ -427,10 +438,13 @@ fn watch_events(
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         if events.is_empty() {
-            let mut fd = [poll::readable(s)];
-            if poll::poll(&mut fd, Some(Duration::from_millis(80)))? != 0 {
+            let mut fd = [poll::readable(s), poll::readable(&changes)];
+            poll::poll(&mut fd, None)?;
+            if !fd[0].revents().is_empty() {
                 return Ok(Value::Null);
             }
+            rustix::io::read(&changes, &mut [0u8; 4096])?;
+            barrier()?;
         }
         for (next, kind, id, b) in events {
             ensure!(next == seq + 1, "watch lagged, reconnect");
@@ -549,7 +563,7 @@ fn copy_files(v: &mut Vm, from: &Vm, destination: Option<Slot>) -> Result<()> {
         for e in fs::read_dir(src.join("state"))? {
             let e = e?;
             let target = state.join(e.file_name());
-            if from.machine.backend == Backend::Firecracker && e.file_name() == "ram" {
+            if from.machine.boot.backend == Backend::Firecracker && e.file_name() == "ram" {
                 // Firecracker maps the read-only backing privately on restore.
                 runtime::verify_ram(&e.path())?;
                 fs::hard_link(e.path(), target)?;
@@ -874,6 +888,39 @@ mod tests {
         assert_eq!(updated["spec"], next);
         assert_eq!(updated["generation"], 2);
         assert!(replace(next).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn watch_catches_up_and_wakes_across_connections() -> Result<()> {
+        let path = env::temp_dir().join(format!("pasiv-watch-{}", random(12)?));
+        let mut writer = Connection::open(&path)?;
+        schema(&writer)?;
+        writer.execute("INSERT INTO namespaces(name) VALUES('test')", [])?;
+        let reader = Connection::open(&path)?;
+        let (client, server) = UnixStream::pair()?;
+        client.set_read_timeout(Some(Duration::from_secs(3)))?;
+        let mut input = BufReader::new(client);
+        let object = |generation| json!({"vm":"v","generation":generation});
+        event(&writer, "test", &object(1))?;
+        let watcher = thread::spawn(move || watch_events(&reader, &server, "test", object(0), 0));
+        for i in 0..=1 {
+            assert_eq!(recv::<Value>(&mut input)?, object(i));
+        }
+        let tx = writer.transaction()?;
+        for i in 2..=130 {
+            event(&tx, "test", &object(i))?;
+        }
+        // Flush dirty pages before commit, as a large transaction would.
+        tx.cache_flush()?;
+        tx.commit()?;
+        for i in 2..=130 {
+            assert_eq!(recv::<Value>(&mut input)?, object(i));
+        }
+        drop(input);
+        assert_eq!(watcher.join().unwrap()?, Value::Null);
+        drop(writer);
+        fs::remove_file(path)?;
         Ok(())
     }
 

@@ -348,7 +348,6 @@ dependencies = [
  "anyhow",
  "nix 0.31.4",
  "rustix",
- "rustix-libc-wrappers",
  "serde",
  "serde_bytes",
  "serde_cbor",
@@ -492,16 +491,6 @@ dependencies = [
  "libc",
  "linux-raw-sys",
  "windows-sys",
-]
-
-[[package]]
-name = "rustix-libc-wrappers"
-version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fdd97be0a7cf7b87085442067b6caa72b2f9b0ddd4a4df537d7225cd40498937"
-dependencies = [
- "libc",
- "rustix",
 ]
 
 [[package]]

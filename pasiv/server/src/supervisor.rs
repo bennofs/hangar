@@ -69,10 +69,31 @@ pub fn serve(id: &str) -> Result<()> {
             && let Some(watch) = &vm.live.watch
         {
             fd.push(poll::readable(&watch.pidfd));
+            if vm.state == "running"
+                && vm.live.exit.is_none()
+                && let Some(listener) = &watch.exit
+            {
+                if let Some(report) = &vm.live.report {
+                    fd.push(poll::readable(&report.peer));
+                } else {
+                    fd.push(poll::readable(listener));
+                }
+            }
         }
         poll::poll(&mut fd, Some(timeout))?;
         let handled_command = !fd[0].revents().is_empty();
+        let reported = fd.get(2).is_some_and(|fd| !fd.revents().is_empty());
         drop(fd);
+        if reported {
+            vm.receive_exit()?;
+        } else if vm
+            .live
+            .report
+            .as_ref()
+            .is_some_and(runtime::ExitReport::expired)
+        {
+            vm.live.report = None;
+        }
         if handled_command {
             let (s, _) = listener.accept()?;
             handle_connection(s, &mut vm, &mut stopping, &mut pending, &mut exports)?;
@@ -227,38 +248,11 @@ pub fn host_capacity() -> Result<(u16, u64)> {
 pub(super) fn capacity(v: &mut Vm) -> Result<()> {
     (v.live.cpus, v.live.memory) = host_capacity()?;
     if v.mode() != BootMode::Initrd
-        && v.machine.backend == Backend::CloudHypervisor
+        && v.machine.boot.backend == Backend::CloudHypervisor
         && v.machine.memory_mib != 0
     {
         v.live.memory = v.machine.memory_mib;
     }
-    Ok(())
-}
-// Keep guest-controlled reads off the lifecycle command loop. A report
-// belongs to one boot only, even when the VM is killed and restarted.
-fn monitor(v: &mut Vm) -> Result<()> {
-    if !matches!(
-        v.mode(),
-        BootMode::Initrd | BootMode::Exec | BootMode::Container | BootMode::Linux
-    ) || v.live.exit.is_some()
-    {
-        return Ok(());
-    }
-    v.live.report = Default::default();
-    let vm = v.clone();
-    thread::Builder::new().spawn(move || {
-        let Some(w) = &vm.live.watch else { return };
-        while matches!(w.wait_exit(Duration::from_millis(300)), Ok(false)) {
-            if let Ok(status) = runtime::guest(&vm, Guest::Status)
-                && let Ok(Some(code)) = serde_json::from_str::<Option<i32>>(&status)
-            {
-                let mut report = vm.live.report.lock().unwrap();
-                fault_point!("lock.report.write", continue);
-                *report = Some(code);
-                break;
-            }
-        }
-    })?;
     Ok(())
 }
 fn boot(v: &mut Vm, mode: BootMode, restore: bool) -> Result<()> {
@@ -281,7 +275,7 @@ fn boot(v: &mut Vm, mode: BootMode, restore: bool) -> Result<()> {
 }
 
 fn guest_link(v: &Vm) -> Result<()> {
-    if v.machine.interfaces == 0 || v.mode().firmware() {
+    if v.machine.boot.interfaces == 0 || v.mode().firmware() {
         return Ok(());
     }
     let link = if v.machine.uplink != Access::None {
@@ -297,22 +291,12 @@ fn guest_link(v: &Vm) -> Result<()> {
     Ok(())
 }
 
-fn launch(v: &mut Vm, restore: bool) -> Result<()> {
+fn launch(v: &Vm) -> Result<()> {
     guest_link(v)?;
-    if v.linux_init() {
+    if matches!(v.mode(), BootMode::Linux | BootMode::Exec) {
         runtime::guest(v, Guest::Ready)?;
-    } else if !restore {
-        match v.mode() {
-            BootMode::Container => {
-                runtime::guest(v, Guest::Launch { tty: v.machine.tty })?;
-            }
-            BootMode::Systemd => {
-                runtime::guest(v, Guest::Systemd)?;
-            }
-            _ => (),
-        }
     }
-    monitor(v)
+    Ok(())
 }
 impl Vm {
     // Publish the disk-only copy through the inactive slot. A failure leaves
@@ -406,6 +390,7 @@ impl Vm {
         self.live.running = false;
         self.live.active = None;
         self.live.watch = None;
+        self.live.report = None;
         self.live.poweroff = None;
         Ok(())
     }
@@ -433,7 +418,7 @@ impl Vm {
             volumes::restore(&mut next, &src)?;
         }
         let saved = next.live.saved_mode.filter(|_| restore);
-        let mode = saved.or(temporary).unwrap_or(next.machine.mode);
+        let mode = saved.or(temporary).unwrap_or(next.machine.boot.mode);
         boot(&mut next, mode, saved.is_some())?;
         // Wire available peers before guest DHCP, then reconcile again at
         // publication in case both endpoints started concurrently.
@@ -441,7 +426,7 @@ impl Vm {
             let _guard = network::lock()?;
             network::wire(&next)?;
         }
-        launch(&mut next, saved.is_some())?;
+        launch(&next)?;
         next.live.publishing_boot = true;
         let _lock = network::lock()?;
         network::wire(&next)?;
@@ -678,7 +663,7 @@ impl Vm {
         }
         if memory {
             ensure!(
-                next.machine.backend == Backend::Firecracker
+                next.machine.boot.backend == Backend::Firecracker
                     || (self.is_idle() && self.saved() != Checkpoint::Full),
                 "Cloud Hypervisor memory changes require a stopped VM without a full checkpoint"
             );
@@ -690,21 +675,10 @@ impl Vm {
         let devices =
             original.disk != next.machine.disk || original.pmem_links != next.machine.pmem_links;
         let storage = original.volumes != next.machine.volumes || devices;
-        original.volumes.clone_from(&next.machine.volumes);
-        original.disk.clone_from(&next.machine.disk);
-        original.pmem_links.clone_from(&next.machine.pmem_links);
-        original.pmems = next.machine.pmems;
-        original.frozen = next.machine.frozen;
-        original.extensions.clone_from(&next.machine.extensions);
-        original.checkpoint = next.machine.checkpoint;
-        original.guest_checkpoint = next.machine.guest_checkpoint;
-        original.exportable = next.machine.exportable;
         let network =
             original.uplink != next.machine.uplink || original.links != next.machine.links;
-        original.uplink = next.machine.uplink;
-        original.links.clone_from(&next.machine.links);
         ensure!(
-            original == next.machine || (self.is_idle() && self.checkpoint.is_none()),
+            original.boot == next.machine.boot || (self.is_idle() && self.checkpoint.is_none()),
             "configuration requires cold stopped VM"
         );
         ensure!(
@@ -870,7 +844,13 @@ impl Vm {
                 let mode = match (initrd, exec) {
                     (true, true) => bail!("choose initrd or exec"),
                     (true, false) => Some(BootMode::Initrd),
-                    (false, true) => Some(BootMode::Exec),
+                    (false, true) => {
+                        ensure!(
+                            self.machine.boot.mode == BootMode::Linux,
+                            "exec requires Linux"
+                        );
+                        Some(BootMode::Exec)
+                    }
                     _ => None,
                 };
                 self.start(false, mode)?
@@ -945,7 +925,6 @@ impl Vm {
                     pmem::complete(self, false)?;
                 }
                 runtime::recover(self)?;
-                monitor(self)?;
                 let _guard = network::lock()?;
                 if self.lease.is_some() {
                     network::policy(self)?;
@@ -972,6 +951,21 @@ impl Vm {
             "stopped" => (),
             "starting" | "restoring" => self.rollback_start()?,
             _ => self.shutdown()?,
+        }
+        Ok(())
+    }
+    fn receive_exit(&mut self) -> Result<()> {
+        let w = self.live.watch.as_ref().context("missing VMM watch")?;
+        if let Some((code, peer)) = w.exit_report(&mut self.live.report) {
+            fault_point!("exit.received", return Ok(()));
+            self.live.exit = Some((
+                code,
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)?
+                    .as_secs(),
+            ));
+            save(self)?;
+            let _ = (&*peer).write_all(&[1]);
         }
         Ok(())
     }
@@ -1014,21 +1008,6 @@ impl Vm {
             return Ok(());
         }
         if self.live.exit.is_some() {
-            return self.stop();
-        }
-        let report = {
-            let mut report = self.live.report.lock().unwrap();
-            fault_point!("lock.report.read", return Ok(()));
-            report.take()
-        };
-        if let Some(code) = report {
-            self.live.exit = Some((
-                code,
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)?
-                    .as_secs(),
-            ));
-            save(self)?;
             return self.stop();
         }
         let oom = w.oom_reported() && !self.live.oom;

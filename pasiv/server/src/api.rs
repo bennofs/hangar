@@ -85,16 +85,6 @@ pub(crate) enum BrokerOp {
         vm: String,
         port: u32,
     },
-    Exec {
-        vm: String,
-        args: Vec<String>,
-        main: bool,
-        #[serde(default)]
-        tty: bool,
-    },
-    Attach {
-        vm: String,
-    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -198,7 +188,7 @@ mod tests {
             json!({"op":"sync","vm":"v"}),
             json!({"op":"restore","vm":"v"}),
             json!({"op":"discard","vm":"v"}),
-            json!({"op":"exec","vm":"v","args":["sh"],"main":true}),
+            json!({"op":"vsock","vm":"v","port":1025}),
             json!({"op":"start","vm":"v","exec":true}),
             json!({"op":"start","vm":"v","initrd":true}),
             json!({"op":"delete","allowed_extensions":["app"],"kind":"metadata","id":"m"}),
@@ -292,7 +282,8 @@ mod tests {
             json!({"op":"copy","vm":"v","fresh":true}),
             json!({"op":"suspend","vm":"v"}),
             json!({"op":"resume","id":"v"}),
-            json!({"op":"exec","vm":"v"}),
+            json!({"op":"exec","vm":"v","args":["sh"],"main":true}),
+            json!({"op":"attach","vm":"v"}),
             json!({"op":"exec","vm":"v","args":["sh"]}),
             json!({"op":"attach","vm":"v","tty":false}),
             json!({"op":"create","spec":{},"generation":null}),

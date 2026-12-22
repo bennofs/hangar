@@ -121,17 +121,17 @@ fn dispatch(client: &UnixStream) -> Result<()> {
     let result = match request.op {
         Operation::Supervisor(op) => return stream_output(client, ns, op),
         Operation::Broker(BrokerOp::Vsock { vm, port }) => {
-            ensure!(port == 1025, "unsupported guest port");
+            ensure!(port == SESSION_PORT, "unsupported guest port");
             let v = load(&db()?, ns, &vm)?;
             ensure!(
-                v.state == "running" && v.cpu_weight != 0 && v.live.running && v.linux_init(),
+                v.state == "running" && v.cpu_weight != 0 && v.live.running && !v.mode().firmware(),
                 "workload unavailable"
             );
             runtime::verify(&v)?;
             let guest = runtime::connect_guest(&v, port)?;
             return relay::relay(input, guest);
         }
-        Operation::Broker(op) => handle_request(client, input, ns, op),
+        Operation::Broker(op) => handle_request(client, ns, op),
     };
     reply(client, result)
 }
@@ -153,12 +153,7 @@ fn validate_request(r: &Request) -> Result<()> {
     Ok(())
 }
 
-fn handle_request(
-    client: &UnixStream,
-    input: BufReader<UnixStream>,
-    ns: &str,
-    op: BrokerOp,
-) -> Result<Value> {
+fn handle_request(client: &UnixStream, ns: &str, op: BrokerOp) -> Result<Value> {
     let mut catalog = db()?;
     match op {
         BrokerOp::Cpu { vm, weight } => set_cpu(&mut catalog, ns, &vm, weight),
@@ -208,26 +203,6 @@ fn handle_request(
             allowed_extensions,
         } => delete_resource(&mut catalog, ns, kind, id, &allowed_extensions),
         BrokerOp::Metrics {} => metrics::namespace(&list(&catalog, ns)?),
-        BrokerOp::Exec {
-            vm,
-            args,
-            tty,
-            main,
-        } => {
-            ensure!(!args.is_empty(), "exec requires a command");
-            let job = Job { args, tty };
-            let message = if main {
-                Guest::Main(job)
-            } else {
-                Guest::Run(job)
-            };
-            let guest = open_guest(&catalog, ns, &vm, message)?;
-            guest_session(client, input, guest)
-        }
-        BrokerOp::Attach { vm } => {
-            let guest = open_guest(&catalog, ns, &vm, Guest::Attach)?;
-            guest_session(client, input, guest)
-        }
     }
 }
 
@@ -310,55 +285,6 @@ fn delete_resource(
             allowed_extensions,
         ),
         Kind::Vm => submit(&load(c, ns, &id)?, VmCommand::Remove),
-    }
-}
-
-fn open_guest(c: &Connection, ns: &str, vm: &str, msg: Guest) -> Result<UnixStream> {
-    let machine = load(c, ns, vm)?;
-    let v = &machine;
-    ensure!(
-        v.state == "running"
-            && v.cpu_weight != 0
-            && v.live.running
-            && !v.mode().firmware()
-            && !v.linux_init(),
-        "agent unavailable"
-    );
-    if matches!(msg, Guest::Main(_)) {
-        ensure!(
-            v.mode() != BootMode::Systemd,
-            "main exec requires a VM with Pasiv init"
-        );
-    }
-    runtime::verify(v)?;
-    runtime::stream(v, &msg)
-}
-
-fn guest_session(
-    client: &UnixStream,
-    mut input: BufReader<UnixStream>,
-    guest: UnixStream,
-) -> Result<Value> {
-    client.set_read_timeout(None)?;
-    let writer = guest.try_clone()?;
-    thread::Builder::new().spawn(move || {
-        while let Ok(
-            f @ (Frame::Data(_) | Frame::Size(..) | Frame::Interrupt | Frame::Detach | Frame::Eof),
-        ) = recv(&mut input)
-        {
-            if send(&writer, &f).is_err() {
-                break;
-            }
-        }
-        let _ = writer.shutdown(std::net::Shutdown::Write);
-    })?;
-    let mut reader = BufReader::new(guest);
-    loop {
-        let f: Frame = recv(&mut reader)?;
-        if matches!(f, Frame::Exit(_) | Frame::ShellExit(_) | Frame::Detached) {
-            return Ok(serde_json::to_value(f)?);
-        }
-        send(client, &f)?;
     }
 }
 

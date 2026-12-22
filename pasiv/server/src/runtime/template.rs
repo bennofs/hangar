@@ -11,17 +11,21 @@ fn slot(v: &Vm) -> String {
     let machine = &v.machine;
     let mut name = format!(
         "{}-{}-{}-{}nic",
-        machine.backend.exe(),
-        if machine.nested { "nested" } else { "plain" },
+        machine.boot.backend.exe(),
+        if machine.boot.nested {
+            "nested"
+        } else {
+            "plain"
+        },
         if v.mode() == BootMode::Initrd {
             "tools"
         } else {
             "linux"
         },
-        machine.interfaces,
+        machine.boot.interfaces,
     );
     // Cloud Hypervisor's copy-on-write restore requires fixed RAM.
-    if machine.backend == Backend::CloudHypervisor {
+    if machine.boot.backend == Backend::CloudHypervisor {
         name.push_str(&format!("-{}mib", v.live.memory));
     }
     name
@@ -63,7 +67,7 @@ fn fingerprint(v: &Vm, kvm: Option<&str>) -> Result<String> {
         v.live.cpus,
         v.live.memory,
         memory::boot_mib(v),
-        v.machine.interfaces,
+        v.machine.boot.interfaces,
         v.live.devices["disk"].size,
     );
     Ok(blake3::hash(&serde_cbor::to_vec(&inputs)?)
@@ -95,10 +99,10 @@ pub(super) fn acquire(v: &Vm, kvm: Option<&str>) -> Result<Template> {
     // A hit can load in parallel with other readers. Recheck after
     // upgrading because another supervisor may have completed the build.
     lock.lock_shared()?;
-    if !valid(&dir, &hash, v.machine.backend) {
+    if !valid(&dir, &hash, v.machine.boot.backend) {
         lock.unlock()?;
         lock.lock()?;
-        if !valid(&dir, &hash, v.machine.backend) {
+        if !valid(&dir, &hash, v.machine.boot.backend) {
             rebuild(v, kvm, &dir, &lock, &hash)?;
         }
     }
@@ -129,7 +133,7 @@ fn rebuild(v: &Vm, kvm: Option<&str>, dir: &Path, lock: &File, hash: &str) -> Re
     result.context("creating shared boot checkpoint")?;
     cleanup?;
     ensure!(
-        valid_files(dir, v.machine.backend),
+        valid_files(dir, v.machine.boot.backend),
         "incomplete boot checkpoint"
     );
     File::open(&state)?.sync_all()?;
@@ -179,11 +183,10 @@ pub(super) fn resume(v: &Vm) -> Result<()> {
         &BootIdentity {
             seed: random(32)?,
             realtime: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?,
-            systemd: v.mode() == BootMode::Systemd,
-            init: v.linux_init().then(|| ImageInit {
-                args: v.machine.init_args.clone(),
+            init: (v.mode() != BootMode::Initrd).then(|| ImageInit {
+                args: v.machine.boot.init_args.clone(),
                 exec: v.mode() == BootMode::Exec,
-                tty: v.machine.tty,
+                tty: v.machine.boot.tty,
             }),
         },
     )?;

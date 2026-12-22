@@ -31,11 +31,11 @@ tests/run.sh root@pasiv crashes
 tests/run.sh root@pasiv pmem
 ```
 
-The quick suite (`tests/run.sh <host> quick`) runs directly against `/var/lib/pasiv` and exercises namespace isolation, watches, initrd disk preparation, container
+The quick suite (`tests/run.sh <host> quick`) runs directly against `/var/lib/pasiv` and exercises namespace isolation, watches, initrd disk preparation, Linux image
 startup, both VMMs, volume grants and range cloning, live disk and PMEM changes, point-to-point links, TTYs and daemon restart. The full
 suite uses `172.29.80.0/29` and `fd2a:ba5e::/63` to check lease exhaustion,
-IPv4 and IPv6 routing, and address reuse. It adds live copies, persistent checkpoints on both backends, repeated restore, systemd and
-UEFI test images, and fault injection. It needs space for multiple full
+IPv4 and IPv6 routing, and address reuse. It adds live copies, persistent checkpoints on both backends, repeated restore, a Linux image with systemd as PID 1 and a
+UEFI test image, and fault injection. It needs space for multiple full
 host-sized RAM snapshots. The Windows configuration uses a Linux EFI probe
 with a virtual TPM on x86-64. Actual Windows boot requires a separate
 compatible guest image.

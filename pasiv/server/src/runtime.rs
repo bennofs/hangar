@@ -59,7 +59,7 @@ pub fn same(a: &Path, b: &Path) -> Result<bool> {
 }
 fn binary(v: &Vm) -> Result<PathBuf> {
     env::split_paths(&env::var_os("PATH").context("PATH")?)
-        .map(|p| p.join(v.machine.backend.exe()))
+        .map(|p| p.join(v.machine.boot.backend.exe()))
         .find(|p| p.is_file())
         .context("missing VMM")
 }
@@ -140,11 +140,11 @@ pub fn api(v: &Vm, method: &str, path: &str, data: Value) -> Result<Value> {
             eprintln!(
                 "pasivd: VM={} {} {method} {path}: {}",
                 v.id,
-                v.machine.backend.exe(),
+                v.machine.boot.backend.exe(),
                 diagnostic(e)
             )
         })
-        .with_context(|| format!("{} {method} {path}", v.machine.backend.exe()))
+        .with_context(|| format!("{} {method} {path}", v.machine.boot.backend.exe()))
 }
 
 fn vmm_request(v: &Vm, method: &str, path: &str, data: Value) -> Result<Value> {
@@ -314,10 +314,54 @@ fn exited(pidfd: &File, interval: Duration) -> Result<bool> {
 
 pub struct Watch {
     pub pidfd: File,
+    pub exit: Option<UnixListener>,
     reboot: Option<std::os::unix::net::UnixListener>,
     oom: Option<std::os::unix::net::UnixListener>,
 }
+// Keep partial reports local to this boot. A guest that stalls mid-message
+// must never hold up lifecycle commands or prevent a later reconnect.
+#[derive(Clone)]
+pub struct ExitReport {
+    pub peer: Arc<UnixStream>,
+    bytes: [u8; 4],
+    used: usize,
+    since: Instant,
+}
+impl ExitReport {
+    pub fn expired(&self) -> bool {
+        self.since.elapsed() >= Duration::from_secs(2)
+    }
+}
 impl Watch {
+    pub fn exit_report(&self, pending: &mut Option<ExitReport>) -> Option<(i32, Arc<UnixStream>)> {
+        let mut report = match pending.take() {
+            Some(report) => report,
+            None => {
+                let (peer, _) = self.exit.as_ref()?.accept().ok()?;
+                peer.set_nonblocking(true).ok()?;
+                ExitReport {
+                    peer: Arc::new(peer),
+                    bytes: [0; 4],
+                    used: 0,
+                    since: Instant::now(),
+                }
+            }
+        };
+        match (&*report.peer).read(&mut report.bytes[report.used..]) {
+            Ok(0) => return None,
+            Ok(n) => report.used += n,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => (),
+            Err(_) => return None,
+        }
+        if report.used == report.bytes.len() {
+            return Some((i32::from_be_bytes(report.bytes), report.peer));
+        }
+        if !report.expired() {
+            *pending = Some(report);
+        }
+        None
+    }
+
     pub fn wait_exit(&self, timeout: Duration) -> Result<bool> {
         exited(&self.pidfd, timeout)
     }
@@ -337,6 +381,36 @@ impl Watch {
     }
 }
 #[test]
+fn exit_report_handles_disconnect_and_fragmentation() -> Result<()> {
+    use std::os::{linux::net::SocketAddrExt, unix::net::SocketAddr};
+    let address = SocketAddr::from_abstract_name(random(12)?.as_bytes())?;
+    let listener = UnixListener::bind_addr(&address)?;
+    listener.set_nonblocking(true)?;
+    let watch = Watch {
+        pidfd: File::open("/dev/null")?,
+        exit: Some(listener),
+        reboot: None,
+        oom: None,
+    };
+    let mut pending = None;
+    let mut guest = UnixStream::connect_addr(&address)?;
+    guest.write_all(&[0])?;
+    assert!(watch.exit_report(&mut pending).is_none());
+    drop(guest);
+    assert!(watch.exit_report(&mut pending).is_none());
+    assert!(pending.is_none());
+    let mut guest = UnixStream::connect_addr(&address)?;
+    let bytes = (-17i32).to_be_bytes();
+    guest.write_all(&bytes[..2])?;
+    assert!(watch.exit_report(&mut pending).is_none());
+    assert!(watch.exit_report(&mut pending).is_none());
+    guest.write_all(&bytes[2..])?;
+    assert_eq!(watch.exit_report(&mut pending).unwrap().0, -17);
+    assert!(pending.is_none());
+    Ok(())
+}
+
+#[test]
 fn coalesce_oom_reports() -> Result<()> {
     use std::os::linux::net::SocketAddrExt;
     use std::os::unix::net::SocketAddr;
@@ -345,6 +419,7 @@ fn coalesce_oom_reports() -> Result<()> {
     listener.set_nonblocking(true)?;
     let watch = Watch {
         pidfd: File::open("/dev/null")?,
+        exit: None,
         reboot: None,
         oom: Some(listener),
     };
@@ -378,6 +453,7 @@ pub(super) fn watch(v: &mut Vm, pid: u32) -> Result<()> {
     v.live.watch = Some(
         Watch {
             pidfd,
+            exit: listen("exit", EXIT_PORT)?,
             reboot: listen("reboot", 1025)?,
             oom: listen("oom", 1027)?,
         }
@@ -412,7 +488,7 @@ pub fn ensure_running(v: &Vm) -> Result<()> {
 }
 fn ensure_paused(v: &Vm, paused: bool) -> Result<()> {
     // A broker crash during snapshot creation can leave the VMM paused.
-    let path = match v.machine.backend {
+    let path = match v.machine.boot.backend {
         Backend::Firecracker => "/",
         Backend::CloudHypervisor => "/api/v1/vm.info",
     };
@@ -633,7 +709,7 @@ fn launch(v: &mut Vm, state: Option<&Path>, building: bool) -> Result<PathBuf> {
     if let Some(p) = state {
         property(&format!("BindReadOnlyPaths={}:/state", p.display()))
     }
-    let fc = v.machine.backend == Backend::Firecracker;
+    let fc = v.machine.boot.backend == Backend::Firecracker;
     cmd.arg(binary(v)?)
         .arg(if fc { "--api-sock" } else { "--api-socket" })
         .arg("/io/api");
@@ -684,7 +760,7 @@ fn launch(v: &mut Vm, state: Option<&Path>, building: bool) -> Result<PathBuf> {
 
 pub fn boot(v: &mut Vm, start: &Start) -> Result<()> {
     ensure!(pid(v)? == 0, "already running");
-    let kvm = if v.machine.nested {
+    let kvm = if v.machine.boot.nested {
         Some(
             ["intel", "amd"]
                 .into_iter()
@@ -723,11 +799,11 @@ pub fn boot(v: &mut Vm, start: &Start) -> Result<()> {
             }),
             "snapshot backing is writable"
         );
-        let ram = ram_file(v.machine.backend);
+        let ram = ram_file(v.machine.boot.backend);
         let backing = process.join("root/state").join(ram);
         verify_ram(&backing)?;
         ensure!(same(&backing, &state.join(ram))?, "unexpected RAM backing");
-        if v.machine.backend == Backend::Firecracker {
+        if v.machine.boot.backend == Backend::Firecracker {
             api(
                 v,
                 "PUT",
@@ -752,7 +828,7 @@ pub fn boot(v: &mut Vm, start: &Start) -> Result<()> {
     if !v.mode().firmware() {
         let identity = Guest::Identity(
             format!("p-{}", &v.id[..12]),
-            (0..v.machine.interfaces).map(|i| v.mac(i)).collect(),
+            (0..v.machine.boot.interfaces).map(|i| v.mac(i)).collect(),
         );
         let stream = wait_guest(v, 1024)
             .with_context(|| {
@@ -800,14 +876,14 @@ fn configure(v: &Vm, kvm: Option<&str>) -> Result<()> {
         cmdline.push_str(&format!(" pasiv.kvm={vendor}"));
     }
     let put = |p: &str, d| api(v, "PUT", p, d);
-    if machine.backend == Backend::Firecracker {
+    if machine.boot.backend == Backend::Firecracker {
         put(
             "/machine-config",
             json!({"vcpu_count":v.live.cpus,"mem_size_mib":base}),
         )?;
         // Firecracker exposes host KVM features by default. Clear VMX
         // (CPUID.1:ECX[5]) and SVM (CPUID.80000001:ECX[2]) on every vCPU.
-        if cfg!(target_arch = "x86_64") && !machine.nested {
+        if cfg!(target_arch = "x86_64") && !machine.boot.nested {
             put(
                 "/cpu-config",
                 json!({"cpuid_modifiers":[
@@ -836,7 +912,7 @@ fn configure(v: &Vm, kvm: Option<&str>) -> Result<()> {
                 "discard": true,
             }),
         )?;
-        for i in 0..machine.interfaces {
+        for i in 0..machine.boot.interfaces {
             let name = format!("eth{i}");
             put(
                 &format!("/network-interfaces/{name}"),
@@ -852,12 +928,12 @@ fn configure(v: &Vm, kvm: Option<&str>) -> Result<()> {
         put("/actions", json!({"action_type":"InstanceStart"}))?;
     } else {
         let mut config = json!({
-            "cpus":{"boot_vcpus":v.live.cpus,"max_vcpus":v.live.cpus,"nested":machine.nested},
+            "cpus":{"boot_vcpus":v.live.cpus,"max_vcpus":v.live.cpus,"nested":machine.boot.nested},
             "memory":{"size":base<<20},
             "pmem":[{"file":"/pmem"}],
             "disks":[{"id":"d0","path":"/disk0","image_type":"Raw"}],
             "serial":{"mode":"Tty"}, "console":{"mode":"Off"},
-            "net":(0..machine.interfaces).map(|i|json!({"tap":format!("tap{i}"),"mac":v.mac(i)})).collect::<Vec<_>>()
+            "net":(0..machine.boot.interfaces).map(|i|json!({"tap":format!("tap{i}"),"mac":v.mac(i)})).collect::<Vec<_>>()
         });
         if v.mode().firmware() {
             for (id, a) in &v.live.devices {
@@ -884,7 +960,7 @@ fn configure(v: &Vm, kvm: Option<&str>) -> Result<()> {
     Ok(())
 }
 pub fn pause(v: &Vm, yes: bool) -> Result<()> {
-    if v.machine.backend == Backend::Firecracker {
+    if v.machine.boot.backend == Backend::Firecracker {
         api(
             v,
             "PATCH",
@@ -944,7 +1020,7 @@ pub fn snapshot(v: &Vm, dest: &Path) -> Result<()> {
 }
 
 fn save_memory(v: &Vm) -> Result<()> {
-    if v.machine.backend == Backend::Firecracker {
+    if v.machine.boot.backend == Backend::Firecracker {
         api(
             v,
             "PUT",
@@ -974,7 +1050,7 @@ pub fn finish_snapshot(v: &Vm, dest: &Path, gate: [u8; 2]) -> Result<()> {
     marker.write_all(&gate)?;
     marker.set_permissions(fs::Permissions::from_mode(0o444))?;
     marker.sync_all()?;
-    let ram = ram_file(v.machine.backend);
+    let ram = ram_file(v.machine.boot.backend);
     for entry in fs::read_dir(&save)? {
         let entry = entry?;
         ensure!(

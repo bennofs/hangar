@@ -29,7 +29,10 @@ Each VM has a globally unique ID and an independent supervisor. API requests
 address it within its namespace. Reciprocal network links and volume imports use global IDs. Neither grants control of the remote VM.
 
 **VMs** have one virtio block disk, optional virtio-pmem slots and host-matched vCPUs. The backend is Firecracker or Cloud Hypervisor.
-Persistent modes are linux, container, systemd, UEFI and Windows. A temporary start can boot the VM into the tools initrd or the installed filesystem with the image command suppressed. Use exec for custom commands. Main exec workloads survive disconnection and support attach.
+Linux is the default boot mode. UEFI and Windows use firmware. The flat spec
+fields `backend`, `mode`, `nested`, `interfaces`, `tty` and `init_args` form
+the cold boot configuration. Changing any of them requires a stopped VM
+with no checkpoint. Other settings have their own live update rules.
 Each VM selects none, disk or full checkpoint capture. Restore resumes full checkpoints and cold boots disk checkpoints from saved storage.
 
 The VM spec boolean `exportable` defaults to true. Copies inherit it and
@@ -61,7 +64,7 @@ inner VM because the backends may not preserve nested CPU state.
 
 **Metadata and watches** — A metadata object belongs to one extension. Its owner is either `"global"` or `{"vm":"<id>"}` in the same namespace. Named objects are unique by extension and name within a namespace. VMs and metadata objects have independent generations. Lifecycle events publish the affected VM. Restore increments the generation if it changes the volume spec. Status and host capacity are read-only.
 
-**Shared Linux boot** — Linux, container, exec, systemd and tools boots start from
+**Shared Linux boot** — Linux and tools boots start from
 a host-local, read-only memory checkpoint. The first boot builds it in the
 usual VMM sandbox with a blank disk and no uplink. The guest preloads common
 drivers, including virtio-blk with automatic probing disabled, then waits
@@ -123,11 +126,9 @@ until shutdown. Linux uses `/run/modprobe` for late requests, including filesyst
 mounts and network link creation. Use `/run/modprobe dummy` for an explicit load
 even in an image without kmod. In the tools initrd, use `modprobe dummy`.
 
-**Guest agent and metrics**: Pasiv has a guest agent to support exec functionality (also with tty) inside initrd, container and systemd guests.
-
 ### Image-provided Linux init
 
-With `"mode":"linux"`, install an executable `/.pasiv-init` on the root disk.
+For the default `"mode":"linux"`, install an executable `/.pasiv-init` on the root disk.
 After mounting the disk, the initrd exposes the static infrastructure agent
 at `/run/pasiv-agent` and executes the image init as PID 1 with the strings
 in `spec.init_args` (default `[]`). `PASIV_TTY` reflects `spec.tty` and
@@ -139,16 +140,32 @@ on vsock 1024 for infrastructure requests. After identity and network setup,
 the agent creates `/run/pasiv-start`. Publish `ok` or an error message in
 `/run/pasiv-ready` when initialization finishes. A full restore resumes PID 1 and
 checks the existing readiness marker after refreshing identity and networking.
-Publish a decimal exit code in `/run/pasiv-exit` to end the VM. For graceful
+Publish a decimal exit code in `/run/pasiv-exit` to end the VM. Write each
+marker once or rename it into place. The agent watches the directory and
+checks existing markers on startup. It connects to host vsock port 1028
+only when an exit is pending, retrying until the supervisor acknowledges
+the saved status. The message is a big-endian signed 32-bit exit code and
+the acknowledgement is one byte (`0x01`). For graceful
 shutdown the agent runs an executable `/run/pasiv-poweroff` if present or
 sends SIGUSR2 to PID 1.
 
-The image owns the workload protocol on vsock 1025. Send the usual version
-and namespace with `{"op":"vsock","vm":"…","port":1025}`. Only this port
-is available on running Linux image boots. Connection failures return a
-broker error. Success switches immediately to a raw duplex stream without
-an acknowledgement or final frame. The tools initrd still uses broker
-`exec` and `attach`.
+### Guest sessions
+
+Tools and Linux images use the same raw stream. The tools initrd supplies
+the session server. Linux images supply their own, independently of the
+private infrastructure agent on 1024. Send the usual version and namespace
+with `{"op":"vsock","vm":"…","port":1025}`. Only 1025 is accessible.
+Connection failures return a broker error. Success switches immediately
+to a duplex byte stream without a broker acknowledgement or final frame.
+
+Send one CBOR request followed by CBOR frames. For example,
+`{"Run":{"args":["sh","-c","echo hello"],"tty":false}}` runs a command.
+`Main` takes the same job and survives disconnection. Send the text item
+`"Attach"` to reconnect. Main and attach return `{"Attached":true}` for a
+terminal or `{"Attached":false}` for pipes. Use `Data` and `Error` maps with
+byte strings for I/O, `{"Size":[rows,cols]}` for resizing, and text items
+`"Eof"`, `"Interrupt"` and `"Detach"` for control. Final frames are
+`{"Exit":code}`, `{"ShellExit":code}` or `"Detached"`.
 
 **No fixed allocations**: By default guests see the full host RAM, disk and CPU capacity. Pasiv enforces no quotas for now. Keep it easy to add resource limits via systemd slices later.
 
@@ -168,10 +185,10 @@ A VM has two interfaces by default. Change the count while stopped without a che
 - `hash` covers the stopped VM's spec, excluding the local freeze flag, and its storage and published checkpoint. Replacement retains the target ID, metadata, freeze flag and any still-applicable lease. Both VMs must be stopped.
 - Use sparse [named volumes](#volumes) for the disk and PMEM. Image import is orchestrated by the CLI inside the tools initrd VM. Provide `export` (sparse CBOR block stream), `hash` (content digest) and `replace` (atomic replacement guarded by `if_hash` CAS). Require a reflink-capable filesystem for copy-on-write clones.
 - Each host uplink has a DHCPv4 server and advertises a dedicated IPv6 /64 for SLAAC. The network status reports the assigned IPv4 address, IPv4 gateway, expected EUI-64 address and IPv6 gateway. Guests using privacy addresses may choose a different address in that prefix. Peer links have no host lease.
-- The guest agent runs BusyBox udhcpc on eth0 for a host uplink or a direct peer and lets Linux process router advertisements. It refreshes networking on restore and when the endpoint changes. Wire links before launching container commands, and start upstream services first when boot depends on them. For a host uplink, wait for DHCP and a usable SLAAC address. For a peer link, wait up to five seconds for DHCP and continue discovery in the background. Firmware guests manage their own networking.
+- The guest agent runs BusyBox udhcpc on eth0 for a host uplink or a direct peer and lets Linux process router advertisements. It refreshes networking on restore and when the endpoint changes. Wire links before launching image workloads, and start upstream services first when boot depends on them. For a host uplink, wait for DHCP and a usable SLAAC address. For a peer link, wait up to five seconds for DHCP and continue discovery in the background. Firmware guests manage their own networking.
 - Use CBOR sequences on Pasiv streams. With `watch` enabled on `get` or `get_by_name`, send initial state first, then deliver changes without a gap. Status changes preserve the VM generation.
 - Record main workload exit codes and timestamps.
-- Persistent VM modes are `linux`, `container`, `systemd`, `uefi` and `windows`. Temporary `start` flags (`initrd`, `exec`) override only the VM for one boot: `initrd` boots the fixed tools initrd to prepare the root filesystem, and `exec` boots the installed filesystem with the default command suppressed. Container mode boots the guest initrd and launches the default command configured in `/.pasiv.json`.
+- Persistent modes are `linux`, `uefi` and `windows`. The mutually exclusive `start` flags apply to one boot. Use `initrd` to prepare a disk with the tools initrd, or `exec` to ask the installed Linux init to skip its default command.
 - Windows requires Cloud Hypervisor on x86-64.
 - Cold start uses current disks. Restore requires a stopped VM and uses writable clones of the checkpoint disks. Preserve the checkpoint until explicitly discarded or replaced. Host reboot recovery is outside the daemon’s scope.
 - Inside each VM network namespace, only a host uplink passes TAP traffic into the network stack for routing and DHCP/RA. Other TAPs redirect to peers or drop frames at ingress. Host isolation is enforced in a single `table inet pasiv` using `vmap` verdict maps (`vm_input`, `vm_out`, `vm_in`) dispatching to per-VM chains (`in_*`, `out_*`, `fwd_in_*`). VM-to-VM forwarding rules return from `out_*` so `fwd_in_*` also enforces the destination policy.
@@ -337,7 +354,7 @@ snapshots created before the device was added because they lack its state.
 ## CBOR v1 API
 
 - **Envelope**: Unix socket `/run/pasiv.sock`, definite-length CBOR sequence items with no length prefix. Requests carry `{"version": 1, "namespace": "<name>", "op": "<op>", ...}`. The namespace can be omitted or empty for `list_namespaces`. Errors return `{"error": "<message>"}`.
-- **Broker ops**: `list_namespaces` (optional `prefix`), `get` (`kind`: `namespace` | `vm` | `metadata`, `id`, optional `watch`), `get_by_name` (`extension`, `name`, optional `watch`), `create` (`kind`: `vm` | `metadata`, `spec`), `update` (`kind`: `vm` | `metadata`, `id`, `generation`, `spec`), `delete` (`kind`: `vm` | `metadata`, `id`), `metrics` (namespace summary), `exec` (`vm`, `args`, `main`, optional `tty`), `attach` (`vm`), `vsock` (`vm`, `port`), `cpu` (`vm`, `weight`), `kill` (`vm`).
+- **Broker ops**: `list_namespaces` (optional `prefix`), `get` (`kind`: `namespace` | `vm` | `metadata`, `id`, optional `watch`), `get_by_name` (`extension`, `name`, optional `watch`), `create` (`kind`: `vm` | `metadata`, `spec`), `update` (`kind`: `vm` | `metadata`, `id`, `generation`, `spec`), `delete` (`kind`: `vm` | `metadata`, `id`), `metrics` (namespace summary), `vsock` (`vm`, `port`), `cpu` (`vm`, `weight`), `kill` (`vm`).
 - Only VM specs have an `extensions` map. Each key has a nonempty extension name and a nonempty path separated by the first slash, such as `app/theme/v1`. Values may be any JSON value, including null. Copies inherit the entire map.
 - `create`, `update`, `replace` and `delete` accept a top-level `allowed_extensions` array of exact extension names, defaulting to `[]`. For example, `{"op":"create","kind":"vm","allowed_extensions":["app"],"spec":{"extensions":{"app/theme/v1":{"dark":true}}}}` sets an app preference. A request must list every extension whose keys it adds, changes or removes. Full VM updates remove omitted keys. Send unchanged entries back to preserve them without listing their names. Replacement compares the source and target specs. Deleting a VM removes its inline keys with the owner and needs no extension list.
 - Standalone metadata create, update and direct delete also require the extension name. Both `app` and `app/cli/v1` require `"app"`. Deleting an owner still cascades to its metadata. Permission failures leave the entire request unapplied.
@@ -346,7 +363,7 @@ snapshots created before the device was added because they lack its state.
 - A namespace lookup returns `{"vms":[...],"metadata":[...],"global":{...}}`. VM create, update, lookup and copy return `{"vm":"<id>","generation":1,"spec":{...},"status":{...}}`. The status includes `state` and a `checkpoint` string of `none`, `disk` or `full`.
 - `checkpoint` captures into the inactive slot. A running VM is paused automatically and resumes before `{"type":"captured"}`. An explicitly paused VM remains paused until `resume`. After capture, resume and live memory or balloon updates can proceed while RAM is sparsified. Conflicting operations fail until publication. The final item is `{"type":"done","vm":<resource>}`. An error at either stage returns `{"error":"..."}` and leaves the previous checkpoint selected. Wait for the final item before relying on the new checkpoint.
 - **Binary streams**: `Frame::Data`, `Frame::Error`, `serial` (`{"data": <bytes>}`) and `export` data chunks encode payloads as CBOR major type 2 byte strings (`serde_bytes`). Mid-stream `export` errors close the socket without appending a trailing error map; EOF before `{"type": "done"}` signals an incomplete export.
-- Watches send the initial resource or namespace followed by whole changed objects. Deletion emits `{"vm":"<id>","deleted":true}` or the corresponding metadata identity. An individual watch then ends. Namespace watches continue.
+- Watches send the initial resource or namespace followed by whole changed objects. Deletion emits `{"vm":"<id>","deleted":true}` or the corresponding metadata identity. An individual watch then ends. Namespace watches continue. Watches use inotify on the SQLite WAL to wake across processes. After registering and after each wake, they wait for the writer to release its transaction before replaying committed events in sequence. A lagging watcher must reconnect if the retained history no longer covers its next event.
 
 ## CPU and emergency control
 
@@ -388,9 +405,9 @@ kernel hangs and exhaustion of host resources can still delay recovery.
 
 - Package Pasiv as a Nix flake.
 - Use lightweight zstd compression wherever practical.
-- The Pasiv daemon brokers API requests and catalog queries, while a per-VM supervisor (`pasivd supervise <vm>`) manages VM lifetimes, drains TTYs and collects serial logs across daemon restarts. Stopped idle supervisors flush up to 64 KiB of serial output to `serial.log` and exit after an idle timeout once pending exports finish, releasing their socket and being respawned on demand.
+- The Pasiv daemon brokers API requests and catalog queries, while a per-VM supervisor (`pasivd supervise <vm>`) manages VM lifetimes and collects serial logs across daemon restarts. Stopped idle supervisors flush up to 64 KiB of serial output to `serial.log` and exit after an idle timeout once pending exports finish, releasing their socket and being respawned on demand.
 - Lifecycle:
-    + systemd, uefi, and windows vms run until guest poweroff. Rebooting is supported.
+    + UEFI and Windows VMs run until guest poweroff. Rebooting is supported.
     + Main workload exit stops its VM.
 - Use a simple versioned binary API over a Unix domain socket. Keep it easy to parse from WebAssembly and to extend compatibly.
 - Metadata is stored as CBOR, use sqlite as storage engine
@@ -401,7 +418,7 @@ kernel hangs and exhaustion of host resources can still delay recovery.
 - Metrics should give access to actual usage: actual disk usage on host (including all owned volumes, `tpm-state` and checkpoints).
 - Pasiv can be restarted without any interruption to running VMs: VMs should keep running, reattaching to VM ttys should be possible, etc
 - Continuously drain the main workload while detached. Replay and clear the latest 64 KiB of terminal or pipe output on attach.
-- API should provide access to VM serial logs, these do not need to be persistent and can be kept in a fixed size ringbuffer, containers/initrd should log stdout/stderr to serial
+- API should provide access to VM serial logs, these do not need to be persistent and can be kept in a fixed size ringbuffer, images and the tools initrd should log stdout/stderr to serial
 - Stop a VM gracefully with guest shutdown or SIGTERM.
 
 ## NixOS module & operations

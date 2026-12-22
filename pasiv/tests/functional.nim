@@ -20,7 +20,7 @@ example "Create a VM and inspect its resource":
   expectError("sync", %*{"vm": vmId})
   doAssert machine["spec"]["nested"] == %false
   doAssert machine["spec"]["interfaces"] == %2
-  doAssert machine["spec"]["mode"] == %"container"
+  doAssert machine["spec"]["mode"] == %"linux"
   doAssert machine["spec"]["checkpoint"] == %"full"
   doAssert machine["generation"] == %1
   doAssert not machine["status"]["running"].bval
@@ -34,9 +34,9 @@ example "Boot a blank disk into the tools initrd and run a command":
   let resourceId = machine["vm"]
   api("start", %*{"vm": resourceId, "initrd": true})
 
-  let stream = request("exec", %*{
-    "vm": machine["vm"], "main": false, "args": ["sh", "-c", "printf hello"]
-  })
+  for port in [1024, 1026, 1028]:
+    expectError("vsock", %*{"vm": resourceId, "port": port})
+  let stream = session(resourceId.str, %*{"Run":{"tty":false,"args":["sh", "-c", "printf hello"]}})
   doAssert bytes(stream.receive()["Data"]) == "hello"
   doAssert stream.receive()["Exit"] == %0
   stream.close()
@@ -274,7 +274,6 @@ if test "$PASIV_EXEC" = 0; then echo 17 >/run/pasiv-exit; fi
 while :; do sleep 0.1; done
 INIT
 chmod +x /mnt/.pasiv-init
-echo invalid >/mnt/.pasiv.json
 """)
     api("start", %*{"vm":id,"exec":true})
     expectError("exec", %*{"vm":id,"args":["true"],"main":false})
@@ -324,7 +323,7 @@ chmod +x /mnt/.pasiv-init
 example "Prepare a disk and boot its default command":
   let id = createVm()
   # prepare installs BusyBox and runs this script against the mounted disk.
-  prepare(id, """echo '{"args": ["/bin/sh","-c","echo container; exit 13"]}' > /mnt/.pasiv.json;""")
+  prepare(id, "echo 'exit 13' >/mnt/default")
   api("start", %*{"vm": id})
   eventually state(id) == "stopped"
   doAssert status(id)["exit"][0] == %13
@@ -332,9 +331,9 @@ example "Prepare a disk and boot its default command":
 
 example "Skip the default command for one boot and run a main workload":
   let id = createVm()
-  prepare(id, """echo '{"args": ["/bin/sh","-c","echo container; exit 13"]}' > /mnt/.pasiv.json;""")
+  prepare(id, "echo 'exit 13' >/mnt/default")
   api("start", %*{"vm": id, "exec": true})
-  let job = request("exec", %*{"vm": id, "main": true, "args": ["sh", "-c", "echo started; exit 23"]})
+  let job = session(id, %*{"Main":{"tty":false, "args":["sh", "-c", "echo started; exit 23"]}})
   doAssert job.receive()["Attached"] == %false
   doAssert bytes(job.receive()["Data"]) == "started\n"
   doAssert job.receive()["Exit"] == %23
@@ -353,7 +352,7 @@ example "Pipe bytes and EOF to a command":
   api("start", %*{"vm": id, "initrd": true})
   let s = connect()
   var buf: string
-  buf.encode(message("exec", %*{"vm": id, "main": false, "args": ["cat"]}))
+  buf.encodeSession(id, %*{"Run":{"tty":false,"args":["cat"]}})
   buf.encodeDataFrame("\0\n\255")
   buf.encode(%"Eof")
   s.send(buf)
@@ -366,8 +365,8 @@ example "Pipe bytes and EOF to a command":
 example "Detach and reconnect to a main terminal":
   let tty = createVm()
   proc attach(first = false) =
-    let s = if first: request("exec", %*{"vm": tty, "args": ["sh"], "main": true, "tty": true})
-            else: request("attach", %*{"vm": tty})
+    let s = if first: session(tty, %*{"Main":{"args":["sh"], "tty":true}})
+            else: session(tty, %"Attach")
     defer: s.close()
     doAssert s.receive()["Attached"].bval
     var buf: string
@@ -473,7 +472,7 @@ example "Switch live disks and protect mapped PMEM on both backends":
 
 example "Freeze a template and start a writable copy":
   let id = createVm()
-  prepare(id, """echo '{"args": ["/bin/sh","-c","echo container; exit 13"]}' > /mnt/.pasiv.json;""")
+  prepare(id, "echo 'exit 13' >/mnt/default")
   change(id, %*{"frozen": true})
   let clone = api("copy", %*{"vm": id})["vm"].str
   deleteVm(id)
@@ -621,7 +620,7 @@ example "Use a peer DHCP server on eth0 and switch to host networking":
   let p = createVm()
   let client = p
   prepare(p, """
-    echo '{"args":["/bin/sh","-c","ip route > /run/boot-routes; exec sleep 3600"]}' >/mnt/.pasiv.json
+    echo 'ip route > /run/boot-routes; exec sleep 3600' >/mnt/default
   """)
   let router = createVm(%*{"backend": "cloud-hypervisor"})
   prepare(router, """
@@ -636,7 +635,7 @@ option subnet 255.255.255.0
 option router 192.0.2.1
 option dns 192.0.2.1
 EOF
-    echo '{"args":["/bin/sh","-ec","ip addr add 192.0.2.1/24 dev eth1; ip link set eth1 up; exec udhcpd -f /dhcp.conf"]}' >/mnt/.pasiv.json
+    echo 'ip addr add 192.0.2.1/24 dev eth1; ip link set eth1 up; exec udhcpd -f /dhcp.conf' >/mnt/default
   """)
   let links = %*{"0":{"vm":router,"interface":1}}
   change(router, %*{"links":{"1":{"vm":client,"interface":0}}})
@@ -655,7 +654,7 @@ EOF
   eventually "192.0.2.10" in exec(client, "ip addr show eth0")
   exec(client, checkLease)
 
-  # A container's default command must see the peer route on its first run.
+  # An image's default command must see the peer route on its first run.
   api("stop", %*{"vm": p})
   change(router, %*{"uplink":"outbound"})
   api("start", %*{"vm": p})
@@ -695,18 +694,18 @@ example "Connect and disconnect a running VM without rebooting":
 # Boot images and checkpoints
 
 if existsEnv("PASIV_IMAGES"):
-  for mode in ["systemd", "uefi", "windows"]:
+  for mode in ["linux", "uefi", "windows"]:
     when not defined(amd64):
       if mode == "windows": continue
     example "Boot the installed image with " & mode:
       let p = createVm(%*{"mode": mode, "backend": "cloud-hypervisor", "uplink": "shared"})
-      let image = getEnv(if mode == "systemd": "SYSTEMD_IMAGE" else: "UEFI_IMAGE")
+      let image = getEnv(if mode == "linux": "SYSTEMD_IMAGE" else: "UEFI_IMAGE")
       let disk = store / p / "disk"
       # Test fixtures are trusted raw images. Never mount a VM disk here.
       doAssert execCmd("dd if=" & quoteShell(image) & " of=" & disk & " conv=notrunc bs=1M status=none") == 0
       api("start", %*{"vm": p})
-      if mode == "systemd":
-        exec(p, "for i in 1 2 3 4 5; do test -e /run/started && exit 0; /bin/busybox sleep 1; done; exit 1")
+      if mode == "linux":
+        api("sync", %*{"vm":p}) # The systemd proof service publishes readiness.
       else:
         expectError("sync", %*{"vm": p})
         let ip = network(p)[0].str
@@ -897,7 +896,7 @@ example "Reject invalid namespaces and resource selectors":
   expectError("get", %*{"kind": "vm", "id": ""})
   expectError("create", %*{"kind":"vm","spec":{"uplink":true}})
   expectError("create", %*{"kind": "vm", "watch": true, "spec": {}})
-  for invalid in [%*{"mode": "initrd"}, %*{"mode": "exec"}, %*{"args": ["sh"]}, %*{"stop_on_exit": true}]:
+  for invalid in [%*{"mode":"systemd"}, %*{"mode":"container"}, %*{"mode": "initrd"}, %*{"mode": "exec"}, %*{"args": ["sh"]}, %*{"stop_on_exit": true}]:
     expectError("create", %*{"kind": "vm", "spec": invalid})
 
 example "Reject conflicting boot options and duplicate main workloads":
@@ -905,10 +904,11 @@ example "Reject conflicting boot options and duplicate main workloads":
   expectError("start", %*{"vm": id, "initrd": true, "exec": true})
   api("start", %*{"vm": id, "initrd": true})
   expectError("exec", %*{"vm": id, "args": ["true"]})
-  let job = request("exec", %*{"vm": id, "main": true, "args": ["sleep", "60"]})
+  let job = session(id, %*{"Main":{"tty":false, "args":["sleep", "60"]}})
   doAssert job.receive().hasKey("Attached")
-  let duplicate = raw("exec", %*{"vm": id, "main": true, "args": ["true"]})
-  doAssert duplicate.hasKey("Error")
+  let duplicate = session(id, %*{"Main":{"args":["true"], "tty":false}})
+  doAssert duplicate.receive().hasKey("Error")
+  duplicate.close()
   job.close()
   expectError("stop", %*{"vm": id, "timeout": 30})
   destroy(id)
@@ -1034,9 +1034,9 @@ example "Isolate resources and watches while sharing selected uplinks":
     doAssert snapshot["vms"] == newJArray()
     doAssert snapshot["global"] == global
     doAssert api("metrics")["vms"] == %0
-    for op in ["get", "metrics", "kill", "serial", "export", "exec", "attach", "update"]:
+    for op in ["get", "metrics", "kill", "serial", "export", "vsock", "update"]:
       let fields = if op in ["get", "update"]: %*{"kind": "vm", "id": a} else: %*{"vm": a}
-      if op == "exec": fields["args"] = %*["true"]; fields["main"] = %false
+      if op == "vsock": fields["port"] = %1025
       if op == "update":
         fields["generation"] = %1
         fields["spec"] = uplink
@@ -1108,7 +1108,7 @@ if existsEnv("PASIV_TEST_SUBNETS"):
 example "Force a shutdown when the main command ignores SIGTERM":
   let p = createVm()
   api("start", %*{"vm": p, "initrd": true})
-  let job = request("exec", %*{"vm": p, "main": true, "args": ["sh", "-c", "trap '' TERM; touch /tmp/ready; exec sleep 3600"]})
+  let job = session(p, %*{"Main":{"tty":false, "args":["sh", "-c", "trap '' TERM; touch /tmp/ready; exec sleep 3600"]}})
   doAssert job.receive().hasKey("Attached")
   job.close()
   exec(p, "while ! test -e /tmp/ready; do sleep .1; done")
@@ -1134,7 +1134,7 @@ example "Pause, resume, explicitly restart and power off":
   api("resume", %*{"vm":id})
   doAssert first == bootId()
   api("restart", %*{"vm":id})
-  doAssert status(id)["boot"] == %"container" and first != bootId()
+  doAssert status(id)["boot"] == %"linux" and first != bootId()
   let second = bootId()
   try: exec(id, "reboot -f")
   except IOError: discard

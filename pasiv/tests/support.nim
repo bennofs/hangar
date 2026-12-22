@@ -31,6 +31,23 @@ proc prepare*(id: string, command = "") =
     mount /dev/vda /mnt
     mkdir /mnt/bin /mnt/run
     cp /bin/busybox /mnt/bin/
+    # Install the tools session server as part of this test image.
+    cp /init /mnt/bin/sessions
+    cat >/mnt/.pasiv-init <<'INIT'
+#!/bin/sh
+export PATH=/bin
+trap 'poweroff -f' USR2
+/bin/sessions --sessions </dev/null &
+/run/pasiv-agent </dev/null &
+while ! test -e /run/pasiv-start || ! test -e /run/pasiv-sessions; do sleep 0.01; done
+echo ok >/run/pasiv-ready
+if test "$PASIV_EXEC" = 0 && test -f /default; then
+  sh -e /default
+  echo $? >/run/pasiv-exit
+fi
+while :; do sleep 0.1; done
+INIT
+    chmod +x /mnt/.pasiv-init
     for app in $(busybox --list); do ln -sf busybox /mnt/bin/$app; done
   """ & command & "\numount /mnt")
   api("stop", %*{"vm": id})

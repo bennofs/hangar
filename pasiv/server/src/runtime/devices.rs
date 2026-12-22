@@ -87,7 +87,7 @@ fn scan(v: &Vm, rescan: bool) -> Result<BTreeSet<String>> {
 }
 
 fn attach(v: &Vm, id: &str, a: &Attachment) -> Result<Option<String>> {
-    if v.machine.backend == Backend::Firecracker {
+    if v.machine.boot.backend == Backend::Firecracker {
         let before = scan(v, false)?;
         api(
             v,
@@ -121,7 +121,7 @@ pub fn attach_all(v: &mut Vm) -> Result<()> {
 
 fn detach(v: &Vm, id: &str, a: &Attachment) -> Result<()> {
     let pin = v.dir().join("pins").join(&a.path(id)[1..]);
-    if v.machine.backend == Backend::Firecracker {
+    if v.machine.boot.backend == Backend::Firecracker {
         guest(
             v,
             Guest::PmemRemove(a.pci.clone().context("missing pmem PCI address")?),
@@ -149,7 +149,7 @@ fn detach(v: &Vm, id: &str, a: &Attachment) -> Result<()> {
 }
 
 pub fn resize_disk(v: &Vm, size: u64) -> Result<()> {
-    if v.machine.backend == Backend::Firecracker {
+    if v.machine.boot.backend == Backend::Firecracker {
         api(
             v,
             "PATCH",
@@ -177,7 +177,7 @@ pub fn update(v: &Vm, next: &mut Vm, touched: &mut bool) -> Result<()> {
         let id = format!("slot{slot}");
         let (path, _) = volumes::resolve(next, r)?;
         let size = path.metadata()?.len();
-        if v.machine.backend == Backend::CloudHypervisor {
+        if v.machine.boot.backend == Backend::CloudHypervisor {
             ensure!(
                 size.is_multiple_of(2 << 20),
                 "Cloud Hypervisor pmem requires a multiple of 2 MiB"

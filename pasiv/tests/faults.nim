@@ -400,16 +400,20 @@ proc background(point: string, crash: bool) =
       try: exec(id, "echo test >/dev/ttyS0")
       except IOError, OSError:
         if not crash: raise
-    of "lock.report.write":
-      let job = request("exec", %*{"vm": id, "main": true, "args": ["true"]})
+    of "exit.received":
+      # Lose the first report before commit. The guest must reconnect even
+      # when the supervisor itself restarts and rebinds the listener.
+      let job = session(id, %*{"Main":{"tty":false,"args":["sh","-c","exit 23"]}})
       defer: job.close()
       doAssert job.receive().hasKey("Attached")
-      doAssert job.receive()["Exit"] == %0
-    else: discard # report.read is polled by the supervisor
+      doAssert job.receive()["Exit"] == %23
+    else: raiseAssert "unexpected background fault"
     eventually not fileExists(store / "fault")
   if crash or point == "lock.vm.startup":
     eventually restarts(unit) > previous and listening(store / (id & ".sock"))
-  if point == "lock.report.write": eventually state(id) == "stopped"
+  if point == "exit.received":
+    eventually state(id) == "stopped"
+    doAssert status(id)["exit"][0] == %23
   let recovered = invariants()
   if crash: exerciseRecovered(recovered)
 
@@ -423,11 +427,11 @@ proc guestLock(point: string, crash: bool) =
   try:
     exec(id, "echo " & quoteShell(marker) & " >/run/pasiv-fault")
     if point == "lock.main.attach":
-      let s = request("attach", %*{"vm": id})
+      let s = session(id, %"Attach")
       s.close()
     elif point == "lock.exec.output":
       exec(id, "echo output")
-    elif point != "lock.exit.status":
+    else:
       # Send all frames together. Even a dropped EOF must not strand the
       # test waiting for a response on the affected connection.
       let s = connect()
@@ -435,8 +439,7 @@ proc guestLock(point: string, crash: bool) =
       let interactive = point.startsWith("lock.input.") or point == "lock.console.disconnect"
       let script = if interactive: "echo ready; sleep 60" else: "echo ready"
       var buf: string
-      buf.encode(message("exec", %*{"vm": id, "main": true, "tty": interactive,
-                                    "args": ["sh", "-c", script]}))
+      buf.encodeSession(id, %*{"Main":{"tty":interactive,"args":["sh", "-c", script]}})
       if interactive:
         buf.encode(%*{"Size": [24, 80]})
         buf.encodeDataFrame("input\n")
@@ -496,7 +499,7 @@ proc sweep() =
   attempt "atomic replacement": atomicReplace()
   for crash in [true, false]:
     if not crash and existsEnv("PASIV_CRASHES_ONLY"): continue
-    for point in ["lock.vm.startup", "lock.serial.write", "lock.report.read", "lock.report.write"]:
+    for point in ["lock.vm.startup", "lock.serial.write", "exit.received"]:
       attempt point & " crash=" & $crash: background(point, crash)
     for point in guestPoints:
       attempt point & " crash=" & $crash: guestLock(point, crash)
@@ -630,7 +633,9 @@ block:
   api("start", %*{"vm": source, "exec": true})
   let guest = source
   exec(guest, "echo lock.main.launch > /run/pasiv-fault")
-  let reply = raw("exec", %*{"vm": guest, "main": true, "args": ["true"]})
+  let job = session(guest, %*{"Main":{"args":["true"],"tty":false}})
+  let reply = job.receive()
+  job.close()
   doAssert "injected lock.main.launch" in bytes(reply["Error"])
   exec(guest, "test ! -e /run/pasiv-fault")
   exec(source, "true")

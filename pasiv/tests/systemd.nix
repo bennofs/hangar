@@ -12,6 +12,15 @@ pkgs.runCommand "pasiv-systemd.raw" {
       ${pkgs.util-linuxMinimal.lib}/lib/libmount.so.1 ${pkgs.kmod.lib}/lib/libkmod.so.2 > runtime
     while read -r p; do install -Dm755 "$p" "fs$p"; done < runtime
   ln -s ${pkgs.systemd}/lib/systemd/systemd fs/usr/lib/systemd/systemd
+  cat > fs/.pasiv-init <<'INIT'
+  #!/bin/sh
+  echo '#!/bin/sh' >/run/pasiv-poweroff
+  echo 'kill -38 1' >>/run/pasiv-poweroff
+  /bin/busybox chmod +x /run/pasiv-poweroff
+  /run/pasiv-agent </dev/null &
+  exec /usr/lib/systemd/systemd
+  INIT
+  chmod +x fs/.pasiv-init
   echo ID=pasiv-fixture > fs/etc/os-release
   # The minimal fixture has no distribution shutdown units.
   cat > fs/etc/systemd/system/poweroff.target <<'UNIT'
@@ -39,7 +48,7 @@ pkgs.runCommand "pasiv-systemd.raw" {
   DefaultDependencies=no
   [Service]
   Type=oneshot
-  ExecStart=/bin/busybox touch /run/started
+  ExecStart=/bin/sh -c 'echo ok >/run/pasiv-ready'
   UNIT
   truncate -s 48M "$out"
   mkfs.ext4 -q -F -d fs "$out"

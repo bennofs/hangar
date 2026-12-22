@@ -4,11 +4,11 @@ pub fn boot_mib(v: &Vm) -> u64 {
     // Cloud Hypervisor cannot restore virtio-mem with CopyOnWrite.
     // Free page reporting is independent of memory hotplug.
     let memory = v.live.memory;
-    if v.machine.backend == Backend::CloudHypervisor {
+    if v.machine.boot.backend == Backend::CloudHypervisor {
         return memory;
     }
     memory.min(match v.mode() {
-        BootMode::Linux | BootMode::Exec | BootMode::Container | BootMode::Systemd => 256,
+        BootMode::Linux | BootMode::Exec => 256,
         BootMode::Initrd | BootMode::Uefi | BootMode::Windows => memory,
     })
 }
@@ -35,7 +35,7 @@ pub fn validate(machine: &Machine, capacity: u64) -> Result<()> {
         "memory target outside host or boot limits"
     );
     ensure!(
-        machine.backend != Backend::Firecracker || mib.is_multiple_of(2),
+        machine.boot.backend != Backend::Firecracker || mib.is_multiple_of(2),
         "Firecracker memory must be a multiple of 2 MiB"
     );
     validate_balloon(machine.balloon_mib, mib)
@@ -161,7 +161,7 @@ fn send_balloon(v: &mut Vm) -> Result<()> {
     let mib = v.machine.balloon_mib;
     v.live.balloon_pending = false;
     v.live.balloon_applied = Some(Instant::now());
-    match v.machine.backend {
+    match v.machine.boot.backend {
         Backend::Firecracker => api(v, "PATCH", "/balloon", json!({"amount_mib":mib}))?,
         Backend::CloudHypervisor => api(
             v,
@@ -175,7 +175,7 @@ fn send_balloon(v: &mut Vm) -> Result<()> {
 
 fn balloon_mib(v: &Vm) -> Option<u32> {
     let get = |path| vmm_request(v, "GET", path, Value::Null).ok();
-    let mib = match v.machine.backend {
+    let mib = match v.machine.boot.backend {
         Backend::Firecracker => get("/balloon/statistics")?["actual_mib"].as_u64()?,
         Backend::CloudHypervisor => {
             // Fixed RAM: vm.info subtracts the actual balloon from configured RAM.
@@ -296,7 +296,7 @@ mod tests {
     fn tools_ignore_disk_memory_targets() -> Result<()> {
         for backend in [Backend::Firecracker, Backend::CloudHypervisor] {
             let mut v = Vm::new("tools", Machine::default())?;
-            v.machine.backend = backend;
+            v.machine.boot.backend = backend;
             v.live.active = Some(BootMode::Initrd);
             for requested in [0, 256, 1536] {
                 v.machine.memory_mib = requested;
@@ -307,7 +307,7 @@ mod tests {
                 assert_eq!(v.live.plugged_mib, Some(host));
                 assert_eq!(target_mib(&v), host);
             }
-            v.live.active = Some(BootMode::Container);
+            v.live.active = Some(BootMode::Linux);
             supervisor::capacity(&mut v)?;
             assert_eq!(target_mib(&v), 1536);
         }

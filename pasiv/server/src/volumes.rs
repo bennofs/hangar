@@ -188,7 +188,7 @@ pub fn resolve(v: &Vm, r: &VolumeRef) -> Result<(PathBuf, bool)> {
 pub fn pin(v: &Vm, r: &VolumeRef, id: &str, dir: &Path) -> Result<Attachment> {
     let (path, ro) = resolve(v, r)?;
     let size = path.metadata()?.len();
-    if id != "disk" && v.machine.backend == Backend::CloudHypervisor {
+    if id != "disk" && v.machine.boot.backend == Backend::CloudHypervisor {
         ensure!(
             size.is_multiple_of(2 << 20),
             "Cloud Hypervisor pmem requires a multiple of 2 MiB"

@@ -125,9 +125,7 @@ enum BootMode {
     Initrd,
     Exec,
     #[default]
-    Container,
     Linux,
-    Systemd,
     Uefi,
     Windows,
 }
@@ -188,25 +186,44 @@ enum Access {
 
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
-struct Machine {
-    extensions: BTreeMap<String, Value>,
+struct BootConfig {
     backend: Backend,
     nested: bool,
-    memory_mib: u64,
-    balloon_mib: u32,
     #[serde(deserialize_with = "persistent_mode")]
     mode: BootMode,
+    interfaces: u8,
+    tty: bool,
+    init_args: Vec<String>,
+}
+impl Default for BootConfig {
+    fn default() -> Self {
+        Self {
+            backend: Backend::default(),
+            nested: false,
+            mode: BootMode::default(),
+            interfaces: 2,
+            tty: false,
+            init_args: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+struct Machine {
+    #[serde(flatten)]
+    boot: BootConfig,
+    extensions: BTreeMap<String, Value>,
+    memory_mib: u64,
+    balloon_mib: u32,
     checkpoint: Checkpoint,
     guest_checkpoint: bool,
     exportable: bool,
-    tty: bool,
     uplink: Access,
     frozen: bool,
     links: BTreeMap<String, Link>,
-    interfaces: u8,
     volumes: BTreeMap<String, Volume>,
     disk: VolumeRef,
-    init_args: Vec<String>,
     pmems: u8,
     pmem_links: BTreeMap<String, VolumeRef>,
 }
@@ -249,26 +266,21 @@ impl Machine {
 impl Default for Machine {
     fn default() -> Self {
         Self {
+            boot: BootConfig::default(),
             extensions: BTreeMap::new(),
-            backend: Backend::default(),
-            nested: false,
             memory_mib: 0,
             balloon_mib: 0,
-            mode: BootMode::default(),
             checkpoint: Checkpoint::default(),
             guest_checkpoint: false,
             exportable: true,
-            tty: false,
             uplink: Access::None,
             frozen: false,
             links: Default::default(),
-            interfaces: 2,
             volumes: BTreeMap::from([("root".into(), Volume::default())]),
             disk: VolumeRef {
                 volume: "root".into(),
                 vm: None,
             },
-            init_args: Vec::new(),
             pmems: 0,
             pmem_links: BTreeMap::new(),
         }
@@ -317,7 +329,7 @@ struct Runtime {
     #[serde(skip)]
     watch: Option<Arc<runtime::Watch>>,
     #[serde(skip)]
-    report: Arc<Mutex<Option<i32>>>,
+    report: Option<runtime::ExitReport>,
     #[serde(skip)]
     log: Arc<Mutex<VecDeque<u8>>>,
     #[serde(skip)]
@@ -361,11 +373,7 @@ struct Vm {
 
 impl Vm {
     fn mode(&self) -> BootMode {
-        self.live.active.unwrap_or(self.machine.mode)
-    }
-    fn linux_init(&self) -> bool {
-        self.machine.mode == BootMode::Linux
-            && matches!(self.mode(), BootMode::Linux | BootMode::Exec)
+        self.live.active.unwrap_or(self.machine.boot.mode)
     }
     fn saved(&self) -> Checkpoint {
         match (self.checkpoint, self.live.saved_mode) {
@@ -445,19 +453,19 @@ impl Vm {
             runtime::memory::validate(m, supervisor::host_capacity()?.1)?;
         }
         ensure!(
-            !m.mode.firmware() || m.backend == Backend::CloudHypervisor,
+            !m.boot.mode.firmware() || m.boot.backend == Backend::CloudHypervisor,
             "firmware requires cloud-hypervisor"
         );
         ensure!(
-            m.mode != BootMode::Windows || cfg!(target_arch = "x86_64"),
+            m.boot.mode != BootMode::Windows || cfg!(target_arch = "x86_64"),
             "Windows requires x86-64"
         );
         ensure!(
-            !m.nested || cfg!(target_arch = "x86_64"),
+            !m.boot.nested || cfg!(target_arch = "x86_64"),
             "nested virtualization requires x86-64"
         );
         ensure!(
-            m.interfaces > 0 || m.uplink == Access::None,
+            m.boot.interfaces > 0 || m.uplink == Access::None,
             "no uplink interface"
         );
         volumes::validate(self)?;
@@ -482,7 +490,9 @@ impl Vm {
                 "invalid peer VLAN"
             );
             ensure!(
-                i.to_string() == port && i < m.interfaces && (i != 0 || m.uplink == Access::None),
+                i.to_string() == port
+                    && i < m.boot.interfaces
+                    && (i != 0 || m.uplink == Access::None),
                 "unavailable interface"
             );
             ensure!(!peer.vm.is_empty() && peer.vm != self.id, "invalid peer");
@@ -629,20 +639,23 @@ mod tests {
     fn vm_spec_defaults_and_unknown_fields() {
         let spec: Machine = serde_json::from_value(json!({"tty":true})).unwrap();
         assert!(spec.uplink == Access::None && !spec.frozen && spec.links.is_empty());
-        assert!(spec.tty);
-        assert!(!spec.nested);
+        assert!(spec.boot.tty);
+        assert!(!spec.boot.nested);
         assert!(!spec.guest_checkpoint);
         assert!(spec.exportable);
         assert_eq!(spec.memory_mib, 0);
         assert_eq!(spec.balloon_mib, 0);
         let nested: Machine = serde_json::from_value(json!({"nested":true})).unwrap();
-        assert!(nested.nested);
+        assert!(nested.boot.nested);
         assert_eq!(serde_json::to_value(nested).unwrap()["nested"], true);
-        assert!(spec.mode == BootMode::Container);
+        assert!(spec.boot.mode == BootMode::Linux);
         assert!(spec.checkpoint == Checkpoint::Full);
         for invalid in [
             json!({"mode":"initrd"}),
             json!({"mode":"exec"}),
+            json!({"mode":"container"}),
+            json!({"mode":"systemd"}),
+            json!({"boot":{}}),
             json!({"args":[]}),
             json!({"stop_on_exit":false}),
             json!({"checkpoint":false}),
@@ -657,9 +670,9 @@ mod tests {
                 "{invalid}"
             );
         }
-        assert_eq!(spec.interfaces, 2);
+        assert_eq!(spec.boot.interfaces, 2);
         let explicit: Machine = serde_json::from_value(json!({"interfaces": 5})).unwrap();
-        assert_eq!(explicit.interfaces, 5);
+        assert_eq!(explicit.boot.interfaces, 5);
         assert!(serde_json::from_value::<Machine>(json!({"vm":"v","extra":0})).is_err());
     }
 

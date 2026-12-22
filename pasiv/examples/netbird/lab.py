@@ -24,10 +24,12 @@ def request(op, **fields):
     with socket.socket(socket.AF_UNIX) as sock:
         sock.connect("/run/pasiv.sock")
         stream = sock.makefile("rwb")
+        args = fields.pop("args", None)
         fields["namespace"] = namespace
         send(stream, dict(version=1, op=op, **fields))
-        if op != "exec":
+        if args is None:
             return receive(stream)
+        send(stream, {"Run": dict(args=args, tty=False)})
         while chunk := sys.stdin.buffer.read(32768):
             send(stream, {"Data": chunk})
         send(stream, "Eof")
@@ -73,4 +75,4 @@ elif sys.argv[1] in ("start", "remove"):
             request("delete", kind="vm", id=vm)
 else:
     lab, index, *args = sys.argv[1:]
-    request("exec", vm=lab.split(",")[int(index)], args=args, tty=False, main=False)
+    request("vsock", vm=lab.split(",")[int(index)], port=1025, args=args)

@@ -400,7 +400,7 @@ pub fn tap(v: &Vm) -> Result<()> {
     ])?;
     let mut taps = String::new();
     let mut filters = String::new();
-    for i in 0..v.machine.interfaces {
+    for i in 0..v.machine.boot.interfaces {
         writeln!(taps, "tuntap add dev tap{i} mode tap user {}", v.live.uid)?;
         writeln!(taps, "link set tap{i} up")?;
         writeln!(filters, "qdisc add dev tap{i} clsact")?;

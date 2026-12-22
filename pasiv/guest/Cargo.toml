@@ -6,7 +6,6 @@ edition = "2024"
 [dependencies]
 anyhow.workspace = true
 rustix = { workspace = true, features = ["event", "fs", "mount", "process", "pty", "system", "termios", "time"] }
-rustix-libc-wrappers = { version = "0.1", features = ["process"] }
 nix = { workspace = true, features = ["signal"] }
 signal-hook.workspace = true
 socket2.workspace = true

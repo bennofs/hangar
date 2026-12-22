@@ -21,6 +21,12 @@ def request(op, **fields):
     return sock
 
 
+def run(vm, args):
+    sock = request("vsock", vm=vm, port=1025)
+    sock.sendall(cbor2.dumps({"Run": {"args": args, "tty": False}}))
+    return sock
+
+
 def api(op, **fields):
     with request(op, **fields) as sock:
         with sock.makefile("rb") as stream:
@@ -295,7 +301,7 @@ if Path("/proxy.wasm").exists():
 
 busy = ["sh", "-c", "while :; do :; done & while :; do :; done"]
 print("CPU saturation")
-with request("exec", vm=vm, main=False, args=busy):
+with run(vm, busy):
     usage = counter("cpu.stat", "usage_usec")
     sample(4)
     delta = counter("cpu.stat", "usage_usec") - usage
@@ -307,7 +313,7 @@ with request("exec", vm=vm, main=False, args=busy):
     api("start", vm=other, initrd=True)
     peer = guests / f"pasiv-{other}.slice"
     assert int((peer / "cpu.weight").read_text()) == 400
-    with request("exec", vm=other, main=False, args=busy):
+    with run(other, busy):
         time.sleep(1)
         before = [counter("cpu.stat", "usage_usec", group) for group in (workload, peer)]
         sample(4)
@@ -319,11 +325,11 @@ with request("exec", vm=vm, main=False, args=busy):
     api("kill", vm=other)
 api("cpu", vm=vm, weight=100)
 api("start", vm=vm, initrd=True)
-with request("exec", vm=vm, main=False, args=busy):
+with run(vm, busy):
     print("CPU and memory pressure")
     kills = counter("memory.events", "oom_kill")
     high = counter("memory.events", "high")
-    with request("exec", vm=vm, main=False, args=["sh", "-ec",
+    with run(vm, ["sh", "-ec",
                  "mkdir /load; mount -t tmpfs -o size=1G tmpfs /load; "
                  "dd if=/dev/zero of=/load/data bs=1M count=800"]):
         # Spend time in reclaim, then let allocations reach the hard cap.

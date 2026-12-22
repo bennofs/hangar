@@ -140,8 +140,18 @@ proc bytes*(data: JsonNode): string =
     return data.str
   for b in data: result.add char(b.getInt)
 
+proc encodeSession*(buf: var string, vm: string, guest: JsonNode) =
+  buf.encode(message("vsock", %*{"vm": vm, "port": 1025}))
+  buf.encode(guest)
+
+proc session*(vm: string, guest: JsonNode): Socket =
+  result = connect()
+  var buf: string
+  buf.encodeSession(vm, guest)
+  result.send(buf)
+
 proc exec*(vm, script: string): string {.discardable.} =
-  let s = request("exec", %*{"vm": vm, "main": false, "args": ["sh", "-c", script]})
+  let s = session(vm, %*{"Run":{"args":["sh", "-c", script], "tty":false}})
   defer: s.close()
   while true:
     let v = check(s.receive())
