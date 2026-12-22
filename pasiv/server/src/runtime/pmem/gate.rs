@@ -305,12 +305,12 @@ pub fn serve(initial: &str) -> Result<()> {
     set_thread_gid(Gid::from_raw(65534))?;
     set_thread_uid(Uid::from_raw(65534))?;
     let notifier = session.notifier();
-    thread::spawn(move || {
+    thread::Builder::new().spawn(move || {
         if let Err(e) = gate.control(listener, notifier) {
             eprintln!("pmem control: {e}");
             std::process::exit(1);
         }
-    });
+    })?;
     session.run()?;
     Ok(())
 }

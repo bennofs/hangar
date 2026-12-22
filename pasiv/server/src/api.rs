@@ -14,7 +14,7 @@ pub(crate) struct Request {
 #[serde(untagged)]
 pub(crate) enum Operation {
     Broker(BrokerOp),
-    Supervisor(SupervisorOp),
+    Supervisor(VmControl),
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -104,63 +104,45 @@ pub(crate) struct LocalVolumeRef {
 }
 
 #[derive(Serialize, Deserialize)]
+pub(crate) struct VmControl {
+    pub vm: String,
+    #[serde(flatten)]
+    pub op: SupervisorOp,
+}
+
+#[derive(Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum SupervisorOp {
-    Sync {
-        vm: String,
-    },
-    Metrics {
-        vm: String,
-    },
-    Serial {
-        vm: String,
-    },
-    Export {
-        vm: String,
-    },
+    Sync {},
+    Metrics {},
+    Serial {},
+    Export {},
     Start {
-        vm: String,
         #[serde(default)]
         initrd: bool,
         #[serde(default)]
         exec: bool,
     },
-    Restore {
-        vm: String,
-    },
-    Stop {
-        vm: String,
-    },
-
-    Restart {
-        vm: String,
-    },
-    Pause {
-        vm: String,
-    },
-    Resume {
-        vm: String,
-    },
+    Restore {},
+    Stop {},
+    Restart {},
+    Pause {},
+    Resume {},
     CloneRange {
-        vm: String,
         source: LocalVolumeRef,
         destination: LocalVolumeRef,
         source_offset: u64,
         destination_offset: u64,
         length: u64,
     },
-    Hash {
-        vm: String,
-    },
+    Hash {},
     Replace {
         #[serde(default)]
         allowed_extensions: Vec<String>,
-        vm: String,
         from: String,
         if_hash: String,
     },
     Copy {
-        vm: String,
         #[serde(
             default,
             deserialize_with = "destination",
@@ -168,12 +150,8 @@ pub(crate) enum SupervisorOp {
         )]
         to_namespace: Option<String>,
     },
-    Checkpoint {
-        vm: String,
-    },
-    Discard {
-        vm: String,
-    },
+    Checkpoint {},
+    Discard {},
 }
 
 fn destination<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
@@ -241,6 +219,21 @@ mod tests {
             }
             serde_cbor::from_slice::<Request>(&bytes).unwrap();
         }
+    }
+
+    #[test]
+    fn supervisor_command_keeps_flat_vm_target() -> anyhow::Result<()> {
+        use crate::{VmCommand, VmRequest};
+        let fields = json!({"namespace":"test","vm":"v","command":{
+            "Control":{"vm":"v","op":"start","initrd":true,"exec":false}
+        }});
+        let request: VmRequest = serde_cbor::from_slice(&serde_cbor::to_vec(&fields)?)?;
+        assert!(matches!(&request.command, VmCommand::Control(VmControl {
+            vm, op: SupervisorOp::Start {initrd: true, exec: false}
+        }) if vm == "v"));
+        let encoded: Value = serde_cbor::from_slice(&serde_cbor::to_vec(&request)?)?;
+        assert_eq!(encoded, fields);
+        Ok(())
     }
 
     #[test]

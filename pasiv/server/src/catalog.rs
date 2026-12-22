@@ -129,11 +129,13 @@ fn sequence(c: &Connection, ns: &str) -> Result<i64> {
         |r| r.get(0),
     )?)
 }
-fn event(c: &Connection, ns: &str, v: &Value) -> Result<()> {
-    let (kind, id) = ["vm", "metadata"]
+fn identity(v: &Value) -> Option<(&'static str, &str)> {
+    ["vm", "metadata"]
         .into_iter()
         .find_map(|k| v[k].as_str().map(|id| (k, id)))
-        .context("missing event identity")?;
+}
+fn event(c: &Connection, ns: &str, v: &Value) -> Result<()> {
+    let (kind, id) = identity(v).context("missing event identity")?;
     let seq = sequence(c, ns)? + 1;
     c.execute(
         "INSERT INTO events VALUES(?,?,?,?,?)",
@@ -407,6 +409,9 @@ fn watch_events(
 ) -> Result<Value> {
     s.set_write_timeout(Some(Duration::from_secs(30)))?;
     send(s, &initial)?;
+    // A watch only needs the selected object's identity after the first frame.
+    let target = identity(&initial).map(|(kind, id)| (kind, id.to_owned()));
+    drop(initial);
     let mut stmt = c.prepare(
         "SELECT seq,kind,resource_id,data FROM events WHERE namespace=? AND seq>? ORDER BY seq LIMIT 64",
     )?;
@@ -430,12 +435,13 @@ fn watch_events(
         for (next, kind, id, b) in events {
             ensure!(next == seq + 1, "watch lagged, reconnect");
             seq = next;
-            let single = initial["vm"].is_string() || initial["metadata"].is_string();
-            if single && initial[&kind] != id {
+            if let Some((k, key)) = &target
+                && (*k != kind || key != &id)
+            {
                 continue;
             }
             let v: Value = unpack(b)?;
-            if single && v["deleted"] == true {
+            if target.is_some() && v["deleted"] == true {
                 return Ok(v);
             }
             send(s, &v)?;

@@ -1,4 +1,5 @@
 use super::*;
+mod relay;
 
 pub(super) fn serve(pool: network::Pool) -> Result<()> {
     fs::create_dir_all(root())?;
@@ -118,24 +119,7 @@ fn dispatch(client: &UnixStream) -> Result<()> {
     client.set_read_timeout(Some(Duration::from_secs(30)))?;
     let ns = &request.namespace;
     let result = match request.op {
-        Operation::Supervisor(op @ (SupervisorOp::Export { .. } | SupervisorOp::Serial { .. })) => {
-            return stream_output(client, ns, op);
-        }
-        Operation::Supervisor(op @ SupervisorOp::Checkpoint { .. }) => {
-            let vm = load(&db()?, ns, op.target())?;
-            let mut input = BufReader::new(open_command(&vm, VmCommand::Control(op))?);
-            let first: Value = recv(&mut input)?;
-            if first["type"] == "captured" {
-                send(client, &first)?;
-                recv_limited(&mut input, 64 << 20)
-            } else {
-                Ok(first)
-            }
-        }
-        Operation::Supervisor(op) => {
-            let vm = load(&db()?, ns, op.target())?;
-            submit(&vm, VmCommand::Control(op))
-        }
+        Operation::Supervisor(op) => return stream_output(client, ns, op),
         Operation::Broker(BrokerOp::Vsock { vm, port }) => {
             ensure!(port == 1025, "unsupported guest port");
             let v = load(&db()?, ns, &vm)?;
@@ -145,29 +129,11 @@ fn dispatch(client: &UnixStream) -> Result<()> {
             );
             runtime::verify(&v)?;
             let guest = runtime::connect_guest(&v, port)?;
-            return relay(input, guest);
+            return relay::relay(input, guest);
         }
         Operation::Broker(op) => handle_request(client, input, ns, op),
     };
     reply(client, result)
-}
-
-// Keep both readers: either handshake can read the first payload bytes.
-// Once connected, EOF and I/O errors must never append a broker frame.
-fn relay(mut input: BufReader<UnixStream>, mut guest: BufReader<UnixStream>) -> Result<()> {
-    use std::{io::copy, net::Shutdown};
-    input.get_ref().set_read_timeout(None)?;
-    let mut upstream = guest.get_ref().try_clone()?;
-    let mut downstream = input.get_ref().try_clone()?;
-    thread::scope(|scope| {
-        scope.spawn(move || {
-            let _ = copy(&mut input, &mut upstream);
-            let _ = upstream.shutdown(Shutdown::Write);
-        });
-        let _ = copy(&mut guest, &mut downstream);
-        let _ = downstream.shutdown(Shutdown::Write);
-    });
-    Ok(())
 }
 
 fn validate_request(r: &Request) -> Result<()> {
@@ -175,8 +141,10 @@ fn validate_request(r: &Request) -> Result<()> {
     if !matches!(r.op, Operation::Broker(BrokerOp::ListNamespaces { .. })) {
         validate_namespace(&r.namespace)?;
     }
-    if let Operation::Supervisor(SupervisorOp::Copy {
-        to_namespace: Some(ns),
+    if let Operation::Supervisor(VmControl {
+        op: SupervisorOp::Copy {
+            to_namespace: Some(ns),
+        },
         ..
     }) = &r.op
     {
@@ -394,17 +362,27 @@ fn guest_session(
     }
 }
 
-fn stream_output(mut client: &UnixStream, ns: &str, op: SupervisorOp) -> Result<()> {
-    let vm = load(&db()?, ns, op.target())?;
-    let mut source = open_command(&vm, VmCommand::Control(op))?;
-    client.set_write_timeout(Some(Duration::from_secs(30)))?;
-    let mut buf = [0u8; 64 * 1024];
-    let n = source.read(&mut buf)?;
-    if n > 0 {
-        client.write_all(&buf[..n])?;
-        // Once output starts, an error reply would corrupt the stream.
-        let _ = std::io::copy(&mut source, &mut client);
+fn stream_output(client: &UnixStream, ns: &str, control: VmControl) -> Result<()> {
+    let vm = load(&db()?, ns, &control.vm)?;
+    if matches!(
+        control.op,
+        SupervisorOp::Export { .. } | SupervisorOp::Serial { .. }
+    ) {
+        client.set_write_timeout(Some(Duration::from_secs(30)))?;
     }
+    forward_reply(client, open_command(&vm, VmCommand::Control(control))?)
+}
+
+// The supervisor owns the framing, including intermediate checkpoint replies.
+fn forward_reply(mut client: &UnixStream, source: UnixStream) -> Result<()> {
+    use std::io::BufRead;
+    let mut source = BufReader::new(source);
+    ensure!(
+        !source.fill_buf()?.is_empty(),
+        "supervisor closed without a reply"
+    );
+    // Once a write has been attempted, even an error can leave a partial frame.
+    let _ = std::io::copy(&mut source, &mut client);
     Ok(())
 }
 
@@ -498,36 +476,25 @@ fn supervisor_socket(machine: &Vm, wait: bool) -> Result<Option<UnixStream>> {
 mod tests {
     use super::*;
     #[test]
-    fn raw_relay_preserves_handshake_read_ahead_and_half_closes() -> Result<()> {
-        use std::{io::BufRead, net::Shutdown};
-        let (mut client, input) = UnixStream::pair()?;
-        let (mut peer, guest) = UnixStream::pair()?;
-        let mut input = BufReader::new(input);
-        let mut guest = BufReader::new(guest);
-        let mut request = serde_cbor::to_vec(&json!({
-            "version":1, "namespace":"test", "op":"vsock", "vm":"v", "port":1025
-        }))?;
-        request.extend_from_slice(b"\x00\xffinput");
-        client.write_all(&request)?;
-        client.shutdown(Shutdown::Write)?;
-        let request: Request = recv(&mut input)?;
-        assert!(matches!(
-            request.op,
-            Operation::Broker(BrokerOp::Vsock { port: 1025, .. })
-        ));
-        peer.write_all(b"OK 42\noutput\xff")?;
-        guest.read_line(&mut String::new())?;
-        assert!(!input.buffer().is_empty() && !guest.buffer().is_empty());
-        let worker = thread::spawn(move || relay(input, guest));
-        let mut bytes = vec![];
-        peer.read_to_end(&mut bytes)?;
-        assert_eq!(bytes, b"\x00\xffinput");
-        peer.write_all(b"tail")?;
-        peer.shutdown(Shutdown::Write)?;
-        bytes.clear();
-        client.read_to_end(&mut bytes)?;
-        assert_eq!(bytes, b"output\xfftail");
-        worker.join().unwrap()
+    fn supervisor_replies_stream_before_completion() -> Result<()> {
+        let (client, output) = UnixStream::pair()?;
+        let (supervisor, source) = UnixStream::pair()?;
+        client.set_read_timeout(Some(Duration::from_secs(2)))?;
+        let mut client = BufReader::new(client);
+        let worker = thread::spawn(move || forward_reply(&output, source));
+        for frame in [
+            json!({"type":"captured"}),
+            json!({"type":"done","vm":{"id":"v"}}),
+        ] {
+            send(&supervisor, &frame)?;
+            assert_eq!(recv::<Value>(&mut client)?, frame);
+        }
+        drop(supervisor);
+        worker.join().unwrap()?;
+        let (supervisor, source) = UnixStream::pair()?;
+        drop(supervisor);
+        assert!(forward_reply(client.get_ref(), source).is_err());
+        Ok(())
     }
 
     #[test]

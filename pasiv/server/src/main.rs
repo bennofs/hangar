@@ -38,11 +38,11 @@ fn fault_point(name: &str, trace: bool) -> Result<()> {
 macro_rules! fault_point {
     ($name:literal) => {
         #[cfg(feature = "fault-injection")]
-        fault_point($name, true)?;
+        $crate::fault_point($name, true)?;
     };
     ($name:literal, $on_error:expr) => {
         #[cfg(feature = "fault-injection")]
-        if fault_point($name, false).is_err() {
+        if $crate::fault_point($name, false).is_err() {
             $on_error
         }
     };
@@ -509,30 +509,6 @@ struct MetadataSpec {
     data: Value,
 }
 
-impl SupervisorOp {
-    fn target(&self) -> &str {
-        use SupervisorOp::*;
-        match self {
-            Start { vm, .. }
-            | Restore { vm }
-            | Stop { vm }
-            | CloneRange { vm, .. }
-            | Hash { vm }
-            | Replace { vm, .. }
-            | Copy { vm, .. }
-            | Checkpoint { vm }
-            | Discard { vm }
-            | Restart { vm }
-            | Pause { vm }
-            | Resume { vm }
-            | Sync { vm }
-            | Export { vm }
-            | Metrics { vm }
-            | Serial { vm } => vm,
-        }
-    }
-}
-
 #[derive(Serialize, Deserialize)]
 struct SpecUpdate {
     generation: u64,
@@ -542,7 +518,7 @@ struct SpecUpdate {
 
 #[derive(Serialize, Deserialize)]
 enum VmCommand {
-    Control(SupervisorOp),
+    Control(VmControl),
     Update(SpecUpdate),
     Remove,
 }
