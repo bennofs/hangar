@@ -28,7 +28,7 @@ pub fn init() -> Result<BTreeSet<String>> {
     Ok(q.query_map([], |row| row.get(0))?
         .collect::<rusqlite::Result<_>>()?)
 }
-fn schema(c: &Connection) -> Result<()> {
+pub(super) fn schema(c: &Connection) -> Result<()> {
     c.execute_batch(
         "PRAGMA journal_mode=WAL;
     PRAGMA foreign_keys=ON;
@@ -134,7 +134,7 @@ fn identity(v: &Value) -> Option<(&'static str, &str)> {
         .into_iter()
         .find_map(|k| v[k].as_str().map(|id| (k, id)))
 }
-fn event(c: &Connection, ns: &str, v: &Value) -> Result<()> {
+pub(super) fn event(c: &Connection, ns: &str, v: &Value) -> Result<()> {
     let (kind, id) = identity(v).context("missing event identity")?;
     let seq = sequence(c, ns)? + 1;
     c.execute(
@@ -147,7 +147,7 @@ fn event(c: &Connection, ns: &str, v: &Value) -> Result<()> {
     )?;
     Ok(())
 }
-fn vm_status(v: &Vm) -> Result<Vec<u8>> {
+pub(super) fn vm_status(v: &Vm) -> Result<Vec<u8>> {
     pack(&(&v.live, v.checkpoint, v.lease, &v.state, v.graceful))
 }
 pub fn cpu_weight(c: &Connection, id: &str) -> Result<u16> {
@@ -161,10 +161,6 @@ pub fn cpu_weight(c: &Connection, id: &str) -> Result<u16> {
 // CPU policy belongs to the broker. Never publish a supervisor's cached value.
 fn refresh_cpu(c: &Connection, v: &mut Vm) -> Result<()> {
     v.cpu_weight = cpu_weight(c, &v.id)?;
-    if v.live.publishing_boot {
-        control::apply(v)?;
-        v.live.publishing_boot = false;
-    }
     Ok(())
 }
 
@@ -179,35 +175,26 @@ pub fn set_cpu(c: &mut Connection, ns: &str, id: &str, weight: u16) -> Result<Va
     v.cpu_weight = weight;
     let resource = v.resource();
     event(&t, ns, &resource)?;
-    if v.live.running && matches!(v.state.as_str(), "running" | "paused" | "stopping") {
+    if v.live.observed.running && matches!(v.state.as_str(), "running" | "paused" | "stopping") {
         control::apply(&v)?;
     }
     t.commit()?;
     Ok(resource)
 }
 
-pub fn save(v: &mut Vm) -> Result<()> {
-    let mut c = db()?;
-    let t = c.transaction_with_behavior(Immediate)?;
-    fault_point!("lock.catalog.save");
-    refresh_cpu(&t, v)?;
-    ensure!(
-        t.execute(
-            "UPDATE vms SET status=? WHERE id=? AND generation=?",
-            params![vm_status(v)?, v.id, v.generation]
-        )? == 1,
-        "stale VM"
-    );
-    event(&t, &v.namespace, &v.resource())?;
-    t.commit()?;
-    Ok(())
-}
 pub fn delete(v: &Vm) -> Result<()> {
     let _guard = volumes::lock()?;
     volumes::unused(v)?;
     let mut c = db()?;
     let t = c.transaction_with_behavior(Immediate)?;
     fault_point!("lock.catalog.delete");
+    let current = load(&t, &v.namespace, &v.id)?;
+    check_generation(v.generation, current.generation)?;
+    ensure!(
+        current.state == "stopped" && v.live.boot_id == current.live.boot_id,
+        "VM changed"
+    );
+    volumes::can_retire(&t, &current)?;
     delete_owned_metadata(&t, &v.namespace, &v.id)?;
     journal_storage(&t, v, None)?;
     ensure!(
@@ -506,6 +493,7 @@ pub fn create_vm(c: &mut Connection, ns: &str, new: NewVm<'_>) -> Result<Value> 
             m.links.clear();
             for spec in m.volumes.values_mut() {
                 spec.share.clear();
+                spec.id.clear();
             }
             for r in std::iter::once(&mut m.disk).chain(m.pmem_links.values_mut()) {
                 if r.vm.as_ref() == Some(&src.id) {
@@ -516,6 +504,8 @@ pub fn create_vm(c: &mut Connection, ns: &str, new: NewVm<'_>) -> Result<Value> 
         }
     };
     let mut v = Vm::new(ns, machine)?;
+    volumes::identify(&mut v, None)?;
+    v.live.owned = v.machine.volumes.clone();
     v.validate()?;
     stage_storage(c, source.map(|src| src.id.as_str()), &mut v, |c, v| {
         fs::create_dir(v.dir())?;
@@ -531,6 +521,15 @@ pub fn create_vm(c: &mut Connection, ns: &str, new: NewVm<'_>) -> Result<Value> 
         }
         let t = c.transaction_with_behavior(Immediate)?;
         fault_point!("lock.catalog.create");
+        if let Some(src) = source {
+            let current = load(&t, &src.namespace, &src.id)?;
+            ensure!(
+                src.generation == current.generation && src.live.boot_id == current.live.boot_id,
+                "source changed"
+            );
+        } else {
+            volumes::validate_imports(&t, v, None)?;
+        }
         t.execute("INSERT OR IGNORE INTO namespaces(name) VALUES(?)", [ns])?;
         t.execute(
             "INSERT INTO vms VALUES(?,?,?,?,?)",
@@ -573,16 +572,40 @@ fn copy_files(v: &mut Vm, from: &Vm, destination: Option<Slot>) -> Result<()> {
         }
         fs::set_permissions(state, fs::Permissions::from_mode(0o555))?;
         v.checkpoint = Some(slot);
-        v.live.saved_mode = from.live.saved_mode;
-        v.live.saved_devices.clone_from(&from.live.saved_devices);
+        v.live.observed.saved_mode = from.live.observed.saved_mode;
+        v.live
+            .observed
+            .saved_devices
+            .clone_from(&from.live.observed.saved_devices);
+        for a in v
+            .live
+            .observed
+            .saved_devices
+            .values_mut()
+            .filter(|a| a.reference.vm.is_none())
+        {
+            if from
+                .machine
+                .volumes
+                .get(&a.reference.volume)
+                .is_some_and(|src| src.id == a.id)
+                && let Some(volume) = v.machine.volumes.get(&a.reference.volume)
+            {
+                a.id.clone_from(&volume.id);
+            }
+        }
     }
     Ok(())
 }
 pub fn stage_publish<'a>(c: &'a mut Connection, v: &mut Vm) -> Result<Transaction<'a>> {
     let t = c.transaction_with_behavior(Immediate)?;
+    write_spec(&t, v)?;
+    Ok(t)
+}
+pub fn write_spec(t: &Transaction, v: &mut Vm) -> Result<()> {
     fault_point!("lock.catalog.publish");
-    refresh_cpu(&t, v)?;
-    assign_lease(&t, v)?;
+    refresh_cpu(t, v)?;
+    assign_lease(t, v)?;
     ensure!(
         t.execute(
             "UPDATE vms SET spec=?,status=?,generation=generation+1 WHERE id=? AND generation=?",
@@ -590,8 +613,8 @@ pub fn stage_publish<'a>(c: &'a mut Connection, v: &mut Vm) -> Result<Transactio
         )? == 1,
         "stale VM"
     );
-    event(&t, &v.namespace, &v.resource())?;
-    Ok(t)
+    event(t, &v.namespace, &v.resource())?;
+    Ok(())
 }
 
 pub fn free_lease(t: &Connection) -> Result<network::Lease> {
@@ -603,7 +626,7 @@ pub fn free_lease(t: &Connection) -> Result<network::Lease> {
     pool.allocate(&used)
 }
 
-fn assign_lease(t: &Connection, v: &mut Vm) -> Result<()> {
+pub(super) fn assign_lease(t: &Connection, v: &mut Vm) -> Result<()> {
     if v.machine.uplink != Access::None {
         if v.lease.is_none() {
             let l = free_lease(t)?;
@@ -613,7 +636,7 @@ fn assign_lease(t: &Connection, v: &mut Vm) -> Result<()> {
             )?;
             v.lease = Some(l);
         }
-    } else if v.lease.take().is_some() {
+    } else if v.state == "stopped" && v.lease.take().is_some() {
         t.execute("DELETE FROM leases WHERE vm=?", [&v.id])?;
     }
     Ok(())
@@ -635,7 +658,14 @@ pub fn replace_contents(
     next.generation += 1;
     next.machine = src.machine.clone();
     next.machine.frozen = target.machine.frozen;
+    for volume in next.machine.volumes.values_mut() {
+        volume.id.clear();
+    }
+    volumes::identify(&mut next, Some(target))?;
     next.live = Runtime {
+        boot_id: random(12)?,
+        applied_generation: next.generation,
+        owned: next.machine.volumes.clone(),
         storage: Some(random(12)?),
         ..Default::default()
     };
@@ -648,6 +678,13 @@ pub fn replace_contents(
         prepare(v)?;
         let t = stage_publish(c, v)?;
         fault_point!("lock.catalog.replace");
+        volumes::can_retire(&t, target)?;
+        let current = load(&t, &src.namespace, &src.id)?;
+        ensure!(
+            current.generation == src.generation && current.storage() == src.storage(),
+            "source changed"
+        );
+        volumes::validate_imports(&t, v, None)?;
         journal_storage(&t, target, Some(&target.id))?;
         t.execute("DELETE FROM storage_journal WHERE vm=?", [v.storage()])?;
         fault_point!("replace.staged");

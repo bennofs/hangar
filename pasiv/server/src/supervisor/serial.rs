@@ -71,7 +71,7 @@ pub(super) fn flush(v: &mut Vm) {
 pub(super) fn read(v: &Vm) -> Result<Vec<u8>> {
     let log = v.live.log.lock().unwrap();
     fault_point!("lock.serial.read");
-    if log.is_empty() && !v.live.running {
+    if log.is_empty() && !v.live.observed.running {
         drop(log);
         Ok(match File::open(v.dir().join("serial.log")) {
             Ok(f) => {

@@ -11,7 +11,7 @@ pub(super) fn verify(v: &Vm) -> Result<u32> {
     let jail = v.dir().join("tpm-jail");
     let exe = env::var("PASIV_SWTPM")?;
     verify_process(&p, uid, &jail, Path::new(&exe))?;
-    ensure!(uid != v.live.uid, "shared TPM and VMM identity");
+    ensure!(uid != v.live.observed.uid, "shared TPM and VMM identity");
     ensure!(
         same(&p.join("root/state"), &v.dir().join("tpm-state"))?
             && !p.join("root/dev/kvm").try_exists()?

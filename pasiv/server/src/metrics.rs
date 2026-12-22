@@ -29,7 +29,7 @@ pub fn namespace(machines: &[Vm]) -> Result<Value> {
     let mut running = 0;
     let mut disk_bytes = 0;
     for v in machines {
-        running += usize::from(v.live.running);
+        running += usize::from(v.live.observed.running);
         disk_bytes += disk_usage(&v.dir())?;
     }
     Ok(json!({"vms": machines.len(), "running_vms": running, "disk_bytes": disk_bytes}))

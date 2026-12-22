@@ -57,7 +57,7 @@ pub fn check() -> Result<()> {
         }
         let running = matches!(v.state.as_str(), "running" | "paused");
         ensure!(
-            v.live.running == running,
+            v.live.observed.running == running,
             "unexpected VM status for {}",
             v.id
         );

@@ -87,38 +87,38 @@ pub fn apply(v: &mut Vm) -> Result<()> {
             "guest memory cleanup failed"
         );
     }
-    v.live.plugged_mib = Some(observed);
+    v.live.observed.plugged_mib = Some(observed);
     v.live.memory_poll = None;
     Ok(())
 }
 
 // Use the same ordering for live changes and rollback. Deflate before
 // removing RAM and plug new RAM before increasing the balloon.
-pub fn update(v: &mut Vm, from: &Machine) -> Result<()> {
+pub fn update(v: &mut Vm, memory_mib: u64, balloon_mib: u32) -> Result<()> {
     let balloon = v.machine.balloon_mib;
-    if balloon < from.balloon_mib {
+    if balloon < balloon_mib {
         if v.live.balloon_pending {
             set_balloon(v)?;
         } else {
             send_balloon(v)?;
         }
     }
-    if v.machine.memory_mib != from.memory_mib
-        || (balloon > from.balloon_mib && v.live.plugged_mib != Some(target_mib(v)))
+    if v.machine.memory_mib != memory_mib
+        || (balloon > balloon_mib && v.live.observed.plugged_mib != Some(target_mib(v)))
     {
         apply(v)?;
     }
-    if balloon > from.balloon_mib {
+    if balloon > balloon_mib {
         set_balloon(v)?;
     }
-    if balloon != from.balloon_mib {
+    if balloon != balloon_mib {
         read_balloon(v);
     }
     Ok(())
 }
 
 pub fn poll(v: &mut Vm) -> bool {
-    if v.live.plugged_mib == Some(target_mib(v))
+    if v.live.observed.plugged_mib == Some(target_mib(v))
         || v.live
             .memory_poll
             .is_some_and(|t| t.elapsed() < Duration::from_secs(1))
@@ -129,7 +129,7 @@ pub fn poll(v: &mut Vm) -> bool {
     let Ok(actual) = actual_mib(v) else {
         return false;
     };
-    v.live.plugged_mib.replace(actual) != Some(actual)
+    v.live.observed.plugged_mib.replace(actual) != Some(actual)
 }
 
 pub fn validate_balloon(mib: u32, memory: u64) -> Result<()> {
@@ -146,6 +146,7 @@ pub fn set_balloon(v: &mut Vm) -> Result<()> {
     validate_balloon(mib, target_mib(v))?;
     if mib != 0
         && v.live
+            .observed
             .plugged_mib
             .is_some_and(|actual| actual < target_mib(v))
     {
@@ -190,19 +191,20 @@ fn balloon_mib(v: &Vm) -> Option<u32> {
 }
 
 pub fn read_balloon(v: &mut Vm) {
-    v.live.balloon_mib = balloon_mib(v);
+    v.live.observed.balloon_mib = balloon_mib(v);
     v.live.balloon_poll = Some(Instant::now());
 }
 
 pub fn poll_balloon(v: &mut Vm) -> bool {
     if v.live.balloon_pending
         && v.live
+            .observed
             .plugged_mib
             .is_some_and(|actual| actual >= target_mib(v))
     {
         v.live.balloon_pending = set_balloon(v).is_err();
     }
-    let previous = v.live.balloon_mib;
+    let previous = v.live.observed.balloon_mib;
     if (v.machine.balloon_mib == 0 && previous == Some(0) && v.live.balloon_poll.is_some())
         || v.live
             .balloon_poll
@@ -214,6 +216,7 @@ pub fn poll_balloon(v: &mut Vm) -> bool {
     // Give the guest time to recover after deflation. Retry a missed
     // target even if the guest notification was lost.
     if v.live
+        .observed
         .balloon_mib
         .is_some_and(|mib| mib != v.machine.balloon_mib)
         && v.live
@@ -222,7 +225,7 @@ pub fn poll_balloon(v: &mut Vm) -> bool {
     {
         let _ = set_balloon(v);
     }
-    previous != v.live.balloon_mib
+    previous != v.live.observed.balloon_mib
 }
 
 #[cfg(test)]
@@ -235,7 +238,7 @@ mod tests {
         let dir = env::temp_dir().join(&v.id);
         v.live.storage = Some(dir.to_string_lossy().into_owned());
         v.live.memory = 2048;
-        v.live.plugged_mib = Some(2048); // Stale status from a prior boot.
+        v.live.observed.plugged_mib = Some(2048); // Stale status from a prior boot.
         fs::create_dir_all(dir.join("jail/io"))?;
         let listener = UnixListener::bind(dir.join("jail/io/api"))?;
         let server = thread::spawn(move || {
@@ -270,14 +273,14 @@ mod tests {
             }
         });
         apply(&mut v)?;
-        assert_eq!(v.live.plugged_mib, Some(384));
+        assert_eq!(v.live.observed.plugged_mib, Some(384));
         v.machine.balloon_mib = 512;
         set_balloon(&mut v)?;
         assert!(v.live.balloon_pending);
         assert!(poll(&mut v));
-        assert_eq!(v.live.plugged_mib, Some(2048));
+        assert_eq!(v.live.observed.plugged_mib, Some(2048));
         assert!(poll_balloon(&mut v));
-        assert_eq!(v.live.balloon_mib, Some(512));
+        assert_eq!(v.live.observed.balloon_mib, Some(512));
         assert!(!v.live.balloon_pending);
         server.join().unwrap();
         fs::remove_dir_all(dir)?;
@@ -297,17 +300,17 @@ mod tests {
         for backend in [Backend::Firecracker, Backend::CloudHypervisor] {
             let mut v = Vm::new("tools", Machine::default())?;
             v.machine.boot.backend = backend;
-            v.live.active = Some(BootMode::Initrd);
+            v.live.observed.active = Some(BootMode::Initrd);
             for requested in [0, 256, 1536] {
                 v.machine.memory_mib = requested;
                 supervisor::capacity(&mut v)?;
                 let host = supervisor::host_capacity()?.1;
                 // No VMM socket exists here. Tools must never request hotplug.
                 apply(&mut v)?;
-                assert_eq!(v.live.plugged_mib, Some(host));
+                assert_eq!(v.live.observed.plugged_mib, Some(host));
                 assert_eq!(target_mib(&v), host);
             }
-            v.live.active = Some(BootMode::Linux);
+            v.live.observed.active = Some(BootMode::Linux);
             supervisor::capacity(&mut v)?;
             assert_eq!(target_mib(&v), 1536);
         }
@@ -322,7 +325,7 @@ mod tests {
         assert_eq!(target_mib(v), 4098);
         v.machine.memory_mib = 256;
         assert_eq!(target_mib(v), 256);
-        v.live.active = Some(BootMode::Initrd);
+        v.live.observed.active = Some(BootMode::Initrd);
         assert_eq!(target_mib(v), 4098);
         for mib in [1, 254, 513, 4100] {
             v.machine.memory_mib = mib;

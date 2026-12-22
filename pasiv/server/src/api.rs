@@ -140,8 +140,30 @@ pub(crate) enum SupervisorOp {
         )]
         to_namespace: Option<String>,
     },
-    Checkpoint {},
-    Discard {},
+    Checkpoint {
+        #[serde(default)]
+        kind: Capture,
+    },
+    Discard {
+        #[serde(default)]
+        kind: DiscardKind,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Capture {
+    Disk,
+    #[default]
+    Full,
+}
+
+#[derive(Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum DiscardKind {
+    Ram,
+    #[default]
+    All,
 }
 
 fn destination<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
@@ -166,7 +188,8 @@ mod tests {
             json!({"op":"get_by_name","extension":"app","name":"key","watch":true}),
             json!({"op":"get","kind":"vm","id":"v"}),
             json!({"op":"create","allowed_extensions":["app"],"kind":"vm","spec":{}}),
-            json!({"op":"create","kind":"vm","spec":{"checkpoint":"disk"}}),
+            json!({"op":"checkpoint","vm":"v","kind":"disk"}),
+            json!({"op":"discard","vm":"v","kind":"ram"}),
             json!({"op":"create","kind":"metadata","spec":{"extension":"app","owner":{"vm":"v"},"data":null}}),
             json!({"op":"update","allowed_extensions":["app"],"kind":"metadata","id":"m","generation":1,"spec":{"extension":"app","owner":"global","data":0}}),
             json!({"op":"update","kind":"vm","id":"v","generation":1,"spec":{"tty":true}}),
@@ -215,12 +238,17 @@ mod tests {
     fn supervisor_command_keeps_flat_vm_target() -> anyhow::Result<()> {
         use crate::{VmCommand, VmRequest};
         let fields = json!({"namespace":"test","vm":"v","command":{
-            "Control":{"vm":"v","op":"start","initrd":true,"exec":false}
+            "Control":{"op":"start","initrd":true,"exec":false}
         }});
         let request: VmRequest = serde_cbor::from_slice(&serde_cbor::to_vec(&fields)?)?;
-        assert!(matches!(&request.command, VmCommand::Control(VmControl {
-            vm, op: SupervisorOp::Start {initrd: true, exec: false}
-        }) if vm == "v"));
+        assert_eq!(request.vm, "v");
+        assert!(matches!(
+            &request.command,
+            VmCommand::Control(SupervisorOp::Start {
+                initrd: true,
+                exec: false
+            })
+        ));
         let encoded: Value = serde_cbor::from_slice(&serde_cbor::to_vec(&request)?)?;
         assert_eq!(encoded, fields);
         Ok(())

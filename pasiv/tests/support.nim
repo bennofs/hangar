@@ -22,7 +22,17 @@ proc vm*(id: string): JsonNode = api("get", %*{"kind": "vm", "id": id})
 proc state*(id: string): string = vm(id)["status"]["state"].str
 proc status*(id: string): JsonNode = vm(id)["status"]
 proc updateVm*(id: string, generation: int, spec: JsonNode): JsonNode {.discardable.} =
-  api("update", %*{"kind": "vm", "id": id, "generation": generation, "spec": spec})
+  result = api("update", %*{"kind": "vm", "id": id, "generation": generation, "spec": spec})
+  if result["status"]["applied_generation"] == result["generation"]: return
+  let watch = request("get", %*{"kind":"vm","id":id,"watch":true})
+  defer: watch.close()
+  while true:
+    result = watch.receive().check()
+    doAssert result["generation"].getInt == generation + 1
+    let current = result["status"]
+    if current["errors"].len != 0: raise newException(IOError, $current["errors"])
+    if current["applied_generation"] == result["generation"]: return
+
 proc prepare*(id: string, command = "") =
   api("start", %*{"vm": id, "initrd": true})
   exec(id, """

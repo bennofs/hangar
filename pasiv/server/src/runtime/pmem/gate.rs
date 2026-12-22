@@ -20,7 +20,11 @@ const TARGET: u64 = SIZE - 2 * PAGE;
 
 // The two bytes are also the control reply and checkpoint format.
 #[derive(Clone)]
-struct Gate(Arc<Mutex<[u8; 2]>>, Arc<Mutex<Option<File>>>);
+struct Gate(
+    Arc<Mutex<[u8; 2]>>,
+    Arc<Mutex<Option<File>>>,
+    Arc<Mutex<Option<UnixStream>>>,
+);
 
 impl Gate {
     // Serialize the descriptor switch with each in-flight I/O. FOPEN_DIRECT_IO
@@ -47,6 +51,7 @@ impl Gate {
         }
         // Never block a vCPU in FUSE. The guest retries zero until invalidation.
         *state = [page, b'?'];
+        self.2.lock().unwrap().take();
         0
     }
 
@@ -78,6 +83,12 @@ impl Gate {
                 continue;
             }
             let mut state = self.0.lock().unwrap();
+            if cmd[0] == b'W' {
+                if state[1] != b'?' {
+                    *self.2.lock().unwrap() = Some(client);
+                }
+                continue;
+            }
             let complete = matches!(cmd[0], b'A' | b'E') && state[1] == b'?';
             if complete {
                 state[1] = cmd[0];
@@ -294,7 +305,7 @@ pub fn serve(initial: &str) -> Result<()> {
         matches!(&state, b"-E" | [b'0' | b'1', b'A' | b'B' | b'E']),
         "invalid pmem state"
     );
-    let gate = Gate(Arc::new(Mutex::new(state)), Arc::default());
+    let gate = Gate(Arc::new(Mutex::new(state)), Arc::default(), Arc::default());
     let listener = UnixListener::bind("pmem.sock")?;
     let mut config = Config::default();
     config.acl = SessionACL::All;
@@ -312,5 +323,23 @@ pub fn serve(initial: &str) -> Result<()> {
         }
     })?;
     session.run()?;
+    Ok(())
+}
+
+#[test]
+fn first_fault_wakes_watcher_once() -> Result<()> {
+    let (sender, mut receiver) = UnixStream::pair()?;
+    receiver.set_read_timeout(Some(Duration::from_secs(1)))?;
+    let gate = Gate(
+        Arc::new(Mutex::new(*b"0A")),
+        Arc::default(),
+        Arc::new(Mutex::new(Some(sender))),
+    );
+    assert_eq!(gate.load(b'0'), b'A');
+    assert!(gate.2.lock().unwrap().is_some());
+    assert_eq!(gate.load(b'1'), 0);
+    assert_eq!(receiver.read(&mut [0])?, 0);
+    assert_eq!(gate.load(b'1'), 0);
+    assert_eq!(*gate.0.lock().unwrap(), *b"1?");
     Ok(())
 }

@@ -302,9 +302,10 @@ proc scenario(op: string, point = "", mode = discover): seq[string] =
     defer: removeFile(trace)
     let reply = api(action, fields)
     if op == "kill": eventually state(source) == "stopped"
+    if op == "resize": eventually status(source)["applied_generation"] == reply["generation"]
     for name in lines(trace):
       # The GETs waiting for asynchronous cleanup belong to the test.
-      if op == "kill" and name == "lock.catalog.observe": continue
+      if op in ["kill","resize"] and name == "lock.catalog.observe": continue
       if name notin result: result.add name
     doAssert result.len > 0, "empty trace for " & op
     echo "discovered ", op, " ", result
@@ -312,6 +313,11 @@ proc scenario(op: string, point = "", mode = discover): seq[string] =
       api("delete", %*{"kind": "metadata", "allowed_extensions": ["fault"], "id": reply["metadata"]})
     return
 
+  let brokerFault = point.startsWith("lock.catalog.") or point in ["delete.committed", "replace.staged", "lock.replace.source", "storage.ready"] or
+    (op in ["replace","copy"] and point in ["clone.created","disk.cloned"])
+  if brokerFault:
+    unit = brokerUnit
+    socket = brokerSocket
   let before = invariants()
   let previous = restarts(unit)
   let crashed = mode in {crash, cold}
@@ -324,17 +330,17 @@ proc scenario(op: string, point = "", mode = discover): seq[string] =
       let reply = raw(action, fields)
       # Deletion propagates cleanup errors. Replacements
       # acknowledge the commit and defer failed cleanup to startup.
-      if op == "kill":
+      if op == "kill" or (op == "resize" and point != "lock.catalog.publish"):
         discard check(reply)
         eventually not fileExists(store / "fault")
       else:
         doAssert reply.hasKey("error") == (crashed or deleted or not committed), $reply
     except IOError, OSError:
       if not crashed: raise
-  if deleted or mode == cold:
+  if (deleted and not crashed) or mode == cold:
     # A deleted VM has no supervisor to reconnect to. Its retired disks
     # belong to the broker. For cold faults the supervisor stayed down.
-    eventually inactive(unit)
+    if mode == cold: eventually inactive(unit)
     restartBroker()
   elif mode == crash:
     eventually restarts(unit) > previous and listening(socket)
@@ -342,10 +348,16 @@ proc scenario(op: string, point = "", mode = discover): seq[string] =
     doAssert execCmd("systemctl restart " & quoteShell(unit)) == 0
     eventually listening(socket)
   if op == "kill": eventually state(source) == "stopped"
+  let appliedResize = op == "resize" and point != "lock.catalog.publish"
+  if appliedResize:
+    eventually status(source)["applied_generation"] == vm(source)["generation"]
+    doAssert vm(source)["spec"]["memory_mib"] == %512
+  if op in ["start","restore"]: eventually state(source) == "stopped"
   let after = invariants()
   if op == "metadata":
     doAssert api("get", %*{"kind": "namespace", "id": ""})["metadata"].len == 0
-  if not committed:
+  if appliedResize: discard
+  elif not committed:
     doAssert after.len == before.len
     for i in 0 ..< before.len:
       let p = before[i]
@@ -363,7 +375,7 @@ proc scenario(op: string, point = "", mode = discover): seq[string] =
     doAssert after.len == 2 and vm(source)["generation"] == %2
   if op == "restore":
     doAssert not fileExists(store / source / "disk.before")
-  if op == "resize":
+  if op == "resize" and not appliedResize:
     awaitOnline(source)
   if op == "checkpoint":
     doAssert status(source)["checkpoint"] == %"none"
@@ -642,16 +654,20 @@ block:
   if hostMiB() >= 2048:
     awaitOnline(guest)
     let request = shrinkRequest(guest)
-    for point in ["resize.offline", "lock.catalog.publish"]:
-      inject point:
-        expectError("update", request)
-      doAssert vm(guest)["spec"]["memory_mib"] == %0
-      awaitOnline(guest)
+    inject "lock.catalog.publish":
+      expectError("update", request)
+    doAssert vm(guest)["spec"]["memory_mib"] == %0
+    inject "resize.offline":
+      api("update", request)
+      eventually status(guest)["errors"].hasKey("memory")
+    doAssert vm(guest)["spec"]["memory_mib"] == %512
+    eventually status(guest)["applied_generation"] == vm(guest)["generation"]
+    updateVm(guest, vm(guest)["generation"].getInt, config)
+    awaitOnline(guest)
   exec(source, "touch /tmp/original")
   api("checkpoint", %*{"vm": source})
   inject "disk.cloned":
-    expectError("update", %*{"kind": "vm", "id": source, "generation": 1,
-      "spec": {"uplink": "shared", "checkpoint": "disk"}})
+    expectError("discard", %*{"vm":source,"kind":"ram"})
   doAssert status(source)["checkpoint"] == %"full"
   exec(source, "rm /tmp/original")
   for point in ["snapshot.paused", "disk.cloned", "snapshot.disk", "snapshot.memory", "snapshot.sparse"]:

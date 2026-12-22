@@ -11,7 +11,10 @@ fn slice(v: &Vm) -> PathBuf {
 // systemd name but a new cgroup. Never signal a PID or reopen by unit name.
 fn workload(v: &Vm) -> Result<File> {
     let dir = File::open(slice(v).join(v.unit()))?;
-    ensure!(dir.metadata()?.ino() == v.live.cgroup, "VM boot changed");
+    ensure!(
+        dir.metadata()?.ino() == v.live.observed.cgroup,
+        "VM boot changed"
+    );
     Ok(dir)
 }
 
@@ -20,7 +23,7 @@ fn at(dir: &File, name: &str) -> PathBuf {
 }
 
 pub fn launched(v: &mut Vm) -> Result<()> {
-    v.live.cgroup = fs::metadata(slice(v).join(v.unit()))?.ino();
+    v.live.observed.cgroup = fs::metadata(slice(v).join(v.unit()))?.ino();
     v.cpu_weight = cpu_weight(&db()?, &v.id)?;
     // The guest must finish its boot handshake before we can freeze it.
     if v.cpu_weight != 0 {
@@ -48,7 +51,9 @@ pub fn apply(v: &Vm) -> Result<()> {
 pub fn reconcile(c: &mut Connection, v: &Vm) -> Result<()> {
     let t = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let current = load(&t, &v.namespace, &v.id)?;
-    if current.live.running && matches!(current.state.as_str(), "running" | "paused" | "stopping") {
+    if current.live.observed.running
+        && matches!(current.state.as_str(), "running" | "paused" | "stopping")
+    {
         apply(&current)?;
     }
     Ok(())
@@ -67,8 +72,11 @@ pub fn kill(c: &mut Connection, ns: &str, id: &str) -> Result<Value> {
         // A boot can be waiting on a template lock or helper before there
         // is a VMM. Serialize cancellation with publication either way.
         let t = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let current = load(&t, ns, id)?;
-        ensure!(current.state == v.state, "VM boot changed");
+        let mut current = load(&t, ns, id)?;
+        ensure!(
+            current.state == v.state && current.live.boot_id == v.live.boot_id,
+            "VM boot changed"
+        );
         match fs::write(
             slice(&current).join(current.unit()).join("cgroup.kill"),
             "1",
@@ -78,10 +86,20 @@ pub fn kill(c: &mut Connection, ns: &str, id: &str) -> Result<Value> {
             Err(e) => return Err(e.into()),
         }
         restart_supervisor(&v.id)?;
+        // A boot completion may already be waiting on this transaction.
+        // Fence the old reporter without releasing any of its pins.
+        current.live.boot_id = random(12)?;
+        t.execute(
+            "UPDATE vms SET status=? WHERE id=?",
+            params![vm_status(&current)?, id],
+        )?;
+        event(&t, ns, &current.resource())?;
+        t.commit()?;
+        coordination::wake(id);
         return Ok(current.resource());
     }
     ensure!(
-        v.live.running && matches!(v.state.as_str(), "running" | "paused" | "stopping"),
+        v.live.observed.running && matches!(v.state.as_str(), "running" | "paused" | "stopping"),
         "not running"
     );
     let leaf = match workload(&v) {
@@ -117,7 +135,7 @@ fn schedule_recovery(v: &Vm, leaf: Option<File>) -> Result<()> {
     let mut pending = PENDING.lock().unwrap();
     if pending
         .iter()
-        .any(|r| r.id == v.id && r.cgroup == v.live.cgroup)
+        .any(|r| r.id == v.id && r.cgroup == v.live.observed.cgroup)
     {
         return Ok(());
     }
@@ -128,7 +146,7 @@ fn schedule_recovery(v: &Vm, leaf: Option<File>) -> Result<()> {
     }
     pending.push_back(Recovery {
         id: v.id.clone(),
-        cgroup: v.live.cgroup,
+        cgroup: v.live.observed.cgroup,
         due: Instant::now() + Duration::from_secs(1),
         _leaf: leaf,
     });
@@ -162,8 +180,8 @@ fn recover_killed(id: &str, cgroup: u64) -> Result<()> {
     // be interrupted. Recovery cleans up the now absent VMM.
     let t = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     if let Some(current) = global_vm(&t, id)?
-        && current.live.cgroup == cgroup
-        && current.live.running
+        && current.live.observed.cgroup == cgroup
+        && current.live.observed.running
         && matches!(current.state.as_str(), "running" | "paused" | "stopping")
     {
         restart_supervisor(id)?;

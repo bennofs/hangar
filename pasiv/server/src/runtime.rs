@@ -102,7 +102,7 @@ fn verify_process(p: &Path, uid: u32, jail: &Path, exe: &Path) -> Result<()> {
 }
 pub fn verify(v: &Vm) -> Result<PathBuf> {
     let p = PathBuf::from(format!("/proc/{}", pid(v)?));
-    verify_process(&p, v.live.uid, &v.dir().join("jail"), &binary(v)?)?;
+    verify_process(&p, v.live.observed.uid, &v.dir().join("jail"), &binary(v)?)?;
     ensure!(
         same(&p.join("ns/net"), &Path::new("/run/netns").join(v.iface()))?,
         "unexpected network namespace"
@@ -162,10 +162,7 @@ fn vmm_request(v: &Vm, method: &str, path: &str, data: Value) -> Result<Value> {
                         .watch
                         .as_ref()
                         .context("missing VMM watch")?
-                        .wait_exit(Duration::from_millis(10))? =>
-            {
-                ()
-            }
+                        .wait_exit(Duration::from_millis(10))? => {}
             Err(e) => return Err(e).context("connecting to VMM API"),
         }
     };
@@ -316,7 +313,7 @@ pub struct Watch {
     pub pidfd: File,
     pub exit: Option<UnixListener>,
     reboot: Option<std::os::unix::net::UnixListener>,
-    oom: Option<std::os::unix::net::UnixListener>,
+    pub oom: Option<std::os::unix::net::UnixListener>,
 }
 // Keep partial reports local to this boot. A guest that stalls mid-message
 // must never hold up lifecycle commands or prevent a later reconnect.
@@ -467,7 +464,6 @@ pub fn recover(v: &mut Vm) -> Result<()> {
     if v.mode() == BootMode::Windows {
         tpm::verify(v)?;
     }
-    control::reconcile(&mut db()?, v)?;
     if control::frozen(v)? {
         v.live.deferred_recovery = true;
         return Ok(());
@@ -479,9 +475,7 @@ pub fn recover_settings(v: &mut Vm) -> Result<()> {
     if v.state == "paused" {
         return ensure_paused(v, true);
     }
-    ensure_running(v)?;
-    memory::apply(v)?;
-    memory::set_balloon(v)
+    ensure_running(v)
 }
 pub fn ensure_running(v: &Vm) -> Result<()> {
     ensure_paused(v, false)
@@ -747,9 +741,13 @@ fn launch(v: &mut Vm, state: Option<&Path>, building: bool) -> Result<PathBuf> {
     }
     fault_point!("vm.vmm.ready");
     control::launched(v)?;
-    v.live.uid = fs::metadata(format!("/proc/{main_pid}"))?.uid();
+    v.live.observed.uid = fs::metadata(format!("/proc/{main_pid}"))?.uid();
     let process = verify(v)?;
-    std::os::unix::fs::chown(jail.join("save"), Some(v.live.uid), Some(v.live.uid))?;
+    std::os::unix::fs::chown(
+        jail.join("save"),
+        Some(v.live.observed.uid),
+        Some(v.live.observed.uid),
+    )?;
     if v.mode() == BootMode::Windows {
         tpm::verify(v)?;
     }
@@ -847,15 +845,12 @@ pub fn boot(v: &mut Vm, start: &Start) -> Result<()> {
     }
     fault_point!("guest.sent");
     // Firecracker accepts resize requests only after driver activation.
-    v.live.oom = false;
+    v.live.observed.oom = false;
     v.live.balloon_pending = false;
-    memory::apply(v)?;
-    if v.machine.balloon_mib != 0 || matches!(start, Start::Restore(_)) {
-        memory::set_balloon(v)?;
-    }
-    memory::read_balloon(v);
+    v.live.settings = None;
+    v.live.network = Some((v.machine.uplink, Default::default()));
     verify(v)?;
-    v.live.running = true;
+    v.live.observed.running = true;
     Ok(())
 }
 fn configure(v: &Vm, kvm: Option<&str>) -> Result<()> {
@@ -1075,7 +1070,7 @@ pub fn finish_snapshot(v: &Vm, dest: &Path, gate: [u8; 2]) -> Result<()> {
             fs::remove_file(entry.path())?;
             let meta = file.metadata()?;
             ensure!(
-                meta.is_file() && meta.nlink() == 0 && meta.uid() == v.live.uid,
+                meta.is_file() && meta.nlink() == 0 && meta.uid() == v.live.observed.uid,
                 "invalid staged RAM file"
             );
             // The fault suite can hold this worker while exercising the

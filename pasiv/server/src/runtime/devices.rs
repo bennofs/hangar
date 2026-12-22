@@ -1,4 +1,5 @@
 use super::*;
+use coordination::DeviceOutcome;
 
 pub fn clear(v: &Vm) -> Result<()> {
     for name in ["block", "block.next"] {
@@ -21,17 +22,18 @@ pub fn prepare(v: &mut Vm, restore: bool) -> Result<()> {
     for mode in ["ro", "rw"] {
         fs::create_dir_all(dir.join(mode))?;
     }
-    let disk = volumes::pin(v, &v.machine.disk, "disk", &v.dir())?;
-    v.live.devices = BTreeMap::from([("disk".into(), disk)]);
-    for (slot, r) in &v.machine.pmem_links {
-        let id = format!("slot{slot}");
-        let a = volumes::pin(v, r, &id, &dir)?;
-        v.live.devices.insert(id, a);
-    }
+    v.live.devices = v
+        .desired_devices()
+        .map(|(slot, r)| {
+            let device = volumes::describe(v, r, &slot)?;
+            Ok((slot, device))
+        })
+        .collect::<Result<_>>()?;
     if restore {
         for (id, a) in &mut v.live.devices {
             let saved = v
                 .live
+                .observed
                 .saved_devices
                 .get(id)
                 .context("checkpoint device layout changed")?;
@@ -42,9 +44,16 @@ pub fn prepare(v: &mut Vm, restore: bool) -> Result<()> {
             );
         }
         ensure!(
-            v.live.devices.len() == v.live.saved_devices.len(),
+            v.live.devices.len() == v.live.observed.saved_devices.len(),
             "checkpoint device removed"
         );
+    }
+    coordination::report(
+        v,
+        Report::BootBegin(v.live.devices.clone(), v.machine.volumes.clone()),
+    )?;
+    for (slot, a) in &v.live.devices {
+        volumes::pin(v, a, slot, true)?;
     }
     Ok(())
 }
@@ -56,7 +65,7 @@ pub fn checkpoint(v: &mut Vm) -> Result<Vec<File>> {
     let _guard = volumes::lock()?;
     let dir = v.dir();
     let mut pins = Vec::new();
-    for (id, a) in &mut v.live.devices {
+    for (id, a) in &v.live.devices {
         let path = if id == "disk" {
             dir.join("block")
         } else {
@@ -66,7 +75,7 @@ pub fn checkpoint(v: &mut Vm) -> Result<Vec<File>> {
         file.lock_shared()?;
         let size = file.metadata()?.len();
         if id == "disk" {
-            a.size = size;
+            ensure!(a.size == size, "disk resize pending");
         } else {
             ensure!(
                 a.size == size,
@@ -167,71 +176,67 @@ pub fn resize_disk(v: &Vm, size: u64) -> Result<()> {
     Ok(())
 }
 
-pub fn update(v: &Vm, next: &mut Vm, touched: &mut bool) -> Result<()> {
-    let dir = v.dir().join("pins");
-    // Check access, sizes and slot replacements before touching a running guest.
-    for (slot, r) in &next.machine.pmem_links {
-        if v.machine.pmem_links.get(slot) == Some(r) {
-            continue;
+fn change(v: &mut Vm, slot: &str, reference: Option<&VolumeRef>) -> Result<()> {
+    let operation = random(12)?;
+    let mut device;
+    {
+        let _lock = volumes::lock()?;
+        device = match reference {
+            Some(r) => volumes::describe(v, r, slot)?,
+            None => v.live.devices[slot].clone(),
+        };
+        if reference.is_some() && v.live.devices.get(slot) == Some(&device) {
+            return Ok(());
         }
-        let id = format!("slot{slot}");
-        let (path, _) = volumes::resolve(next, r)?;
-        let size = path.metadata()?.len();
-        if v.machine.boot.backend == Backend::CloudHypervisor {
-            ensure!(
-                size.is_multiple_of(2 << 20),
-                "Cloud Hypervisor pmem requires a multiple of 2 MiB"
-            );
-        }
-        if let Some(old) = v.live.devices.get(&id) {
-            ensure!(
-                size >= dir.join(&old.path(&id)[1..]).metadata()?.len(),
-                "smaller pmem replacement"
-            );
+        let tr = volumes::Transition {
+            slot: slot.into(),
+            operation: operation.clone(),
+            device: device.clone(),
+            detach: reference.is_none(),
+        };
+        coordination::report(v, Report::Begin(tr))?;
+        if reference.is_some()
+            && let Err(e) = volumes::pin(v, &device, slot, false)
+        {
+            coordination::report(v, Report::Finish(operation, DeviceOutcome::Cancelled))?;
+            return Err(e);
         }
     }
-    if v.machine.disk != next.machine.disk {
-        let (path, ro) = volumes::resolve(next, &next.machine.disk)?;
-        let size = path.metadata()?.len();
+    if slot == "disk" {
         let staged = v.dir().join("block.next");
-        fs::hard_link(path, &staged)?;
-        *touched = true;
-        pmem::disk(v, &staged, ro)?;
-        resize_disk(v, size)?;
+        pmem::disk(v, &staged, device.ro)?;
+        resize_disk(v, device.size)?;
         fs::rename(&staged, v.dir().join("block"))?;
-        // rename is a no-op for two hard links to the same inode.
         if staged.try_exists()? {
             fs::remove_file(staged)?;
         }
-        let mut reference = next.machine.disk.clone();
-        if reference.vm.as_ref() == Some(&v.id) {
-            reference.vm = None;
-        }
-        next.live.devices.insert(
-            "disk".into(),
-            Attachment {
-                reference,
-                ro,
-                size,
-                pci: None,
-            },
-        );
+    } else if reference.is_none() {
+        detach(v, slot, &device)?;
+    } else {
+        device.pci = attach(v, slot, &device)?;
     }
-    for (slot, r) in &v.machine.pmem_links {
-        if next.machine.pmem_links.get(slot) != Some(r) {
-            let id = format!("slot{slot}");
-            *touched = true;
-            detach(v, &id, &v.live.devices[&id])?;
-            next.live.devices.remove(&id);
+    coordination::report(
+        v,
+        Report::Finish(operation, DeviceOutcome::Applied(device.pci)),
+    )
+}
+
+pub fn disk(v: &mut Vm) -> Result<()> {
+    change(v, "disk", Some(&v.machine.disk.clone()))
+}
+
+pub fn pmems(v: &mut Vm) -> Result<()> {
+    for id in v.live.devices.keys().cloned().collect::<Vec<_>>() {
+        if let Some(slot) = id.strip_prefix("slot")
+            && !v.machine.pmem_links.contains_key(slot)
+        {
+            change(v, &id, None)?;
         }
     }
-    for (slot, r) in &next.machine.pmem_links {
-        if v.machine.pmem_links.get(slot) != Some(r) {
-            let id = format!("slot{slot}");
-            *touched = true;
-            let mut a = volumes::pin(next, r, &id, &dir)?;
-            a.pci = attach(next, &id, &a)?;
-            next.live.devices.insert(id, a);
+    for (slot, r) in v.machine.pmem_links.clone() {
+        let id = format!("slot{slot}");
+        if !v.live.devices.contains_key(&id) {
+            change(v, &id, Some(&r))?;
         }
     }
     Ok(())

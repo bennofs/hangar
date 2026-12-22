@@ -100,7 +100,7 @@ fn sources(dir: &File, slot: Option<Slot>) -> Result<BTreeMap<String, File>> {
 
 impl Snapshot {
     pub fn capture(vm: &Vm) -> Result<Self> {
-        ensure!(!vm.live.running, "stop first");
+        ensure!(!vm.live.observed.running, "stop first");
         if !vm.machine.exportable {
             return Ok(Self {
                 vm: vm.resource(),
@@ -196,10 +196,17 @@ pub fn vm_hash(vm: &Vm) -> Result<String> {
     // Frozen is local lifecycle policy, retained by replace.
     let mut contents = vm.machine.clone();
     contents.frozen = false;
+    for volume in contents.volumes.values_mut() {
+        volume.id.clear();
+    }
+    let mut saved = vm.live.observed.saved_devices.clone();
+    for a in saved.values_mut().filter(|a| a.reference.vm.is_none()) {
+        a.id.clear();
+    }
     hash.update(&serde_cbor::to_vec(&(
         &contents,
-        vm.live.saved_mode,
-        &vm.live.saved_devices,
+        vm.live.observed.saved_mode,
+        &saved,
         files.len(),
     ))?);
     for (path, file) in files {
@@ -243,10 +250,10 @@ mod tests {
         let mut v = Vm::new("test", serde_json::from_value(json!({"exportable":false}))?)?;
         let vm = &mut v;
         vm.checkpoint = Some(Slot::A);
-        vm.live.saved_mode = Some(BootMode::Initrd);
-        vm.live.running = true;
+        vm.live.observed.saved_mode = Some(BootMode::Initrd);
+        vm.live.observed.running = true;
         assert!(matches!(Snapshot::capture(vm), Err(e) if e.to_string() == "stop first"));
-        vm.live.running = false;
+        vm.live.observed.running = false;
 
         let mut bytes = vec![];
         Snapshot::capture(vm)?.stream(&mut bytes)?;

@@ -1,6 +1,8 @@
 //! One serialized command loop per VM, independent of the API listener.
 use super::*;
+use coordination::Request;
 use runtime::pmem;
+mod reconcile;
 mod serial;
 
 #[derive(Serialize)]
@@ -10,10 +12,8 @@ struct SerialData {
 }
 
 pub fn serve(id: &str) -> Result<()> {
-    const IDLE_TIMEOUT: Duration = Duration::from_secs(5);
-    let mut catalog = db()?;
-    recover_provisioning(&mut catalog, Some(id))?;
-    let Some(mut vm) = global_vm(&catalog, id)? else {
+    const IDLE: Duration = Duration::from_secs(5);
+    let Some(mut vm): Option<Vm> = coordination::call(Request::Recover(id.into()))? else {
         return Ok(());
     };
     let startup_lock = if vm.state == "stopped" {
@@ -42,48 +42,158 @@ pub fn serve(id: &str) -> Result<()> {
     drop(startup_lock);
     let path = root().join(format!("{id}.sock"));
     let mut listener = bind(&path)?;
-    // Defer the stop reply until the VMM exits.
     let mut stopping = None;
     let mut pending: Option<Pending> = None;
-    let mut exports: Vec<thread::JoinHandle<()>> = Vec::new();
-    let mut idle_since = vm.is_idle().then(Instant::now);
-
+    let mut exports: Vec<Worker<()>> = Vec::new();
+    let mut idle = Instant::now();
+    let mut config = None;
+    let mut dirty = true;
     loop {
-        if let Some(job) =
-            pending.take_if(|job| job.worker.as_ref().is_none_or(SnapshotWorker::is_finished))
-        {
-            job.finish(&mut vm);
+        if vm.state == "deleted" {
+            break;
         }
-        if vm.is_idle() {
-            idle_since.get_or_insert_with(Instant::now);
-        } else {
-            idle_since = None;
-        }
-        exports.retain(|worker| !worker.is_finished());
-        let timeout = match idle_since {
-            Some(since) if exports.is_empty() => IDLE_TIMEOUT.saturating_sub(since.elapsed()),
-            _ => Duration::from_millis(300),
-        };
-        let mut fd = vec![poll::readable(&listener)];
-        if pending.is_none()
-            && let Some(watch) = &vm.live.watch
-        {
-            fd.push(poll::readable(&watch.pidfd));
-            if vm.state == "running"
-                && vm.live.exit.is_none()
-                && let Some(listener) = &watch.exit
-            {
-                if let Some(report) = &vm.live.report {
-                    fd.push(poll::readable(&report.peer));
-                } else {
-                    fd.push(poll::readable(listener));
+        if config.is_none() {
+            match coordination::watch(id) {
+                Ok((watch, current)) => {
+                    config = Some(watch);
+                    vm.desired(current)?;
+                    dirty = true;
                 }
+                Err(e) => eprintln!("watching {id}: {e:#}"),
             }
         }
-        poll::poll(&mut fd, Some(timeout))?;
-        let handled_command = !fd[0].revents().is_empty();
-        let reported = fd.get(2).is_some_and(|fd| !fd.revents().is_empty());
-        drop(fd);
+        if dirty && config.is_some() && !vm.graceful {
+            let busy = pending.is_some();
+            blocking(&listener, &mut vm, |v| v.reconcile(busy, config.as_ref()))?;
+            dirty = false;
+        }
+        if vm.state == "stopped"
+            && let Some(s) = stopping.take()
+        {
+            let _ = reply(&s, Ok(vm.resource()));
+        }
+        let idle_ok = vm.is_idle()
+            && exports.is_empty()
+            && vm.live.owned == vm.machine.volumes
+            && !vm.live.errors.contains_key("volumes");
+        if !idle_ok {
+            idle = Instant::now();
+        }
+        if idle_ok && idle.elapsed() >= IDLE {
+            let _ = fs::remove_file(&path);
+            drain_pending_commands(
+                &listener,
+                &mut vm,
+                &mut stopping,
+                &mut pending,
+                &mut exports,
+            )?;
+            let current = global_vm(&db()?, id)?;
+            if current.is_none_or(|v| {
+                v.state == "stopped"
+                    && v.live.owned == v.machine.volumes
+                    && v.generation == vm.generation
+            }) {
+                break;
+            }
+            listener = bind(&path)?;
+            config = None;
+            idle = Instant::now();
+            continue;
+        }
+        let active = vm.live.observed.running
+            && vm.cpu_weight != 0
+            && vm.state != "paused"
+            && pending.is_none();
+        let retry = config.is_none()
+            || active && !vm.live.errors.is_empty()
+            || vm.live.errors.contains_key("volumes");
+        let mut timeout = idle_ok.then(|| IDLE.saturating_sub(idle.elapsed()));
+        if retry
+            || (active
+                && !vm.graceful
+                && (vm.live.report.is_some()
+                    || vm.live.observed.plugged_mib != Some(runtime::memory::target_mib(&vm))
+                    || vm.live.balloon_pending
+                    || vm.live.observed.balloon_mib != Some(vm.machine.balloon_mib)))
+        {
+            timeout = Some(Duration::from_secs(1));
+        }
+        let mut fds = vec![poll::readable(&listener)];
+        let config_fd = config.as_ref().map(|watch| {
+            fds.push(poll::readable(&watch.socket));
+            fds.len() - 1
+        });
+        let mut exit = None;
+        let mut gate = None;
+        if pending.is_none()
+            && let Some(w) = &vm.live.watch
+        {
+            fds.push(poll::readable(&w.pidfd));
+            if active {
+                if !vm.graceful
+                    && let Some(s) = &w.oom
+                {
+                    fds.push(poll::readable(s));
+                }
+                if !vm.graceful
+                    && vm.live.observed.exit.is_none()
+                    && let Some(s) = &w.exit
+                {
+                    exit = Some(fds.len());
+                    fds.push(if let Some(report) = &vm.live.report {
+                        poll::readable(&report.peer)
+                    } else {
+                        poll::readable(s)
+                    });
+                }
+                if vm.live.gate.is_none() {
+                    vm.live.gate = Some(pmem::watch(&vm)?);
+                }
+                gate = Some(fds.len());
+                fds.push(poll::readable(vm.live.gate.as_ref().unwrap()));
+            }
+        }
+        let snapshot = pending.as_ref().map(|p| {
+            if let Some(w) = &p.worker {
+                fds.push(poll::readable(&w.signal));
+                Some(fds.len() - 1)
+            } else {
+                timeout = Some(Duration::ZERO);
+                None
+            }
+        });
+        let first_export = fds.len();
+        for w in &exports {
+            fds.push(poll::readable(&w.signal));
+        }
+        if vm.graceful && !vm.live.observed.running
+            || vm.live.observed.exit.is_some() && active && !vm.graceful
+        {
+            timeout = Some(Duration::ZERO);
+        }
+        let timed_out = poll::poll(&mut fds, timeout)? == 0;
+        let ready = |i: usize| !fds[i].revents().is_empty();
+        let command = ready(0);
+        let changed = config_fd.is_some_and(ready);
+        let reported = exit.is_some_and(ready);
+        let requested = gate.is_some_and(ready);
+        let captured = snapshot.is_some_and(|i| i.is_none_or(ready));
+        let done = (first_export..fds.len()).map(ready).collect::<Vec<_>>();
+        drop(fds);
+        for (i, _) in done.iter().enumerate().rev().filter(|(_, done)| **done) {
+            exports.swap_remove(i).join()?;
+        }
+        if captured {
+            pending.take().unwrap().finish(&mut vm);
+            dirty = true;
+        }
+        if changed || (timed_out && retry) {
+            config = None;
+        }
+        if requested {
+            vm.live.gate = None;
+        }
         if reported {
             vm.receive_exit()?;
         } else if vm
@@ -94,51 +204,120 @@ pub fn serve(id: &str) -> Result<()> {
         {
             vm.live.report = None;
         }
-        if handled_command {
+        let incoming = if command {
             let (s, _) = listener.accept()?;
-            handle_connection(s, &mut vm, &mut stopping, &mut pending, &mut exports)?;
-            idle_since = vm.is_idle().then(Instant::now);
+            receive(&s, &vm)?.map(|req| (s, req))
+        } else {
+            None
+        };
+        if incoming.is_some() {
+            idle = Instant::now();
+            config = None;
         }
-        exports.retain(|worker| !worker.is_finished());
-        let idle_expired = vm.is_idle()
-            && idle_since.is_some_and(|s| s.elapsed() >= IDLE_TIMEOUT)
-            && exports.is_empty();
-        if vm.state == "deleted" || idle_expired {
-            let _ = fs::remove_file(&path);
-            if vm.is_idle() {
-                drain_pending_commands(
-                    &listener,
-                    &mut vm,
-                    &mut stopping,
-                    &mut pending,
-                    &mut exports,
-                )?;
-                if vm.state != "stopped" && vm.state != "deleted" {
-                    listener = bind(&path)?;
-                    idle_since = None;
-                    continue;
+        if incoming.is_some() || (pending.is_none() && vm.state != "stopped") {
+            blocking(&listener, &mut vm, |vm| {
+                if let Some((s, req)) = incoming {
+                    handle_connection(s, req, vm, &mut stopping, &mut pending, &mut exports)?;
                 }
-            }
-            for worker in exports {
-                let _ = worker.join();
-            }
-            return Ok(());
-        }
-        if pending.is_some() {
-            continue;
-        }
-        if let Err(e) = vm.tick(&mut pending) {
-            eprintln!("monitor: {e:#}");
-            if !vm.graceful {
-                vm.shutdown()?;
-            }
-        }
-        if vm.state == "stopped"
-            && let Some(s) = stopping.take()
-        {
-            let _ = reply(&s, Ok(vm.resource()));
+                if pending.is_none()
+                    && vm.state != "deleted"
+                    && let Err(e) = vm.tick(&mut pending)
+                {
+                    eprintln!("monitor: {e:#}");
+                    if !vm.graceful {
+                        vm.shutdown()?;
+                    }
+                }
+                Ok(())
+            })?;
         }
     }
+    if vm.state == "stopped" {
+        let _ = coordination::call::<()>(Request::Idle(id.into()));
+    }
+    let _ = fs::remove_file(path);
+    for worker in exports {
+        worker.join()?;
+    }
+    Ok(())
+}
+
+// A single worker owns mutations. Serve serial reads from the shared ring
+// while it waits on guest I/O. Reject conflicts without blocking later reads.
+fn blocking(
+    listener: &UnixListener,
+    vm: &mut Vm,
+    job: impl FnOnce(&mut Vm) -> Result<()> + Send,
+) -> Result<()> {
+    let console = vm.clone();
+    let (signal, sender) = UnixStream::pair()?;
+    thread::scope(|scope| {
+        let worker = thread::Builder::new().spawn_scoped(scope, move || {
+            let _notify = sender;
+            job(vm)
+        })?;
+        // Let short jobs (including startup reconciliation) finish before
+        // accepting a connection. Pay this grace period only once, so probes
+        // and conflicts cannot delay each subsequent serial read.
+        let mut fds = [poll::readable(&signal), poll::readable(listener)];
+        poll::poll(&mut fds[..1], Some(Duration::from_millis(20)))?;
+        while fds[0].revents().is_empty() {
+            poll::poll(&mut fds, None)?;
+            if !fds[0].revents().is_empty() {
+                break;
+            }
+            let (s, _) = listener.accept()?;
+            if receive(&s, &console)?.is_some() {
+                let _ = reply(&s, Err(anyhow::anyhow!("VM is busy")));
+            }
+        }
+        worker
+            .join()
+            .map_err(|_| anyhow::anyhow!("VM worker failed"))?
+    })
+}
+
+struct Worker<T> {
+    signal: UnixStream,
+    handle: thread::JoinHandle<T>,
+}
+impl<T: Send + 'static> Worker<T> {
+    fn spawn(work: impl FnOnce() -> T + Send + 'static) -> Result<Self> {
+        let (signal, sender) = UnixStream::pair()?;
+        let handle = thread::Builder::new().spawn(move || {
+            let _notify = sender;
+            work()
+        })?;
+        Ok(Self { signal, handle })
+    }
+    fn join(self) -> Result<T> {
+        self.handle
+            .join()
+            .map_err(|_| anyhow::anyhow!("worker failed"))
+    }
+}
+
+fn receive(s: &UnixStream, v: &Vm) -> Result<Option<VmCommand>> {
+    s.set_read_timeout(Some(Duration::from_secs(5)))?;
+    s.set_write_timeout(Some(Duration::from_secs(5)))?;
+    let Ok(req) = recv_limited::<VmRequest>(&mut BufReader::new(s), 64 << 20) else {
+        return Ok(None);
+    };
+    if req.vm != v.id || req.namespace != v.namespace {
+        let _ = reply(s, Err(anyhow::anyhow!("unknown VM")));
+    } else if matches!(req.command, VmCommand::Control(SupervisorOp::Serial {})) {
+        match serial::read(v) {
+            Ok(data) => {
+                let _ = send(s, &SerialData { data });
+            }
+            Err(e) => {
+                let _ = reply(s, Err(e));
+            }
+        }
+    } else {
+        return Ok(Some(req.command));
+    }
+    Ok(None)
 }
 
 fn drain_pending_commands(
@@ -146,14 +325,16 @@ fn drain_pending_commands(
     vm: &mut Vm,
     stopping: &mut Option<UnixStream>,
     pending: &mut Option<Pending>,
-    exports: &mut Vec<thread::JoinHandle<()>>,
+    exports: &mut Vec<Worker<()>>,
 ) -> Result<()> {
     listener.set_nonblocking(true)?;
     loop {
         match listener.accept() {
             Ok((s, _)) => {
                 s.set_nonblocking(false)?;
-                handle_connection(s, vm, stopping, pending, exports)?;
+                if let Some(req) = receive(&s, vm)? {
+                    handle_connection(s, req, vm, stopping, pending, exports)?;
+                }
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
             Err(e) => return Err(e.into()),
@@ -164,16 +345,12 @@ fn drain_pending_commands(
 
 fn handle_connection(
     s: UnixStream,
+    r: VmCommand,
     vm: &mut Vm,
     stopping: &mut Option<UnixStream>,
     pending: &mut Option<Pending>,
-    exports: &mut Vec<thread::JoinHandle<()>>,
+    exports: &mut Vec<Worker<()>>,
 ) -> Result<()> {
-    s.set_read_timeout(Some(Duration::from_secs(5)))?;
-    s.set_write_timeout(Some(Duration::from_secs(5)))?;
-    let Ok(r) = recv_limited::<VmRequest>(&mut BufReader::new(&s), 64 << 20) else {
-        return Ok(());
-    };
     match vm.handle(r, pending.is_some()) {
         Ok(Response::Immediate(value)) => {
             let _ = reply(&s, Ok(value));
@@ -185,9 +362,6 @@ fn handle_connection(
                 worker,
                 client: Some(s),
             });
-        }
-        Ok(Response::Serial(data)) => {
-            let _ = send(&s, &SerialData { data });
         }
         Ok(Response::Export(snapshot)) => match start_export(&s, snapshot) {
             Ok(worker) => exports.push(worker),
@@ -214,18 +388,17 @@ enum Response {
     Immediate(Value),
     Stopping,
     Captured(Option<SnapshotWorker>),
-    Serial(Vec<u8>),
     Export(export::Snapshot),
 }
 
-fn start_export(s: &UnixStream, snapshot: export::Snapshot) -> Result<thread::JoinHandle<()>> {
+fn start_export(s: &UnixStream, snapshot: export::Snapshot) -> Result<Worker<()>> {
     let output = s.try_clone()?;
     output.set_write_timeout(Some(Duration::from_secs(60)))?;
-    Ok(thread::Builder::new().spawn(move || {
+    Worker::spawn(move || {
         if let Err(e) = snapshot.stream(&output) {
             let _ = reply(&output, Err(e));
         }
-    })?)
+    })
 }
 
 pub fn host_capacity() -> Result<(u16, u64)> {
@@ -256,7 +429,7 @@ pub(super) fn capacity(v: &mut Vm) -> Result<()> {
     Ok(())
 }
 fn boot(v: &mut Vm, mode: BootMode, restore: bool) -> Result<()> {
-    v.live.active = Some(mode);
+    v.live.observed.active = Some(mode);
     // A temporary tools boot and the next disk boot can have different RAM.
     capacity(v)?;
 
@@ -265,7 +438,7 @@ fn boot(v: &mut Vm, mode: BootMode, restore: bool) -> Result<()> {
     } else {
         Start::Cold
     };
-    v.live.exit = None;
+    v.live.observed.exit = None;
     let _ = fs::remove_file(v.dir().join("serial.log"));
     v.live.log.lock().unwrap().clear();
     serial::start(v)?;
@@ -274,15 +447,15 @@ fn boot(v: &mut Vm, mode: BootMode, restore: bool) -> Result<()> {
     Ok(())
 }
 
-fn guest_link(v: &Vm) -> Result<()> {
+fn guest_link(v: &Vm, links: &BTreeMap<String, Link>) -> Result<()> {
     if v.machine.boot.interfaces == 0 || v.mode().firmware() {
         return Ok(());
     }
     let link = if v.machine.uplink != Access::None {
         Uplink::Host
-    } else if v.machine.links.contains_key("0") {
+    } else if links.contains_key("0") {
         Uplink::Peer
-    } else if v.machine.eth0_trunk() {
+    } else if links.keys().any(|key| key.starts_with("0.")) {
         Uplink::Trunk
     } else {
         Uplink::Offline
@@ -292,7 +465,6 @@ fn guest_link(v: &Vm) -> Result<()> {
 }
 
 fn launch(v: &Vm) -> Result<()> {
-    guest_link(v)?;
     if matches!(v.mode(), BootMode::Linux | BootMode::Exec) {
         runtime::guest(v, Guest::Ready)?;
     }
@@ -300,11 +472,11 @@ fn launch(v: &Vm) -> Result<()> {
 }
 impl Vm {
     // Publish the disk-only copy through the inactive slot. A failure leaves
-    // the full checkpoint reachable until the spec and slot commit together.
+    // the full checkpoint reachable until the slot commits.
     fn downgrade(&mut self) -> Result<()> {
-        self.live.saved_mode = None;
-        self.live.saved_devices.clear();
-        self.checkpoint = if self.machine.checkpoint == Checkpoint::Disk {
+        self.live.observed.saved_mode = None;
+        self.live.observed.saved_devices.clear();
+        self.checkpoint = if self.checkpoint.is_some() {
             let slot = self.next_slot();
             let dst = slot.dir(self);
             fs::create_dir(&dst)?;
@@ -322,13 +494,14 @@ impl Vm {
 }
 // Only the command loop publishes a finished slot. The worker never saves
 // its cloned VM, which would overwrite a concurrent resume or resize.
-type SnapshotWorker = thread::JoinHandle<Result<()>>;
+type SnapshotWorker = Worker<Result<()>>;
 struct Pending {
     worker: Option<SnapshotWorker>,
     client: Option<UnixStream>,
 }
 impl Pending {
     fn finish(self, v: &mut Vm) {
+        let full = self.worker.is_some();
         let result = self
             .worker
             .map_or(Ok(()), |worker| {
@@ -336,7 +509,7 @@ impl Pending {
                     .join()
                     .unwrap_or_else(|_| Err(anyhow::anyhow!("snapshot worker failed")))
             })
-            .and_then(|_| v.publish_checkpoint(true))
+            .and_then(|_| v.publish_checkpoint(full))
             .map(|_| json!({"type":"done","vm":v.resource()}));
         if result.is_err() {
             v.prune_checkpoints();
@@ -362,14 +535,14 @@ impl Vm {
         self.request_poweroff()
     }
     fn request_poweroff(&mut self) -> Result<()> {
-        if self.live.running {
+        if self.live.observed.running {
             if self
                 .live
                 .watch
                 .as_ref()
                 .is_some_and(|w| matches!(w.wait_exit(Duration::ZERO), Ok(true)))
             {
-                self.live.running = false;
+                self.live.observed.running = false;
             } else {
                 self.live.poweroff = runtime::request_poweroff(self)?.map(Arc::new);
             }
@@ -386,9 +559,22 @@ impl Vm {
         runtime::stop(self)?;
         runtime::devices::clear(self)?;
         self.live.devices.clear();
+        self.live.gate = None;
+        self.live.settings = None;
+        self.live.network = None;
+        self.live.deferred_recovery = false;
+        if self.live.transition.is_none() {
+            self.live.errors.clear();
+        } else {
+            self.live
+                .errors
+                .entry("devices".into())
+                .or_insert_with(|| "stopped after an interrupted device operation".into());
+        }
+        self.live.transition = None;
         serial::flush(self);
-        self.live.running = false;
-        self.live.active = None;
+        self.live.observed.running = false;
+        self.live.observed.active = None;
         self.live.watch = None;
         self.live.report = None;
         self.live.poweroff = None;
@@ -403,40 +589,33 @@ impl Vm {
         self.state("stopped")
     }
     fn start(&mut self, restore: bool, temporary: Option<BootMode>) -> Result<()> {
-        ensure!(!self.machine.frozen, "frozen VM");
-        ensure!(
-            matches!(self.state.as_str(), "stopped" | "restarting"),
-            "stop first"
-        );
-        if restore {
-            ensure!(self.checkpoint.is_some(), "no checkpoint");
-        }
-        self.state(if restore { "restoring" } else { "starting" })?;
+        coordination::report(
+            self,
+            if restore {
+                Report::Restore
+            } else {
+                Report::Start
+            },
+        )?;
         let mut next = self.clone();
         if restore && let Some(slot) = next.checkpoint {
             let src = slot.dir(&next);
             volumes::restore(&mut next, &src)?;
         }
-        let saved = next.live.saved_mode.filter(|_| restore);
+        let saved = next.live.observed.saved_mode.filter(|_| restore);
         let mode = saved.or(temporary).unwrap_or(next.machine.boot.mode);
         boot(&mut next, mode, saved.is_some())?;
-        // Wire available peers before guest DHCP, then reconcile again at
-        // publication in case both endpoints started concurrently.
-        if !next.machine.links.is_empty() {
-            let _guard = network::lock()?;
-            network::wire(&next)?;
-        }
+        next.reconcile(false, None)?;
         launch(&next)?;
-        next.live.publishing_boot = true;
-        let _lock = network::lock()?;
-        network::wire(&next)?;
-        if next.machine != self.machine {
-            next.state = "running".into();
-            next.generation += 1;
-            stage_publish(&mut db()?, &mut next)?.commit()?;
-        } else {
-            next.state("running")?;
-        }
+        next.state = "running".into();
+        let pci = next
+            .live
+            .devices
+            .iter()
+            .filter_map(|(slot, a)| Some((slot.clone(), a.pci.clone()?)))
+            .collect();
+        let status = next.status();
+        coordination::report(&mut next, Report::BootComplete(status, pci))?;
         *self = next;
         if restore {
             volumes::finish(self)?;
@@ -479,12 +658,11 @@ impl Vm {
             }
         }
     }
-    fn publish_checkpoint(&mut self, capture: bool) -> Result<()> {
+    fn publish_checkpoint(&mut self, full: bool) -> Result<()> {
         let mut next = self.clone();
-        next.checkpoint = capture.then(|| self.next_slot());
-        next.live.saved_mode =
-            (capture && self.machine.checkpoint == Checkpoint::Full).then(|| self.mode());
-        next.live.saved_devices = if next.live.saved_mode.is_some() {
+        next.checkpoint = Some(self.next_slot());
+        next.live.observed.saved_mode = full.then(|| self.mode());
+        next.live.observed.saved_devices = if next.live.observed.saved_mode.is_some() {
             self.live.devices.clone()
         } else {
             Default::default()
@@ -496,7 +674,7 @@ impl Vm {
     }
     fn copy(&mut self, ns: &str) -> Result<Value> {
         if self.state == "stopped" {
-            return create_vm(&mut db()?, ns, NewVm::Copy(self));
+            return coordination::call(Request::Copy(self.version(), ns.into()));
         }
         runtime::verify(self)?;
         let running = self.state == "running";
@@ -508,7 +686,7 @@ impl Vm {
         }
         let result = (|| {
             fault_point!("snapshot.paused");
-            create_vm(&mut db()?, ns, NewVm::Copy(self))
+            coordination::call(Request::Copy(self.version(), ns.into()))
         })();
         if running
             && result.is_err()
@@ -519,13 +697,9 @@ impl Vm {
         }
         result
     }
-    fn capture(&mut self, guest: bool) -> Result<Option<SnapshotWorker>> {
+    fn capture(&mut self, guest: bool, kind: Capture) -> Result<Option<SnapshotWorker>> {
         let running = self.state == "running";
         ensure!(running || self.state == "paused", "not running");
-        ensure!(
-            self.machine.checkpoint != Checkpoint::None,
-            "checkpoints disabled"
-        );
         let mut pending = guest;
         let result = (|| {
             runtime::verify(self)?;
@@ -538,7 +712,7 @@ impl Vm {
             fault_point!("snapshot.paused");
             let dir = self.next_slot().dir(self);
             fs::create_dir(&dir)?;
-            let gate = if self.machine.checkpoint == Checkpoint::Full {
+            let gate = if kind == Capture::Full {
                 let _pins = runtime::devices::checkpoint(self)?;
                 let gate = pmem::snapshot(self, guest)?;
                 runtime::snapshot(self, &dir)?;
@@ -560,9 +734,9 @@ impl Vm {
             // Disk capture is complete. Only memory snapshots need a worker.
             let Some(gate) = gate else { return Ok(None) };
             let v = self.clone();
-            Ok(Some(
-                thread::Builder::new().spawn(move || runtime::finish_snapshot(&v, &dir, gate))?,
-            ))
+            Ok(Some(Worker::spawn(move || {
+                runtime::finish_snapshot(&v, &dir, gate)
+            })?))
         })();
         if result.is_err() {
             self.prune_checkpoints();
@@ -581,217 +755,16 @@ impl Vm {
         }
         result
     }
-    fn update_network(&mut self, next: &mut Vm) -> Result<()> {
-        let mut c = db()?;
-        let change_host = self.lease.is_some() != (next.machine.uplink != Access::None);
-        let change_guest = change_host
-            || self.machine.eth0_trunk() != next.machine.eth0_trunk()
-            || self.machine.links.get("0") != next.machine.links.get("0");
-        let candidate = if change_host && self.lease.is_none() {
-            Some(free_lease(&c)?)
-        } else {
-            None
-        };
-        let mut touched = false;
-        let result = (|| -> Result<()> {
-            if change_guest {
-                // Detach the old DHCP server before asking eth0 for a new
-                // lease. Recheck reciprocity after waiting for the guest.
-                {
-                    let _guard = network::lock()?;
-                    if change_host {
-                        touched = true;
-                        if let Some(lease) = candidate {
-                            network::configure_tap(self, lease)?;
-                        } else {
-                            network::disconnect(self)?;
-                        }
-                    }
-                    network::wire(next)?;
-                }
-                guest_link(next)?;
-            }
-            let _guard = network::lock()?;
-            let t = stage_publish(&mut c, next)?;
-            if change_host {
-                ensure!(
-                    next.lease == candidate,
-                    "uplink allocation changed, retry update"
-                );
-                if next.lease.is_some() {
-                    network::attach(next)?;
-                }
-            } else if self.machine.uplink != next.machine.uplink {
-                network::policy(next)?;
-            }
-            network::wire(next)?;
-            t.commit()?;
-            Ok(())
-        })();
-        if let Err(e) = result {
-            let rollback = (|| -> Result<()> {
-                let _guard = network::lock()?;
-                if touched {
-                    network::disconnect(self)?;
-                    if let Some(lease) = self.lease {
-                        network::attach(self)?;
-                        network::configure_tap(self, lease)?;
-                    }
-                } else if self.lease.is_some() {
-                    network::policy(self)?;
-                }
-                network::wire(self)
-            })();
-            if let Err(failure) = rollback {
-                self.shutdown()?;
-                return Err(e).context(format!("restoring network failed: {failure}"));
-            }
-            if change_guest {
-                guest_link(self)?;
-            }
-            return Err(e);
-        }
-        Ok(())
-    }
-    fn update(&mut self, update: SpecUpdate, busy: bool) -> Result<Value> {
-        let mut next = self.apply_update(&update)?;
-        let mut original = self.machine.clone();
-        let balloon = original.balloon_mib != next.machine.balloon_mib;
-        let memory = original.memory_mib != next.machine.memory_mib;
-        if balloon {
-            next.live.oom = false;
-        }
-        if memory {
-            ensure!(
-                next.machine.boot.backend == Backend::Firecracker
-                    || (self.is_idle() && self.saved() != Checkpoint::Full),
-                "Cloud Hypervisor memory changes require a stopped VM without a full checkpoint"
-            );
-        }
-        original.balloon_mib = next.machine.balloon_mib;
-        original.memory_mib = next.machine.memory_mib;
-        ensure!(!busy || original == next.machine, "checkpoint in progress");
-        ensure!(!next.machine.frozen || self.is_idle(), "running VM");
-        let devices =
-            original.disk != next.machine.disk || original.pmem_links != next.machine.pmem_links;
-        let storage = original.volumes != next.machine.volumes || devices;
-        let network =
-            original.uplink != next.machine.uplink || original.links != next.machine.links;
-        ensure!(
-            original.boot == next.machine.boot || (self.is_idle() && self.checkpoint.is_none()),
-            "configuration requires cold stopped VM"
-        );
-        ensure!(
-            self.state != "paused" || !(memory || balloon || network || devices),
-            "resume first"
-        );
-        if self.is_idle() {
-            capacity(&mut next)?;
-        }
-        let resize = self.live.running && (balloon || memory);
-        let downgrade = next.saved() > next.machine.checkpoint;
-        let _guard = storage.then(volumes::lock).transpose()?;
-        let mut touched = false;
-        if storage {
-            volumes::begin(self, false, self.live.running && devices)?;
-        }
-        let result = (|| -> Result<()> {
-            if storage {
-                volumes::edit(self, &next)?;
-                if devices && self.live.running {
-                    runtime::devices::update(self, &mut next, &mut touched)?;
-                }
-            }
-            if downgrade {
-                next.downgrade()?;
-            }
-            if resize {
-                if balloon && let Some(w) = &self.live.watch {
-                    w.oom_reported();
-                }
-                runtime::memory::update(&mut next, &self.machine)?;
-            }
-            // Live rewiring commits the entire update under the topology lock, so it runs last.
-            if network && self.live.running {
-                self.update_network(&mut next)?;
-            } else {
-                stage_publish(&mut db()?, &mut next)?.commit()?;
-            }
-            Ok(())
-        })();
-        if storage {
-            if result.is_ok() {
-                if let Err(e) = volumes::finish(&next) {
-                    eprintln!("volume cleanup: {e:#}");
-                }
-            } else {
-                // A lost hotplug reply leaves the active backing files uncertain.
-                if touched {
-                    self.shutdown()?;
-                }
-                volumes::rollback(self)?;
-            }
-        }
-        if result.is_ok() {
-            *self = next;
-        } else if resize && self.live.running {
-            let previous = (self.live.plugged_mib, self.live.balloon_mib);
-            runtime::memory::update(self, &next.machine)
-                .context("restoring previous memory and balloon targets")?;
-            if previous != (self.live.plugged_mib, self.live.balloon_mib) {
-                save(self)?;
-            }
-        }
-        if downgrade {
-            self.prune_checkpoints();
-        }
-        result?;
-        Ok(self.resource())
-    }
-    fn replace(&mut self, from: &str, expected: &str, allowed: &[String]) -> Result<Value> {
-        ensure!(from != self.id, "cannot replace a VM from itself");
-        ensure!(export::vm_hash(self)? == expected, "VM hash mismatch");
-        let mut c = db()?;
-        // Never wait on another supervisor while holding our own lock.
-        // Re-read after locking in case a replacement switched directories.
-        let source = load(&c, &self.namespace, from)?;
-        let dir = source.dir();
-        let lock = File::open(&dir)?;
-        lock.try_lock_shared().context("source VM busy")?;
-        fault_point!("lock.replace.source");
-        let source = load(&c, &self.namespace, from)?;
-        ensure!(source.dir() == dir, "source VM changed");
-        ensure!(source.state == "stopped", "stop source first");
-        *self = replace_contents(&mut c, self, &source, allowed, capacity)?;
-        Ok(self.resource())
-    }
-    fn handle(&mut self, r: VmRequest, busy: bool) -> Result<Response> {
+    fn handle(&mut self, r: VmCommand, busy: bool) -> Result<Response> {
         use SupervisorOp::*;
         ensure!(
-            r.namespace == self.namespace && r.vm == self.id,
-            "unknown VM"
+            !busy || matches!(r, VmCommand::Control(Resume {} | Metrics {})),
+            "checkpoint in progress"
         );
-        let serial = matches!(
-            &r.command,
-            VmCommand::Control(VmControl { op: Serial {}, .. })
-        );
-        if busy && !serial {
-            ensure!(
-                matches!(
-                    &r.command,
-                    VmCommand::Update(_)
-                        | VmCommand::Control(VmControl {
-                            op: Resume {} | Metrics {},
-                            ..
-                        })
-                ),
-                "checkpoint in progress"
-            );
-        }
         ensure!(!self.graceful, "VM is stopping");
-        self.cpu_weight = cpu_weight(&db()?, &self.id)?;
+        self.desired(load(&db()?, &self.namespace, &self.id)?)?;
         ensure!(
-            !self.live.running || self.cpu_weight != 0 || serial,
+            !self.live.observed.running || self.cpu_weight != 0,
             "CPU frozen"
         );
         // Another VM may be reading our stopped storage for a replacement.
@@ -804,25 +777,29 @@ impl Vm {
         } else {
             None
         };
-        let op = match r.command {
-            VmCommand::Control(control) => {
-                ensure!(control.vm == self.id, "unknown VM");
-                control.op
-            }
-            VmCommand::Update(update) => return self.update(update, busy).map(Response::Immediate),
+        let op = match r {
+            VmCommand::Control(op) => op,
             VmCommand::Remove => {
                 ensure!(self.state == "stopped", "stop first");
-                delete(self)?;
+                coordination::call::<()>(Request::Delete(self.version()))?;
                 self.state = "deleted".into();
                 return Ok(Response::Immediate(json!({"deleted":true})));
             }
         };
+        ensure!(
+            self.live.owned == self.machine.volumes
+                || matches!(
+                    op,
+                    Metrics {} | Resume {} | Stop {} | Sync {} | Pause {} | Discard { .. }
+                ),
+            "storage changes pending"
+        );
         match op {
             Export {} => {
                 ensure!(self.state == "stopped", "stop first");
                 return export::Snapshot::capture(self).map(Response::Export);
             }
-            Serial {} => return serial::read(self).map(Response::Serial),
+            Serial {} => unreachable!("serial reads are served at admission"),
             Sync {} => {
                 ensure!(
                     self.state == "running" && !self.mode().firmware(),
@@ -833,7 +810,7 @@ impl Vm {
             }
             Metrics {} => {
                 let v = &*self;
-                let mut m = if v.live.running {
+                let mut m = if v.live.observed.running {
                     metrics::sample(v)?
                 } else {
                     json!({})
@@ -861,7 +838,7 @@ impl Vm {
             Pause {} => self.set_paused(true)?,
             Resume {} => self.set_paused(false)?,
             Restart {} | Stop {} => {
-                ensure!(self.live.running, "not running");
+                ensure!(self.live.observed.running, "not running");
                 match op {
                     Restart {} => self.restart()?,
                     _ => {
@@ -898,19 +875,34 @@ impl Vm {
                 allowed_extensions,
                 ..
             } => {
-                return self
-                    .replace(&from, &if_hash, &allowed_extensions)
-                    .map(Response::Immediate);
+                *self = coordination::call(Request::Replace(
+                    self.version(),
+                    from,
+                    if_hash,
+                    allowed_extensions,
+                ))?;
+                capacity(self)?;
             }
             Copy { to_namespace } => {
                 return self
                     .copy(&to_namespace.unwrap_or_else(|| self.namespace.clone()))
                     .map(Response::Immediate);
             }
-            Checkpoint {} => {
-                return self.capture(false).map(Response::Captured);
+            Checkpoint { kind } => return self.capture(false, kind).map(Response::Captured),
+            Discard { kind } => {
+                if kind == DiscardKind::All || self.saved() == crate::Checkpoint::Full {
+                    let mut next = self.clone();
+                    if kind == DiscardKind::All {
+                        next.checkpoint = None;
+                    }
+                    let result = next.downgrade().and_then(|_| save(&mut next));
+                    if result.is_ok() {
+                        *self = next;
+                    }
+                    self.prune_checkpoints();
+                    result?;
+                }
             }
-            Discard {} => self.publish_checkpoint(false)?,
         }
         Ok(Response::Immediate(self.resource()))
     }
@@ -919,7 +911,7 @@ impl Vm {
             "running" | "paused" => {
                 // After emergency kill the pmem helper may itself be wedged.
                 // Tear it down before trying to negotiate another round.
-                if runtime::pid(self)? == 0 {
+                if self.live.transition.is_some() || runtime::pid(self)? == 0 {
                     return self.shutdown();
                 }
                 serial::start(self)?;
@@ -927,22 +919,16 @@ impl Vm {
                     pmem::complete(self, false)?;
                 }
                 runtime::recover(self)?;
-                let _guard = network::lock()?;
-                if self.lease.is_some() {
-                    network::policy(self)?;
-                }
-                network::wire(self)?;
-                save(self)?;
             }
             "stopping" if self.graceful => {
                 let pid = runtime::pid(self)?;
-                self.live.running = pid != 0;
-                if self.live.running {
+                self.live.observed.running = pid != 0;
+                if self.live.observed.running {
                     if let Err(e) = runtime::watch(self, pid) {
                         if e.downcast_ref::<rustix::io::Errno>() != Some(&rustix::io::Errno::SRCH) {
                             return Err(e);
                         }
-                        self.live.running = false;
+                        self.live.observed.running = false;
                         self.live.watch = None;
                     } else {
                         serial::start(self)?;
@@ -960,7 +946,7 @@ impl Vm {
         let w = self.live.watch.as_ref().context("missing VMM watch")?;
         if let Some((code, peer)) = w.exit_report(&mut self.live.report) {
             fault_point!("exit.received", return Ok(()));
-            self.live.exit = Some((
+            self.live.observed.exit = Some((
                 code,
                 std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)?
@@ -974,7 +960,7 @@ impl Vm {
     }
     fn tick(&mut self, pending: &mut Option<Pending>) -> Result<()> {
         if self.graceful {
-            if !self.live.running
+            if !self.live.observed.running
                 || self
                     .live
                     .watch
@@ -991,7 +977,7 @@ impl Vm {
             }
             return Ok(());
         }
-        if !self.live.running {
+        if !self.live.observed.running {
             return Ok(());
         }
         let w = self.live.watch.as_ref().context("missing pidfd")?;
@@ -1010,20 +996,27 @@ impl Vm {
         if self.state == "paused" {
             return Ok(());
         }
-        if self.live.exit.is_some() {
+        if self.live.observed.exit.is_some() {
             return self.stop();
         }
-        let oom = w.oom_reported() && !self.live.oom;
-        self.live.oom |= oom;
+        let reported = w.oom_reported();
+        if reported {
+            self.live.balloon_poll = None;
+        }
+        let oom = reported && !self.live.observed.oom;
+        self.live.observed.oom |= oom;
         let changed = runtime::memory::poll(self);
         if runtime::memory::poll_balloon(self) || changed || oom {
             save(self)?;
         }
         if pmem::pending(self)? {
-            if !self.machine.guest_checkpoint {
+            if !load(&db()?, &self.namespace, &self.id)?
+                .machine
+                .guest_checkpoint
+            {
                 pmem::complete(self, false)?;
             } else {
-                match self.capture(true) {
+                match self.capture(true, Capture::Full) {
                     Ok(worker) => {
                         *pending = Some(Pending {
                             worker,
@@ -1035,5 +1028,63 @@ impl Vm {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::{linux::net::SocketAddrExt, unix::net::SocketAddr};
+
+    #[test]
+    fn busy_worker_rejects_conflicts_and_keeps_serving_serial() -> Result<()> {
+        let address = SocketAddr::from_abstract_name(random(12)?.as_bytes())?;
+        let listener = UnixListener::bind_addr(&address)?;
+        let mut vm = Vm {
+            namespace: "test".into(),
+            id: "vm".into(),
+            state: "stopped".into(),
+            graceful: false,
+            cpu_weight: 100,
+            generation: 1,
+            machine: Machine::default(),
+            live: Runtime::default(),
+            lease: None,
+            checkpoint: None,
+        };
+        let request = |op| -> Result<_> {
+            let client = UnixStream::connect_addr(&address)?;
+            client.set_read_timeout(Some(Duration::from_secs(2)))?;
+            send(
+                &client,
+                &VmRequest {
+                    namespace: "test".into(),
+                    vm: "vm".into(),
+                    command: VmCommand::Control(op),
+                },
+            )?;
+            Ok(BufReader::new(client))
+        };
+
+        // A short reconciliation leaves the next command for normal dispatch.
+        let _client = request(SupervisorOp::Hash {})?;
+        blocking(&listener, &mut vm, |_| Ok(()))?;
+        listener.set_nonblocking(true)?;
+        let (next, _) = listener.accept()?;
+        assert!(receive(&next, &vm)?.is_some());
+        listener.set_nonblocking(false)?;
+
+        // Keep the worker occupied until both replies arrive. A disconnected
+        // broker probe and a conflicting command must not hide a serial read.
+        blocking(&listener, &mut vm, |vm| {
+            drop(UnixStream::connect_addr(&address)?);
+            let busy: Value = recv(&mut request(SupervisorOp::Hash {})?)?;
+            assert_eq!(busy["error"], "VM is busy");
+            vm.live.log.lock().unwrap().extend(b"ready");
+            let serial: BTreeMap<String, serde_bytes::ByteBuf> =
+                recv(&mut request(SupervisorOp::Serial {})?)?;
+            assert_eq!(&serial["data"][..], b"ready");
+            Ok(())
+        })
     }
 }

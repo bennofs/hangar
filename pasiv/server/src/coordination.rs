@@ -1,0 +1,780 @@
+//! Private broker protocol. Supervisors submit observations, never a replacement spec.
+use super::*;
+use rusqlite::TransactionBehavior::Immediate;
+
+#[derive(Serialize, Deserialize)]
+pub struct Version {
+    id: String,
+    boot: String,
+    generation: u64,
+}
+
+impl Vm {
+    pub fn version(&self) -> Version {
+        Version {
+            id: self.id.clone(),
+            boot: self.live.boot_id.clone(),
+            generation: self.generation,
+        }
+    }
+}
+
+impl Version {
+    fn load(&self, c: &Connection) -> Result<Vm> {
+        let v = global_vm(c, &self.id)?.context("unknown VM")?;
+        ensure!(v.live.boot_id == self.boot, "stale boot");
+        Ok(v)
+    }
+    fn exact(&self, c: &Connection) -> Result<Vm> {
+        let v = self.load(c)?;
+        check_generation(self.generation, v.generation)?;
+        Ok(v)
+    }
+}
+
+// Only supervisor observations cross this boundary. Reservations and intent stay in the catalog.
+#[derive(PartialEq, Serialize, Deserialize)]
+pub struct Status {
+    state: String,
+    graceful: bool,
+    checkpoint: Option<Slot>,
+    observed: Observed,
+    applied: u64,
+    errors: BTreeMap<String, String>,
+}
+
+impl Vm {
+    pub fn status(&self) -> Box<Status> {
+        Box::new(Status {
+            state: self.state.clone(),
+            graceful: self.graceful,
+            checkpoint: self.checkpoint,
+            observed: self.live.observed.clone(),
+            applied: self.live.applied_generation,
+            errors: self.live.errors.clone(),
+        })
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub enum DeviceOutcome {
+    Cancelled,
+    Applied(Option<String>),
+}
+
+#[derive(Serialize, Deserialize)]
+pub enum Report {
+    Status(Box<Status>),
+    Start,
+    Restore,
+    BootBegin(BTreeMap<String, Attachment>, BTreeMap<String, Volume>),
+    BootComplete(Box<Status>, BTreeMap<String, String>),
+    Begin(volumes::Transition),
+    Finish(String, DeviceOutcome),
+    Storage(u64, BTreeMap<String, Volume>),
+    ReleaseLease,
+}
+
+#[derive(Serialize, Deserialize)]
+pub enum Request {
+    Watch(String),
+    Recover(String),
+    Idle(String),
+    Publish(Version, Report),
+    Copy(Version, String),
+    Replace(Version, String, String, Vec<String>),
+    Delete(Version),
+}
+
+// Closing a one-shot watch coalesces changes. Register before reading the
+// snapshot so a concurrent commit either appears in it or wakes the reader.
+static WATCHES: Mutex<BTreeMap<String, UnixStream>> = Mutex::new(BTreeMap::new());
+pub fn wake(id: &str) {
+    WATCHES.lock().unwrap().remove(id);
+}
+fn peers(v: &Vm) {
+    for link in v.machine.links.values() {
+        wake(&link.vm);
+    }
+}
+pub fn path() -> PathBuf {
+    root().join("broker.sock")
+}
+
+fn effective(c: &Connection, v: &Vm) -> Result<BTreeMap<String, Link>> {
+    let mut links = BTreeMap::new();
+    for (i, link) in &v.machine.links {
+        if let Some(other) = global_vm(c, &link.vm)?
+            && network::reciprocal(v, i, link, &other)
+        {
+            links.insert(i.clone(), link.clone());
+        }
+    }
+    Ok(links)
+}
+
+// A supervisor can die while the broker is still cloning or retiring its
+// storage. Replacement recovery must wait before replaying that journal.
+fn journal_lock(id: &str) -> Arc<Mutex<()>> {
+    use std::sync::Weak;
+    static LOCKS: Mutex<BTreeMap<String, Weak<Mutex<()>>>> = Mutex::new(BTreeMap::new());
+    let mut locks = LOCKS.lock().unwrap();
+    locks.retain(|_, lock| lock.strong_count() != 0);
+    if let Some(lock) = locks.get(id).and_then(Weak::upgrade) {
+        return lock;
+    }
+    let lock = Arc::new(Mutex::new(()));
+    locks.insert(id.into(), Arc::downgrade(&lock));
+    lock
+}
+
+pub fn serve(s: UnixStream) {
+    if let Err(e) = dispatch(&s) {
+        let _ = send(&s, &Err::<(), _>(diagnostic(&e)));
+    }
+}
+
+fn dispatch(s: &UnixStream) -> Result<()> {
+    let mut c = db()?;
+    let request = recv_limited(&mut BufReader::new(s), 128 << 20)?;
+    let lock = match &request {
+        Request::Recover(id) => Some(journal_lock(id)),
+        Request::Copy(v, _) | Request::Replace(v, ..) | Request::Delete(v) => {
+            Some(journal_lock(&v.id))
+        }
+        _ => None,
+    };
+    let _guard = lock.as_ref().map(|l| l.lock().unwrap());
+    match request {
+        Request::Watch(id) => {
+            WATCHES.lock().unwrap().insert(id.clone(), s.try_clone()?);
+            let t = c.transaction()?;
+            let v = global_vm(&t, &id)?.context("unknown VM")?;
+            let links = effective(&t, &v)?;
+            send(s, &Ok::<_, String>((v, links)))
+        }
+        Request::Publish(v, kind) => send(s, &Ok::<_, String>(publish(&mut c, v, kind)?)),
+        Request::Idle(id) => {
+            wake(&id);
+            send(s, &Ok::<_, String>(()))
+        }
+        Request::Recover(id) => {
+            recover_provisioning(&mut c, Some(&id))?;
+            let vm = global_vm(&c, &id)?;
+            if let Some(v) = &vm
+                && let Err(e) = control::reconcile(&mut c, v)
+            {
+                eprintln!("recovering CPU: {e:#}");
+            }
+            send(s, &Ok::<_, String>(vm))
+        }
+        Request::Copy(v, ns) => {
+            let source = v.exact(&c)?;
+            let result = create_vm(&mut c, &ns, NewVm::Copy(&source))?;
+            send(s, &Ok::<_, String>(result))
+        }
+        Request::Replace(v, from, expected, allowed) => {
+            ensure!(from != v.id, "cannot replace a VM from itself");
+            let target = v.exact(&c)?;
+            ensure!(export::vm_hash(&target)? == expected, "VM hash mismatch");
+            let dir = load(&c, &target.namespace, &from)?.dir();
+            let lock = File::open(&dir)?;
+            lock.try_lock_shared().context("source VM busy")?;
+            fault_point!("lock.replace.source");
+            let source = load(&c, &target.namespace, &from)?;
+            ensure!(
+                source.dir() == dir
+                    && source.state == "stopped"
+                    && source.machine.volumes == source.live.owned,
+                "source VM busy"
+            );
+            let next = replace_contents(&mut c, &target, &source, &allowed, supervisor::capacity)?;
+            peers(&target);
+            peers(&next);
+            wake(&next.id);
+            send(s, &Ok::<_, String>(next))
+        }
+        Request::Delete(v) => {
+            let v = v.exact(&c)?;
+            delete(&v)?;
+            peers(&v);
+            wake(&v.id);
+            send(s, &Ok::<_, String>(()))
+        }
+    }
+}
+
+fn connect(req: &Request) -> Result<UnixStream> {
+    let s = if matches!(req, Request::Recover(_)) {
+        loop {
+            if let Some(s) = broker::try_connect(&path())? {
+                break s;
+            }
+            thread::sleep(Duration::from_secs(1));
+        }
+    } else {
+        UnixStream::connect(path())?
+    };
+    send(&s, req)?;
+    Ok(s)
+}
+pub fn call<T: serde::de::DeserializeOwned>(req: Request) -> Result<T> {
+    let s = connect(&req)?;
+    // A dropped reply can follow a committed storage or checkpoint switch.
+    // Recovery must consult the catalog before pruning or rolling back files.
+    let response: Result<T, String> = recv_limited(&mut BufReader::new(&s), 128 << 20)
+        .unwrap_or_else(|e| {
+            eprintln!("lost broker reply: {e:#}");
+            std::process::exit(1)
+        });
+    response.map_err(anyhow::Error::msg)
+}
+pub struct Watch {
+    pub socket: UnixStream,
+    pub links: BTreeMap<String, Link>,
+}
+
+impl Watch {
+    pub fn current_links(&self) -> Result<Option<&BTreeMap<String, Link>>> {
+        let changed = poll::poll(&mut [poll::readable(&self.socket)], Some(Duration::ZERO))?;
+        Ok((changed == 0).then_some(&self.links))
+    }
+}
+
+pub fn watch(id: &str) -> Result<(Watch, Vm)> {
+    let socket = connect(&Request::Watch(id.into()))?;
+    let (v, links) = recv_limited::<Result<_, String>>(&mut BufReader::new(&socket), 128 << 20)?
+        .map_err(anyhow::Error::msg)?;
+    Ok((Watch { socket, links }, v))
+}
+
+pub fn save(v: &mut Vm) -> Result<()> {
+    report(v, Report::Status(v.status()))
+}
+pub fn report(v: &mut Vm, kind: Report) -> Result<()> {
+    let boot = matches!(
+        kind,
+        Report::Start | Report::Restore | Report::BootComplete(..)
+    );
+    let result: Vm = call(Request::Publish(v.version(), kind))?;
+    if boot {
+        v.state = result.state;
+        v.machine = result.machine;
+        v.generation = result.generation;
+        v.live.errors = result.live.errors;
+        v.live.applied_generation = result.live.applied_generation;
+    }
+    if v.state == "stopped" && result.generation == v.generation {
+        v.live.applied_generation = result.live.applied_generation;
+    }
+    v.cpu_weight = result.cpu_weight;
+    v.live.boot_id = result.live.boot_id;
+    v.live.transition = result.live.transition;
+    v.live.devices = result.live.devices;
+    v.live.storage_revision = result.live.storage_revision;
+    if v.generation == result.generation {
+        v.lease = result.lease;
+    }
+    Ok(())
+}
+
+pub fn update(c: &mut Connection, ns: &str, id: &str, change: &SpecUpdate) -> Result<Vm> {
+    let t = c.transaction_with_behavior(Immediate)?;
+    let v = load(&t, ns, id)?;
+    let mut next = v.apply_update(change)?;
+    let stopped = v.state == "stopped";
+    let m = &next.machine;
+    ensure!(!m.frozen || stopped, "running VM");
+    ensure!(
+        m.boot == v.machine.boot || (stopped && v.checkpoint.is_none()),
+        "configuration requires cold stopped VM"
+    );
+    ensure!(
+        m.memory_mib == v.machine.memory_mib
+            || m.boot.backend == Backend::Firecracker
+            || (stopped && v.saved() != Checkpoint::Full),
+        "Cloud Hypervisor memory changes require a stopped VM without a full checkpoint"
+    );
+    volumes::identify(&mut next, Some(&v))?;
+    volumes::validate_change(&t, &v, &next)?;
+    next.live.errors.clear();
+    let unchanged = v.machine.memory_mib == next.machine.memory_mib
+        && v.machine.balloon_mib == next.machine.balloon_mib
+        && v.machine.uplink == next.machine.uplink
+        && v.machine.links == next.machine.links
+        && v.machine.disk == next.machine.disk
+        && v.machine.pmem_links == next.machine.pmem_links;
+    if (stopped || unchanged && v.live.errors.is_empty())
+        && v.generation == v.live.applied_generation
+        && next.live.owned == next.machine.volumes
+    {
+        next.live.applied_generation = next.generation;
+    }
+    catalog::write_spec(&t, &mut next)?;
+    t.commit()?;
+    wake(id);
+    if v.machine.links != next.machine.links {
+        peers(&v);
+        peers(&next);
+    }
+    Ok(next)
+}
+
+impl Status {
+    fn apply(self, v: &mut Vm, generation: u64) -> Result<()> {
+        ensure!(
+            self.applied <= generation && generation <= v.generation,
+            "invalid applied generation"
+        );
+        v.state = self.state;
+        v.graceful = self.graceful;
+        v.checkpoint = self.checkpoint;
+        v.live.observed = self.observed;
+        if generation == v.generation {
+            v.live.errors = self.errors;
+            v.live.applied_generation = self.applied;
+        }
+        Ok(())
+    }
+}
+
+fn publish(c: &mut Connection, version: Version, kind: Report) -> Result<Vm> {
+    let t = c.transaction_with_behavior(Immediate)?;
+    fault_point!("lock.catalog.save");
+    let mut v = version.load(&t)?;
+    let previous = v.state.clone();
+    let storage = matches!(kind, Report::Storage(..));
+    match kind {
+        Report::Start | Report::Restore => {
+            let restoring = matches!(kind, Report::Restore);
+            ensure!(
+                matches!(v.state.as_str(), "stopped" | "restarting"),
+                "boot already in progress"
+            );
+            check_generation(version.generation, v.generation)?;
+            ensure!(!v.machine.frozen, "frozen VM");
+            ensure!(v.live.owned == v.machine.volumes, "storage changes pending");
+            if restoring {
+                ensure!(v.checkpoint.is_some(), "no checkpoint");
+                volumes::can_retire(&t, &v)?;
+            }
+            v.state = if restoring { "restoring" } else { "starting" }.into();
+            v.live.boot_id = random(12)?;
+            v.live.errors.clear();
+            v.live.applied_generation = 0;
+            v.live.devices.clear();
+            v.live.observed.running = false;
+            v.live.observed.active = None;
+        }
+        Report::BootBegin(devices, volumes) => {
+            // A boot reserves its entire device set once, fenced by the boot ID.
+            ensure!(v.booting() && v.live.devices.is_empty(), "unexpected boot");
+            if v.state == "restoring" {
+                v.live.owned = volumes;
+            } else {
+                ensure!(v.machine.volumes == volumes, "boot volumes changed");
+            }
+            v.live.devices = devices;
+            volumes::verify_boot(&t, &v)?;
+        }
+        Report::BootComplete(status, pci) => {
+            ensure!(
+                v.booting() && !v.live.devices.is_empty() && status.state == "running",
+                "stale boot completion"
+            );
+            for (slot, address) in pci {
+                v.live
+                    .devices
+                    .get_mut(&slot)
+                    .context("missing boot device")?
+                    .pci = Some(address);
+            }
+            status.apply(&mut v, version.generation)?;
+            control::apply(&v)?;
+        }
+        Report::Begin(tr) => {
+            ensure!(
+                v.state == "running" && v.live.transition.is_none(),
+                "device busy"
+            );
+            volumes::verify_begin(&t, &v, &tr)?;
+            v.live.transition = Some(tr);
+        }
+        Report::Finish(op, result) => {
+            let mut tr = v.live.transition.take().context("no device operation")?;
+            ensure!(tr.operation == op, "stale device completion");
+            match result {
+                DeviceOutcome::Cancelled => ensure!(!tr.detach, "cannot cancel detach"),
+                DeviceOutcome::Applied(_) if tr.detach => {
+                    v.live.devices.remove(&tr.slot);
+                }
+                DeviceOutcome::Applied(pci) => {
+                    tr.device.pci = pci;
+                    v.live.devices.insert(tr.slot, tr.device);
+                }
+            }
+        }
+        Report::Storage(revision, volumes) => {
+            ensure!(
+                revision == v.live.storage_revision,
+                "stale storage revision"
+            );
+            ensure!(v.machine.volumes == volumes, "superseded volume edit");
+            v.live.owned = volumes;
+            v.live.storage_revision += 1;
+        }
+        Report::ReleaseLease => {
+            ensure!(v.machine.uplink == Access::None, "uplink changed");
+            t.execute("DELETE FROM leases WHERE vm=?", [&v.id])?;
+            v.lease = None;
+        }
+        Report::Status(status) => {
+            let booting = v.booting();
+            status.apply(&mut v, version.generation)?;
+            if v.state == "stopped" && previous != v.state {
+                v.live.boot_id = random(12)?;
+                v.live.devices.clear();
+                v.live.transition = None;
+                if previous == "restoring" {
+                    v.live.owned = v.machine.volumes.clone();
+                }
+            } else {
+                ensure!(
+                    !v.booting() || previous == v.state,
+                    "missing boot reservation"
+                );
+                ensure!(!booting || v.state != "running", "missing boot completion");
+            }
+        }
+    }
+    let changed_state = previous != v.state;
+    let restore =
+        v.state == "running" && previous == "restoring" && v.live.owned != v.machine.volumes;
+    if restore {
+        if v.live.applied_generation == v.generation {
+            v.live.applied_generation += 1;
+        }
+        v.machine.volumes = v.live.owned.clone();
+        v.generation += 1;
+        v.validate()?;
+        catalog::write_spec(&t, &mut v)?;
+    } else {
+        if v.state == "stopped" {
+            if changed_state && v.live.owned == v.machine.volumes && v.live.errors.is_empty() {
+                v.live.applied_generation = v.generation;
+            }
+            assign_lease(&t, &mut v)?;
+        }
+        t.execute(
+            "UPDATE vms SET status=? WHERE id=?",
+            params![vm_status(&v)?, v.id],
+        )?;
+        event(&t, &v.namespace, &v.resource())?;
+    }
+    let mut notify = Vec::new();
+    if storage || restore {
+        for peer in all_vms(&t)? {
+            if peer.machine.disk.vm.as_ref() == Some(&v.id) {
+                notify.push(peer.id);
+            }
+        }
+    }
+    t.commit()?;
+    for id in notify {
+        wake(&id);
+    }
+    if changed_state || storage || restore {
+        wake(&v.id);
+    }
+    if changed_state {
+        peers(&v);
+    }
+    Ok(v)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn publish(c: &mut Connection, v: Vm, kind: Report) -> Result<Vm> {
+        super::publish(c, v.version(), kind)
+    }
+    use volumes::{Grant, Transition};
+    fn fixture(c: &Connection) -> Result<Vm> {
+        let mut v = Vm::new("test", Machine::default())?;
+        v.machine.volumes.get_mut("root").unwrap().size_bytes = Some(4096);
+        volumes::identify(&mut v, None)?;
+        v.live.owned = v.machine.volumes.clone();
+        c.execute(
+            "INSERT OR IGNORE INTO namespaces(name) VALUES(?)",
+            [&v.namespace],
+        )?;
+        c.execute(
+            "INSERT INTO vms VALUES(?,?,?,?,?)",
+            params![
+                v.id,
+                v.namespace,
+                v.generation,
+                serde_blob(&v.machine)?,
+                vm_status(&v)?
+            ],
+        )?;
+        Ok(v)
+    }
+    fn serde_blob(m: &Machine) -> Result<Vec<u8>> {
+        Ok(zstd::bulk::compress(&serde_cbor::to_vec(m)?, 1)?)
+    }
+    fn change(c: &mut Connection, v: &Vm, spec: Machine) -> Result<Vm> {
+        update(
+            c,
+            &v.namespace,
+            &v.id,
+            &SpecUpdate {
+                spec,
+                generation: v.generation,
+                allowed_extensions: vec![],
+            },
+        )
+    }
+    fn running(c: &mut Connection, v: &mut Vm) -> Result<()> {
+        v.state = "running".into();
+        v.live.observed.running = true;
+        v.live.devices.insert(
+            "disk".into(),
+            Attachment {
+                id: v.machine.volumes["root"].id.clone(),
+                reference: v.machine.disk.clone(),
+                ro: false,
+                size: 4096,
+                pci: None,
+            },
+        );
+        c.execute(
+            "UPDATE vms SET status=? WHERE id=?",
+            params![vm_status(v)?, v.id],
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn intent_survives_old_status_and_boot_fencing() -> Result<()> {
+        let mut c = Connection::open_in_memory()?;
+        schema(&c)?;
+        let mut v = fixture(&c)?;
+        let mut spec = v.machine.clone();
+        spec.volumes.get_mut("root").unwrap().id = "other".into();
+        assert!(change(&mut c, &v, spec).is_err());
+        let next = change(&mut c, &v, Machine::default())?;
+        assert_eq!(
+            next.machine.volumes["root"].id,
+            v.machine.volumes["root"].id
+        );
+        assert!(publish(&mut c, next.clone(), Report::Start).is_err());
+        let storage = Report::Storage(next.live.storage_revision, next.machine.volumes.clone());
+        let ready = publish(&mut c, next, storage)?;
+        let boot = publish(&mut c, ready, Report::Start)?;
+        assert!(publish(&mut c, v.clone(), Report::Status(v.status())).is_err());
+        let mut intended = boot.machine.clone();
+        intended.guest_checkpoint = true;
+        let new = change(&mut c, &boot, intended)?;
+        v = boot;
+        v.live.errors.insert("memory".into(), "obsolete".into());
+        let status = publish(&mut c, v.clone(), Report::Status(v.status()))?;
+        assert_eq!(status.generation, new.generation);
+        assert!(status.machine.guest_checkpoint && status.live.errors.is_empty());
+        assert_ne!(status.live.applied_generation, status.generation);
+        Ok(())
+    }
+
+    #[test]
+    fn boot_reservation_is_once_per_boot_and_survives_status() -> Result<()> {
+        let mut c = Connection::open_in_memory()?;
+        schema(&c)?;
+        let v = fixture(&c)?;
+        let boot = publish(&mut c, v, Report::Start)?;
+        let disk = Attachment {
+            id: boot.machine.volumes["root"].id.clone(),
+            reference: boot.machine.disk.clone(),
+            ro: false,
+            size: 4096,
+            pci: None,
+        };
+        let begin = || {
+            Report::BootBegin(
+                BTreeMap::from([("disk".into(), disk.clone())]),
+                boot.machine.volumes.clone(),
+            )
+        };
+        let reserved = publish(&mut c, boot.clone(), begin())?;
+        assert_eq!(reserved.resource()["status"]["disk"]["state"], "attaching");
+        assert!(publish(&mut c, boot.clone(), begin()).is_err());
+        let current = publish(&mut c, boot.clone(), Report::Status(boot.status()))?;
+        assert!(current.live.devices == reserved.live.devices);
+        let mut stopped = boot.status();
+        stopped.state = "stopped".into();
+        let stopped = publish(&mut c, boot.clone(), Report::Status(stopped))?;
+        assert!(stopped.live.devices.is_empty());
+        assert!(publish(&mut c, boot.clone(), begin()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn cancelled_attach_reserves_until_confirmed_detach() -> Result<()> {
+        let mut c = Connection::open_in_memory()?;
+        schema(&c)?;
+        let mut v = fixture(&c)?;
+        running(&mut c, &mut v)?;
+        let owner = fixture(&c)?;
+        let mut grants = owner.machine.clone();
+        grants
+            .volumes
+            .get_mut("root")
+            .unwrap()
+            .share
+            .insert(v.id.clone(), Grant::Ro);
+        let granted = change(&mut c, &owner, grants)?;
+        let mut spec = v.machine.clone();
+        spec.pmems = 1;
+        let reference = VolumeRef {
+            volume: "root".into(),
+            vm: Some(owner.id.clone()),
+        };
+        spec.pmem_links.insert("0".into(), reference.clone());
+        let desired = change(&mut c, &v, spec.clone())?;
+        assert!(change(&mut c, &granted, owner.machine.clone()).is_err());
+        let mut replacement = spec.clone();
+        replacement
+            .pmem_links
+            .insert("0".into(), v.machine.disk.clone());
+        assert!(change(&mut c, &desired, replacement).is_err());
+        let mut tr = Transition {
+            operation: "attach".into(),
+            slot: "slot0".into(),
+            detach: false,
+            device: Attachment {
+                id: owner.machine.volumes["root"].id.clone(),
+                reference,
+                size: 4096,
+                ro: true,
+                pci: None,
+            },
+        };
+        let pending = publish(&mut c, desired, Report::Begin(tr.clone()))?;
+        assert_eq!(
+            pending.resource()["status"]["pmem_links"]["0"]["state"],
+            "attaching"
+        );
+        let mut stale = pending.clone();
+        stale.live.transition = None;
+        stale.live.devices.clear();
+        stale.live.storage_revision += 1;
+        stale.live.owned.clear();
+        let kept = publish(&mut c, stale.clone(), Report::Status(stale.status()))?;
+        assert!(kept.live.transition == pending.live.transition);
+        assert!(kept.live.devices == pending.live.devices);
+        assert!(kept.live.owned == pending.live.owned);
+        assert_eq!(kept.live.storage_revision, pending.live.storage_revision);
+        let cancelled = change(&mut c, &pending, v.machine.clone())?;
+        assert!(change(&mut c, &granted, owner.machine.clone()).is_err());
+        assert!(change(&mut c, &cancelled, spec.clone()).is_err());
+        assert!(
+            publish(
+                &mut c,
+                pending.clone(),
+                Report::Finish("wrong".into(), DeviceOutcome::Applied(None))
+            )
+            .is_err()
+        );
+        let attached = publish(
+            &mut c,
+            pending,
+            Report::Finish(tr.operation, DeviceOutcome::Applied(None)),
+        )?;
+        assert!(attached.machine.pmem_links.is_empty());
+        assert_eq!(
+            attached.resource()["status"]["pmem_links"]["0"]["state"],
+            "attached"
+        );
+        tr.operation = "detach".into();
+        tr.detach = true;
+        let pending = publish(&mut c, attached, Report::Begin(tr.clone()))?;
+        assert_eq!(
+            pending.resource()["status"]["pmem_links"]["0"]["state"],
+            "detaching"
+        );
+        assert!(change(&mut c, &granted, owner.machine.clone()).is_err());
+        assert!(change(&mut c, &pending, spec).is_err());
+        publish(
+            &mut c,
+            pending,
+            Report::Finish(tr.operation, DeviceOutcome::Applied(None)),
+        )?;
+        change(&mut c, &granted, owner.machine)?;
+        Ok(())
+    }
+
+    #[test]
+    fn both_watches_wake_when_peer_becomes_reciprocal() -> Result<()> {
+        let mut c = Connection::open_in_memory()?;
+        schema(&c)?;
+        let mut a = fixture(&c)?;
+        let mut b = fixture(&c)?;
+        running(&mut c, &mut a)?;
+        running(&mut c, &mut b)?;
+        let mut left = a.machine.clone();
+        left.links.insert(
+            "0".into(),
+            Link {
+                vm: b.id.clone(),
+                interface: 1,
+                vlan: None,
+            },
+        );
+        let a = change(&mut c, &a, left)?;
+        assert!(effective(&c, &a)?.is_empty());
+        let mut receivers = Vec::new();
+        for v in [&a, &b] {
+            let (s, r) = UnixStream::pair()?;
+            r.set_read_timeout(Some(Duration::from_secs(1)))?;
+            WATCHES.lock().unwrap().insert(v.id.clone(), s);
+            let watch = Watch {
+                socket: r,
+                links: effective(&c, v)?,
+            };
+            assert!(watch.current_links()?.is_some());
+            receivers.push(watch);
+        }
+        let mut right = b.machine.clone();
+        right.links.insert(
+            "1".into(),
+            Link {
+                vm: a.id.clone(),
+                interface: 0,
+                vlan: None,
+            },
+        );
+        let b = change(&mut c, &b, right)?;
+        for watch in receivers {
+            assert!(watch.current_links()?.is_none());
+        }
+        assert!(effective(&c, &a)? == a.machine.links && effective(&c, &b)? == b.machine.links);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod wire_tests {
+    use super::*;
+    #[test]
+    fn report_round_trip_preserves_boot_and_status() -> Result<()> {
+        let mut v = Vm::new("one", Machine::default())?;
+        volumes::identify(&mut v, None)?;
+        let wire = serde_cbor::to_vec(&Request::Publish(v.version(), Report::Status(v.status())))?;
+        let Request::Publish(version, Report::Status(status)) = serde_cbor::from_slice(&wire)?
+        else {
+            bail!("wrong operation")
+        };
+        assert_eq!(version.boot, v.live.boot_id);
+        assert_eq!(status.state, v.state);
+        Ok(())
+    }
+}

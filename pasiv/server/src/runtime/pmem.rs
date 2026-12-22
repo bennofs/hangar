@@ -15,6 +15,12 @@ fn command(v: &Vm, cmd: u8) -> Result<[u8; 2]> {
     Ok(state)
 }
 
+pub fn watch(v: &Vm) -> Result<Arc<UnixStream>> {
+    let mut s = UnixStream::connect(v.dir().join("pmem.sock"))?;
+    s.write_all(b"W")?;
+    Ok(Arc::new(s))
+}
+
 pub fn pending(v: &Vm) -> Result<bool> {
     Ok(command(v, b'?')?[1] == b'?')
 }

@@ -14,6 +14,7 @@ pub(super) fn serve(pool: network::Pool) -> Result<()> {
     // Remove stale sockets before accepting creates. Reconnecting to an old
     // supervisor, on the other hand, must never delay opening the API.
     clean_sockets(&vms);
+    let private = bind(&coordination::path())?;
     thread::Builder::new().spawn(move || {
         for machine in vms {
             if let Err(e) = reconnect(&machine, &interrupted) {
@@ -27,23 +28,36 @@ pub(super) fn serve(pool: network::Pool) -> Result<()> {
     let socket = env::var_os("PASIV_TEST_SOCKET")
         .map(PathBuf::from)
         .unwrap_or(socket);
-    for stream in bind(&socket)?.incoming() {
-        let Ok(s) = stream else {
-            thread::sleep(Duration::from_millis(10));
-            continue;
-        };
-        let Some(slot) = SlotGuard::take(&CONNECTIONS, 144) else {
-            continue;
-        };
-        let _ = thread::Builder::new().spawn(move || {
-            let _slot = slot;
-            if let Err(e) = dispatch(&s) {
-                let _ = reply(&s, Err(e));
-            }
-            let _ = s.shutdown(std::net::Shutdown::Both);
-        });
+    let public = bind(&socket)?;
+    let mut listeners = [poll::readable(&private), poll::readable(&public)];
+    loop {
+        poll::poll(&mut listeners, None)?;
+        if !listeners[0].revents().is_empty() {
+            accept(&private, coordination::serve);
+        }
+        // Public callers can wait on supervisors. Keep their admission independent.
+        if !listeners[1].revents().is_empty() {
+            let Some(slot) = SlotGuard::take(&CONNECTIONS, 144) else {
+                let _ = public.accept();
+                continue;
+            };
+            accept(&public, move |s| {
+                let _slot = slot;
+                if let Err(e) = dispatch(&s) {
+                    let _ = reply(&s, Err(e));
+                }
+                let _ = s.shutdown(std::net::Shutdown::Both);
+            });
+        }
     }
-    Ok(())
+}
+
+fn accept(listener: &UnixListener, handle: impl FnOnce(UnixStream) + Send + 'static) {
+    let Ok((s, _)) = listener.accept() else {
+        thread::sleep(Duration::from_millis(10));
+        return;
+    };
+    let _ = thread::Builder::new().spawn(move || handle(s));
 }
 
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -78,7 +92,8 @@ fn clean_sockets(vms: &[Vm]) {
 }
 
 fn reconnect(machine: &Vm, interrupted: &BTreeSet<String>) -> Result<()> {
-    if machine.state != "stopped"
+    if machine.live.applied_generation != machine.generation
+        || machine.state != "stopped"
         || interrupted.contains(&machine.id)
         || machine.dir().join("changes").try_exists()?
     {
@@ -124,7 +139,10 @@ fn dispatch(client: &UnixStream) -> Result<()> {
             ensure!(port == SESSION_PORT, "unsupported guest port");
             let v = load(&db()?, ns, &vm)?;
             ensure!(
-                v.state == "running" && v.cpu_weight != 0 && v.live.running && !v.mode().firmware(),
+                v.state == "running"
+                    && v.cpu_weight != 0
+                    && v.live.observed.running
+                    && !v.mode().firmware(),
                 "workload unavailable"
             );
             runtime::verify(&v)?;
@@ -156,7 +174,11 @@ fn validate_request(r: &Request) -> Result<()> {
 fn handle_request(client: &UnixStream, ns: &str, op: BrokerOp) -> Result<Value> {
     let mut catalog = db()?;
     match op {
-        BrokerOp::Cpu { vm, weight } => set_cpu(&mut catalog, ns, &vm, weight),
+        BrokerOp::Cpu { vm, weight } => {
+            let value = set_cpu(&mut catalog, ns, &vm, weight)?;
+            coordination::wake(&vm);
+            Ok(value)
+        }
         BrokerOp::Kill { vm } => control::kill(&mut catalog, ns, &vm),
         BrokerOp::Vsock { .. } => unreachable!("raw stream handled in dispatch"),
         BrokerOp::ListNamespaces { prefix } => {
@@ -241,7 +263,7 @@ pub(super) fn update(
 ) -> Result<Value> {
     use serde_cbor::value::from_value;
     kind.validate_id(&id)?;
-    let (machine, change) = match kind {
+    let change = match kind {
         Kind::Namespace => bail!("cannot update namespace"),
         Kind::Metadata => {
             return mutate_metadata(
@@ -255,17 +277,39 @@ pub(super) fn update(
                 &allowed_extensions,
             );
         }
-        Kind::Vm => {
-            let change = SpecUpdate {
-                spec: from_value(spec)?,
-                generation,
-                allowed_extensions,
-            };
-            (load(c, ns, &id)?, change)
-        }
+        Kind::Vm => SpecUpdate {
+            spec: from_value(spec)?,
+            generation,
+            allowed_extensions,
+        },
     };
-    machine.apply_update(&change)?;
-    submit(&machine, VmCommand::Update(change))
+    let next = coordination::update(c, ns, &id, &change)?;
+    let resource = next.resource();
+    if next.live.applied_generation != next.generation && next.state == "stopped" {
+        thread::Builder::new().spawn(move || {
+            if let Err(e) = ensure_supervisor(&next) {
+                eprintln!("starting reconciliation: {e:#}");
+            }
+        })?;
+    }
+    Ok(resource)
+}
+
+// A stopped supervisor may have unlinked its socket just as the change
+// committed. Retry until a watcher is present or the intent has converged.
+fn ensure_supervisor(v: &Vm) -> Result<()> {
+    let c = db()?;
+    while let Some(current) = global_vm(&c, &v.id)? {
+        if current.live.applied_generation == current.generation
+            || current.generation != v.generation
+            || current.state != "stopped"
+            || supervisor_socket(&current, true).is_ok()
+        {
+            break;
+        }
+        thread::sleep(Duration::from_secs(1));
+    }
+    Ok(())
 }
 
 fn delete_resource(
@@ -296,7 +340,7 @@ fn stream_output(client: &UnixStream, ns: &str, control: VmControl) -> Result<()
     ) {
         client.set_write_timeout(Some(Duration::from_secs(30)))?;
     }
-    forward_reply(client, open_command(&vm, VmCommand::Control(control))?)
+    forward_reply(client, open_command(&vm, VmCommand::Control(control.op))?)
 }
 
 // The supervisor owns the framing, including intermediate checkpoint replies.
@@ -334,7 +378,7 @@ fn open_command(machine: &Vm, command: VmCommand) -> Result<UnixStream> {
 
 // A stopped supervisor can fill its Unix listen queue. A blocking connect
 // would strand the entire startup recovery pass behind that one VM.
-fn try_connect(path: &Path) -> Result<Option<UnixStream>> {
+pub fn try_connect(path: &Path) -> Result<Option<UnixStream>> {
     use socket2::{Domain, SockAddr, Socket, Type};
     let socket = Socket::new(Domain::UNIX, Type::STREAM, None)?;
     socket.set_nonblocking(true)?;

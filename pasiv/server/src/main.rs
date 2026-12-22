@@ -51,6 +51,8 @@ macro_rules! fault_point {
 mod api;
 mod broker;
 mod catalog;
+mod coordination;
+use coordination::{Report, save};
 mod control;
 mod export;
 mod invariants;
@@ -216,7 +218,6 @@ struct Machine {
     extensions: BTreeMap<String, Value>,
     memory_mib: u64,
     balloon_mib: u32,
-    checkpoint: Checkpoint,
     guest_checkpoint: bool,
     exportable: bool,
     uplink: Access,
@@ -239,10 +240,6 @@ fn require_extension(identifier: &str, allowed: &[String]) -> Result<()> {
 }
 
 impl Machine {
-    fn eth0_trunk(&self) -> bool {
-        self.links.keys().any(|key| key.starts_with("0."))
-    }
-
     fn check_extensions(&self, next: &Self, allowed: &[String]) -> Result<()> {
         for (key, value) in &next.extensions {
             ensure!(
@@ -270,7 +267,6 @@ impl Default for Machine {
             extensions: BTreeMap::new(),
             memory_mib: 0,
             balloon_mib: 0,
-            checkpoint: Checkpoint::default(),
             guest_checkpoint: false,
             exportable: true,
             uplink: Access::None,
@@ -287,25 +283,47 @@ impl Default for Machine {
     }
 }
 
-#[derive(Clone, Default, Serialize, Deserialize)]
-struct Runtime {
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct Observed {
     active: Option<BootMode>,
+    saved_devices: BTreeMap<String, Attachment>,
+    saved_mode: Option<BootMode>,
+    plugged_mib: Option<u64>,
+    balloon_mib: Option<u32>,
+    oom: bool,
+    cgroup: u64,
+    uid: u32,
+    running: bool,
+    exit: Option<(i32, u64)>,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Runtime {
+    #[serde(flatten)]
+    observed: Observed,
+    boot_id: String,
+    applied_generation: u64,
+    errors: BTreeMap<String, String>,
+    owned: BTreeMap<String, Volume>,
+    storage_revision: u64,
+    transition: Option<volumes::Transition>,
+    #[serde(skip)]
+    settings: Option<(u64, u32)>,
+    #[serde(skip)]
+    network: Option<(Access, BTreeMap<String, Link>)>,
+    #[serde(skip)]
+    gate: Option<Arc<UnixStream>>,
+
     #[serde(default)]
     devices: BTreeMap<String, Attachment>,
-    #[serde(default)]
-    saved_devices: BTreeMap<String, Attachment>,
-    // Only full snapshots resume the saved boot environment.
-    saved_mode: Option<BootMode>,
     #[serde(skip)]
     cpus: u16,
     #[serde(skip)]
     memory: u64,
-    #[serde(default)]
-    plugged_mib: Option<u64>,
     #[serde(skip)]
     memory_poll: Option<Instant>,
-    #[serde(default)]
-    balloon_mib: Option<u32>,
     #[serde(skip)]
     balloon_poll: Option<Instant>,
     #[serde(skip)]
@@ -313,20 +331,12 @@ struct Runtime {
     // Deferred inflation uses the latest target, even if it changed during hotplug.
     #[serde(skip)]
     balloon_pending: bool,
-    #[serde(default)]
-    oom: bool,
     // A replacement publishes a new storage directory without changing the VM ID.
     #[serde(default)]
     storage: Option<String>,
-    #[serde(default)]
-    cgroup: u64,
-    #[serde(skip)]
-    publishing_boot: bool,
+
     #[serde(skip)]
     deferred_recovery: bool,
-    uid: u32,
-    running: bool,
-    exit: Option<(i32, u64)>,
     #[serde(skip)]
     watch: Option<Arc<runtime::Watch>>,
     #[serde(skip)]
@@ -373,11 +383,14 @@ struct Vm {
 }
 
 impl Vm {
+    fn booting(&self) -> bool {
+        matches!(self.state.as_str(), "starting" | "restoring")
+    }
     fn mode(&self) -> BootMode {
-        self.live.active.unwrap_or(self.machine.boot.mode)
+        self.live.observed.active.unwrap_or(self.machine.boot.mode)
     }
     fn saved(&self) -> Checkpoint {
-        match (self.checkpoint, self.live.saved_mode) {
+        match (self.checkpoint, self.live.observed.saved_mode) {
             (None, _) => Checkpoint::None,
             (_, None) => Checkpoint::Disk,
             _ => Checkpoint::Full,
@@ -411,17 +424,43 @@ impl Vm {
         self.mac_bytes(i).map(|b| format!("{b:02x}")).join(":")
     }
     fn resource(&self) -> Value {
+        let observed = &self.live.observed;
+        let mut disk = Value::Null;
+        let mut pmems = BTreeMap::new();
+        for (slot, a) in volumes::observed(self) {
+            let state = match &self.live.transition {
+                _ if self.booting() => "attaching",
+                Some(t) if t.slot == slot => {
+                    if t.detach {
+                        "detaching"
+                    } else {
+                        "attaching"
+                    }
+                }
+                _ => "attached",
+            };
+            let value = json!({"state":state,"reference":a.reference,"size_bytes":a.size,
+                "access":if a.ro {"ro"} else {"rw"},"id":a.id});
+            if slot == "disk" {
+                disk = value
+            } else if let Some(key) = slot.strip_prefix("slot") {
+                pmems.insert(key, value);
+            }
+        }
         json!({
             "vm":self.id, "generation":self.generation,
             "spec":self.machine,
             "status":{
-                "cpu_weight":self.cpu_weight,"state":self.state,"running":self.live.running,"exit":self.live.exit,
-                "memory_mib":self.live.plugged_mib.filter(|_|self.live.running),
-                "balloon_mib":self.live.balloon_mib.filter(|_|self.live.running),
-                "oom":(self.live.running && !self.mode().firmware()).then_some(self.live.oom),
+                "applied_generation":self.live.applied_generation,"errors":self.live.errors,
+                "boot_id":(self.state!="stopped").then_some(&self.live.boot_id),
+                "disk":disk,"pmem_links":pmems,
+                "cpu_weight":self.cpu_weight,"state":self.state,"running":observed.running,"exit":observed.exit,
+                "memory_mib":observed.plugged_mib.filter(|_|observed.running),
+                "balloon_mib":observed.balloon_mib.filter(|_|observed.running),
+                "oom":(observed.running && !self.mode().firmware()).then_some(observed.oom),
                 "checkpoint":self.saved(),"checkpoint_slot":self.checkpoint,
-                "checkpoint_boot":self.live.saved_mode,
-                "boot":self.live.active.filter(|_|self.live.running),
+                "checkpoint_boot":observed.saved_mode,
+                "boot":observed.active.filter(|_|observed.running),
                 "weirwall_url":network::weirwall::url(POOL.get().and_then(|p| p.weirwall), self.lease),
                 "network":self.lease.map(|l| l.addresses(self.mac_bytes(0)))
             }
@@ -440,16 +479,16 @@ impl Vm {
             graceful: false,
             lease: None,
             machine,
-            live: Runtime::default(),
+            live: Runtime {
+                boot_id: random(12)?,
+                applied_generation: 1,
+                ..Default::default()
+            },
             checkpoint: None,
         })
     }
     fn validate(&self) -> Result<()> {
         let m = &self.machine;
-        ensure!(
-            !m.guest_checkpoint || m.checkpoint == Checkpoint::Full,
-            "guest_checkpoint requires full checkpoints"
-        );
         if m.memory_mib != 0 || m.balloon_mib != 0 {
             runtime::memory::validate(m, supervisor::host_capacity()?.1)?;
         }
@@ -529,8 +568,7 @@ struct SpecUpdate {
 
 #[derive(Serialize, Deserialize)]
 enum VmCommand {
-    Control(VmControl),
-    Update(SpecUpdate),
+    Control(SupervisorOp),
     Remove,
 }
 
@@ -650,7 +688,7 @@ mod tests {
         assert!(nested.boot.nested);
         assert_eq!(serde_json::to_value(nested).unwrap()["nested"], true);
         assert!(spec.boot.mode == BootMode::Linux);
-        assert!(spec.checkpoint == Checkpoint::Full);
+        assert!(serde_json::from_value::<Machine>(json!({"checkpoint":"disk"})).is_err());
         for invalid in [
             json!({"mode":"initrd"}),
             json!({"mode":"exec"}),

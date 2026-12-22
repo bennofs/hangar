@@ -21,7 +21,11 @@ example "Create a VM and inspect its resource":
   doAssert machine["spec"]["nested"] == %false
   doAssert machine["spec"]["interfaces"] == %2
   doAssert machine["spec"]["mode"] == %"linux"
-  doAssert machine["spec"]["checkpoint"] == %"full"
+  doAssert not machine["spec"].hasKey("checkpoint")
+  doAssert machine["status"]["applied_generation"] == %1
+  doAssert machine["status"]["errors"] == newJObject()
+  doAssert machine["status"]["disk"].kind == JNull
+  doAssert machine["spec"]["volumes"]["root"]["id"].str.len > 0
   doAssert machine["generation"] == %1
   doAssert not machine["status"]["running"].bval
 
@@ -391,6 +395,19 @@ proc change(id: string, fields: JsonNode) =
   for key, value in fields: spec[key] = value
   updateVm(id, current["generation"].getInt, spec)
 
+example "Watch rapid volume changes converge to the newest generation":
+  let id = createVm(%*{"volumes":{"root":{"size_bytes":4096}}})
+  let original = vm(id)["spec"]["volumes"]["root"]["id"]
+  expectError("update", %*{"kind":"vm","id":id,"generation":1,
+    "spec":{"volumes":{"root":{"id":"different"}}}})
+  for generation in 1..8:
+    api("update", %*{"kind":"vm","id":id,"generation":generation,
+      "spec":{"volumes":{"root":{"size_bytes":4096 * (generation + 1)}}}})
+  eventually status(id)["applied_generation"] == %9
+  doAssert vm(id)["spec"]["volumes"]["root"]["id"] == original
+  doAssert getFileSize(store / id / "disk") == 4096 * 9
+  deleteVm(id)
+
 example "Clone only owned volumes and recheck disk permissions for copies":
   let owner = createVm(%*{"volumes":{"root":{},"logs":{"size_bytes":8388608}}})
   let reader = createVm()
@@ -423,6 +440,10 @@ example "Clone only owned volumes and recheck disk permissions for copies":
   fields["source"] = local
   expectError("clone_range", fields)
   change(reader, %*{"disk":external})
+  let revoke = vm(owner)
+  revoke["spec"]["volumes"]["logs"].delete("share")
+  expectError("update", %*{"kind":"vm","id":owner,"generation":revoke["generation"],"spec":revoke["spec"]})
+  expectError("delete", %*{"kind":"vm","id":owner})
   let clone = api("copy", %*{"vm":reader})["vm"].str
   expectError("start", %*{"vm":clone,"initrd":true})
   deleteVm(clone)
@@ -440,6 +461,9 @@ example "Switch live disks and protect mapped PMEM on both backends":
     let external = %*{"volume":"data","vm":owner}
     api("start", %*{"vm":id,"initrd":true})
     change(id, %*{"disk":external})
+    let disk = status(id)["disk"]
+    doAssert disk["state"] == %"attached" and disk["reference"] == external
+    doAssert disk["access"] == %"rw" and disk["size_bytes"] == %67108864
     eventually exec(id, "cat /sys/block/vda/size").strip == "131072"
     volumes["data"]["size_bytes"] = %33554432
     change(owner, %*{"volumes":volumes})
@@ -453,6 +477,11 @@ example "Switch live disks and protect mapped PMEM on both backends":
       api("discard", %*{"vm":id})
     change(id, %*{"disk":{"volume":"root"},"pmem_links":{"0":external}})
     eventually exec(id, "cat /sys/block/pmem*/size 2>/dev/null || true").contains("65536")
+    let attached = vm(id)
+    let pmem = attached["status"]["pmem_links"]["0"]
+    doAssert pmem["state"] == %"attached" and pmem["size_bytes"] == %33554432
+    attached["spec"]["pmem_links"]["0"] = %*{"volume":"root"}
+    expectError("update", %*{"kind":"vm","id":id,"generation":attached["generation"],"spec":attached["spec"]})
     volumes["data"]["size_bytes"] = %67108864
     change(owner, %*{"volumes":volumes})
     expectError("checkpoint", %*{"vm":id})
@@ -466,7 +495,7 @@ example "Switch live disks and protect mapped PMEM on both backends":
     expectError("delete", %*{"kind":"vm","id":owner})
     api("resume", %*{"vm":id})
     change(id, %*{"pmem_links":{}})
-    api("update", shrink)
+    updateVm(owner, shrink["generation"].getInt, shrink["spec"])
     deleteVm(owner)
     destroy(id)
 
@@ -485,10 +514,13 @@ example "Replace a stopped VM if its content hash still matches":
   let target = createVm()
   let source = api("copy", %*{"vm": target})["vm"].str
   let baseline = api("hash", %*{"vm": source})["hash"]
+  let targetId = vm(target)["spec"]["volumes"]["root"]["id"]
+  doAssert targetId != vm(source)["spec"]["volumes"]["root"]["id"]
   updateVm(source, 1, %*{"interfaces": 3})
   let replaced = api("replace", %*{"vm": target, "from": source, "if_hash": baseline})
   doAssert replaced["vm"] == %target
   doAssert replaced["spec"]["interfaces"] == %3
+  doAssert replaced["spec"]["volumes"]["root"]["id"] == targetId
   doAssert api("hash", %*{"vm": target}) == api("hash", %*{"vm": source})
   deleteVm(source)
   deleteVm(target)
@@ -825,13 +857,16 @@ if existsEnv("PASIV_SNAPSHOTS"):
       killAndWait(id)
       api("restore", %*{"vm":id})
       exec(id, "test -e /tmp/saved")
-      change(id, %*{"checkpoint":"disk"})
+      api("discard", %*{"vm":id,"kind":"ram"})
       doAssert status(id)["checkpoint"] == %"disk"
-      change(id, %*{"checkpoint":"full"})
+      api("discard", %*{"vm":id,"kind":"ram"})
       doAssert status(id)["checkpoint"] == %"disk"
-      change(id, %*{"checkpoint":"none"})
+      api("checkpoint", %*{"vm":id,"kind":"disk"})
+      doAssert status(id)["checkpoint"] == %"disk"
+      api("discard", %*{"vm":id,"kind":"all"})
+      api("discard", %*{"vm":id,"kind":"ram"})
       doAssert status(id)["checkpoint"] == %"none"
-      expectError("checkpoint", %*{"vm":id})
+      expectError("checkpoint", %*{"vm":id,"kind":"none"})
       destroy(id)
 
   example "Firecracker restores share read-only RAM with private guest writes":

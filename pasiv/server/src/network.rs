@@ -401,7 +401,11 @@ pub fn tap(v: &Vm) -> Result<()> {
     let mut taps = String::new();
     let mut filters = String::new();
     for i in 0..v.machine.boot.interfaces {
-        writeln!(taps, "tuntap add dev tap{i} mode tap user {}", v.live.uid)?;
+        writeln!(
+            taps,
+            "tuntap add dev tap{i} mode tap user {}",
+            v.live.observed.uid
+        )?;
         writeln!(taps, "link set tap{i} up")?;
         writeln!(filters, "qdisc add dev tap{i} clsact")?;
         writeln!(
@@ -418,8 +422,6 @@ pub fn tap(v: &Vm) -> Result<()> {
     Ok(())
 }
 
-// Stage DHCP inside the isolated namespace before publishing a live host
-// route. A competing allocation can still win until stage_publish.
 pub fn configure_tap(v: &Vm, lease: Lease) -> Result<()> {
     let ns = v.iface();
     let local = |args: &[&str]| ip(&[&["-n", &ns][..], args].concat());
@@ -513,7 +515,7 @@ pub fn lock() -> Result<File> {
     Ok(f)
 }
 
-fn reciprocal(v: &Vm, i: &str, link: &Link, other: &Vm) -> bool {
+pub fn reciprocal(v: &Vm, i: &str, link: &Link, other: &Vm) -> bool {
     matches!(other.state.as_str(), "running" | "paused")
         && other.id == link.vm
         && other
@@ -549,24 +551,17 @@ fn devices(ns: &str) -> Result<Devices> {
 
 // Both ends carry the full opposite endpoint as an alias. An incomplete
 // setup has no alias and is rebuilt on recovery. Leave other pairs alone.
-pub fn wire(v: &Vm) -> Result<()> {
-    let c = db()?;
+pub fn wire(v: &Vm, links: &BTreeMap<String, Link>) -> Result<()> {
     let left = v.iface();
     let mut current = devices(&left)?.peers;
     let mut create = Vec::new();
-    for (i, link) in &v.machine.links {
-        let Some(other) = global_vm(&c, &link.vm)? else {
-            continue;
-        };
-        if !reciprocal(v, i, link, &other) {
-            continue;
-        }
+    for (i, link) in links {
         let x = format!("peer{i}");
-        let alias = format!("{}:{}", other.id, link.key());
+        let alias = format!("{}:{}", link.vm, link.key());
         if current.get(&x) == Some(&alias) {
             current.remove(&x);
         } else {
-            create.push((other.iface(), x, alias, i, link));
+            create.push((format!("pz{}", &link.vm[..12]), x, alias, i, link));
         }
     }
     for name in current.keys() {
@@ -586,7 +581,7 @@ pub fn wire(v: &Vm) -> Result<()> {
             remote.peers.keys().any(|name| name.starts_with(&prefix))
         };
         if conflict || (link.interface == 0 && remote.uplink) {
-            continue;
+            bail!("peer network change pending");
         }
         if remote.peers.contains_key(&y) {
             ip(&["-n", &right, "link", "del", &y])?;

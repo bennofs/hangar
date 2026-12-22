@@ -60,10 +60,11 @@ such as `storage.ready` returns an error. The runner issues real API requests
 and exercises two ways to recover from process loss.
 
 - `crash:storage.ready` exits with status 86 without running cleanup guards.
-  Systemd restarts the failed service under `Restart=on-failure`.
+  Systemd restarts the failed service under `Restart=on-failure`. Catalog
+  hooks run in the broker, including writes requested by supervisors.
 - For supervisor requests, the suite also replays each point with a
-  `cold:` prefix. The supervisor exits immediately with status zero so
-  systemd leaves it down. The runner restarts the broker and waits for
+  `cold:` prefix. The process that owns the hook exits with status zero
+  so systemd leaves it down. The runner restarts the broker and waits for
   its socket. Normal startup must find interrupted work and launch the
   necessary supervisors, including those for stopped VMs.
 
@@ -75,9 +76,13 @@ The fault binary inventories server and guest hook names at compile time.
 For each request scenario it traces a successful operation, then rebuilds
 the fixture for each distinct name and injection mode. Repeated calls with
 the same name exercise the first match. Startup, background threads, guest
-locks and the guest checkpoint protocol have separate drivers. The sweep
-fails if any inventoried hook is missed in a requested mode. Hosts below
-2048 MiB skip live resize. Coverage is by hook name. Other
+locks and the guest checkpoint protocol have separate drivers.
+
+For live configuration faults, the test distinguishes a rejected catalog
+transaction from a later worker failure. The latter preserves the requested
+generation and retries it. The sweep fails if any inventoried hook is missed
+in a requested mode. Hosts below 2048 MiB skip live resize. Coverage is
+by hook name. Other
 execution orders, later occurrences, combinations of faults and host power
 loss are outside this sweep.
 

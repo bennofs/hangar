@@ -25,7 +25,7 @@ The pasiv core (without tests or guest agent) should be kept to below 8k lines o
 
 ## Design decisions for the reconciliation model
 
-These decisions guide the refactor. The sections below describe current behavior.
+The broker and supervisors divide responsibility as follows.
 
 - The broker owns persistence, validates changes transactionally and publishes watch events.
 - The spec records intent. Status records observed state and transitions. Boot IDs let the broker reject stale reports.
@@ -48,7 +48,7 @@ Linux is the default boot mode. UEFI and Windows use firmware. The flat spec
 fields `backend`, `mode`, `nested`, `interfaces`, `tty` and `init_args` form
 the cold boot configuration. Changing any of them requires a stopped VM
 with no checkpoint. Other settings have their own live update rules.
-Each VM selects none, disk or full checkpoint capture. Restore resumes full checkpoints and cold boots disk checkpoints from saved storage.
+Each capture request selects disk or full state. Restore resumes full checkpoints and cold boots disk checkpoints from saved storage.
 
 The VM spec boolean `exportable` defaults to true. Copies inherit it and
 can change it independently through a spec update, even while running.
@@ -57,10 +57,10 @@ contains only `begin` with the complete VM resource (including the flag
 and unchanged checkpoint status) followed by `done`. It omits the disk,
 TPM state and all checkpoint files. Copies and hashes still include storage.
 
-A VM with full capture may opt in to guest requests through the
+A VM may opt in to guest requests for full captures through the
 live `guest_checkpoint` boolean (default false). See the
 [raw memory protocol](#guest-checkpoint-protocol).
-API and guest checkpoints capture the current plugged RAM without syncing
+Full API and guest checkpoints capture the current plugged RAM without syncing
 filesystems or resizing memory. To flush a running managed Linux guest,
 send `{"op":"sync","vm":"…"}` before capture. It returns `{}` on success.
 Live copies still sync managed guests. Guest requests acknowledge capture
@@ -78,6 +78,34 @@ restore the previous CPU features. Avoid RAM checkpoints with an active
 inner VM because the backends may not preserve nested CPU state.
 
 **Metadata and watches** — A metadata object belongs to one extension. Its owner is either `"global"` or `{"vm":"<id>"}` in the same namespace. Named objects are unique by extension and name within a namespace. VMs and metadata objects have independent generations. Lifecycle events publish the affected VM. Restore increments the generation if it changes the volume spec. Status and host capacity are read-only.
+
+### Updating a VM
+
+Send the complete spec and current generation. The broker validates references,
+grants, extension permissions and cold-boot restrictions in the transaction
+that publishes intent. A successful response acknowledges that commit.
+A newer update can supersede it while a worker is still applying changes.
+
+Watch the VM with `get` and `watch: true`. Check the returned generation
+before using these fields.
+
+- `status.applied_generation` identifies the latest configuration applied in
+  this boot. A submitted RAM target counts even while pages remain pinned.
+  Stopped VMs have no live device work. A paused or CPU-frozen guest can
+  defer live work until resume or thaw.
+- `status.errors` maps failing subsystems to diagnostic strings for the
+  current generation. The desired spec survives errors. A retry or a new
+  update can clear the failures.
+- `status.boot_id` identifies the current boot and is null when stopped.
+  Lifecycle requests remain imperative. A supervisor report from a previous
+  boot cannot change the new one.
+
+The broker signals both endpoints when a link or its peer's lifecycle
+changes. It resolves reciprocal links in a consistent catalog snapshot.
+Supervisors re-read the latest configuration on startup, after reconnecting
+and on change. They wait on sockets, process descriptors, guest reports and
+worker completion. Timers cover pending observations, retries and idle exit.
+The broker handles CPU and kill independently of the VM's mutation worker.
 
 **Shared Linux boot** — Linux and tools boots start from
 a host-local, read-only memory checkpoint. The first boot builds it in the
@@ -197,7 +225,7 @@ A VM has two interfaces by default. Change the count while stopped without a che
 - The endpoints must match exactly, including VLAN IDs. A missing, stopped, deleted or unmatched peer leaves the link disconnected. Each VM retains its own configuration. Updates and restarts preserve unrelated pairs.
 - `kill` powers off a VM. `restart` boots it again in its configured mode. `pause` and `resume` keep the VMM alive. A paused VM has `status.state == "paused"` and `status.running == true`.
 - A stopped VM can be frozen via `spec.frozen`. It can still be edited and copied. Copies start stopped, unfrozen and with empty links. Current storage and any published checkpoint are copied independently. A running source is synced when managed, paused during cloning and resumed afterward. A paused source stays paused.
-- `hash` covers the stopped VM's spec, excluding the local freeze flag, and its storage and published checkpoint. Replacement retains the target ID, metadata, freeze flag and any still-applicable lease. Both VMs must be stopped.
+- `hash` covers the stopped VM's spec, excluding the local freeze flag and broker-assigned local volume IDs, and its storage and published checkpoint. Replacement retains the target ID, metadata, freeze flag and any still-applicable lease. Both VMs must be stopped.
 - Use sparse [named volumes](#volumes) for the disk and PMEM. Image import is orchestrated by the CLI inside the tools initrd VM. Provide `export` (sparse CBOR block stream), `hash` (content digest) and `replace` (atomic replacement guarded by `if_hash` CAS). Require a reflink-capable filesystem for copy-on-write clones.
 - Each host uplink has a DHCPv4 server and advertises a dedicated IPv6 /64 for SLAAC. The network status reports the assigned IPv4 address, IPv4 gateway, expected EUI-64 address and IPv6 gateway. Guests using privacy addresses may choose a different address in that prefix. Peer links have no host lease.
 - The guest agent runs BusyBox udhcpc on eth0 for a host uplink or a direct peer and lets Linux process router advertisements. It refreshes networking on restore and when the endpoint changes. Wire links before launching image workloads, and start upstream services first when boot depends on them. For a host uplink, wait for DHCP and a usable SLAAC address. For a peer link, wait up to five seconds for DHCP and continue discovery in the background. Firmware guests manage their own networking.
@@ -246,6 +274,11 @@ The default spec includes `"volumes":{"root":{}}`, `"disk":{"volume":"root"}`,
 file as large as the host filesystem. Explicit sizes are positive byte counts.
 Sparse PMEM works, but writing to it requires free storage.
 
+Each owned volume has a broker-assigned immutable `id`. Omit it on creation.
+Updates can repeat or omit the current ID. Removing and recreating a name
+creates a fresh identity. Copies receive new local IDs. Replacement and
+restore keep IDs for surviving names and allocate fresh IDs for new names.
+
 For example, the following spec boots from a local disk, attaches local
 scratch space and imports another VM's volume into the third slot.
 
@@ -267,10 +300,12 @@ scratch space and imports another VM's volume into the third slot.
 The owner of `logs` must grant this VM's ID access. Both disk and PMEM
 references use the same format. Omit `vm` for local storage. Grants work
 across namespaces. Pasiv checks the current grant each time it opens an
-import. Detach an active import before changing its grant. A stopped
-reference does not prevent deletion and must resolve again at boot.
+import. Remove desired references, even on stopped VMs, and wait for actual
+detachment before changing a grant. Desired, attached and in-flight imports
+also prevent deletion, replacement or restore of the owner's storage.
 A copy keeps external references, needs its own grants and starts with
-private copies of all owned volumes.
+private copies of all owned volumes. Remove the copied import before
+granting the new VM access, then reattach it.
 
 Send the complete spec with `update` to change capacity, switch disks, edit
 grants or attach and detach PMEM. Slots use canonical decimal keys below
@@ -283,8 +318,9 @@ aligned to 2 MiB. Its read-only PMEM grants use private mappings, so guest
 writes may appear successful but never reach the owner's volume.
 
 **Quiesce guest I/O before switching volumes.** Unmount PMEM before removal.
-A PMEM replacement must be at least as large as the previous backing file.
-Growth extends the file immediately. Reattach to map the extra bytes.
+Remove the slot from `pmem_links` and wait for its disappearance from
+`status.pmem_links` before assigning it again. Growth extends the file
+without changing a live mapping. Detach and reattach to map the extra bytes.
 Any active PMEM mapping, including a paused VM's, prevents truncation.
 Block disks can switch and resize in either direction while running. The
 host truncates the file and announces capacity to each block consumer.
@@ -297,8 +333,17 @@ switches. The virtual disk keeps its identity. For a read-only grant the
 host passes a read-only file descriptor, so writes and discard fail even
 if the device advertises write support. PMEM uses per-slot hard links in
 separate writable and read-only mounts inside the VMM jail. A template
-builder receives only a blank disk and the checkpoint gate. A failed
-hotplug with ambiguous device state stops the VM before rolling back.
+builder receives only a blank disk and the checkpoint gate.
+
+`status.disk` is null without a disk attachment. `status.pmem_links` is
+keyed by slot. Each entry contains `reference`, the resolved volume `id`,
+`size_bytes`, `access` (`ro` or `rw`) and `state` (`attaching`, `attached` or
+`detaching`). The broker reserves the volume before pinning and checks the
+boot and operation IDs on completion. During disk switches the old disk
+remains reserved too. Cancelling intent leaves reservations in force until
+the operation finishes. Recovery stops the VM before releasing ambiguous
+pins. A separate storage journal preserves old files and truncated data
+until the broker confirms the materialized volume revision.
 
 A running or paused attachment prevents removing that volume, deleting or
 replacing the owner, or restoring the owner's storage. Checkpoint, copy,
@@ -376,7 +421,8 @@ snapshots created before the device was added because they lack its state.
 - `list_namespaces` returns a sorted array of distinct namespace names containing VMs or metadata. A literal owner prefix such as `alice` selects names beginning with `alice::` followed by a nonblank suffix. The response retains the full names.
 - All supervisor operations require `vm`. They include [`clone_range`](#volumes), `sync`, `metrics`, `serial`, `export`, `start` (optional `initrd` or `exec`), `restore`, `stop`, `restart`, `pause`, `resume`, `hash`, `replace` (also `from` and `if_hash`), `copy` (optional `to_namespace`), `checkpoint` and `discard`.
 - A namespace lookup returns `{"vms":[...],"metadata":[...],"global":{...}}`. VM create, update, lookup and copy return `{"vm":"<id>","generation":1,"spec":{...},"status":{...}}`. The status includes `state` and a `checkpoint` string of `none`, `disk` or `full`.
-- `checkpoint` captures into the inactive slot. A running VM is paused automatically and resumes before `{"type":"captured"}`. An explicitly paused VM remains paused until `resume`. After capture, resume and live memory or balloon updates can proceed while RAM is sparsified. Conflicting operations fail until publication. The final item is `{"type":"done","vm":<resource>}`. An error at either stage returns `{"error":"..."}` and leaves the previous checkpoint selected. Wait for the final item before relying on the new checkpoint.
+- `checkpoint` accepts `"kind":"full"` (default) or `"kind":"disk"`. The spec has no `checkpoint` field. `discard` accepts `"kind":"all"` (default) or `"kind":"ram"`. RAM-only discard publishes a disk checkpoint through the inactive slot and leaves disk-only or absent checkpoints unchanged.
+- `checkpoint` captures into the inactive slot. A running VM is paused automatically and resumes before `{"type":"captured"}`. An explicitly paused VM remains paused until `resume`. After capture, resume and live memory or balloon updates can proceed while RAM is sparsified. Conflicting lifecycle commands fail until publication. Storage and device changes can be submitted and apply after publication. The final item is `{"type":"done","vm":<resource>}`. An error at either stage returns `{"error":"..."}` and leaves the previous checkpoint selected. Wait for the final item before relying on the new checkpoint.
 - **Binary streams**: `Frame::Data`, `Frame::Error`, `serial` (`{"data": <bytes>}`) and `export` data chunks encode payloads as CBOR major type 2 byte strings (`serde_bytes`). Mid-stream `export` errors close the socket without appending a trailing error map; EOF before `{"type": "done"}` signals an incomplete export.
 - Watches send the initial resource or namespace followed by whole changed objects. Deletion emits `{"vm":"<id>","deleted":true}` or the corresponding metadata identity. An individual watch then ends. Namespace watches continue. Watches use inotify on the SQLite WAL to wake across processes. After registering and after each wake, they wait for the writer to release its transaction before replaying committed events in sequence. A lagging watcher must reconnect if the retained history no longer covers its next event.
 
