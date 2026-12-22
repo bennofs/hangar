@@ -23,6 +23,21 @@ The pasiv core (without tests or guest agent) should be kept to below 8k lines o
   restore and recovery.
 - Never mount guest-writable disks or copies on the host. Keep snapshot backing read-only to VMs.
 
+## Design decisions for the reconciliation model
+
+These decisions guide the refactor. The sections below describe current behavior.
+
+- The broker owns persistence, validates changes transactionally and publishes watch events.
+- The spec records intent. Status records observed state and transitions. Boot IDs let the broker reject stale reports.
+- All asynchronous configuration changes go through supervisor reconciliation. Boot, recovery and live updates use the same path.
+- Each subsystem reconciles directly against the latest spec. New intent supersedes old intent without queuing intermediate changes.
+- The broker derives effective links from both endpoints and notifies both supervisors through their configuration watches.
+- The broker records device transitions before execution and confirms completion by operation ID. Transitional status reserves the resource until the outcome is known.
+- Volumes keep immutable IDs in the VM spec. Desired or observed attachments block grant revocation. PMEM replacement or remapping requires confirmed detachment.
+- Capture selects disk or full state. Discard drops RAM only or the entire checkpoint. Guest capture permission stays in the spec.
+- Supervisors sleep until an event or a pending retry. Workers handle blocking work. Conflicting mutations serialize while emergency control stays independent.
+- Report failures per subsystem and retain desired state. Roll back only to protect safety or data integrity.
+
 ## Conceptual model
 
 Each VM has a globally unique ID and an independent supervisor. API requests

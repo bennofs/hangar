@@ -422,6 +422,7 @@ pub fn edit(v: &Vm, next: &Vm) -> Result<()> {
                 .filter(|id| old.share.get(*id) != new.share.get(*id))
             {
                 if let Some(peer) = global_vm(&db()?, id)? {
+                    // Interrupted hotplug can leave a pin outside the peer's committed spec.
                     let uses = |r: &VolumeRef| r.vm.as_ref() == Some(&v.id) && r.volume == *name;
                     ensure!(
                         peer.state == "stopped"

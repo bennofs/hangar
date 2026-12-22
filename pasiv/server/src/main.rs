@@ -310,6 +310,7 @@ struct Runtime {
     balloon_poll: Option<Instant>,
     #[serde(skip)]
     balloon_applied: Option<Instant>,
+    // Deferred inflation uses the latest target, even if it changed during hotplug.
     #[serde(skip)]
     balloon_pending: bool,
     #[serde(default)]

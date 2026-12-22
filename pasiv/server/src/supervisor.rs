@@ -711,6 +711,7 @@ impl Vm {
                 }
                 runtime::memory::update(&mut next, &self.machine)?;
             }
+            // Live rewiring commits the entire update under the topology lock, so it runs last.
             if network && self.live.running {
                 self.update_network(&mut next)?;
             } else {
@@ -724,6 +725,7 @@ impl Vm {
                     eprintln!("volume cleanup: {e:#}");
                 }
             } else {
+                // A lost hotplug reply leaves the active backing files uncertain.
                 if touched {
                     self.shutdown()?;
                 }
@@ -964,6 +966,7 @@ impl Vm {
                     .duration_since(std::time::UNIX_EPOCH)?
                     .as_secs(),
             ));
+            // The guest stops retrying once we acknowledge the exit.
             save(self)?;
             let _ = (&*peer).write_all(&[1]);
         }
