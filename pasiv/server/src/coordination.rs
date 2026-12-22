@@ -64,9 +64,8 @@ pub enum Report {
     Discard(Option<String>, DiscardKind),
     BootBegin(BTreeMap<String, Attachment>, BTreeMap<String, Volume>),
     BootComplete(Box<Status>, BTreeMap<String, String>),
-    Begin(volumes::Transition),
+    Begin(Box<volumes::Transition>),
     Finish(String, DeviceOutcome),
-    Storage(u64, BTreeMap<String, Volume>),
     ReleaseLease,
 }
 
@@ -219,8 +218,26 @@ pub fn report(v: &mut Vm, kind: Report) -> Result<()> {
 }
 
 pub fn update(c: &mut Connection, ns: &str, id: &str, change: &SpecUpdate) -> Result<Vm> {
+    let before = load(c, ns, id)?;
+    check_generation(change.generation, before.generation)?;
+    // Lock files before SQLite, as in boot reservation and copy. A stale
+    // request cannot change which files are locked after the generation check.
+    let files = volumes::files_changed(&before.machine, &change.spec);
+    let _locks = if files {
+        let dir = File::open(before.dir())?;
+        dir.try_lock().context("VM storage busy")?;
+        let guard = volumes::lock()?;
+        ensure!(
+            !before.dir().join("changes").try_exists()?,
+            "storage recovery pending"
+        );
+        Some((dir, guard))
+    } else {
+        None
+    };
     let t = c.transaction_with_behavior(Immediate)?;
     let v = load(&t, ns, id)?;
+    ensure!(v.storage() == before.storage(), "storage replaced");
     let mut next = v.apply_update(change)?;
     let stopped = v.state == "stopped";
     let m = &next.machine;
@@ -244,14 +261,33 @@ pub fn update(c: &mut Connection, ns: &str, id: &str, change: &SpecUpdate) -> Re
         && v.machine.links == next.machine.links
         && v.machine.disk == next.machine.disk
         && v.machine.pmem_links == next.machine.pmem_links;
-    if (stopped || unchanged && v.live.errors.is_empty())
-        && v.generation == v.live.applied_generation
-        && next.live.owned == next.machine.volumes
+    if stopped || unchanged && v.live.errors.is_empty() && v.generation == v.live.applied_generation
     {
         next.live.applied_generation = next.generation;
     }
+    if v.machine.volumes != next.machine.volumes {
+        next.live.owned = next.machine.volumes.clone();
+    }
+    if files {
+        next.live.storage_revision += 1;
+    }
     catalog::write_spec(&t, &mut next)?;
-    t.commit()?;
+    if files {
+        let result = (|| -> Result<()> {
+            volumes::edit(&v, &next)?;
+            t.commit()?;
+            Ok(())
+        })();
+        if let Err(e) = result {
+            volumes::recover(&mut load(c, ns, id)?)?;
+            return Err(e);
+        }
+        if let Err(e) = volumes::finish(&next) {
+            eprintln!("retiring storage journal: {e:#}");
+        }
+    } else {
+        t.commit()?;
+    }
     wake(id);
     if v.machine.links != next.machine.links {
         peers(&v);
@@ -282,7 +318,6 @@ fn publish(c: &mut Connection, version: Version, kind: Report) -> Result<Vm> {
     fault_point!("lock.catalog.save");
     let mut v = version.load(&t)?;
     let previous = v.state.clone();
-    let storage = matches!(kind, Report::Storage(..));
     match kind {
         Report::Start | Report::Restore(_) => {
             ensure!(
@@ -304,6 +339,9 @@ fn publish(c: &mut Connection, version: Version, kind: Report) -> Result<Vm> {
             v.live.errors.clear();
             v.live.applied_generation = 0;
             v.live.devices.clear();
+            if v.state == "starting" {
+                volumes::validate_imports(&t, &v, None)?;
+            }
             v.live.observed.running = false;
             v.live.observed.active = None;
         }
@@ -365,7 +403,7 @@ fn publish(c: &mut Connection, version: Version, kind: Report) -> Result<Vm> {
                 "device busy"
             );
             volumes::verify_begin(&t, &v, &tr)?;
-            v.live.transition = Some(tr);
+            v.live.transition = Some(*tr);
         }
         Report::Finish(op, result) => {
             let mut tr = v.live.transition.take().context("no device operation")?;
@@ -380,15 +418,6 @@ fn publish(c: &mut Connection, version: Version, kind: Report) -> Result<Vm> {
                     v.live.devices.insert(tr.slot, tr.device);
                 }
             }
-        }
-        Report::Storage(revision, volumes) => {
-            ensure!(
-                revision == v.live.storage_revision,
-                "stale storage revision"
-            );
-            ensure!(v.machine.volumes == volumes, "superseded volume edit");
-            v.live.owned = volumes;
-            v.live.storage_revision += 1;
         }
         Report::ReleaseLease => {
             ensure!(v.machine.uplink == Access::None, "uplink changed");
@@ -438,19 +467,8 @@ fn publish(c: &mut Connection, version: Version, kind: Report) -> Result<Vm> {
         )?;
         event(&t, &v.namespace, &v.resource())?;
     }
-    let mut notify = Vec::new();
-    if storage || restore {
-        for peer in all_vms(&t)? {
-            if peer.machine.disk.vm.as_ref() == Some(&v.id) {
-                notify.push(peer.id);
-            }
-        }
-    }
     t.commit()?;
-    for id in notify {
-        wake(&id);
-    }
-    if changed_state || storage || restore {
+    if changed_state || restore {
         wake(&v.id);
     }
     if changed_state {
@@ -582,15 +600,14 @@ mod tests {
         let mut spec = v.machine.clone();
         spec.volumes.get_mut("root").unwrap().id = "other".into();
         assert!(change(&mut c, &v, spec).is_err());
-        let next = change(&mut c, &v, Machine::default())?;
+        let mut spec = v.machine.clone();
+        spec.volumes.get_mut("root").unwrap().id.clear();
+        let next = change(&mut c, &v, spec)?;
         assert_eq!(
             next.machine.volumes["root"].id,
             v.machine.volumes["root"].id
         );
-        assert!(publish(&mut c, next.clone(), Report::Start).is_err());
-        let storage = Report::Storage(next.live.storage_revision, next.machine.volumes.clone());
-        let ready = publish(&mut c, next, storage)?;
-        let boot = publish(&mut c, ready, Report::Start)?;
+        let boot = publish(&mut c, next, Report::Start)?;
         assert!(publish(&mut c, v.clone(), Report::Status(v.status())).is_err());
         let mut intended = boot.machine.clone();
         intended.guest_checkpoint = true;
@@ -637,6 +654,45 @@ mod tests {
     }
 
     #[test]
+    fn shrink_requires_confirmed_capacity_and_new_boot_requires_exact_size() -> Result<()> {
+        let mut c = Connection::open_in_memory()?;
+        schema(&c)?;
+        let mut vm = fixture(&c)?;
+        running(&mut c, &mut vm)?;
+        let mut spec = vm.machine.clone();
+        spec.disk.size_bytes = Some(2048);
+        let desired = change(&mut c, &vm, spec)?;
+        let mut device = vm.live.devices["disk"].clone();
+        device.size = 2048;
+        device.reference = desired.machine.disk.clone();
+        let pending = publish(
+            &mut c,
+            desired,
+            Report::Begin(Box::new(Transition {
+                operation: "resize".into(),
+                slot: "disk".into(),
+                detach: false,
+                device,
+            })),
+        )?;
+        let mut smaller = pending.clone();
+        smaller.machine.volumes.get_mut("root").unwrap().size_bytes = Some(2048);
+        assert!(volumes::validate_change(&c, &pending, &smaller).is_err());
+        let resized = publish(
+            &mut c,
+            pending,
+            Report::Finish("resize".into(), DeviceOutcome::Applied(None)),
+        )?;
+        volumes::validate_change(&c, &resized, &smaller)?;
+        let mut stopped = resized.status();
+        stopped.state = "stopped".into();
+        stopped.observed.running = false;
+        let stopped = publish(&mut c, resized, Report::Status(stopped))?;
+        assert!(publish(&mut c, stopped, Report::Start).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn cancelled_attach_reserves_until_confirmed_detach() -> Result<()> {
         let mut c = Connection::open_in_memory()?;
         schema(&c)?;
@@ -654,6 +710,7 @@ mod tests {
         let mut spec = v.machine.clone();
         spec.pmems = 1;
         let reference = VolumeRef {
+            size_bytes: None,
             volume: "root".into(),
             vm: Some(owner.id.clone()),
         };
@@ -677,7 +734,7 @@ mod tests {
                 pci: None,
             },
         };
-        let pending = publish(&mut c, desired, Report::Begin(tr.clone()))?;
+        let pending = publish(&mut c, desired, Report::Begin(Box::new(tr.clone())))?;
         assert_eq!(
             pending.resource()["status"]["pmem_links"]["0"]["state"],
             "attaching"
@@ -715,7 +772,7 @@ mod tests {
         );
         tr.operation = "detach".into();
         tr.detach = true;
-        let pending = publish(&mut c, attached, Report::Begin(tr.clone()))?;
+        let pending = publish(&mut c, attached, Report::Begin(Box::new(tr.clone())))?;
         assert_eq!(
             pending.resource()["status"]["pmem_links"]["0"]["state"],
             "detaching"

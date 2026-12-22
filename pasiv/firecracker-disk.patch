@@ -1,0 +1,76 @@
+--- a/src/vmm/src/vmm_config/drive.rs
++++ b/src/vmm/src/vmm_config/drive.rs
+@@ -87,6 +87,9 @@
+     /// The drive ID, as provided by the user at creation time.
+     pub drive_id: String,
+
++    /// Change the visible size without changing the backing file.
++    pub size_bytes: Option<u64>,
++
+     // VirtioBlock sepcific fields
+     /// New block file path on the host. Only provided data will be updated.
+     pub path_on_host: Option<String>,
+--- a/src/firecracker/src/api_server/request/drive.rs
++++ b/src/firecracker/src/api_server/request/drive.rs
+@@ -134,6 +134,7 @@
+             "path_on_host": "dummy"
+         }"#;
+         let expected_config = BlockDeviceUpdateConfig {
++            size_bytes: None,
+             drive_id: "foo".to_string(),
+             path_on_host: Some("dummy".to_string()),
+             rate_limiter: None,
+--- a/src/vmm/src/rpc_interface.rs
++++ b/src/vmm/src/rpc_interface.rs
+@@ -1019,7 +1019,10 @@
+         let mut vmm = self.vmm.lock().expect("Poisoned lock");
+
+         // vhost-user-block updates
+-        if new_cfg.path_on_host.is_none() && new_cfg.rate_limiter.is_none() {
++        if let Some(size) = new_cfg.size_bytes {
++            vmm.resize_block_device(&new_cfg.drive_id, size)
++                .map_err(DriveError::DeviceUpdate)?;
++        } else if new_cfg.path_on_host.is_none() && new_cfg.rate_limiter.is_none() {
+             vmm.update_vhost_user_block_config(&new_cfg.drive_id)
+                 .map_err(DriveError::DeviceUpdate)?;
+         }
+--- a/src/vmm/src/lib.rs
++++ b/src/vmm/src/lib.rs
+@@ -562,6 +562,15 @@
+         kvm_vm.dump_cpu_config_states()
+     }
+
++    /// Advertise a new capacity on the existing disk.
++    pub fn resize_block_device(&mut self, id: &str, size: u64) -> Result<(), VmmError> {
++        self.device_manager.with_virtio_device(id, |block: &mut Block| match block {
++            Block::Virtio(b) => b.resize_capacity(size).map_err(BlockError::VirtioBackend),
++            Block::VhostUser(_) => Err(BlockError::InvalidBlockBackend),
++        })??;
++        Ok(())
++    }
++
+     /// Updates the path of the host file backing the emulated block device with id `drive_id`.
+     /// We update the disk image on the device and its virtio configuration.
+     pub fn update_block_device_path(
+--- a/src/vmm/src/devices/virtio/block/virtio/device.rs
++++ b/src/vmm/src/devices/virtio/block/virtio/device.rs
+@@ -719,7 +719,18 @@
+     /// Update the backing file and the config space of the block device.
+     pub fn update_disk_image(&mut self, disk_image_path: String) -> Result<(), VirtioBlockError> {
+         self.disk.update(disk_image_path, self.read_only)?;
+-        self.config_space.capacity = self.disk.nsectors.to_le(); // virtio_block_config_space();
++        self.resize_capacity(self.disk.nsectors << SECTOR_SHIFT)
++    }
++
++    /// Expose a sector-aligned prefix of the same volume.
++    pub fn resize_capacity(&mut self, size: u64) -> Result<(), VirtioBlockError> {
++        let path = &self.disk.file_path;
++        let mut file = DiskProperties::open_file(path, true)?;
++        if size > DiskProperties::file_size(path, &mut file)? || !size.is_multiple_of(u64::from(SECTOR_SIZE)) {
++            return Err(VirtioBlockError::Config);
++        }
++        self.disk.nsectors = size >> SECTOR_SHIFT;
++        self.config_space.capacity = self.disk.nsectors.to_le();
+
+         // Kick the driver to pick up the changes. (But only if the device is already activated).
+         if self.is_activated() {

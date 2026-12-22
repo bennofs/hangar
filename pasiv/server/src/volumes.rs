@@ -1,5 +1,5 @@
 //! Owned files are private to the catalog. Only a pinned, authorized inode
-//! enters a VMM jail. A pin survives supervisor loss and prevents truncation.
+//! enters a VMM jail. Pins survive supervisor loss. The catalog protects mapped extents.
 use super::*;
 use std::os::unix::fs::FileExt;
 
@@ -28,6 +28,8 @@ pub struct Volume {
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VolumeRef {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size_bytes: Option<u64>,
     pub volume: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vm: Option<String>,
@@ -122,7 +124,9 @@ pub fn validate(v: &Vm) -> Result<()> {
     }
     for r in refs(v) {
         ensure!(
-            name_ok(&r.volume) && r.vm.as_deref() != Some(""),
+            name_ok(&r.volume)
+                && r.vm.as_deref() != Some("")
+                && r.size_bytes.is_none_or(|n| n > 0 && n <= i64::MAX as u64),
             "invalid volume reference"
         );
         if r.vm.as_ref().is_none_or(|id| id == &v.id) {
@@ -269,39 +273,55 @@ fn lookup(source: Source<'_>, v: &Vm, r: &VolumeRef) -> Result<(Volume, bool, Pa
     Ok((spec.clone(), ro, owner.dir().join(filename(&r.volume))))
 }
 
-fn check_size(v: &Vm, slot: &str, bytes: impl FnOnce() -> Result<u64>) -> Result<()> {
+// Only an existing block device can expose a shorter prefix. A new VMM
+// or PMEM device takes its geometry from the entire backing file.
+fn mapping(v: &Vm, slot: &str, r: &VolumeRef, len: u64) -> Result<u64> {
+    let n = r.size_bytes.unwrap_or(len);
+    let resize = slot == "disk" && !v.booting() && v.live.devices.contains_key("disk");
+    ensure!(
+        n == len || (resize && n < len),
+        "attachment size does not match volume"
+    );
+    if slot == "disk" {
+        ensure!(n.is_multiple_of(512), "disk size must be sector aligned");
+    }
     if slot != "disk" && v.machine.boot.backend == Backend::CloudHypervisor {
         ensure!(
-            bytes()?.is_multiple_of(2 << 20),
+            n.is_multiple_of(2 << 20),
             "Cloud Hypervisor pmem requires a multiple of 2 MiB"
         );
     }
-    Ok(())
+    Ok(n)
 }
 
 pub fn validate_imports(c: &Connection, v: &Vm, old: Option<&Vm>) -> Result<()> {
     for (slot, r) in v.desired_devices() {
-        if r.vm.is_some()
-            && old.is_some_and(|o| {
-                o.machine.boot.backend == v.machine.boot.backend
-                    && o.desired_device(&slot) == Some(r)
-            })
-        {
+        if old.is_some_and(|o| {
+            o.machine.boot.backend == v.machine.boot.backend && o.desired_device(&slot) == Some(r)
+        }) {
             continue;
         }
         let (volume, _, _) = lookup(Source::Catalog(c), v, r)?;
-        check_size(v, &slot, || size(&volume))?;
+        mapping(v, &slot, r, size(&volume)?)?;
     }
     Ok(())
 }
 
 pub fn validate_change(c: &Connection, v: &Vm, next: &Vm) -> Result<()> {
+    let disk = &next.machine.disk;
+    if v.state != "stopped" && disk != &v.machine.disk {
+        ensure!(
+            disk.volume == v.machine.disk.volume && disk.vm == v.machine.disk.vm,
+            "stop before switching disks"
+        );
+        ensure!(!v.booting(), "disk boot in progress");
+    }
     validate_imports(c, next, Some(v))?;
     for (slot, r) in &next.machine.pmem_links {
         let key = format!("slot{slot}");
         let before = v.machine.pmem_links.get(slot);
         ensure!(
-            before.is_none_or(|old| old == r),
+            v.state == "stopped" || before.is_none_or(|old| old == r),
             "detach pmem before replacement"
         );
         if before.is_none() {
@@ -334,9 +354,24 @@ pub fn validate_change(c: &Connection, v: &Vm, next: &Vm) -> Result<()> {
             }
             if let Some(new) = new
                 && new.size_bytes != old.size_bytes
-                && observed(peer).any(|(s, a)| s != "disk" && a.id == old.id)
+                && attached
             {
-                ensure!(size(new)? >= size(old)?, "volume {name} is mapped as pmem");
+                let target = size(new)?;
+                for (_, a) in observed(peer).filter(|(_, a)| a.id == old.id) {
+                    ensure!(
+                        a.size <= target,
+                        "volume {name} has a larger active mapping"
+                    );
+                }
+                ensure!(
+                    !peer.booting()
+                        && !peer
+                            .live
+                            .transition
+                            .as_ref()
+                            .is_some_and(|tr| tr.device.id == old.id && !tr.detach),
+                    "attachment in progress"
+                );
             }
         }
     }
@@ -377,7 +412,9 @@ fn verify_device(c: &Connection, v: &Vm, slot: &str, a: &Attachment) -> Result<(
     );
     let (volume, ro, _) = lookup(Source::Catalog(c), v, &a.reference)?;
     ensure!(
-        volume.id == a.id && ro == a.ro && size(&volume)? == a.size,
+        volume.id == a.id
+            && ro == a.ro
+            && mapping(v, slot, &a.reference, size(&volume)?)? == a.size,
         "device authorization changed"
     );
     Ok(())
@@ -392,10 +429,15 @@ pub fn verify_begin(c: &Connection, v: &Vm, tr: &Transition) -> Result<()> {
             "superseded detach"
         );
     } else {
-        ensure!(
-            tr.slot == "disk" || !v.live.devices.contains_key(&tr.slot),
-            "pmem still attached"
-        );
+        let current = v.live.devices.get(&tr.slot);
+        if tr.slot == "disk" {
+            ensure!(
+                current.is_some_and(|a| a.id == tr.device.id && a.ro == tr.device.ro),
+                "disk identity changed"
+            );
+        } else {
+            ensure!(current.is_none(), "pmem still attached");
+        }
         verify_device(c, v, &tr.slot, &tr.device)?;
     }
     Ok(())
@@ -427,8 +469,7 @@ fn resolve(v: &Vm, r: &VolumeRef) -> Result<(PathBuf, bool, String)> {
 
 pub fn describe(v: &Vm, r: &VolumeRef, slot: &str) -> Result<Attachment> {
     let (path, ro, id) = resolve(v, r)?;
-    let size = path.metadata()?.len();
-    check_size(v, slot, || Ok(size))?;
+    let size = mapping(v, slot, r, path.metadata()?.len())?;
     Ok(Attachment {
         id,
         reference: r.clone(),
@@ -438,14 +479,14 @@ pub fn describe(v: &Vm, r: &VolumeRef, slot: &str) -> Result<Attachment> {
     })
 }
 
-pub fn pin(v: &Vm, a: &Attachment, slot: &str, boot: bool) -> Result<()> {
+pub fn pin(v: &Vm, a: &Attachment, slot: &str) -> Result<()> {
     let (path, ro, id) = resolve(v, &a.reference)?;
     ensure!(
         a.id == id && a.ro == ro && a.size == path.metadata()?.len(),
         "volume changed before pin"
     );
     let target = if slot == "disk" {
-        v.dir().join(if boot { "block" } else { "block.next" })
+        v.dir().join("block")
     } else {
         v.dir().join("pins").join(&a.path(slot)[1..])
     };
@@ -455,12 +496,10 @@ pub fn pin(v: &Vm, a: &Attachment, slot: &str, boot: bool) -> Result<()> {
 
 pub fn capacity(v: &Vm) -> Result<u64> {
     let _guard = lock()?;
-    let path = if v.live.observed.running {
-        v.dir().join("block")
-    } else {
-        resolve(v, &v.machine.disk)?.0
-    };
-    Ok(path.metadata()?.len())
+    if let Some(disk) = v.live.devices.get("disk") {
+        return Ok(disk.size);
+    }
+    Ok(resolve(v, &v.machine.disk)?.0.metadata()?.len())
 }
 
 pub fn clone_range(
@@ -604,60 +643,19 @@ pub fn recover(v: &mut Vm) -> Result<()> {
     finish(v)
 }
 
-// Disk pins are distinguishable from DAX mappings even when the owner
-// and several consumers all name the same inode. Unknown pins fail closed.
-fn disks(owner: &Vm, path: &Path) -> Result<Vec<Vm>> {
-    let mut disks = Vec::new();
-    if path.metadata()?.nlink() > 1 {
-        for vm in all_vms(&db()?)? {
-            let pin = vm.dir().join("block");
-            if pin.try_exists()? && runtime::same(&pin, path)? {
-                ensure!(
-                    matches!(vm.state.as_str(), "running" | "paused")
-                        && (vm.id == owner.id || !vm.dir().join("changes").try_exists()?),
-                    "disk consumer busy"
-                );
-                disks.push(vm);
-            }
-        }
-    }
-    Ok(disks)
+pub fn files_changed(old: &Machine, new: &Machine) -> bool {
+    old.volumes.len() != new.volumes.len()
+        || old.volumes.iter().any(|(name, spec)| {
+            new.volumes
+                .get(name)
+                .is_none_or(|n| n.size_bytes != spec.size_bytes)
+        })
 }
 
-pub fn reconcile(v: &mut Vm) -> Result<()> {
-    if v.live.owned == v.machine.volumes && !v.dir().join("changes").try_exists()? {
-        return Ok(());
-    }
-    let _guard = lock()?;
-    let current = load(&db()?, &v.namespace, &v.id)?;
-    check_generation(v.generation, current.generation)?;
-    if v.dir().join("changes").try_exists()? {
-        recover(v)?;
-    }
-    if v.live.owned == v.machine.volumes {
-        return Ok(());
-    }
-    begin(v, false)?;
-    let result = edit(v).and_then(|_| {
-        coordination::report(
-            v,
-            Report::Storage(v.live.storage_revision, v.machine.volumes.clone()),
-        )
-    });
-    if let Err(e) = result {
-        let current = load(&db()?, &v.namespace, &v.id)?;
-        v.live.storage_revision = current.live.storage_revision;
-        v.live.owned = current.live.owned;
-        recover(v)?;
-        return Err(e);
-    }
-    v.live.owned = v.machine.volumes.clone();
-    finish(v)
-}
-
-fn edit(v: &Vm) -> Result<()> {
+pub fn edit(before: &Vm, v: &Vm) -> Result<()> {
+    begin(before, false)?;
     let dir = v.dir();
-    for (name, old) in &v.live.owned {
+    for (name, old) in &before.machine.volumes {
         let file = filename(name);
         let path = dir.join(&file);
         let Some(new) = v.machine.volumes.get(name).filter(|new| new.id == old.id) else {
@@ -670,22 +668,9 @@ fn edit(v: &Vm) -> Result<()> {
         }
         let meta = path.metadata()?;
         let len = size(new)?;
-        let consumers = disks(v, &path)?;
-        ensure!(
-            !consumers.iter().any(|peer| peer
-                .live
-                .transition
-                .as_ref()
-                .is_some_and(|tr| tr.slot == "disk")),
-            "disk switch in progress"
-        );
         let f = File::options().write(true).open(&path)?;
-        f.lock()?;
+        f.try_lock().context("volume busy")?;
         if len < meta.len() {
-            ensure!(
-                meta.nlink() == 1 + consumers.len() as u64,
-                "volume {name} is mapped as pmem"
-            );
             // Retain original extents for rollback without replacing an inode
             // that an active block consumer has open.
             let changes = dir.join("changes");
@@ -699,7 +684,7 @@ fn edit(v: &Vm) -> Result<()> {
         f.unlock()?;
     }
     for (name, spec) in &v.machine.volumes {
-        if v.live.owned.get(name).is_none_or(|old| old.id != spec.id) {
+        if !before.machine.volumes.contains_key(name) {
             create(&dir.join(filename(name)), spec)?;
         }
     }

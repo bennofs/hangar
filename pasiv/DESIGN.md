@@ -27,7 +27,7 @@ The pasiv core (without tests or guest agent) should be kept to below 8k lines o
 
 The broker and supervisors divide responsibility as follows.
 
-- The broker owns persistence, validates changes transactionally and publishes watch events.
+- The broker owns persistence, applies backing-file edits transactionally and publishes watch events.
 - The spec records intent. Status records observed state and transitions. Boot IDs let the broker reject stale reports.
 - All asynchronous configuration changes go through supervisor reconciliation. Boot, recovery and live updates use the same path.
 - Each subsystem reconciles directly against the latest spec. New intent supersedes old intent without queuing intermediate changes.
@@ -307,7 +307,7 @@ A copy keeps external references, needs its own grants and starts with
 private copies of all owned volumes. Remove the copied import before
 granting the new VM access, then reattach it.
 
-Send the complete spec with `update` to change capacity, switch disks, edit
+Send the complete spec with `update` to change capacity, select a disk, edit
 grants or attach and detach PMEM. Slots use canonical decimal keys below
 `pmems`. Empty slots consume no PCI device or address space. The separate
 2 MiB checkpoint device stays attached. Linux assigns device numbers
@@ -317,30 +317,36 @@ and removal operations. Cloud Hypervisor uses ACPI and requires PMEM sizes
 aligned to 2 MiB. Its read-only PMEM grants use private mappings, so guest
 writes may appear successful but never reach the owner's volume.
 
-**Quiesce guest I/O before switching volumes.** Unmount PMEM before removal.
-Remove the slot from `pmem_links` and wait for its disappearance from
-`status.pmem_links` before assigning it again. Growth extends the file
-without changing a live mapping. Detach and reattach to map the extra bytes.
-Any active PMEM mapping, including a paused VM's, prevents truncation.
-Block disks can switch and resize in either direction while running. The
-host truncates the file and announces capacity to each block consumer.
-Shrink partitions and filesystems first or data may be lost. Switching
-does not flush guest caches. Sharing an ordinary filesystem between
-writers can corrupt it.
+The broker applies `volumes.NAME.size_bytes` to the backing file. Each
+`disk` or `pmem_links` reference can specify its own `size_bytes`. New
+attachments and boots must match the backing size exactly. Omitting the
+field selects the full file on attachment. Resizing the file leaves existing
+mappings unchanged, even if they omitted the field.
 
-An unprivileged FUSE service serializes direct block I/O with descriptor
-switches. The virtual disk keeps its identity. For a read-only grant the
-host passes a read-only file descriptor, so writes and discard fail even
-if the device advertises write support. PMEM uses per-slot hard links in
-separate writable and read-only mounts inside the VMM jail. A template
+- Stop the VM before changing the disk owner or volume. A live disk can
+  expose a sector-aligned prefix. To grow, extend the file first, then
+  increase `disk.size_bytes` on each consumer.
+- To shrink, quiesce guest I/O and shrink filesystems and partitions first.
+  Reduce `disk.size_bytes` and wait for `status.disk` to confirm the new
+  size with state `attached` before shrinking the file. The broker rejects
+  the entire update if any live or pending disk or PMEM mapping exceeds
+  the proposed size. This includes paused VMs.
+- Unmount PMEM, remove its slot from `pmem_links` and wait for it to leave
+  `status.pmem_links` before remapping it. An unmapped tail can be truncated
+  without detaching. Sharing an ordinary filesystem between writers can
+  corrupt it.
+
+The VMM opens a pinned disk directly through a per-VM bind mount. Read-only
+grants use a read-only mount and a read-only virtio device. PMEM uses
+per-slot hard links in separate writable and read-only mounts. A template
 builder receives only a blank disk and the checkpoint gate.
 
 `status.disk` is null without a disk attachment. `status.pmem_links` is
 keyed by slot. Each entry contains `reference`, the resolved volume `id`,
 `size_bytes`, `access` (`ro` or `rw`) and `state` (`attaching`, `attached` or
 `detaching`). The broker reserves the volume before pinning and checks the
-boot and operation IDs on completion. During disk switches the old disk
-remains reserved too. Cancelling intent leaves reservations in force until
+boot and operation IDs on completion. During disk resize both capacities
+remain reserved. Cancelling intent leaves reservations in force until
 the operation finishes. Recovery stops the VM before releasing ambiguous
 pins. A separate storage journal preserves old files and truncated data
 until the broker confirms the materialized volume revision.
@@ -353,7 +359,7 @@ other volumes at `volumes/NAME` and checkpoint files under `checkpoint-ID/`.
 Restore recovers the checkpoint's owned names, lengths and contents.
 Surviving names keep current grants and revived names start private.
 Full restore requires matching disk and PMEM references, sizes and access.
-Reattach grown PMEM before taking a full checkpoint.
+Match each disk and PMEM mapping to its backing size before a full checkpoint.
 
 Use `clone_range` to copy between volumes owned by the VM named in the
 request. Each endpoint accepts only `{"volume":"name"}`. Sharing grants

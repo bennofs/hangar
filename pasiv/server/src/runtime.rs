@@ -676,13 +676,15 @@ fn launch(v: &mut Vm, state: Option<&Path>, building: bool) -> Result<PathBuf> {
         property(&format!("BindReadOnlyPaths={guest}/kernel:/kernel"));
         property(&format!("BindReadOnlyPaths={guest}/{initrd}:/initrd"));
     }
-    if building {
-        // Never pass a tenant descriptor to the template service.
+    let disk = &v.live.devices["disk"];
+    let path = if building {
+        // Templates must never see a tenant volume.
         let blank = jail.join("blank");
-        File::create_new(&blank)?.set_len(v.live.devices["disk"].size)?;
-        pmem::disk(v, &blank, false)?;
+        let file = File::create_new(&blank)?;
+        file.set_len(disk.size)?;
+        file.set_permissions(fs::Permissions::from_mode(0o666))?;
+        blank
     } else {
-        pmem::disk(v, &v.dir().join("block"), v.live.devices["disk"].ro)?;
         for access in ["ro", "rw"] {
             let mount = if access == "ro" {
                 "BindReadOnlyPaths"
@@ -694,8 +696,14 @@ fn launch(v: &mut Vm, state: Option<&Path>, building: bool) -> Result<PathBuf> {
                 v.dir().display()
             ));
         }
-    }
-    property(&format!("BindPaths={}/pmem/disk:/disk0", v.dir().display()));
+        v.dir().join("block")
+    };
+    let mount = if disk.ro {
+        "BindReadOnlyPaths"
+    } else {
+        "BindPaths"
+    };
+    property(&format!("{mount}={}:/disk0", path.display()));
     property(&format!("StandardOutput=file:{}/serial", v.dir().display()));
     property(&format!("Slice=pasiv-{}.slice", v.id));
     // Enable the CPU controller in the parent hierarchy even without module.nix.
@@ -902,9 +910,9 @@ fn configure(v: &Vm, kvm: Option<&str>) -> Result<()> {
                 "drive_id": "d0",
                 "path_on_host": "/disk0",
                 "is_root_device": false,
-                "is_read_only": false,
+                "is_read_only": v.live.devices["disk"].ro,
                 "io_engine": "Sync",
-                "discard": true,
+                "discard": !v.live.devices["disk"].ro,
             }),
         )?;
         for i in 0..machine.boot.interfaces {
@@ -926,7 +934,7 @@ fn configure(v: &Vm, kvm: Option<&str>) -> Result<()> {
             "cpus":{"boot_vcpus":v.live.cpus,"max_vcpus":v.live.cpus,"nested":machine.boot.nested},
             "memory":{"size":base<<20},
             "pmem":[{"file":"/pmem"}],
-            "disks":[{"id":"d0","path":"/disk0","image_type":"Raw"}],
+            "disks":[{"id":"d0","path":"/disk0","image_type":"Raw","readonly":v.live.devices["disk"].ro}],
             "serial":{"mode":"Tty"}, "console":{"mode":"Off"},
             "net":(0..machine.boot.interfaces).map(|i|json!({"tap":format!("tap{i}"),"mac":v.mac(i)})).collect::<Vec<_>>()
         });
@@ -1007,7 +1015,10 @@ pub fn clear_snapshot_files(v: &Vm) -> Result<()> {
 pub fn snapshot(v: &Vm, dest: &Path) -> Result<()> {
     verify(v)?;
     clear_snapshot_files(v)?;
-    clone_storage(&v.dir(), dest)?;
+    {
+        let _guard = volumes::lock()?;
+        clone_storage(&v.dir(), dest)?;
+    }
     fault_point!("snapshot.disk");
     save_memory(v)?;
     fault_point!("snapshot.memory");

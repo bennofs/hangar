@@ -453,12 +453,15 @@ proc volumesAndReplacement() =
   doAssert disk["reference"]["vm"] == %owner
   doAssert disk["size_bytes"] == %134217728 and disk["access"] == %"rw"
   pasiv("volume", cloneName, "work", "268435456")
-  # Shrinking a block-only volume truncates it. This blank disk is unmounted.
-  # With real data, shrink the guest filesystem and partitions first.
+  doAssert inspect(vm)["status"]["disk"]["size_bytes"] == %134217728
+  pasiv("disk", vm, "work", "--owner", owner, "--size-bytes", "268435456")
+  doAssert inspect(vm)["status"]["disk"]["size_bytes"] == %268435456
+  fails("volume", cloneName, "work", "134217728")
+  # Shrink guest filesystems and partitions first. This disk is blank.
+  pasiv("disk", vm, "work", "--owner", owner, "--size-bytes", "134217728")
   pasiv("volume", cloneName, "work", "134217728")
   pasiv("volume", vm, "small", "67108864")
-  pasiv("disk", vm, "small")
-  pasiv("disk", vm, "work", "--owner", owner)
+  fails("disk", vm, "small")
   pasiv("remove-volume", vm, "small")
   fails("remove-volume", cloneName, "work")
   fails("rm", cloneName)
@@ -468,10 +471,10 @@ proc volumesAndReplacement() =
   pasiv("resume", vm)
   pasiv("stop", vm)
 
-  # Any active PMEM mapping prevents truncation, even for an imported volume.
+  # An active PMEM mapping sets a lower bound on the backing size.
   pasiv("disk", vm, "root")
   pasiv("update", vm, "--pmems", "1")
-  pasiv("pmem", vm, "0", "work", "--owner", owner)
+  pasiv("pmem", vm, "0", "work", "--owner", owner, "--size-bytes", "134217728")
   pasiv("run", vm, "--initrd", "-d")
   doAssert inspect(vm)["status"]["pmem_links"]["0"]["reference"]["volume"] == %"work"
   fails("share", cloneName, "work", consumer, "none")

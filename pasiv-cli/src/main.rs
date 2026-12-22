@@ -202,7 +202,7 @@ enum Op {
         /// Local interface or interface.VLAN
         interface: Endpoint,
     },
-    /// Create or resize an owned volume, preserving its grants
+    /// Create or resize backing storage without changing live attachments
     Volume {
         vm: String,
         name: String,
@@ -211,13 +211,16 @@ enum Op {
     },
     /// Delete an owned volume once detached from all active VMs
     RemoveVolume { vm: String, name: String },
-    /// Select a local or shared volume as the VM disk
+    /// Select a disk while stopped, or resize the current disk attachment
     Disk {
         vm: String,
         volume: String,
         /// Global VM ID of the owner (defaults to this VM)
         #[arg(long)]
         owner: Option<String>,
+        /// Attachment size in bytes. New attachments must match the volume.
+        #[arg(long)]
+        size_bytes: Option<u64>,
     },
     /// Grant or revoke access to a named volume
     Share {
@@ -236,6 +239,9 @@ enum Op {
         /// Global VM ID of the volume owner (defaults to this VM)
         #[arg(long)]
         owner: Option<String>,
+        /// Attachment size in bytes. New attachments must match the volume.
+        #[arg(long)]
+        size_bytes: Option<u64>,
     },
     /// Clear a persistent memory slot
     Unpmem { vm: String, slot: u8 },
@@ -266,8 +272,11 @@ enum Op {
     },
 }
 
-fn volume_ref(volume: String, owner: Option<String>) -> Value {
+fn volume_ref(volume: String, owner: Option<String>, size_bytes: Option<u64>) -> Value {
     let mut reference = json!({"volume":volume});
+    if let Some(n) = size_bytes {
+        reference["size_bytes"] = json!(n);
+    }
     if let Some(owner) = owner {
         reference["vm"] = json!(owner);
     }
@@ -838,8 +847,13 @@ fn run() -> Result<()> {
             );
             Ok(())
         }),
-        Op::Disk { vm, volume, owner } => c.edit(&vm, |spec| {
-            spec["disk"] = volume_ref(volume, owner);
+        Op::Disk {
+            vm,
+            volume,
+            owner,
+            size_bytes,
+        } => c.edit(&vm, |spec| {
+            spec["disk"] = volume_ref(volume, owner, size_bytes);
             Ok(())
         }),
         Op::Share {
@@ -864,9 +878,10 @@ fn run() -> Result<()> {
             slot,
             volume,
             owner,
+            size_bytes,
         } => c.edit(&vm, |spec| {
             let link = &mut spec["pmem_links"][slot.to_string()];
-            let desired = volume_ref(volume, owner);
+            let desired = volume_ref(volume, owner, size_bytes);
             ensure!(
                 link.is_null() || *link == desired,
                 "Detach slot {slot} with pasiv unpmem before replacing it"
@@ -892,8 +907,8 @@ fn run() -> Result<()> {
                 "clone_range",
                 c.find(&vm)?,
                 json!({
-                    "source": volume_ref(source, None),
-                    "destination": volume_ref(destination, None),
+                    "source": volume_ref(source, None, None),
+                    "destination": volume_ref(destination, None, None),
                     "source_offset": source_offset,
                     "destination_offset": destination_offset,
                     "length": length

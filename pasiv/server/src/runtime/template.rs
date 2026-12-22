@@ -58,7 +58,7 @@ fn fingerprint(v: &Vm, kvm: Option<&str>) -> Result<String> {
         })
         .collect();
     let inputs = (
-        "pasiv-boot-v5",
+        "pasiv-boot-v6",
         env::var("PASIV_GUEST")?,
         binary(v)?.canonicalize()?,
         fs::read_to_string("/proc/version")?,
@@ -69,6 +69,7 @@ fn fingerprint(v: &Vm, kvm: Option<&str>) -> Result<String> {
         memory::boot_mib(v),
         v.machine.boot.interfaces,
         v.live.devices["disk"].size,
+        v.live.devices["disk"].ro,
     );
     Ok(blake3::hash(&serde_cbor::to_vec(&inputs)?)
         .to_hex()

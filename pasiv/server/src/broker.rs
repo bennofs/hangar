@@ -334,33 +334,7 @@ pub(super) fn update(
             allowed_extensions,
         },
     };
-    let next = coordination::update(c, ns, &id, &change)?;
-    let resource = next.resource();
-    if next.live.applied_generation != next.generation && next.state == "stopped" {
-        thread::Builder::new().spawn(move || {
-            if let Err(e) = ensure_supervisor(&next) {
-                eprintln!("starting reconciliation: {e:#}");
-            }
-        })?;
-    }
-    Ok(resource)
-}
-
-// A stopped supervisor may have unlinked its socket just as the change
-// committed. Retry until a watcher is present or the intent has converged.
-fn ensure_supervisor(v: &Vm) -> Result<()> {
-    let c = db()?;
-    while let Some(current) = global_vm(&c, &v.id)? {
-        if current.live.applied_generation == current.generation
-            || current.generation != v.generation
-            || current.state != "stopped"
-            || supervisor_socket(&current, true).is_ok()
-        {
-            break;
-        }
-        thread::sleep(Duration::from_secs(1));
-    }
-    Ok(())
+    Ok(coordination::update(c, ns, &id, &change)?.resource())
 }
 
 fn stopped(c: &Connection, ns: &str, id: &str) -> Result<(File, Vm)> {

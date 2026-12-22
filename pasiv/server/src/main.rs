@@ -266,6 +266,7 @@ impl Default for Machine {
             links: Default::default(),
             volumes: BTreeMap::from([("root".into(), Volume::default())]),
             disk: VolumeRef {
+                size_bytes: None,
                 volume: "root".into(),
                 vm: None,
             },

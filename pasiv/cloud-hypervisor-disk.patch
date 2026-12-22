@@ -1,0 +1,48 @@
+--- a/virtio-devices/src/block.rs
++++ b/virtio-devices/src/block.rs
+@@ -1023,8 +1023,12 @@
+     }
+
+     /// Tries to set an advisory lock for the corresponding disk image.
+     pub fn try_lock_image(&mut self) -> Result<()> {
++        // Pasiv grants concurrent access to this pinned raw volume.
++        if self.disk_path == std::path::Path::new("/disk0") {
++            return Ok(());
++        }
+         let lock_type = match self.read_only() {
+             true => LockType::Read,
+             false => LockType::Write,
+         };
+@@ -1059,8 +1063,12 @@
+     }
+
+     /// Releases the advisory lock held for the corresponding disk image.
+     pub fn unlock_image(&mut self) -> Result<()> {
++        // Pasiv grants concurrent access to this pinned raw volume.
++        if self.disk_path == std::path::Path::new("/disk0") {
++            return Ok(());
++        }
+         let granularity = self.lock_granularity();
+
+         // It is very unlikely that this fails;
+         // Should we remove the Result to simplify the error propagation on
+@@ -1107,11 +1115,16 @@
+         if !new_size.is_multiple_of(SECTOR_SIZE) {
+             return Err(Error::InvalidSize);
+         }
+
+-        self.disk_image
+-            .resize(new_size)
+-            .map_err(Error::DiskResize)?;
++        // Pasiv resizes the backing separately, including for read-only consumers.
++        if self.disk_path == std::path::Path::new("/disk0") {
++            if self.disk_image.logical_size().map_err(Error::DiskResize)? < new_size {
++                return Err(Error::InvalidSize);
++            }
++        } else {
++            self.disk_image.resize(new_size).map_err(Error::DiskResize)?;
++        }
+
+         let nsectors = new_size / SECTOR_SIZE;
+
+         let was_paused = self.common.pause_common.pause_requested();

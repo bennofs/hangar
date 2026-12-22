@@ -26,7 +26,8 @@ pub fn serve(id: &str) -> Result<()> {
     };
     if vm.dir().join("changes").try_exists()? && vm.state != "restoring" {
         let _guard = volumes::lock()?;
-        volumes::recover(&mut vm)?;
+        let mut current = load(&db()?, &vm.namespace, id)?;
+        volumes::recover(&mut current)?;
     }
     capacity(&mut vm)?;
     vm.prune_checkpoints();
@@ -70,10 +71,7 @@ pub fn serve(id: &str) -> Result<()> {
         {
             let _ = reply(&s, Ok(vm.resource()));
         }
-        let idle_ok = vm.is_idle()
-            && exports.is_empty()
-            && vm.live.owned == vm.machine.volumes
-            && !vm.live.errors.contains_key("volumes");
+        let idle_ok = vm.is_idle() && exports.is_empty();
         if !idle_ok {
             idle = Instant::now();
         }
@@ -87,11 +85,7 @@ pub fn serve(id: &str) -> Result<()> {
                 &mut exports,
             )?;
             let current = global_vm(&db()?, id)?;
-            if current.is_none_or(|v| {
-                v.state == "stopped"
-                    && v.live.owned == v.machine.volumes
-                    && v.generation == vm.generation
-            }) {
+            if current.is_none_or(|v| v.state == "stopped" && v.generation == vm.generation) {
                 break;
             }
             listener = bind(&path)?;
@@ -103,9 +97,7 @@ pub fn serve(id: &str) -> Result<()> {
             && vm.cpu_weight != 0
             && vm.state != "paused"
             && pending.is_none();
-        let retry = config.is_none()
-            || active && !vm.live.errors.is_empty()
-            || vm.live.errors.contains_key("volumes");
+        let retry = config.is_none() || active && !vm.live.errors.is_empty();
         let mut timeout = idle_ok.then(|| IDLE.saturating_sub(idle.elapsed()));
         if retry
             || (active
@@ -673,6 +665,7 @@ impl Vm {
                 runtime::snapshot(self, &dir)?;
                 Some(gate)
             } else {
+                let _guard = volumes::lock()?;
                 runtime::clone_storage(&self.dir(), &dir)?;
                 None
             };
@@ -731,22 +724,13 @@ impl Vm {
             let dir = File::open(self.dir())?;
             dir.lock()?;
             fault_point!("lock.vm.command");
-            ensure!(
-                load(&db()?, &self.namespace, &self.id)?.storage() == self.storage(),
-                "storage replaced"
-            );
+            let current = load(&db()?, &self.namespace, &self.id)?;
+            ensure!(current.storage() == self.storage(), "storage replaced");
+            self.desired(current)?;
             Some(dir)
         } else {
             None
         };
-        ensure!(
-            self.live.owned == self.machine.volumes
-                || matches!(
-                    op,
-                    Metrics {} | Resume {} | Stop {} | Sync {} | Pause {} | Discard { .. }
-                ),
-            "storage changes pending"
-        );
         match op {
             Export {} => {
                 ensure!(self.state == "stopped", "stop first");

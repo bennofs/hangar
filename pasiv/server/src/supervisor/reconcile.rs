@@ -131,30 +131,20 @@ impl Vm {
             self.subsystem("memory", Self::settings);
             self.subsystem("network", |v| v.network(watch));
         }
-        if !busy && !boot {
-            let _lock = if self.is_idle() && self.live.owned != self.machine.volumes {
-                let f = File::open(self.dir())?;
-                f.lock()?;
-                Some(f)
-            } else {
-                None
-            };
-            self.subsystem("volumes", volumes::reconcile);
-            if running {
-                self.subsystem("disk", runtime::devices::disk);
-                if self.live.transition.is_none() {
-                    self.subsystem("pmem_links", runtime::devices::pmems);
-                }
-                if self.live.transition.is_some() {
-                    // A lost VMM response cannot prove which backing is live.
-                    self.shutdown()?;
-                    return Ok(());
-                }
+        if !busy && !boot && running {
+            self.subsystem("disk", runtime::devices::disk);
+            if self.live.transition.is_none() {
+                self.subsystem("pmem_links", runtime::devices::pmems);
+            }
+            if self.live.transition.is_some() {
+                // A lost VMM reply leaves the active mapping uncertain.
+                self.shutdown()?;
+                return Ok(());
             }
         }
         if self.live.errors.is_empty()
             && (running || self.is_idle())
-            && (!busy || self.live.owned == self.machine.volumes && self.devices_match())
+            && (!busy || self.devices_match())
         {
             self.live.applied_generation = self.generation;
         }

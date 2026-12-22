@@ -420,7 +420,7 @@ proc change(id: string, fields: JsonNode) =
   for key, value in fields: spec[key] = value
   updateVm(id, current["generation"].getInt, spec)
 
-example "Watch rapid volume changes converge to the newest generation":
+example "Resize backing storage without starting a supervisor":
   let id = createVm(%*{"volumes":{"root":{"size_bytes":4096}}})
   let original = vm(id)["spec"]["volumes"]["root"]["id"]
   expectError("update", %*{"kind":"vm","id":id,"generation":1,
@@ -428,7 +428,7 @@ example "Watch rapid volume changes converge to the newest generation":
   for generation in 1..8:
     api("update", %*{"kind":"vm","id":id,"generation":generation,
       "spec":{"volumes":{"root":{"size_bytes":4096 * (generation + 1)}}}})
-  eventually status(id)["applied_generation"] == %9
+  doAssert status(id)["applied_generation"] == %9
   doAssert vm(id)["spec"]["volumes"]["root"]["id"] == original
   doAssert getFileSize(store / id / "disk") == 4096 * 9
   deleteVm(id)
@@ -475,7 +475,7 @@ example "Clone only owned volumes and recheck disk permissions for copies":
   deleteVm(reader)
   deleteVm(owner)
 
-example "Switch live disks and protect mapped PMEM on both backends":
+example "Resize live disk views independently and protect mapped PMEM on both backends":
   for backend in ["firecracker", "cloud-hypervisor"]:
     let owner = createVm(%*{"volumes":{"root":{},"data":{"size_bytes":67108864}}})
     let id = createVm(%*{"backend":backend,"pmems":1})
@@ -484,15 +484,44 @@ example "Switch live disks and protect mapped PMEM on both backends":
     volumes["data"]["share"][id] = %"rw"
     change(owner, %*{"volumes":volumes})
     let external = %*{"volume":"data","vm":owner}
-    api("start", %*{"vm":id,"initrd":true})
     change(id, %*{"disk":external})
+    api("start", %*{"vm":id,"initrd":true})
     let disk = status(id)["disk"]
     doAssert disk["state"] == %"attached" and disk["reference"] == external
     doAssert disk["access"] == %"rw" and disk["size_bytes"] == %67108864
     eventually exec(id, "cat /sys/block/vda/size").strip == "131072"
+    let wrong = vm(id)
+    wrong["spec"]["disk"] = %*{"volume":"root"}
+    expectError("update", %*{"kind":"vm","id":id,"generation":wrong["generation"],"spec":wrong["spec"]})
+    # Quiesce I/O and shrink the filesystem first. This disk is blank.
+    let before = vm(owner)
+    volumes["data"]["size_bytes"] = %33554432
+    let smaller = before["spec"].copy()
+    smaller["volumes"] = volumes
+    let request = %*{"kind":"vm","id":owner,"generation":before["generation"],"spec":smaller}
+    expectError("update", request)
+    doAssert vm(owner) == before
+    let path = store / owner / "volume-data"
+    doAssert getFileSize(path) == 67108864
+    api("pause", %*{"vm":id})
+    expectError("update", request)
+    api("resume", %*{"vm":id})
+    let view = external.copy()
+    view["size_bytes"] = %33554432
+    change(id, %*{"disk":view})
+    eventually exec(id, "cat /sys/block/vda/size").strip == "65536"
+    doAssert getFileSize(path) == 67108864
+    change(owner, %*{"volumes":volumes})
+    doAssert getFileSize(path) == 33554432
+    volumes["data"]["size_bytes"] = %67108864
+    change(owner, %*{"volumes":volumes})
+    doAssert status(id)["disk"]["size_bytes"] == %33554432
+    change(id, %*{"disk":external})
+    eventually exec(id, "cat /sys/block/vda/size").strip == "131072"
+    change(id, %*{"disk":view})
+    eventually exec(id, "cat /sys/block/vda/size").strip == "65536"
     volumes["data"]["size_bytes"] = %33554432
     change(owner, %*{"volumes":volumes})
-    eventually exec(id, "cat /sys/block/vda/size").strip == "65536"
     expectError("delete", %*{"kind":"vm","id":owner})
     if existsEnv("PASIV_SNAPSHOTS"):
       api("checkpoint", %*{"vm":id})
@@ -500,7 +529,18 @@ example "Switch live disks and protect mapped PMEM on both backends":
       api("restore", %*{"vm":id})
       eventually exec(id, "cat /sys/block/vda/size").strip == "65536"
       api("discard", %*{"vm":id})
-    change(id, %*{"disk":{"volume":"root"},"pmem_links":{"0":external}})
+    api("stop", %*{"vm":id})
+    volumes["data"]["size_bytes"] = %67108864
+    change(owner, %*{"volumes":volumes})
+    expectError("start", %*{"vm":id,"initrd":true})
+    volumes["data"]["size_bytes"] = %33554432
+    change(owner, %*{"volumes":volumes})
+    change(id, %*{"disk":{"volume":"root"}})
+    api("start", %*{"vm":id,"initrd":true})
+    let bad = vm(id)
+    bad["spec"]["pmem_links"]["0"] = %*{"vm":owner,"volume":"data","size_bytes":16777216}
+    expectError("update", %*{"kind":"vm","id":id,"generation":bad["generation"],"spec":bad["spec"]})
+    change(id, %*{"pmem_links":{"0":view}})
     eventually exec(id, "cat /sys/block/pmem*/size 2>/dev/null || true").contains("65536")
     let attached = vm(id)
     let pmem = attached["status"]["pmem_links"]["0"]
@@ -511,6 +551,9 @@ example "Switch live disks and protect mapped PMEM on both backends":
     change(owner, %*{"volumes":volumes})
     expectError("checkpoint", %*{"vm":id})
     doAssert state(id) == "running"
+    # The unexposed tail can be removed while the mapping stays in use.
+    volumes["data"]["size_bytes"] = %33554432
+    change(owner, %*{"volumes":volumes})
     let current = vm(owner)
     current["spec"]["volumes"]["data"]["size_bytes"] = %16777216
     let shrink = %*{"kind":"vm","id":owner,"generation":current["generation"],"spec":current["spec"]}

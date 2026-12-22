@@ -51,7 +51,7 @@ let
   # The 1 TiB Nix store exceeds Firecracker's 512 GiB guest address range
   # shared by virtio-pmem and virtio-mem. Only actual devices consume mappings.
   firecracker = pkgs.firecracker.overrideAttrs (old: {
-    patches = (old.patches or []) ++ [ ./firecracker-restore.patch ];
+    patches = (old.patches or []) ++ [ ./firecracker-restore.patch ./firecracker-disk.patch ];
     postPatch = (old.postPatch or "") + ''
       cp ${./snapshot_holes.rs} src/vmm/src/vstate/snapshot_holes.rs
       for arch in x86_64 aarch64; do
@@ -63,7 +63,7 @@ let
   });
   # Both architectures restore sparse RAM. Only x86-64 VMs use the TPM.
   cloudHypervisor = pkgs.cloud-hypervisor.overrideAttrs (old: {
-    patches = (old.patches or []) ++ [ ./cloud-hypervisor-restore.patch ]
+    patches = (old.patches or []) ++ [ ./cloud-hypervisor-restore.patch ./cloud-hypervisor-disk.patch ]
       ++ lib.optional pkgs.stdenv.hostPlatform.isx86_64 ./cloud-hypervisor-tpm.patch;
     postPatch = (old.postPatch or "") + ''
       cp ${./snapshot_holes.rs} vmm/src/snapshot_holes.rs
@@ -84,7 +84,7 @@ let
 in pkgs.runCommand "pasiv" {
   nativeBuildInputs = [ pkgs.makeWrapper ];
   disallowedRequisites = [ pkgs.python3 ];
-  passthru = { inherit guest host; };
+  passthru = { inherit guest host cloudHypervisor firecracker; };
 } ''
   mkdir -p $out/bin
   makeWrapper ${bin}/pasivd $out/bin/pasivd \

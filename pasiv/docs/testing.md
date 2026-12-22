@@ -5,12 +5,6 @@ Cargo build of the host daemon with the same Nix guest and runtime closure.
 The wrapper serializes builds across worktrees. Run
 `cargo test --workspace --all-features` for local tests.
 
-The ignored `switch_disk_descriptors` integration test needs root and
-`/dev/fuse`. Build it with `cargo test --test disk --no-run`, then run
-the printed test executable as root with `--ignored`. It exercises direct
-I/O, size changes, descriptor switching and read-only access on a private
-temporary mount without starting a VMM.
-
 Use a dedicated NixOS test machine with root SSH access, KVM, systemd,
 IP forwarding, nftables and reflink storage. The test runner copies the Nix
 closure. Standalone `faults`, `crashes` and `pmem` runs use a transient

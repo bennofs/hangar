@@ -2,11 +2,9 @@ use super::*;
 use coordination::DeviceOutcome;
 
 pub fn clear(v: &Vm) -> Result<()> {
-    for name in ["block", "block.next"] {
-        let path = v.dir().join(name);
-        if path.try_exists()? {
-            fs::remove_file(path)?;
-        }
+    let block = v.dir().join("block");
+    if block.try_exists()? {
+        fs::remove_file(block)?;
     }
     let dir = v.dir().join("pins");
     if dir.try_exists()? {
@@ -51,14 +49,12 @@ pub fn prepare(v: &mut Vm, start: &Start) -> Result<()> {
         Report::BootBegin(v.live.devices.clone(), v.machine.volumes.clone()),
     )?;
     for (slot, a) in &v.live.devices {
-        volumes::pin(v, a, slot, true)?;
+        volumes::pin(v, a, slot)?;
     }
     Ok(())
 }
 
-// Imported disks can be resized by another supervisor. Sample the live
-// length under the same lock as its capacity notification. Keep shared
-// locks until the VMM and owned files have both been captured.
+// Hold shared file locks until the VMM and owned storage have both been captured.
 pub fn checkpoint(v: &mut Vm) -> Result<Vec<File>> {
     let _guard = volumes::lock()?;
     let dir = v.dir();
@@ -155,13 +151,13 @@ fn detach(v: &Vm, id: &str, a: &Attachment) -> Result<()> {
     Ok(())
 }
 
-pub fn resize_disk(v: &Vm, size: u64) -> Result<()> {
+fn resize_disk(v: &Vm, size: u64) -> Result<()> {
     if v.machine.boot.backend == Backend::Firecracker {
         api(
             v,
             "PATCH",
             "/drives/d0",
-            json!({"drive_id":"d0","path_on_host":"/disk0"}),
+            json!({"drive_id":"d0","size_bytes":size}),
         )?;
     } else {
         api(
@@ -183,31 +179,23 @@ fn change(v: &mut Vm, slot: &str, reference: Option<&VolumeRef>) -> Result<()> {
             Some(r) => volumes::describe(v, r, slot)?,
             None => v.live.devices[slot].clone(),
         };
-        if reference.is_some() && v.live.devices.get(slot) == Some(&device) {
-            return Ok(());
-        }
         let tr = volumes::Transition {
             slot: slot.into(),
             operation: operation.clone(),
             device: device.clone(),
             detach: reference.is_none(),
         };
-        coordination::report(v, Report::Begin(tr))?;
-        if reference.is_some()
-            && let Err(e) = volumes::pin(v, &device, slot, false)
+        coordination::report(v, Report::Begin(Box::new(tr)))?;
+        if slot != "disk"
+            && reference.is_some()
+            && let Err(e) = volumes::pin(v, &device, slot)
         {
             coordination::report(v, Report::Finish(operation, DeviceOutcome::Cancelled))?;
             return Err(e);
         }
     }
     if slot == "disk" {
-        let staged = v.dir().join("block.next");
-        pmem::disk(v, &staged, device.ro)?;
         resize_disk(v, device.size)?;
-        fs::rename(&staged, v.dir().join("block"))?;
-        if staged.try_exists()? {
-            fs::remove_file(staged)?;
-        }
     } else if reference.is_none() {
         detach(v, slot, &device)?;
     } else {
@@ -220,6 +208,9 @@ fn change(v: &mut Vm, slot: &str, reference: Option<&VolumeRef>) -> Result<()> {
 }
 
 pub fn disk(v: &mut Vm) -> Result<()> {
+    if v.live.devices["disk"].reference == v.machine.disk {
+        return Ok(());
+    }
     change(v, "disk", Some(&v.machine.disk.clone()))
 }
 

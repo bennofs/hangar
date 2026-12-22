@@ -21,6 +21,12 @@ fn unpack<T: serde::de::DeserializeOwned>(b: Vec<u8>) -> Result<T> {
 pub fn init() -> Result<()> {
     let mut c = db()?;
     schema(&c)?;
+    for mut vm in all_vms(&c)? {
+        if vm.state != "restoring" && vm.dir().join("changes").try_exists()? {
+            let _guard = volumes::lock()?;
+            volumes::recover(&mut vm)?;
+        }
+    }
     // Only the broker stages and retires VM storage. Replay before accepting requests.
     let ids = c
         .prepare("SELECT vm FROM storage_journal")?

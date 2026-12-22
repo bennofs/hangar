@@ -89,29 +89,3 @@ pub(super) fn cleanup(v: &Vm) -> Result<()> {
     }
     Ok(())
 }
-
-// Pass only the authorized file description. The unprivileged FUSE service
-// cannot traverse the catalog or reopen a read-only grant for writing.
-pub fn disk(v: &Vm, path: &Path, ro: bool) -> Result<()> {
-    use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags, sendmsg};
-    use std::{io::IoSlice, mem::MaybeUninit, os::fd::AsFd};
-    let file = File::options().read(true).write(!ro).open(path)?;
-    let mut socket = UnixStream::connect(v.dir().join("pmem.sock"))?;
-    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
-    let mut control = SendAncillaryBuffer::new(&mut space);
-    let fds = [file.as_fd()];
-    ensure!(
-        control.push(SendAncillaryMessage::ScmRights(&fds)),
-        "sending disk"
-    );
-    sendmsg(
-        &socket,
-        &[IoSlice::new(b"D")],
-        &mut control,
-        SendFlags::empty(),
-    )?;
-    let mut ack = [0];
-    socket.read_exact(&mut ack)?;
-    ensure!(ack == *b"D", "disk switch failed");
-    Ok(())
-}

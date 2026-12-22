@@ -1083,14 +1083,14 @@ fn volume_edits_preserve_unrelated_settings() {
             json!(3),
         ),
         (
-            vec!["pmem", "v", "0", "data"],
+            vec!["pmem", "v", "0", "data", "--size-bytes", "4194304"],
             "pmem_links",
-            json!({"0":{"volume":"data"}}),
+            json!({"0":{"volume":"data","size_bytes":4194304}}),
         ),
         (
             vec!["pmem", "v", "1", "logs", "--owner", "peer"],
             "pmem_links",
-            json!({"0":{"volume":"data"},"1":{"volume":"logs","vm":"peer"}}),
+            json!({"0":{"volume":"data","size_bytes":4194304},"1":{"volume":"logs","vm":"peer"}}),
         ),
         (
             vec!["unpmem", "v", "0"],
@@ -1098,9 +1098,17 @@ fn volume_edits_preserve_unrelated_settings() {
             json!({"1":{"volume":"logs","vm":"peer"}}),
         ),
         (
-            vec!["disk", "v", "boot", "--owner", "peer"],
+            vec![
+                "disk",
+                "v",
+                "boot",
+                "--owner",
+                "peer",
+                "--size-bytes",
+                "8192",
+            ],
             "disk",
-            json!({"volume":"boot","vm":"peer"}),
+            json!({"volume":"boot","vm":"peer","size_bytes":8192}),
         ),
         (vec!["disk", "v", "root"], "disk", json!({"volume":"root"})),
         (
