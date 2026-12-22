@@ -1,9 +1,13 @@
-- Every implementation task must have an explicit scope. Before starting, identify the subprojects or repository-root files that need changes.
-- if multiple subprojects require changes, use one subagent per subproject
-- if only a single subproject requires changes, use a worktree and no subagent
-- Read-only investigations may skip sparse-checkout.
-- Before starting any implementation, including a follow-up to a read-only investigation, run `git sparse-checkout set SUBPROJECT` in the implementation worktree. For root-only changes, use `git sparse-checkout set` with no paths. For subproject changes, verify that `git sparse-checkout list` includes the subproject and load its `AGENTS.md` if present. Resolve any setup failure before proceeding. Pass these instructions to every subagent.
-- if using subagents, let the subagent merge it's work back into main itself and fix any conflicts by rebasing itself.
-- after work is done, ONLY run tests if you think there is likely breakage. If subagents already ran tests, don't re-run those tests.
-- remove stale branches / worktrees
-- When a follow-up request revises changes already committed in the same session, amend the original commit. Use `git commit --fixup` and `git rebase -i --autosquash` when needed. If the original commit is already on main, update main to the rewritten history while preserving intervening commits.
+- Always write `AGENTS.md` files in compact bullets.
+- Before making changes, identify the affected subprojects and repository-root files.
+- Read each affected subproject’s `AGENTS.md` if present.
+- Always use a worktree for implementation tasks.
+- You may use subagents for independent changes. Share these instructions with them.
+- Each subagent owns implementation, builds, and tests within its assigned subproject.
+- The root agent runs tests that require interaction between subprojects. If they reveal integration issues, revise the affected subprojects’ implementation tasks and rerun the failing tests after fixes.
+- Have each subagent rebase to resolve conflicts and merge its work into `main`.
+- Include a functional test suite in every project. Write it as a tutorial that doubles as executable reference documentation.
+- Group functional tests into clearly named sections. Use readable examples that progress from basic usage to edge cases.
+- Run tests only when breakage is likely. Avoid duplicate builds and verification across agents.
+- Remove stale branches and worktrees.
+- For same-session revisions, amend the original commit. Use `git commit --fixup` and `git rebase -i --autosquash` as needed. If already on `main`, update `main` to the rewritten history and preserve intervening commits.
