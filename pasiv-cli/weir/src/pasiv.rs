@@ -128,6 +128,10 @@ pub(crate) enum SupervisorOp {
     Resume {
         vm: String,
     },
+    Cpu {
+        vm: String,
+        weight: u16,
+    },
     CloneRange {
         vm: String,
         source: LocalVolumeRef,

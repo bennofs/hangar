@@ -49,6 +49,23 @@ pasiv ls --all --json | jq -e --arg id "$id" \
 pasiv inspect "$vm" | jq -e --arg id "$id" '.spec.interfaces == 2 and .vm == $id' >/dev/null
 pasiv metrics "$id" | jq -e '.capacity_bytes > 0' >/dev/null
 
+# CPU weight controls relative CPU time under contention. The default is 100.
+pasiv inspect "$vm" | jq -e '.status.cpu_weight == 100' >/dev/null
+pasiv cpu "$id" 10000
+pasiv inspect "$vm" | jq -e '.status.cpu_weight == 10000' >/dev/null
+expect_failure pasiv cpu "$vm" 10001
+expect_failure pasiv cpu "$vm" -1
+
+# Zero suspends the workload. Restoring a positive weight leaves a manual
+# pause in effect until you explicitly resume the VM.
+pasiv pause "$vm"
+pasiv cpu "$vm" 0
+pasiv inspect "$vm" | jq -e '.status.cpu_weight == 0' >/dev/null
+pasiv cpu "$vm" 100
+pasiv inspect "$vm" | jq -e '.state == "paused" and .status.cpu_weight == 100' >/dev/null
+pasiv resume "$vm"
+test "$(pasiv exec "$vm" printf ready)" = ready
+
 # Guests cannot request checkpoints by default. Grant this permission only
 # to trusted VMs with full checkpoints.
 pasiv inspect "$vm" | jq -e '.spec.guest_checkpoint == false' >/dev/null

@@ -90,6 +90,12 @@ enum Op {
     Pause { vm: String },
     /// Continue a paused VM
     Resume { vm: String },
+    /// Set relative CPU weight (0 to 10000, default 100). Zero suspends the workload independently of pause
+    Cpu {
+        vm: String,
+        #[arg(value_parser = clap::value_parser!(u16).range(0..=10000))]
+        weight: u16,
+    },
     /// List VMs, frozen first
     #[command(visible_alias = "list")]
     Ls {
@@ -734,6 +740,10 @@ fn run() -> Result<()> {
         Op::Restart { vm } => c.lifecycle("restart", &vm),
         Op::Pause { vm } => c.lifecycle("pause", &vm),
         Op::Resume { vm } => c.lifecycle("resume", &vm),
+        Op::Cpu { vm, weight } => {
+            api.mutate("cpu", c.find(&vm)?, json!({"weight":weight}))?;
+            Ok(())
+        }
         Op::Hash { vm } => {
             let result = api.mutate("hash", c.find(&vm)?, json!({}))?;
             println!("{}", result["hash"].as_str().context("Missing VM hash")?);

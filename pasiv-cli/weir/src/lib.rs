@@ -241,6 +241,8 @@ mod tests {
             json!({"op":"stop","vm":"p"}),
             json!({"op":"pause","vm":"p"}),
             json!({"op":"resume","vm":"p"}),
+            json!({"op":"cpu","vm":"p","weight":0}),
+            json!({"op":"cpu","vm":"p","weight":10000}),
             json!({"op":"restart","vm":"p"}),
             json!({"op":"kill","vm":"v"}),
             json!({"op":"delete","kind":"vm","id":"p"}),

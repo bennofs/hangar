@@ -420,6 +420,22 @@ fn lifecycle_commands_omit_generation() {
 }
 
 #[test]
+fn cpu_sends_numeric_weight_for_resolved_vm() {
+    for weight in [0, 10000] {
+        let output = run(&["cpu", "builder", &weight.to_string()], |listener| {
+            state(listener);
+            let socket = accept(listener);
+            assert_eq!(
+                request(&socket),
+                json!({"op":"cpu","version":1,"vm":"src","weight":weight})
+            );
+            reply(&socket, json!({"vm":"src","status":{"cpu_weight":weight}}));
+        });
+        assert!(output.status.success());
+    }
+}
+
+#[test]
 fn checkpoint_coordinates_running_and_paused_vms() {
     for case in ["success", "pause", "capture", "publish"] {
         let output = run(&["checkpoint", "tools", "firmware", "waiting"], |l| {
