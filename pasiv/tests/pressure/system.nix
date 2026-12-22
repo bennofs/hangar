@@ -21,43 +21,41 @@ let
           fsType = "btrfs";
           autoFormat = true;
         };
-        systemd.slices.guests.wantedBy = [ "multi-user.target" ];
+        systemd.slices.pasiv.wantedBy = [ "multi-user.target" ];
         networking.useDHCP = false;
         services.pasiv.enable = true;
 
-        systemd.slices.control.sliceConfig = {
-          MemoryLow = "256M";
-          CPUWeight = 1000;
-          IOWeight = 1000;
-        };
-        systemd.slices.guests.sliceConfig = {
+        # Exercise the production hierarchy with thresholds for this tiny host.
+        systemd.slices.pasiv.sliceConfig = {
           MemoryHigh = "480M";
           MemoryMax = "640M";
           MemorySwapMax = 0;
-          CPUQuota = "100%";
           TasksMax = 512;
         };
-        systemd.services.pasiv.preStart = ''
-          cd /run/systemd/system
-          mkdir -p pasiv-.service.d pasiv-supervisor-.service.d
-          printf '[Service]\nSlice=guests.slice\n' > pasiv-.service.d/pressure.conf
-          printf '[Service]\nSlice=control.slice\n' > pasiv-supervisor-.service.d/pressure.conf
-        '';
-        systemd.services.pasiv.serviceConfig.Slice = "control.slice";
-        systemd.services.weirwall.serviceConfig = {
-          Slice = "control.slice";
-          ExecStart = "${pkgs.glibc}/lib/ld-linux-x86-64.so.2 --library-path ${pkgs.stdenv.cc.cc.lib}/lib /weirwall serve /lab.json";
+        services.openssh = {
+          enable = true;
+          startWhenNeeded = false;
+          settings.AuthorizedKeysFile = "/run/lab-admin.pub";
         };
+        # The Wasm compiler re-execs /proc/self/exe with an empty environment.
+        systemd.services.weirwall.preStart = ''
+          ${pkgs.patchelf}/bin/patchelf --set-interpreter ${pkgs.stdenv.cc.bintools.dynamicLinker} \
+            --set-rpath ${pkgs.stdenv.cc.cc.lib}/lib:${pkgs.glibc}/lib /weirwall
+        '';
+        systemd.services.weirwall.serviceConfig.ExecStart = "/weirwall serve /lab.json";
         systemd.services.pressure = {
           wantedBy = [ "multi-user.target" ];
-          wants = [ "pasiv.service" "weirwall.service" ];
-          after = [ "pasiv.service" "weirwall.service" ];
+          path = [ pkgs.openssh ];
+          wants = [ "sshd.service" "pasiv.service" "weirwall.service" ];
+          after = [ "sshd.service" "pasiv.service" "weirwall.service" ];
           serviceConfig = {
             Type = "oneshot";
             StandardOutput = "journal+console";
             StandardError = "journal+console";
           };
           script = ''
+            ssh-keygen -q -t ed25519 -N "" -f /run/lab-admin
+            echo "127.0.0.1 $(cat /etc/ssh/ssh_host_ed25519_key.pub)" > /run/lab-hosts
             if ! ${python}/bin/python -u /probe.py; then
               journalctl -b -u 'pasiv*' -u weirwall --no-pager -n 40
             else

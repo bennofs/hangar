@@ -120,45 +120,46 @@ WEIRWALL="$PWD/../weirwall/target/debug/weirwall" tests/pressure/run.sh
 
 Set `PASIV_PACKAGE` to an existing Pasiv Nix store output to skip the
 default `./build`. The builds and image preparation run on the host. The
-load runs inside a Firecracker VM managed by Pasiv in a disposable NixOS
+load runs in Firecracker VMs managed by Pasiv in a disposable NixOS
 VM. QEMU runs as the invoking user with KVM access, no NIC, no host shares,
 two vCPUs, 1792 MiB RAM and fresh root and catalog disks. The outer
-systemd service caps QEMU at 2304 MiB, 150% CPU and four minutes.
+systemd service caps QEMU at 2304 MiB, 150% CPU and six minutes.
 Temporary disks are removed on exit. Never run probe.py on a real host.
 
-The [lab configuration](../tests/pressure/system.nix) groups transient
-VMMs under guests.slice. The broker, supervisor and Weirwall are in
-control.slice. The [probe](../tests/pressure/probe.py) checks placement,
-times a Pasiv VM lookup followed by an authenticated Weirwall session
-lookup, then repeats under CPU load and while filling guest tmpfs.
-Each pair must complete within one second. Creating and deleting an
-unrelated stopped VM must finish within five seconds under load. After
-observing reclaim at 480 MiB, the test lifts only the soft threshold to
-exercise the 640 MiB hard limit. If reclaim keeps the VM alive there,
-the lab lowers the cap to 192 MiB to force a recovery test. Look for CPU
-throttling, memory.high events, an intentional guest cgroup OOM kill,
-successful cleanup and PRESSURE-PASS. This checks one workload and
-a few API paths.
-It does not exercise Wasm policies, storage saturation or network floods.
+The [lab configuration](../tests/pressure/system.nix) exercises the actual
+Pasiv module with a small workload budget. The [probe](../tests/pressure/probe.py)
+checks that SSH shells run in recovery.slice, Pasiv and Weirwall run in
+control.slice, and supervisors and VMMs share pasiv.slice. The guest pool
+has no CPU quota. The outer QEMU quota protects the machine running this test.
+
+Each paired Pasiv lookup and authenticated Weirwall session lookup must
+finish in one second. Creating and deleting an unrelated stopped VM must
+finish in five seconds under load. The probe interrupts a boot, restarts
+the VM, checks that changing CPU weight preserves a manual pause, compares
+two busy VMs at weights 100 and 400, then stops the first VM's supervisor
+with SIGSTOP and checks CPU weight, freeze, thaw and emergency kill. It then
+boots the VM again and fills guest tmpfs. After observing reclaim at 480 MiB,
+the probe lifts the soft threshold to exercise the 640 MiB aggregate limit.
+If reclaim keeps the VM alive there, the lab lowers the cap to 192 MiB to
+force a workload OOM. Check for successful cleanup and PRESSURE-PASS.
+
+To include recursive delegation and snapshot eviction, build the proxy
+example from the same Weirwall checkout as the server and set
+`WEIR_PROXY` to its absolute `proxy.wasm` path. The lab forces a PSI notification
+inside weirwall.service, checks that the idle KVM sandbox disappears, and
+repeats a delegated lookup. Eight concurrent grandchild callers then compete
+with their ancestors. This scenario uses nested KVM and is sensitive to the
+build profile and host load.
 
 ### Applying the experiment
 
-Treat the numbers as test thresholds. Size the guest pool from physical
-capacity minus measured peak control usage, kernel and system services,
-and recovery headroom. Include VMM overhead. Pasiv currently derives
-capacity from MemTotal per VM. Admit starts, restores and resizes against
-a shared budget and reject excess work before allocating. Use MemoryHigh
-for reclaim and MemoryMax as a failure boundary. A pool OOM can kill a
-different guest. Add per-VM limits to contain individual failures.
-MemoryLow protects active memory from reclaim on a best-effort basis.
-
-Cap aggregate guest CPU below host capacity. CPUWeight only changes shares
-under contention. For tighter latency, exclude a physical core and its SMT
-siblings from guest CPUs. Keep supervisor lifecycle work available, but
-account for guest-driven disk workers and snapshot copies separately.
-Bound queue depth, concurrent requests, per-client connections and timeouts.
-Reserve workers for stop and recovery. The broker currently spawns a
-thread for each accepted connection.
+Treat the numbers as test thresholds. Size the aggregate workload ceiling
+from physical capacity minus measured peak control usage, kernel and system
+services, and recovery headroom. Include VMM overhead. An aggregate OOM
+can kill a different guest or supervisor. MemoryMin protects memory in use,
+and MemoryLow gives additional best-effort protection. CPUWeight redistributes
+spare capacity among active groups. Neither protection guarantees a latency
+bound during global reclaim.
 
 Limit disk bandwidth and IOPS on the backing device and reserve bytes and
 inodes for the catalog and logs. Use separate filesystems or quotas.

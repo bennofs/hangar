@@ -3,6 +3,7 @@ set -euo pipefail
 : "${WEIRWALL:?Set WEIRWALL to the Linux x86-64 weirwall executable}"
 WEIRWALL=$(realpath "$WEIRWALL")
 test -x "$WEIRWALL"
+if [[ -n ${WEIR_PROXY:-} ]]; then WEIR_PROXY=$(realpath "$WEIR_PROXY"); fi
 cd "$(dirname "$0")/../.."
 test "$(id -u)" != 0
 test -c /dev/kvm
@@ -24,12 +25,13 @@ root=$work/root
 mkdir -p "$root/nix/store"
 nix-store -qR "$host" | xargs cp -a -t "$root/nix/store"
 strip -o "$root/weirwall" "$WEIRWALL"
+if [[ -n ${WEIR_PROXY:-} ]]; then cp "$WEIR_PROXY" "$root/proxy.wasm"; fi
 cp tests/pressure/probe.py "$root/"
 (umask 077; openssl rand 32 > "$root/lab.key")
 cat > "$root/lab.json" <<JSON
 {
   "listen":"127.0.0.1:8080", "database":"/run/lab.sqlite", "key_file":"/lab.key",
-  "max_instances":4, "access_ttl_seconds":60,
+  "max_instances":4, "access_ttl_seconds":240,
   "weirs":{"backend":{"wasm":"builtin:unixsocket","configuration":"/run/pasiv.sock"}},
   "static_tokens":{"lab":{"token_sha256":"$(printf static_lab | openssl dgst -sha256 -binary | openssl base64 -A)","weirs":["backend"]}}
 }
@@ -42,7 +44,7 @@ awk '/MemAvailable/ {exit ($2 < 2800000)}' /proc/meminfo || {
     exit 1
 }
 sudo systemd-run --wait --collect --pipe --uid="$(id -u)" -p SupplementaryGroups=kvm \
-    -p MemoryMax=2304M -p MemorySwapMax=0 -p CPUQuota=150% -p RuntimeMaxSec=240 -p TasksMax=128 \
+    -p MemoryMax=2304M -p MemorySwapMax=0 -p CPUQuota=150% -p RuntimeMaxSec=360 -p TasksMax=128 \
     "$(command -v qemu-system-x86_64)" -enable-kvm -cpu host -smp 2 -m 1792 \
     -no-reboot -nodefaults -display none -serial stdio -nic none \
     -kernel "$host/kernel" -initrd "$host/initrd" \
