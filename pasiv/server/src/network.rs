@@ -516,7 +516,8 @@ pub fn lock() -> Result<File> {
 }
 
 pub fn reciprocal(v: &Vm, i: &str, link: &Link, other: &Vm) -> bool {
-    matches!(other.state.as_str(), "running" | "paused")
+    // Shutdown hooks can still need their peer until the guest powers off.
+    matches!(other.state.as_str(), "running" | "paused" | "stopping")
         && other.id == link.vm
         && other
             .machine
@@ -665,6 +666,8 @@ mod tests {
         );
         assert!(reciprocal(&a, "0.12", &link, &b));
         assert!(!reciprocal(&a, "0.13", &link, &b));
+        b.state = "stopping".into();
+        assert!(reciprocal(&a, "0.12", &link, &b));
         b.state = "stopped".into();
         assert!(!reciprocal(&a, "0.12", &link, &b));
         Ok(())
