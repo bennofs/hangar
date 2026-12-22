@@ -12,7 +12,10 @@ use std::{
     },
     time::Duration,
 };
-use tokio::{sync::Mutex, task::spawn_blocking};
+use tokio::{
+    sync::{Mutex, oneshot},
+    task::spawn_blocking,
+};
 use weirwall_weir::{Action, Event, MAX_ACTIONS, MAX_ENV, MAX_EVENT};
 
 pub const LIMIT: usize = 4 << 20;
@@ -152,23 +155,56 @@ pub struct Connection {
     state: Vec<u8>,
 }
 
+fn cpu_time(clock: libc::clockid_t) -> Result<Duration> {
+    let mut time = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    if unsafe { libc::clock_gettime(clock, &mut time) } != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(Duration::new(time.tv_sec as u64, time.tv_nsec as u32))
+}
+
 fn timed<T>(
     guest: &mut LoadedWasmSandbox,
+    caller: oneshot::Sender<()>,
     call: impl FnOnce(&mut LoadedWasmSandbox) -> hyperlight_wasm::Result<T>,
 ) -> Result<T> {
     let interrupt = guest.interrupt_handle()?;
-    let timer = tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_secs(2)).await;
-        interrupt.kill();
-    });
-    let result = call(guest);
-    timer.abort();
-    Ok(result?)
+    // CLOCK_THREAD_CPUTIME_ID in the watchdog would measure the watchdog itself.
+    let mut clock = 0;
+    let err = unsafe { libc::pthread_getcpuclockid(libc::pthread_self(), &mut clock) };
+    if err != 0 {
+        return Err(std::io::Error::from_raw_os_error(err).into());
+    }
+    let deadline = cpu_time(clock)? + Duration::from_secs(2);
+    // Keep the worker thread and sandbox exclusively ours until the watchdog
+    // has stopped, even on unwind or when Tokio drops the awaiting future.
+    std::thread::scope(|scope| {
+        let (done, stop) = std::sync::mpsc::channel::<()>();
+        std::thread::Builder::new().spawn_scoped(scope, move || {
+            while stop.recv_timeout(Duration::from_millis(20))
+                == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            {
+                if caller.is_closed() || !cpu_time(clock).is_ok_and(|t| t < deadline) {
+                    // Hyperlight can clear cancellation on entry. Retry if we
+                    // caught the call before the vCPU actually started.
+                    interrupt.kill();
+                }
+            }
+        })?;
+        let result = call(guest);
+        drop(done);
+        ensure!(cpu_time(clock)? < deadline, "weir CPU limit exceeded");
+        Ok(result?)
+    })
 }
 
 impl Runtime {
     pub async fn new(module: Module, size: usize) -> Result<Arc<Self>> {
         ensure!(size <= MAX_MEMORY);
+        let (caller, _guard) = oneshot::channel();
         let sandbox = spawn_blocking(move || {
             // Allow a full session plus framed CBOR and transport overhead in either direction.
             let pages = (MAX_MEMORY + (6 << 20)) / 4096;
@@ -183,7 +219,7 @@ impl Runtime {
                 .build()?
                 .load_runtime()?
                 .load_module_from_buffer(&module)?;
-            let ok: i32 = timed(&mut guest, |g| {
+            let ok: i32 = timed(&mut guest, caller, |g| {
                 g.call_guest_function("weirwall_init", (size as u32,))
             })?;
             ensure!(ok == 1, "invalid weir configuration");
@@ -335,6 +371,7 @@ impl Connection {
         let snapshot = env.shared.current.read().unwrap().clone();
         let env = env.encode(&snapshot)?;
         drop(snapshot);
+        let (caller, _guard) = oneshot::channel();
         let (state, actions) = spawn_blocking(move || {
             let _turn = turn;
             input.resize(size, 0);
@@ -345,7 +382,7 @@ impl Connection {
             } = sandbox.get()?;
             // Restore even after a trap or cancellation of the previous caller.
             guest.restore(baseline.clone())?;
-            let mut output: Vec<u8> = timed(guest, |g| {
+            let mut output: Vec<u8> = timed(guest, caller, |g| {
                 g.call_guest_function("weirwall", (input, env, event))
             })?;
             ensure!((size..=size + MAX_ACTIONS).contains(&output.len()));
@@ -359,4 +396,51 @@ impl Connection {
         self.state = state;
         Ok(actions)
     }
+}
+
+#[test]
+#[ignore = "requires KVM"]
+fn guest_cpu_budget() -> Result<()> {
+    // (func (export "weirwall_init") (param i32) (result i32)
+    //   (loop (br_if 0 (local.get 0))) i32.const 1)
+    let module = compile(
+        b"\0asm\x01\0\0\0\x01\x06\x01\x60\x01\x7f\x01\x7f\
+          \x03\x02\x01\0\x05\x03\x01\0\x01\
+          \x07\x1a\x02\x06memory\x02\0\x0dweirwall_init\0\0\
+          \x0a\x0d\x01\x0b\0\x03\x40\x20\0\x0d\0\x0b\x41\x01\x0b",
+    )?;
+    let mut guest = SandboxBuilder::new()
+        .with_guest_scratch_size(384 << 20)
+        .build()?
+        .load_runtime()?
+        .load_module_from_buffer(&module)?;
+    let baseline = guest.snapshot()?;
+    let (caller, _guard) = oneshot::channel();
+    let result: i32 = timed(&mut guest, caller, |g| {
+        std::thread::sleep(Duration::from_millis(2100));
+        g.call_guest_function("weirwall_init", (0u32,))
+    })?;
+    assert_eq!(result, 1);
+    let (caller, _guard) = oneshot::channel();
+    let error = timed::<i32>(&mut guest, caller, |g| {
+        g.call_guest_function("weirwall_init", (1u32,))
+    })
+    .unwrap_err();
+    assert!(error.to_string().contains("CPU limit"), "{error}");
+    guest.restore(baseline.clone())?;
+    let (caller, guard) = oneshot::channel();
+    drop(guard);
+    let error = timed::<i32>(&mut guest, caller, |g| {
+        g.call_guest_function("weirwall_init", (1u32,))
+    })
+    .unwrap_err();
+    assert!(!error.to_string().contains("CPU limit"), "{error}");
+    guest.restore(baseline)?;
+    let (caller, _guard) = oneshot::channel();
+    assert_eq!(
+        timed::<i32>(&mut guest, caller, |g| g
+            .call_guest_function("weirwall_init", (0u32,)))?,
+        1
+    );
+    Ok(())
 }

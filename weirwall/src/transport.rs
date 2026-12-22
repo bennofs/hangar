@@ -2,7 +2,7 @@ use crate::policy::{Instance, LIMIT};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, de::IgnoredAny};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     future::Future,
     path::Path,
     pin::Pin,
@@ -21,6 +21,8 @@ use tokio::{
 };
 use weirwall_weir::{Action, Event, RequestId, UpstreamResponse as Response};
 
+pub(crate) const IDLE: Duration = Duration::from_secs(30);
+
 fn check(bytes: &[u8]) -> Result<()> {
     ensure!(bytes.len() <= LIMIT);
     serde_cbor::from_slice::<IgnoredAny>(bytes)?;
@@ -33,6 +35,14 @@ struct Items(Vec<u8>);
 
 impl Items {
     async fn next(&mut self, stream: &mut (impl AsyncRead + Unpin)) -> Result<Option<Vec<u8>>> {
+        self.read_item(stream, false).await
+    }
+
+    async fn read_item(
+        &mut self,
+        stream: &mut (impl AsyncRead + Unpin),
+        first: bool,
+    ) -> Result<Option<Vec<u8>>> {
         loop {
             let mut de = serde_cbor::Deserializer::from_slice(&self.0);
             match IgnoredAny::deserialize(&mut de) {
@@ -46,7 +56,12 @@ impl Items {
                 Err(e) => return Err(e.into()),
             }
             let mut chunk = [0; 16384];
-            let n = stream.read(&mut chunk).await?;
+            let read = stream.read(&mut chunk);
+            let n = if first {
+                timeout(IDLE, read).await??
+            } else {
+                read.await?
+            };
             if n == 0 {
                 ensure!(self.0.is_empty(), "truncated CBOR item");
                 return Ok(None);
@@ -64,8 +79,35 @@ fn denial(code: u16, message: String) -> Result<Response> {
     Ok(Response::Denied { code, message })
 }
 
-pub(crate) type Replies = mpsc::Sender<(RequestId, Response)>;
+pub(crate) type Replies = mpsc::Sender<Reply>;
 pub(crate) type Requests = mpsc::Receiver<Vec<u8>>;
+
+type Reply = (RequestId, Response);
+
+// A child may need to finish writing replies before it can read another
+// request. Drain those replies in order while waiting for capacity. Bound
+// the backlog so a cyclic producer cannot deadlock or grow memory forever.
+async fn forward(
+    requests: &mpsc::Sender<Vec<u8>>,
+    data: Vec<u8>,
+    replies: &mut mpsc::Receiver<Reply>,
+    pending: &mut VecDeque<Reply>,
+) -> Result<()> {
+    loop {
+        tokio::select! {
+            biased;
+            permit = requests.reserve() => {
+                // A closed child already has a terminal event in flight.
+                if let Ok(permit) = permit { permit.send(data); }
+                return Ok(());
+            }
+            Some(reply) = replies.recv() => {
+                ensure!(pending.len() < 2, "upstream reply backlog exceeded");
+                pending.push_back(reply);
+            }
+        }
+    }
+}
 
 async fn unix_socket(
     app: &crate::App,
@@ -236,6 +278,7 @@ impl Operation {
             let (tx, mut rx) = mpsc::channel(2);
             let mut children = JoinSet::new();
             let mut streams = HashMap::<RequestId, (String, _)>::new();
+            let mut pending = VecDeque::new();
             let mut open = true;
             let mut updated = None;
             let mut forked = None;
@@ -244,6 +287,11 @@ impl Operation {
                     Event::Forked(result)
                 } else if let Some(result) = updated.take() {
                     Event::Updated(result)
+                } else if let Some((id, result)) = pending.pop_front() {
+                    if !matches!(result, Response::Data(_)) {
+                        streams.remove(&id);
+                    }
+                    Event::Response { id, result }
                 } else {
                     tokio::select! {
                         request = requests.recv(), if open => match request {
@@ -337,10 +385,7 @@ impl Operation {
                                     e.insert((upstream, sender))
                                 }
                             };
-                            // Apply backpressure to pipelined input. Bound the wait
-                            // in case the peer is also blocked sending replies.
-                            // A closed channel already has a terminal event in flight.
-                            let _ = timeout(Duration::from_secs(30), stream.1.send(data)).await?;
+                            forward(&stream.1, data, &mut rx, &mut pending).await?;
                         }
                     }
                 }
@@ -381,7 +426,7 @@ pub async fn tunnel(
     let (tx, requests) = mpsc::channel(2);
     let (replies, mut rx) = mpsc::channel::<(RequestId, Response)>(2);
     let mut items = Items::default();
-    let Some(first) = timeout(Duration::from_secs(30), items.next(&mut reader)).await?? else {
+    let Some(first) = items.read_item(&mut reader, true).await? else {
         return Ok(());
     };
     tx.send(first).await?;
@@ -452,6 +497,39 @@ mod tests {
         assert!(denial(599, "error".into()).is_ok());
         assert!(denial(600, "private".into()).is_err());
         assert!(denial(403, "é".repeat(2049)).is_err());
+    }
+
+    #[tokio::test]
+    async fn backpressure_drains_replies_and_bounds_cycles() -> Result<()> {
+        let (tx, mut requests) = mpsc::channel(1);
+        let (replies, mut rx) = mpsc::channel(1);
+        let mut pending = VecDeque::new();
+        tx.send(vec![1]).await?;
+        let child = async {
+            replies.send((1, Response::Data(vec![3]))).await?;
+            replies.send((1, Response::End)).await?;
+            assert_eq!(requests.recv().await, Some(vec![1]));
+            anyhow::Ok(())
+        };
+        timeout(Duration::from_secs(1), async {
+            tokio::try_join!(child, forward(&tx, vec![2], &mut rx, &mut pending))
+        })
+        .await??;
+        assert_eq!(pending.pop_front(), Some((1, Response::Data(vec![3]))));
+        assert_eq!(rx.recv().await, Some((1, Response::End)));
+        // A producer that never reads cannot leave the tree stuck.
+        let producer = async {
+            for _ in 0..3 {
+                replies.send((2, Response::Data(vec![4]))).await.unwrap();
+            }
+        };
+        let (_, result) = timeout(Duration::from_secs(1), async {
+            tokio::join!(producer, forward(&tx, vec![5], &mut rx, &mut pending))
+        })
+        .await?;
+        assert!(result.is_err());
+        assert_eq!(requests.recv().await, Some(vec![2]));
+        Ok(())
     }
 
     #[tokio::test]

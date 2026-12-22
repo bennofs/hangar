@@ -10,7 +10,6 @@ use std::{
     os::fd::FromRawFd,
     process::{Command, Stdio},
     sync::Arc,
-    time::{Duration, Instant},
 };
 use wasmparser::{Parser, Payload};
 
@@ -33,24 +32,12 @@ pub fn compile(wasm: &[u8]) -> Result<Module> {
     #[cfg(test)]
     cmd.args(["--exact", "compiler::worker_entry"])
         .env("WEIRWALL_WORKER", "compile");
-    let mut child = cmd
+    // The worker enforces RLIMIT_CPU before processing untrusted input.
+    let status = cmd
         .stdin(file.try_clone()?)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn()?;
-    let deadline = Instant::now() + Duration::from_secs(15);
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
-            result => {
-                let _ = child.kill();
-                let _ = child.wait();
-                result?;
-                bail!("weir compilation timed out");
-            }
-        }
-    };
+        .status()?;
     file.seek(SeekFrom::Start(wasm.len() as u64))?;
     if status.code() == Some(REJECTED) {
         let mut error = String::new();

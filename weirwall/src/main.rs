@@ -635,6 +635,27 @@ async fn revoke(State(app): State<App>, headers: HeaderMap) -> Http<Status> {
     app.database(move |store| store.revoke(hash)).await
 }
 
+async fn call_body(mut body: axum::body::Body) -> Http<Vec<u8>> {
+    use http_body_util::BodyExt;
+    let mut bytes = Vec::new();
+    let mut deadline = tokio::time::Instant::now() + transport::IDLE;
+    while let Some(frame) = tokio::time::timeout_at(deadline, body.frame())
+        .await
+        .map_err(|_| Status::REQUEST_TIMEOUT)?
+    {
+        if let Ok(data) = frame.map_err(|_| Status::PAYLOAD_TOO_LARGE)?.into_data()
+            && !data.is_empty()
+        {
+            if data.len() > LIMIT - bytes.len() {
+                return Err(Status::PAYLOAD_TOO_LARGE);
+            }
+            bytes.extend_from_slice(&data);
+            deadline = tokio::time::Instant::now() + transport::IDLE;
+        }
+    }
+    Ok(bytes)
+}
+
 async fn call(State(app): State<App>, headers: HeaderMap, request: Request) -> Http<Response> {
     use weirwall_weir::UpstreamResponse;
     let token = bearer(&headers)?;
@@ -645,19 +666,13 @@ async fn call(State(app): State<App>, headers: HeaderMap, request: Request) -> H
         .branch
         .admit()
         .map_err(|_| Status::TOO_MANY_REQUESTS)?;
-    let body = tokio::time::timeout(
-        Duration::from_secs(30),
-        axum::body::to_bytes(request.into_body(), LIMIT),
-    )
-    .await
-    .map_err(|_| Status::REQUEST_TIMEOUT)?
-    .map_err(|_| Status::PAYLOAD_TOO_LARGE)?;
     let response = tokio::select! {
         biased;
         _ = access.lifetime.ended() => return Err(Status::UNAUTHORIZED),
-        result = tokio::time::timeout(Duration::from_secs(30),
-            transport::single(app.clone(), access.instance, weir_id, body.to_vec())) =>
-            result.map_err(|_| Status::GATEWAY_TIMEOUT)?.map_err(|_| Status::FORBIDDEN)?,
+        result = async {
+            let body = call_body(request.into_body()).await?;
+            transport::single(app.clone(), access.instance, weir_id, body).await.map_err(|_| Status::FORBIDDEN)
+        } => result?,
     };
     match response {
         UpstreamResponse::Data(bytes) => {

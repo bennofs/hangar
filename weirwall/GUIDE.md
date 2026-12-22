@@ -138,9 +138,9 @@ Weirwall accepts and stores Wasm. Each compilation starts a fresh copy of
 Weirwall via `/proc/self/exe`. Before reading the Wasm, the worker closes all
 descriptors except its private memory file and installs a seccomp allowlist.
 It cannot open files, create sockets, launch processes or map executable
-memory. The worker has a 1 GiB address-space limit, 10 CPU seconds and a
-15-second wall-clock deadline. Input is limited to 4 MiB and compiled output
-to 16 MiB. Only Hyperlight loads the compiled code.
+memory. The worker has a 1 GiB address-space limit and 10 CPU seconds.
+Input is limited to 4 MiB and compiled output to 16 MiB.
+Only Hyperlight loads the compiled code.
 
 The service needs Linux with `memfd_create`, `close_range` and seccomp
 filter support. Compilation fails if the sandbox cannot be installed.
@@ -740,7 +740,10 @@ Wasm and individual CBOR items are limited to 4 MiB each, compiled modules
 to 16 MiB and connection memory to 64 MiB. The encoded environment can occupy
 up to 1 MiB. The event has room for a 4 MiB payload plus 128 bytes of
 framing. The encoded action batch can occupy up to 5 MiB.
-Each invocation has two seconds and can return up to 128 actions. Each
-connection can open 128 upstream connections across the delegation tree.
-The first stream item and single calls have a 30-second timeout. Streams
-end when the weir token expires or is revoked.
+Initialization and each invocation get two CPU seconds apiece.
+An invocation can return up to 128 actions. Each connection can open 128
+upstream connections across the delegation tree. The first stream item and
+the `/call` request body have a 30-second idle timeout. Calls and streams
+end when the weir token expires or is revoked. While waiting to send an
+upstream request, a weir can buffer two extra replies. A third reply during
+that wait ends the operation to prevent deadlock.
