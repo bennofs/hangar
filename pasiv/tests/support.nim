@@ -35,8 +35,12 @@ proc prepare*(id: string, command = "") =
   """ & command & "\numount /mnt")
   api("stop", %*{"vm": id})
 
-proc destroy*(id: string) =
+proc killAndWait*(id: string) =
   api("kill", %*{"vm": id})
+  eventually state(id) == "stopped"
+
+proc destroy*(id: string) =
+  killAndWait(id)
   deleteVm(id)
 
 proc hostMiB*(): BiggestInt = api("get", %*{"kind": "namespace", "id": ""})["global"]["memory_mib"].getBiggestInt

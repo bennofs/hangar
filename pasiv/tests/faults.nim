@@ -87,7 +87,7 @@ proc exerciseRecovered(resources: JsonNode) =
       api("start", %*{"vm": id, "initrd": true})
     doAssert state(id) == "running"
     exec(id, "true")
-    api("kill", %*{"vm": id})
+    killAndWait(id)
     doAssert state(id) == "stopped"
     doAssert status(id)["running"] == %false
   invariants()
@@ -167,7 +167,7 @@ proc checkpointConcurrency() =
   defer: stream.close()
   doAssert stream.receive().check() == %*{"type":"captured"}
   doAssert state(id) == "paused"
-  for op in ["checkpoint","discard","kill","restart","stop","copy"]:
+  for op in ["checkpoint","discard","restart","stop","copy"]:
     expectError(op, %*{"vm":id})
   expectError("update", %*{"kind":"vm","id":id,"generation":1,"spec":{"checkpoint":"none"}})
   api("resume", %*{"vm":id})
@@ -196,7 +196,7 @@ proc atomicReplace() =
   api("start", %*{"vm": source, "initrd": true})
   # Publish slot B on the source. Replacement must use the target's slot A.
   for i in 1..2: api("checkpoint", %*{"vm": source})
-  api("kill", %*{"vm": source})
+  killAndWait(source)
   doAssert status(source)["checkpoint_slot"] == %"b"
   writeFile(store / source / "tpm-state", "tpm")
   let after = vmHash(source)
@@ -286,7 +286,7 @@ proc scenario(op: string, point = "", mode = discover): seq[string] =
       fields = shrinkRequest(source)
     of "restore":
       api("checkpoint", %*{"vm": source})
-      api("kill", %*{"vm": source})
+      killAndWait(source)
     of "start": fields["initrd"] = %true
     of "replace":
       incoming = createVm()
@@ -301,7 +301,10 @@ proc scenario(op: string, point = "", mode = discover): seq[string] =
     writeFile(trace, "")
     defer: removeFile(trace)
     let reply = api(action, fields)
+    if op == "kill": eventually state(source) == "stopped"
     for name in lines(trace):
+      # The GETs waiting for asynchronous cleanup belong to the test.
+      if op == "kill" and name == "lock.catalog.observe": continue
       if name notin result: result.add name
     doAssert result.len > 0, "empty trace for " & op
     echo "discovered ", op, " ", result
@@ -321,7 +324,11 @@ proc scenario(op: string, point = "", mode = discover): seq[string] =
       let reply = raw(action, fields)
       # Deletion propagates cleanup errors. Replacements
       # acknowledge the commit and defer failed cleanup to startup.
-      doAssert reply.hasKey("error") == (crashed or deleted or not committed), $reply
+      if op == "kill":
+        discard check(reply)
+        eventually not fileExists(store / "fault")
+      else:
+        doAssert reply.hasKey("error") == (crashed or deleted or not committed), $reply
     except IOError, OSError:
       if not crashed: raise
   if deleted or mode == cold:
@@ -334,6 +341,7 @@ proc scenario(op: string, point = "", mode = discover): seq[string] =
   elif committed:
     doAssert execCmd("systemctl restart " & quoteShell(unit)) == 0
     eventually listening(socket)
+  if op == "kill": eventually state(source) == "stopped"
   let after = invariants()
   if op == "metadata":
     doAssert api("get", %*{"kind": "namespace", "id": ""})["metadata"].len == 0
@@ -344,7 +352,7 @@ proc scenario(op: string, point = "", mode = discover): seq[string] =
       let q = after[i]
       for key in ["vm", "generation", "spec"]:
         doAssert p[key] == q[key], key
-      if op == "kill" and (point != "lock.catalog.save" or not crashed):
+      if op == "kill":
         doAssert state(source) == "stopped"
       else:
         doAssert p["status"] == q["status"], $q
@@ -369,7 +377,7 @@ proc scenario(op: string, point = "", mode = discover): seq[string] =
       # An ordinary start must also leave the saved checkpoint usable.
       api("restore", %*{"vm": source})
       exec(source, "true")
-      api("kill", %*{"vm": source})
+      killAndWait(source)
       invariants()
   else:
     for resource in after:
@@ -386,7 +394,7 @@ proc background(point: string, crash: bool) =
   inject (if crash: "crash:" else: "") & point:
     case point
     of "lock.vm.startup":
-      # connect_supervisor waits through a failed startup.
+      # Follow systemd through a failed startup.
       discard api("hash", %*{"vm": id})
     of "lock.serial.write":
       try: exec(id, "echo test >/dev/ttyS0")
@@ -585,7 +593,7 @@ proc guestCheckpoints(backend: string) =
           exerciseRecovered(invariants())
           api("start", %*{"vm": id, "initrd": true})
           round = 0
-  api("kill", %*{"vm": id})
+  killAndWait(id)
   api("restore", %*{"vm": id})
   eventually resultByte() == "0x42"
   round = 2
@@ -645,7 +653,7 @@ block:
     failure("checkpoint", point)
     doAssert state(source) == "running"
     exec(source, "true")
-  api("kill", %*{"vm": source})
+  killAndWait(source)
   failure("restore", "unit.started")
   doAssert state(source) == "stopped"
   api("restore", %*{"vm": source})

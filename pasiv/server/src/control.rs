@@ -64,14 +64,19 @@ pub fn kill(c: &mut Connection, ns: &str, id: &str) -> Result<Value> {
     c.busy_timeout(Duration::from_millis(100))?;
     let v = load(c, ns, id)?;
     if matches!(v.state.as_str(), "starting" | "restoring") {
-        // This VMM already exists but its inode isn't in the catalog until
-        // the guest handshake finishes. Pin it before checking publication
-        // under the writer lock. Recovery rolls back the interrupted boot.
-        let leaf = File::open(slice(&v).join(v.unit())).context("VMM not launched yet")?;
+        // A boot can be waiting on a template lock or helper before there
+        // is a VMM. Serialize cancellation with publication either way.
         let t = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let current = load(&t, ns, id)?;
         ensure!(current.state == v.state, "VM boot changed");
-        fs::write(at(&leaf, "cgroup.kill"), "1")?;
+        match fs::write(
+            slice(&current).join(current.unit()).join("cgroup.kill"),
+            "1",
+        ) {
+            Ok(()) => (),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e.into()),
+        }
         restart_supervisor(&v.id)?;
         return Ok(current.resource());
     }
@@ -79,34 +84,89 @@ pub fn kill(c: &mut Connection, ns: &str, id: &str) -> Result<Value> {
         v.live.running && matches!(v.state.as_str(), "running" | "paused" | "stopping"),
         "not running"
     );
-    fs::write(at(&workload(&v)?, "cgroup.kill"), "1")?;
-
-    // A healthy supervisor observes its pidfd and finishes cleanup, including
-    // outstanding graceful-stop replies. Bound the wait even under pressure.
-    let start = Instant::now();
-    loop {
-        thread::sleep(Duration::from_millis(25));
-        let current = load(c, ns, id)?;
-        if current.live.cgroup != v.live.cgroup || current.state == "stopped" {
-            return Ok(current.resource());
+    let leaf = match workload(&v) {
+        Ok(leaf) => Some(leaf),
+        // A previous kill may have lost its recovery worker on broker
+        // restart. A repeat request can still rescue a stuck supervisor.
+        Err(e)
+            if e.downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            None
         }
-        if start.elapsed() >= Duration::from_secs(1) {
-            break;
+        Err(e) => return Err(e),
+    };
+    if let Some(dir) = &leaf {
+        fs::write(at(dir, "cgroup.kill"), "1")?;
+    }
+    schedule_recovery(&v, leaf)?;
+    Ok(v.resource())
+}
+
+struct Recovery {
+    id: String,
+    cgroup: u64,
+    due: Instant,
+    // Pin the leaf until the identity check so its inode cannot be reused.
+    _leaf: Option<File>,
+}
+
+static PENDING: Mutex<VecDeque<Recovery>> = Mutex::new(VecDeque::new());
+
+fn schedule_recovery(v: &Vm, leaf: Option<File>) -> Result<()> {
+    let mut pending = PENDING.lock().unwrap();
+    if pending
+        .iter()
+        .any(|r| r.id == v.id && r.cgroup == v.live.cgroup)
+    {
+        return Ok(());
+    }
+    // One worker per nonempty queue. Repeated kills cannot create more
+    // threads or postpone the first check for this boot.
+    if pending.is_empty() {
+        thread::Builder::new().spawn(recovery_worker)?;
+    }
+    pending.push_back(Recovery {
+        id: v.id.clone(),
+        cgroup: v.live.cgroup,
+        due: Instant::now() + Duration::from_secs(1),
+        _leaf: leaf,
+    });
+    Ok(())
+}
+
+fn recovery_worker() {
+    loop {
+        let (id, cgroup, due) = {
+            let pending = PENDING.lock().unwrap();
+            let Some(r) = pending.front() else { return };
+            (r.id.clone(), r.cgroup, r.due)
+        };
+        thread::sleep(due.saturating_duration_since(Instant::now()));
+        if let Err(e) = recover_killed(&id, cgroup) {
+            eprintln!("recovering killed VM {id}: {e:#}");
+        }
+        let mut pending = PENDING.lock().unwrap();
+        pending.pop_front();
+        if pending.is_empty() {
+            return;
         }
     }
+}
+
+fn recover_killed(id: &str, cgroup: u64) -> Result<()> {
+    let mut c = db()?;
 
     // Restart a wedged supervisor through Restart=on-failure. Serialize the
     // final identity check with lifecycle publication so a newer boot cannot
     // be interrupted. Recovery cleans up the now absent VMM.
     let t = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let current = load(&t, ns, id)?;
-    if current.live.cgroup == v.live.cgroup
+    if let Some(current) = global_vm(&t, id)?
+        && current.live.cgroup == cgroup
         && current.live.running
         && matches!(current.state.as_str(), "running" | "paused" | "stopping")
     {
-        if let Err(e) = restart_supervisor(&v.id) {
-            eprintln!("restarting supervisor {id}: {e}");
-        }
+        restart_supervisor(id)?;
     }
-    Ok(current.resource())
+    Ok(())
 }

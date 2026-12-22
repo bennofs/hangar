@@ -293,6 +293,34 @@ echo invalid >/mnt/.pasiv.json
     doAssert status(id)["exit"][0] == %17
     deleteVm(id)
 
+example "Cancel a boot stuck waiting for image readiness":
+  let id = createVm(%*{"mode":"linux"})
+  prepare(id, """
+cat >/mnt/.pasiv-init <<'INIT'
+#!/bin/sh
+export PATH=/bin
+/run/pasiv-agent </dev/null &
+while ! test -e /run/pasiv-start; do sleep 0.01; done
+# Signal the test through the reserved boot area before the ext4 superblock.
+printf waiting | dd of=/dev/vda conv=fsync
+while :; do sleep 1; done
+INIT
+chmod +x /mnt/.pasiv-init
+""")
+  let pending = request("start", %*{"vm":id})
+  proc waiting(): bool =
+    let disk = open(store / id / "disk")
+    defer: disk.close()
+    var marker = newString(7)
+    disk.readBuffer(addr marker[0], marker.len) == marker.len and marker == "waiting"
+  eventually waiting()
+  doAssert state(id) == "starting"
+  killAndWait(id)
+  doAssert pending.receive().hasKey("error")
+  pending.close()
+  api("start", %*{"vm":id, "initrd":true})
+  destroy(id)
+
 example "Prepare a disk and boot its default command":
   let id = createVm()
   # prepare installs BusyBox and runs this script against the mounted disk.
@@ -531,7 +559,7 @@ example "Reconcile exact reciprocal links across namespaces":
   doAssert peerIndex() == before
   exec(a, ping)
   inNamespace other:
-    api("kill", %*{"vm":b})
+    killAndWait(b)
   exec(a, "! " & ping)
   inNamespace other:
     api("start", %*{"vm":b,"initrd":true})
@@ -782,7 +810,7 @@ if existsEnv("PASIV_SNAPSHOTS"):
       api("restore", %*{"vm": dst})
       exec(dst, "test $(cat /tmp/marker) = second && test $(head -c3 /dev/vda) = old")
       exec(dst, "printf xxx | dd of=/dev/vda conv=fsync; rm /tmp/marker")
-      api("kill", %*{"vm": dst})
+      killAndWait(dst)
     api("discard", %*{"vm": dst})
     expectError("restore", %*{"vm": dst})
     deleteVm(dst)
@@ -795,7 +823,7 @@ if existsEnv("PASIV_SNAPSHOTS"):
       api("pause", %*{"vm":id})
       api("checkpoint", %*{"vm":id})
       doAssert state(id) == "paused"
-      api("kill", %*{"vm":id})
+      killAndWait(id)
       api("restore", %*{"vm":id})
       exec(id, "test -e /tmp/saved")
       change(id, %*{"checkpoint":"disk"})
@@ -812,7 +840,7 @@ if existsEnv("PASIV_SNAPSHOTS"):
     api("start", %*{"vm": src, "initrd": true})
     exec(src, "echo original > /tmp/marker")
     api("checkpoint", %*{"vm": src})
-    api("kill", %*{"vm": src})
+    killAndWait(src)
     let dst = api("copy", %*{"vm": src})["vm"].str
     let ram = store / src / "checkpoint-a/state/ram"
     let shared = store / dst / "checkpoint-a/state/ram"
@@ -848,7 +876,7 @@ if existsEnv("PASIV_SNAPSHOTS"):
         "dd if=/dev/urandom of=/tmp/fresh bs=1M count=32 && " &
         "sha256sum /tmp/marker /tmp/fresh >/tmp/hash")
       api("checkpoint", %*{"vm":dst})
-      api("kill", %*{"vm":dst})
+      killAndWait(dst)
       api("restore", %*{"vm":dst})
       exec(dst, "sha256sum -c /tmp/hash")
       destroy(src)
@@ -1114,7 +1142,7 @@ example "Pause, resume, explicitly restart and power off":
     try: result = state(id) == "running" and bootId() != second
     except IOError: discard
   eventually restarted()
-  api("kill", %*{"vm":id})
+  killAndWait(id)
   doAssert state(id) == "stopped"
   deleteVm(id)
 

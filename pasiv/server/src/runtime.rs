@@ -132,8 +132,6 @@ fn socket(v: &Vm, name: &str) -> Result<UnixStream> {
         .open(v.dir().join("jail/io").join(name))?;
     ensure!(f.metadata()?.file_type().is_socket(), "invalid socket");
     let s = UnixStream::connect(format!("/proc/self/fd/{}", f.as_raw_fd()))?;
-    s.set_read_timeout(Some(Duration::from_secs(10)))?;
-    s.set_write_timeout(Some(Duration::from_secs(10)))?;
     Ok(s)
 }
 pub fn api(v: &Vm, method: &str, path: &str, data: Value) -> Result<Value> {
@@ -150,10 +148,27 @@ pub fn api(v: &Vm, method: &str, path: &str, data: Value) -> Result<Value> {
 }
 
 fn vmm_request(v: &Vm, method: &str, path: &str, data: Value) -> Result<Value> {
-    let mut s = socket(v, "api").context("connecting to VMM API")?;
-    if path.contains("snapshot") || path.ends_with("restore") {
-        s.set_read_timeout(Some(Duration::from_secs(900)))?;
-    }
+    // bind(2) publishes the path before listen(2). Only retry a refused
+    // connection during launch, never a request that may have been sent.
+    let mut s = loop {
+        match socket(v, "api") {
+            Ok(s) => break s,
+            Err(e)
+                if matches!(v.state.as_str(), "starting" | "restoring")
+                    && e.downcast_ref::<std::io::Error>()
+                        .is_some_and(|e| e.kind() == std::io::ErrorKind::ConnectionRefused)
+                    && !v
+                        .live
+                        .watch
+                        .as_ref()
+                        .context("missing VMM watch")?
+                        .wait_exit(Duration::from_millis(10))? =>
+            {
+                ()
+            }
+            Err(e) => return Err(e).context("connecting to VMM API"),
+        }
+    };
     let body = if data.is_null() {
         String::new()
     } else {
@@ -248,13 +263,9 @@ pub fn stream(v: &Vm, msg: &Guest) -> Result<UnixStream> {
 }
 pub fn guest(v: &Vm, msg: Guest) -> Result<String> {
     let stream = stream(v, &msg)?;
-    if matches!(msg, Guest::Uplink(_)) {
-        // DHCP can block during uplink setup.
-        stream.set_read_timeout(Some(Duration::from_secs(90)))?;
-    } else if matches!(msg, Guest::Ready) {
-        // Give the agent time to report its own readiness timeout.
-        stream.set_read_timeout(Some(IMAGE_READY_TIMEOUT + Duration::from_secs(5)))?;
-    }
+    guest_reply(v, stream)
+}
+fn guest_reply(v: &Vm, stream: UnixStream) -> Result<String> {
     let mut r = BufReader::new(stream);
     let mut out = vec![];
     loop {
@@ -270,6 +281,37 @@ pub fn guest(v: &Vm, msg: Guest) -> Result<String> {
         }
     }
 }
+// Retry only the transport handshake. Once the guest has accepted a
+// request, propagate its response (including explicit setup failures).
+fn wait_guest(v: &Vm, port: u32) -> Result<BufReader<UnixStream>> {
+    let watch = v.live.watch.as_ref().context("missing VMM watch")?;
+    loop {
+        match connect_guest(v, port) {
+            Ok(s) => return Ok(s),
+            Err(e) if watch.wait_exit(Duration::from_millis(25))? => {
+                return Err(e).context("VMM exited before the guest agent was ready");
+            }
+            Err(_) => (),
+        }
+    }
+}
+
+fn process_fd(pid: u32) -> Result<File> {
+    use rustix::process::{Pid, PidfdFlags, pidfd_open};
+    let pid = Pid::from_raw(pid.try_into()?).context("missing service PID")?;
+    Ok(File::from(pidfd_open(pid, PidfdFlags::empty())?))
+}
+
+fn exited(pidfd: &File, interval: Duration) -> Result<bool> {
+    let mut fd = [poll::readable(pidfd)];
+    let n = poll::poll(&mut fd, Some(interval))?;
+    ensure!(
+        !fd[0].revents().contains(rustix::event::PollFlags::NVAL),
+        "invalid process watch"
+    );
+    Ok(n > 0)
+}
+
 pub struct Watch {
     pub pidfd: File,
     reboot: Option<std::os::unix::net::UnixListener>,
@@ -277,13 +319,7 @@ pub struct Watch {
 }
 impl Watch {
     pub fn wait_exit(&self, timeout: Duration) -> Result<bool> {
-        let mut fd = [poll::readable(&self.pidfd)];
-        let n = poll::poll(&mut fd, Some(timeout))?;
-        ensure!(
-            !fd[0].revents().contains(rustix::event::PollFlags::NVAL),
-            "invalid VMM watch"
-        );
-        Ok(n > 0)
+        exited(&self.pidfd, timeout)
     }
     pub fn oom_reported(&self) -> bool {
         let Some(s) = &self.oom else { return false };
@@ -321,9 +357,7 @@ fn coalesce_oom_reports() -> Result<()> {
 }
 
 pub(super) fn watch(v: &mut Vm, pid: u32) -> Result<()> {
-    use rustix::process::{Pid, PidfdFlags, pidfd_open};
-    let pid = Pid::from_raw(pid.try_into()?).context("invalid VMM PID")?;
-    let pidfd = File::from(pidfd_open(pid, PidfdFlags::empty())?);
+    let pidfd = process_fd(pid)?;
     let listen = |name: &str, port: u16| -> Result<_> {
         if v.mode().firmware() {
             return Ok(None);
@@ -416,9 +450,7 @@ fn release_units(v: &Vm) -> Result<()> {
 }
 
 pub(super) fn release_transient_units(units: &[String]) -> Result<()> {
-    let deadline = Instant::now() + Duration::from_secs(2);
     loop {
-        let timed_out = Instant::now() >= deadline;
         let states = run(Command::new("systemctl")
             .args(["show", "-p", "Id,LoadState,ActiveState,Transient"])
             .args(units))
@@ -440,10 +472,6 @@ pub(super) fn release_transient_units(units: &[String]) -> Result<()> {
             let state = *fields
                 .get("ActiveState")
                 .context("missing systemd unit state")?;
-            ensure!(
-                !timed_out,
-                "systemd still holds {unit} ({state}). See journalctl -b -u {unit}"
-            );
             pending = true;
             if state == "inactive" {
                 // A dependent unit can hold this name until it stops.
@@ -621,23 +649,29 @@ fn launch(v: &mut Vm, state: Option<&Path>, building: bool) -> Result<PathBuf> {
     }
     network::prepare(v).context("preparing VM network namespace")?;
     start_unit(&mut cmd, "starting VMM")?;
-    for _ in 0..150 {
-        if jail.join("io/api").exists() {
-            break;
-        }
-        thread::sleep(Duration::from_millis(10))
-    }
     let main_pid = pid(v)?;
-    ensure!(
-        main_pid != 0 && jail.join("io/api").exists(),
-        "VMM {} (PID {main_pid}) did not provide its API socket within 1.5s. See journalctl -b -u {}",
-        v.machine.backend.exe(),
-        v.unit()
-    );
+    watch(v, main_pid)
+        .with_context(|| format!("watching VMM. See journalctl -b -u {}", v.unit()))?;
+    let watch = v.live.watch.as_ref().context("missing VMM watch")?;
+    let api_path = jail.join("io/api");
+    loop {
+        match api_path.symlink_metadata() {
+            Ok(meta) => {
+                ensure!(meta.file_type().is_socket(), "invalid VMM API socket");
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e.into()),
+        }
+        ensure!(
+            !watch.wait_exit(Duration::from_millis(10))?,
+            "VMM exited before API startup. See journalctl -b -u {}",
+            v.unit()
+        );
+    }
     fault_point!("vm.vmm.ready");
     control::launched(v)?;
     v.live.uid = fs::metadata(format!("/proc/{main_pid}"))?.uid();
-    watch(v, main_pid)?;
     let process = verify(v)?;
     std::os::unix::fs::chown(jail.join("save"), Some(v.live.uid), Some(v.live.uid))?;
     if v.mode() == BootMode::Windows {
@@ -716,37 +750,21 @@ pub fn boot(v: &mut Vm, start: &Start) -> Result<()> {
         template::resume(v)?;
     }
     if !v.mode().firmware() {
-        // A single vsock attempt can consume the whole 10s socket timeout
-        // while a busy host is still booting the guest. Allow another try.
-        let deadline = Instant::now() + Duration::from_secs(30);
-        loop {
-            match guest(
-                v,
-                Guest::Identity(
-                    format!("p-{}", &v.id[..12]),
-                    (0..v.machine.interfaces).map(|i| v.mac(i)).collect(),
-                ),
-            ) {
-                Ok(_) => break,
-                Err(e) => {
-                    let watch = v.live.watch.as_ref().context("missing VMM watch")?;
-                    let reason = if watch.wait_exit(Duration::from_millis(25))? {
-                        "VMM exited before the guest agent was ready"
-                    } else if Instant::now() >= deadline {
-                        "guest agent did not complete identity setup within 30s"
-                    } else {
-                        continue;
-                    };
-                    return Err(e).context(reason).with_context(|| {
-                        format!(
-                            "guest boot with {} MiB RAM (see journalctl -b -u {})",
-                            v.live.memory,
-                            v.unit()
-                        )
-                    });
-                }
-            }
-        }
+        let identity = Guest::Identity(
+            format!("p-{}", &v.id[..12]),
+            (0..v.machine.interfaces).map(|i| v.mac(i)).collect(),
+        );
+        let stream = wait_guest(v, 1024)
+            .with_context(|| {
+                format!(
+                    "guest boot with {} MiB RAM (see journalctl -b -u {})",
+                    v.live.memory,
+                    v.unit()
+                )
+            })?
+            .into_inner();
+        send(&stream, &identity)?;
+        guest_reply(v, stream)?;
     }
     if matches!(start, Start::Cold) && !v.mode().firmware() {
         devices::attach_all(v)?;
@@ -754,7 +772,8 @@ pub fn boot(v: &mut Vm, start: &Start) -> Result<()> {
     fault_point!("guest.sent");
     // Firecracker accepts resize requests only after driver activation.
     v.live.oom = false;
-    memory::boot(v, start)?;
+    v.live.balloon_pending = false;
+    memory::apply(v)?;
     if v.machine.balloon_mib != 0 || matches!(start, Start::Restore(_)) {
         memory::set_balloon(v)?;
     }

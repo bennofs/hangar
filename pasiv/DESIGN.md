@@ -90,12 +90,10 @@ added after boot. Cloud Hypervisor uses fixed RAM, so change it only while
 stopped without a full checkpoint.
 
 Firecracker applies the target at boot, restore, supervisor recovery and live
-update. Fresh Linux, container and exec workloads with no balloon target can
-start using boot RAM while the guest adds memory. A running VM may therefore
-have less RAM than requested. Other boots, full restores, recovery and live
-resizes wait for memory. Before shrinking, the guest tries to offline movable
-memory blocks. The supervisor waits up to 30 seconds, returning after two
-seconds without progress. Pinned pages can prevent complete unplug.
+update. The supervisor reports the current size while Firecracker adds or
+removes memory asynchronously. Before shrinking, the guest tries to offline
+movable memory blocks. Pinned pages can prevent complete unplug. Balloon
+inflation waits for memory growth to reach the requested size.
 Watch `status.memory_mib` for actual plugged RAM before subtracting balloon
 usage. It is null while stopped. Keep the balloon target below desired RAM.
 
@@ -139,7 +137,7 @@ The image init should suppress its default workload when `PASIV_EXEC=1`.
 Start `/run/pasiv-agent` without arguments and with null stdin. It listens
 on vsock 1024 for infrastructure requests. After identity and network setup,
 the agent creates `/run/pasiv-start`. Publish `ok` or an error message in
-`/run/pasiv-ready` within 90 seconds. A full restore resumes PID 1 and
+`/run/pasiv-ready` when initialization finishes. A full restore resumes PID 1 and
 checks the existing readiness marker after refreshing identity and networking.
 Publish a decimal exit code in `/run/pasiv-exit` to end the VM. For graceful
 shutdown the agent runs an executable `/run/pasiv-poweroff` if present or
@@ -170,7 +168,7 @@ A VM has two interfaces by default. Change the count while stopped without a che
 - `hash` covers the stopped VM's spec, excluding the local freeze flag, and its storage and published checkpoint. Replacement retains the target ID, metadata, freeze flag and any still-applicable lease. Both VMs must be stopped.
 - Use sparse [named volumes](#volumes) for the disk and PMEM. Image import is orchestrated by the CLI inside the tools initrd VM. Provide `export` (sparse CBOR block stream), `hash` (content digest) and `replace` (atomic replacement guarded by `if_hash` CAS). Require a reflink-capable filesystem for copy-on-write clones.
 - Each host uplink has a DHCPv4 server and advertises a dedicated IPv6 /64 for SLAAC. The network status reports the assigned IPv4 address, IPv4 gateway, expected EUI-64 address and IPv6 gateway. Guests using privacy addresses may choose a different address in that prefix. Peer links have no host lease.
-- The guest agent runs BusyBox udhcpc on eth0 for a host uplink or a direct peer and lets Linux process router advertisements. It refreshes networking on restore and when the endpoint changes. Wire links before launching container commands, and start upstream services first when boot depends on them. For a host uplink, wait up to eight seconds for DHCP and a usable SLAAC address. For a peer link, wait up to five seconds for DHCP and continue discovery in the background. Firmware guests manage their own networking.
+- The guest agent runs BusyBox udhcpc on eth0 for a host uplink or a direct peer and lets Linux process router advertisements. It refreshes networking on restore and when the endpoint changes. Wire links before launching container commands, and start upstream services first when boot depends on them. For a host uplink, wait for DHCP and a usable SLAAC address. For a peer link, wait up to five seconds for DHCP and continue discovery in the background. Firmware guests manage their own networking.
 - Use CBOR sequences on Pasiv streams. With `watch` enabled on `get` or `get_by_name`, send initial state first, then deliver changes without a gap. Status changes preserve the VM generation.
 - Record main workload exit codes and timestamps.
 - Persistent VM modes are `linux`, `container`, `systemd`, `uefi` and `windows`. Temporary `start` flags (`initrd`, `exec`) override only the VM for one boot: `initrd` boots the fixed tools initrd to prepare the root filesystem, and `exec` boots the installed filesystem with the default command suppressed. Container mode boots the guest initrd and launches the default command configured in `/.pasiv.json`.
@@ -363,15 +361,22 @@ storage helper available and preserves the explicit pause state. Set a
 positive weight before requesting guest or lifecycle operations. A paused
 VM still needs `resume`. A VM started with zero completes boot setup
 before freezing, so guest code can run during startup. Freezing during an
-in-flight guest request can cause a timeout.
+in-flight guest request suspends progress until thaw or kill.
 
-Once the VMM exists, `kill` can interrupt a pending start or restore
-and restart the supervisor for rollback. After boot, the broker targets
-the published cgroup directly for `kill` and `cpu`. It pins the cgroup and checks its inode before acting. A kill
-waits up to one second for normal cleanup, then forces a stuck supervisor
-to restart. Watch for `stopped` before reusing storage if the returned
-resource still shows the previous state. Broker startup reconnects in
-the background. CPU policy is reapplied on launch and recovery.
+Startup, VMM and guest requests, snapshots, restores and device ejection
+wait for readiness, completion or process exit without a wall-clock limit.
+A hung guest can keep a request pending indefinitely. Use `kill` from a
+second connection to cancel the boot or terminate the VM. Closing a client
+connection alone does not roll back an operation.
+
+During start or restore, `kill` interrupts the supervisor for rollback even
+before a VMM exists. After boot, the broker pins the published cgroup and
+checks its inode for `kill` and `cpu`. The kill reply acknowledges the signal
+and can still show the previous state. Watch for `stopped` before restarting
+or reusing storage. Cleanup runs asynchronously. If the same boot is still
+live in the catalog after one second, the broker requests a supervisor
+restart for recovery. Broker startup reconnects in the background. CPU policy
+is reapplied on launch and recovery.
 
 Up to 128 ordinary requests can hold broker connections. Another 16
 slots allow new handshakes, single-VM lookups, CPU changes and kills.

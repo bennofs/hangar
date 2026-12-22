@@ -298,6 +298,8 @@ struct Runtime {
     balloon_poll: Option<Instant>,
     #[serde(skip)]
     balloon_applied: Option<Instant>,
+    #[serde(skip)]
+    balloon_pending: bool,
     #[serde(default)]
     oom: bool,
     // A replacement publishes a new storage directory without changing the VM ID.

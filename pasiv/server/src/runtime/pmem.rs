@@ -9,7 +9,6 @@ pub(super) fn unit(v: &Vm) -> String {
 
 fn command(v: &Vm, cmd: u8) -> Result<[u8; 2]> {
     let mut socket = UnixStream::connect(v.dir().join("pmem.sock"))?;
-    socket.set_read_timeout(Some(Duration::from_secs(5)))?;
     socket.write_all(&[cmd])?;
     let mut state = [0; 2];
     socket.read_exact(&mut state)?;
@@ -54,17 +53,15 @@ pub(super) fn start(v: &Vm, state: Option<&Path>) -> Result<()> {
         .arg("pmem")
         .arg(initial);
     start_unit(&mut cmd, "starting pmem")?;
-    for _ in 0..150 {
-        if pending(v).is_ok() {
-            fault_point!("pmem.ready");
-            return Ok(());
+    let pidfd = process_fd(unit_pid(&unit(v))?)?;
+    while let Err(e) = pending(v) {
+        if exited(&pidfd, Duration::from_millis(10))? {
+            return Err(e)
+                .with_context(|| format!("pmem service exited. See journalctl -b -u {}", unit(v)));
         }
-        thread::sleep(Duration::from_millis(10));
     }
-    bail!(
-        "pmem service did not start. See journalctl -b -u {}",
-        unit(v)
-    )
+    fault_point!("pmem.ready");
+    Ok(())
 }
 
 pub(super) fn cleanup(v: &Vm) -> Result<()> {
@@ -94,7 +91,6 @@ pub fn disk(v: &Vm, path: &Path, ro: bool) -> Result<()> {
     use std::{io::IoSlice, mem::MaybeUninit, os::fd::AsFd};
     let file = File::options().read(true).write(!ro).open(path)?;
     let mut socket = UnixStream::connect(v.dir().join("pmem.sock"))?;
-    socket.set_read_timeout(Some(Duration::from_secs(10)))?;
     let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
     let mut control = SendAncillaryBuffer::new(&mut space);
     let fds = [file.as_fd()];

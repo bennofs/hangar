@@ -102,13 +102,16 @@ pub(super) fn start(v: &Vm) -> Result<()> {
     // this boot's dynamic UID before the VMM can connect.
     let uid = verify(v)?;
     std::os::unix::fs::fchown(&file, Some(uid), Some(uid))?;
-    for _ in 0..150 {
+    let pidfd = process_fd(unit_pid(&unit(v))?)?;
+    loop {
         if fs::symlink_metadata(io.join("control")).is_ok_and(|m| m.file_type().is_socket()) {
             // Once bound, the helper needs no writable directory.
             fs::set_permissions(&io, fs::Permissions::from_mode(0o755))?;
             return Ok(());
         }
-        thread::sleep(Duration::from_millis(10));
+        ensure!(
+            !exited(&pidfd, Duration::from_millis(10))?,
+            "software TPM exited before creating its control socket"
+        );
     }
-    bail!("software TPM did not create its control socket")
 }

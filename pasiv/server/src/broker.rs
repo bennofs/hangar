@@ -84,7 +84,9 @@ fn reconnect(machine: &Vm, interrupted: &BTreeSet<String>) -> Result<()> {
         if let Err(e) = control::reconcile(&mut db()?, machine) {
             eprintln!("reconciling CPU for {}: {e:#}", machine.id);
         }
-        connect_supervisor(machine)?;
+        // Recovery can itself wait on a frozen guest. Launch this supervisor
+        // without serializing all other VMs behind its readiness handshake.
+        supervisor_socket(machine, false)?;
     }
     Ok(())
 }
@@ -155,8 +157,6 @@ fn dispatch(client: &UnixStream) -> Result<()> {
 fn relay(mut input: BufReader<UnixStream>, mut guest: BufReader<UnixStream>) -> Result<()> {
     use std::{io::copy, net::Shutdown};
     input.get_ref().set_read_timeout(None)?;
-    guest.get_ref().set_read_timeout(None)?;
-    guest.get_ref().set_write_timeout(None)?;
     let mut upstream = guest.get_ref().try_clone()?;
     let mut downstream = input.get_ref().try_clone()?;
     thread::scope(|scope| {
@@ -371,8 +371,6 @@ fn guest_session(
     mut input: BufReader<UnixStream>,
     guest: UnixStream,
 ) -> Result<Value> {
-    guest.set_read_timeout(None)?;
-    guest.set_write_timeout(None)?;
     client.set_read_timeout(None)?;
     let writer = guest.try_clone()?;
     thread::Builder::new().spawn(move || {
@@ -418,7 +416,7 @@ fn submit(machine: &Vm, command: VmCommand) -> Result<Value> {
 }
 
 fn open_command(machine: &Vm, command: VmCommand) -> Result<UnixStream> {
-    let supervisor = connect_supervisor(machine)?;
+    let supervisor = supervisor_socket(machine, true)?.context("missing supervisor socket")?;
     send(
         &supervisor,
         &VmRequest {
@@ -446,7 +444,7 @@ fn try_connect(path: &Path) -> Result<Option<UnixStream>> {
     Ok(Some(socket.into()))
 }
 
-fn connect_supervisor(machine: &Vm) -> Result<UnixStream> {
+fn supervisor_socket(machine: &Vm, wait: bool) -> Result<Option<UnixStream>> {
     let id = machine.id.as_str();
     ensure!(
         id.len() == 24 && id.bytes().all(|c| c.is_ascii_hexdigit()),
@@ -454,7 +452,7 @@ fn connect_supervisor(machine: &Vm) -> Result<UnixStream> {
     );
     let path = root().join(format!("{id}.sock"));
     if let Some(s) = try_connect(&path)? {
-        return Ok(s);
+        return Ok(Some(s));
     }
     let mut command = exec_unit(&format!("pasiv-supervisor-{id}"));
     #[cfg(feature = "fault-injection")]
@@ -472,28 +470,27 @@ fn connect_supervisor(machine: &Vm) -> Result<UnixStream> {
         .arg(env::var("PASIV_BIN")?)
         .args(["supervise", id])
         .args(startup_pool()?.args());
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let launch = run(&mut command);
+    if !wait && launch.is_ok() {
+        return Ok(None);
+    }
+    // A competing launch can win the unit name, and Restart=on-failure
+    // can replace its PID before bind. Follow the service through both.
+    let unit = format!("pasiv-supervisor-{id}.service");
     loop {
         if let Some(s) = try_connect(&path)? {
-            return Ok(s);
+            return Ok(Some(s));
         }
-        match run(&mut command) {
-            Ok(_) => {
-                for _ in 0..200 {
-                    if let Some(s) = try_connect(&path)? {
-                        return Ok(s);
-                    }
-                    thread::sleep(Duration::from_millis(25));
-                }
-                bail!("supervisor unavailable");
-            }
-            Err(e) => {
-                if Instant::now() >= deadline {
-                    return Err(e);
-                }
-                thread::sleep(Duration::from_millis(50));
-            }
+        let state =
+            run(Command::new("systemctl").args(["show", "--value", "-p", "ActiveState", &unit]))?;
+        if !matches!(state.as_str(), "active" | "activating" | "reloading") {
+            launch?;
+            bail!("supervisor exited before accepting commands. See journalctl -b -u {unit}");
         }
+        if !wait {
+            return Ok(None);
+        }
+        thread::sleep(Duration::from_millis(50));
     }
 }
 

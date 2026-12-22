@@ -30,8 +30,6 @@ pub struct BootIdentity {
     pub init: Option<ImageInit>,
 }
 
-pub const IMAGE_READY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
-
 #[derive(Serialize, Deserialize)]
 pub struct ImageInit {
     pub args: Vec<String>,

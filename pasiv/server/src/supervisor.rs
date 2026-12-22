@@ -62,8 +62,15 @@ pub fn serve(id: &str) -> Result<()> {
             Some(since) if exports.is_empty() => IDLE_TIMEOUT.saturating_sub(since.elapsed()),
             _ => Duration::from_millis(300),
         };
-        let mut fd = [poll::readable(&listener)];
-        let handled_command = poll::poll(&mut fd, Some(timeout))? != 0;
+        let mut fd = vec![poll::readable(&listener)];
+        if pending.is_none()
+            && let Some(watch) = &vm.live.watch
+        {
+            fd.push(poll::readable(&watch.pidfd));
+        }
+        poll::poll(&mut fd, Some(timeout))?;
+        let handled_command = !fd[0].revents().is_empty();
+        drop(fd);
         if handled_command {
             let (s, _) = listener.accept()?;
             handle_connection(s, &mut vm, &mut stopping, &mut pending, &mut exports)?;
@@ -996,6 +1003,11 @@ impl Vm {
     fn recover(&mut self) -> Result<()> {
         match self.state.as_str() {
             "running" | "paused" => {
+                // After emergency kill the pmem helper may itself be wedged.
+                // Tear it down before trying to negotiate another round.
+                if runtime::pid(self)? == 0 {
+                    return self.shutdown();
+                }
                 serial(self)?;
                 if pmem::pending(self)? {
                     pmem::complete(self, false)?;

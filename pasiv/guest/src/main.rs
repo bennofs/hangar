@@ -66,11 +66,8 @@ fn init() -> Result<(bool, bool)> {
     if identity.init.is_none() {
         send(&mut socket, &None::<String>)?;
     }
-    for _ in 0..200 {
-        if fs::metadata("/dev/vda").is_ok() {
-            break;
-        }
-        thread::sleep(Duration::from_millis(10))
+    while !std::path::Path::new("/dev/vda").try_exists()? {
+        thread::sleep(Duration::from_millis(10));
     }
     mount("devpts", "/dev/pts", "devpts", MountFlags::empty())?;
     let initrd = cmdline
@@ -325,14 +322,20 @@ fn start_dhcp(client: &mut Option<std::process::Child>, host: bool) -> Result<()
     drop(children);
     // A peer may still be starting or offer only IPv6. Keep retrying in
     // the background instead of blocking startup on an absent DHCP server.
-    let deadline = Instant::now() + Duration::from_secs(if host { 8 } else { 5 });
-    while Instant::now() < deadline {
+    let start = Instant::now();
+    while host || start.elapsed() < Duration::from_secs(5) {
+        if let Some(status) = client.as_mut().unwrap().try_wait()? {
+            DIRECT_CHILDREN
+                .lock()
+                .unwrap()
+                .remove(&(client.take().unwrap().id() as i32));
+            anyhow::bail!("DHCP client exited: {status}");
+        }
         if std::path::Path::new("/run/pasiv-bound").exists() && (!host || slaac_ready()?) {
             return Ok(());
         }
         thread::sleep(Duration::from_millis(25));
     }
-    ensure!(!host, "host DHCP or IPv6 autoconfiguration timed out");
     Ok(())
 }
 

@@ -143,7 +143,6 @@ fn rebuild(v: &Vm, kvm: Option<&str>, dir: &Path, lock: &File, hash: &str) -> Re
 fn generate(v: &mut Vm, kvm: Option<&str>, dir: &Path) -> Result<()> {
     launch(v, None, true)?;
     configure(v, kvm)?;
-    let deadline = Instant::now() + Duration::from_secs(180);
     let watch = v.live.watch.as_ref().context("missing template VMM")?;
     // No active vsock connections in the snapshot. The early listener
     // announces itself on the serial console before it blocks in accept().
@@ -160,11 +159,11 @@ fn generate(v: &mut Vm, kvm: Option<&str>, dir: &Path) -> Result<()> {
             break;
         }
         ensure!(
-            Instant::now() < deadline && !watch.wait_exit(Duration::from_millis(25))?,
+            !watch.wait_exit(Duration::from_millis(25))?,
             "guest did not reach pre-disk checkpoint"
         );
     }
-    // Capture only boot RAM. After restore, memory::boot grows each clone
+    // Capture only boot RAM. After restore, memory::apply grows each clone
     // to its own target without needing to unplug pinned guest pages.
     pause(v, true)?;
     save_memory(v)?;
@@ -174,19 +173,7 @@ fn generate(v: &mut Vm, kvm: Option<&str>, dir: &Path) -> Result<()> {
 }
 
 pub(super) fn resume(v: &Vm) -> Result<()> {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let watch = v.live.watch.as_ref().context("missing VMM")?;
-    let mut stream = loop {
-        match connect_guest(v, BOOT_PORT) {
-            Ok(s) => break s,
-            Err(e)
-                if Instant::now() >= deadline || watch.wait_exit(Duration::from_millis(25))? =>
-            {
-                return Err(e).context("connecting to restored boot listener");
-            }
-            Err(_) => continue,
-        }
-    };
+    let mut stream = wait_guest(v, BOOT_PORT).context("connecting to restored boot listener")?;
     send(
         stream.get_mut(),
         &BootIdentity {

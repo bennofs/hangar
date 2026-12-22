@@ -133,14 +133,16 @@ fn detach(v: &Vm, id: &str, a: &Attachment) -> Result<()> {
     // Cloud Hypervisor only requests ACPI ejection. Keep the pin until the
     // guest has acknowledged removal and the VMM has unmapped the device.
     let maps = verify(v)?.join("maps");
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let watch = v.live.watch.as_ref().context("missing VMM watch")?;
     let path = a.path(id);
     while fs::read_to_string(&maps)?
         .lines()
         .any(|line| line.ends_with(&path))
     {
-        ensure!(Instant::now() < deadline, "pmem was not ejected");
-        thread::sleep(Duration::from_millis(20));
+        ensure!(
+            !watch.wait_exit(Duration::from_millis(20))?,
+            "VMM exited during pmem ejection"
+        );
     }
     fs::remove_file(pin)?;
     Ok(())

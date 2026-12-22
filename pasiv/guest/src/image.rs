@@ -11,20 +11,21 @@ fn marker(path: &Path) -> Result<Option<String>> {
 }
 
 pub fn ready(run: &Path) -> Result<()> {
-    let deadline = Instant::now() + IMAGE_READY_TIMEOUT;
     fs::write(run.join("pasiv-start"), b"")?;
     let ready = run.join("pasiv-ready");
     loop {
+        // Read exit first so a workload that exits immediately after
+        // publishing readiness still gets its successful start reply.
+        let exit = status(run);
         if let Some(result) = marker(&ready)?
             && !result.is_empty()
         {
             ensure!(result == "ok", "{result}");
             return Ok(());
         }
-        ensure!(
-            Instant::now() < deadline,
-            "timed out waiting for /run/pasiv-ready"
-        );
+        if let Some(code) = exit? {
+            anyhow::bail!("image exited before reporting readiness (status {code})");
+        }
         thread::sleep(Duration::from_millis(10));
     }
 }
@@ -61,6 +62,8 @@ fn readiness_and_exit_are_independent() -> Result<()> {
     assert_eq!(status(&run)?, Some(17));
     fs::write(run.join("pasiv-ready"), "cannot launch")?;
     assert_eq!(ready(&run).unwrap_err().to_string(), "cannot launch");
+    fs::remove_file(run.join("pasiv-ready"))?;
+    assert!(ready(&run).unwrap_err().to_string().contains("status 17"));
     fs::remove_dir_all(run)?;
     Ok(())
 }

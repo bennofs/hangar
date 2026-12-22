@@ -1,6 +1,5 @@
 use super::*;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
 
 fn offline(root: &Path, budget_mib: u64) -> Result<Vec<PathBuf>> {
     let size = fs::read_to_string(root.join("block_size_bytes"))?;
@@ -20,9 +19,8 @@ fn offline(root: &Path, budget_mib: u64) -> Result<Vec<PathBuf>> {
         .collect();
     ids.sort_unstable_by(|a, b| b.cmp(a));
     let mut states = Vec::new();
-    let deadline = Instant::now() + Duration::from_secs(5);
     for id in ids {
-        if states.len() as u64 >= limit || Instant::now() >= deadline {
+        if states.len() as u64 >= limit {
             break;
         }
         let dir = root.join(format!("memory{id}"));

@@ -61,29 +61,11 @@ fn request(v: &Vm) -> Result<()> {
     Ok(())
 }
 
-pub fn boot(v: &mut Vm, start: &Start) -> Result<()> {
-    // A fresh Linux workload starts with boot RAM. Firecracker handles growth
-    // asynchronously and the supervisor polls until the target is reached.
-    // Restores may need to unplug memory, and inflation must follow growth.
-    if matches!(start, Start::Cold)
-        && matches!(
-            v.mode(),
-            BootMode::Linux | BootMode::Container | BootMode::Exec
-        )
-        && v.machine.backend == Backend::Firecracker
-        && v.machine.balloon_mib == 0
-    {
-        request(v)?;
-        v.live.plugged_mib = Some(actual_mib(v)?);
-        v.live.memory_poll = None;
-        return Ok(());
-    }
-    apply(v)
-}
-
+// Firecracker accepts the target asynchronously. Never wait for convergence:
+// pinned pages can prevent complete unplug, and growth needs guest CPU time.
 pub fn apply(v: &mut Vm) -> Result<()> {
     let target = target_mib(v);
-    let mut actual = actual_mib(v)?;
+    let actual = actual_mib(v)?;
     let mut session = None;
     if actual > target {
         let mut reader = BufReader::new(stream(v, &Guest::OfflineMemory(actual - target))?);
@@ -95,19 +77,7 @@ pub fn apply(v: &mut Vm) -> Result<()> {
     }
     // Always replace an outstanding request, even if actual already matches.
     request(v)?;
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let mut progress = Instant::now();
-    while actual != target
-        && Instant::now() < deadline
-        && progress.elapsed() < Duration::from_secs(2)
-    {
-        thread::sleep(Duration::from_millis(100));
-        let next = actual_mib(v)?;
-        if next.abs_diff(target) < actual.abs_diff(target) {
-            progress = Instant::now();
-        }
-        actual = next;
-    }
+    let observed = actual_mib(v)?;
     // Pinned pages may prevent complete unplug. Disconnect also releases
     // prepared blocks if the resize or supervisor fails.
     if let Some(mut session) = session {
@@ -117,8 +87,8 @@ pub fn apply(v: &mut Vm) -> Result<()> {
             "guest memory cleanup failed"
         );
     }
-    v.live.plugged_mib = Some(actual);
-    v.live.memory_poll = Some(Instant::now());
+    v.live.plugged_mib = Some(observed);
+    v.live.memory_poll = None;
     Ok(())
 }
 
@@ -127,7 +97,11 @@ pub fn apply(v: &mut Vm) -> Result<()> {
 pub fn update(v: &mut Vm, from: &Machine) -> Result<()> {
     let balloon = v.machine.balloon_mib;
     if balloon < from.balloon_mib {
-        set_balloon(v)?;
+        if v.live.balloon_pending {
+            set_balloon(v)?;
+        } else {
+            send_balloon(v)?;
+        }
     }
     if v.machine.memory_mib != from.memory_mib
         || (balloon > from.balloon_mib && v.live.plugged_mib != Some(target_mib(v)))
@@ -170,6 +144,22 @@ pub fn validate_balloon(mib: u32, memory: u64) -> Result<()> {
 pub fn set_balloon(v: &mut Vm) -> Result<()> {
     let mib = v.machine.balloon_mib;
     validate_balloon(mib, target_mib(v))?;
+    if mib != 0
+        && v.live
+            .plugged_mib
+            .is_some_and(|actual| actual < target_mib(v))
+    {
+        // Do not inflate against boot RAM. The supervisor retries once
+        // hotplug has caught up, even if statistics are unavailable.
+        v.live.balloon_pending = true;
+        return Ok(());
+    }
+    send_balloon(v)
+}
+
+fn send_balloon(v: &mut Vm) -> Result<()> {
+    let mib = v.machine.balloon_mib;
+    v.live.balloon_pending = false;
     v.live.balloon_applied = Some(Instant::now());
     match v.machine.backend {
         Backend::Firecracker => api(v, "PATCH", "/balloon", json!({"amount_mib":mib}))?,
@@ -205,6 +195,13 @@ pub fn read_balloon(v: &mut Vm) {
 }
 
 pub fn poll_balloon(v: &mut Vm) -> bool {
+    if v.live.balloon_pending
+        && v.live
+            .plugged_mib
+            .is_some_and(|actual| actual >= target_mib(v))
+    {
+        v.live.balloon_pending = set_balloon(v).is_err();
+    }
     let previous = v.live.balloon_mib;
     if (v.machine.balloon_mib == 0 && previous == Some(0) && v.live.balloon_poll.is_some())
         || v.live
@@ -233,7 +230,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cold_boot_publishes_partial_memory_until_hotplug_finishes() -> Result<()> {
+    fn resize_publishes_partial_memory_until_hotplug_finishes() -> Result<()> {
         let mut v = Vm::new("test", Machine::default())?;
         let dir = env::temp_dir().join(&v.id);
         v.live.storage = Some(dir.to_string_lossy().into_owned());
@@ -242,10 +239,17 @@ mod tests {
         fs::create_dir_all(dir.join("jail/io"))?;
         let listener = UnixListener::bind(dir.join("jail/io/api"))?;
         let server = thread::spawn(move || {
-            for (method, body) in [
-                ("PATCH", ""),
-                ("GET", r#"{"plugged_size_mib":128}"#),
-                ("GET", r#"{"plugged_size_mib":1792}"#),
+            for (operation, payload, body) in [
+                ("GET /hotplug/memory", "", r#"{"plugged_size_mib":0}"#),
+                (
+                    "PATCH /hotplug/memory",
+                    r#"{"requested_size_mib":1792}"#,
+                    "",
+                ),
+                ("GET /hotplug/memory", "", r#"{"plugged_size_mib":128}"#),
+                ("GET /hotplug/memory", "", r#"{"plugged_size_mib":1792}"#),
+                ("PATCH /balloon", r#"{"amount_mib":512}"#, ""),
+                ("GET /balloon/statistics", "", r#"{"actual_mib":512}"#),
             ] {
                 let (mut socket, _) = listener.accept().unwrap();
                 let mut reader = BufReader::new(&socket);
@@ -253,13 +257,10 @@ mod tests {
                 while !request.ends_with("\r\n\r\n") {
                     assert!(reader.read_line(&mut request).unwrap() > 0);
                 }
-                assert!(request.starts_with(&format!("{method} /hotplug/memory ")));
-                if method == "PATCH" {
-                    let expected = br#"{"requested_size_mib":1792}"#;
-                    let mut data = vec![0; expected.len()];
-                    reader.read_exact(&mut data).unwrap();
-                    assert_eq!(data, expected);
-                }
+                assert!(request.starts_with(&format!("{operation} ")));
+                let mut data = vec![0; payload.len()];
+                reader.read_exact(&mut data).unwrap();
+                assert_eq!(data, payload.as_bytes());
                 write!(
                     socket,
                     "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
@@ -268,10 +269,16 @@ mod tests {
                 .unwrap();
             }
         });
-        boot(&mut v, &Start::Cold)?;
+        apply(&mut v)?;
         assert_eq!(v.live.plugged_mib, Some(384));
+        v.machine.balloon_mib = 512;
+        set_balloon(&mut v)?;
+        assert!(v.live.balloon_pending);
         assert!(poll(&mut v));
         assert_eq!(v.live.plugged_mib, Some(2048));
+        assert!(poll_balloon(&mut v));
+        assert_eq!(v.live.balloon_mib, Some(512));
+        assert!(!v.live.balloon_pending);
         server.join().unwrap();
         fs::remove_dir_all(dir)?;
         Ok(())
@@ -296,7 +303,7 @@ mod tests {
                 supervisor::capacity(&mut v)?;
                 let host = supervisor::host_capacity()?.1;
                 // No VMM socket exists here. Tools must never request hotplug.
-                boot(&mut v, &Start::Cold)?;
+                apply(&mut v)?;
                 assert_eq!(v.live.plugged_mib, Some(host));
                 assert_eq!(target_mib(&v), host);
             }

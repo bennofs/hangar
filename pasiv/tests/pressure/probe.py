@@ -227,6 +227,7 @@ def emergency():
             assert elapsed < 1
         start = time.monotonic()
         api("kill", vm=vm)
+        assert time.monotonic() - start < 1
         for _ in range(100):
             if not vmm.exists() or "populated 0" in (vmm / "cgroup.events").read_text():
                 break
@@ -236,12 +237,13 @@ def emergency():
         elapsed = time.monotonic() - start
         print(f"Emergency kill in {elapsed*1000:.1f} ms")
         assert elapsed < 2
+        # Require recovery even while the old supervisor cannot run.
+        wait_stopped()
     finally:
         try:
             os.kill(pid, signal.SIGCONT)
         except ProcessLookupError:
             pass
-    wait_stopped()
 
 
 if "pasiv-pressure" not in Path("/proc/cmdline").read_text().split():
