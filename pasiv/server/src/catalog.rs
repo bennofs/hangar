@@ -38,6 +38,10 @@ fn schema(c: &Connection) -> Result<()> {
         generation INTEGER NOT NULL, spec BLOB NOT NULL, status BLOB NOT NULL,
         UNIQUE(namespace,id)
     );
+    CREATE TABLE IF NOT EXISTS cpu(
+        vm TEXT PRIMARY KEY REFERENCES vms(id) ON DELETE CASCADE,
+        weight INTEGER NOT NULL CHECK(weight BETWEEN 0 AND 10000)
+    );
     CREATE TABLE IF NOT EXISTS metadata(
         id TEXT PRIMARY KEY NOT NULL, namespace TEXT NOT NULL REFERENCES namespaces(name),
         extension TEXT NOT NULL, name TEXT, owner_vm TEXT,
@@ -65,7 +69,7 @@ fn vms(c: &Connection, ns: Option<&str>, id: Option<&str>) -> Result<Vec<Vm>> {
         _ => ("", &[]),
     };
     let mut stmt = c.prepare(&format!(
-        "SELECT id,namespace,generation,spec,status FROM vms {filter} ORDER BY id"
+        "SELECT id,namespace,generation,spec,status,coalesce((SELECT weight FROM cpu WHERE vm=vms.id),100) FROM vms {filter} ORDER BY id"
     ))?;
     stmt.query(args)?
         .and_then(|row| {
@@ -75,6 +79,7 @@ fn vms(c: &Connection, ns: Option<&str>, id: Option<&str>) -> Result<Vec<Vm>> {
                 namespace: row.get(1)?,
                 generation: row.get(2)?,
                 machine: unpack(row.get(3)?)?,
+                cpu_weight: row.get(5)?,
                 live,
                 checkpoint,
                 lease,
@@ -143,10 +148,47 @@ fn event(c: &Connection, ns: &str, v: &Value) -> Result<()> {
 fn vm_status(v: &Vm) -> Result<Vec<u8>> {
     pack(&(&v.live, v.checkpoint, v.lease, &v.state, v.graceful))
 }
-pub fn save(v: &Vm) -> Result<()> {
+pub fn cpu_weight(c: &Connection, id: &str) -> Result<u16> {
+    Ok(c.query_row(
+        "SELECT coalesce((SELECT weight FROM cpu WHERE vm=?),100)",
+        [id],
+        |r| r.get(0),
+    )?)
+}
+
+// CPU policy belongs to the broker. Never publish a supervisor's cached value.
+fn refresh_cpu(c: &Connection, v: &mut Vm) -> Result<()> {
+    v.cpu_weight = cpu_weight(c, &v.id)?;
+    if v.live.publishing_boot {
+        control::apply(v)?;
+        v.live.publishing_boot = false;
+    }
+    Ok(())
+}
+
+pub fn set_cpu(c: &mut Connection, ns: &str, id: &str, weight: u16) -> Result<Value> {
+    ensure!(weight <= 10000, "CPU weight must be in 0..10000");
+    let t = c.transaction_with_behavior(Immediate)?;
+    let mut v = load(&t, ns, id)?;
+    t.execute(
+        "INSERT INTO cpu VALUES(?,?) ON CONFLICT(vm) DO UPDATE SET weight=excluded.weight",
+        params![id, weight],
+    )?;
+    v.cpu_weight = weight;
+    let resource = v.resource();
+    event(&t, ns, &resource)?;
+    if v.live.running && matches!(v.state.as_str(), "running" | "paused" | "stopping") {
+        control::apply(&v)?;
+    }
+    t.commit()?;
+    Ok(resource)
+}
+
+pub fn save(v: &mut Vm) -> Result<()> {
     let mut c = db()?;
     let t = c.transaction_with_behavior(Immediate)?;
     fault_point!("lock.catalog.save");
+    refresh_cpu(&t, v)?;
     ensure!(
         t.execute(
             "UPDATE vms SET status=? WHERE id=? AND generation=?",
@@ -519,6 +561,7 @@ fn copy_files(v: &mut Vm, from: &Vm, destination: Option<Slot>) -> Result<()> {
 pub fn stage_publish<'a>(c: &'a mut Connection, v: &mut Vm) -> Result<Transaction<'a>> {
     let t = c.transaction_with_behavior(Immediate)?;
     fault_point!("lock.catalog.publish");
+    refresh_cpu(&t, v)?;
     assign_lease(&t, v)?;
     ensure!(
         t.execute(
@@ -719,6 +762,36 @@ mod tests {
         assert_eq!(sequence(&c, "test")?, 1);
         mutate_metadata(&mut c, "test", delete(), &["app".into()])?;
         assert!(metadata(&c, "test", id).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn cpu_policy_survives_stale_supervisor_publication() -> Result<()> {
+        let mut c = Connection::open_in_memory()?;
+        schema(&c)?;
+        let mut v = Vm::new("one", Machine::default())?;
+        c.execute("INSERT INTO namespaces(name) VALUES('one'),('two')", [])?;
+        c.execute(
+            "INSERT INTO vms VALUES(?,?,?,?,?)",
+            params![v.id, v.namespace, 1, pack(&v.machine)?, vm_status(&v)?],
+        )?;
+        assert_eq!(load(&c, "one", &v.id)?.cpu_weight, 100);
+        assert!(set_cpu(&mut c, "two", &v.id, 0).is_err());
+        assert!(set_cpu(&mut c, "one", &v.id, 10001).is_err());
+        assert_eq!(sequence(&c, "one")?, 0);
+        let frozen = set_cpu(&mut c, "one", &v.id, 0)?;
+        assert_eq!(frozen["status"]["cpu_weight"], 0);
+        assert_eq!(frozen["generation"], 1);
+        assert_eq!(frozen["status"]["state"], "stopped");
+        v.generation += 1;
+        stage_publish(&mut c, &mut v)?.commit()?;
+        assert_eq!(v.cpu_weight, 0);
+        assert_eq!(sequence(&c, "one")?, 2);
+        let event: Vec<u8> =
+            c.query_row("SELECT data FROM events WHERE seq=2", [], |row| row.get(0))?;
+        assert_eq!(unpack::<Value>(event)?, v.resource());
+        set_cpu(&mut c, "one", &v.id, 10000)?;
+        assert_eq!(load(&c, "one", &v.id)?.cpu_weight, 10000);
         Ok(())
     }
 

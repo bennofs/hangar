@@ -15,7 +15,7 @@ The pasiv core (without tests or guest agent) should be kept to below 8k lines o
 
 - Protect the host, API access must never grant host code execution.
 - Minimize attack surface to guests (guests are fully untrusted). VM isolation is key.
-- Resource exhaustion is out of scope.
+- Preserve capacity for host recovery and emergency VM control under guest load.
 - Jail every VMM using systemd transient service sandboxing (for both
   Firecracker and Cloud Hypervisor). Verify a unique
   nonroot identity, private filesystem, minimal devices, syscall filtering,
@@ -339,16 +339,45 @@ snapshots created before the device was added because they lack its state.
 ## CBOR v1 API
 
 - **Envelope**: Unix socket `/run/pasiv.sock`, definite-length CBOR sequence items with no length prefix. Requests carry `{"version": 1, "namespace": "<name>", "op": "<op>", ...}`. The namespace can be omitted or empty for `list_namespaces`. Errors return `{"error": "<message>"}`.
-- **Broker ops**: `list_namespaces` (optional `prefix`), `get` (`kind`: `namespace` | `vm` | `metadata`, `id`, optional `watch`), `get_by_name` (`extension`, `name`, optional `watch`), `create` (`kind`: `vm` | `metadata`, `spec`), `update` (`kind`: `vm` | `metadata`, `id`, `generation`, `spec`), `delete` (`kind`: `vm` | `metadata`, `id`), `metrics` (namespace summary), `exec` (`vm`, `args`, `main`, optional `tty`), `attach` (`vm`), `vsock` (`vm`, `port`).
+- **Broker ops**: `list_namespaces` (optional `prefix`), `get` (`kind`: `namespace` | `vm` | `metadata`, `id`, optional `watch`), `get_by_name` (`extension`, `name`, optional `watch`), `create` (`kind`: `vm` | `metadata`, `spec`), `update` (`kind`: `vm` | `metadata`, `id`, `generation`, `spec`), `delete` (`kind`: `vm` | `metadata`, `id`), `metrics` (namespace summary), `exec` (`vm`, `args`, `main`, optional `tty`), `attach` (`vm`), `vsock` (`vm`, `port`), `cpu` (`vm`, `weight`), `kill` (`vm`).
 - Only VM specs have an `extensions` map. Each key has a nonempty extension name and a nonempty path separated by the first slash, such as `app/theme/v1`. Values may be any JSON value, including null. Copies inherit the entire map.
 - `create`, `update`, `replace` and `delete` accept a top-level `allowed_extensions` array of exact extension names, defaulting to `[]`. For example, `{"op":"create","kind":"vm","allowed_extensions":["app"],"spec":{"extensions":{"app/theme/v1":{"dark":true}}}}` sets an app preference. A request must list every extension whose keys it adds, changes or removes. Full VM updates remove omitted keys. Send unchanged entries back to preserve them without listing their names. Replacement compares the source and target specs. Deleting a VM removes its inline keys with the owner and needs no extension list.
 - Standalone metadata create, update and direct delete also require the extension name. Both `app` and `app/cli/v1` require `"app"`. Deleting an owner still cascades to its metadata. Permission failures leave the entire request unapplied.
 - `list_namespaces` returns a sorted array of distinct namespace names containing VMs or metadata. A literal owner prefix such as `alice` selects names beginning with `alice::` followed by a nonblank suffix. The response retains the full names.
-- All supervisor operations require `vm`. They include [`clone_range`](#volumes), `sync`, `metrics`, `serial`, `export`, `start` (optional `initrd` or `exec`), `restore`, `stop`, `kill`, `restart`, `pause`, `resume`, `hash`, `replace` (also `from` and `if_hash`), `copy` (optional `to_namespace`), `checkpoint` and `discard`.
+- All supervisor operations require `vm`. They include [`clone_range`](#volumes), `sync`, `metrics`, `serial`, `export`, `start` (optional `initrd` or `exec`), `restore`, `stop`, `restart`, `pause`, `resume`, `hash`, `replace` (also `from` and `if_hash`), `copy` (optional `to_namespace`), `checkpoint` and `discard`.
 - A namespace lookup returns `{"vms":[...],"metadata":[...],"global":{...}}`. VM create, update, lookup and copy return `{"vm":"<id>","generation":1,"spec":{...},"status":{...}}`. The status includes `state` and a `checkpoint` string of `none`, `disk` or `full`.
 - `checkpoint` captures into the inactive slot. A running VM is paused automatically and resumes before `{"type":"captured"}`. An explicitly paused VM remains paused until `resume`. After capture, resume and live memory or balloon updates can proceed while RAM is sparsified. Conflicting operations fail until publication. The final item is `{"type":"done","vm":<resource>}`. An error at either stage returns `{"error":"..."}` and leaves the previous checkpoint selected. Wait for the final item before relying on the new checkpoint.
 - **Binary streams**: `Frame::Data`, `Frame::Error`, `serial` (`{"data": <bytes>}`) and `export` data chunks encode payloads as CBOR major type 2 byte strings (`serde_bytes`). Mid-stream `export` errors close the socket without appending a trailing error map; EOF before `{"type": "done"}` signals an incomplete export.
 - Watches send the initial resource or namespace followed by whole changed objects. Deletion emits `{"vm":"<id>","deleted":true}` or the corresponding metadata identity. An individual watch then ends. Namespace watches continue.
+
+## CPU and emergency control
+
+`{"op":"cpu","vm":"…","weight":250}` returns the VM resource and publishes
+`status.cpu_weight` without changing the spec generation. Integer weights
+1–10000 (default 100) divide CPU time between busy VM slices. Idle CPU
+remains available to any VM. Policy follows the VM ID through stops,
+restores and replacements. A copy starts at 100.
+
+Zero freezes the VMM through cgroup v2. It leaves the supervisor and
+storage helper available and preserves the explicit pause state. Set a
+positive weight before requesting guest or lifecycle operations. A paused
+VM still needs `resume`. A VM started with zero completes boot setup
+before freezing, so guest code can run during startup. Freezing during an
+in-flight guest request can cause a timeout.
+
+Once the VMM exists, `kill` can interrupt a pending start or restore
+and restart the supervisor for rollback. After boot, the broker targets
+the published cgroup directly for `kill` and `cpu`. It pins the cgroup and checks its inode before acting. A kill
+waits up to one second for normal cleanup, then forces a stuck supervisor
+to restart. Watch for `stopped` before reusing storage if the returned
+resource still shows the previous state. Broker startup reconnects in
+the background. CPU policy is reapplied on launch and recovery.
+
+Up to 128 ordinary requests can hold broker connections. Another 16
+slots allow new handshakes, single-VM lookups, CPU changes and kills.
+The socket stays root-only. Incomplete requests and control traffic also
+consume slots, so callers still need admission control. Disk stalls,
+kernel hangs and exhaustion of host resources can still delay recovery.
 
 ## Implementation details
 
@@ -376,6 +405,24 @@ snapshots created before the device was added because they lack its state.
 - Store `/var/lib/pasiv` on a reflink-capable filesystem (e.g. XFS with reflink, Btrfs) for copy-on-write disk and snapshot clones.
 - Reload firewall rules live without restarting running VMs using `pasivd reload` (wired to `ExecReload`).
 - The module defaults `boot.kernel.sysctl."vm.overcommit_memory"` to `1` via `lib.mkDefault` so sparse guest RAM mappings and host-sized snapshots succeed without failing on commit accounting.
+
+The module assigns CPU and I/O weights 1000 to `recovery.slice`, 500 to
+`control.slice` and 100 to `pasiv.slice`. Recovery covers SSH, logind,
+D-Bus, NetBird and essential networking. On dedicated hosts SSH sessions
+stay with sshd through PAM class `none`. Set
+`services.pasiv.protectSshSessions = false` on multi-user hosts to keep
+logind registration and per-user scopes. Control contains the broker and
+Weirwall, with systemd memory pressure notifications enabled for Weirwall.
+Supervisors and per-VM workloads share the aggregate Pasiv budget.
+
+Recovery and control each default to `MemoryMin=128M` and `MemoryLow=256M`.
+Override these via `systemd.slices.<name>.sliceConfig`. These settings
+protect memory in use. The aggregate workload ceiling leaves
+`services.pasiv.hostHeadroomMiB` (default 512 MiB, at most half of RAM)
+for host services. An explicit `systemd.slices.pasiv.sliceConfig.MemoryMax`
+overrides this calculation. Size it for the host's other services too.
+At the ceiling a workload or supervisor can be OOM-killed. VMs share
+memory cooperatively within the ceiling.
 
 ## Testing
 

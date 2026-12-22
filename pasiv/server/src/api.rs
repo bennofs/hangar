@@ -73,6 +73,13 @@ pub(crate) enum BrokerOp {
         kind: Kind,
         id: String,
     },
+    Kill {
+        vm: String,
+    },
+    Cpu {
+        vm: String,
+        weight: u16,
+    },
     Metrics {},
     Vsock {
         vm: String,
@@ -124,9 +131,7 @@ pub(crate) enum SupervisorOp {
     Stop {
         vm: String,
     },
-    Kill {
-        vm: String,
-    },
+
     Restart {
         vm: String,
     },
@@ -198,6 +203,8 @@ mod tests {
             json!({"op":"update","allowed_extensions":["app"],"kind":"metadata","id":"m","generation":1,"spec":{"extension":"app","owner":"global","data":0}}),
             json!({"op":"update","kind":"vm","id":"v","generation":1,"spec":{"tty":true}}),
             json!({"op":"kill","vm":"v"}),
+            json!({"op":"cpu","vm":"v","weight":0}),
+            json!({"op":"cpu","vm":"v","weight":10000}),
             json!({"op":"pause","vm":"v"}),
             json!({"op":"resume","vm":"v"}),
             json!({"op":"restart","vm":"v"}),
@@ -279,6 +286,9 @@ mod tests {
             json!({"op":"metrics","id":"v"}),
             json!({"op":"start","vm":"v","watch":false}),
             json!({"op":"kill","vm":"v","id":"v"}),
+            json!({"op":"cpu","vm":"v","weight":-1}),
+            json!({"op":"cpu","vm":"v","weight":1.5}),
+            json!({"op":"cpu","vm":"v","weight":true}),
             json!({"op":"export","id":"v"}),
             json!({"op":"replace","vm":"v","from":"q"}),
             json!({"op":"hash","id":"v"}),

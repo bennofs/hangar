@@ -51,6 +51,7 @@ macro_rules! fault_point {
 mod api;
 mod broker;
 mod catalog;
+mod control;
 mod export;
 mod invariants;
 mod metrics;
@@ -302,6 +303,12 @@ struct Runtime {
     // A replacement publishes a new storage directory without changing the VM ID.
     #[serde(default)]
     storage: Option<String>,
+    #[serde(default)]
+    cgroup: u64,
+    #[serde(skip)]
+    publishing_boot: bool,
+    #[serde(skip)]
+    deferred_recovery: bool,
     uid: u32,
     running: bool,
     exit: Option<(i32, u64)>,
@@ -339,6 +346,7 @@ impl Slot {
 #[derive(Clone, Serialize, Deserialize)]
 struct Vm {
     namespace: String,
+    cpu_weight: u16,
     state: String,
     graceful: bool,
     id: String,
@@ -396,7 +404,7 @@ impl Vm {
             "vm":self.id, "generation":self.generation,
             "spec":self.machine,
             "status":{
-                "state":self.state,"running":self.live.running,"exit":self.live.exit,
+                "cpu_weight":self.cpu_weight,"state":self.state,"running":self.live.running,"exit":self.live.exit,
                 "memory_mib":self.live.plugged_mib.filter(|_|self.live.running),
                 "balloon_mib":self.live.balloon_mib.filter(|_|self.live.running),
                 "oom":(self.live.running && !self.mode().firmware()).then_some(self.live.oom),
@@ -416,6 +424,7 @@ impl Vm {
             namespace: namespace.into(),
             id: random(12)?,
             generation: 1,
+            cpu_weight: 100,
             state: "stopped".into(),
             graceful: false,
             lease: None,
@@ -511,7 +520,6 @@ impl SupervisorOp {
             | Copy { vm, .. }
             | Checkpoint { vm }
             | Discard { vm }
-            | Kill { vm }
             | Restart { vm }
             | Pause { vm }
             | Resume { vm }

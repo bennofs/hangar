@@ -42,7 +42,7 @@ pub fn serve(id: &str) -> Result<()> {
     drop(startup_lock);
     let path = root().join(format!("{id}.sock"));
     let mut listener = bind(&path)?;
-    // Defer the stop reply while continuing to accept a client-directed kill.
+    // Defer the stop reply until the VMM exits.
     let mut stopping = None;
     let mut pending: Option<Pending> = None;
     let mut exports: Vec<thread::JoinHandle<()>> = Vec::new();
@@ -480,6 +480,7 @@ impl Vm {
             network::wire(&next)?;
         }
         launch(&mut next, saved.is_some())?;
+        next.live.publishing_boot = true;
         let _lock = network::lock()?;
         network::wire(&next)?;
         if next.machine != self.machine {
@@ -541,7 +542,7 @@ impl Vm {
         } else {
             Default::default()
         };
-        save(&next)?;
+        save(&mut next)?;
         *self = next;
         self.prune_checkpoints();
         Ok(())
@@ -854,14 +855,14 @@ impl Vm {
                 ),
             "checkpoint in progress"
         );
-        if self.graceful {
-            ensure!(
-                matches!(r.command, VmCommand::Control(Kill { .. })),
-                "VM is stopping"
-            );
-            self.shutdown()?;
-            return Ok(self.resource());
-        }
+        ensure!(!self.graceful, "VM is stopping");
+        self.cpu_weight = cpu_weight(&db()?, &self.id)?;
+        ensure!(
+            !self.live.running
+                || self.cpu_weight != 0
+                || matches!(r.command, VmCommand::Control(Serial { .. })),
+            "CPU frozen"
+        );
         // Another VM may be reading our stopped storage for a replacement.
         // Starting a guest also goes through this lock before publishing starting.
         let _guard = if self.state == "stopped" {
@@ -944,11 +945,10 @@ impl Vm {
             Restore { .. } => self.start(true, None)?,
             Pause { .. } => self.set_paused(true)?,
             Resume { .. } => self.set_paused(false)?,
-            Restart { .. } | Kill { .. } | Stop { .. } => {
+            Restart { .. } | Stop { .. } => {
                 ensure!(self.live.running, "not running");
                 match op {
                     Restart { .. } => self.restart()?,
-                    Kill { .. } => self.shutdown()?,
                     _ => {
                         if self.state == "paused" {
                             self.set_paused(false)?;
@@ -1059,6 +1059,12 @@ impl Vm {
                 return self.restart();
             }
             return self.shutdown();
+        }
+        if control::frozen(self)? {
+            return Ok(());
+        }
+        if self.live.deferred_recovery {
+            return runtime::recover_settings(self);
         }
         if self.state == "paused" {
             return Ok(());

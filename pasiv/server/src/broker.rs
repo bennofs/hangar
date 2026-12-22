@@ -9,7 +9,17 @@ pub(super) fn serve(pool: network::Pool) -> Result<()> {
     POOL.set(pool).unwrap();
     let interrupted = catalog::init()?;
     network::reload_firewall()?;
-    reconnect_supervisors(&interrupted)?;
+    let vms = all_vms(&db()?)?;
+    // Remove stale sockets before accepting creates. Reconnecting to an old
+    // supervisor, on the other hand, must never delay opening the API.
+    clean_sockets(&vms);
+    thread::Builder::new().spawn(move || {
+        for machine in vms {
+            if let Err(e) = reconnect(&machine, &interrupted) {
+                eprintln!("recovering {}: {e:#}", machine.id);
+            }
+        }
+    })?;
 
     let socket = PathBuf::from("/run/pasiv.sock");
     #[cfg(feature = "fault-injection")]
@@ -17,8 +27,15 @@ pub(super) fn serve(pool: network::Pool) -> Result<()> {
         .map(PathBuf::from)
         .unwrap_or(socket);
     for stream in bind(&socket)?.incoming() {
-        let s = stream?;
-        thread::spawn(move || {
+        let Ok(s) = stream else {
+            thread::sleep(Duration::from_millis(10));
+            continue;
+        };
+        let Some(slot) = SlotGuard::take(&CONNECTIONS, 144) else {
+            continue;
+        };
+        let _ = thread::Builder::new().spawn(move || {
+            let _slot = slot;
             if let Err(e) = dispatch(&s) {
                 let _ = reply(&s, Err(e));
             }
@@ -28,8 +45,24 @@ pub(super) fn serve(pool: network::Pool) -> Result<()> {
     Ok(())
 }
 
-fn reconnect_supervisors(interrupted: &BTreeSet<String>) -> Result<()> {
-    let vms = all_vms(&db()?)?;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+static CONNECTIONS: AtomicUsize = AtomicUsize::new(0);
+static ORDINARY: AtomicUsize = AtomicUsize::new(0);
+
+struct SlotGuard(&'static AtomicUsize);
+impl SlotGuard {
+    fn take(counter: &'static AtomicUsize, max: usize) -> Option<Self> {
+        (counter.fetch_add(1, Relaxed) < max).then_some(Self(counter))
+    }
+}
+impl Drop for SlotGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Relaxed);
+    }
+}
+
+fn clean_sockets(vms: &[Vm]) {
     let live_ids: BTreeSet<&str> = vms.iter().map(|machine| machine.id.as_str()).collect();
     if let Ok(entries) = fs::read_dir(root()) {
         for entry in entries.flatten() {
@@ -41,22 +74,46 @@ fn reconnect_supervisors(interrupted: &BTreeSet<String>) -> Result<()> {
             }
         }
     }
-    for machine in &vms {
-        if machine.state != "stopped"
-            || interrupted.contains(&machine.id)
-            || machine.dir().join("changes").try_exists()?
-        {
-            connect_supervisor(machine)?;
+}
+
+fn reconnect(machine: &Vm, interrupted: &BTreeSet<String>) -> Result<()> {
+    if machine.state != "stopped"
+        || interrupted.contains(&machine.id)
+        || machine.dir().join("changes").try_exists()?
+    {
+        if let Err(e) = control::reconcile(&mut db()?, machine) {
+            eprintln!("reconciling CPU for {}: {e:#}", machine.id);
         }
+        connect_supervisor(machine)?;
     }
     Ok(())
 }
 
 fn dispatch(client: &UnixStream) -> Result<()> {
-    client.set_read_timeout(Some(Duration::from_secs(30)))?;
+    client.set_read_timeout(Some(Duration::from_secs(5)))?;
+    client.set_write_timeout(Some(Duration::from_secs(5)))?;
     let mut input = BufReader::new(client.try_clone()?);
     let request: Request = recv(&mut input)?;
     validate_request(&request)?;
+    // Keep room for control even if every ordinary slot is held by a long
+    // watch, stream or unresponsive supervisor.
+    let _ordinary = if matches!(
+        request.op,
+        Operation::Broker(
+            BrokerOp::Cpu { .. }
+                | BrokerOp::Kill { .. }
+                | BrokerOp::Get {
+                    kind: Kind::Vm,
+                    watch: false,
+                    ..
+                }
+        )
+    ) {
+        None
+    } else {
+        Some(SlotGuard::take(&ORDINARY, 128).context("broker busy")?)
+    };
+    client.set_read_timeout(Some(Duration::from_secs(30)))?;
     let ns = &request.namespace;
     let result = match request.op {
         Operation::Supervisor(op @ (SupervisorOp::Export { .. } | SupervisorOp::Serial { .. })) => {
@@ -81,7 +138,7 @@ fn dispatch(client: &UnixStream) -> Result<()> {
             ensure!(port == 1025, "unsupported guest port");
             let v = load(&db()?, ns, &vm)?;
             ensure!(
-                v.state == "running" && v.live.running && v.linux_init(),
+                v.state == "running" && v.cpu_weight != 0 && v.live.running && v.linux_init(),
                 "workload unavailable"
             );
             runtime::verify(&v)?;
@@ -136,6 +193,8 @@ fn handle_request(
 ) -> Result<Value> {
     let mut catalog = db()?;
     match op {
+        BrokerOp::Cpu { vm, weight } => set_cpu(&mut catalog, ns, &vm, weight),
+        BrokerOp::Kill { vm } => control::kill(&mut catalog, ns, &vm),
         BrokerOp::Vsock { .. } => unreachable!("raw stream handled in dispatch"),
         BrokerOp::ListNamespaces { prefix } => {
             Ok(json!(list_namespaces(&catalog, prefix.as_deref())?))
@@ -290,7 +349,11 @@ fn open_guest(c: &Connection, ns: &str, vm: &str, msg: Guest) -> Result<UnixStre
     let machine = load(c, ns, vm)?;
     let v = &machine;
     ensure!(
-        v.state == "running" && v.live.running && !v.mode().firmware() && !v.linux_init(),
+        v.state == "running"
+            && v.cpu_weight != 0
+            && v.live.running
+            && !v.mode().firmware()
+            && !v.linux_init(),
         "agent unavailable"
     );
     if matches!(msg, Guest::Main(_)) {
@@ -312,7 +375,7 @@ fn guest_session(
     guest.set_write_timeout(None)?;
     client.set_read_timeout(None)?;
     let writer = guest.try_clone()?;
-    thread::spawn(move || {
+    thread::Builder::new().spawn(move || {
         while let Ok(
             f @ (Frame::Data(_) | Frame::Size(..) | Frame::Interrupt | Frame::Detach | Frame::Eof),
         ) = recv(&mut input)
@@ -322,7 +385,7 @@ fn guest_session(
             }
         }
         let _ = writer.shutdown(std::net::Shutdown::Write);
-    });
+    })?;
     let mut reader = BufReader::new(guest);
     loop {
         let f: Frame = recv(&mut reader)?;
@@ -367,6 +430,22 @@ fn open_command(machine: &Vm, command: VmCommand) -> Result<UnixStream> {
     Ok(supervisor)
 }
 
+// A stopped supervisor can fill its Unix listen queue. A blocking connect
+// would strand the entire startup recovery pass behind that one VM.
+fn try_connect(path: &Path) -> Result<Option<UnixStream>> {
+    use socket2::{Domain, SockAddr, Socket, Type};
+    let socket = Socket::new(Domain::UNIX, Type::STREAM, None)?;
+    socket.set_nonblocking(true)?;
+    if let Err(e) = socket.connect(&SockAddr::unix(path)?) {
+        return match e.kind() {
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused => Ok(None),
+            _ => Err(e.into()),
+        };
+    }
+    socket.set_nonblocking(false)?;
+    Ok(Some(socket.into()))
+}
+
 fn connect_supervisor(machine: &Vm) -> Result<UnixStream> {
     let id = machine.id.as_str();
     ensure!(
@@ -374,7 +453,7 @@ fn connect_supervisor(machine: &Vm) -> Result<UnixStream> {
         "invalid VM"
     );
     let path = root().join(format!("{id}.sock"));
-    if let Ok(s) = UnixStream::connect(&path) {
+    if let Some(s) = try_connect(&path)? {
         return Ok(s);
     }
     let mut command = exec_unit(&format!("pasiv-supervisor-{id}"));
@@ -388,19 +467,20 @@ fn connect_supervisor(machine: &Vm) -> Result<UnixStream> {
         }
     }
     command
+        .arg("--slice=pasiv.slice")
         .arg("--property=Restart=on-failure")
         .arg(env::var("PASIV_BIN")?)
         .args(["supervise", id])
         .args(startup_pool()?.args());
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        if let Ok(s) = UnixStream::connect(&path) {
+        if let Some(s) = try_connect(&path)? {
             return Ok(s);
         }
         match run(&mut command) {
             Ok(_) => {
                 for _ in 0..200 {
-                    if let Ok(s) = UnixStream::connect(&path) {
+                    if let Some(s) = try_connect(&path)? {
                         return Ok(s);
                     }
                     thread::sleep(Duration::from_millis(25));

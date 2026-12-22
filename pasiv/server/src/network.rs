@@ -271,6 +271,7 @@ fn advertise(v: &Vm, lease: Lease) -> Result<()> {
         "--collect",
         "--service-type=notify",
         &format!("--unit=pasiv-dhcp-{}", v.id),
+        &format!("--slice=pasiv-{}.slice", v.id),
         &format!("--property=BindsTo={}", v.unit()),
         &format!("--property=After={}", v.unit()),
         &format!("--property=NetworkNamespacePath=/run/netns/{}", v.iface()),

@@ -44,6 +44,7 @@ pub(super) fn start(v: &Vm) -> Result<()> {
     ensure!(file.metadata()?.is_file(), "invalid TPM state");
 
     let mut cmd = exec_unit(&unit(v));
+    cmd.arg(format!("--slice=pasiv-{}.slice", v.id));
     for prop in [
         "DynamicUser=yes",
         "PrivatePIDs=yes",

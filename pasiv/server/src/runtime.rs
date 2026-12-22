@@ -357,6 +357,15 @@ pub fn recover(v: &mut Vm) -> Result<()> {
     if v.mode() == BootMode::Windows {
         tpm::verify(v)?;
     }
+    control::reconcile(&mut db()?, v)?;
+    if control::frozen(v)? {
+        v.live.deferred_recovery = true;
+        return Ok(());
+    }
+    recover_settings(v)
+}
+pub fn recover_settings(v: &mut Vm) -> Result<()> {
+    v.live.deferred_recovery = false;
     if v.state == "paused" {
         return ensure_paused(v, true);
     }
@@ -591,6 +600,8 @@ fn launch(v: &mut Vm, state: Option<&Path>, building: bool) -> Result<PathBuf> {
     property(&format!("BindPaths={}/pmem/disk:/disk0", v.dir().display()));
     property(&format!("StandardOutput=file:{}/serial", v.dir().display()));
     property(&format!("Slice=pasiv-{}.slice", v.id));
+    // Enable the CPU controller in the parent hierarchy even without module.nix.
+    property("CPUWeight=100");
     if let Some(p) = state {
         property(&format!("BindReadOnlyPaths={}:/state", p.display()))
     }
@@ -624,6 +635,7 @@ fn launch(v: &mut Vm, state: Option<&Path>, building: bool) -> Result<PathBuf> {
         v.unit()
     );
     fault_point!("vm.vmm.ready");
+    control::launched(v)?;
     v.live.uid = fs::metadata(format!("/proc/{main_pid}"))?.uid();
     watch(v, main_pid)?;
     let process = verify(v)?;

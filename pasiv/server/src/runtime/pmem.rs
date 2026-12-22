@@ -46,6 +46,7 @@ pub(super) fn start(v: &Vm, state: Option<&Path>) -> Result<()> {
     };
     fs::create_dir(v.dir().join("pmem"))?;
     let mut cmd = exec_unit(&unit(v));
+    cmd.arg(format!("--slice=pasiv-{}.slice", v.id));
     cmd.arg(format!("--working-directory={}", v.dir().display()))
         .arg("--property=UMask=0077")
         .arg("--property=TimeoutStopSec=2s")
