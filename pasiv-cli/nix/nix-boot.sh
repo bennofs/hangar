@@ -234,18 +234,26 @@ UNIT
     ln -s ../pasiv-nix.service "$units/multi-user.target.wants/"
 }
 
-# Keep SQLite journals, Git locks and
-# newly fetched inputs on a private writable overlay.
+# Keep SQLite journals, Git locks and newly fetched inputs on a private
+# writable overlay backed by the guest disk.
 fetcher_cache() {
     base=/run/pasiv-fetcher
     [ -s /run/pasiv-fetcher.erofs ] || $bb mountpoint -q "$base/lower" || return 0
-    mkdir -p "$base/lower" "$base/upper" "$base/work" "$base/cache" || return 1
+    if $bb mountpoint -q "$base/cache"; then
+        export XDG_CACHE_HOME="$base/cache"
+        return 0
+    fi
+    scratch=$state/fetcher-cache
+    mkdir -p "$base/lower" "$base/cache" "$scratch" || return 1
     if ! $bb mountpoint -q "$base/lower"; then
         mount -t erofs -o loop,ro,nodev,nosuid /run/pasiv-fetcher.erofs "$base/lower" || return 1
     else
         echo "Pasiv: mounted the coordinator's flake cache from PMEM" >&2
     fi
-    mount -t overlay overlay -o "lowerdir=$base/lower,upperdir=$base/upper,workdir=$base/work" "$base/cache" || return 1
+    # A new lower image may have been published since the last boot.
+    rm -rf "$scratch/upper" "$scratch/work"
+    mkdir -p "$scratch/upper" "$scratch/work" || return 1
+    mount -t overlay overlay -o "lowerdir=$base/lower,upperdir=$scratch/upper,workdir=$scratch/work" "$base/cache" || return 1
     export XDG_CACHE_HOME="$base/cache"
     echo "Pasiv: using the coordinator's nixpkgs flake cache" >&2
 }

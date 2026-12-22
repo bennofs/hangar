@@ -114,8 +114,11 @@ Images are limited to 256 MiB each and count toward arena usage. Older
 clients and clients without a direct mount use a verified private copy.
 If no image is available, Nix fetches as usual.
 
-The guest uses a private writable overlay for fetcher updates. Package
-evaluation runs in the client on every launch. The guest uses a single
+The guest uses a private writable overlay for fetcher updates, with its upper
+and work directories on the guest disk under `/var/lib/pasiv-nix/fetcher-cache`.
+The writable layer is recreated on each boot so it cannot retain entries from
+an older published image. Package evaluation runs in the client on every
+launch. The guest uses a single
 `nix build --out-link` invocation to resolve flake attributes, realize the
 requested outputs and register GC roots. The native Nix evaluation cache
 remains private to that client.
