@@ -105,3 +105,65 @@ Lock points run immediately after acquisition. For example, use
 `lock.vm.command` for a stopped VM or `lock.catalog.replace` for replacement.
 Guest lock points use `/run/pasiv-fault` inside the guest.
 Only fault builds read these markers at runtime.
+
+## Local control plane pressure test
+
+Run [the pressure lab](../tests/pressure/run.sh) from the Pasiv directory as
+an ordinary user. It needs x86-64 Linux, nested KVM, systemd with cgroup v2,
+sudo for systemd-run, Nix, QEMU, e2fsprogs, binutils and OpenSSL. Allow
+7 GiB free under /var/tmp after builds and at least 3 GiB available RAM.
+Build Weirwall as described in its guide.
+
+```sh
+WEIRWALL="$PWD/../weirwall/target/debug/weirwall" tests/pressure/run.sh
+```
+
+Set `PASIV_PACKAGE` to an existing Pasiv Nix store output to skip the
+default `./build`. The builds and image preparation run on the host. The
+load runs inside a Firecracker VM managed by Pasiv in a disposable NixOS
+VM. QEMU runs as the invoking user with KVM access, no NIC, no host shares,
+two vCPUs, 1792 MiB RAM and fresh root and catalog disks. The outer
+systemd service caps QEMU at 2304 MiB, 150% CPU and four minutes.
+Temporary disks are removed on exit. Never run probe.py on a real host.
+
+The [lab configuration](../tests/pressure/system.nix) groups transient
+VMMs under guests.slice. The broker, supervisor and Weirwall are in
+control.slice. The [probe](../tests/pressure/probe.py) checks placement,
+times a Pasiv VM lookup followed by an authenticated Weirwall session
+lookup, then repeats under CPU load and while filling guest tmpfs.
+Each pair must complete within one second. Creating and deleting an
+unrelated stopped VM must finish within five seconds under load. After
+observing reclaim at 480 MiB, the test lifts only the soft threshold to
+exercise the 640 MiB hard limit. If reclaim keeps the VM alive there,
+the lab lowers the cap to 192 MiB to force a recovery test. Look for CPU
+throttling, memory.high events, an intentional guest cgroup OOM kill,
+successful cleanup and PRESSURE-PASS. This checks one workload and
+a few API paths.
+It does not exercise Wasm policies, storage saturation or network floods.
+
+### Applying the experiment
+
+Treat the numbers as test thresholds. Size the guest pool from physical
+capacity minus measured peak control usage, kernel and system services,
+and recovery headroom. Include VMM overhead. Pasiv currently derives
+capacity from MemTotal per VM. Admit starts, restores and resizes against
+a shared budget and reject excess work before allocating. Use MemoryHigh
+for reclaim and MemoryMax as a failure boundary. A pool OOM can kill a
+different guest. Add per-VM limits to contain individual failures.
+MemoryLow protects active memory from reclaim on a best-effort basis.
+
+Cap aggregate guest CPU below host capacity. CPUWeight only changes shares
+under contention. For tighter latency, exclude a physical core and its SMT
+siblings from guest CPUs. Keep supervisor lifecycle work available, but
+account for guest-driven disk workers and snapshot copies separately.
+Bound queue depth, concurrent requests, per-client connections and timeouts.
+Reserve workers for stop and recovery. The broker currently spawns a
+thread for each accepted connection.
+
+Limit disk bandwidth and IOPS on the backing device and reserve bytes and
+inodes for the catalog and logs. Use separate filesystems or quotas.
+Shape VM traffic at the tap and reserve management bandwidth. Limit tasks,
+file descriptors and log rates. Track cgroup pressure, throttling, OOM
+events and tail latency alongside mutation and recovery probes. A shared
+kernel, storage device or network can still stall both groups. Use an
+independent management host and recovery channel for host-wide failures.
