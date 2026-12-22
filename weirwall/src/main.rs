@@ -702,6 +702,7 @@ fn router(app: App) -> Router {
             .route("/session/refresh", post(refresh));
     }
     routes
+        .route("/session/keepalive", post(login::keepalive))
         .route(
             "/weir",
             post(delegate)

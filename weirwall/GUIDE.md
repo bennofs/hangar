@@ -375,6 +375,7 @@ and the CLI keeps the original token pair.
 | `POST /session/token` | Login access token or static credential as Bearer and JSON `{"weir":"counts"}` | 200 with `{"token":"access_…","expires_in":240}`, or 403 for an unavailable name |
 | `GET /session` | Scoped weir token as Bearer | 200 with `{"sub":"alice","weir":"counts"}` |
 | `POST /session/refresh` | Current Weirwall refresh token as Bearer | Replacement pair |
+| `POST /session/keepalive` | Current scoped weir token as Bearer, empty body | 200 with `{"expires_in":240}`, extends the token and its active streams |
 | `DELETE /session` | Current login access or refresh token as Bearer | 204, invalidates the pair or cancels login |
 | `POST /weir/keepalive` | Delegated weir token as Bearer, empty body | 204, resets that grant's keepalive interval |
 | `DELETE /weir` | Delegated weir token as Bearer | 204, revokes that token and all descendant grants |
@@ -402,6 +403,13 @@ issue session tokens or refresh a login. Both login and static credentials
 require this exchange, even with a single deployment. OIDC scoped weir tokens
 expire with the login access token and are invalidated on rotation or logout.
 Request fresh scoped weir tokens after rotation.
+
+For a long-running stream, send `POST /session/keepalive` with its scoped
+token before the access deadline, for example every 30 seconds. The same
+token and existing streams remain valid. OIDC renewal cannot extend beyond
+the login's refresh deadline; sign in again after that. Static scoped tokens
+can be kept alive while their parent credential remains configured. A late
+keepalive returns 401 and cannot restore an expired token.
 
 Serialize client refreshes and replace both tokens together. Each rotation
 starts a new refresh lifetime and invalidates the previous access token,

@@ -88,6 +88,8 @@ pub struct Store {
     next_expiry: watch::Sender<Option<u64>>,
     modules: HashMap<Vec<u8>, (i64, Arc<policy::Runtime>)>,
     sessions: HashMap<i64, watch::Sender<()>>,
+    scope_deadlines: HashMap<Hash, watch::Sender<u64>>,
+    scope_requests: u8,
     // A second server could otherwise retain a stale cache after revocation.
     _lock: File,
 }
@@ -108,20 +110,68 @@ pub struct Lifetime {
     parent: Parent,
     expires_ms: Option<u64>,
     revoked: watch::Receiver<()>,
+    renewed: Option<watch::Receiver<u64>>,
 }
 
 impl Lifetime {
     pub fn valid(&self) -> bool {
-        self.revoked.has_changed().is_ok() && self.expires_ms.is_none_or(|t| t > now_ms())
+        self.revoked.has_changed().is_ok() && self.deadline().is_none_or(|t| t > now_ms())
+    }
+
+    fn deadline(&self) -> Option<u64> {
+        self.renewed
+            .as_ref()
+            .map(|r| *r.borrow())
+            .or(self.expires_ms)
     }
 
     pub async fn ended(mut self) {
-        if let Some(exp) = self.expires_ms {
-            let duration = Duration::from_millis(exp.saturating_sub(now_ms()));
-            let _ = tokio::time::timeout(duration, self.revoked.changed()).await;
-        } else {
-            let _ = self.revoked.changed().await;
+        loop {
+            let deadline = self.deadline();
+            tokio::select! {
+                biased;
+                changed = async {
+                    match &mut self.renewed {
+                        Some(renewed) => renewed.changed().await,
+                        None => std::future::pending().await,
+                    }
+                } => if changed.is_err() { return },
+                _ = self.revoked.changed() => return,
+                _ = async {
+                    match deadline {
+                        Some(exp) => tokio::time::sleep(Duration::from_millis(exp.saturating_sub(now_ms()))).await,
+                        None => std::future::pending().await,
+                    }
+                } => if self.deadline().is_none_or(|t| t <= now_ms()) { return },
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod keepalive_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn active_lifetime_observes_renewed_deadline() {
+        let (revocation, revoked) = watch::channel(());
+        let (renewal, renewed) = watch::channel(now_ms() + 100);
+        let lifetime = Lifetime {
+            parent: Parent::Static(digest("test"), "pasiv".into()),
+            expires_ms: Some(now_ms() + 100),
+            revoked,
+            renewed: Some(renewed),
+        };
+        let stream = tokio::spawn(lifetime.ended());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        renewal.send_replace(now_ms() + 200);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!stream.is_finished());
+        drop(revocation);
+        tokio::time::timeout(Duration::from_secs(1), stream)
+            .await
+            .unwrap()
+            .unwrap();
     }
 }
 
@@ -236,6 +286,8 @@ impl Store {
             next_expiry: watch::channel(None).0,
             modules: HashMap::new(),
             sessions: HashMap::new(),
+            scope_deadlines: HashMap::new(),
+            scope_requests: 0,
             _lock: lock,
         };
         let Some(identity_scope) = identity_scope else {
@@ -481,6 +533,57 @@ impl Store {
         Ok(Ok(exp - now))
     }
 
+    pub fn session_keepalive(&mut self, hash: Hash, config: &Config) -> Result<Http<u64>> {
+        let now = oauth::now();
+        let ttl = u64::from(config.access_ttl_seconds);
+        if let Some((id, refresh_exp)) = self
+            .db
+            .query_row(
+                "SELECT sessions.id,refresh_exp FROM sessions JOIN scoped_tokens ON session=id
+             WHERE hash=? AND sub IS NOT NULL AND access_exp>? AND refresh_exp>?",
+                params![hash, now, now],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, u64>(1)?)),
+            )
+            .optional()?
+        {
+            let expiry = (now + ttl).min(refresh_exp);
+            self.db.execute(
+                "UPDATE sessions SET access_exp=? WHERE id=?",
+                params![expiry, id],
+            )?;
+            let scopes = self
+                .db
+                .prepare("SELECT hash FROM scoped_tokens WHERE session=?")?
+                .query_map([id], |r| r.get::<_, Hash>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for scope in scopes {
+                if let Some(deadline) = self.scope_deadlines.get(&scope) {
+                    deadline.send_replace(expiry * 1000);
+                }
+            }
+            self.scope_deadlines
+                .retain(|_, deadline| deadline.receiver_count() > 0);
+            return Ok(Ok(expiry - now));
+        }
+        let Some((static_hash, _, _)) = self.static_scope(hash)? else {
+            return Ok(Err(Status::UNAUTHORIZED));
+        };
+        if !self.static_names.contains_key(&static_hash) {
+            return Ok(Err(Status::UNAUTHORIZED));
+        }
+        let expiry = now + ttl;
+        self.db.execute(
+            "UPDATE static_scopes SET expires=? WHERE hash=?",
+            params![expiry, hash],
+        )?;
+        if let Some(deadline) = self.scope_deadlines.get(&hash) {
+            deadline.send_replace(expiry * 1000);
+        }
+        self.scope_deadlines
+            .retain(|_, deadline| deadline.receiver_count() > 0);
+        Ok(Ok(expiry - now))
+    }
+
     fn static_scope(&self, hash: Hash) -> Result<Option<(Hash, String, u64)>> {
         Ok(self
             .db
@@ -561,6 +664,11 @@ impl Store {
     }
 
     pub fn session(&mut self, hash: Hash, config: &Config) -> Result<Option<Access>> {
+        self.scope_requests = self.scope_requests.wrapping_add(1);
+        if self.scope_requests == 0 {
+            self.scope_deadlines
+                .retain(|_, deadline| deadline.receiver_count() > 0);
+        }
         if let Some((key, weir, exp)) = self.static_scope(hash)? {
             let token = &config.static_tokens[&self.static_names[&key]];
             let target = &token.weirs[&weir];
@@ -570,6 +678,12 @@ impl Store {
                     parent: Parent::Static(key, target.clone()),
                     expires_ms: Some(exp * 1000),
                     revoked: self.static_lifetime.subscribe(),
+                    renewed: Some(
+                        self.scope_deadlines
+                            .entry(hash)
+                            .or_insert_with(|| watch::channel(exp * 1000).0)
+                            .subscribe(),
+                    ),
                 },
             }));
         }
@@ -609,6 +723,12 @@ impl Store {
                 parent: Parent::Subject(sub, weir),
                 expires_ms: Some(exp * 1000),
                 revoked,
+                renewed: Some(
+                    self.scope_deadlines
+                        .entry(hash)
+                        .or_insert_with(|| watch::channel(exp * 1000).0)
+                        .subscribe(),
+                ),
             },
         }))
     }
@@ -966,6 +1086,7 @@ impl Store {
                 parent: entry.parent.clone(),
                 expires_ms: entry.expires_ms,
                 revoked: entry.cancel.subscribe(),
+                renewed: None,
             },
         })
     }

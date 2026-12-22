@@ -386,6 +386,48 @@ async fn bearer_validation_and_refresh() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn scoped_session_keepalive_extends_access_without_rotation() -> Result<()> {
+    let (mut config, _provider, _dir) = fixture().await?;
+    config.access_ttl_seconds = 2;
+    config.refresh_ttl_seconds = 5;
+    let client = client()?;
+    let oidc = config.oidc.as_ref().unwrap().discover(&client).await?;
+    let (sub, credentials) = oidc
+        .login(
+            &client,
+            "https://weirwall.test/callback",
+            "test-code",
+            &secret(""),
+            60,
+        )
+        .await
+        .unwrap();
+    let mut store = Store::open(&config)?;
+    let pair = Pair::new(&config);
+    let access = pending(&mut store, &pair)?;
+    let user = store.user(sub);
+    assert!(store.login(&user, credentials, access)?);
+    let scope = digest("scope-keepalive");
+    assert_eq!(
+        store.mint(store::Credential::Access(access), "pasiv", scope, &config)?,
+        Ok(2)
+    );
+    assert_eq!(
+        store.session_keepalive(access, &config)?,
+        Err(Status::UNAUTHORIZED)
+    );
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert_eq!(store.session_keepalive(scope, &config)?, Ok(2));
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert!(store.identity(store::Credential::Access(scope))?.is_some());
+    assert_eq!(
+        store.session_keepalive(digest("unknown"), &config)?,
+        Err(Status::UNAUTHORIZED)
+    );
+    Ok(())
+}
+
 #[test]
 fn configuration_and_secrets_are_local_cbor_values() -> Result<()> {
     use weirwall_weir::Value::{Bytes, Integer, Map, Null};
@@ -1637,8 +1679,20 @@ async fn static_credential_and_scope_expiry() -> Result<()> {
     assert_eq!(store.mint(login(), "counts", hash, &config)?, Ok(300));
     let scope = || store::Credential::Access(hash);
     assert_eq!(store.identity(scope())?.flatten().unwrap().sub, "reader");
-    rusqlite::Connection::open(&config.database)?
-        .execute("UPDATE static_scopes SET expires=0", [])?;
+    let db = rusqlite::Connection::open(&config.database)?;
+    db.execute("UPDATE static_scopes SET expires=?", [oauth::now() + 1])?;
+    assert_eq!(store.session_keepalive(hash, &config)?, Ok(300));
+    let expires: u64 = db.query_row(
+        "SELECT expires FROM static_scopes WHERE hash=?",
+        [hash],
+        |r| r.get(0),
+    )?;
+    assert!(expires > oauth::now() + 1);
+    db.execute("UPDATE static_scopes SET expires=0", [])?;
+    assert_eq!(
+        store.session_keepalive(hash, &config)?,
+        Err(Status::UNAUTHORIZED)
+    );
     assert_eq!(store.identity(scope())?, None);
     assert!(store.session(hash, &config)?.is_none());
     assert!(store.identity(login())?.is_some());

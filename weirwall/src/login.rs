@@ -69,6 +69,18 @@ pub async fn token(
     Ok(Json(json!({"token":token, "expires_in":expires_in})))
 }
 
+pub async fn keepalive(State(app): State<App>, headers: HeaderMap) -> Http<Json<Value>> {
+    let access = super::store::Credential::parse(bearer(&headers)?)?;
+    let super::store::Credential::Access(hash) = access else {
+        return Err(Status::UNAUTHORIZED);
+    };
+    let server = app.clone();
+    let expires_in = app
+        .database(move |store| store.session_keepalive(hash, &server.config))
+        .await??;
+    Ok(Json(json!({"expires_in": expires_in})))
+}
+
 #[derive(Deserialize)]
 pub struct Link {
     request: String,
