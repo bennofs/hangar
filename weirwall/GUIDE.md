@@ -145,6 +145,29 @@ to 16 MiB. Only Hyperlight loads the compiled code.
 The service needs Linux with `memfd_create`, `close_range` and seccomp
 filter support. Compilation fails if the sandbox cannot be installed.
 
+### Memory pressure and delegation limits
+
+Set `MemoryPressureWatch=yes` in the systemd service to evict the least
+recently used idle Wasm sandbox on each cgroup memory pressure event.
+Each runtime keeps its initialized
+baseline in an anonymous file under `/var/tmp`, compressed with zstd at
+level 9. The next invocation verifies the archive and restores it in a
+private temporary directory. The cache lasts for the life of the runtime.
+The service needs writable temporary storage even when the watch is off.
+
+A shared sandbox alternates guest invocations between the owner and queued
+descendants. Children take turns in round-robin order and apply the same
+rule recursively. Idle branches consume no turns. For a grant with multiple
+parents, local calls use its deepest lineage. Upstream calls follow the
+edge actually used and retain the chain of callers.
+
+Each branch admits 16 direct operations, 24 from immediate children and
+24 from deeper descendants. These limits include open streams. Excess calls
+and upgrades receive HTTP 429. If descendants fill an ancestor's pool, their
+delegator can still make one direct call at a time. Admission includes one
+chain of forwarded requests. Parallel fan-out shares 64 extra connections
+at each upstream. Each sandbox queues at most 256 invocations.
+
 ## Deploy named weirs
 
 Define each deployment once in the top-level `weirs` object. Names may

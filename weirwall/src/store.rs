@@ -921,7 +921,10 @@ impl Store {
                     instances.insert(id, None);
                     continue;
                 };
-                node.fork(self.load_state(row.get(5)?, row.get(6)?)?)
+                node.fork(
+                    caller.context("missing fork caller")?,
+                    self.load_state(row.get(5)?, row.get(6)?)?,
+                )
             } else {
                 let mut parents = BTreeMap::new();
                 let mut edges = upstreams.query([id])?;
@@ -1064,7 +1067,7 @@ impl Store {
             Entry {
                 expires_ms,
                 parent: Parent::Grant(id),
-                instance: source.fork(shared),
+                instance: source.fork(&access.instance, shared),
                 cancel: watch::channel(()).0,
             },
         );
@@ -1089,6 +1092,14 @@ impl Store {
                 renewed: None,
             },
         })
+    }
+
+    pub fn runtimes(&self) -> Vec<Arc<policy::Runtime>> {
+        self.roots
+            .values()
+            .map(|node| node.runtime.clone())
+            .chain(self.modules.values().map(|(_, runtime)| runtime.clone()))
+            .collect()
     }
 
     pub fn runtime(&self, wasm: &[u8]) -> Option<Arc<policy::Runtime>> {

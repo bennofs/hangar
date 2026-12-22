@@ -32,6 +32,8 @@ libc = "0.2"
 listenfd = "1"
 socket2 = {version="0.6",features=["all"]}
 zstd = "0.13"
+tempfile = "3"
+tar = "0.4"
 seccompiler = "0.5"
 
 tokio-rustls = {version="0.26",default-features=false,features=["ring","tls12"]}
@@ -43,5 +45,4 @@ debug = 0
 
 [dev-dependencies]
 puressh = { version = "=0.2.10", default-features = false, features = ["server"] }
-tempfile = "3"
 rcgen = {version="0.14",default-features=false,features=["crypto","ring"]}

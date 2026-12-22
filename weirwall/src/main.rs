@@ -1,8 +1,10 @@
 mod compiler;
 mod connect;
+mod fair;
 mod login;
 mod oauth;
 mod policy;
+mod pressure;
 mod store;
 #[cfg(test)]
 mod tests;
@@ -633,11 +635,23 @@ async fn revoke(State(app): State<App>, headers: HeaderMap) -> Http<Status> {
     app.database(move |store| store.revoke(hash)).await
 }
 
-async fn call(State(app): State<App>, headers: HeaderMap, body: Bytes) -> Http<Response> {
+async fn call(State(app): State<App>, headers: HeaderMap, request: Request) -> Http<Response> {
     use weirwall_weir::UpstreamResponse;
     let token = bearer(&headers)?;
     let access = app.authenticate(token).await?;
     let weir_id = digest(token);
+    let _slot = access
+        .instance
+        .branch
+        .admit()
+        .map_err(|_| Status::TOO_MANY_REQUESTS)?;
+    let body = tokio::time::timeout(
+        Duration::from_secs(30),
+        axum::body::to_bytes(request.into_body(), LIMIT),
+    )
+    .await
+    .map_err(|_| Status::REQUEST_TIMEOUT)?
+    .map_err(|_| Status::PAYLOAD_TOO_LARGE)?;
     let response = tokio::select! {
         biased;
         _ = access.lifetime.ended() => return Err(Status::UNAUTHORIZED),
@@ -670,8 +684,14 @@ async fn stream(State(app): State<App>, mut req: Request) -> Http<Response> {
     {
         return Err(Status::UPGRADE_REQUIRED);
     }
+    let slot = access
+        .instance
+        .branch
+        .admit()
+        .map_err(|_| Status::TOO_MANY_REQUESTS)?;
     let upgrade = hyper::upgrade::on(&mut req);
     tokio::spawn(async move {
+        let _slot = slot;
         if let Ok(io) = upgrade.await {
             tokio::select! {
                 biased;
@@ -800,6 +820,7 @@ async fn serve(path: &str, activated: Vec<std::net::TcpListener>) -> Result<()> 
     let config: Config = serde_json::from_slice(&fs::read(path)?)?;
     let listeners = listeners(config.listen, activated).await?;
     let app = Server::open(config).await?;
+    pressure::watch(&app)?;
     serve_listeners(listeners, router(app)).await
 }
 

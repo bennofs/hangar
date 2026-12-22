@@ -1260,6 +1260,30 @@ async fn grow_one_byte_session_to_maximum() -> Result<()> {
 
 #[tokio::test]
 #[ignore = "requires KVM and release wasm examples"]
+async fn restore_idle_sandbox() -> Result<()> {
+    let instance = Instance::new(
+        policy::compile(&example("sequence")?)?,
+        BTreeMap::new(),
+        Env::default(),
+        1,
+    )
+    .await?;
+    let mut session = instance.connect();
+    for n in 1..=3 {
+        assert_eq!(
+            session
+                .invoke(&instance.env, Event::Request(vec![42]))
+                .await?,
+            [Action::Respond(vec![0x82, n, 0x41, 42])]
+        );
+        assert!(instance.runtime.evict());
+        assert!(!instance.runtime.evict());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires KVM and release wasm examples"]
 async fn persisted_delegation() -> Result<()> {
     let (config, provider, _dir) = fixture().await?;
     fs::write(&config.weirs["pasiv"].spec.wasm, example("namespace")?)?;
@@ -1269,6 +1293,18 @@ async fn persisted_delegation() -> Result<()> {
     let root = scoped(&app, &pair.access_token, "pasiv").await?;
     {
         let policy = app.authenticate(&root).await.unwrap().instance;
+        let cpu = serde_cbor::to_vec(&json!({"op":"cpu","vm":"dev","weight":250}))?;
+        let actions = policy
+            .connect()
+            .invoke(&policy.env, Event::Request(cpu))
+            .await?;
+        let [Action::Request { data, .. }] = &actions[..] else {
+            anyhow::bail!("expected an upstream CPU request");
+        };
+        assert_eq!(
+            serde_cbor::from_slice::<Value>(data)?,
+            json!({"namespace":"user-alice","op":"cpu","vm":"dev","weight":250})
+        );
         let copy = serde_cbor::to_vec(&json!({
             "version": 1, "op": "copy", "namespace": "foreign", "to_namespace": "other"
         }))?;

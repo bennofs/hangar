@@ -1,4 +1,7 @@
+mod cache;
+use crate::fair::{Branch, Scheduler};
 use anyhow::{Result, ensure};
+use cache::Cache;
 use hyperlight_wasm::{LoadedWasmSandbox, SandboxBuilder, Snapshot};
 use serde::Serialize;
 use std::{
@@ -117,6 +120,8 @@ impl Env {
 struct Sandbox {
     guest: LoadedWasmSandbox,
     baseline: Snapshot<LoadedWasmSandbox>,
+    // Hyperlight maps the OCI blobs. Drop their directory last.
+    _layout: Option<tempfile::TempDir>,
 }
 
 pub enum Runtime {
@@ -126,11 +131,13 @@ pub enum Runtime {
 }
 
 pub struct WasmRuntime {
-    sandbox: Arc<Mutex<Sandbox>>,
+    scheduler: Scheduler,
+    sandbox: Arc<Mutex<Cache>>,
     size: AtomicUsize,
 }
 
 pub struct Instance {
+    pub branch: Arc<Branch>,
     pub runtime: Arc<Runtime>,
     pub upstreams: BTreeMap<String, Arc<Instance>>,
     pub env: Env,
@@ -140,6 +147,7 @@ pub struct Instance {
 // One image per connection at each level of delegation. Never expose it
 // to the client or pass it between instances.
 pub struct Connection {
+    path: Vec<i64>,
     runtime: Arc<Runtime>,
     state: Vec<u8>,
 }
@@ -180,13 +188,27 @@ impl Runtime {
             })?;
             ensure!(ok == 1, "invalid weir configuration");
             let baseline = guest.snapshot()?;
-            anyhow::Ok(Sandbox { guest, baseline })
+            Cache::new(Sandbox {
+                guest,
+                baseline,
+                _layout: None,
+            })
         })
         .await??;
         Ok(Arc::new(Self::Wasm(WasmRuntime {
+            scheduler: Scheduler::default(),
             sandbox: Arc::new(Mutex::new(sandbox)),
             size: AtomicUsize::new(size),
         })))
+    }
+
+    pub fn idle_since(&self) -> Option<std::time::Instant> {
+        let Self::Wasm(wasm) = self else { return None };
+        wasm.sandbox.try_lock().ok()?.last_used()
+    }
+
+    pub fn evict(&self) -> bool {
+        matches!(self, Self::Wasm(wasm) if wasm.sandbox.try_lock().is_ok_and(|mut cache| cache.evict()))
     }
 
     pub fn size(&self) -> usize {
@@ -228,6 +250,13 @@ impl Instance {
             }
         }
         Arc::new(Self {
+            branch: Branch::new(
+                env.shared.id,
+                upstreams
+                    .values()
+                    .max_by_key(|p| p.branch.depth())
+                    .map(|p| p.branch.clone()),
+            ),
             subjects,
             runtime,
             upstreams,
@@ -235,8 +264,9 @@ impl Instance {
         })
     }
 
-    pub fn fork(&self, shared: Arc<WeirState>) -> Arc<Self> {
+    pub fn fork(&self, caller: &Instance, shared: Arc<WeirState>) -> Arc<Self> {
         Arc::new(Self {
+            branch: Branch::new(shared.id, Some(caller.branch.clone())),
             runtime: self.runtime.clone(),
             upstreams: self.upstreams.clone(),
             subjects: self.subjects.clone(),
@@ -264,6 +294,7 @@ impl Instance {
                 .map(|(alias, parent)| (alias.clone(), bind(parent, user, seen)))
                 .collect();
             let bound = Arc::new(Instance {
+                branch: node.branch.clone(),
                 runtime: node.runtime.clone(),
                 upstreams,
                 subjects: vec![user.clone()],
@@ -278,8 +309,14 @@ impl Instance {
         bind(self, &user, &mut BTreeMap::new())
     }
 
+    #[cfg(test)]
     pub fn connect(self: &Arc<Self>) -> Connection {
+        self.connection(&[])
+    }
+
+    pub fn connection(&self, callers: &[i64]) -> Connection {
         Connection {
+            path: self.branch.path(callers),
             state: Vec::new(),
             runtime: self.runtime.clone(),
         }
@@ -291,6 +328,7 @@ impl Connection {
         let Runtime::Wasm(runtime) = &*self.runtime else {
             anyhow::bail!("builtin has no sandbox")
         };
+        let turn = runtime.scheduler.enter(&self.path).await?;
         let mut sandbox = runtime.sandbox.clone().lock_owned().await;
         let mut input = std::mem::take(&mut self.state);
         let size = self.runtime.size();
@@ -298,10 +336,13 @@ impl Connection {
         let env = env.encode(&snapshot)?;
         drop(snapshot);
         let (state, actions) = spawn_blocking(move || {
+            let _turn = turn;
             input.resize(size, 0);
             let event = serde_cbor::to_vec(&event)?;
             ensure!(event.len() <= MAX_EVENT);
-            let Sandbox { guest, baseline } = &mut *sandbox;
+            let Sandbox {
+                guest, baseline, ..
+            } = sandbox.get()?;
             // Restore even after a trap or cancellation of the previous caller.
             guest.restore(baseline.clone())?;
             let mut output: Vec<u8> = timed(guest, |g| {

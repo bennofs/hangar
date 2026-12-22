@@ -121,6 +121,8 @@ struct Operation {
     weir_id: [u8; 32],
     app: crate::App,
     path: Vec<String>,
+    callers: Vec<i64>,
+    primary: bool,
     // Shared across the entire delegation tree, including sequential calls.
     remaining: Arc<AtomicUsize>,
 }
@@ -131,6 +133,8 @@ impl Operation {
             weir_id,
             app,
             path: Vec::new(),
+            callers: Vec::new(),
+            primary: true,
             remaining: Arc::new(AtomicUsize::new(128)),
         }
     }
@@ -182,6 +186,7 @@ impl Operation {
         id: RequestId,
         tx: Replies,
         children: &mut JoinSet<()>,
+        first: bool,
     ) -> Result<mpsc::Sender<Vec<u8>>> {
         self.remaining
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
@@ -191,9 +196,11 @@ impl Operation {
             .get(upstream)
             .ok_or_else(|| anyhow::anyhow!("unknown upstream"))?
             .clone();
-        let (sender, receiver) = mpsc::channel(8);
+        let (sender, receiver) = mpsc::channel(2);
         let mut op = self.clone();
+        op.primary &= first;
         op.path.push(upstream.to_owned());
+        op.callers.push(node.env.shared.id);
         children.spawn(async move {
             let result = op.run(parent, receiver, tx.clone(), id).await;
             let _ = tx.send((id, result.unwrap_or(Response::Error))).await;
@@ -211,6 +218,12 @@ impl Operation {
         id: RequestId,
     ) -> Pin<Box<dyn Future<Output = Result<Response>> + Send>> {
         Box::pin(async move {
+            // Admission already covers a single chain of forwarded calls.
+            // Charge parallel fan-out separately so it cannot block a
+            // delegator's own route through the same upstream.
+            let _slot = (!self.primary)
+                .then(|| node.branch.upstream())
+                .transpose()?;
             if matches!(&*node.runtime, crate::policy::Runtime::Connect) {
                 let subject = node.env.user.clone().map(|user| (self.app, user));
                 return crate::connect::run(requests, replies, id, subject).await;
@@ -219,8 +232,8 @@ impl Operation {
                 unix_socket(&self.app, &node, path, requests, replies, id).await?;
                 return Ok(Response::End);
             }
-            let mut connection = node.connect();
-            let (tx, mut rx) = mpsc::channel(8);
+            let mut connection = node.connection(&self.callers);
+            let (tx, mut rx) = mpsc::channel(2);
             let mut children = JoinSet::new();
             let mut streams = HashMap::<RequestId, (String, _)>::new();
             let mut open = true;
@@ -303,6 +316,7 @@ impl Operation {
                         }
                         Action::Request { upstream, id, data } => {
                             check(&data)?;
+                            let first = streams.is_empty();
                             let stream = match streams.entry(id) {
                                 std::collections::hash_map::Entry::Occupied(e) => {
                                     ensure!(
@@ -312,8 +326,14 @@ impl Operation {
                                     e.into_mut()
                                 }
                                 std::collections::hash_map::Entry::Vacant(e) => {
-                                    let sender =
-                                        self.open(&node, &upstream, id, tx.clone(), &mut children)?;
+                                    let sender = self.open(
+                                        &node,
+                                        &upstream,
+                                        id,
+                                        tx.clone(),
+                                        &mut children,
+                                        first,
+                                    )?;
                                     e.insert((upstream, sender))
                                 }
                             };
@@ -358,8 +378,8 @@ pub async fn tunnel(
     weir_id: [u8; 32],
 ) -> Result<()> {
     let (mut reader, mut writer) = tokio::io::split(client);
-    let (tx, requests) = mpsc::channel(8);
-    let (replies, mut rx) = mpsc::channel::<(RequestId, Response)>(8);
+    let (tx, requests) = mpsc::channel(2);
+    let (replies, mut rx) = mpsc::channel::<(RequestId, Response)>(2);
     let mut items = Items::default();
     let Some(first) = timeout(Duration::from_secs(30), items.next(&mut reader)).await?? else {
         return Ok(());
