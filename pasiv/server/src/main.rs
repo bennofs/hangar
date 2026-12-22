@@ -147,17 +147,9 @@ fn persistent_mode<'de, D: serde::Deserializer<'de>>(d: D) -> Result<BootMode, D
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum Checkpoint {
-    None,
-    Disk,
-    #[default]
-    Full,
-}
 enum Start {
     Cold,
-    Restore(PathBuf),
+    Restore(PathBuf, Saved),
 }
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -284,11 +276,8 @@ impl Default for Machine {
 }
 
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
 struct Observed {
     active: Option<BootMode>,
-    saved_devices: BTreeMap<String, Attachment>,
-    saved_mode: Option<BootMode>,
     plugged_mib: Option<u64>,
     balloon_mib: Option<u32>,
     oom: bool,
@@ -299,7 +288,6 @@ struct Observed {
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
-#[serde(default)]
 struct Runtime {
     #[serde(flatten)]
     observed: Observed,
@@ -316,7 +304,6 @@ struct Runtime {
     #[serde(skip)]
     gate: Option<Arc<UnixStream>>,
 
-    #[serde(default)]
     devices: BTreeMap<String, Attachment>,
     #[serde(skip)]
     cpus: u16,
@@ -332,7 +319,6 @@ struct Runtime {
     #[serde(skip)]
     balloon_pending: bool,
     // A replacement publishes a new storage directory without changing the VM ID.
-    #[serde(default)]
     storage: Option<String>,
 
     #[serde(skip)]
@@ -348,22 +334,24 @@ struct Runtime {
     #[serde(skip)]
     poweroff: Option<Arc<UnixStream>>,
 }
-// Publish a complete checkpoint with a single catalog transaction.
-#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum Slot {
-    A,
-    B,
+#[derive(Clone, Serialize, Deserialize)]
+struct Saved {
+    id: String,
+    mode: Option<BootMode>,
+    devices: BTreeMap<String, Attachment>,
 }
-
-impl Slot {
-    fn dir(self, vm: &Vm) -> PathBuf {
+impl Saved {
+    fn name(&self) -> String {
+        format!("checkpoint-{}", self.id)
+    }
+    fn dir(&self, vm: &Vm) -> PathBuf {
         vm.dir().join(self.name())
     }
-    fn name(self) -> &'static str {
-        match self {
-            Self::A => "checkpoint-a",
-            Self::B => "checkpoint-b",
+    fn kind(&self) -> Capture {
+        if self.mode.is_some() {
+            Capture::Full
+        } else {
+            Capture::Disk
         }
     }
 }
@@ -379,7 +367,7 @@ struct Vm {
     generation: u64,
     machine: Machine,
     live: Runtime,
-    checkpoint: Option<Slot>,
+    checkpoints: Vec<Saved>,
 }
 
 impl Vm {
@@ -389,18 +377,14 @@ impl Vm {
     fn mode(&self) -> BootMode {
         self.live.observed.active.unwrap_or(self.machine.boot.mode)
     }
-    fn saved(&self) -> Checkpoint {
-        match (self.checkpoint, self.live.observed.saved_mode) {
-            (None, _) => Checkpoint::None,
-            (_, None) => Checkpoint::Disk,
-            _ => Checkpoint::Full,
-        }
-    }
-    fn next_slot(&self) -> Slot {
-        if self.checkpoint == Some(Slot::A) {
-            Slot::B
-        } else {
-            Slot::A
+    fn saved(&self, id: Option<&str>) -> Result<&Saved> {
+        match id {
+            Some(id) => self
+                .checkpoints
+                .iter()
+                .find(|c| c.id == id)
+                .context("unknown checkpoint"),
+            None => self.checkpoints.last().context("no checkpoint"),
         }
     }
     fn storage(&self) -> &str {
@@ -458,8 +442,7 @@ impl Vm {
                 "memory_mib":observed.plugged_mib.filter(|_|observed.running),
                 "balloon_mib":observed.balloon_mib.filter(|_|observed.running),
                 "oom":(observed.running && !self.mode().firmware()).then_some(observed.oom),
-                "checkpoint":self.saved(),"checkpoint_slot":self.checkpoint,
-                "checkpoint_boot":observed.saved_mode,
+                "checkpoints":self.checkpoints.iter().map(|c| json!({"id":c.id,"kind":c.kind(),"boot":c.mode})).collect::<Vec<_>>(),
                 "boot":observed.active.filter(|_|observed.running),
                 "weirwall_url":network::weirwall::url(POOL.get().and_then(|p| p.weirwall), self.lease),
                 "network":self.lease.map(|l| l.addresses(self.mac_bytes(0)))
@@ -484,7 +467,7 @@ impl Vm {
                 applied_generation: 1,
                 ..Default::default()
             },
-            checkpoint: None,
+            checkpoints: vec![],
         })
     }
     fn validate(&self) -> Result<()> {
@@ -567,16 +550,10 @@ struct SpecUpdate {
 }
 
 #[derive(Serialize, Deserialize)]
-enum VmCommand {
-    Control(SupervisorOp),
-    Remove,
-}
-
-#[derive(Serialize, Deserialize)]
 struct VmRequest {
     namespace: String,
     vm: String,
-    command: VmCommand,
+    command: SupervisorOp,
 }
 
 impl Vm {

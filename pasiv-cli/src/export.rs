@@ -48,16 +48,12 @@ fn state_name(name: &str) -> bool {
         && !name.chars().any(char::is_control)
 }
 
-fn auxiliary_path(path: &str, checkpoint: bool) -> bool {
-    path == "tpm-state"
-        || (checkpoint
-            && (matches!(path, "checkpoint/tpm-state" | "checkpoint/disk")
-                || path
-                    .strip_prefix("checkpoint/volumes/")
-                    .is_some_and(|name| name != "root" && volume_name(name))
-                || path
-                    .strip_prefix("checkpoint/state/")
-                    .is_some_and(state_name)))
+fn checkpoint_file(path: &str) -> bool {
+    matches!(path, "tpm-state" | "disk")
+        || path
+            .strip_prefix("volumes/")
+            .is_some_and(|name| name != "root" && volume_name(name))
+        || path.strip_prefix("state/").is_some_and(state_name)
 }
 
 fn receive_file(input: &mut impl Read, file: File, size: u64) -> Result<()> {
@@ -91,23 +87,18 @@ fn extract(input: &mut impl Read, id: &str, raw_size: Option<u64>, path: &Path) 
     };
     ensure!(vm["vm"] == id, "The export belongs to a different VM");
     let settings_only = vm["spec"]["exportable"] == false;
-    let checkpoint = match vm["status"]["checkpoint"].as_str() {
-        Some("none") => false,
-        Some("disk" | "full") => !settings_only,
-        _ => bail!("Pasiv returned an invalid checkpoint type"),
-    };
+    let entries = vm["status"]["checkpoints"]
+        .as_array()
+        .context("Invalid checkpoint list")?;
     let spec = &vm["spec"];
-    let default_volumes = json!({"root":{}});
-    let volumes = spec
-        .get("volumes")
-        .unwrap_or(&default_volumes)
+    let volumes = spec["volumes"]
         .as_object()
         .context("Invalid exported volume table")?;
     let raw = spec["frozen"] == true
         && volumes.len() == 1
         && volumes.contains_key("root")
-        && (spec.get("disk").is_none()
-            || (spec["disk"]["volume"] == "root" && spec["disk"]["vm"].is_null()));
+        && spec["disk"]["volume"] == "root"
+        && spec["disk"]["vm"].is_null();
     let mut expected = std::collections::BTreeSet::new();
     if !settings_only {
         for name in volumes.keys() {
@@ -127,8 +118,22 @@ fn extract(input: &mut impl Read, id: &str, raw_size: Option<u64>, path: &Path) 
                 .context("Choose a destination file or directory")?,
         )?;
     let dir = tmp.path();
-    if checkpoint {
-        fs::create_dir_all(dir.join("checkpoint/state"))?;
+    let mut checkpoints = std::collections::BTreeSet::new();
+    if !settings_only {
+        for entry in entries {
+            let id = entry["id"].as_str().context("missing checkpoint ID")?;
+            ensure!(
+                id.len() == 24 && id.bytes().all(|b| b.is_ascii_hexdigit()),
+                "invalid checkpoint ID"
+            );
+            ensure!(
+                matches!(entry["kind"].as_str(), Some("disk" | "full")),
+                "invalid checkpoint kind"
+            );
+            let name = format!("checkpoint-{id}");
+            ensure!(checkpoints.insert(name.clone()), "duplicate checkpoint ID");
+            fs::create_dir_all(dir.join(name).join("state"))?;
+        }
     }
     if !settings_only && volumes.keys().any(|name| name != "root") {
         fs::create_dir(dir.join("volumes"))?;
@@ -136,13 +141,21 @@ fn extract(input: &mut impl Read, id: &str, raw_size: Option<u64>, path: &Path) 
     loop {
         match recv_limited(input, 512 << 10)? {
             Item::File { path, size } => {
+                let saved = path
+                    .split_once('/')
+                    .filter(|(dir, _)| checkpoints.contains(*dir));
                 ensure!(
-                    !settings_only && (expected.remove(&path) || auxiliary_path(&path, checkpoint)),
+                    !settings_only
+                        && (expected.remove(&path)
+                            || path == "tpm-state"
+                            || saved.is_some_and(|(_, file)| checkpoint_file(file))),
                     "Pasiv sent an unexpected file name {path:?}"
                 );
                 // Checkpoint volumes may differ from the current set.
-                if path.starts_with("checkpoint/volumes/") {
-                    fs::create_dir_all(dir.join("checkpoint/volumes"))?;
+                if let Some((name, file)) = saved
+                    && file.starts_with("volumes/")
+                {
+                    fs::create_dir_all(dir.join(name).join("volumes"))?;
                 }
                 // Exclusive creation rejects duplicate names, including filesystem aliases.
                 let file = File::options()
@@ -159,7 +172,11 @@ fn extract(input: &mut impl Read, id: &str, raw_size: Option<u64>, path: &Path) 
 
     let disk = dir.join("disk");
     ensure!(expected.is_empty(), "Missing exported files: {expected:?}");
-    let source = if !raw || settings_only || checkpoint || dir.join("tpm-state").try_exists()? {
+    let source = if !raw
+        || settings_only
+        || !checkpoints.is_empty()
+        || dir.join("tpm-state").try_exists()?
+    {
         serde_json::to_writer_pretty(File::create_new(dir.join("settings.json"))?, &vm)?;
         dir
     } else {
@@ -190,9 +207,9 @@ mod tests {
     fn frame(value: Value) -> Cbor {
         to_value(value).unwrap()
     }
-    fn begin(id: &str, checkpoint: &str) -> Cbor {
+    fn begin(id: &str, checkpoints: Value) -> Cbor {
         frame(
-            json!({"type":"begin","vm":{"vm":id,"spec":{"frozen":true},"status":{"checkpoint":checkpoint}}}),
+            json!({"type":"begin","vm":{"vm":id,"spec":{"frozen":true,"volumes":{"root":{}},"disk":{"volume":"root"}},"status":{"checkpoints":checkpoints}}}),
         )
     }
     fn file(path: &str) -> Cbor {
@@ -221,7 +238,7 @@ mod tests {
         let end = frame(json!({"type":"end_file"}));
         let done = frame(json!({"type":"done"}));
         let mut items = vec![
-            begin("v", "none"),
+            begin("v", json!([])),
             file("disk"),
             data(1),
             end.clone(),
@@ -246,15 +263,15 @@ mod tests {
     fn non_exportable_vm_keeps_only_settings_even_with_a_checkpoint() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let path = temp.path().join("out");
-        let vm = json!({"vm":"v","spec":{"exportable":false},"status":{"checkpoint":"full"}});
+        let vm = json!({"vm":"v","spec":{"exportable":false,"volumes":{"root":{}}},"status":{"checkpoints":[{"id":"1234567890abcdef12345678","kind":"full"}]}});
         let header = frame(json!({"type":"begin","vm":vm}));
         let done = frame(json!({"type":"done"}));
         assert!(unpack(&path, std::slice::from_ref(&header)).is_err());
         for name in [
             "disk",
             "tpm-state",
-            "checkpoint/disk",
-            "checkpoint/state/memory",
+            "checkpoint-1234567890abcdef12345678/disk",
+            "checkpoint-1234567890abcdef12345678/state/memory",
         ] {
             let items = [
                 header.clone(),
@@ -282,16 +299,25 @@ mod tests {
         unpack(
             &path,
             &[
-                begin("v", "disk"),
+                begin(
+                    "v",
+                    json!([{"id":"1234567890abcdef12345678","kind":"disk"}]),
+                ),
                 file("disk"),
                 end.clone(),
-                file("checkpoint/disk"),
+                file("checkpoint-1234567890abcdef12345678/disk"),
                 end,
                 frame(json!({"type":"done"})),
             ],
         )?;
-        assert!(path.join("checkpoint/disk").is_file());
-        assert_eq!(fs::read_dir(path.join("checkpoint/state"))?.count(), 0);
+        assert!(
+            path.join("checkpoint-1234567890abcdef12345678/disk")
+                .is_file()
+        );
+        assert_eq!(
+            fs::read_dir(path.join("checkpoint-1234567890abcdef12345678/state"))?.count(),
+            0
+        );
         Ok(())
     }
 
@@ -302,7 +328,7 @@ mod tests {
         let end = frame(json!({"type":"end_file"}));
         let done = frame(json!({"type":"done"}));
         let header = frame(
-            json!({"type":"begin","vm":{"vm":"v","status":{"checkpoint":"disk"},
+            json!({"type":"begin","vm":{"vm":"v","status":{"checkpoints":[{"id":"1234567890abcdef12345678","kind":"disk"}]},
             "spec":{"volumes":{"work.img":{}},"disk":{"volume":"root","vm":"peer"}}}}),
         );
         assert!(unpack(&path, &[header.clone(), done.clone()]).is_err());
@@ -328,14 +354,17 @@ mod tests {
                 header,
                 file("volumes/work.img"),
                 end.clone(),
-                file("checkpoint/volumes/old"),
+                file("checkpoint-1234567890abcdef12345678/volumes/old"),
                 end,
                 done,
             ],
         )?;
         assert!(!path.join("disk").exists());
         assert!(path.join("volumes/work.img").is_file());
-        assert!(path.join("checkpoint/volumes/old").is_file());
+        assert!(
+            path.join("checkpoint-1234567890abcdef12345678/volumes/old")
+                .is_file()
+        );
         Ok(())
     }
 
@@ -345,7 +374,7 @@ mod tests {
         let path = temp.path().join("out");
         let end = frame(json!({"type":"end_file"}));
         let header = frame(
-            json!({"type":"begin","vm":{"vm":"v","status":{"checkpoint":"none"},
+            json!({"type":"begin","vm":{"vm":"v","status":{"checkpoints":[]},
             "spec":{"frozen":true,"volumes":{"root":{},"data":{}},"disk":{"volume":"root"}}}}),
         );
         unpack(
@@ -372,24 +401,27 @@ mod tests {
         let end = frame(json!({"type":"end_file"}));
         let done = frame(json!({"type":"done"}));
         for (header, tail) in [
-            (begin("other", "none"), vec![end.clone(), done.clone()]),
-            (begin("v", "none"), vec![end.clone()]),
-            (begin("v", "none"), vec![done.clone()]),
+            (begin("other", json!([])), vec![end.clone(), done.clone()]),
+            (begin("v", json!([])), vec![end.clone()]),
+            (begin("v", json!([])), vec![done.clone()]),
             (
-                begin("v", "none"),
+                begin("v", json!([])),
                 vec![end.clone(), file("disk"), end.clone(), done.clone()],
             ),
-            (begin("v", "none"), vec![data(7), end.clone(), done.clone()]),
             (
-                begin("v", "none"),
+                begin("v", json!([])),
+                vec![data(7), end.clone(), done.clone()],
+            ),
+            (
+                begin("v", json!([])),
                 vec![data(u64::MAX), end.clone(), done.clone()],
             ),
             (
-                begin("v", "none"),
+                begin("v", json!([])),
                 vec![data(2), data(3), end.clone(), done.clone()],
             ),
             (
-                begin("v", "none"),
+                begin("v", json!([])),
                 vec![
                     frame(json!({"type":"data","offset":0,"data":[1]})),
                     end.clone(),
@@ -397,7 +429,7 @@ mod tests {
                 ],
             ),
             (
-                begin("v", "none"),
+                begin("v", json!([])),
                 vec![end, frame(json!({"error":"failed"})), done],
             ),
         ] {
@@ -407,21 +439,21 @@ mod tests {
             assert_eq!(fs::read_dir(temp.path())?.count(), 0);
         }
         for path in [
-            "checkpoint/volumes/..",
-            "checkpoint/volumes/../x",
-            "checkpoint/volumes/root",
-            "checkpoint/volumes/.hidden",
-            "checkpoint/volumes/a/b",
+            "volumes/..",
+            "volumes/../x",
+            "volumes/root",
+            "volumes/.hidden",
+            "volumes/a/b",
             "/disk",
             "../disk",
             "settings.json",
-            "checkpoint/state/..",
-            "checkpoint/state/../x",
-            "checkpoint/state/x\\y",
-            "checkpoint/state/",
-            "checkpoint/state/x:y",
+            "state/..",
+            "state/../x",
+            "state/x\\y",
+            "state/",
+            "state/x:y",
         ] {
-            assert!(!auxiliary_path(path, true));
+            assert!(!checkpoint_file(path));
         }
         Ok(())
     }

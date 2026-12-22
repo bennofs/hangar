@@ -15,7 +15,7 @@ pub fn clear(v: &Vm) -> Result<()> {
     Ok(())
 }
 
-pub fn prepare(v: &mut Vm, restore: bool) -> Result<()> {
+pub fn prepare(v: &mut Vm, start: &Start) -> Result<()> {
     let _guard = volumes::lock()?;
     clear(v)?;
     let dir = v.dir().join("pins");
@@ -29,12 +29,10 @@ pub fn prepare(v: &mut Vm, restore: bool) -> Result<()> {
             Ok((slot, device))
         })
         .collect::<Result<_>>()?;
-    if restore {
+    if let Start::Restore(_, checkpoint) = start {
         for (id, a) in &mut v.live.devices {
-            let saved = v
-                .live
-                .observed
-                .saved_devices
+            let saved = checkpoint
+                .devices
                 .get(id)
                 .context("checkpoint device layout changed")?;
             a.pci.clone_from(&saved.pci);
@@ -44,7 +42,7 @@ pub fn prepare(v: &mut Vm, restore: bool) -> Result<()> {
             );
         }
         ensure!(
-            v.live.devices.len() == v.live.observed.saved_devices.len(),
+            v.live.devices.len() == checkpoint.devices.len(),
             "checkpoint device removed"
         );
     }

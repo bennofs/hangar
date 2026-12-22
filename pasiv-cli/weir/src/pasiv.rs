@@ -66,6 +66,22 @@ pub(crate) enum BrokerOp {
         id: String,
     },
     Metrics {},
+    Replace {
+        #[serde(default)]
+        allowed_extensions: Vec<String>,
+        vm: String,
+        from: String,
+        if_hash: String,
+    },
+    Copy {
+        vm: String,
+        #[serde(
+            default,
+            deserialize_with = "destination",
+            skip_serializing_if = "Option::is_none"
+        )]
+        to_namespace: Option<String>,
+    },
     Vsock {
         vm: String,
         port: u32,
@@ -102,6 +118,12 @@ pub(crate) enum SupervisorOp {
     },
     Restore {
         vm: String,
+        #[serde(
+            default,
+            deserialize_with = "destination",
+            skip_serializing_if = "Option::is_none"
+        )]
+        checkpoint: Option<String>,
     },
     Stop {
         vm: String,
@@ -133,22 +155,6 @@ pub(crate) enum SupervisorOp {
     Hash {
         vm: String,
     },
-    Replace {
-        #[serde(default)]
-        allowed_extensions: Vec<String>,
-        vm: String,
-        from: String,
-        if_hash: String,
-    },
-    Copy {
-        vm: String,
-        #[serde(
-            default,
-            deserialize_with = "destination",
-            skip_serializing_if = "Option::is_none"
-        )]
-        to_namespace: Option<String>,
-    },
     Checkpoint {
         vm: String,
         #[serde(default)]
@@ -156,6 +162,12 @@ pub(crate) enum SupervisorOp {
     },
     Discard {
         vm: String,
+        #[serde(
+            default,
+            deserialize_with = "destination",
+            skip_serializing_if = "Option::is_none"
+        )]
+        checkpoint: Option<String>,
         #[serde(default)]
         kind: DiscardKind,
     },

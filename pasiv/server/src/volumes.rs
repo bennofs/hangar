@@ -43,7 +43,6 @@ pub struct Transition {
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Attachment {
-    #[serde(default)]
     pub id: String,
     pub reference: VolumeRef,
     pub ro: bool,

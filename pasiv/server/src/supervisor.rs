@@ -49,12 +49,10 @@ pub fn serve(id: &str) -> Result<()> {
     let mut config = None;
     let mut dirty = true;
     loop {
-        if vm.state == "deleted" {
-            break;
-        }
         if config.is_none() {
             match coordination::watch(id) {
-                Ok((watch, current)) => {
+                Ok(None) => break,
+                Ok(Some((watch, current))) => {
                     config = Some(watch);
                     vm.desired(current)?;
                     dirty = true;
@@ -220,7 +218,6 @@ pub fn serve(id: &str) -> Result<()> {
                     handle_connection(s, req, vm, &mut stopping, &mut pending, &mut exports)?;
                 }
                 if pending.is_none()
-                    && vm.state != "deleted"
                     && let Err(e) = vm.tick(&mut pending)
                 {
                     eprintln!("monitor: {e:#}");
@@ -297,7 +294,7 @@ impl<T: Send + 'static> Worker<T> {
     }
 }
 
-fn receive(s: &UnixStream, v: &Vm) -> Result<Option<VmCommand>> {
+fn receive(s: &UnixStream, v: &Vm) -> Result<Option<SupervisorOp>> {
     s.set_read_timeout(Some(Duration::from_secs(5)))?;
     s.set_write_timeout(Some(Duration::from_secs(5)))?;
     let Ok(req) = recv_limited::<VmRequest>(&mut BufReader::new(s), 64 << 20) else {
@@ -305,7 +302,7 @@ fn receive(s: &UnixStream, v: &Vm) -> Result<Option<VmCommand>> {
     };
     if req.vm != v.id || req.namespace != v.namespace {
         let _ = reply(s, Err(anyhow::anyhow!("unknown VM")));
-    } else if matches!(req.command, VmCommand::Control(SupervisorOp::Serial {})) {
+    } else if matches!(req.command, SupervisorOp::Serial {}) {
         match serial::read(v) {
             Ok(data) => {
                 let _ = send(s, &SerialData { data });
@@ -345,7 +342,7 @@ fn drain_pending_commands(
 
 fn handle_connection(
     s: UnixStream,
-    r: VmCommand,
+    r: SupervisorOp,
     vm: &mut Vm,
     stopping: &mut Option<UnixStream>,
     pending: &mut Option<Pending>,
@@ -356,12 +353,10 @@ fn handle_connection(
             let _ = reply(&s, Ok(value));
         }
         Ok(Response::Stopping) => *stopping = Some(s),
-        Ok(Response::Captured(worker)) => {
+        Ok(Response::Captured(mut capture)) => {
             let _ = send(&s, &json!({"type":"captured"}));
-            *pending = Some(Pending {
-                worker,
-                client: Some(s),
-            });
+            capture.client = Some(s);
+            *pending = Some(capture);
         }
         Ok(Response::Export(snapshot)) => match start_export(&s, snapshot) {
             Ok(worker) => exports.push(worker),
@@ -370,12 +365,7 @@ fn handle_connection(
             }
         },
         Err(e) => {
-            if !vm.graceful
-                && !matches!(
-                    vm.state.as_str(),
-                    "stopped" | "running" | "paused" | "deleted"
-                )
-            {
+            if !vm.graceful && !matches!(vm.state.as_str(), "stopped" | "running" | "paused") {
                 vm.recover()?;
             }
             let _ = reply(&s, Err(e));
@@ -387,7 +377,7 @@ fn handle_connection(
 enum Response {
     Immediate(Value),
     Stopping,
-    Captured(Option<SnapshotWorker>),
+    Captured(Pending),
     Export(export::Snapshot),
 }
 
@@ -428,15 +418,14 @@ pub(super) fn capacity(v: &mut Vm) -> Result<()> {
     }
     Ok(())
 }
-fn boot(v: &mut Vm, mode: BootMode, restore: bool) -> Result<()> {
+fn boot(v: &mut Vm, mode: BootMode, restore: Option<Saved>) -> Result<()> {
     v.live.observed.active = Some(mode);
     // A temporary tools boot and the next disk boot can have different RAM.
     capacity(v)?;
 
-    let start = if restore {
-        Start::Restore(v.checkpoint.context("no checkpoint")?.dir(v).join("state"))
-    } else {
-        Start::Cold
+    let start = match restore {
+        Some(saved) if saved.mode.is_some() => Start::Restore(saved.dir(v).join("state"), saved),
+        _ => Start::Cold,
     };
     v.live.observed.exit = None;
     let _ = fs::remove_file(v.dir().join("serial.log"));
@@ -470,38 +459,16 @@ fn launch(v: &Vm) -> Result<()> {
     }
     Ok(())
 }
-impl Vm {
-    // Publish the disk-only copy through the inactive slot. A failure leaves
-    // the full checkpoint reachable until the slot commits.
-    fn downgrade(&mut self) -> Result<()> {
-        self.live.observed.saved_mode = None;
-        self.live.observed.saved_devices.clear();
-        self.checkpoint = if self.checkpoint.is_some() {
-            let slot = self.next_slot();
-            let dst = slot.dir(self);
-            fs::create_dir(&dst)?;
-            runtime::clone_storage(
-                &self.checkpoint.context("missing checkpoint")?.dir(self),
-                &dst,
-            )?;
-            fs::create_dir(dst.join("state"))?;
-            Some(slot)
-        } else {
-            None
-        };
-        Ok(())
-    }
-}
-// Only the command loop publishes a finished slot. The worker never saves
-// its cloned VM, which would overwrite a concurrent resume or resize.
+// Only the command loop publishes completed captures.
 type SnapshotWorker = Worker<Result<()>>;
 struct Pending {
+    saved: Saved,
     worker: Option<SnapshotWorker>,
     client: Option<UnixStream>,
 }
 impl Pending {
     fn finish(self, v: &mut Vm) {
-        let full = self.worker.is_some();
+        let id = self.saved.id.clone();
         let result = self
             .worker
             .map_or(Ok(()), |worker| {
@@ -509,8 +476,8 @@ impl Pending {
                     .join()
                     .unwrap_or_else(|_| Err(anyhow::anyhow!("snapshot worker failed")))
             })
-            .and_then(|_| v.publish_checkpoint(full))
-            .map(|_| json!({"type":"done","vm":v.resource()}));
+            .and_then(|_| coordination::report(v, Report::Captured(self.saved)))
+            .map(|_| json!({"type":"done","checkpoint":id,"vm":v.resource()}));
         if result.is_err() {
             v.prune_checkpoints();
         }
@@ -588,23 +555,23 @@ impl Vm {
         }
         self.state("stopped")
     }
-    fn start(&mut self, restore: bool, temporary: Option<BootMode>) -> Result<()> {
-        coordination::report(
-            self,
-            if restore {
-                Report::Restore
-            } else {
-                Report::Start
-            },
-        )?;
+    fn start(&mut self, saved: Option<Saved>, temporary: Option<BootMode>) -> Result<()> {
+        let restore = saved.is_some();
+        let request = saved
+            .as_ref()
+            .map_or(Report::Start, |c| Report::Restore(c.id.clone()));
+        coordination::report(self, request)?;
         let mut next = self.clone();
-        if restore && let Some(slot) = next.checkpoint {
-            let src = slot.dir(&next);
+        if let Some(c) = &saved {
+            let src = c.dir(&next);
             volumes::restore(&mut next, &src)?;
         }
-        let saved = next.live.observed.saved_mode.filter(|_| restore);
-        let mode = saved.or(temporary).unwrap_or(next.machine.boot.mode);
-        boot(&mut next, mode, saved.is_some())?;
+        let mode = saved
+            .as_ref()
+            .and_then(|c| c.mode)
+            .or(temporary)
+            .unwrap_or(next.machine.boot.mode);
+        boot(&mut next, mode, saved)?;
         next.reconcile(false, None)?;
         launch(&next)?;
         next.state = "running".into();
@@ -626,7 +593,7 @@ impl Vm {
         // Never advertise stopped storage while another boot is imminent.
         self.state("restarting")?;
         self.cleanup()?;
-        self.start(false, None)
+        self.start(None, None)
     }
     fn set_paused(&mut self, paused: bool) -> Result<()> {
         let (before, after) = if paused {
@@ -649,55 +616,43 @@ impl Vm {
         if let Err(e) = runtime::clear_snapshot_files(self) {
             eprintln!("removing staged snapshot: {e}");
         }
-        for slot in [Slot::A, Slot::B] {
-            if Some(slot) != self.checkpoint
-                && let Err(e) = fs::remove_dir_all(slot.dir(self))
+        // Metadata commits first. Recovery can repeat any interrupted unlink.
+        let Ok(entries) = fs::read_dir(self.dir()) else {
+            return;
+        };
+        let committed: BTreeMap<_, _> = self
+            .checkpoints
+            .iter()
+            .map(|c| (c.id.as_str(), c))
+            .collect();
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(id) = name.to_str().and_then(|n| n.strip_prefix("checkpoint-")) else {
+                continue;
+            };
+            let path = match committed.get(id) {
+                Some(c) if c.mode.is_some() => continue,
+                Some(_) => entry.path().join("state"),
+                None => entry.path(),
+            };
+            if let Err(e) = fs::remove_dir_all(path)
                 && e.kind() != std::io::ErrorKind::NotFound
             {
-                eprintln!("removing unused checkpoint: {e}");
+                eprintln!("removing checkpoint files: {e}");
             }
         }
     }
-    fn publish_checkpoint(&mut self, full: bool) -> Result<()> {
-        let mut next = self.clone();
-        next.checkpoint = Some(self.next_slot());
-        next.live.observed.saved_mode = full.then(|| self.mode());
-        next.live.observed.saved_devices = if next.live.observed.saved_mode.is_some() {
-            self.live.devices.clone()
-        } else {
-            Default::default()
+
+    fn capture(&mut self, guest: bool, kind: Capture) -> Result<Pending> {
+        let saved = Saved {
+            id: random(12)?,
+            mode: (kind == Capture::Full).then(|| self.mode()),
+            devices: if kind == Capture::Full {
+                self.live.devices.clone()
+            } else {
+                Default::default()
+            },
         };
-        save(&mut next)?;
-        *self = next;
-        self.prune_checkpoints();
-        Ok(())
-    }
-    fn copy(&mut self, ns: &str) -> Result<Value> {
-        if self.state == "stopped" {
-            return coordination::call(Request::Copy(self.version(), ns.into()));
-        }
-        runtime::verify(self)?;
-        let running = self.state == "running";
-        if running {
-            if !self.mode().firmware() {
-                runtime::guest(self, Guest::Sync)?;
-            }
-            runtime::pause(self, true)?;
-        }
-        let result = (|| {
-            fault_point!("snapshot.paused");
-            coordination::call(Request::Copy(self.version(), ns.into()))
-        })();
-        if running
-            && result.is_err()
-            && let Err(e) = runtime::ensure_running(self)
-        {
-            self.shutdown()?;
-            return Err(e);
-        }
-        result
-    }
-    fn capture(&mut self, guest: bool, kind: Capture) -> Result<Option<SnapshotWorker>> {
         let running = self.state == "running";
         ensure!(running || self.state == "paused", "not running");
         let mut pending = guest;
@@ -710,7 +665,7 @@ impl Vm {
                 runtime::pause(self, true)?;
             }
             fault_point!("snapshot.paused");
-            let dir = self.next_slot().dir(self);
+            let dir = saved.dir(self);
             fs::create_dir(&dir)?;
             let gate = if kind == Capture::Full {
                 let _pins = runtime::devices::checkpoint(self)?;
@@ -719,7 +674,6 @@ impl Vm {
                 Some(gate)
             } else {
                 runtime::clone_storage(&self.dir(), &dir)?;
-                fs::create_dir(dir.join("state"))?;
                 None
             };
             if guest {
@@ -753,12 +707,16 @@ impl Vm {
                 return Err(e.context("recovering after capture"));
             }
         }
-        result
+        result.map(|worker| Pending {
+            saved,
+            worker,
+            client: None,
+        })
     }
-    fn handle(&mut self, r: VmCommand, busy: bool) -> Result<Response> {
+    fn handle(&mut self, op: SupervisorOp, busy: bool) -> Result<Response> {
         use SupervisorOp::*;
         ensure!(
-            !busy || matches!(r, VmCommand::Control(Resume {} | Metrics {})),
+            !busy || matches!(op, Resume {} | Metrics {}),
             "checkpoint in progress"
         );
         ensure!(!self.graceful, "VM is stopping");
@@ -773,18 +731,13 @@ impl Vm {
             let dir = File::open(self.dir())?;
             dir.lock()?;
             fault_point!("lock.vm.command");
+            ensure!(
+                load(&db()?, &self.namespace, &self.id)?.storage() == self.storage(),
+                "storage replaced"
+            );
             Some(dir)
         } else {
             None
-        };
-        let op = match r {
-            VmCommand::Control(op) => op,
-            VmCommand::Remove => {
-                ensure!(self.state == "stopped", "stop first");
-                coordination::call::<()>(Request::Delete(self.version()))?;
-                self.state = "deleted".into();
-                return Ok(Response::Immediate(json!({"deleted":true})));
-            }
         };
         ensure!(
             self.live.owned == self.machine.volumes
@@ -832,9 +785,11 @@ impl Vm {
                     }
                     _ => None,
                 };
-                self.start(false, mode)?
+                self.start(None, mode)?
             }
-            Restore {} => self.start(true, None)?,
+            Restore { checkpoint } => {
+                self.start(Some(self.saved(checkpoint.as_deref())?.clone()), None)?
+            }
             Pause {} => self.set_paused(true)?,
             Resume {} => self.set_paused(false)?,
             Restart {} | Stop {} => {
@@ -869,39 +824,17 @@ impl Vm {
                 return Ok(Response::Immediate(json!({})));
             }
             Hash {} => return Ok(Response::Immediate(json!({"hash":export::vm_hash(self)?}))),
-            Replace {
-                from,
-                if_hash,
-                allowed_extensions,
-                ..
-            } => {
-                *self = coordination::call(Request::Replace(
-                    self.version(),
-                    from,
-                    if_hash,
-                    allowed_extensions,
-                ))?;
-                capacity(self)?;
-            }
-            Copy { to_namespace } => {
-                return self
-                    .copy(&to_namespace.unwrap_or_else(|| self.namespace.clone()))
-                    .map(Response::Immediate);
-            }
             Checkpoint { kind } => return self.capture(false, kind).map(Response::Captured),
-            Discard { kind } => {
-                if kind == DiscardKind::All || self.saved() == crate::Checkpoint::Full {
-                    let mut next = self.clone();
-                    if kind == DiscardKind::All {
-                        next.checkpoint = None;
-                    }
-                    let result = next.downgrade().and_then(|_| save(&mut next));
-                    if result.is_ok() {
-                        *self = next;
-                    }
-                    self.prune_checkpoints();
-                    result?;
-                }
+            Discard { kind, checkpoint } => {
+                let _lock = if self.state != "stopped" {
+                    let lock = File::open(self.dir())?;
+                    lock.lock()?;
+                    Some(lock)
+                } else {
+                    None
+                };
+                coordination::report(self, Report::Discard(checkpoint, kind))?;
+                self.prune_checkpoints();
             }
         }
         Ok(Response::Immediate(self.resource()))
@@ -1017,12 +950,7 @@ impl Vm {
                 pmem::complete(self, false)?;
             } else {
                 match self.capture(true, Capture::Full) {
-                    Ok(worker) => {
-                        *pending = Some(Pending {
-                            worker,
-                            client: None,
-                        })
-                    }
+                    Ok(capture) => *pending = Some(capture),
                     Err(e) => eprintln!("guest checkpoint: {e:#}"),
                 }
             }
@@ -1050,7 +978,7 @@ mod tests {
             machine: Machine::default(),
             live: Runtime::default(),
             lease: None,
-            checkpoint: None,
+            checkpoints: vec![],
         };
         let request = |op| -> Result<_> {
             let client = UnixStream::connect_addr(&address)?;
@@ -1060,7 +988,7 @@ mod tests {
                 &VmRequest {
                     namespace: "test".into(),
                     vm: "vm".into(),
-                    command: VmCommand::Control(op),
+                    command: op,
                 },
             )?;
             Ok(BufReader::new(client))

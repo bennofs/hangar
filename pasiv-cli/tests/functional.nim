@@ -287,10 +287,12 @@ proc checkpoints() =
     pasiv("run", vm, "--initrd", "--blank", "-d", "--", "sh", "-c", "read line; printf second; exit 23")
     # Checkpoint syncs each managed guest, skipping firmware boots.
     # Choose disk alone for a cold restore. The default also saves RAM.
-    pasiv("checkpoint", vm, "--kind", "disk")
+    let disk = pasiv("checkpoint", vm, "--kind", "disk")
+    doAssert inspect(vm)["checkpoint_id"] == %disk
     doAssert inspect(vm)["checkpoint"] == %"disk"
     fails("checkpoint", vm, "--kind", "disk", "--compact")
-    pasiv("checkpoint", vm)
+    let full = pasiv("checkpoint", vm)
+    doAssert full != disk
     # Optionally shrink full Firecracker guests for the duration of capture.
     # The CLI restores memory after capture, before waiting for publication.
     # After an interruption check each VM and use pasiv resume or
@@ -311,16 +313,20 @@ proc checkpoints() =
     waitForStop(image)
     pasiv("rm", image)
 
-    # The copy keeps its checkpoint even after the original discards it.
+    # cp never syncs or pauses a live source. Its active disk is best effort.
+    # Restore a named checkpoint on the copy for a consistent branch.
     let restored = pasiv("cp", vm, cloneName)
     let saved = inspect(cloneName)
     doAssert saved["id"] == %restored and saved["state"] == %"stopped" and saved["checkpoint"] == %"full"
+    doAssert saved["checkpoints"] == inspect(vm)["checkpoints"]
+    pasiv("discard", cloneName, "--checkpoint", disk)
+    fails("restore", cloneName, "--checkpoint", disk)
     pasiv("discard", vm)
     pasiv("kill", vm)
     waitForStop(vm)
     pasiv("rm", vm)
 
-    pasiv("restore", cloneName)
+    pasiv("restore", cloneName, "--checkpoint", full)
     fails("restore", cloneName)
     doAssert "second" in pipeTo("go\n", 23, "attach", cloneName)
 
@@ -333,7 +339,11 @@ proc checkpoints() =
     doAssert inspect(cloneName)["running"].bval and inspect(cloneName)["checkpoint"] == %"full"
     pasiv("kill", cloneName)
     waitForStop(cloneName)
-    # Dropping RAM twice still leaves a disk checkpoint. The default drops both.
+    # Discard one RAM image, keeping that ID and its disk. Other IDs stay full.
+    pasiv("discard", cloneName, "--checkpoint", full, "--kind", "ram")
+    doAssert inspect(cloneName)["checkpoints"][0]["kind"] == %"disk"
+    doAssert inspect(cloneName)["checkpoint"] == %"full"
+    # Without an ID discard applies to every checkpoint.
     pasiv("discard", cloneName, "--kind", "ram")
     pasiv("discard", cloneName, "--kind", "ram")
     doAssert inspect(cloneName)["checkpoint"] == %"disk"

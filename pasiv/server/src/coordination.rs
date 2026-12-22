@@ -25,11 +25,6 @@ impl Version {
         ensure!(v.live.boot_id == self.boot, "stale boot");
         Ok(v)
     }
-    fn exact(&self, c: &Connection) -> Result<Vm> {
-        let v = self.load(c)?;
-        check_generation(self.generation, v.generation)?;
-        Ok(v)
-    }
 }
 
 // Only supervisor observations cross this boundary. Reservations and intent stay in the catalog.
@@ -37,7 +32,6 @@ impl Version {
 pub struct Status {
     state: String,
     graceful: bool,
-    checkpoint: Option<Slot>,
     observed: Observed,
     applied: u64,
     errors: BTreeMap<String, String>,
@@ -48,7 +42,6 @@ impl Vm {
         Box::new(Status {
             state: self.state.clone(),
             graceful: self.graceful,
-            checkpoint: self.checkpoint,
             observed: self.live.observed.clone(),
             applied: self.live.applied_generation,
             errors: self.live.errors.clone(),
@@ -66,7 +59,9 @@ pub enum DeviceOutcome {
 pub enum Report {
     Status(Box<Status>),
     Start,
-    Restore,
+    Restore(String),
+    Captured(Saved),
+    Discard(Option<String>, DiscardKind),
     BootBegin(BTreeMap<String, Attachment>, BTreeMap<String, Volume>),
     BootComplete(Box<Status>, BTreeMap<String, String>),
     Begin(volumes::Transition),
@@ -81,9 +76,6 @@ pub enum Request {
     Recover(String),
     Idle(String),
     Publish(Version, Report),
-    Copy(Version, String),
-    Replace(Version, String, String, Vec<String>),
-    Delete(Version),
 }
 
 // Closing a one-shot watch coalesces changes. Register before reading the
@@ -92,7 +84,7 @@ static WATCHES: Mutex<BTreeMap<String, UnixStream>> = Mutex::new(BTreeMap::new()
 pub fn wake(id: &str) {
     WATCHES.lock().unwrap().remove(id);
 }
-fn peers(v: &Vm) {
+pub fn peers(v: &Vm) {
     for link in v.machine.links.values() {
         wake(&link.vm);
     }
@@ -113,21 +105,6 @@ fn effective(c: &Connection, v: &Vm) -> Result<BTreeMap<String, Link>> {
     Ok(links)
 }
 
-// A supervisor can die while the broker is still cloning or retiring its
-// storage. Replacement recovery must wait before replaying that journal.
-fn journal_lock(id: &str) -> Arc<Mutex<()>> {
-    use std::sync::Weak;
-    static LOCKS: Mutex<BTreeMap<String, Weak<Mutex<()>>>> = Mutex::new(BTreeMap::new());
-    let mut locks = LOCKS.lock().unwrap();
-    locks.retain(|_, lock| lock.strong_count() != 0);
-    if let Some(lock) = locks.get(id).and_then(Weak::upgrade) {
-        return lock;
-    }
-    let lock = Arc::new(Mutex::new(()));
-    locks.insert(id.into(), Arc::downgrade(&lock));
-    lock
-}
-
 pub fn serve(s: UnixStream) {
     if let Err(e) = dispatch(&s) {
         let _ = send(&s, &Err::<(), _>(diagnostic(&e)));
@@ -137,21 +114,16 @@ pub fn serve(s: UnixStream) {
 fn dispatch(s: &UnixStream) -> Result<()> {
     let mut c = db()?;
     let request = recv_limited(&mut BufReader::new(s), 128 << 20)?;
-    let lock = match &request {
-        Request::Recover(id) => Some(journal_lock(id)),
-        Request::Copy(v, _) | Request::Replace(v, ..) | Request::Delete(v) => {
-            Some(journal_lock(&v.id))
-        }
-        _ => None,
-    };
-    let _guard = lock.as_ref().map(|l| l.lock().unwrap());
     match request {
         Request::Watch(id) => {
             WATCHES.lock().unwrap().insert(id.clone(), s.try_clone()?);
             let t = c.transaction()?;
-            let v = global_vm(&t, &id)?.context("unknown VM")?;
+            let Some(v) = global_vm(&t, &id)? else {
+                wake(&id);
+                return send(s, &Ok::<_, String>(None::<()>));
+            };
             let links = effective(&t, &v)?;
-            send(s, &Ok::<_, String>((v, links)))
+            send(s, &Ok::<_, String>(Some((v, links))))
         }
         Request::Publish(v, kind) => send(s, &Ok::<_, String>(publish(&mut c, v, kind)?)),
         Request::Idle(id) => {
@@ -159,7 +131,6 @@ fn dispatch(s: &UnixStream) -> Result<()> {
             send(s, &Ok::<_, String>(()))
         }
         Request::Recover(id) => {
-            recover_provisioning(&mut c, Some(&id))?;
             let vm = global_vm(&c, &id)?;
             if let Some(v) = &vm
                 && let Err(e) = control::reconcile(&mut c, v)
@@ -167,39 +138,6 @@ fn dispatch(s: &UnixStream) -> Result<()> {
                 eprintln!("recovering CPU: {e:#}");
             }
             send(s, &Ok::<_, String>(vm))
-        }
-        Request::Copy(v, ns) => {
-            let source = v.exact(&c)?;
-            let result = create_vm(&mut c, &ns, NewVm::Copy(&source))?;
-            send(s, &Ok::<_, String>(result))
-        }
-        Request::Replace(v, from, expected, allowed) => {
-            ensure!(from != v.id, "cannot replace a VM from itself");
-            let target = v.exact(&c)?;
-            ensure!(export::vm_hash(&target)? == expected, "VM hash mismatch");
-            let dir = load(&c, &target.namespace, &from)?.dir();
-            let lock = File::open(&dir)?;
-            lock.try_lock_shared().context("source VM busy")?;
-            fault_point!("lock.replace.source");
-            let source = load(&c, &target.namespace, &from)?;
-            ensure!(
-                source.dir() == dir
-                    && source.state == "stopped"
-                    && source.machine.volumes == source.live.owned,
-                "source VM busy"
-            );
-            let next = replace_contents(&mut c, &target, &source, &allowed, supervisor::capacity)?;
-            peers(&target);
-            peers(&next);
-            wake(&next.id);
-            send(s, &Ok::<_, String>(next))
-        }
-        Request::Delete(v) => {
-            let v = v.exact(&c)?;
-            delete(&v)?;
-            peers(&v);
-            wake(&v.id);
-            send(s, &Ok::<_, String>(()))
         }
     }
 }
@@ -241,11 +179,12 @@ impl Watch {
     }
 }
 
-pub fn watch(id: &str) -> Result<(Watch, Vm)> {
+pub fn watch(id: &str) -> Result<Option<(Watch, Vm)>> {
     let socket = connect(&Request::Watch(id.into()))?;
-    let (v, links) = recv_limited::<Result<_, String>>(&mut BufReader::new(&socket), 128 << 20)?
-        .map_err(anyhow::Error::msg)?;
-    Ok((Watch { socket, links }, v))
+    let snapshot =
+        recv_limited::<Result<Option<_>, String>>(&mut BufReader::new(&socket), 128 << 20)?
+            .map_err(anyhow::Error::msg)?;
+    Ok(snapshot.map(|(v, links)| (Watch { socket, links }, v)))
 }
 
 pub fn save(v: &mut Vm) -> Result<()> {
@@ -254,7 +193,7 @@ pub fn save(v: &mut Vm) -> Result<()> {
 pub fn report(v: &mut Vm, kind: Report) -> Result<()> {
     let boot = matches!(
         kind,
-        Report::Start | Report::Restore | Report::BootComplete(..)
+        Report::Start | Report::Restore(_) | Report::BootComplete(..)
     );
     let result: Vm = call(Request::Publish(v.version(), kind))?;
     if boot {
@@ -267,6 +206,7 @@ pub fn report(v: &mut Vm, kind: Report) -> Result<()> {
     if v.state == "stopped" && result.generation == v.generation {
         v.live.applied_generation = result.live.applied_generation;
     }
+    v.checkpoints = result.checkpoints;
     v.cpu_weight = result.cpu_weight;
     v.live.boot_id = result.live.boot_id;
     v.live.transition = result.live.transition;
@@ -286,13 +226,13 @@ pub fn update(c: &mut Connection, ns: &str, id: &str, change: &SpecUpdate) -> Re
     let m = &next.machine;
     ensure!(!m.frozen || stopped, "running VM");
     ensure!(
-        m.boot == v.machine.boot || (stopped && v.checkpoint.is_none()),
+        m.boot == v.machine.boot || (stopped && v.checkpoints.is_empty()),
         "configuration requires cold stopped VM"
     );
     ensure!(
         m.memory_mib == v.machine.memory_mib
             || m.boot.backend == Backend::Firecracker
-            || (stopped && v.saved() != Checkpoint::Full),
+            || (stopped && v.checkpoints.iter().all(|c| c.mode.is_none())),
         "Cloud Hypervisor memory changes require a stopped VM without a full checkpoint"
     );
     volumes::identify(&mut next, Some(&v))?;
@@ -328,7 +268,6 @@ impl Status {
         );
         v.state = self.state;
         v.graceful = self.graceful;
-        v.checkpoint = self.checkpoint;
         v.live.observed = self.observed;
         if generation == v.generation {
             v.live.errors = self.errors;
@@ -345,8 +284,7 @@ fn publish(c: &mut Connection, version: Version, kind: Report) -> Result<Vm> {
     let previous = v.state.clone();
     let storage = matches!(kind, Report::Storage(..));
     match kind {
-        Report::Start | Report::Restore => {
-            let restoring = matches!(kind, Report::Restore);
+        Report::Start | Report::Restore(_) => {
             ensure!(
                 matches!(v.state.as_str(), "stopped" | "restarting"),
                 "boot already in progress"
@@ -354,17 +292,46 @@ fn publish(c: &mut Connection, version: Version, kind: Report) -> Result<Vm> {
             check_generation(version.generation, v.generation)?;
             ensure!(!v.machine.frozen, "frozen VM");
             ensure!(v.live.owned == v.machine.volumes, "storage changes pending");
-            if restoring {
-                ensure!(v.checkpoint.is_some(), "no checkpoint");
+            v.state = if let Report::Restore(id) = kind {
+                v.saved(Some(&id))?;
                 volumes::can_retire(&t, &v)?;
+                "restoring"
+            } else {
+                "starting"
             }
-            v.state = if restoring { "restoring" } else { "starting" }.into();
+            .into();
             v.live.boot_id = random(12)?;
             v.live.errors.clear();
             v.live.applied_generation = 0;
             v.live.devices.clear();
             v.live.observed.running = false;
             v.live.observed.active = None;
+        }
+        Report::Captured(saved) => {
+            ensure!(
+                matches!(v.state.as_str(), "running" | "paused"),
+                "not running"
+            );
+            ensure!(
+                saved.id.len() == 24
+                    && saved.id.bytes().all(|b| b.is_ascii_hexdigit())
+                    && !v.checkpoints.iter().any(|c| c.id == saved.id),
+                "invalid checkpoint ID"
+            );
+            v.checkpoints.push(saved);
+        }
+        Report::Discard(id, discard) => {
+            if let Some(id) = &id {
+                v.saved(Some(id))?;
+            }
+            v.checkpoints.retain_mut(|c| {
+                if id.as_ref().is_some_and(|id| id != &c.id) {
+                    return true;
+                }
+                c.mode = None;
+                c.devices.clear();
+                discard == DiscardKind::Ram
+            });
         }
         Report::BootBegin(devices, volumes) => {
             // A boot reserves its entire device set once, fenced by the boot ID.
@@ -552,6 +519,58 @@ mod tests {
             "UPDATE vms SET status=? WHERE id=?",
             params![vm_status(v)?, v.id],
         )?;
+        Ok(())
+    }
+
+    #[test]
+    fn checkpoint_ids_survive_conversion_and_stale_status() -> Result<()> {
+        let mut c = Connection::open_in_memory()?;
+        schema(&c)?;
+        let mut v = fixture(&c)?;
+        running(&mut c, &mut v)?;
+        let first = random(12)?;
+        let second = random(12)?;
+        let capture = |id: &str| {
+            Report::Captured(Saved {
+                id: id.into(),
+                mode: Some(BootMode::Initrd),
+                devices: v.live.devices.clone(),
+            })
+        };
+        let a = publish(&mut c, v.clone(), capture(&first))?;
+        assert!(publish(&mut c, a.clone(), capture(&first)).is_err());
+        let b = publish(&mut c, a, capture(&second))?;
+        assert_eq!(b.saved(None)?.id, second);
+        let converted = publish(
+            &mut c,
+            b,
+            Report::Discard(Some(first.clone()), DiscardKind::Ram),
+        )?;
+        assert!(converted.saved(Some(&first))?.devices.is_empty());
+        let current = publish(&mut c, v.clone(), Report::Status(v.status()))?;
+        assert_eq!(current.checkpoints.len(), 2);
+        assert!(current.saved(Some(&first))?.kind() == Capture::Disk);
+        assert!(current.saved(None)?.kind() == Capture::Full);
+        let remaining = publish(
+            &mut c,
+            current,
+            Report::Discard(Some(second.clone()), DiscardKind::All),
+        )?;
+        assert_eq!(remaining.saved(None)?.id, first);
+        assert!(
+            publish(
+                &mut c,
+                remaining.clone(),
+                Report::Discard(Some(second), DiscardKind::All)
+            )
+            .is_err()
+        );
+        assert_eq!(
+            load(&c, &remaining.namespace, &remaining.id)?
+                .checkpoints
+                .len(),
+            1
+        );
         Ok(())
     }
 

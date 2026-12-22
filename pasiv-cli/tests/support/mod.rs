@@ -110,7 +110,7 @@ pub(super) fn state(listener: &TcpListener) {
             ],
             "vms":[
                 {"vm":"old","generation":2,"spec":{"frozen":true,"mode":"linux","init_args":["container"]}},
-                {"vm":"src","generation":3,"spec":{"frozen":false,"links":{},"mode":"linux","init_args":["container"],"uplink":"none"},"status":{"state":"stopped","checkpoint":"full"}}
+                {"vm":"src","generation":3,"spec":{"frozen":false,"links":{},"mode":"linux","init_args":["container"],"uplink":"none"},"status":{"state":"stopped","checkpoints":[{"id":"111111111111111111111111","kind":"disk"},{"id":"222222222222222222222222","kind":"full"}]}}
             ]
         }),
     );

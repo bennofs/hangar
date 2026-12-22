@@ -105,7 +105,7 @@ enum Op {
         #[arg(long)]
         json: bool,
     },
-    /// Copy a VM and its existing checkpoint into a stopped VM
+    /// Copy current storage and all checkpoints into a stopped VM. Live disks may be inconsistent.
     #[command(visible_alias = "copy")]
     Cp {
         source: String,
@@ -154,7 +154,7 @@ enum Op {
     #[command(about = "Show a VM by name or ID\n")]
     Inspect { vm: String },
 
-    /// Checkpoint one or more VMs together, leaving already paused VMs paused
+    /// Capture one or more VMs and print committed checkpoint IDs in argument order
     Checkpoint {
         #[arg(required = true, value_name = "VM")]
         targets: Vec<String>,
@@ -166,10 +166,17 @@ enum Op {
         compact: bool,
     },
     /// Roll a stopped VM back to its checkpoint and run it
-    Restore { vm: String },
-    #[command(about = "Discard the checkpoint without changing the current disk or runtime\n")]
+    Restore {
+        vm: String,
+        /// Restore this ID instead of the newest checkpoint
+        #[arg(long)]
+        checkpoint: Option<String>,
+    },
+    #[command(about = "Discard all checkpoints or just the specified ID\n")]
     Discard {
         vm: String,
+        #[arg(long)]
+        checkpoint: Option<String>,
         /// Drop RAM only to keep a disk checkpoint, or discard everything
         #[arg(long, default_value = "all", value_parser = ["ram", "all"])]
         kind: String,
@@ -283,7 +290,7 @@ enum Uplink {
 struct Run {
     vm: String,
 
-    /// Copy a VM, including any existing checkpoint
+    /// Copy storage and all checkpoints. Live disks may be inconsistent.
     #[arg(help_heading = "VM creation", short, long)]
     from: Option<String>,
     /// Fail if the VM does not exist
@@ -755,11 +762,26 @@ fn run() -> Result<()> {
                 .collect::<Result<Vec<_>>>()?;
             api.checkpoint(&vms, &kind, compact)
         }
-        Op::Discard { vm, kind } => {
-            api.mutate("discard", c.find(&vm)?, json!({"kind":kind}))?;
+        Op::Discard {
+            vm,
+            kind,
+            checkpoint,
+        } => {
+            let mut fields = json!({"kind":kind});
+            if let Some(id) = checkpoint {
+                fields["checkpoint"] = json!(id);
+            }
+            api.mutate("discard", c.find(&vm)?, fields)?;
             Ok(())
         }
-        Op::Restore { vm } => c.lifecycle("restore", &vm),
+        Op::Restore { vm, checkpoint } => {
+            let mut fields = json!({});
+            if let Some(id) = checkpoint {
+                fields["checkpoint"] = json!(id);
+            }
+            api.mutate("restore", c.find(&vm)?, fields)?;
+            Ok(())
+        }
         Op::Metrics { vm: Some(ref vm) } | Op::Serial { ref vm } => {
             let req = json!({"vm":c.find(vm)?["vm"]});
             if matches!(op, Op::Serial { .. }) {

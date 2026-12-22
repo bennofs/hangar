@@ -48,9 +48,9 @@ pub fn check() -> Result<()> {
         if let Some(l) = v.lease {
             leases.insert((v.id.clone(), l.guest.to_string(), l.subnet.to_string()));
         }
-        if let Some(slot) = v.checkpoint {
+        for slot in &v.checkpoints {
             ensure!(
-                slot.dir(v).join("state").is_dir(),
+                slot.dir(v).is_dir() && (slot.mode.is_none() || slot.dir(v).join("state").is_dir()),
                 "missing checkpoint for {}",
                 v.id
             );

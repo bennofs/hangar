@@ -38,7 +38,7 @@ fn directory(parent: &File, name: &str) -> Result<File> {
     Ok(openat(parent, name, READ | OFlags::DIRECTORY, Mode::empty())?.into())
 }
 
-fn sources(dir: &File, slot: Option<Slot>) -> Result<BTreeMap<String, File>> {
+pub fn sources(dir: &File, checkpoints: &[Saved]) -> Result<BTreeMap<String, File>> {
     let mut files = BTreeMap::new();
     let mut add = |parent: &File, prefix: &str, name: &str, optional: bool| -> Result<()> {
         let file = match openat(parent, name, READ, Mode::empty()) {
@@ -46,12 +46,7 @@ fn sources(dir: &File, slot: Option<Slot>) -> Result<BTreeMap<String, File>> {
             result => File::from(result?),
         };
         ensure!(file.metadata()?.is_file(), "expected regular file");
-        let exported = if prefix.ends_with("volumes/") {
-            &name[7..]
-        } else {
-            name
-        };
-        files.insert(format!("{prefix}{exported}"), file);
+        files.insert(format!("{prefix}{name}"), file);
         Ok(())
     };
     fn owned(dir: &File) -> Result<Vec<String>> {
@@ -71,16 +66,21 @@ fn sources(dir: &File, slot: Option<Slot>) -> Result<BTreeMap<String, File>> {
     }
     add(dir, "", "disk", true)?;
     for file in owned(dir)? {
-        add(dir, "volumes/", &file, false)?;
+        add(dir, "", &file, false)?;
     }
     add(dir, "", "tpm-state", true)?;
-    if let Some(slot) = slot {
-        let checkpoint = directory(dir, slot.name())?;
-        add(&checkpoint, "checkpoint/", "disk", true)?;
+    for saved in checkpoints {
+        let checkpoint = directory(dir, &saved.name())?;
+        let prefix = format!("{}/", saved.name());
+        add(&checkpoint, &prefix, "disk", true)?;
         for file in owned(&checkpoint)? {
-            add(&checkpoint, "checkpoint/volumes/", &file, false)?;
+            add(&checkpoint, &prefix, &file, false)?;
         }
-        add(&checkpoint, "checkpoint/", "tpm-state", true)?;
+        add(&checkpoint, &prefix, "tpm-state", true)?;
+        if saved.mode.is_none() {
+            continue;
+        }
+        let prefix = format!("{prefix}state/");
         let state = directory(&checkpoint, "state")?;
         for entry in Dir::read_from(&state)? {
             let entry = entry?;
@@ -92,8 +92,31 @@ fn sources(dir: &File, slot: Option<Slot>) -> Result<BTreeMap<String, File>> {
                 !name.contains(['\\', ':']) && !name.chars().any(char::is_control),
                 "invalid state filename"
             );
-            add(&state, "checkpoint/state/", name, false)?;
+            add(&state, &prefix, name, false)?;
         }
+    }
+    Ok(files)
+}
+
+// Open descriptors pin immutable checkpoints even after unlink. A stopped
+// disk also needs a stable view if its owner starts after we drop the lock.
+pub fn pin(dir: &File, vm: &Vm) -> Result<BTreeMap<String, File>> {
+    let mut files = sources(dir, &vm.checkpoints)?;
+    if vm.state != "stopped" {
+        return Ok(files);
+    }
+    for (path, file) in &mut files {
+        if path.contains('/') {
+            continue;
+        }
+        let clone = File::from(openat(
+            dir,
+            ".",
+            OFlags::TMPFILE | OFlags::RDWR | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        )?);
+        ioctl_ficlone(&clone, &*file).context("pinning storage")?;
+        *file = clone;
     }
     Ok(files)
 }
@@ -108,17 +131,7 @@ impl Snapshot {
             });
         }
         let dir = directory(&File::open(root())?, vm.storage())?;
-        let mut files = sources(&dir, vm.checkpoint)?;
-        for file in files.values_mut() {
-            let clone = File::from(openat(
-                &dir,
-                ".",
-                OFlags::TMPFILE | OFlags::RDWR | OFlags::CLOEXEC,
-                Mode::RUSR | Mode::WUSR,
-            )?);
-            ioctl_ficlone(&clone, &*file).context("snapshotting export")?;
-            *file = clone;
-        }
+        let files = pin(&dir, vm)?;
         Ok(Self {
             vm: vm.resource(),
             files,
@@ -129,6 +142,18 @@ impl Snapshot {
         send(&mut output, &Item::Begin { vm: &self.vm })?;
         let mut buf = vec![0; CHUNK];
         for (path, file) in self.files {
+            let (prefix, name) = path
+                .rsplit_once('/')
+                .map_or((String::new(), path.as_str()), |(p, n)| {
+                    (format!("{p}/"), n)
+                });
+            let path = if !prefix.ends_with("state/")
+                && let Some(volume) = name.strip_prefix("volume-")
+            {
+                format!("{prefix}volumes/{volume}")
+            } else {
+                path
+            };
             let size = file.metadata()?.len();
             send(&mut output, &Item::File { path: &path, size })?;
             for_data(&file, size, 1, &mut buf, |offset, data| {
@@ -192,21 +217,22 @@ pub fn vm_hash(vm: &Vm) -> Result<String> {
     let mut hash = blake3::Hasher::new_derive_key("pasiv VM contents v1");
     let mut buf = vec![0; CHUNK];
     let dir = directory(&File::open(root())?, vm.storage())?;
-    let files = sources(&dir, vm.checkpoint)?;
+    let files = sources(&dir, &vm.checkpoints)?;
     // Frozen is local lifecycle policy, retained by replace.
     let mut contents = vm.machine.clone();
     contents.frozen = false;
     for volume in contents.volumes.values_mut() {
         volume.id.clear();
     }
-    let mut saved = vm.live.observed.saved_devices.clone();
-    for a in saved.values_mut().filter(|a| a.reference.vm.is_none()) {
-        a.id.clear();
+    let mut checkpoints = vm.checkpoints.clone();
+    for c in &mut checkpoints {
+        for a in c.devices.values_mut().filter(|a| a.reference.vm.is_none()) {
+            a.id.clear();
+        }
     }
     hash.update(&serde_cbor::to_vec(&(
         &contents,
-        vm.live.observed.saved_mode,
-        &saved,
+        &checkpoints,
         files.len(),
     ))?);
     for (path, file) in files {
@@ -249,8 +275,7 @@ mod tests {
     fn metadata_only_export() -> Result<()> {
         let mut v = Vm::new("test", serde_json::from_value(json!({"exportable":false}))?)?;
         let vm = &mut v;
-        vm.checkpoint = Some(Slot::A);
-        vm.live.observed.saved_mode = Some(BootMode::Initrd);
+        vm.checkpoints.push(saved("a"));
         vm.live.observed.running = true;
         assert!(matches!(Snapshot::capture(vm), Err(e) if e.to_string() == "stop first"));
         vm.live.observed.running = false;
@@ -261,7 +286,7 @@ mod tests {
         let begin = recv::<Value>(&mut input)?;
         assert_eq!(begin, json!({"type":"begin","vm":vm.resource()}));
         assert_eq!(begin["vm"]["spec"]["exportable"], false);
-        assert_eq!(begin["vm"]["status"]["checkpoint"], "full");
+        assert_eq!(begin["vm"]["status"]["checkpoints"][0]["kind"], "full");
         assert_eq!(recv::<Value>(&mut input)?, json!({"type":"done"}));
         assert!(input.is_empty());
         Ok(())
@@ -300,6 +325,36 @@ mod tests {
         Ok(())
     }
 
+    fn saved(id: &str) -> Saved {
+        Saved {
+            id: id.into(),
+            mode: Some(BootMode::Initrd),
+            devices: Default::default(),
+        }
+    }
+    #[test]
+    fn pinned_checkpoints_survive_concurrent_unlink() -> Result<()> {
+        let base = env::temp_dir().join(random(12)?);
+        let mut vm = Vm::new("test", Machine::default())?;
+        vm.state = "running".into();
+        vm.checkpoints = vec![saved("one"), saved("two")];
+        for c in &vm.checkpoints {
+            let path = base.join(c.name());
+            fs::create_dir_all(path.join("state"))?;
+            fs::write(path.join("disk"), c.id.as_bytes())?;
+            fs::write(path.join("state/ram"), b"ram")?;
+        }
+        let files = pin(&File::open(&base)?, &vm)?;
+        fs::remove_dir_all(&base)?;
+        assert_eq!(files.len(), 4);
+        for c in &vm.checkpoints {
+            let mut buf = [0; 3];
+            files[&format!("{}/disk", c.name())].read_exact_at(&mut buf, 0)?;
+            assert_eq!(buf, c.id.as_bytes());
+        }
+        Ok(())
+    }
+
     #[test]
     fn only_active_regular_files() -> Result<()> {
         let base = env::temp_dir().join(random(12)?);
@@ -322,38 +377,38 @@ mod tests {
         ] {
             File::create(base.join(name))?;
         }
-        assert_eq!(sources(&dir, None)?.len(), 2);
+        assert_eq!(sources(&dir, &[])?.len(), 2);
         assert_eq!(
-            sources(&dir, Some(Slot::B))?
+            sources(&dir, &[saved("b")])?
                 .into_keys()
                 .collect::<Vec<_>>(),
             [
-                "checkpoint/disk",
-                "checkpoint/state/config.json",
-                "checkpoint/state/memory-ranges",
-                "checkpoint/state/ram",
-                "checkpoint/state/vm",
-                "checkpoint/tpm-state",
+                "checkpoint-b/disk",
+                "checkpoint-b/state/config.json",
+                "checkpoint-b/state/memory-ranges",
+                "checkpoint-b/state/ram",
+                "checkpoint-b/state/vm",
+                "checkpoint-b/tpm-state",
                 "disk",
                 "tpm-state"
             ]
         );
-        assert!(sources(&dir, Some(Slot::A)).is_err());
+        assert!(sources(&dir, &[saved("a")]).is_err());
         symlink("ram", state.join("link"))?;
-        assert!(sources(&dir, Some(Slot::B)).is_err());
+        assert!(sources(&dir, &[saved("b")]).is_err());
         fs::remove_file(base.join("tpm-state"))?;
-        assert_eq!(sources(&dir, None)?.len(), 1);
+        assert_eq!(sources(&dir, &[])?.len(), 1);
         symlink("missing", base.join("tpm-state"))?;
-        assert!(sources(&dir, None).is_err());
+        assert!(sources(&dir, &[]).is_err());
         fs::remove_file(base.join("tpm-state"))?;
         fs::remove_file(base.join("disk"))?;
         fs::remove_file(state.join("link"))?;
         File::create(base.join("volume-data"))?;
         File::create(active.join("volume-old"))?;
         File::create(base.join("block"))?;
-        let files = sources(&dir, Some(Slot::B))?;
-        assert!(files.contains_key("volumes/data"));
-        assert!(files.contains_key("checkpoint/volumes/old"));
+        let files = sources(&dir, &[saved("b")])?;
+        assert!(files.contains_key("volume-data"));
+        assert!(files.contains_key("checkpoint-b/volume-old"));
         assert!(!files.contains_key("disk") && !files.contains_key("block"));
         fs::remove_dir_all(base)?;
         Ok(())

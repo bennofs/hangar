@@ -226,12 +226,29 @@ fn checkpoint_and_discard_choose_their_own_kind() {
             );
             if args[0] == "checkpoint" {
                 reply(&socket, json!({"type":"captured"}));
-                reply(&socket, json!({"type":"done","vm":{"vm":"src"}}));
+                reply(
+                    &socket,
+                    json!({"type":"done","checkpoint":"saved","vm":{"vm":"src"}}),
+                );
             } else {
                 reply(&socket, json!({}));
             }
         });
         assert!(output.status.success(), "{output:?}");
+        if args[0] == "checkpoint" {
+            assert_eq!(output.stdout, b"saved\n");
+        }
+    }
+    for op in ["restore", "discard"] {
+        let output = run(&[op, "builder", "--checkpoint", "saved"], |l| {
+            state(l);
+            let s = accept(l);
+            let req = request(&s);
+            assert_eq!(req["op"], op);
+            assert_eq!(req["checkpoint"], "saved");
+            reply(&s, json!({}));
+        });
+        assert!(output.status.success());
     }
     let output = run(
         &["checkpoint", "builder", "--kind", "disk", "--compact"],
@@ -368,6 +385,7 @@ fn inspect_shows_vm_name_and_source() {
     assert_eq!(info["name"], "builder");
     assert_eq!(info["vm"], "src");
     assert_eq!(info["checkpoint"], "full");
+    assert_eq!(info["checkpoint_id"], "222222222222222222222222");
     for target in ["side", "base/cache", "builder/missing"] {
         assert!(!run(&["inspect", target], state).status.success());
     }
@@ -531,7 +549,10 @@ fn checkpoint_coordinates_running_and_paused_vms() {
                 if case == "publish" && id == "waiting" {
                     reply(&s, json!({"error":"publish failed"}));
                 } else {
-                    reply(&s, json!({"type":"done","vm":{"vm":id}}));
+                    reply(
+                        &s,
+                        json!({"type":"done","checkpoint":"saved","vm":{"vm":id}}),
+                    );
                 }
             }
         });
@@ -627,7 +648,12 @@ fn compact_restores_after_success_failure_and_concurrent_edits() {
                 reply(&s, json!({"type":"captured"}));
                 s
             });
-            let finish = || reply(&capture, json!({"type":"done","vm":{"vm":"v"}}));
+            let finish = || {
+                reply(
+                    &capture,
+                    json!({"type":"done","checkpoint":"saved","vm":{"vm":"v"}}),
+                )
+            };
             if case == "second-vm" {
                 assert_eq!(
                     request(&capture),
@@ -684,7 +710,10 @@ fn compact_restores_after_success_failure_and_concurrent_edits() {
             if !matches!(case, "failure" | "second-vm") {
                 finish();
                 if let Some(s) = other {
-                    reply(&s, json!({"type":"done","vm":{"vm":"side"}}));
+                    reply(
+                        &s,
+                        json!({"type":"done","checkpoint":"saved","vm":{"vm":"side"}}),
+                    );
                 }
             }
         });
@@ -921,7 +950,7 @@ fn copy_binds_a_stopped_vm_without_freezing_or_starting_it() {
             assert_eq!(request(&s), json!({"version":1,"op":"copy","vm":"src"}));
             reply(
                 &s,
-                json!({"vm":"new","status":{"state":"stopped","checkpoint":"full"}}),
+                json!({"vm":"new","status":{"state":"stopped","checkpoints":[{"id":"1234567890abcdef12345678","kind":"full"}]}}),
             );
             record(l, json!({"source":"builder"}));
             let s = accept(l);
@@ -1605,12 +1634,12 @@ fn export_vm_streams_sparse_checkpoint() {
     use std::os::unix::fs::{FileExt, MetadataExt};
     let temp = tempfile::tempdir().unwrap();
     let dest = temp.path().join("copy");
-    let vm = json!({"vm":"src","status":{"checkpoint":"full"}});
+    let vm = json!({"vm":"src","spec":{"volumes":{"root":{}},"disk":{"volume":"root"}},"status":{"checkpoints":[{"id":"1234567890abcdef12345678","kind":"full"}]}});
     let paths = [
-        "checkpoint/state/ram",
+        "checkpoint-1234567890abcdef12345678/state/ram",
         "disk",
-        "checkpoint/tpm-state",
-        "checkpoint/disk",
+        "checkpoint-1234567890abcdef12345678/tpm-state",
+        "checkpoint-1234567890abcdef12345678/disk",
         "tpm-state",
     ];
     let offset = 1u64 << 33;
@@ -1783,7 +1812,7 @@ fn export_disconnect_before_done_removes_staging() {
         assert_eq!(request(&s), json!({"version":1,"op":"export","vm":"src"}));
         reply(
             &s,
-            json!({"type":"begin","vm":{"vm":"src","status":{"checkpoint":"none"}}}),
+            json!({"type":"begin","vm":{"vm":"src","spec":{"volumes":{"root":{}},"disk":{"volume":"root"}},"status":{"checkpoints":[]}}}),
         );
         reply(&s, json!({"type":"file","path":"disk","size":512}));
         export_data(&s, 0, vec![255; 512]);

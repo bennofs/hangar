@@ -175,7 +175,12 @@ impl Api {
         }
         for (id, mut reader) in streams {
             match recv::<Value>(&mut reader) {
-                Ok(frame) if frame["type"] == "done" && frame["vm"]["vm"] == *id => (),
+                Ok(frame) if frame["type"] == "done" && frame["vm"]["vm"] == *id => {
+                    match frame["checkpoint"].as_str() {
+                        Some(saved) if !saved.is_empty() => println!("{saved}"),
+                        _ => errors.push(format!("{id}: missing checkpoint ID")),
+                    }
+                }
                 Ok(_) => errors.push(format!("{id}: invalid checkpoint completion")),
                 Err(e) => errors.push(format!("{id}: {}", error::message(&e))),
             }

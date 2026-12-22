@@ -164,7 +164,11 @@ impl<'a> Catalog<'a> {
         v["addresses"] = status["network"].clone();
         v["running"] = status["running"].clone();
         v["exit"] = status["exit"].clone();
-        v["checkpoint"] = status["checkpoint"].clone();
+        let checkpoints = &status["checkpoints"];
+        let latest = checkpoints.as_array().and_then(|entries| entries.last());
+        v["checkpoint"] = latest.map_or(json!("none"), |c| c["kind"].clone());
+        v["checkpoint_id"] = latest.map_or(Value::Null, |c| c["id"].clone());
+        v["checkpoints"] = checkpoints.clone();
         if frozen {
             v["restore"] = cfg.clone();
             v["restore"]["command"] = v["command"].clone();

@@ -18,15 +18,18 @@ fn unpack<T: serde::de::DeserializeOwned>(b: Vec<u8>) -> Result<T> {
         64 << 20,
     )?)?)
 }
-pub fn init() -> Result<BTreeSet<String>> {
+pub fn init() -> Result<()> {
     let mut c = db()?;
     schema(&c)?;
-    recover_provisioning(&mut c, None)?;
-    // A stopped source can still own an interrupted copy after a host restart.
-    let mut q =
-        c.prepare("SELECT DISTINCT supervisor FROM storage_journal WHERE supervisor IS NOT NULL")?;
-    Ok(q.query_map([], |row| row.get(0))?
-        .collect::<rusqlite::Result<_>>()?)
+    // Only the broker stages and retires VM storage. Replay before accepting requests.
+    let ids = c
+        .prepare("SELECT vm FROM storage_journal")?
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for id in ids {
+        rollback_provisioning(&mut c, &id)?;
+    }
+    Ok(())
 }
 pub(super) fn schema(c: &Connection) -> Result<()> {
     c.execute_batch(
@@ -50,7 +53,7 @@ pub(super) fn schema(c: &Connection) -> Result<()> {
     );
     CREATE INDEX IF NOT EXISTS metadata_owner ON metadata(namespace,owner_vm);
     CREATE TABLE IF NOT EXISTS storage_journal(
-        vm TEXT PRIMARY KEY NOT NULL, supervisor TEXT REFERENCES vms(id)
+        vm TEXT PRIMARY KEY NOT NULL
     );
     CREATE TABLE IF NOT EXISTS leases(vm TEXT PRIMARY KEY REFERENCES vms(id) ON DELETE CASCADE, guest TEXT UNIQUE, subnet TEXT UNIQUE);
     CREATE TABLE IF NOT EXISTS events(
@@ -73,7 +76,7 @@ fn vms(c: &Connection, ns: Option<&str>, id: Option<&str>) -> Result<Vec<Vm>> {
     ))?;
     stmt.query(args)?
         .and_then(|row| {
-            let (live, checkpoint, lease, state, graceful) = unpack(row.get(4)?)?;
+            let (live, checkpoints, lease, state, graceful) = unpack(row.get(4)?)?;
             Ok(Vm {
                 id: row.get(0)?,
                 namespace: row.get(1)?,
@@ -81,7 +84,7 @@ fn vms(c: &Connection, ns: Option<&str>, id: Option<&str>) -> Result<Vec<Vm>> {
                 machine: unpack(row.get(3)?)?,
                 cpu_weight: row.get(5)?,
                 live,
-                checkpoint,
+                checkpoints,
                 lease,
                 state,
                 graceful,
@@ -148,7 +151,7 @@ pub(super) fn event(c: &Connection, ns: &str, v: &Value) -> Result<()> {
     Ok(())
 }
 pub(super) fn vm_status(v: &Vm) -> Result<Vec<u8>> {
-    pack(&(&v.live, v.checkpoint, v.lease, &v.state, v.graceful))
+    pack(&(&v.live, &v.checkpoints, v.lease, &v.state, v.graceful))
 }
 pub fn cpu_weight(c: &Connection, id: &str) -> Result<u16> {
     Ok(c.query_row(
@@ -196,7 +199,7 @@ pub fn delete(v: &Vm) -> Result<()> {
     );
     volumes::can_retire(&t, &current)?;
     delete_owned_metadata(&t, &v.namespace, &v.id)?;
-    journal_storage(&t, v, None)?;
+    journal_storage(&t, v)?;
     ensure!(
         t.execute(
             "DELETE FROM vms WHERE namespace=? AND id=?",
@@ -450,25 +453,20 @@ fn watch_events(
     }
 }
 
-fn journal_storage(t: &Transaction, vm: &Vm, supervisor: Option<&str>) -> Result<()> {
-    t.execute(
-        "INSERT INTO storage_journal(vm,supervisor) VALUES(?,?)",
-        params![vm.storage(), supervisor],
-    )?;
+fn journal_storage(t: &Transaction, vm: &Vm) -> Result<()> {
+    t.execute("INSERT INTO storage_journal(vm) VALUES(?)", [vm.storage()])?;
     Ok(())
 }
 
 fn stage_storage(
     c: &mut Connection,
-    supervisor: Option<&str>,
     vm: &mut Vm,
-
     commit: impl FnOnce(&mut Connection, &mut Vm) -> Result<()>,
 ) -> Result<()> {
     let t = c.transaction_with_behavior(Immediate)?;
     fault_point!("lock.catalog.stage");
     ensure!(!vm.dir().try_exists()?, "VM directory already exists");
-    journal_storage(&t, vm, supervisor)?;
+    journal_storage(&t, vm)?;
     t.commit()?;
 
     // Never hold the catalog write lock while copying disks or booting.
@@ -481,13 +479,13 @@ fn stage_storage(
 
 pub enum NewVm<'a> {
     Blank(Machine),
-    Copy(&'a Vm),
+    Copy(&'a Vm, BTreeMap<String, File>),
 }
 
 pub fn create_vm(c: &mut Connection, ns: &str, new: NewVm<'_>) -> Result<Value> {
     let (machine, source) = match new {
         NewVm::Blank(m) => (m, None),
-        NewVm::Copy(src) => {
+        NewVm::Copy(src, files) => {
             let mut m = src.machine.clone();
             m.frozen = false;
             m.links.clear();
@@ -500,34 +498,25 @@ pub fn create_vm(c: &mut Connection, ns: &str, new: NewVm<'_>) -> Result<Value> 
                     r.vm = None;
                 }
             }
-            (m, Some(src))
+            (m, Some((src, files)))
         }
     };
     let mut v = Vm::new(ns, machine)?;
     volumes::identify(&mut v, None)?;
     v.live.owned = v.machine.volumes.clone();
     v.validate()?;
-    stage_storage(c, source.map(|src| src.id.as_str()), &mut v, |c, v| {
+    let blank = source.is_none();
+    stage_storage(c, &mut v, |c, v| {
         fs::create_dir(v.dir())?;
-        if let Some(src) = source {
-            copy_files(v, src, None)?;
-            fault_point!("storage.ready");
-            if src.state == "running" {
-                runtime::ensure_running(src)?;
-            }
+        if let Some((src, files)) = source {
+            copy_files(v, src, files)?;
         } else {
             volumes::provision(v)?;
-            fault_point!("storage.ready");
         }
+        fault_point!("storage.ready");
         let t = c.transaction_with_behavior(Immediate)?;
         fault_point!("lock.catalog.create");
-        if let Some(src) = source {
-            let current = load(&t, &src.namespace, &src.id)?;
-            ensure!(
-                src.generation == current.generation && src.live.boot_id == current.live.boot_id,
-                "source changed"
-            );
-        } else {
+        if blank {
             volumes::validate_imports(&t, v, None)?;
         }
         t.execute("INSERT OR IGNORE INTO namespaces(name) VALUES(?)", [ns])?;
@@ -548,55 +537,50 @@ pub fn create_vm(c: &mut Connection, ns: &str, new: NewVm<'_>) -> Result<Value> 
     Ok(v.resource())
 }
 
-fn copy_files(v: &mut Vm, from: &Vm, destination: Option<Slot>) -> Result<()> {
+fn copy_files(v: &mut Vm, from: &Vm, files: BTreeMap<String, File>) -> Result<()> {
     let dir = v.dir();
-    runtime::clone_storage(&from.dir(), &dir)?;
-    if let Some(slot) = from.checkpoint {
-        let src = slot.dir(from);
-        let slot = destination.unwrap_or(slot);
-        let dst = slot.dir(v);
-        fs::create_dir(&dst)?;
-        runtime::clone_storage(&src, &dst)?;
-        let state = dst.join("state");
-        fs::create_dir(&state)?;
-        for e in fs::read_dir(src.join("state"))? {
-            let e = e?;
-            let target = state.join(e.file_name());
-            if from.machine.boot.backend == Backend::Firecracker && e.file_name() == "ram" {
-                // Firecracker maps the read-only backing privately on restore.
-                runtime::verify_ram(&e.path())?;
-                fs::hard_link(e.path(), target)?;
-            } else {
-                runtime::clone_file(&e.path(), &target, 0o444)?;
-            }
+    v.checkpoints.clone_from(&from.checkpoints);
+    for saved in &mut v.checkpoints {
+        let path = dir.join(saved.name());
+        fs::create_dir(&path)?;
+        if saved.mode.is_some() {
+            fs::create_dir(path.join("state"))?;
         }
-        fs::set_permissions(state, fs::Permissions::from_mode(0o555))?;
-        v.checkpoint = Some(slot);
-        v.live.observed.saved_mode = from.live.observed.saved_mode;
-        v.live
-            .observed
-            .saved_devices
-            .clone_from(&from.live.observed.saved_devices);
-        for a in v
-            .live
-            .observed
-            .saved_devices
+        for a in saved
+            .devices
             .values_mut()
             .filter(|a| a.reference.vm.is_none())
         {
+            let name = &a.reference.volume;
             if from
                 .machine
                 .volumes
-                .get(&a.reference.volume)
+                .get(name)
                 .is_some_and(|src| src.id == a.id)
-                && let Some(volume) = v.machine.volumes.get(&a.reference.volume)
+                && let Some(volume) = v.machine.volumes.get(name)
             {
                 a.id.clone_from(&volume.id);
             }
         }
     }
+    for (path, file) in files {
+        let mode = if path.contains("/state/") {
+            0o444
+        } else if Path::new(&path).ends_with("tpm-state") {
+            0o600
+        } else {
+            0o666
+        };
+        runtime::clone_open(&file, &dir.join(path), mode)?;
+    }
+    for c in &v.checkpoints {
+        if c.mode.is_some() {
+            fs::set_permissions(c.dir(v).join("state"), fs::Permissions::from_mode(0o555))?;
+        }
+    }
     Ok(())
 }
+
 pub fn stage_publish<'a>(c: &'a mut Connection, v: &mut Vm) -> Result<Transaction<'a>> {
     let t = c.transaction_with_behavior(Immediate)?;
     write_spec(&t, v)?;
@@ -649,7 +633,6 @@ pub fn replace_contents(
     target: &Vm,
     src: &Vm,
     allowed: &[String],
-    prepare: impl Fn(&mut Vm) -> Result<()>,
 ) -> Result<Vm> {
     let _guard = volumes::lock()?;
     volumes::unused(target)?;
@@ -669,13 +652,16 @@ pub fn replace_contents(
         storage: Some(random(12)?),
         ..Default::default()
     };
-    next.checkpoint = None;
+    next.checkpoints.clear();
     next.validate()?;
-    stage_storage(c, Some(&target.id), &mut next, |c, v| {
+    stage_storage(c, &mut next, |c, v| {
         fs::create_dir(v.dir())?;
-        copy_files(v, src, Some(target.checkpoint.unwrap_or(Slot::A)))?;
+        copy_files(
+            v,
+            src,
+            export::sources(&File::open(src.dir())?, &src.checkpoints)?,
+        )?;
         fault_point!("storage.ready");
-        prepare(v)?;
         let t = stage_publish(c, v)?;
         fault_point!("lock.catalog.replace");
         volumes::can_retire(&t, target)?;
@@ -685,27 +671,16 @@ pub fn replace_contents(
             "source changed"
         );
         volumes::validate_imports(&t, v, None)?;
-        journal_storage(&t, target, Some(&target.id))?;
+        journal_storage(&t, target)?;
         t.execute("DELETE FROM storage_journal WHERE vm=?", [v.storage()])?;
         fault_point!("replace.staged");
         t.commit()?;
         Ok(())
     })?;
-    if let Err(e) = recover_provisioning(c, Some(&target.id)) {
+    if let Err(e) = rollback_provisioning(c, target.storage()) {
         eprintln!("retiring storage: {e:#}");
     }
     Ok(next)
-}
-
-pub fn recover_provisioning(c: &mut Connection, supervisor: Option<&str>) -> Result<()> {
-    let ids = c
-        .prepare("SELECT vm FROM storage_journal WHERE supervisor IS ?")?
-        .query_map([supervisor], |row| row.get::<_, String>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    for id in ids {
-        rollback_provisioning(c, &id)?;
-    }
-    Ok(())
 }
 
 fn rollback_provisioning(c: &mut Connection, id: &str) -> Result<()> {

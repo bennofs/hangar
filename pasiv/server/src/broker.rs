@@ -8,7 +8,7 @@ pub(super) fn serve(pool: network::Pool) -> Result<()> {
     lock.try_lock()?;
     fault_point!("lock.daemon");
     POOL.set(pool).unwrap();
-    let interrupted = catalog::init()?;
+    catalog::init()?;
     network::reload_firewall()?;
     let vms = all_vms(&db()?)?;
     // Remove stale sockets before accepting creates. Reconnecting to an old
@@ -17,7 +17,7 @@ pub(super) fn serve(pool: network::Pool) -> Result<()> {
     let private = bind(&coordination::path())?;
     thread::Builder::new().spawn(move || {
         for machine in vms {
-            if let Err(e) = reconnect(&machine, &interrupted) {
+            if let Err(e) = reconnect(&machine) {
                 eprintln!("recovering {}: {e:#}", machine.id);
             }
         }
@@ -91,10 +91,9 @@ fn clean_sockets(vms: &[Vm]) {
     }
 }
 
-fn reconnect(machine: &Vm, interrupted: &BTreeSet<String>) -> Result<()> {
+fn reconnect(machine: &Vm) -> Result<()> {
     if machine.live.applied_generation != machine.generation
         || machine.state != "stopped"
-        || interrupted.contains(&machine.id)
         || machine.dir().join("changes").try_exists()?
     {
         if let Err(e) = control::reconcile(&mut db()?, machine) {
@@ -159,10 +158,8 @@ fn validate_request(r: &Request) -> Result<()> {
     if !matches!(r.op, Operation::Broker(BrokerOp::ListNamespaces { .. })) {
         validate_namespace(&r.namespace)?;
     }
-    if let Operation::Supervisor(VmControl {
-        op: SupervisorOp::Copy {
-            to_namespace: Some(ns),
-        },
+    if let Operation::Broker(BrokerOp::Copy {
+        to_namespace: Some(ns),
         ..
     }) = &r.op
     {
@@ -174,6 +171,60 @@ fn validate_request(r: &Request) -> Result<()> {
 fn handle_request(client: &UnixStream, ns: &str, op: BrokerOp) -> Result<Value> {
     let mut catalog = db()?;
     match op {
+        BrokerOp::Copy { vm, to_namespace } => {
+            let dir = load(&catalog, ns, &vm)?.dir();
+            let lock = File::open(&dir)?;
+            lock.lock_shared()?;
+            let guard = volumes::lock()?;
+            let src = load(&catalog, ns, &vm)?;
+            ensure!(
+                src.dir() == dir
+                    && matches!(src.state.as_str(), "stopped" | "running" | "paused")
+                    && src.live.owned == src.machine.volumes
+                    && !dir.join("changes").try_exists()?,
+                "source VM busy"
+            );
+            // Open every committed file before allowing discard. Live disks can still change.
+            let files = export::pin(&lock, &src)?;
+            drop(guard);
+            drop(lock);
+            create_vm(
+                &mut catalog,
+                to_namespace.as_deref().unwrap_or(ns),
+                NewVm::Copy(&src, files),
+            )
+        }
+        BrokerOp::Replace {
+            vm,
+            from,
+            if_hash,
+            allowed_extensions,
+        } => {
+            ensure!(vm != from, "cannot replace a VM from itself");
+            let (_target_lock, target) = stopped(&catalog, ns, &vm)?;
+            ensure!(
+                target.live.owned == target.machine.volumes,
+                "storage changes pending"
+            );
+            ensure!(export::vm_hash(&target)? == if_hash, "VM hash mismatch");
+            let dir = load(&catalog, ns, &from)?.dir();
+            let lock = File::open(&dir)?;
+            lock.try_lock_shared().context("source VM busy")?;
+            fault_point!("lock.replace.source");
+            let source = load(&catalog, ns, &from)?;
+            ensure!(
+                source.dir() == dir
+                    && source.state == "stopped"
+                    && source.machine.volumes == source.live.owned
+                    && !dir.join("changes").try_exists()?,
+                "source VM busy"
+            );
+            let next = replace_contents(&mut catalog, &target, &source, &allowed_extensions)?;
+            coordination::peers(&target);
+            coordination::peers(&next);
+            coordination::wake(&vm);
+            Ok(next.resource())
+        }
         BrokerOp::Cpu { vm, weight } => {
             let value = set_cpu(&mut catalog, ns, &vm, weight)?;
             coordination::wake(&vm);
@@ -312,6 +363,19 @@ fn ensure_supervisor(v: &Vm) -> Result<()> {
     Ok(())
 }
 
+fn stopped(c: &Connection, ns: &str, id: &str) -> Result<(File, Vm)> {
+    let dir = load(c, ns, id)?.dir();
+    let lock = File::open(&dir)?;
+    lock.lock()?;
+    let v = load(c, ns, id)?;
+    ensure!(v.dir() == dir && v.state == "stopped", "stop first");
+    ensure!(
+        !dir.join("changes").try_exists()?,
+        "storage recovery pending"
+    );
+    Ok((lock, v))
+}
+
 fn delete_resource(
     c: &mut Connection,
     ns: &str,
@@ -328,7 +392,13 @@ fn delete_resource(
             MetadataOp::Delete { metadata: id },
             allowed_extensions,
         ),
-        Kind::Vm => submit(&load(c, ns, &id)?, VmCommand::Remove),
+        Kind::Vm => {
+            let (_lock, v) = stopped(c, ns, &id)?;
+            delete(&v)?;
+            coordination::peers(&v);
+            coordination::wake(&id);
+            Ok(json!({"deleted":true}))
+        }
     }
 }
 
@@ -340,7 +410,7 @@ fn stream_output(client: &UnixStream, ns: &str, control: VmControl) -> Result<()
     ) {
         client.set_write_timeout(Some(Duration::from_secs(30)))?;
     }
-    forward_reply(client, open_command(&vm, VmCommand::Control(control.op))?)
+    forward_reply(client, open_command(&vm, control.op)?)
 }
 
 // The supervisor owns the framing, including intermediate checkpoint replies.
@@ -356,14 +426,7 @@ fn forward_reply(mut client: &UnixStream, source: UnixStream) -> Result<()> {
     Ok(())
 }
 
-fn submit(machine: &Vm, command: VmCommand) -> Result<Value> {
-    recv_limited(
-        &mut BufReader::new(open_command(machine, command)?),
-        64 << 20,
-    )
-}
-
-fn open_command(machine: &Vm, command: VmCommand) -> Result<UnixStream> {
+fn open_command(machine: &Vm, command: SupervisorOp) -> Result<UnixStream> {
     let supervisor = supervisor_socket(machine, true)?.context("missing supervisor socket")?;
     send(
         &supervisor,

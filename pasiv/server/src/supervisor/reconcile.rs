@@ -2,6 +2,10 @@ use super::*;
 
 impl Vm {
     pub(super) fn desired(&mut self, current: Vm) -> Result<()> {
+        if self.is_idle() && current.is_idle() && self.storage() != current.storage() {
+            *self = current;
+            return capacity(self);
+        }
         ensure!(
             self.live.boot_id == current.live.boot_id && self.storage() == current.storage(),
             "stale supervisor"
@@ -52,7 +56,7 @@ impl Vm {
             {
                 links.clone()
             } else {
-                let (snapshot, current) = coordination::watch(&self.id)?;
+                let (snapshot, current) = coordination::watch(&self.id)?.context("VM deleted")?;
                 check_generation(self.generation, current.generation)?;
                 snapshot.links
             };

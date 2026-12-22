@@ -1,7 +1,7 @@
 mod pasiv;
 
 use futures_util::future::{Either, select};
-use pasiv::{BrokerOp, Operation, Request, SupervisorOp};
+use pasiv::{BrokerOp, Operation, Request};
 use std::pin::pin;
 use weirwall_weir::{Bytes, Context, Denial, Value, from_slice, to_vec};
 
@@ -45,7 +45,7 @@ fn authorize(configuration: &Value, sub: Option<&str>, input: Bytes) -> Option<B
         *filter = Some(prefix.to_owned());
         return to_vec(&req).ok();
     }
-    if let Operation::Supervisor(SupervisorOp::Copy {
+    if let Operation::Broker(BrokerOp::Copy {
         to_namespace: Some(ns),
         ..
     }) = &req.op
@@ -241,6 +241,8 @@ mod tests {
             json!({"op":"hash","vm":"p"}),
             json!({"op":"replace","vm":"p","from":"q","if_hash":"h"}),
             json!({"op":"restore","vm":"p"}),
+            json!({"op":"restore","vm":"p","checkpoint":"id"}),
+            json!({"op":"discard","vm":"p","checkpoint":"id","kind":"ram"}),
             json!({"op":"checkpoint","vm":"p"}),
             json!({"op":"checkpoint","vm":"p","kind":"full"}),
             json!({"op":"checkpoint","vm":"p","kind":"disk"}),

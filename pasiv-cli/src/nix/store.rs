@@ -195,7 +195,9 @@ pub(super) fn prepared_client(c: &Catalog, store: &Managed, progress: &Progress)
                 && vm["status"]["state"] == "stopped"
                 && vm["spec"]["pmem_links"]["0"].is_null()
                 && vm["spec"]["links"]["1"].is_null()
-                && vm["checkpoint"] != "full",
+                && !vm["status"]["checkpoints"]
+                    .as_array()
+                    .is_some_and(|entries| entries.iter().any(|c| c["kind"] == "full")),
             "Incompatible {CLIENT}. Check the frozen client template"
         );
     }

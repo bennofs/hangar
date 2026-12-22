@@ -19,7 +19,7 @@ pub fn clone_file(src: &Path, dst: &Path, mode: u32) -> Result<()> {
     ensure!(input.metadata()?.is_file(), "expected regular file");
     clone_open(&input, dst, mode)
 }
-fn clone_open(input: &File, dst: &Path, mode: u32) -> Result<()> {
+pub(super) fn clone_open(input: &File, dst: &Path, mode: u32) -> Result<()> {
     let output = File::create_new(dst)?;
     fault_point!("clone.created");
     rustix::fs::ioctl_ficlone(&output, input)
@@ -774,7 +774,7 @@ pub fn boot(v: &mut Vm, start: &Start) -> Result<()> {
     // An interrupted boot may have created the namespace, veth or firewall
     // before ever starting a VMM.
     stop(v).context("clearing previous VM runtime before boot")?;
-    devices::prepare(v, matches!(start, Start::Restore(_)))?;
+    devices::prepare(v, start)?;
     let template = if matches!(start, Start::Cold) && !v.mode().firmware() {
         Some(template::acquire(v, kvm)?)
     } else {
@@ -782,7 +782,7 @@ pub fn boot(v: &mut Vm, start: &Start) -> Result<()> {
     };
     let state = match start {
         Start::Cold => template.as_ref().map(|t| t.state.as_path()),
-        Start::Restore(path) => Some(path.as_path()),
+        Start::Restore(path, _) => Some(path.as_path()),
     };
     let process = launch(v, state, false)?;
     if let Some(state) = state {

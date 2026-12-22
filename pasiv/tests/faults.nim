@@ -154,7 +154,7 @@ proc checkpointConcurrency() =
   defer: clearFixtures()
   api("start", %*{"vm":id,"initrd":true})
   api("checkpoint", %*{"vm":id})
-  let slot = status(id)["checkpoint_slot"]
+  let slot = status(id)["checkpoints"].elems[^1]["id"]
   api("pause", %*{"vm":id})
   let path = store / id / "hold-sparse"
   let gate = open(path, fmWrite)
@@ -167,18 +167,23 @@ proc checkpointConcurrency() =
   defer: stream.close()
   doAssert stream.receive().check() == %*{"type":"captured"}
   doAssert state(id) == "paused"
-  for op in ["checkpoint","discard","restart","stop","copy"]:
+  for op in ["checkpoint","discard","restart","stop"]:
     expectError(op, %*{"vm":id})
+  # An in-progress capture is invisible to a concurrent broker copy.
+  let clone = api("copy", %*{"vm":id})
+  doAssert clone["status"]["checkpoints"].len == 1
+  doAssert clone["status"]["checkpoints"].elems[^1]["id"] == slot
+  deleteVm(clone["vm"].str)
   expectError("update", %*{"kind":"vm","id":id,"generation":1,"spec":{"checkpoint":"none"}})
   api("resume", %*{"vm":id})
   updateVm(id, 1, %*{"memory_mib":0})
-  doAssert status(id)["checkpoint_slot"] == slot
+  doAssert status(id)["checkpoints"].elems[^1]["id"] == slot
   exec(id, "true")
   gate.close()
   locked = false
   let done = stream.receive().check()
   doAssert done["type"] == %"done"
-  doAssert done["vm"]["status"]["checkpoint_slot"] != slot
+  doAssert done["vm"]["status"]["checkpoints"].elems[^1]["id"] != slot
   doAssert done["vm"]["generation"] == %2
   doAssert done["vm"]["spec"]["memory_mib"] == %0
   doAssert done["vm"]["status"]["state"] == %"running"
@@ -194,10 +199,12 @@ proc atomicReplace() =
   let links = %*{"1":{"vm":"unmatched","interface":1}}
   setVm(source, false, links)
   api("start", %*{"vm": source, "initrd": true})
-  # Publish slot B on the source. Replacement must use the target's slot A.
+  # Replacement preserves the complete set of committed checkpoint IDs.
   for i in 1..2: api("checkpoint", %*{"vm": source})
   killAndWait(source)
-  doAssert status(source)["checkpoint_slot"] == %"b"
+  let saved = status(source)["checkpoints"]
+  doAssert saved.len == 2
+  let checkpoint = "checkpoint-" & saved[1]["id"].str
   writeFile(store / source / "tpm-state", "tpm")
   let after = vmHash(source)
   doAssert before != after
@@ -207,7 +214,7 @@ proc atomicReplace() =
     try:
       expectError("replace", replace)
     except IOError, OSError: discard
-  eventually inactive("pasiv-supervisor-" & target & ".service")
+  eventually inactive(brokerUnit)
   restartBroker()
   doAssert invariants() == initial
   doAssert vmHash(target) == before and vmHash(source) == after
@@ -223,10 +230,10 @@ proc atomicReplace() =
   doAssert replaced == vm(target) and replaced["spec"]["frozen"].bval
   doAssert replaced["vm"] == %target and status(target)["network"] == network
   doAssert not dirExists(store / target)
-  doAssert replaced["status"]["checkpoint_slot"] == %"a"
+  doAssert replaced["status"]["checkpoints"] == saved
   doAssert vmHash(target) == after and vmHash(source) == after
   expectError("replace", replace)
-  for name in ["disk", "tpm-state", "checkpoint-b/disk", "checkpoint-b/state/pmem"]:
+  for name in ["disk", "tpm-state", checkpoint / "disk", checkpoint / "state/pmem"]:
     checkIndependent(store / source / name, source, target, after)
   setVm(source, false)
   doAssert vmHash(source) != after
@@ -313,8 +320,7 @@ proc scenario(op: string, point = "", mode = discover): seq[string] =
       api("delete", %*{"kind": "metadata", "allowed_extensions": ["fault"], "id": reply["metadata"]})
     return
 
-  let brokerFault = point.startsWith("lock.catalog.") or point in ["delete.committed", "replace.staged", "lock.replace.source", "storage.ready"] or
-    (op in ["replace","copy"] and point in ["clone.created","disk.cloned"])
+  let brokerFault = op in ["copy","replace","delete"] or point.startsWith("lock.catalog.") or point in ["delete.committed", "replace.staged", "lock.replace.source", "storage.ready"]
   if brokerFault:
     unit = brokerUnit
     socket = brokerSocket
@@ -378,9 +384,9 @@ proc scenario(op: string, point = "", mode = discover): seq[string] =
   if op == "resize" and not appliedResize:
     awaitOnline(source)
   if op == "checkpoint":
-    doAssert status(source)["checkpoint"] == %"none"
-    for slot in ["checkpoint-a", "checkpoint-b"]:
-      doAssert not dirExists(store / source / slot)
+    doAssert status(source)["checkpoints"].len == 0
+    for path in walkPattern(store / source / "checkpoint-*"):
+      doAssert false, "orphaned checkpoint: " & path
     for path in walkPattern(store / source / "jail/save/*"):
       doAssert false, "orphaned snapshot file: " & path
   if crashed:
@@ -590,10 +596,11 @@ proc guestCheckpoints(backend: string) =
 
   api("start", %*{"vm": id, "initrd": true})
   trigger("0x45")
-  doAssert status(id)["checkpoint"] == %"none"
+  doAssert status(id)["checkpoints"].len == 0
   enable(true)
   trigger("0x41")
-  eventually status(id)["checkpoint"] == %"full"
+  eventually status(id)["checkpoints"].len == 1
+  doAssert status(id)["checkpoints"].elems[^1]["kind"] == %"full"
   enable(false)
   trigger("0x45")
   enable(true)
@@ -612,9 +619,9 @@ proc guestCheckpoints(backend: string) =
   api("restore", %*{"vm": id})
   eventually resultByte() == "0x42"
   round = 2
-  let slot = status(id)["checkpoint_slot"]
+  let slot = status(id)["checkpoints"].elems[^1]["id"]
   trigger("0x41")
-  eventually status(id)["checkpoint_slot"] != slot
+  eventually status(id)["checkpoints"].elems[^1]["id"] != slot
 
 doAssert existsEnv("PASIV_TEST_ROOT") and existsEnv("PASIV_TEST_BIN"), "use the fault test runner"
 namespace = "faults"
@@ -666,9 +673,9 @@ block:
     awaitOnline(guest)
   exec(source, "touch /tmp/original")
   api("checkpoint", %*{"vm": source})
-  inject "disk.cloned":
+  inject "lock.catalog.save":
     expectError("discard", %*{"vm":source,"kind":"ram"})
-  doAssert status(source)["checkpoint"] == %"full"
+  doAssert status(source)["checkpoints"].elems[^1]["kind"] == %"full"
   exec(source, "rm /tmp/original")
   for point in ["snapshot.paused", "disk.cloned", "snapshot.disk", "snapshot.memory", "snapshot.sparse"]:
     failure("checkpoint", point)

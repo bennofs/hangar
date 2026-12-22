@@ -73,6 +73,22 @@ pub(crate) enum BrokerOp {
         kind: Kind,
         id: String,
     },
+    Replace {
+        vm: String,
+        #[serde(default)]
+        allowed_extensions: Vec<String>,
+        from: String,
+        if_hash: String,
+    },
+    Copy {
+        vm: String,
+        #[serde(
+            default,
+            deserialize_with = "optional_string",
+            skip_serializing_if = "Option::is_none"
+        )]
+        to_namespace: Option<String>,
+    },
     Kill {
         vm: String,
     },
@@ -113,7 +129,14 @@ pub(crate) enum SupervisorOp {
         #[serde(default)]
         exec: bool,
     },
-    Restore {},
+    Restore {
+        #[serde(
+            default,
+            deserialize_with = "optional_string",
+            skip_serializing_if = "Option::is_none"
+        )]
+        checkpoint: Option<String>,
+    },
     Stop {},
     Restart {},
     Pause {},
@@ -126,25 +149,17 @@ pub(crate) enum SupervisorOp {
         length: u64,
     },
     Hash {},
-    Replace {
-        #[serde(default)]
-        allowed_extensions: Vec<String>,
-        from: String,
-        if_hash: String,
-    },
-    Copy {
-        #[serde(
-            default,
-            deserialize_with = "destination",
-            skip_serializing_if = "Option::is_none"
-        )]
-        to_namespace: Option<String>,
-    },
     Checkpoint {
         #[serde(default)]
         kind: Capture,
     },
     Discard {
+        #[serde(
+            default,
+            deserialize_with = "optional_string",
+            skip_serializing_if = "Option::is_none"
+        )]
+        checkpoint: Option<String>,
         #[serde(default)]
         kind: DiscardKind,
     },
@@ -166,7 +181,7 @@ pub(crate) enum DiscardKind {
     All,
 }
 
-fn destination<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+fn optional_string<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
     String::deserialize(d).map(Some)
 }
 
@@ -189,6 +204,8 @@ mod tests {
             json!({"op":"get","kind":"vm","id":"v"}),
             json!({"op":"create","allowed_extensions":["app"],"kind":"vm","spec":{}}),
             json!({"op":"checkpoint","vm":"v","kind":"disk"}),
+            json!({"op":"restore","vm":"v","checkpoint":"abc"}),
+            json!({"op":"discard","vm":"v","checkpoint":"abc","kind":"ram"}),
             json!({"op":"discard","vm":"v","kind":"ram"}),
             json!({"op":"create","kind":"metadata","spec":{"extension":"app","owner":{"vm":"v"},"data":null}}),
             json!({"op":"update","allowed_extensions":["app"],"kind":"metadata","id":"m","generation":1,"spec":{"extension":"app","owner":"global","data":0}}),
@@ -236,18 +253,18 @@ mod tests {
 
     #[test]
     fn supervisor_command_keeps_flat_vm_target() -> anyhow::Result<()> {
-        use crate::{VmCommand, VmRequest};
+        use crate::VmRequest;
         let fields = json!({"namespace":"test","vm":"v","command":{
-            "Control":{"op":"start","initrd":true,"exec":false}
+            "op":"start","initrd":true,"exec":false
         }});
         let request: VmRequest = serde_cbor::from_slice(&serde_cbor::to_vec(&fields)?)?;
         assert_eq!(request.vm, "v");
         assert!(matches!(
             &request.command,
-            VmCommand::Control(SupervisorOp::Start {
+            SupervisorOp::Start {
                 initrd: true,
                 exec: false
-            })
+            }
         ));
         let encoded: Value = serde_cbor::from_slice(&serde_cbor::to_vec(&request)?)?;
         assert_eq!(encoded, fields);

@@ -824,7 +824,7 @@ if existsEnv("PASIV_SNAPSHOTS"):
     updateVm(id, 1, %*{"memory_mib":0})
     let done = stream.receive().check()
     stream.close()
-    doAssert done["type"] == %"done" and done["vm"]["status"]["checkpoint"] == %"full"
+    doAssert done["type"] == %"done" and done["vm"]["status"]["checkpoints"].elems[^1]["kind"] == %"full"
     doAssert vm(id)["spec"]["memory_mib"] == %0 and state(id) == "running"
     exec(id, "rm /tmp/message")
     api("stop", %*{"vm": id})
@@ -834,24 +834,28 @@ if existsEnv("PASIV_SNAPSHOTS"):
     api("discard", %*{"vm": id})
     destroy(id)
 
-  example "Restore a checkpoint repeatedly and discard it independently":
+  example "Branch from either of two committed checkpoints by ID":
     let src = createVm()
     expectError("restore", %*{"vm": src})
     expectError("checkpoint", %*{"vm": src})
     api("start", %*{"vm": src, "initrd": true})
     expectError("export", %*{"vm": src})
     let plain = api("copy", %*{"vm": src})
-    doAssert plain["status"]["checkpoint"] == %"none"
+    doAssert plain["status"]["checkpoints"].len == 0
     deleteVm(plain["vm"].str)
     exec(src, "echo first > /tmp/marker")
-    api("checkpoint", %*{"vm": src})
+    let first = api("checkpoint", %*{"vm": src})["status"]["checkpoints"].elems[^1]["id"]
     exec(src, "echo second > /tmp/marker; printf old | dd of=/dev/vda conv=fsync")
-    api("checkpoint", %*{"vm": src})
+    let second = api("checkpoint", %*{"vm": src})["status"]["checkpoints"].elems[^1]["id"]
+    doAssert first != second
     exec(src, "printf new | dd of=/dev/vda conv=fsync; rm /tmp/marker")
     let dst = api("copy", %*{"vm": src})["vm"].str
-    doAssert state(dst) == "stopped" and status(dst)["checkpoint"] == %"full"
+    doAssert state(dst) == "stopped" and status(dst)["checkpoints"].elems[^1]["kind"] == %"full"
+    doAssert status(dst)["checkpoints"] == status(src)["checkpoints"]
+    # A running copy does not pause or sync the guest. Use a checkpoint
+    # to recover a consistent point in time across all files.
     api("discard", %*{"vm": src})
-    doAssert status(src)["checkpoint"] == %"none"
+    doAssert status(src)["checkpoints"].len == 0
     exec(src, "test ! -e /tmp/marker")
     destroy(src)
     let stream = request("export", %*{"vm": dst})
@@ -862,6 +866,18 @@ if existsEnv("PASIV_SNAPSHOTS"):
     stream.close()
     exec(dst, "test ! -e /tmp/marker && test $(head -c3 /dev/vda) = new")
     api("stop", %*{"vm": dst})
+    api("restore", %*{"vm":dst, "checkpoint":first})
+    exec(dst, "test $(cat /tmp/marker) = first")
+    killAndWait(dst)
+    api("discard", %*{"vm":dst, "checkpoint":first, "kind":"ram"})
+    doAssert status(dst)["checkpoints"][0]["kind"] == %"disk"
+    doAssert status(dst)["checkpoints"].elems[^1]["id"] == second
+    api("discard", %*{"vm":dst, "checkpoint":first})
+    expectError("restore", %*{"vm":dst, "checkpoint":first})
+    expectError("discard", %*{"vm":dst, "checkpoint":first})
+    expectError("discard", %*{"vm":dst, "checkpoint":newJNull()})
+    doAssert status(dst)["checkpoints"].len == 1
+    # Omitting the ID restores the newest remaining capture.
     for i in 1..2:
       api("restore", %*{"vm": dst})
       exec(dst, "test $(cat /tmp/marker) = second && test $(head -c3 /dev/vda) = old")
@@ -883,32 +899,33 @@ if existsEnv("PASIV_SNAPSHOTS"):
       api("restore", %*{"vm":id})
       exec(id, "test -e /tmp/saved")
       api("discard", %*{"vm":id,"kind":"ram"})
-      doAssert status(id)["checkpoint"] == %"disk"
+      doAssert status(id)["checkpoints"].elems[^1]["kind"] == %"disk"
       api("discard", %*{"vm":id,"kind":"ram"})
-      doAssert status(id)["checkpoint"] == %"disk"
+      doAssert status(id)["checkpoints"].elems[^1]["kind"] == %"disk"
       api("checkpoint", %*{"vm":id,"kind":"disk"})
-      doAssert status(id)["checkpoint"] == %"disk"
+      doAssert status(id)["checkpoints"].elems[^1]["kind"] == %"disk"
       api("discard", %*{"vm":id,"kind":"all"})
       api("discard", %*{"vm":id,"kind":"ram"})
-      doAssert status(id)["checkpoint"] == %"none"
+      doAssert status(id)["checkpoints"].len == 0
       expectError("checkpoint", %*{"vm":id,"kind":"none"})
       destroy(id)
 
-  example "Firecracker restores share read-only RAM with private guest writes":
+  example "Firecracker restores use read-only RAM with private guest writes":
     let src = createVm()
     api("start", %*{"vm": src, "initrd": true})
     exec(src, "echo original > /tmp/marker")
     api("checkpoint", %*{"vm": src})
     killAndWait(src)
     let dst = api("copy", %*{"vm": src})["vm"].str
-    let ram = store / src / "checkpoint-a/state/ram"
-    let shared = store / dst / "checkpoint-a/state/ram"
-    doAssert execCmd("test " & ram & " -ef " & shared & " && test $(stat -c %u:%a " & ram & ") = 0:444") == 0
+    let checkpoint = "checkpoint-" & status(src)["checkpoints"].elems[^1]["id"].str
+    let ram = store / src / checkpoint / "state/ram"
+    let copied = store / dst / checkpoint / "state/ram"
+    doAssert execCmd("test ! " & ram & " -ef " & copied & " && test $(stat -c %u:%a " & ram & ") = 0:444") == 0
     api("restore", %*{"vm": src})
     # Even root cannot write the backing through the jail mount.
     doAssert execCmd("pid=$(systemctl show -p MainPID --value pasiv-" & src & ".service)\n" &
       "file=/proc/$pid/root/state/ram\n" &
-      "test $file -ef " & shared & " && ! (exec 3>>$file) 2>/dev/null && " &
+      "test $file -ef " & ram & " && ! (exec 3>>$file) 2>/dev/null && " &
       """awk -v ino=$(stat -c %i $file) '$5 == ino && $2 == "rw-p" {found=1} END {exit !found}' /proc/$pid/maps""") == 0
     exec(src, "echo changed > /tmp/marker")
     destroy(src)
