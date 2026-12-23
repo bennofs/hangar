@@ -969,11 +969,29 @@ fn storage_root() -> PathBuf {
     root().join("storage")
 }
 
+#[cfg(not(test))]
+fn runtime_dir() -> PathBuf {
+    #[cfg(feature = "fault-injection")]
+    if let Some(path) = faults::test_root() {
+        return path.join("run");
+    }
+    PathBuf::from("/run/pasiv")
+}
+
+#[cfg(test)]
+fn runtime_dir() -> PathBuf {
+    root().join("run")
+}
+
+fn supervisor_path(id: &str) -> PathBuf {
+    runtime_dir().join(format!("{id}.sock"))
+}
+
 fn lock_file(name: &str) -> Result<File> {
     let f = File::options()
         .create(true)
         .append(true)
-        .open(root().join(name))?;
+        .open(runtime_dir().join(name))?;
     f.lock()?;
     Ok(f)
 }
@@ -1026,6 +1044,7 @@ fn root() -> PathBuf {
         static ROOT: Directory = {
             let path = env::temp_dir().join(random(12).unwrap());
             fs::create_dir_all(path.join("storage")).unwrap();
+            fs::create_dir(path.join("run")).unwrap();
             Directory(path)
         };
     }

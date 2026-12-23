@@ -5,7 +5,7 @@ use crate::faults;
 use crate::{
     Access, Backend, BootMode, Capture, Link, Runtime, Saved, Start, State, SupervisorOp, Vm,
     VmRequest, bind, broker, catalog, check_generation, coordination, devices, diagnostic,
-    ignore_not_found, network, poll, random, readable, reply, root, runtime, volumes,
+    ignore_not_found, network, poll, random, readable, reply, runtime, supervisor_path, volumes,
 };
 use anyhow::{Context, Result, bail, ensure};
 use pasiv_guest::{Guest, Uplink, send};
@@ -104,7 +104,7 @@ impl Supervisor {
         }
         drop(startup_lock);
 
-        let path = root().join(format!("{id}.sock"));
+        let path = supervisor_path(id);
         Ok(Some(Self {
             vm,
             admission: Admission::start()?,

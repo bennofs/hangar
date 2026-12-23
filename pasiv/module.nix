@@ -102,6 +102,8 @@ in {
         IOWeight = lib.mkDefault 100;
       };
     };
+    # Supervisors keep sockets and lock inodes alive across broker restarts.
+    systemd.tmpfiles.rules = [ "d /run/pasiv 0700 root root -" ];
     systemd.services.pasiv = {
       wantedBy = [ "multi-user.target" ];
       after = [ "network.target" "systemd-modules-load.service" ];

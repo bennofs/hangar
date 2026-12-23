@@ -544,7 +544,8 @@ can still delay recovery.
 ## NixOS module & operations
 
 - `services.pasiv.enable`, `services.pasiv.ipv4Subnet` (default `10.192.0.0/10`), `services.pasiv.ipv6Subnet` (default `fd84:7061:7370::/44`) and `services.pasiv.incomingRules` (nftables snippet loaded into `chain incoming` of `table inet pasiv`).
-- The catalog, locks and sockets stay in `/var/lib/pasiv`. VM directories and boot templates share `/var/lib/pasiv/storage` so snapshots can reflink from VM staging into template slots. This directory can be a separate reflink-capable mount (e.g. XFS with reflink or Btrfs).
+- The public API stays at `/run/pasiv.sock`. The root-only directory `/run/pasiv/` holds private broker and supervisor sockets and the broker, volume and network lock files. Keep this directory intact across broker restarts because supervisors can remain alive. Stop all supervisors and the broker together when upgrading from the old lock paths.
+- The catalog stays in `/var/lib/pasiv`. VM directories and boot templates share `/var/lib/pasiv/storage` so snapshots can reflink from VM staging into template slots. This directory can be a separate reflink-capable mount (e.g. XFS with reflink or Btrfs).
 - To upgrade from the flat layout, stop all VMs, supervisors and the broker first. Move every hexadecimal storage directory (including staged replacements) and `templates` into `storage/` before starting the new broker. Preserve hard links across the entire tree if copying to a new filesystem.
 - Reload firewall rules live without restarting running VMs using `pasivd reload` (wired to `ExecReload`).
 - The module defaults `boot.kernel.sysctl."vm.overcommit_memory"` to `1` via `lib.mkDefault` so sparse guest RAM mappings and host-sized snapshots succeed without failing on commit accounting.

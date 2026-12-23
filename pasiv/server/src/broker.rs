@@ -6,7 +6,7 @@ use crate::watches::Subscription;
 use crate::{
     BrokerOp, Kind, Machine, Operation, Request, SpecUpdate, State, Vm, VmRequest, bind, catalog,
     coordination, exec_unit, ignore_not_found, internal_id, network, random, root, run,
-    startup_pool, supervisor, validate_namespace, volumes,
+    runtime_dir, startup_pool, supervisor, supervisor_path, validate_namespace, volumes,
 };
 use anyhow::{Context, Result, bail, ensure};
 use pasiv_guest::SESSION_PORT;
@@ -34,9 +34,11 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub(super) fn serve() -> Result<()> {
-    fs::create_dir_all(root())?;
-    fs::set_permissions(root(), fs::Permissions::from_mode(0o700))?;
-    let lock = File::create(root().join("lock"))?;
+    for dir in [root(), runtime_dir()] {
+        fs::create_dir_all(&dir)?;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    }
+    let lock = File::create(runtime_dir().join("broker.lock"))?;
     lock.try_lock()?;
     fault_point!("lock.daemon");
     let storage = Arc::new(Storage::from_env()?);
@@ -570,7 +572,7 @@ fn supervisor_socket(machine: &Vm, wait: bool) -> Result<Option<UnixStream>> {
         (1..=10).contains(&id.len()) && id.bytes().all(|c| c.is_ascii_hexdigit()),
         "invalid VM"
     );
-    let path = root().join(format!("{id}.sock"));
+    let path = supervisor_path(id);
     if let Some(s) = try_connect(&path)? {
         return Ok(Some(s));
     }
@@ -819,7 +821,7 @@ fn restart_supervisor(id: &str) -> Result<()> {
 
 fn clean_sockets(vms: &[Vm]) {
     let live_ids: BTreeSet<&str> = vms.iter().map(|machine| machine.id.as_str()).collect();
-    if let Ok(entries) = fs::read_dir(root()) {
+    if let Ok(entries) = fs::read_dir(runtime_dir()) {
         for entry in entries.flatten() {
             let name = entry.file_name();
             if let Some(id) = name.to_str().and_then(|n| n.strip_suffix(".sock"))

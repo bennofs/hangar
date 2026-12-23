@@ -366,7 +366,7 @@ proc scenario(op: string, point = "", mode = discover): seq[string] =
   elif op != "create":
     source = createVm(config)
     unit = "pasiv-supervisor-" & runtimeId(source) & ".service"
-    socket = store / (runtimeId(source) & ".sock")
+    socket = store / "run" / (runtimeId(source) & ".sock")
     fields = %*{"vm": source}
     if op == "resize":
       prepare(source)
@@ -518,7 +518,7 @@ proc background(point: string, crash: bool) =
     else: raiseAssert "unexpected background fault"
     eventually not fileExists(store / "fault")
   if crash or point == "lock.vm.startup":
-    eventually restarts(unit) > previous and listening(store / (runtimeId(id) & ".sock"))
+    eventually restarts(unit) > previous and listening(store / "run" / (runtimeId(id) & ".sock"))
   if point == "exit.received":
     eventually state(id) == "stopped"
     doAssert status(id)["exit"][0] == %23

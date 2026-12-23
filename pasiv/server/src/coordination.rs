@@ -2,7 +2,7 @@
 use crate::volumes::Volume;
 use crate::{
     Access, DiscardKind, Link, Observed, Saved, SpecUpdate, State, Vm, broker, catalog,
-    check_generation, diagnostic, network, poll, random, readable, root, volumes,
+    check_generation, diagnostic, network, poll, random, readable, runtime_dir, volumes,
 };
 use anyhow::{Context, Result, ensure};
 use pasiv_guest::recv_limited;
@@ -178,7 +178,7 @@ pub fn peers(vm: &Vm) {
 }
 
 pub fn path() -> PathBuf {
-    root().join("broker.sock")
+    runtime_dir().join("broker.sock")
 }
 
 fn dispatch(socket: UnixStream, request: Request) -> Result<Vec<u8>> {
