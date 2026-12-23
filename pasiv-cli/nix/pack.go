@@ -171,7 +171,7 @@ var base32Byte = func() (b [256]bool) {
 
 // Scan the same byte stream Nix hashes, retaining partial references across writes.
 type scanner struct {
-	hash.Hash
+	out        io.Writer
 	size       int64
 	candidates map[string]string
 	found      map[string]bool
@@ -198,12 +198,12 @@ func (s *scanner) Write(p []byte) (int, error) {
 			}
 		}
 	}
-	return s.Hash.Write(p)
+	return s.out.Write(p)
 }
 func (s *scanner) word(b string) {
 	check(binary.Write(s, le, uint64(len(b))))
-	io.WriteString(s, b)
-	s.Write(make([]byte, -len(b)&7))
+	must(io.WriteString(s, b))
+	must(s.Write(make([]byte, -len(b)&7)))
 }
 func (s *scanner) node(f *os.File, n *Node) {
 	w := s.word
@@ -234,15 +234,16 @@ func (s *scanner) node(f *os.File, n *Node) {
 		w("contents")
 		check(binary.Write(s, le, n.Size))
 		must(io.CopyN(s, io.NewSectionReader(f, n.Offset, n.Size), n.Size))
-		s.Write(make([]byte, -n.Size&7))
+		must(s.Write(make([]byte, -n.Size&7)))
 	}
 	w(")")
 }
 func inspect(f *os.File, n *Node, refs map[string]string) *Object {
-	s := scanner{Hash: sha256.New(), candidates: refs, found: map[string]bool{}}
+	h := sha256.New()
+	s := scanner{out: h, candidates: refs, found: map[string]bool{}}
 	s.word("nix-archive-1")
 	s.node(f, n)
-	obj := &Object{Tree: n, Hash: fmt.Sprintf("%x", s.Sum(nil)), Size: s.size}
+	obj := &Object{Tree: n, Hash: fmt.Sprintf("%x", h.Sum(nil)), Size: s.size}
 	for p := range s.found {
 		obj.Refs = append(obj.Refs, p)
 	}

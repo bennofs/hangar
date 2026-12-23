@@ -14,6 +14,10 @@ func (c Config) Builder(argv []string) {
 	var job Job
 	check(json.Unmarshal(must(base64.RawStdEncoding.DecodeString(argv[0])), &job))
 
+	if job.Fetch != nil {
+		c.fetchWorker(*job.Fetch)
+		return
+	}
 	c.install(job.View)
 	// All dependencies must already be registered. No substituters or other builders.
 	args := []string{"nix", "build", "--store", "local", "--option", "builders", "", "--option", "substitute", "false", "--option", "max-jobs", "1", "--no-link", job.Drv + "^*"}

@@ -48,6 +48,7 @@ func (c Config) daemon() {
 		time.Sleep(time.Second)
 		periodically(c.refresh)
 	}()
+	go safe(c.relayFetches)
 	go c.refreshBoot()
 	go periodically(c.acknowledge)
 	go c.periodicReports()

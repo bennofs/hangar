@@ -242,11 +242,19 @@ UNIT
 
 # Keep SQLite journals, Git locks and newly fetched inputs on a private
 # writable overlay backed by the guest disk.
+use_fetcher_cache() {
+    export XDG_CACHE_HOME=/run/pasiv-fetcher/cache
+    if [ -f "$XDG_CACHE_HOME/registry.json" ]; then
+        export NIX_CONFIG="${NIX_CONFIG:-}
+flake-registry = $XDG_CACHE_HOME/registry.json"
+    fi
+}
+
 fetcher_cache() {
     base=/run/pasiv-fetcher
     [ -s /run/pasiv-fetcher.erofs ] || $bb mountpoint -q "$base/lower" || return 0
     if $bb mountpoint -q "$base/cache"; then
-        export XDG_CACHE_HOME="$base/cache"
+        use_fetcher_cache
         return 0
     fi
     scratch=$state/fetcher-cache
@@ -260,7 +268,7 @@ fetcher_cache() {
     rm -rf "$scratch/upper" "$scratch/work"
     mkdir -p "$scratch/upper" "$scratch/work" || return 1
     mount -t overlay overlay -o "lowerdir=$base/lower,upperdir=$scratch/upper,workdir=$scratch/work" "$base/cache" || return 1
-    export XDG_CACHE_HOME="$base/cache"
+    use_fetcher_cache
     echo "Pasiv: using the coordinator's nixpkgs flake cache" >&2
 }
 
@@ -295,7 +303,7 @@ prepare() {
         [ -S "$socket" ] && kill -0 "$(cat /run/pasiv-nix-active)" || fail "warm daemon unavailable"
         export NIX_REMOTE=daemon
         if $bb mountpoint -q /run/pasiv-fetcher/cache; then
-            export XDG_CACHE_HOME=/run/pasiv-fetcher/cache
+            use_fetcher_cache
         fi
     elif [ -f /run/pasiv-nix-resume ]; then
         case "$kind" in nixos|local-nixos) ;; *) fail "expected NixOS update" ;; esac

@@ -234,10 +234,11 @@ func checkFixed(f *os.File, obj *Object, o Output) {
 		if algo == "sha256" {
 			digest = must(hex.DecodeString(obj.Hash))
 		} else {
-			s := scanner{Hash: newHash()}
+			hash := newHash()
+			s := scanner{out: hash}
 			s.word("nix-archive-1")
 			s.node(f, obj.Tree)
-			digest = s.Sum(nil)
+			digest = hash.Sum(nil)
 		}
 	default:
 		panic("unsupported fixed-output method")

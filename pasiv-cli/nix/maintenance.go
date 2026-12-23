@@ -46,6 +46,14 @@ func (s *Store) touch(paths []string) {
 
 func (s *Store) reportedRoots() []string {
 	var roots []string
+	if s.FetcherCache {
+		sources := s.fetcherSlots().Sources
+		for _, item := range append(sources.LRU, sources.Latest) {
+			if s.Objects[item.Path] != nil {
+				roots = append(roots, item.Path)
+			}
+		}
+	}
 	for _, release := range []Release{s.Current, s.Previous} {
 		if release.ID != "" {
 			roots = append(roots, release.ID)

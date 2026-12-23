@@ -1,7 +1,7 @@
-{ pkgs, client, coordinator, builder }:
+{ pkgs, guestNix, client, coordinator, builder }:
 let
   tools = map pkgs.lib.getBin (with pkgs; [
-    client coordinator builder nix erofs-utils wireguard-tools iproute2 lvm2 e2fsprogs bash coreutils util-linux
+    client coordinator builder guestNix gitMinimal mercurial erofs-utils wireguard-tools iproute2 lvm2 e2fsprogs bash coreutils util-linux
   ]) ++ [ pkgs.cacert ];
   closure = pkgs.closureInfo { rootPaths = tools; };
   path = pkgs.lib.makeBinPath tools + ":" + pkgs.lib.makeSearchPath "sbin" tools;

@@ -102,9 +102,11 @@ func (c Config) Coordinator(args []string) {
 		defer l.Close()
 		go c.enrollments(l)
 	}
+	c.poolSlots = c.workerPool()
 	if c.managed() {
 		go c.maintenance()
 		if c.FetcherCache {
+			c.hints = make(chan fetchBatch, 64)
 			go c.refreshFetchers()
 			go c.refreshDatabases()
 		}
@@ -125,7 +127,9 @@ func (c Config) Coordinator(args []string) {
 }
 
 func (c Config) acceptClients(l net.Listener, keys []string) {
-	c.poolSlots = c.workerPool()
+	if c.poolSlots == nil {
+		c.poolSlots = c.workerPool()
+	}
 	c.claims = &cacheClaims{}
 	for {
 		conn, err := l.Accept()

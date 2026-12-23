@@ -16,6 +16,7 @@
 #include <unistd.h>
 
 #include "cache.hh"
+#include "fetch.hh"
 
 namespace {
 using namespace nix;
@@ -320,6 +321,7 @@ int main(int argc, char ** argv)
         return 2;
     try {
         nix::initNix();
+        if (argc == 3 && std::string_view(argv[1]) == "--fetch-cache") { cacheSource(argv[2]); return 0; }
         if (argc >= 4) { streamCache(argv[2], argv + 3); return 0; }
         if (std::string_view(argv[1]) == "--import-drvs") { importDerivations(argv[2]); return 0; }
         auto cfg = nix::make_ref<nix::LocalStoreConfig>(nix::StoreConfig::Params{});

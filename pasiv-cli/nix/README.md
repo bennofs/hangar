@@ -91,11 +91,40 @@ on its own disk at `/etc/pasiv-nix-bootstrap.erofs`.
 ### Shared flake fetcher cache
 
 New managed coordinators enable `"FetcherCache":true`. At startup and
-45 minutes after each attempt, the coordinator runs
-`nix flake metadata --refresh nixpkgs` in a fresh private cache and store.
-It publishes the cache as an EROFS image in the arena. Only the coordinator
-chooses the flake and schedules refreshes. An unsuccessful refresh leaves
-the previous image available. The first client may start before publication.
+45 minutes after each attempt, the coordinator prefetches the registry's
+`nixpkgs` in a fresh private cache and store. It publishes the verified source
+in the shared store and keeps the registry cache as the seed for an EROFS
+image. A failed refresh leaves the previous image available.
+
+The bundled guest Nix reports resolved inputs on cache hits and downloads.
+It sends a nonblocking local datagram. The guest daemon batches hints and
+forwards them over its authenticated coordinator connection. Missing relays,
+full queues and network errors can lose hints without failing evaluation.
+Host evaluation and separately installed Nix binaries do not send hints.
+
+Reports cover GitHub, GitLab, SourceHut, Git, Mercurial, tarballs and
+remote files across hosts. They include the resolved revision and NAR hash
+when available. URL user information, query strings, fragments, local paths
+and authentication headers are excluded. Repository names and URL paths
+are visible to the coordinator, including names of private dependencies.
+Fetches run without client credentials. Sources that require authentication,
+a signed query or a transport unavailable in the VM may fail to populate the cache.
+The coordinator admits up to eight distinct misses per peer and 32 globally
+per minute, with one fetch VM at a time.
+
+A disposable builder prefetches each requested tree without evaluating it.
+The coordinator accepts a bounded canonical NAR (up to 512 MiB), recomputes
+SHA-256, checks the worker digest and any supplied hash, and derives the store
+path. It trusts the independent fetcher's upstream resolution. It rebuilds
+the fetcher cache for HTTP(S) tarballs and default forge hosts using the
+pinned Nix libraries and verified store contents. Custom forges, full Git
+or Mercurial checkouts and plain files only populate the shared store.
+The coordinator never assigns a custom host's revision to Nix's global
+forge cache or fabricates version control history from a NAR.
+The latest registry source stays pinned separately. Up to 32 additional
+sources are retained in most-recently-used order, subject to a combined
+1 GiB learned NAR budget and the image limit. The current snapshot's sources
+are GC roots. Evicted paths follow normal store GC rules.
 
 Managed clients mount the image directly from read-only PMEM. The coordinator
 records the VM ID before issuing a mount lease and keeps old images until
@@ -103,7 +132,8 @@ Pasiv confirms every reader has stopped without a checkpoint or been deleted.
 A client cannot release another reader’s lease or supply an image.
 Images are limited to 256 MiB each and count toward arena usage. Older
 clients and clients without a direct mount use a verified private copy.
-If no image is available, Nix fetches as usual.
+If no image is available, Nix fetches as usual. New snapshots become
+available on the next cache mount.
 
 The guest uses a private writable overlay for fetcher updates, with its upper
 and work directories on the guest disk under `/var/lib/pasiv-nix/fetcher-cache`.

@@ -17,6 +17,7 @@ import (
 
 type Config struct {
 	claims                             *cacheClaims
+	hints                              chan fetchBatch
 	FetcherCache                       bool
 	Workers, GCHigh, GCLow             int
 	poolSlots                          workers

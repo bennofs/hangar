@@ -12,6 +12,7 @@ import (
 )
 
 type Job struct {
+	Fetch   *fetchHint `json:",omitempty"`
 	Drv     string
 	Outputs []string
 	View    View
@@ -191,12 +192,13 @@ func (s *Store) realise(drv string, g *buildGraph) []string {
 
 // Newline-framed control messages with explicitly sized binary source bodies.
 type Request struct {
-	DirectFetcher bool     `json:",omitempty"`
-	Boot          string   `json:",omitempty"`
-	Roots         []string `json:",omitempty"`
-	Private       []Extent `json:",omitempty"`
-	Round         int      `json:",omitempty"`
-	Pins          []Extent `json:",omitempty"`
+	Hints         []fetchHint `json:",omitempty"`
+	DirectFetcher bool        `json:",omitempty"`
+	Boot          string      `json:",omitempty"`
+	Roots         []string    `json:",omitempty"`
+	Private       []Extent    `json:",omitempty"`
+	Round         int         `json:",omitempty"`
+	Pins          []Extent    `json:",omitempty"`
 	Op, Path      string
 	Paths         []string
 	Since         int
@@ -247,6 +249,19 @@ func (s *Store) serve(in io.Reader, out io.Writer) {
 	s.events = out
 	reply := Response{}
 	switch req.Op {
+	case "fetch":
+		require(len(req.Hints) <= 32, "too many fetch hints")
+		if s.hints != nil {
+			for _, h := range req.Hints {
+				require(h.valid(), "invalid fetch hint")
+			}
+			select {
+			case s.hints <- fetchBatch{s.peer, req.Hints}:
+			default:
+			}
+		}
+		send(out, frame{Result: &reply})
+		return
 	case "sync":
 		var missing []string
 		sources := map[string]string{}

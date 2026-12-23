@@ -73,6 +73,10 @@ func (s *Store) launch(job Job) Extent {
 	status(s.events, "Pasiv: starting a disposable builder for "+job.Drv)
 	conn := s.weirStream()
 	defer conn.Close()
+	if job.Fetch != nil {
+		timer := time.AfterFunc(6*time.Minute, func() { conn.Close() })
+		defer timer.Stop()
+	}
 	dec, enc := cbor.NewDecoder(conn), cbor.NewEncoder(conn)
 	var lease string
 	if s.managed() {
@@ -93,6 +97,11 @@ func (s *Store) launch(job Job) Extent {
 			panic(fmt.Errorf("build weir disconnected for %s: %w", job.Drv, err))
 		}
 		if event.Error != "" {
+			// A rejected fetch (e.g. a nonexistent revision) has no input view
+			// and no possible clone before we issue a destination offset.
+			if job.Fetch != nil && lease != "" && result.Length == 0 {
+				check(os.Remove(lease))
+			}
 			panic(fmt.Errorf("build weir failed for %s: %s", job.Drv, cleanLog([]byte(event.Error))))
 		}
 		switch {
@@ -107,6 +116,9 @@ func (s *Store) launch(job Job) Extent {
 			return result
 		default:
 			n := event.Length
+			if job.Fetch != nil {
+				require(n <= block+maxSourceNAR, "oversized fetch result")
+			}
 			require(result.Length == 0 && n >= 2*block && n%block == 0 && n <= s.ResultBytes, "invalid result length")
 			result = Extent{s.reserve(n), n}
 			check(enc.Encode(map[string]int64{"offset": result.Offset}))

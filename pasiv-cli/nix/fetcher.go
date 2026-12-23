@@ -4,16 +4,14 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"os"
-	"os/exec"
 	"slices"
 	"strings"
-	"time"
 
 	"golang.org/x/sys/unix"
 )
 
-// The coordinator is the sole producer. Neither the flake reference nor
-// any of the files in the image come from an enrollment or a client RPC.
+// Only the coordinator writes the image. Clients may suggest sources,
+// never supply the cache files or database mappings.
 const maxFetcherImage = 256 << 20
 
 type fetcherImage struct {
@@ -26,6 +24,7 @@ type fetcherImage struct {
 // physical extent pinned until Pasiv confirms a cold stop or deletion.
 // The coordinator records these pins durably before replying to online.
 type fetcherSlots struct {
+	Sources       sourceList
 	Current       fetcherImage
 	Active, Spare Extent
 	Extra         []Extent
@@ -102,12 +101,17 @@ func (f *fetcherSlots) reuse(n int64, active func(string) bool) Extent {
 }
 
 func (s *Store) publishFetcher(data []byte) {
+	defer shared(s.State + "/gc.lock")()
+	s.publishSources(data, s.fetcherSlots().Sources)
+}
+
+func (s *Store) publishSources(data []byte, sources sourceList) {
 	n := int64(len(data))
 	require(n > 0 && n <= maxFetcherImage && n%block == 0, "invalid fetcher image size")
 	digest := sha256.Sum256(data)
 	defer lock(s.State + "/fetcher-publish.lock")()
-	defer shared(s.State + "/gc.lock")()
 	slots := s.fetcherSlots()
+	slots.Sources = sources
 	dest := slots.reuse(n, func(vm string) bool {
 		state := s.clientVM("state", vm).State
 		return state != "deleted" && state != "stopped"
@@ -130,34 +134,6 @@ func (s *Store) publishFetcher(data []byte) {
 	slots.Current = fetcherImage{Data: Extent{dest.Offset, n}, Digest: digest}
 	slots.Spare, slots.Active = slots.Active, dest
 	save(s.State+"/fetcher-slots", slots)
-}
-
-func (c Config) refreshFetcher() {
-	// A fresh cache both bounds growth and avoids publishing unrelated
-	// fetches, settings or credentials from the coordinator's home.
-	dir := must(os.MkdirTemp("", "pasiv-fetcher-"))
-	defer os.RemoveAll(dir)
-	cache := dir + "/cache"
-	cmd := exec.Command("nix", "--extra-experimental-features", "flakes", "--store", dir+"/store",
-		"flake", "metadata", "--refresh", "--no-write-lock-file", "--json", "nixpkgs")
-	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + dir, "XDG_CACHE_HOME=" + cache,
-		"SSL_CERT_FILE=" + os.Getenv("SSL_CERT_FILE"), "NIX_CONFIG=experimental-features = nix-command flakes\nsubstituters =\nallow-import-from-derivation = false"}
-	cmd.Stderr = os.Stderr
-	check(cmd.Run())
-	image := dir + "/cache.erofs"
-	run(nil, "mkfs.erofs", "--quiet", "-b4096", image, cache)
-	require(must(os.Stat(image)).Size() <= maxFetcherImage, "fetcher cache too large")
-	s := openStore(c)
-	defer s.f.Close()
-	s.publishFetcher(must(os.ReadFile(image)))
-	fmt.Fprintln(os.Stderr, "Pasiv: published nixpkgs flake fetcher cache")
-}
-
-func (c Config) refreshFetchers() {
-	for {
-		safe(c.refreshFetcher)
-		time.Sleep(45 * time.Minute)
-	}
 }
 
 func (image fetcherImage) validate() {

@@ -6,6 +6,25 @@
     packages = nixpkgs.lib.genAttrs [ "x86_64-linux" "aarch64-linux" ] (system:
       let
         pkgs = nixpkgs.legacyPackages.${system};
+        fetchers = pkgs.nix.libs.nix-fetchers.overrideAttrs (old: {
+          postPatch = (old.postPatch or "") + ''
+            substituteInPlace fetchers.cc \
+              --replace-fail '#include <thread>' '#include <thread>
+            #include "${./native/notify.hh}"' \
+              --replace-fail 'checkLocks(*this, result);' 'checkLocks(*this, result);
+                    notifyPasiv(result);'
+          '';
+        });
+        # Load the patched library first, keeping the rest of the pinned CLI intact.
+        guestNix = pkgs.runCommand "pasiv-guest-nix" { nativeBuildInputs = [ pkgs.patchelf ]; } ''
+          mkdir -p "$out/bin"
+          cp -L ${pkgs.nix}/bin/nix "$out/bin/nix"
+          chmod u+w "$out/bin/nix"
+          patchelf --add-needed ${fetchers}/lib/libnixfetchers.so "$out/bin/nix"
+          for tool in ${pkgs.nix}/bin/*; do
+            [ "$(basename "$tool")" = nix ] || ln -s nix "$out/bin/$(basename "$tool")"
+          done
+        '';
         weir = pkgs.rustPlatform.buildRustPackage {
           pname = "pasiv-nix-weir";
           version = "0.1.0";
@@ -34,7 +53,7 @@
           nativeBuildInputs = [ pkgs.pkg-config ];
           buildInputs = [ pkgs.nix.dev pkgs.boost189 pkgs.nlohmann_json ];
           buildPhase = ''
-            $CXX -std=c++23 -O2 adapter.cc -o adapter $(pkg-config --cflags --libs nix-main nix-store)
+            $CXX -std=c++23 -O2 adapter.cc -o adapter $(pkg-config --cflags --libs nix-main nix-store nix-fetchers)
           '';
           installPhase = ''
             install -Dm755 adapter "$out/libexec/pasiv-nix-adapter"
@@ -71,12 +90,12 @@
           modules = [ ./system.nix ];
         }).config.system.build.toplevel;
       in rec {
-        inherit adapter weir client coordinator builder;
+        inherit adapter weir client coordinator builder guestNix;
         # Run compatibility checks on the packaged components, not every
         # time the tools guest provisions a fresh namespace.
         bootstrap = import ./bootstrap.nix { inherit pkgs; };
-        standalone = import ./standalone.nix ({ inherit pkgs; } // guest);
-        runtime = import ./runtime.nix { inherit pkgs; inherit (guest) builder client; };
+        standalone = import ./standalone.nix ({ inherit pkgs guestNix; } // guest);
+        runtime = import ./runtime.nix { inherit pkgs guestNix; inherit (guest) builder client; };
         release = pkgs.runCommand "pasiv-release" {} ''
           mkdir "$out"
           ln -s ${systemClosure} "$out/system"
