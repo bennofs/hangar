@@ -677,10 +677,32 @@ fn diagnostic(e: &anyhow::Error) -> String {
     format!("{e:#}")
 }
 
-fn exec_unit(name: &str) -> Command {
+fn unit_cmd(name: &str, service_type: &str) -> Command {
     let mut command = Command::new("systemd-run");
-    command.args(["--collect", "--service-type=exec", "--unit", name]);
+    command.args([
+        "--collect",
+        &format!("--service-type={service_type}"),
+        "--unit",
+        name,
+    ]);
     command
+}
+
+fn exec_unit(name: &str) -> Command {
+    unit_cmd(name, "exec")
+}
+
+fn add_properties(cmd: &mut Command, props: &[&str]) {
+    for prop in props {
+        cmd.arg(format!("--property={prop}"));
+    }
+}
+
+fn bind_closure(cmd: &mut Command, env_var: &str) -> Result<()> {
+    for path in fs::read_to_string(env::var(env_var)?)?.lines() {
+        cmd.arg(format!("--property=BindReadOnlyPaths={path}"));
+    }
+    Ok(())
 }
 
 fn start_unit(c: &mut Command, role: &'static str) -> Result<()> {
@@ -688,6 +710,22 @@ fn start_unit(c: &mut Command, role: &'static str) -> Result<()> {
     run(c).context(role)?;
     fault_point!("unit.started");
     Ok(())
+}
+
+fn ignore_not_found(result: io::Result<()>) -> Result<()> {
+    match result {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        other => Ok(other?),
+    }
+}
+
+fn lock_file(name: &str) -> Result<File> {
+    let f = File::options()
+        .create(true)
+        .append(true)
+        .open(root().join(name))?;
+    f.lock()?;
+    Ok(f)
 }
 
 #[cfg(test)]
@@ -810,13 +848,16 @@ enum BrokerOp {
         id: String,
     },
     Replace {
+        #[serde(deserialize_with = "de_vm_id")]
         vm: String,
         #[serde(default)]
         allowed_extensions: Vec<String>,
+        #[serde(deserialize_with = "de_vm_id")]
         from: String,
         if_hash: String,
     },
     Copy {
+        #[serde(deserialize_with = "de_vm_id")]
         vm: String,
         #[serde(
             default,
@@ -826,14 +867,17 @@ enum BrokerOp {
         to_namespace: Option<String>,
     },
     Kill {
+        #[serde(deserialize_with = "de_vm_id")]
         vm: String,
     },
     Cpu {
+        #[serde(deserialize_with = "de_vm_id")]
         vm: String,
         weight: u16,
     },
     Metrics {},
     Vsock {
+        #[serde(deserialize_with = "de_vm_id")]
         vm: String,
         port: u32,
     },
@@ -847,6 +891,7 @@ struct LocalVolumeRef {
 
 #[derive(Serialize, Deserialize)]
 struct VmControl {
+    #[serde(deserialize_with = "de_vm_id")]
     vm: String,
     #[serde(flatten)]
     op: SupervisorOp,
@@ -915,6 +960,10 @@ enum DiscardKind {
     Ram,
     #[default]
     All,
+}
+
+fn de_vm_id<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    String::deserialize(d).map(|id| internal_id(&id))
 }
 
 fn optional_string<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {

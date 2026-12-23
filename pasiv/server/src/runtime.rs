@@ -14,11 +14,25 @@ pub(super) fn unit_pid(unit: &str) -> Result<u32> {
         .and_then(|pid| Ok(pid.parse()?))
         .with_context(|| format!("reading MainPID for {unit}"))
 }
+
 fn ram_file(backend: Backend) -> &'static str {
     match backend {
         Backend::Firecracker => "ram",
         Backend::CloudHypervisor => "memory-ranges",
     }
+}
+
+pub(super) fn call_backend(
+    v: &Vm,
+    fc: (&str, &str, Value),
+    ch: (&str, &str, Value),
+) -> Result<Value> {
+    let (m, p, d) = if v.machine.boot.backend == Backend::Firecracker {
+        fc
+    } else {
+        ch
+    };
+    api(v, m, p, d)
 }
 
 pub fn verify_ram(path: &Path) -> Result<()> {
@@ -259,15 +273,15 @@ fn guest_reply(v: &Vm, stream: UnixStream) -> Result<String> {
 // request, propagate its response (including explicit setup failures).
 fn wait_guest(v: &Vm, port: u32) -> Result<BufReader<UnixStream>> {
     let watch = v.runtime.watch.as_ref().context("missing VMM watch")?;
-    loop {
-        match connect_guest(v, port) {
-            Ok(s) => return Ok(s),
-            Err(e) if watch.wait_exit(Duration::from_millis(25))? => {
-                return Err(e).context("VMM exited before the guest agent was ready");
-            }
-            Err(_) => (),
-        }
-    }
+    wait_until(
+        &watch.pidfd,
+        Duration::from_millis(25),
+        || {
+            let err = connect_guest(v, port).unwrap_err();
+            Err(err).context("VMM exited before the guest agent was ready")
+        },
+        || Ok(connect_guest(v, port).ok()),
+    )
 }
 
 pub(super) fn process_fd(pid: u32) -> Result<File> {
@@ -285,6 +299,63 @@ pub(super) fn exited(pidfd: &File, interval: Duration) -> Result<bool> {
     );
     Ok(n > 0)
 }
+
+pub(super) fn wait_until<T>(
+    pidfd: &File,
+    interval: Duration,
+    on_exit: impl FnOnce() -> Result<T>,
+    mut check: impl FnMut() -> Result<Option<T>>,
+) -> Result<T> {
+    loop {
+        if let Some(value) = check()? {
+            return Ok(value);
+        }
+        if exited(pidfd, interval)? {
+            return on_exit();
+        }
+    }
+}
+
+fn wait_socket(path: &Path, pidfd: &File, on_exit: impl FnOnce() -> String) -> Result<()> {
+    wait_until(
+        pidfd,
+        Duration::from_millis(10),
+        || bail!("{}", on_exit()),
+        || match path.symlink_metadata() {
+            Ok(meta) => {
+                ensure!(meta.file_type().is_socket(), "invalid socket");
+                Ok(Some(()))
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        },
+    )
+}
+
+fn prepare_jail(jail: &Path) -> Result<PathBuf> {
+    ignore_not_found(fs::remove_dir_all(jail))?;
+    let io = jail.join("io");
+    fs::create_dir_all(&io)?;
+    fs::set_permissions(&io, fs::Permissions::from_mode(0o777))?;
+    Ok(io)
+}
+
+const SANDBOX_PROPERTIES: &[&str] = &[
+    "DynamicUser=yes",
+    "PrivatePIDs=yes",
+    "PrivateIPC=yes",
+    "PrivateDevices=yes",
+    "ProtectKernelTunables=yes",
+    "ProtectKernelModules=yes",
+    "ProtectControlGroups=yes",
+    "NoNewPrivileges=yes",
+    "CapabilityBoundingSet=",
+    "RestrictNamespaces=yes",
+    "RestrictSUIDSGID=yes",
+    "SystemCallArchitectures=native",
+    "UMask=0077",
+    "TimeoutStopSec=2s",
+];
 
 pub struct Watch {
     pub pidfd: File,
@@ -459,11 +530,11 @@ pub fn ensure_running(v: &Vm) -> Result<()> {
 }
 fn ensure_paused(v: &Vm, paused: bool) -> Result<()> {
     // A broker crash during snapshot creation can leave the VMM paused.
-    let path = match v.machine.boot.backend {
-        Backend::Firecracker => "/",
-        Backend::CloudHypervisor => "/api/v1/vm.info",
-    };
-    let info = api(v, "GET", path, Value::Null)?;
+    let info = call_backend(
+        v,
+        ("GET", "/", Value::Null),
+        ("GET", "/api/v1/vm.info", Value::Null),
+    )?;
     match info["state"].as_str() {
         Some("Running") if paused => pause(v, true),
         Some("Paused") if !paused => pause(v, false),
@@ -564,62 +635,42 @@ pub fn stop(v: &Vm) -> Result<()> {
     fault_point!("runtime.units.released");
     network::remove(v)?;
     for name in ["jail", "tpm-jail"] {
-        match fs::remove_dir_all(v.dir().join(name)) {
-            Ok(()) => (),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-            Err(e) => return Err(e.into()),
-        }
+        ignore_not_found(fs::remove_dir_all(v.dir().join(name)))?;
     }
     Ok(())
 }
 // Template generation uses the same isolated systemd unit as normal boots.
 fn launch(v: &mut Vm, state: Option<&Path>, building: bool) -> Result<PathBuf> {
     let jail = v.dir().join("jail");
-    if jail.exists() {
-        fs::remove_dir_all(&jail)?
-    }
-    fs::create_dir_all(jail.join("io"))?;
+    let io = prepare_jail(&jail)?;
     fs::create_dir(jail.join("save"))?;
-    fs::set_permissions(jail.join("io"), fs::Permissions::from_mode(0o777))?;
     let mut cmd = exec_unit(&v.unit());
+    add_properties(&mut cmd, SANDBOX_PROPERTIES);
+    add_properties(
+        &mut cmd,
+        &[
+            // The guest controls the serial console.
+            "StandardError=journal",
+            "MountAPIVFS=yes",
+            "ProtectProc=invisible",
+            "SystemCallFilter=~@mount @reboot @swap @module @raw-io @debug",
+            "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6",
+            "DeviceAllow=/dev/kvm rw",
+            "BindPaths=/dev/kvm",
+            "SupplementaryGroups=kvm",
+            "ReadWritePaths=+/io +/save",
+            "LimitNOFILE=4096",
+            // Forced poweroff must work even when namespace PID 1 ignores SIGTERM.
+            "KillMode=control-group",
+            "KillSignal=SIGKILL",
+            "SuccessExitStatus=SIGKILL",
+            "DeviceAllow=/dev/net/tun rw",
+            "BindPaths=/dev/net/tun",
+        ],
+    );
     let mut property = |s: &str| {
         cmd.arg(format!("--property={s}"));
     };
-    for s in [
-        // The guest controls the serial console.
-        "StandardError=journal",
-        "MountAPIVFS=yes",
-        "PrivateDevices=yes",
-        "PrivateIPC=yes",
-        "ProtectProc=invisible",
-        "ProtectKernelTunables=yes",
-        "ProtectKernelModules=yes",
-        "ProtectControlGroups=yes",
-        "NoNewPrivileges=yes",
-        "CapabilityBoundingSet=",
-        "RestrictNamespaces=yes",
-        "RestrictSUIDSGID=yes",
-        "SystemCallArchitectures=native",
-        "SystemCallFilter=~@mount @reboot @swap @module @raw-io @debug",
-        "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6",
-        "DeviceAllow=/dev/kvm rw",
-        "BindPaths=/dev/kvm",
-        "SupplementaryGroups=kvm",
-        "DynamicUser=yes",
-        "PrivatePIDs=yes",
-        "ReadWritePaths=+/io +/save",
-        "UMask=0077",
-        "LimitNOFILE=4096",
-        "TimeoutStopSec=2s",
-        // Forced poweroff must work even when namespace PID 1 ignores SIGTERM.
-        "KillMode=control-group",
-        "KillSignal=SIGKILL",
-        "SuccessExitStatus=SIGKILL",
-        "DeviceAllow=/dev/net/tun rw",
-        "BindPaths=/dev/net/tun",
-    ] {
-        property(s)
-    }
     if v.mode() == BootMode::Windows {
         start_tpm(v)?;
         property(&format!("BindsTo={}", tpm_unit(v)));
@@ -635,9 +686,10 @@ fn launch(v: &mut Vm, state: Option<&Path>, building: bool) -> Result<PathBuf> {
     property(&format!("BindPaths={}/pmem/gate:/pmem", v.dir().display()));
     property(&format!("RootDirectory={}", jail.display()));
     property(&format!("NetworkNamespacePath=/run/netns/{}", v.iface()));
-    for p in fs::read_to_string(env::var("PASIV_CLOSURE")?)?.lines() {
-        property(&format!("BindReadOnlyPaths={p}"))
-    }
+    bind_closure(&mut cmd, "PASIV_CLOSURE")?;
+    let mut property = |s: &str| {
+        cmd.arg(format!("--property={s}"));
+    };
     if v.mode().firmware() {
         property(&format!(
             "BindReadOnlyPaths={}:/firmware",
@@ -708,22 +760,12 @@ fn launch(v: &mut Vm, state: Option<&Path>, building: bool) -> Result<PathBuf> {
     watch(v, main_pid)
         .with_context(|| format!("watching VMM. See journalctl -b -u {}", v.unit()))?;
     let watch = v.runtime.watch.as_ref().context("missing VMM watch")?;
-    let api_path = jail.join("io/api");
-    loop {
-        match api_path.symlink_metadata() {
-            Ok(meta) => {
-                ensure!(meta.file_type().is_socket(), "invalid VMM API socket");
-                break;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-            Err(e) => return Err(e.into()),
-        }
-        ensure!(
-            !watch.wait_exit(Duration::from_millis(10))?,
+    wait_socket(&io.join("api"), &watch.pidfd, || {
+        format!(
             "VMM exited before API startup. See journalctl -b -u {}",
             v.unit()
-        );
-    }
+        )
+    })?;
     fault_point!("vm.vmm.ready");
     broker::launched(v)?;
     v.live.observed.uid = fs::metadata(format!("/proc/{main_pid}"))?.uid();
@@ -786,21 +828,19 @@ pub fn boot(v: &mut Vm, start: &Start) -> Result<()> {
         let backing = process.join("root/state").join(ram);
         verify_ram(&backing)?;
         ensure!(same(&backing, &state.join(ram))?, "unexpected RAM backing");
-        if v.machine.boot.backend == Backend::Firecracker {
-            api(
-                v,
+        call_backend(
+            v,
+            (
                 "PUT",
                 "/snapshot/load",
                 json!({"snapshot_path":"/state/vm","mem_backend":{"backend_type":"File","backend_path":"/state/ram"},"huge_pages":"Transparent","resume_vm":true}),
-            )?;
-        } else {
-            api(
-                v,
+            ),
+            (
                 "PUT",
                 "/api/v1/vm.restore",
                 json!({"source_url":"file:///state","memory_restore_mode":"CopyOnWrite","resume":true}),
-            )?;
-        }
+            ),
+        )?;
     } else {
         configure(v, kvm)?;
     }
@@ -939,16 +979,14 @@ fn configure(v: &Vm, kvm: Option<&str>) -> Result<()> {
     Ok(())
 }
 pub fn pause(v: &Vm, yes: bool) -> Result<()> {
-    if v.machine.boot.backend == Backend::Firecracker {
-        api(
-            v,
+    call_backend(
+        v,
+        (
             "PATCH",
             "/vm",
-            json!({"state":if yes{"Paused"}else{"Resumed"}}),
-        )?;
-    } else {
-        api(
-            v,
+            json!({"state": if yes { "Paused" } else { "Resumed" }}),
+        ),
+        (
             "PUT",
             if yes {
                 "/api/v1/vm.pause"
@@ -956,8 +994,8 @@ pub fn pause(v: &Vm, yes: bool) -> Result<()> {
                 "/api/v1/vm.resume"
             },
             Value::Null,
-        )?;
-    }
+        ),
+    )?;
     Ok(())
 }
 // Files in the VMM's save directory are temporary. Published snapshots
@@ -991,21 +1029,19 @@ pub fn snapshot(v: &Vm, dest: &Path) -> Result<()> {
 }
 
 fn save_memory(v: &Vm) -> Result<()> {
-    if v.machine.boot.backend == Backend::Firecracker {
-        api(
-            v,
+    call_backend(
+        v,
+        (
             "PUT",
             "/snapshot/create",
             json!({"snapshot_type":"Full","sync_snapshot_files":false,"snapshot_path":"/save/vm","mem_file_path":"/save/ram"}),
-        )?;
-    } else {
-        api(
-            v,
+        ),
+        (
             "PUT",
             "/api/v1/vm.snapshot",
             json!({"destination_url":"file:///save"}),
-        )?;
-    }
+        ),
+    )?;
     Ok(())
 }
 
@@ -1013,9 +1049,7 @@ fn save_memory(v: &Vm) -> Result<()> {
 pub fn finish_snapshot(v: &Vm, dest: &Path, gate: [u8; 2]) -> Result<()> {
     let save = v.dir().join("jail/save");
     let state = dest.join("state");
-    if state.exists() {
-        fs::remove_dir_all(&state)?;
-    }
+    ignore_not_found(fs::remove_dir_all(&state))?;
     fs::create_dir(&state)?;
     let mut marker = File::create_new(state.join("pmem"))?;
     marker.write_all(&gate)?;
@@ -1186,13 +1220,9 @@ fn rebuild(v: &Vm, kvm: Option<&str>, dir: &Path, lock: &File, hash: &str) -> Re
     // The hash is the commit record. A crash leaves at most one
     // incomplete slot, never a second generation to garbage collect.
     let marker = dir.join("hash");
-    if marker.try_exists()? {
-        fs::remove_file(&marker)?;
-    }
+    ignore_not_found(fs::remove_file(&marker))?;
     let state = dir.join("state");
-    if state.try_exists()? {
-        fs::remove_dir_all(&state)?;
-    }
+    ignore_not_found(fs::remove_dir_all(&state))?;
     lock.sync_all()?;
     let mut builder = v.clone();
     builder.lease = None;
@@ -1293,14 +1323,9 @@ fn verify_tpm(v: &Vm) -> Result<u32> {
 fn start_tpm(v: &Vm) -> Result<()> {
     ensure!(unit_pid(&tpm_unit(v))? == 0, "software TPM already running");
     let jail = v.dir().join("tpm-jail");
-    if jail.try_exists()? {
-        fs::remove_dir_all(&jail)?;
-    }
-    let io = jail.join("io");
-    fs::create_dir_all(&io)?;
     // The broker's 0700 store hides this directory from host users. Only
     // this VM receives a read-only bind of it, never the TPM root.
-    fs::set_permissions(&io, fs::Permissions::from_mode(0o777))?;
+    let io = prepare_jail(&jail)?;
     let state = v.dir().join("tpm-state");
     let file = File::options()
         .read(true)
@@ -1314,48 +1339,34 @@ fn start_tpm(v: &Vm) -> Result<()> {
 
     let mut cmd = exec_unit(&tpm_unit(v));
     cmd.arg(format!("--slice=pasiv-{}.slice", v.id));
-    for prop in [
-        "DynamicUser=yes",
-        "PrivatePIDs=yes",
-        "PrivateNetwork=yes",
-        "PrivateIPC=yes",
-        "PrivateDevices=yes",
-        "MountAPIVFS=no",
-        "ProtectSystem=strict",
-        "ProtectHome=yes",
-        "ProtectKernelModules=yes",
-        "ProtectKernelTunables=yes",
-        "ProtectKernelLogs=yes",
-        "ProtectControlGroups=yes",
-        "ProtectClock=yes",
-        "ProtectHostname=yes",
-        "CapabilityBoundingSet=",
-        "NoNewPrivileges=yes",
-        "RestrictAddressFamilies=AF_UNIX",
-        "RestrictNamespaces=yes",
-        "RestrictRealtime=yes",
-        "RestrictSUIDSGID=yes",
-        "LockPersonality=yes",
-        "MemoryDenyWriteExecute=yes",
-        "SystemCallArchitectures=native",
-        "SystemCallFilter=@system-service",
-        "SystemCallFilter=~@privileged @resources @mount @debug @keyring",
-        "LimitCORE=0",
-        "LimitNOFILE=64",
-        "LimitFSIZE=8M",
-        "MemoryMax=64M",
-        "TasksMax=8",
-        "UMask=0077",
-        "TimeoutStopSec=2s",
-        "ReadWritePaths=+/io",
-    ] {
-        cmd.arg(format!("--property={prop}"));
-    }
+    add_properties(&mut cmd, SANDBOX_PROPERTIES);
+    add_properties(
+        &mut cmd,
+        &[
+            "PrivateNetwork=yes",
+            "MountAPIVFS=no",
+            "ProtectSystem=strict",
+            "ProtectHome=yes",
+            "ProtectKernelLogs=yes",
+            "ProtectClock=yes",
+            "ProtectHostname=yes",
+            "RestrictAddressFamilies=AF_UNIX",
+            "RestrictRealtime=yes",
+            "LockPersonality=yes",
+            "MemoryDenyWriteExecute=yes",
+            "SystemCallFilter=@system-service",
+            "SystemCallFilter=~@privileged @resources @mount @debug @keyring",
+            "LimitCORE=0",
+            "LimitNOFILE=64",
+            "LimitFSIZE=8M",
+            "MemoryMax=64M",
+            "TasksMax=8",
+            "ReadWritePaths=+/io",
+        ],
+    );
     cmd.arg(format!("--property=RootDirectory={}", jail.display()))
         .arg(format!("--property=BindPaths={}:/state", state.display()));
-    for path in fs::read_to_string(env::var("PASIV_SWTPM_CLOSURE")?)?.lines() {
-        cmd.arg(format!("--property=BindReadOnlyPaths={path}"));
-    }
+    bind_closure(&mut cmd, "PASIV_SWTPM_CLOSURE")?;
     cmd.arg(env::var("PASIV_SWTPM")?).args([
         "socket",
         "--tpm2",
@@ -1372,15 +1383,10 @@ fn start_tpm(v: &Vm) -> Result<()> {
     let uid = verify_tpm(v)?;
     std::os::unix::fs::fchown(&file, Some(uid), Some(uid))?;
     let pidfd = process_fd(unit_pid(&tpm_unit(v))?)?;
-    loop {
-        if fs::symlink_metadata(io.join("control")).is_ok_and(|m| m.file_type().is_socket()) {
-            // Once bound, the helper needs no writable directory.
-            fs::set_permissions(&io, fs::Permissions::from_mode(0o755))?;
-            return Ok(());
-        }
-        ensure!(
-            !exited(&pidfd, Duration::from_millis(10))?,
-            "software TPM exited before creating its control socket"
-        );
-    }
+    wait_socket(&io.join("control"), &pidfd, || {
+        "software TPM exited before creating its control socket".into()
+    })?;
+    // Once bound, the helper needs no writable directory.
+    fs::set_permissions(&io, fs::Permissions::from_mode(0o755))?;
+    Ok(())
 }

@@ -153,12 +153,7 @@ pub fn validate(v: &Vm) -> Result<()> {
 // Order: supervisor command lock, volume lock, then catalog transaction.
 // Never wait for another supervisor while holding the volume lock.
 pub fn lock() -> Result<File> {
-    let f = File::options()
-        .create(true)
-        .append(true)
-        .open(root().join("volumes.lock"))?;
-    f.lock()?;
-    Ok(f)
+    lock_file("volumes.lock")
 }
 
 pub fn size(spec: &Volume) -> Result<u64> {
@@ -417,15 +412,8 @@ pub fn unpin_all(v: &Vm) -> Result<()> {
 }
 
 fn clear_pins(v: &Vm) -> Result<()> {
-    let block = v.dir().join("block");
-    if block.try_exists()? {
-        fs::remove_file(block)?;
-    }
-    let dir = v.dir().join("pins");
-    if dir.try_exists()? {
-        fs::remove_dir_all(dir)?;
-    }
-    Ok(())
+    ignore_not_found(fs::remove_file(v.dir().join("block")))?;
+    ignore_not_found(fs::remove_dir_all(v.dir().join("pins")))
 }
 
 pub fn prepare_pins(v: &Vm) -> Result<()> {
@@ -649,9 +637,7 @@ pub fn finish(v: &Vm) -> Result<()> {
     let changes = v.dir().join("changes");
     if changes.try_exists()? {
         let retired = v.dir().join("retired");
-        if retired.try_exists()? {
-            fs::remove_dir_all(&retired)?;
-        }
+        ignore_not_found(fs::remove_dir_all(&retired))?;
         fs::rename(changes, &retired)?;
         fs::remove_dir_all(retired)?;
     }
@@ -691,8 +677,8 @@ fn recover(v: &Vm) -> Result<()> {
                         }
                         f.unlock()?;
                     }
-                } else if path.try_exists()? {
-                    fs::remove_file(path)?;
+                } else {
+                    ignore_not_found(fs::remove_file(path))?;
                 }
             }
         }
@@ -801,13 +787,23 @@ pub(super) fn clone_open(input: &File, dst: &Path, mode: u32) -> Result<()> {
     fault_point!("disk.cloned");
     Ok(())
 }
-pub fn clone_storage(src: &Path, dst: &Path) -> Result<()> {
-    for name in files(src)?.keys() {
-        let file = filename(name);
-        clone_file(&src.join(&file), &dst.join(&file), 0o666)?;
+pub fn storage_mode(path: &str) -> u32 {
+    if path.contains("/state/") {
+        0o444
+    } else if Path::new(path).ends_with("tpm-state") {
+        0o600
+    } else {
+        0o666
     }
-    if src.join("tpm-state").try_exists()? {
-        clone_file(&src.join("tpm-state"), &dst.join("tpm-state"), 0o600)?;
+}
+
+pub fn clone_storage(src: &Path, dst: &Path) -> Result<()> {
+    for file in files(src)?.into_keys().map(|name| filename(&name)).chain(
+        src.join("tpm-state")
+            .try_exists()?
+            .then(|| "tpm-state".into()),
+    ) {
+        clone_file(&src.join(&file), &dst.join(&file), storage_mode(&file))?;
     }
     Ok(())
 }
@@ -850,8 +846,13 @@ fn directory(parent: &File, name: &str) -> Result<File> {
 }
 
 pub fn sources(dir: &File, checkpoints: &[Saved]) -> Result<BTreeMap<String, File>> {
-    let mut files = BTreeMap::new();
-    let mut add = |parent: &File, prefix: &str, name: &str, optional: bool| -> Result<()> {
+    fn add(
+        files: &mut BTreeMap<String, File>,
+        parent: &File,
+        prefix: &str,
+        name: &str,
+        optional: bool,
+    ) -> Result<()> {
         let file = match openat(parent, name, READ, Mode::empty()) {
             Err(rustix::io::Errno::NOENT) if optional => return Ok(()),
             result => File::from(result?),
@@ -859,32 +860,25 @@ pub fn sources(dir: &File, checkpoints: &[Saved]) -> Result<BTreeMap<String, Fil
         ensure!(file.metadata()?.is_file(), "expected regular file");
         files.insert(format!("{prefix}{name}"), file);
         Ok(())
-    };
-    fn owned(dir: &File) -> Result<Vec<String>> {
-        let mut names = Vec::new();
-        for entry in Dir::read_from(dir)? {
+    }
+    fn add_storage(files: &mut BTreeMap<String, File>, parent: &File, prefix: &str) -> Result<()> {
+        add(files, parent, prefix, "disk", true)?;
+        for entry in Dir::read_from(parent)? {
             let entry = entry?;
             let file = entry.file_name().to_str()?;
             if let Some(name) = file.strip_prefix("volume-") {
                 ensure!(name_ok(name) && name != "root", "invalid volume name");
-                names.push(file.to_owned());
+                add(files, parent, prefix, file, false)?;
             }
         }
-        Ok(names)
+        add(files, parent, prefix, "tpm-state", true)
     }
-    add(dir, "", "disk", true)?;
-    for file in owned(dir)? {
-        add(dir, "", &file, false)?;
-    }
-    add(dir, "", "tpm-state", true)?;
+    let mut files = BTreeMap::new();
+    add_storage(&mut files, dir, "")?;
     for saved in checkpoints {
         let checkpoint = directory(dir, &saved.name())?;
         let prefix = format!("{}/", saved.name());
-        add(&checkpoint, &prefix, "disk", true)?;
-        for file in owned(&checkpoint)? {
-            add(&checkpoint, &prefix, &file, false)?;
-        }
-        add(&checkpoint, &prefix, "tpm-state", true)?;
+        add_storage(&mut files, &checkpoint, &prefix)?;
         if saved.mode.is_none() {
             continue;
         }
@@ -900,7 +894,7 @@ pub fn sources(dir: &File, checkpoints: &[Saved]) -> Result<BTreeMap<String, Fil
                 !name.contains(['\\', ':']) && !name.chars().any(char::is_control),
                 "invalid state filename"
             );
-            add(&state, &prefix, name, false)?;
+            add(&mut files, &state, &prefix, name, false)?;
         }
     }
     Ok(files)

@@ -14,6 +14,18 @@ fn ip(args: &[&str]) -> Result<()> {
     Ok(())
 }
 
+fn sysctl(ns: Option<&str>, settings: &[&str]) -> Result<()> {
+    let mut cmd = if let Some(ns) = ns {
+        let mut c = Command::new("ip");
+        c.args(["netns", "exec", ns, "sysctl"]);
+        c
+    } else {
+        Command::new("sysctl")
+    };
+    run(cmd.arg("-qw").args(settings))?;
+    Ok(())
+}
+
 fn unlink(v: &Vm) -> Result<()> {
     let h = v.iface();
     // sysfs can be mounted for a different network namespace than the
@@ -67,8 +79,7 @@ pub fn attach(v: &Vm) -> Result<()> {
     if let Some(target) = target {
         apply(Some(&h), &namespace_rules(&router_rules(target, lease)))?;
         if target.ip().is_loopback() {
-            run(Command::new("sysctl")
-                .args(["-qw", &format!("net.ipv4.conf.{h}.route_localnet=1")]))?;
+            sysctl(None, &[&format!("net.ipv4.conf.{h}.route_localnet=1")])?;
         }
     }
     policy(v)?;
@@ -249,30 +260,29 @@ fn apply(ns: Option<&str>, rules: &str) -> Result<()> {
     write.context("writing nft rules")
 }
 fn advertise(v: &Vm, lease: Lease) -> Result<()> {
-    let mut cmd = Command::new("systemd-run");
-    cmd.args([
-        "--collect",
-        "--service-type=notify",
-        &format!("--unit=pasiv-dhcp-{}", v.id),
-        &format!("--slice=pasiv-{}.slice", v.id),
-        &format!("--property=BindsTo={}", v.unit()),
-        &format!("--property=After={}", v.unit()),
-        &format!("--property=NetworkNamespacePath=/run/netns/{}", v.iface()),
-        "--property=DynamicUser=yes",
-        "--property=PrivateDevices=yes",
-        "--property=NoNewPrivileges=yes",
-        "--property=ProtectHome=yes",
-        "--property=CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_NET_RAW",
-        "--property=AmbientCapabilities=CAP_NET_BIND_SERVICE CAP_NET_RAW",
-        "--property=Restart=on-failure",
-    ])
-    .arg(env::current_exe()?.with_file_name("pasiv-router"))
-    .arg(lease.guest.to_string())
-    .arg(lease.gateway.to_string())
-    .arg(lease.bits.to_string())
-    .arg(lease.subnet.to_string());
-    start_unit(&mut cmd, "starting DHCP router")?;
-    Ok(())
+    let mut cmd = unit_cmd(&format!("pasiv-dhcp-{}", v.id), "notify");
+    cmd.arg(format!("--slice=pasiv-{}.slice", v.id));
+    add_properties(
+        &mut cmd,
+        &[
+            &format!("BindsTo={}", v.unit()),
+            &format!("After={}", v.unit()),
+            &format!("NetworkNamespacePath=/run/netns/{}", v.iface()),
+            "DynamicUser=yes",
+            "PrivateDevices=yes",
+            "NoNewPrivileges=yes",
+            "ProtectHome=yes",
+            "CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_NET_RAW",
+            "AmbientCapabilities=CAP_NET_BIND_SERVICE CAP_NET_RAW",
+            "Restart=on-failure",
+        ],
+    );
+    cmd.arg(env::current_exe()?.with_file_name("pasiv-router"))
+        .arg(lease.guest.to_string())
+        .arg(lease.gateway.to_string())
+        .arg(lease.bits.to_string())
+        .arg(lease.subnet.to_string());
+    start_unit(&mut cmd, "starting DHCP router")
 }
 fn namespace_rules(extra: &str) -> String {
     format!(
@@ -289,32 +299,15 @@ table inet pasiv {{
 
 fn setup(ns: &str) -> Result<()> {
     // After boot new devices inherit disable_ipv6=1 from tap setup.
-    ip(&[
-        "netns",
-        "exec",
+    sysctl(Some(ns), &["net.ipv6.conf.uplink.disable_ipv6=0"])?;
+    net_batch(
+        "ip",
         ns,
-        "sysctl",
-        "-qw",
-        "net.ipv6.conf.uplink.disable_ipv6=0",
-    ])?;
-    ip(&["-n", ns, "link", "set", "uplink", "up"])?;
-    ip(&[
-        "-n",
-        ns,
-        "-6",
-        "addr",
-        "add",
-        "fe80::2/64",
-        "dev",
-        "uplink",
-        "nodad",
-    ])?;
-    ip(&[
-        "-n", ns, "-6", "route", "add", "default", "via", "fe80::1", "dev", "uplink",
-    ])?;
-    ip(&[
-        "-n", ns, "-4", "route", "add", "default", "via", "inet6", "fe80::1", "dev", "uplink",
-    ])
+        "link set uplink up\n\
+         addr add fe80::2/64 dev uplink nodad\n\
+         route add ::/0 via fe80::1 dev uplink\n\
+         route add 0.0.0.0/0 via inet6 fe80::1 dev uplink\n",
+    )
 }
 
 // Batch mode stops at the first error. Only generated device names and
@@ -372,14 +365,7 @@ fn connect(ns: &str, dev: &str, key: &str) -> Result<()> {
 
 pub fn tap(v: &Vm) -> Result<()> {
     let ns = v.iface();
-    ip(&[
-        "netns",
-        "exec",
-        &ns,
-        "sysctl",
-        "-qw",
-        "net.ipv6.conf.default.disable_ipv6=1",
-    ])?;
+    sysctl(Some(&ns), &["net.ipv6.conf.default.disable_ipv6=1"])?;
     let mut taps = String::new();
     let mut filters = String::new();
     for i in 0..v.machine.boot.interfaces {
@@ -406,60 +392,50 @@ pub fn tap(v: &Vm) -> Result<()> {
 
 pub fn configure_tap(v: &Vm, lease: Lease) -> Result<()> {
     let ns = v.iface();
-    let local = |args: &[&str]| ip(&[&["-n", &ns][..], args].concat());
     let [guest, gateway, _, gateway6] = lease.addresses(v.mac_bytes(0));
     // Stop peer traffic in both directions before exposing the host stack.
+    let mut pre = String::new();
     for name in devices(&ns)?
         .peers
         .keys()
         .filter(|n| *n == "peer0" || n.starts_with("peer0."))
     {
-        local(&["link", "del", name])?;
+        writeln!(pre, "link del {name}")?;
     }
-    local(&["link", "set", "tap0", "alias", "uplink"])?;
+    writeln!(pre, "link set tap0 alias uplink")?;
+    net_batch("ip", &ns, &pre)?;
     net_batch("tc", &ns, &selector("tap0", "pass"))?;
-    local(&["link", "set", "tap0", "address", "fe:ff:ff:ff:ff:ff", "up"])?;
     ip(&[
-        "netns",
-        "exec",
+        "-n",
         &ns,
-        "sysctl",
-        "-qw",
-        "net.ipv4.ip_forward=1",
-        "net.ipv4.conf.tap0.proxy_arp=1",
-        "net.ipv6.conf.all.forwarding=1",
-        // Send router advertisements from fe80::1, never a MAC-derived address.
-        "net.ipv6.conf.tap0.addr_gen_mode=1",
-        "net.ipv6.conf.tap0.disable_ipv6=0",
-    ])?;
-    local(&[
-        "addr",
-        "replace",
-        &gateway,
-        "peer",
-        &format!("{guest}/32"),
-        "dev",
+        "link",
+        "set",
         "tap0",
+        "address",
+        "fe:ff:ff:ff:ff:ff",
+        "up",
     ])?;
+    sysctl(
+        Some(&ns),
+        &[
+            "net.ipv4.ip_forward=1",
+            "net.ipv4.conf.tap0.proxy_arp=1",
+            "net.ipv6.conf.all.forwarding=1",
+            // Send router advertisements from fe80::1, never a MAC-derived address.
+            "net.ipv6.conf.tap0.addr_gen_mode=1",
+            "net.ipv6.conf.tap0.disable_ipv6=0",
+        ],
+    )?;
     let router6 = lease.router6();
-    local(&[
-        "-6",
-        "addr",
-        "replace",
-        &format!("{router6}/64"),
-        "dev",
-        "tap0",
-        "nodad",
-    ])?;
-    local(&[
-        "-6",
-        "addr",
-        "replace",
-        &format!("{gateway6}/64"),
-        "dev",
-        "tap0",
-        "nodad",
-    ])?;
+    net_batch(
+        "ip",
+        &ns,
+        &format!(
+            "addr replace {gateway} peer {guest}/32 dev tap0\n\
+             addr replace {router6}/64 dev tap0 nodad\n\
+             addr replace {gateway6}/64 dev tap0 nodad\n"
+        ),
+    )?;
     advertise(v, lease)
 }
 
@@ -469,32 +445,22 @@ pub fn disconnect(v: &Vm) -> Result<()> {
     apply(None, &remove_rules(&ns))?;
     apply(Some(&ns), &namespace_rules(""))?;
     runtime::release_transient_units(&[format!("pasiv-dhcp-{}.service", v.id)])?;
-    ip(&["-n", &ns, "link", "set", "tap0", "down"])?;
-    ip(&["-n", &ns, "addr", "flush", "dev", "tap0"])?;
-    ip(&[
-        "netns",
-        "exec",
-        &ns,
-        "sysctl",
-        "-qw",
-        "net.ipv6.conf.tap0.disable_ipv6=1",
-        "net.ipv4.conf.tap0.proxy_arp=0",
-    ])?;
+    net_batch("ip", &ns, "link set tap0 down\naddr flush dev tap0\n")?;
+    sysctl(
+        Some(&ns),
+        &[
+            "net.ipv6.conf.tap0.disable_ipv6=1",
+            "net.ipv4.conf.tap0.proxy_arp=0",
+        ],
+    )?;
     net_batch("tc", &ns, &selector("tap0", "drop"))?;
-    ip(&["-n", &ns, "link", "set", "tap0", "alias", "peer"])?;
-    ip(&["-n", &ns, "link", "set", "tap0", "up"])?;
-    Ok(())
+    net_batch("ip", &ns, "link set tap0 alias peer\nlink set tap0 up\n")
 }
 
 // Serialize topology changes across supervisors, including the catalog
 // commit that makes a new endpoint visible to its peer.
 pub fn lock() -> Result<File> {
-    let f = File::options()
-        .create(true)
-        .append(true)
-        .open(root().join("network.lock"))?;
-    f.lock()?;
-    Ok(f)
+    lock_file("network.lock")
 }
 
 pub fn reciprocal(v: &Vm, i: &str, link: &Link, other: &Vm) -> bool {

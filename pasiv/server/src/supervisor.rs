@@ -477,10 +477,9 @@ fn launch(v: &Vm) -> Result<()> {
     Ok(())
 }
 // Only the command loop publishes completed captures.
-type SnapshotWorker = Worker<Result<()>>;
 struct Pending {
     saved: Saved,
-    worker: Option<SnapshotWorker>,
+    worker: Option<Worker<Result<()>>>,
     client: Option<UnixStream>,
 }
 impl Pending {
@@ -488,11 +487,7 @@ impl Pending {
         let id = self.saved.id.clone();
         let result = self
             .worker
-            .map_or(Ok(()), |worker| {
-                worker
-                    .join()
-                    .unwrap_or_else(|_| Err(anyhow::anyhow!("snapshot worker failed")))
-            })
+            .map_or(Ok(()), |worker| worker.join().and_then(|r| r))
             .and_then(|_| coordination::report(v, Report::Captured(self.saved)))
             .map(|_| json!({"type":"done","checkpoint":id,"vm":v.resource()}));
         if result.is_err() {
@@ -639,9 +634,7 @@ impl Vm {
                 Some(_) => entry.path().join("state"),
                 None => entry.path(),
             };
-            if let Err(e) = fs::remove_dir_all(path)
-                && e.kind() != std::io::ErrorKind::NotFound
-            {
+            if let Err(e) = ignore_not_found(fs::remove_dir_all(path)) {
                 eprintln!("removing checkpoint files: {e}");
             }
         }

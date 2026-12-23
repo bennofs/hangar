@@ -1,7 +1,9 @@
 //! Live disk, persistent memory, balloon, and memory hotplug operations.
 use super::*;
 use coordination::DeviceOutcome;
-use runtime::{api, exited, guest, process_fd, stream, unit_pid, verify, vmm_request};
+use runtime::{
+    api, call_backend, guest, process_fd, stream, unit_pid, verify, vmm_request, wait_until,
+};
 
 pub fn prepare(v: &mut Vm, start: &Start) -> Result<()> {
     coordination::report(v, Report::BootBegin(v.machine.volumes.clone()))?;
@@ -97,34 +99,33 @@ fn detach(v: &Vm, id: &str, a: &Attachment) -> Result<()> {
     let maps = verify(v)?.join("maps");
     let watch = v.runtime.watch.as_ref().context("missing VMM watch")?;
     let path = a.path(id);
-    while fs::read_to_string(&maps)?
-        .lines()
-        .any(|line| line.ends_with(&path))
-    {
-        ensure!(
-            !watch.wait_exit(Duration::from_millis(20))?,
-            "VMM exited during pmem ejection"
-        );
-    }
-    Ok(())
+    wait_until(
+        &watch.pidfd,
+        Duration::from_millis(20),
+        || bail!("VMM exited during pmem ejection"),
+        || {
+            Ok((!fs::read_to_string(&maps)?
+                .lines()
+                .any(|line| line.ends_with(&path)))
+            .then_some(()))
+        },
+    )
 }
 
 fn resize_disk(v: &Vm, size: u64) -> Result<()> {
-    if v.machine.boot.backend == Backend::Firecracker {
-        api(
-            v,
+    call_backend(
+        v,
+        (
             "PATCH",
             "/drives/d0",
             json!({"drive_id":"d0","size_bytes":size}),
-        )?;
-    } else {
-        api(
-            v,
+        ),
+        (
             "PUT",
             "/api/v1/vm.resize-disk",
             json!({"id":"d0","desired_size":size}),
-        )?;
-    }
+        ),
+    )?;
     Ok(())
 }
 
@@ -338,15 +339,15 @@ fn send_balloon(v: &mut Vm) -> Result<()> {
     let mib = v.machine.targets.balloon_mib;
     v.runtime.balloon_pending = false;
     v.runtime.balloon_applied = Some(Instant::now());
-    match v.machine.boot.backend {
-        Backend::Firecracker => api(v, "PATCH", "/balloon", json!({"amount_mib":mib}))?,
-        Backend::CloudHypervisor => api(
-            v,
+    call_backend(
+        v,
+        ("PATCH", "/balloon", json!({"amount_mib": mib})),
+        (
             "PUT",
             "/api/v1/vm.resize",
-            json!({"desired_balloon":u64::from(mib)<<20}),
-        )?,
-    };
+            json!({"desired_balloon": u64::from(mib) << 20}),
+        ),
+    )?;
     Ok(())
 }
 
@@ -467,13 +468,16 @@ pub(super) fn pmem_start(v: &Vm, state: Option<&Path>) -> Result<()> {
         .arg(initial);
     start_unit(&mut cmd, "starting pmem")?;
     let pidfd = process_fd(unit_pid(&pmem_unit(v))?)?;
-    while let Err(e) = pmem_pending(v) {
-        if exited(&pidfd, Duration::from_millis(10))? {
-            return Err(e).with_context(|| {
+    wait_until(
+        &pidfd,
+        Duration::from_millis(10),
+        || {
+            pmem_pending(v).with_context(|| {
                 format!("pmem service exited. See journalctl -b -u {}", pmem_unit(v))
-            });
-        }
-    }
+            })
+        },
+        || Ok(pmem_pending(v).ok()),
+    )?;
     fault_point!("pmem.ready");
     Ok(())
 }
@@ -485,17 +489,8 @@ pub(super) fn pmem_cleanup(v: &Vm) -> Result<()> {
         Ok(()) | Err(rustix::io::Errno::INVAL | rustix::io::Errno::NOENT) => (),
         Err(e) => return Err(e.into()),
     }
-    for result in [
-        fs::remove_dir(path),
-        fs::remove_file(v.dir().join("pmem.sock")),
-    ] {
-        if let Err(e) = result
-            && e.kind() != std::io::ErrorKind::NotFound
-        {
-            return Err(e.into());
-        }
-    }
-    Ok(())
+    ignore_not_found(fs::remove_dir(path))?;
+    ignore_not_found(fs::remove_file(v.dir().join("pmem.sock")))
 }
 
 #[test]

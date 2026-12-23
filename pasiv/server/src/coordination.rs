@@ -1,6 +1,5 @@
 //! Private broker protocol. Supervisors submit observations, never a replacement spec.
 use super::*;
-use rusqlite::TransactionBehavior::Immediate;
 
 #[derive(Serialize, Deserialize)]
 pub struct Version {
@@ -249,7 +248,7 @@ fn publish(c: &mut Connection, version: Version, kind: Report) -> Result<Vm> {
         .then(volumes::lock)
         .transpose()?;
     let mut pins = Vec::new();
-    let t = c.transaction_with_behavior(Immediate)?;
+    let t = write_tx(c)?;
     fault_point!("lock.catalog.save");
     let mut v = version.load(&t)?;
     let previous = v.state;
@@ -405,11 +404,7 @@ fn publish(c: &mut Connection, version: Version, kind: Report) -> Result<Vm> {
             }
             assign_lease(&t, &mut v)?;
         }
-        t.execute(
-            "UPDATE vms SET status=? WHERE id=?",
-            params![vm_status(&v)?, v.id],
-        )?;
-        event(&t, &v.namespace, &v.resource())?;
+        write_status(&t, &v)?;
     }
     t.commit()?;
     // Reserve before exposing an inode. A lost reply leaves a durable transition

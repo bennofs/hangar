@@ -7,6 +7,16 @@ pub fn db() -> Result<Connection> {
     c.pragma_update(None, "foreign_keys", true)?;
     Ok(c)
 }
+pub(super) fn write_tx(c: &mut Connection) -> Result<Transaction<'_>> {
+    Ok(c.transaction_with_behavior(Immediate)?)
+}
+pub(super) fn write_status(t: &Transaction, v: &Vm) -> Result<()> {
+    t.execute(
+        "UPDATE vms SET status=? WHERE id=?",
+        params![vm_status(v)?, v.id],
+    )?;
+    event(t, &v.namespace, &v.resource())
+}
 fn pack(v: &impl Serialize) -> Result<Vec<u8>> {
     let data = serde_cbor::to_vec(v)?;
     ensure!(data.len() <= 64 << 20, "catalog object too large");
@@ -83,7 +93,7 @@ fn vms(c: &Connection, ns: Option<&str>, id: Option<&str>) -> Result<Vec<Vm>> {
     ))?;
     stmt.query(args)?
         .and_then(|row| {
-            let (live, checkpoints, lease, state, graceful) = unpack(row.get(4)?)?;
+            let (live, checkpoints, lease, state) = unpack(row.get(4)?)?;
             Ok(Vm {
                 id: row.get(0)?,
                 namespace: row.get(1)?,
@@ -95,13 +105,13 @@ fn vms(c: &Connection, ns: Option<&str>, id: Option<&str>) -> Result<Vec<Vm>> {
                 runtime: Runtime::default(),
                 checkpoints,
                 lease,
-                state: if graceful { State::Poweroff } else { state },
+                state,
             })
         })
         .collect()
 }
 fn configure_ids(c: &mut Connection, pool: network::Pool) -> Result<()> {
-    let t = c.transaction_with_behavior(Immediate)?;
+    let t = write_tx(c)?;
     t.execute("UPDATE id_config SET width=?", [pool.width()])?;
     for mut v in all_vms(&t)? {
         let subnet = pool.subnet(&v.id)?;
@@ -201,13 +211,7 @@ pub(super) fn event(c: &Connection, ns: &str, v: &Value) -> Result<()> {
     Ok(())
 }
 pub(super) fn vm_status(v: &Vm) -> Result<Vec<u8>> {
-    pack(&(
-        &v.live,
-        &v.checkpoints,
-        v.lease,
-        v.state.public(),
-        v.state == State::Poweroff,
-    ))
+    pack(&(&v.live, &v.checkpoints, v.lease, v.state))
 }
 pub fn cpu_weight(c: &Connection, id: &str) -> Result<u16> {
     Ok(c.query_row(
@@ -225,7 +229,7 @@ fn refresh_cpu(c: &Connection, v: &mut Vm) -> Result<()> {
 
 pub fn set_cpu(c: &mut Connection, ns: &str, id: &str, weight: u16) -> Result<Value> {
     ensure!(weight <= 10000, "CPU weight must be in 0..10000");
-    let t = c.transaction_with_behavior(Immediate)?;
+    let t = write_tx(c)?;
     let mut v = load(&t, ns, id)?;
     t.execute(
         "INSERT INTO cpu VALUES(?,?) ON CONFLICT(vm) DO UPDATE SET weight=excluded.weight",
@@ -245,7 +249,7 @@ pub fn delete(v: &Vm) -> Result<()> {
     let _guard = volumes::lock()?;
     volumes::unused(v)?;
     let mut c = db()?;
-    let t = c.transaction_with_behavior(Immediate)?;
+    let t = write_tx(&mut c)?;
     fault_point!("lock.catalog.delete");
     let current = load(&t, &v.namespace, &v.id)?;
     check_generation(v.generation, current.generation)?;
@@ -321,7 +325,11 @@ fn metadata(c: &Connection, ns: &str, id: &str) -> Result<Value> {
     lookup_metadata(c, "id=?", &[&ns, &id])
 }
 
-fn lookup_metadata(c: &Connection, filter: &str, args: &[&dyn rusqlite::ToSql]) -> Result<Value> {
+pub(super) fn lookup_metadata(
+    c: &Connection,
+    filter: &str,
+    args: &[&dyn rusqlite::ToSql],
+) -> Result<Value> {
     let mut stmt = c.prepare(&format!("{METADATA} AND {filter}"))?;
     metadata_resource(stmt.query(args)?.next()?.context("unknown metadata")?)
 }
@@ -346,108 +354,112 @@ fn delete_metadata(c: &Connection, ns: &str, id: &str) -> Result<Value> {
     Ok(v)
 }
 
-pub(crate) enum MetadataOp {
-    Create(MetadataSpec),
-    Update {
-        id: String,
-        generation: u64,
-        spec: MetadataSpec,
-    },
-    Delete {
-        metadata: String,
-    },
+fn metadata_columns(
+    t: &Transaction,
+    ns: &str,
+    spec: &MetadataSpec,
+) -> Result<(Option<String>, Vec<u8>)> {
+    let vm = match &spec.owner {
+        Owner::Vm(id) => Some(load(t, ns, &internal_id(id))?.id),
+        Owner::Global => None,
+    };
+    Ok((vm, pack(&spec.data)?))
 }
 
-pub fn mutate_metadata(
+fn with_metadata_tx(
     c: &mut Connection,
-    ns: &str,
-    op: MetadataOp,
-    allowed: &[String],
+    work: impl FnOnce(&Transaction) -> Result<Value>,
 ) -> Result<Value> {
-    let t = c.transaction_with_behavior(Immediate)?;
+    let t = write_tx(c)?;
     fault_point!("lock.catalog.metadata");
-    let columns = |spec: &MetadataSpec| -> Result<_> {
-        let vm = match &spec.owner {
-            Owner::Vm(id) => Some(load(&t, ns, &internal_id(id))?.id),
-            Owner::Global => None,
-        };
-        Ok((vm, pack(&spec.data)?))
-    };
-    let id = match op {
-        MetadataOp::Delete { metadata: id } => {
-            let extension: String = t
-                .query_row(
-                    "SELECT extension FROM metadata WHERE namespace=? AND id=?",
-                    [ns, &id],
-                    |row| row.get(0),
-                )
-                .context("unknown metadata")?;
-            require_extension(&extension, allowed)?;
-            let v = delete_metadata(&t, ns, &id)?;
-            t.commit()?;
-            return Ok(v);
-        }
-        MetadataOp::Create(spec) => {
-            require_extension(&spec.extension, allowed)?;
-            t.execute("INSERT OR IGNORE INTO namespaces(name) VALUES(?)", [ns])?;
-            let MetadataSpec {
-                extension, name, ..
-            } = &spec;
-            let (vm, data) = columns(&spec)?;
-            ensure!(name.as_deref() != Some(""), "empty metadata name");
-            let id = random(12)?;
-            let inserted = t.execute(
-                "INSERT INTO metadata(namespace,id,extension,name,owner_vm,generation,data)
-                 VALUES(?,?,?,?,?,1,?) ON CONFLICT(namespace,extension,name) DO NOTHING",
-                params![ns, id, extension, name, vm, data],
-            )?;
-            ensure!(inserted == 1, "metadata name already exists");
-            id
-        }
-        MetadataOp::Update {
-            id,
-            generation,
-            spec,
-        } => {
-            let (vm, data) = columns(&spec)?;
-            let current = metadata(&t, ns, &id)?;
-            ensure!(
-                current["extension"] == spec.extension && current["name"] == json!(spec.name),
-                "metadata extension and name are immutable"
-            );
-            require_extension(&spec.extension, allowed)?;
-            check_generation(generation, current["generation"].as_u64().unwrap())?;
-            let written = t.execute(
-                "UPDATE metadata SET generation=generation+1,owner_vm=?,data=?
-                 WHERE namespace=? AND id=? AND generation=?",
-                params![vm, data, ns, id, generation],
-            )?;
-            ensure!(written == 1, "stale metadata");
-            id
-        }
-    };
-    let v = metadata(&t, ns, &id)?;
-    event(&t, ns, &v)?;
+    let v = work(&t)?;
     t.commit()?;
     Ok(v)
 }
 
-pub(crate) enum Lookup {
-    Id(Kind, String),
-    Named { extension: String, name: String },
+pub fn create_metadata(
+    c: &mut Connection,
+    ns: &str,
+    spec: MetadataSpec,
+    allowed: &[String],
+) -> Result<Value> {
+    with_metadata_tx(c, |t| {
+        require_extension(&spec.extension, allowed)?;
+        t.execute("INSERT OR IGNORE INTO namespaces(name) VALUES(?)", [ns])?;
+        let (vm, data) = metadata_columns(t, ns, &spec)?;
+        ensure!(spec.name.as_deref() != Some(""), "empty metadata name");
+        let id = random(12)?;
+        let inserted = t.execute(
+            "INSERT INTO metadata(namespace,id,extension,name,owner_vm,generation,data)
+             VALUES(?,?,?,?,?,1,?) ON CONFLICT(namespace,extension,name) DO NOTHING",
+            params![ns, id, spec.extension, spec.name, vm, data],
+        )?;
+        ensure!(inserted == 1, "metadata name already exists");
+        let v = metadata(t, ns, &id)?;
+        event(t, ns, &v)?;
+        Ok(v)
+    })
+}
+
+pub fn update_metadata(
+    c: &mut Connection,
+    ns: &str,
+    id: String,
+    generation: u64,
+    spec: MetadataSpec,
+    allowed: &[String],
+) -> Result<Value> {
+    with_metadata_tx(c, |t| {
+        let (vm, data) = metadata_columns(t, ns, &spec)?;
+        let current = metadata(t, ns, &id)?;
+        ensure!(
+            current["extension"] == spec.extension && current["name"] == json!(spec.name),
+            "metadata extension and name are immutable"
+        );
+        require_extension(&spec.extension, allowed)?;
+        check_generation(generation, current["generation"].as_u64().unwrap())?;
+        let written = t.execute(
+            "UPDATE metadata SET generation=generation+1,owner_vm=?,data=?
+             WHERE namespace=? AND id=? AND generation=?",
+            params![vm, data, ns, id, generation],
+        )?;
+        ensure!(written == 1, "stale metadata");
+        let v = metadata(t, ns, &id)?;
+        event(t, ns, &v)?;
+        Ok(v)
+    })
+}
+
+pub fn delete_metadata_resource(
+    c: &mut Connection,
+    ns: &str,
+    id: &str,
+    allowed: &[String],
+) -> Result<Value> {
+    with_metadata_tx(c, |t| {
+        let extension: String = t
+            .query_row(
+                "SELECT extension FROM metadata WHERE namespace=? AND id=?",
+                [ns, id],
+                |row| row.get(0),
+            )
+            .context("unknown metadata")?;
+        require_extension(&extension, allowed)?;
+        delete_metadata(t, ns, id)
+    })
 }
 
 pub fn observe(
     c: &mut Connection,
     s: &UnixStream,
     ns: &str,
-    target: Lookup,
     watch: bool,
+    read: impl FnOnce(&Transaction) -> Result<Value>,
 ) -> Result<Value> {
     let t = c.transaction()?;
     let seq = sequence(&t, ns)?;
     fault_point!("lock.catalog.observe");
-    let initial = snapshot(&t, ns, &target)?;
+    let initial = read(&t)?;
     t.commit()?;
     if !watch {
         return Ok(initial);
@@ -455,14 +467,11 @@ pub fn observe(
     watch_events(c, s, ns, initial, seq)
 }
 
-fn snapshot(t: &Transaction, ns: &str, target: &Lookup) -> Result<Value> {
-    Ok(match target {
-        Lookup::Id(Kind::Metadata, id) => metadata(t, ns, id)?,
-        Lookup::Named { extension, name } => {
-            lookup_metadata(t, "extension=? AND name=?", &[&ns, extension, name])?
-        }
-        Lookup::Id(Kind::Vm, vm) => load(t, ns, vm)?.resource(),
-        Lookup::Id(Kind::Namespace, _) => {
+pub fn snapshot_by_id(t: &Transaction, ns: &str, kind: Kind, id: &str) -> Result<Value> {
+    Ok(match kind {
+        Kind::Metadata => metadata(t, ns, id)?,
+        Kind::Vm => load(t, ns, id)?.resource(),
+        Kind::Namespace => {
             let objects = t
                 .prepare(&format!("{METADATA} ORDER BY id"))?
                 .query([ns])?
@@ -568,32 +577,14 @@ fn publish_storage(
     Ok(())
 }
 
-pub enum NewVm<'a> {
-    Blank(Machine),
-    Copy(&'a Vm, BTreeMap<String, File>),
-}
-
-pub fn create_vm(c: &mut Connection, ns: &str, new: NewVm<'_>) -> Result<Value> {
-    let (machine, source) = match new {
-        NewVm::Blank(m) => (m, None),
-        NewVm::Copy(src, files) => {
-            let mut m = src.machine.clone();
-            m.frozen = false;
-            m.targets.links.clear();
-            for spec in m.volumes.values_mut() {
-                spec.share.clear();
-                spec.id.clear();
-            }
-            for r in std::iter::once(&mut m.targets.disk).chain(m.targets.pmem_links.values_mut()) {
-                if r.vm.as_ref() == Some(&src.id) {
-                    r.vm = None;
-                }
-            }
-            (m, Some((src, files)))
-        }
-    };
+pub fn create_vm(
+    c: &mut Connection,
+    ns: &str,
+    machine: Machine,
+    source: Option<(&Vm, BTreeMap<String, File>)>,
+) -> Result<Value> {
     let pool = startup_pool()?;
-    let t = c.transaction_with_behavior(Immediate)?;
+    let t = write_tx(c)?;
     let now = t.query_row("SELECT unixepoch('subsec')", [], |row| row.get(0))?;
     let mut v = Vm::with_id(ns, machine, free_id(&t, pool, now)?, pool.width())?;
     volumes::identify(&mut v, None)?;
@@ -608,7 +599,7 @@ pub fn create_vm(c: &mut Connection, ns: &str, new: NewVm<'_>) -> Result<Value> 
             volumes::provision(v)?;
         }
         fault_point!("storage.ready");
-        let t = c.transaction_with_behavior(Immediate)?;
+        let t = write_tx(c)?;
         fault_point!("lock.catalog.create");
         if blank {
             volumes::validate_imports(&t, v, None)?;
@@ -619,16 +610,28 @@ pub fn create_vm(c: &mut Connection, ns: &str, new: NewVm<'_>) -> Result<Value> 
             params![v.id, ns, v.generation, pack(&v.machine)?, vm_status(v)?],
         )?;
         assign_lease(&t, v)?;
-        t.execute(
-            "UPDATE vms SET status=? WHERE id=?",
-            params![vm_status(v)?, v.id],
-        )?;
-        event(&t, ns, &v.resource())?;
+        write_status(&t, v)?;
         t.execute("DELETE FROM storage_journal WHERE vm=?", [v.storage()])?;
         t.commit()?;
         Ok(())
     })?;
     Ok(v.resource())
+}
+
+pub fn copy_spec(src: &Vm) -> Machine {
+    let mut m = src.machine.clone();
+    m.frozen = false;
+    m.targets.links.clear();
+    for spec in m.volumes.values_mut() {
+        spec.share.clear();
+        spec.id.clear();
+    }
+    for r in std::iter::once(&mut m.targets.disk).chain(m.targets.pmem_links.values_mut()) {
+        if r.vm.as_ref() == Some(&src.id) {
+            r.vm = None;
+        }
+    }
+    m
 }
 
 fn copy_files(v: &mut Vm, from: &Vm, files: BTreeMap<String, File>) -> Result<()> {
@@ -658,14 +661,7 @@ fn copy_files(v: &mut Vm, from: &Vm, files: BTreeMap<String, File>) -> Result<()
         }
     }
     for (path, file) in files {
-        let mode = if path.contains("/state/") {
-            0o444
-        } else if Path::new(&path).ends_with("tpm-state") {
-            0o600
-        } else {
-            0o666
-        };
-        volumes::clone_open(&file, &dir.join(path), mode)?;
+        volumes::clone_open(&file, &dir.join(&path), volumes::storage_mode(&path))?;
     }
     for c in &v.checkpoints {
         if c.mode.is_some() {
@@ -676,7 +672,7 @@ fn copy_files(v: &mut Vm, from: &Vm, files: BTreeMap<String, File>) -> Result<()
 }
 
 pub fn stage_publish<'a>(c: &'a mut Connection, v: &mut Vm) -> Result<Transaction<'a>> {
-    let t = c.transaction_with_behavior(Immediate)?;
+    let t = write_tx(c)?;
     write_spec(&t, v)?;
     Ok(t)
 }
@@ -690,7 +686,7 @@ pub fn validate_update(c: &Connection, before: &Vm, change: &SpecUpdate) -> Resu
 pub fn commit_update(c: &mut Connection, before: &Vm, change: &SpecUpdate) -> Result<Vm> {
     let files = volumes::files_changed(&before.machine, &change.spec);
     let publish = |c: &mut Connection| -> Result<Vm> {
-        let t = c.transaction_with_behavior(Immediate)?;
+        let t = write_tx(c)?;
         let mut next = validate_update(&t, before, change)?;
         if files {
             next.live.storage_revision += 1;
@@ -773,7 +769,7 @@ pub fn replace_contents(
     };
     next.checkpoints.clear();
     next.validate()?;
-    stage_storage(c.transaction_with_behavior(Immediate)?, &next)?;
+    stage_storage(write_tx(c)?, &next)?;
     publish_storage(c, &mut next, |c, v| {
         fs::create_dir(v.dir())?;
         copy_files(
@@ -810,11 +806,8 @@ fn rollback_provisioning(c: &mut Connection, id: &str) -> Result<()> {
         "invalid provisioning VM ID"
     );
     // A crash can precede mkdir or follow an earlier cleanup attempt.
-    let dir = root().join(id);
-    if dir.try_exists()? {
-        fs::remove_dir_all(dir)?;
-    }
-    let t = c.transaction_with_behavior(Immediate)?;
+    ignore_not_found(fs::remove_dir_all(root().join(id)))?;
+    let t = write_tx(c)?;
     fault_point!("lock.catalog.rollback");
     t.execute("DELETE FROM storage_journal WHERE vm=?", [id])?;
     t.commit()?;
@@ -825,7 +818,7 @@ fn rollback_provisioning(c: &mut Connection, id: &str) -> Result<()> {
 fn id_reservations_and_cooldown() -> Result<()> {
     let mut c = Connection::open_in_memory()?;
     schema(&c)?;
-    let t = c.transaction_with_behavior(Immediate)?;
+    let t = write_tx(&mut c)?;
     let pool = network::Pool::parse(["--ipv6-subnet=fd00::/63".into()])?;
     t.execute("INSERT INTO retired VALUES('0',1000)", [])?;
     assert_eq!(free_id(&t, pool, 1599.999)?, "1");
@@ -904,26 +897,21 @@ fn denied_creates_leave_no_namespace_or_events() -> Result<()> {
     );
     let object = create(&mut c, &["app".into()])?;
     let id = object["metadata"].as_str().unwrap();
-    let delete = || MetadataOp::Delete {
-        metadata: id.into(),
-    };
-    assert!(mutate_metadata(&mut c, "test", delete(), &["app/cli/v1".into()]).is_err());
+    assert!(delete_metadata_resource(&mut c, "test", id, &["app/cli/v1".into()]).is_err());
     assert!(
-        mutate_metadata(
+        update_metadata(
             &mut c,
             "test",
-            MetadataOp::Update {
-                id: id.into(),
-                generation: 1,
-                spec: serde_json::from_value(spec)?
-            },
+            id.into(),
+            1,
+            serde_json::from_value(spec)?,
             &[]
         )
         .is_err()
     );
     assert_eq!(metadata(&c, "test", id)?, object);
     assert_eq!(sequence(&c, "test")?, 1);
-    mutate_metadata(&mut c, "test", delete(), &["app".into()])?;
+    delete_metadata_resource(&mut c, "test", id, &["app".into()])?;
     assert!(metadata(&c, "test", id).is_err());
     Ok(())
 }
@@ -969,16 +957,14 @@ fn vm_identity_and_metadata_are_namespace_scoped() -> Result<()> {
         params![v.id, v.namespace, 1, pack(&v.machine)?, vm_status(&v)?],
     )?;
     assert!(load(&c, "two", &v.id).is_err());
-    let owner = || {
-        MetadataOp::Create(MetadataSpec {
-            extension: "app".into(),
-            name: None,
-            owner: Owner::Vm(v.id.clone()),
-            data: Value::Null,
-        })
+    let owner = || MetadataSpec {
+        extension: "app".into(),
+        name: None,
+        owner: Owner::Vm(v.id.clone()),
+        data: Value::Null,
     };
-    assert!(mutate_metadata(&mut c, "two", owner(), &["app".into()]).is_err());
-    let object = mutate_metadata(&mut c, "one", owner(), &["app".into()])?;
+    assert!(create_metadata(&mut c, "two", owner(), &["app".into()]).is_err());
+    let object = create_metadata(&mut c, "one", owner(), &["app".into()])?;
     assert_eq!(object["spec"]["owner"]["vm"], v.id);
     v.state = State::Paused;
     v.generation += 1;

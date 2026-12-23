@@ -109,34 +109,19 @@ fn dispatch(client: &UnixStream) -> Result<()> {
     client.set_write_timeout(Some(Duration::from_secs(5)))?;
     let mut input = BufReader::new(client.try_clone()?);
     let mut request: Request = recv(&mut input)?;
-    match &mut request.op {
-        Operation::Supervisor(VmControl { vm, .. })
-        | Operation::Broker(
-            BrokerOp::Get {
-                kind: Kind::Vm,
-                id: vm,
-                ..
-            }
-            | BrokerOp::Update {
-                kind: Kind::Vm,
-                id: vm,
-                ..
-            }
-            | BrokerOp::Delete {
-                kind: Kind::Vm,
-                id: vm,
-                ..
-            }
-            | BrokerOp::Copy { vm, .. }
-            | BrokerOp::Cpu { vm, .. }
-            | BrokerOp::Kill { vm }
-            | BrokerOp::Vsock { vm, .. },
-        ) => *vm = internal_id(vm),
-        Operation::Broker(BrokerOp::Replace { vm, from, .. }) => {
-            *vm = internal_id(vm);
-            *from = internal_id(from);
+    if let Operation::Broker(
+        BrokerOp::Get {
+            kind: Kind::Vm, id, ..
         }
-        _ => {}
+        | BrokerOp::Update {
+            kind: Kind::Vm, id, ..
+        }
+        | BrokerOp::Delete {
+            kind: Kind::Vm, id, ..
+        },
+    ) = &mut request.op
+    {
+        *id = internal_id(id);
     }
     validate_request(&request)?;
     // Keep room for control even if every ordinary slot is held by a long
@@ -159,7 +144,7 @@ fn dispatch(client: &UnixStream) -> Result<()> {
     };
     client.set_read_timeout(Some(Duration::from_secs(30)))?;
     let ns = &request.namespace;
-    let result = match request.op {
+    let op = match request.op {
         Operation::Supervisor(op) => return stream_output(client, ns, op),
         Operation::Broker(BrokerOp::Vsock { vm, port }) => {
             ensure!(port == SESSION_PORT, "unsupported guest port");
@@ -172,29 +157,10 @@ fn dispatch(client: &UnixStream) -> Result<()> {
             let guest = runtime::connect_guest(&v, port)?;
             return relay(input, guest);
         }
-        Operation::Broker(op) => handle_request(client, ns, op),
+        Operation::Broker(op) => op,
     };
-    reply(client, result)
-}
-
-fn validate_request(r: &Request) -> Result<()> {
-    ensure!(r.version == 1, "unsupported version");
-    if !matches!(r.op, Operation::Broker(BrokerOp::ListNamespaces { .. })) {
-        validate_namespace(&r.namespace)?;
-    }
-    if let Operation::Broker(BrokerOp::Copy {
-        to_namespace: Some(ns),
-        ..
-    }) = &r.op
-    {
-        validate_namespace(ns)?;
-    }
-    Ok(())
-}
-
-fn handle_request(client: &UnixStream, ns: &str, op: BrokerOp) -> Result<Value> {
     let mut catalog = db()?;
-    match op {
+    let result = match op {
         BrokerOp::Copy { vm, to_namespace } => {
             let dir = load(&catalog, ns, &vm)?.dir();
             let lock = File::open(&dir)?;
@@ -214,7 +180,8 @@ fn handle_request(client: &UnixStream, ns: &str, op: BrokerOp) -> Result<Value> 
             create_vm(
                 &mut catalog,
                 to_namespace.as_deref().unwrap_or(ns),
-                NewVm::Copy(&src, files),
+                copy_spec(&src),
+                Some((&src, files)),
             )
         }
         BrokerOp::Replace {
@@ -249,25 +216,23 @@ fn handle_request(client: &UnixStream, ns: &str, op: BrokerOp) -> Result<Value> 
             Ok(value)
         }
         BrokerOp::Kill { vm } => kill(&mut catalog, ns, &vm),
-        BrokerOp::Vsock { .. } => unreachable!("raw stream handled in dispatch"),
+        BrokerOp::Vsock { .. } => unreachable!(),
         BrokerOp::ListNamespaces { prefix } => {
             Ok(json!(list_namespaces(&catalog, prefix.as_deref())?))
         }
         BrokerOp::Get { kind, id, watch } => {
             kind.validate_id(&id)?;
-            observe(&mut catalog, client, ns, Lookup::Id(kind, id), watch)
+            observe(&mut catalog, client, ns, watch, |t| {
+                snapshot_by_id(t, ns, kind, &id)
+            })
         }
         BrokerOp::GetByName {
             extension,
             name,
             watch,
-        } => observe(
-            &mut catalog,
-            client,
-            ns,
-            Lookup::Named { extension, name },
-            watch,
-        ),
+        } => observe(&mut catalog, client, ns, watch, |t| {
+            lookup_metadata(t, "extension=? AND name=?", &[&ns, &extension, &name])
+        }),
         BrokerOp::Create {
             kind,
             spec,
@@ -294,7 +259,23 @@ fn handle_request(client: &UnixStream, ns: &str, op: BrokerOp) -> Result<Value> 
             allowed_extensions,
         } => delete_resource(&mut catalog, ns, kind, id, &allowed_extensions),
         BrokerOp::Metrics {} => supervisor::namespace_metrics(&list(&catalog, ns)?),
+    };
+    reply(client, result)
+}
+
+fn validate_request(r: &Request) -> Result<()> {
+    ensure!(r.version == 1, "unsupported version");
+    if !matches!(r.op, Operation::Broker(BrokerOp::ListNamespaces { .. })) {
+        validate_namespace(&r.namespace)?;
     }
+    if let Operation::Broker(BrokerOp::Copy {
+        to_namespace: Some(ns),
+        ..
+    }) = &r.op
+    {
+        validate_namespace(ns)?;
+    }
+    Ok(())
 }
 
 pub(super) fn create(
@@ -307,17 +288,12 @@ pub(super) fn create(
     use serde_cbor::value::from_value;
     match kind {
         Kind::Namespace => bail!("cannot create namespace"),
-        Kind::Metadata => mutate_metadata(
-            c,
-            ns,
-            MetadataOp::Create(from_value(spec)?),
-            allowed_extensions,
-        ),
+        Kind::Metadata => create_metadata(c, ns, from_value(spec)?, allowed_extensions),
         Kind::Vm => {
             let mut machine: Machine = from_value(spec)?;
             machine.map_ids(internal_id);
             Machine::default().check_extensions(&machine, allowed_extensions)?;
-            create_vm(c, ns, NewVm::Blank(machine))
+            create_vm(c, ns, machine, None)
         }
     }
 }
@@ -336,14 +312,12 @@ pub(super) fn update(
     let change = match kind {
         Kind::Namespace => bail!("cannot update namespace"),
         Kind::Metadata => {
-            return mutate_metadata(
+            return update_metadata(
                 c,
                 ns,
-                MetadataOp::Update {
-                    id,
-                    generation,
-                    spec: from_value(spec)?,
-                },
+                id,
+                generation,
+                from_value(spec)?,
                 &allowed_extensions,
             );
         }
@@ -380,12 +354,7 @@ fn delete_resource(
     kind.validate_id(&id)?;
     match kind {
         Kind::Namespace => bail!("cannot delete namespace"),
-        Kind::Metadata => mutate_metadata(
-            c,
-            ns,
-            MetadataOp::Delete { metadata: id },
-            allowed_extensions,
-        ),
+        Kind::Metadata => delete_metadata_resource(c, ns, &id, allowed_extensions),
         Kind::Vm => {
             let (_lock, v) = stopped(c, ns, &id)?;
             delete(&v)?;
@@ -541,7 +510,7 @@ pub fn apply_cpu(v: &Vm) -> Result<()> {
 }
 
 pub fn reconcile_cpu(c: &mut Connection, v: &Vm) -> Result<()> {
-    let t = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let t = write_tx(c)?;
     let current = load(&t, &v.namespace, &v.id)?;
     if current.state.controllable() {
         apply_cpu(&current)?;
@@ -561,29 +530,21 @@ fn kill(c: &mut Connection, ns: &str, id: &str) -> Result<Value> {
     if v.booting() {
         // A boot can be waiting on a template lock or helper before there
         // is a VMM. Serialize cancellation with publication either way.
-        let t = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let t = write_tx(c)?;
         let mut current = load(&t, ns, id)?;
         ensure!(
             current.state == v.state && current.live.boot_id == v.live.boot_id,
             "VM boot changed"
         );
-        match fs::write(
+        ignore_not_found(fs::write(
             slice(&current).join(current.unit()).join("cgroup.kill"),
             "1",
-        ) {
-            Ok(()) => (),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-            Err(e) => return Err(e.into()),
-        }
+        ))?;
         restart_supervisor(&v.id)?;
         // A boot completion may already be waiting on this transaction.
         // Fence the old reporter without releasing any of its pins.
         current.live.boot_id = random(12)?;
-        t.execute(
-            "UPDATE vms SET status=? WHERE id=?",
-            params![vm_status(&current)?, id],
-        )?;
-        event(&t, ns, &current.resource())?;
+        write_status(&t, &current)?;
         t.commit()?;
         coordination::wake(id);
         return Ok(current.resource());
@@ -665,7 +626,7 @@ fn recover_killed(id: &str, cgroup: u64) -> Result<()> {
     // Restart a wedged supervisor through Restart=on-failure. Serialize the
     // final identity check with lifecycle publication so a newer boot cannot
     // be interrupted. Recovery cleans up the now absent VMM.
-    let t = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let t = write_tx(&mut c)?;
     if let Some(current) = global_vm(&t, id)?
         && current.live.observed.cgroup == cgroup
         && current.state.controllable()
