@@ -637,10 +637,25 @@ EXPR
       # Nix shows running/completed/total while workers are active. A failed
       # worker leaves the running count even if other jobs are still finishing.
       # --system is an alias for --nixos. Both report the configuration name.
+      # A running VM alone does not establish that NixOS activation ran.
+      # Check the selected profile, the installed units and the exec PATH.
+      proc checkActivation() =
+        pasiv("exec", "--tty=false", vm, "/bin/sh", "-ec", """
+          test /run/current-system -ef /nix/var/nix/profiles/system
+          test -d /etc/systemd/system
+          timeout 60 systemctl is-system-running --wait || test "$(systemctl is-system-running)" = degraded
+          systemctl is-active --quiet pasiv-nix.service
+          systemctl is-active --quiet default.target
+          test -s /etc/machine-id
+          if systemctl is-failed --quiet systemd-machine-id-commit.service; then exit 1; fi
+        """)
       let id = pasiv("nix", vm, "--system", getEnv("PASIV_TEST_NIXOS"))
+      checkActivation()
       doAssert pasiv("nix", vm, "--nixos", getEnv("PASIV_TEST_NIXOS")) == id
+      checkActivation()
       pasiv("stop", vm)
       pasiv("run", vm, "-d")
+      checkActivation()
       pasiv("stop", vm)
 
 proc tutorial() =

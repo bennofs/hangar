@@ -206,21 +206,76 @@ start_client() {
     export NIX_REMOTE=daemon
 }
 
+prepare_nixos_root() {
+    # With a systemd initrd, init is systemd itself. Pasiv replaces that
+    # initrd, so run its activation step after the store is mounted. A
+    # scripted stage 2 still performs activation itself as PID 1.
+    system=/nix/var/nix/profiles/system
+    [ -e "$system/prepare-root" ] || return 0
+    [ "$(head -c 2 "$system/init")" != '#!' ] || return 0
+    IN_NIXOS_SYSTEMD_STAGE1=true "$system/prepare-root" 2>&1 ||
+        fail "NixOS prepare-root failed"
+    [ "$(readlink -f /run/current-system)" = "$(readlink -f "$system")" ] &&
+        [ -d /etc/systemd/system ] || fail "NixOS activation did not install the selected system"
+
+    # The guest root is already writable. Create the ID here so systemd
+    # does not have to commit a transient bind mount on first boot.
+    setup=$system/systemd/bin/systemd-machine-id-setup
+    if [ ! -e /etc/machine-id ] && [ -x "$setup" ]; then
+        "$setup" 2>&1 || fail "NixOS machine ID setup failed"
+    fi
+}
+
+install_fstab_generator() {
+    generators=/run/systemd/system-generators
+    mkdir -p "$generators"
+    cat > "$generators/systemd-fstab-generator" <<'GENERATOR'
+#!/run/busybox sh
+set -eu
+/run/current-system/systemd/lib/systemd/system-generators/systemd-fstab-generator "$@"
+for mount in boot.mount boot-efi.mount efi.mount; do
+    unit=$1/$mount
+    [ -f "$unit" ] || continue
+    /run/busybox grep -qx 'Type=vfat' "$unit" || continue
+    device=$(/run/busybox sed -n 's/^What=//p' "$unit")
+    case "$device" in /dev/disk/by-*) ;; *) continue ;; esac
+    [ ! -e "$device" ] || continue
+    /run/busybox rm -f "$1/local-fs.target.requires/$mount" "$1/local-fs.target.wants/$mount"
+done
+GENERATOR
+    chmod 755 "$generators/systemd-fstab-generator"
+}
+
 systemd_hooks() {
     if [ -f "$state/peer-vid" ]; then
-        # Keep stage 2 from replacing the early boot addresses and routes.
+        # udev can rename eth1 before networkd starts. Match the private
+        # NIC by its MAC so DHCP cannot remove the coordinator route.
+        read -r peer_mac < /sys/class/net/eth1/address
         mkdir -p /run/systemd/network /run/NetworkManager/conf.d
-        cat > /run/systemd/network/00-pasiv-nix.network <<'NETWORK'
+        cat > /run/systemd/network/00-pasiv-peer.network <<NETWORK
 [Match]
-Name=eth1 wg-pasiv
+MACAddress=$peer_mac
 [Link]
 Unmanaged=yes
 NETWORK
-        cat > /run/NetworkManager/conf.d/90-pasiv-nix.conf <<'NETWORK'
+        cat > /run/systemd/network/00-pasiv-nix.network <<'NETWORK'
+[Match]
+Name=wg-pasiv
+[Link]
+Unmanaged=yes
+NETWORK
+        cat > /run/NetworkManager/conf.d/90-pasiv-nix.conf <<NETWORK
 [device-pasiv-nix]
-match-device=interface-name:eth1;interface-name:wg-pasiv
+match-device=mac:$peer_mac;interface-name:wg-pasiv
 managed=0
 NETWORK
+    fi
+    # Pasiv boots the kernel directly on one unpartitioned disk. A
+    # hardware configuration can still require an EFI partition. Keep
+    # the generated mount available for explicit use, but don't wait
+    # for an absent ESP on the way to local-fs.target.
+    if [ -x /nix/var/nix/profiles/system/systemd/lib/systemd/system-generators/systemd-fstab-generator ]; then
+        install_fstab_generator
     fi
     units=/run/systemd/system
     # NixOS installs units in /etc. Mask them at higher precedence.
@@ -487,6 +542,7 @@ case "$1" in
             write_defaults
         fi
         start_client connect
+        if [ -f /etc/pasiv-nix-nixos ]; then prepare_nixos_root; fi
         ;;
     coordinator-init)
         case "$2" in http://*|https://*) ;; *) fail "expected Weirwall URL" ;; esac
