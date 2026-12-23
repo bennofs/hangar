@@ -95,7 +95,11 @@ class PasivStore final : public LocalStore {
         std::map<ActivityId, Activity> transfers;
         std::optional<Activity> builds;
         std::map<std::string, Activity> building;
-        uint64_t completed = 0;
+        uint64_t completed = 0, expected = 0, failed = 0;
+        auto progress = [&] {
+            auto total = std::max<uint64_t>(expected, completed + failed + building.size());
+            builds->progress(completed, total, building.size(), failed);
+        };
         std::string pending, tail;
         auto emit = [&](std::string line) {
             if (line.empty()) return;
@@ -105,19 +109,28 @@ class PasivStore final : public LocalStore {
         };
         auto event = [&](std::string_view line) {
             auto msg = nlohmann::json::parse(line);
-            if (msg.contains("Activity")) {
+            if (!builds && (msg.contains("ExpectedBuilds") || msg.contains("Build")))
+                builds.emplace(*logger, actBuilds, Logger::Fields{}, root.id);
+            if (msg.contains("ExpectedBuilds")) {
+                expected = msg.at("ExpectedBuilds").get<uint64_t>();
+                progress();
+            } else if (msg.contains("Activity")) {
                 auto & activity = msg.at("Activity");
                 handleJSONLogMessage(activity, root, transfers, "Pasiv cache", true);
             } else if (msg.contains("Build")) {
                 auto drv = msg.at("Build").get<std::string>();
-                if (!builds) builds.emplace(*logger, actBuilds, Logger::Fields{}, root.id);
                 building.try_emplace(drv, *logger, lvlInfo, actBuild, "building '" + drv + "'",
                     Logger::Fields{drv, "Pasiv", uint64_t(1), uint64_t(1)}, builds->id);
-                builds->progress(completed, completed + building.size(), building.size());
-            } else if (msg.contains("Built") && !building.empty()) {
-                building.erase(msg.value("Finished", building.begin()->first));
-                ++completed;
-                builds->progress(completed, completed + building.size(), building.size());
+                progress();
+            } else if (msg.contains("Built") || msg.contains("Failed")) {
+                if (building.empty() || !building.erase(msg.value("Finished", building.begin()->first)))
+                    throw Error("unmatched Pasiv build completion");
+                if (msg.contains("Failed")) {
+                    ++failed;
+                    emit(msg.at("Status").get<std::string>());
+                } else
+                    ++completed;
+                progress();
             } else {
                 emit(msg.at("Status").get<std::string>());
             }
@@ -141,12 +154,18 @@ class PasivStore final : public LocalStore {
                          .standardOut = &output});
             if (!pending.empty()) throw Error("truncated Pasiv progress event");
         } catch (const ExecError &) {
-            if (!building.empty()) builds->progress(completed, completed + building.size(), 0, building.size());
+            if (!building.empty()) {
+                failed += building.size();
+                building.clear();
+                progress();
+            }
             if (tail.empty()) throw;
             if (verbosity >= lvlNotice)
                 throw Error("Pasiv %s failed for %s", op, printStorePath(path));
             throw Error("Pasiv %s failed for %s\n%s", op, printStorePath(path), tail);
         }
+        // Another request may have published some of the planned outputs.
+        if (builds && expected > completed + failed) builds->progress(completed, completed + failed, 0, failed);
         // The helper installs the publication and registers paths via a
         // different database connection. In particular, discard misses.
         clearPathInfoCache();

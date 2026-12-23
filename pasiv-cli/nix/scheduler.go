@@ -104,16 +104,22 @@ func (p *Plan) allowSubstitutes() bool {
 	return !ok || v == "1"
 }
 
-func (s *Store) realise(drv string, g *buildGraph) []string {
+func (s *Store) derivation(drv string) (*Plan, []string) {
 	pathName(drv)
 	o := s.Objects[drv]
 	require(o != nil && o.Plan != nil, "unregistered derivation")
 	plan := o.Plan
-	var outputs, inputs []string
+	var outputs []string
 	for _, desc := range plan.Outputs {
 		outputs = append(outputs, desc.Path)
 	}
 	sort.Strings(outputs)
+	return plan, outputs
+}
+
+func (s *Store) realise(drv string, g *buildGraph) []string {
+	plan, outputs := s.derivation(drv)
+	var inputs []string
 	complete := func() bool {
 		for _, p := range outputs {
 			if s.Objects[p] == nil {
@@ -123,9 +129,6 @@ func (s *Store) realise(drv string, g *buildGraph) []string {
 		return true
 	}
 	if complete() {
-		return outputs
-	}
-	if len(s.TrustedCaches) > 0 && plan.allowSubstitutes() && s.substitute(drv, outputs) {
 		return outputs
 	}
 	g.dependencies(plan)
@@ -156,6 +159,15 @@ func (s *Store) realise(drv string, g *buildGraph) []string {
 	}
 	if s.events != nil {
 		send(s.events, frame{Build: drv})
+		// The graph drains siblings before returning an error. Close this
+		// activity before releasing its slot, even if publication fails.
+		defer func() {
+			if failure := recover(); failure != nil {
+				send(s.events, frame{Failed: true, Finished: drv, Status: fmt.Sprintf("Pasiv: %s failed: %v", drv, failure)})
+				panic(failure)
+			}
+			send(s.events, frame{Built: true, Finished: drv})
+		}()
 	}
 	launch := g.launch
 	if launch == nil {
@@ -184,9 +196,6 @@ func (s *Store) realise(drv string, g *buildGraph) []string {
 	}
 	status(s.events, "Pasiv: publishing "+drv)
 	s.publish(records)
-	if s.events != nil {
-		send(s.events, frame{Built: true, Finished: drv})
-	}
 	return outputs
 }
 
@@ -308,7 +317,7 @@ func (s *Store) serve(in io.Reader, out io.Writer) {
 			pathName(p)
 			require(!strings.HasSuffix(p, ".drv") && (i == 0 || req.Paths[i-1] != p), "invalid substitution path")
 		}
-		if s.substitute("", req.Paths) {
+		if s.substitute("", req.Paths, nil) {
 			reply.Paths = req.Paths
 		}
 	case "build":

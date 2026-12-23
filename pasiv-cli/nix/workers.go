@@ -1,8 +1,11 @@
 package pasivnix
 
 import (
+	"fmt"
 	"io"
+	"slices"
 	"sync"
+	"sync/atomic"
 )
 
 // All sessions share slots. Never hold one across dependency waits.
@@ -51,29 +54,102 @@ func (w *eventWriter) Write(p []byte) (int, error) {
 }
 
 type buildResult struct {
+	cache   string
 	done    chan struct{}
 	paths   []string
 	failure any
 }
 type buildGraph struct {
-	base   Store
-	launch func(Job) Extent
-	jobs   sync.Map
+	planning bool
+	checked  atomic.Int64
+	base     Store
+	launch   func(Job) Extent
+	jobs     sync.Map
+}
+
+// Walk the same DAG as execution, stopping at present outputs and cache
+// hits. Probe siblings concurrently without holding slots across waits.
+func (g *buildGraph) plan(drv string, r *buildResult) {
+	s := &g.base
+	plan, outputs := s.derivation(drv)
+	for _, p := range outputs {
+		if s.Objects[p] == nil {
+			r.paths = append(r.paths, p)
+		}
+	}
+	if len(r.paths) == 0 {
+		return
+	}
+	if len(s.TrustedCaches) > 0 && plan.allowSubstitutes() {
+		func() {
+			defer s.poolSlots.acquire()()
+			r.cache = s.findCache(r.paths)
+		}()
+		if n := g.checked.Add(1); n%100 == 0 {
+			status(s.events, fmt.Sprintf("Pasiv: checked %d derivations against trusted caches", n))
+		}
+		if r.cache != "" {
+			return
+		}
+	}
+	g.dependencies(plan)
+}
+
+func (s *Store) prepare(drv string) {
+	g := buildGraph{base: *s, planning: true}
+	if s.events != nil {
+		g.base.events = &eventWriter{out: s.events}
+	}
+	if len(s.TrustedCaches) > 0 {
+		status(s.events, "Pasiv: checking trusted caches for "+drv+" and its dependencies")
+	}
+	g.run(drv)
+	var builds int
+	type batch struct{ drvs, paths []string }
+	batches := map[string]batch{}
+	g.jobs.Range(func(key, value any) bool {
+		r := value.(*buildResult)
+		if r.cache != "" {
+			b := batches[r.cache]
+			b.drvs = append(b.drvs, key.(string))
+			b.paths = append(b.paths, r.paths...)
+			batches[r.cache] = b
+		} else if len(r.paths) > 0 {
+			builds++
+		}
+		return true
+	})
+	if builds > 0 && s.events != nil {
+		send(s.events, frame{ExpectedBuilds: builds, Status: fmt.Sprintf("Pasiv: planning %d builds", builds)})
+	}
+	// A single signed closure per cache deduplicates shared references
+	// and lets libnix announce path and byte totals before streaming.
+	for cache, b := range batches {
+		slices.Sort(b.drvs)
+		slices.Sort(b.paths)
+		s.substitute(cache, slices.Compact(b.paths), b.drvs)
+	}
 }
 
 // The initial catalog is immutable. Workers refresh their own snapshot
 // after dependencies finish and before writing any objects.
 func (s *Store) build(drv string, launch func(Job) Extent) []string {
+	s.prepare(drv)
 	g := buildGraph{base: *s, launch: launch}
 	if s.events != nil {
 		g.base.events = &eventWriter{out: s.events}
 	}
+	paths := g.run(drv)
+	s.refresh()
+	return paths
+}
+
+func (g *buildGraph) run(drv string) []string {
 	r := g.start(drv)
 	<-r.done
 	if r.failure != nil {
 		panic(r.failure)
 	}
-	s.refresh()
 	return r.paths
 }
 func (g *buildGraph) start(drv string) *buildResult {
@@ -84,6 +160,10 @@ func (g *buildGraph) start(drv string) *buildResult {
 	go func() {
 		defer close(r.done)
 		defer func() { r.failure = recover() }()
+		if g.planning {
+			g.plan(drv, r)
+			return
+		}
 		s := g.base
 		r.paths = s.realise(drv, g)
 	}()

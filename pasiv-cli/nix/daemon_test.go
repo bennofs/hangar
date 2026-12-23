@@ -33,10 +33,12 @@ echo "$@" >> "$PN_TEST_STATE/requests"
 [ "$1" = realise ]
 if [ -f "$PN_TEST_STATE/fail" ]; then
   echo '{"Status":"Pasiv: starting builder"}'
-  echo '{"Status":"builder failed with exit code 19"}'
+  printf '{"Build":"%s"}\n' "$2"
+  printf '{"Failed":true,"Finished":"%s","Status":"builder failed with exit code 19"}\n' "$2"
   exit 1
 fi
 if [ -f "$PN_TEST_STATE/live" ]; then
+  echo '{"ExpectedBuilds":5}'
   echo '{"Activity":{"action":"start","id":11,"level":3,"type":103,"text":"copying paths","parent":0}}'
   echo '{"Activity":{"action":"result","id":11,"type":105,"fields":[1,3,1,0]}}'
   echo '{"Activity":{"action":"stop","id":11}}'
@@ -78,6 +80,9 @@ done
 	} else if !strings.Contains(string(output), "builder failed with exit code 19") || !strings.Contains(string(output), "Pasiv: starting builder") {
 		t.Fatalf("missing build log: %s", output)
 	}
+	if output, err := exec.Command("nix", "build", "--no-link", "--log-format", "internal-json", drv+"^*").CombinedOutput(); err == nil || !strings.Contains(string(output), `"fields":[0,1,0,1]`) {
+		t.Fatalf("failed builder still running: %s", output)
+	}
 	check(os.Remove(state + "/fail"))
 	out := run(nil, "nix-build", "-o", state+"/result", drv)
 	if must(os.Readlink(state+"/result")) != out {
@@ -108,7 +113,7 @@ done
 	}
 	check(lines.Err())
 	check(cmd.Wait())
-	for _, fields := range []string{`"fields":[1,3,1,0]`, `"fields":[0,1,1,0]`, `"fields":[1,1,0,0]`} {
+	for _, fields := range []string{`"fields":[1,3,1,0]`, `"fields":[0,5,0,0]`, `"fields":[0,5,1,0]`, `"fields":[1,5,0,0]`, `"fields":[1,1,0,0]`} {
 		if !strings.Contains(progress.String(), fields) {
 			t.Fatalf("missing progress %s in %s", fields, progress.String())
 		}
@@ -122,7 +127,7 @@ done
 	if got := run(nil, "nix-instantiate", "--eval", "--strict", "--read-write-mode", "-E", ifd); got != "42" {
 		t.Fatal(got)
 	}
-	if calls := string(must(os.ReadFile(state + "/requests"))); strings.Count(calls, "realise ") != 4 {
+	if calls := string(must(os.ReadFile(state + "/requests"))); strings.Count(calls, "realise ") != 5 {
 		t.Fatal(calls)
 	}
 }

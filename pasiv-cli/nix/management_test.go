@@ -46,6 +46,20 @@ func TestWorkerGraph(t *testing.T) {
 	s.publish(objects)
 	var events bytes.Buffer
 	s.events = &events
+	// An unsuccessful job must leave the running count before another
+	// worker can reuse its slot. Blocked parents never started.
+	rejected(t, func() {
+		s.build(root, func(Job) Extent { panic("builder disconnected") })
+	})
+	failureEvents := json.NewDecoder(&events)
+	var planned, started, failed frame
+	check(failureEvents.Decode(&planned))
+	check(failureEvents.Decode(&started))
+	check(failureEvents.Decode(&failed))
+	if started.Build != common || !failed.Failed || failed.Finished != common || !strings.Contains(failed.Status, "builder disconnected") {
+		t.Fatalf("missing failure for shared dependency: %+v", failed)
+	}
+	events.Reset()
 	var active, count atomic.Int32
 	gate := make(chan struct{})
 	file := s.State + "/result"
@@ -75,6 +89,11 @@ func TestWorkerGraph(t *testing.T) {
 		t.Fatal("shared dependency was built twice")
 	}
 	dec := json.NewDecoder(&events)
+	var initial frame
+	check(dec.Decode(&initial))
+	if initial.ExpectedBuilds != 5 {
+		t.Fatalf("expected all five builds before the first worker, got %+v", initial)
+	}
 	starts := map[string]bool{}
 	for {
 		var f frame

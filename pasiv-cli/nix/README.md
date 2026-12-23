@@ -75,7 +75,11 @@ Package and development shells start on that boot. NixOS reboots into
 systemd after preparing the selected system.
 
 On a terminal the guest runs Nix with a private PTY for native progress
-counters. The command's stdout stays separate for scripts and system paths.
+counters. For each requested derivation the coordinator checks the shared
+store and trusted caches before starting workers. The build total counts
+each remaining derivation once. Download totals cover the missing paths
+in each cache's signed closure. Another client can finish some of this work
+while the request is running. The command's stdout stays separate for scripts and system paths.
 Set `PASIV_NIX_TIMINGS=1` to print elapsed time at each setup step.
 
 For tools boots, the CLI mounts the disk at `/mnt` and runs

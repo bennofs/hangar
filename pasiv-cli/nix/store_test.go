@@ -277,13 +277,18 @@ func TestLiveOutputWait(t *testing.T) {
 			done := make(chan bool, 1)
 			go func() {
 				if op == "substitute" {
-					done <- waiter.substitute("", []string{out})
+					done <- waiter.substitute("", []string{out}, nil)
 					return
 				}
 				done <- len(waiter.build(drv, func(Job) Extent { panic("duplicate builder") })) == 1
 			}()
 			var event frame
-			check(json.NewDecoder(r).Decode(&event))
+			dec := json.NewDecoder(r)
+			check(dec.Decode(&event))
+			if event.ExpectedBuilds > 0 {
+				event = frame{}
+				check(dec.Decode(&event))
+			}
 			if !strings.Contains(event.Status, "waiting for another build") || !strings.Contains(event.Status, out) {
 				t.Fatal(event)
 			}

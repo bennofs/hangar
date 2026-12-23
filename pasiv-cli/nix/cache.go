@@ -36,6 +36,8 @@ func available(cache string, paths []string) bool {
 	for _, p := range paths {
 		pathName(p)
 		resp := must(client.Get(cache + "/" + p[len(prefix):len(prefix)+32] + ".narinfo"))
+		// Drain small narinfos so a large plan can reuse HTTPS connections.
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
 		resp.Body.Close()
 		if resp.StatusCode == http.StatusNotFound {
 			return false
@@ -190,16 +192,15 @@ func (s *Store) streamCache(adapter, cache string, paths []string) map[string]*O
 	return records
 }
 
-func (s *Store) fetch(paths []string) map[string]*Object {
+func (s *Store) findCache(paths []string) string {
 	for _, cache := range s.TrustedCaches {
 		cache = strings.TrimRight(cache, "/")
 		if !available(cache, paths) {
 			continue
 		}
-		status(s.events, "Pasiv: fetching "+strings.Join(paths, ", ")+" from "+cache)
-		return s.streamCache(s.adapter, cache, paths)
+		return cache
 	}
-	return nil
+	return ""
 }
 
 // Validate the entire signed graph before reserving any space. A path already
@@ -239,7 +240,7 @@ func (s *Store) missingCachePaths(outputs []string, infos map[string]cachePath) 
 	return selected
 }
 
-func (s *Store) substitute(drv string, outputs []string) bool {
+func (s *Store) substitute(cache string, outputs []string, drvs []string) bool {
 	for _, p := range outputs {
 		defer s.lockOutput(p)()
 	}
@@ -254,24 +255,25 @@ func (s *Store) substitute(drv string, outputs []string) bool {
 	if len(missing) == 0 {
 		return true
 	}
-	label := drv
-	if label == "" {
-		label = outputs[0]
+	if cache == "" {
+		status(s.events, "Pasiv: checking trusted caches for "+outputs[0])
+		cache = s.findCache(missing)
+		if cache == "" {
+			return false
+		}
 	}
-	status(s.events, "Pasiv: checking trusted caches for "+label)
+	label := fmt.Sprintf("%d paths from %s", len(missing), cache)
+	status(s.events, "Pasiv: fetching "+label)
 	defer func() {
 		if s.releaseCache != nil {
 			s.releaseCache()
 			s.releaseCache = nil
 		}
 	}()
-	records := s.fetch(missing)
-	if records == nil {
-		return false
-	}
+	records := s.streamCache(s.adapter, cache, missing)
 	// A substitution-only request supplies no trusted derivation metadata.
 	// Only the signed cache may establish path identities and references.
-	if drv != "" {
+	for _, drv := range drvs {
 		for _, o := range s.Objects[drv].Plan.Outputs {
 			if obj := records[o.Path]; obj != nil {
 				checkFixed(s.f, obj, o)

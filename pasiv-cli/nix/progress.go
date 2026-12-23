@@ -14,15 +14,17 @@ import (
 // Status and terminal errors travel in-band. A half-closed transport may
 // remain open for minutes, so neither peer relies on EOF for job completion.
 type frame struct {
-	Sources  map[string]string `json:",omitempty"`
-	Activity json.RawMessage   `json:",omitempty"`
-	Build    string            `json:",omitempty"`
-	Finished string            `json:",omitempty"`
-	Built    bool              `json:",omitempty"`
-	Status   string            `json:",omitempty"`
-	Error    string            `json:",omitempty"`
-	Missing  []string          `json:",omitempty"`
-	Result   *Response         `json:",omitempty"`
+	ExpectedBuilds int               `json:",omitempty"`
+	Sources        map[string]string `json:",omitempty"`
+	Activity       json.RawMessage   `json:",omitempty"`
+	Build          string            `json:",omitempty"`
+	Finished       string            `json:",omitempty"`
+	Failed         bool              `json:",omitempty"`
+	Built          bool              `json:",omitempty"`
+	Status         string            `json:",omitempty"`
+	Error          string            `json:",omitempty"`
+	Missing        []string          `json:",omitempty"`
+	Result         *Response         `json:",omitempty"`
 }
 
 func send(out io.Writer, f frame) { check(json.NewEncoder(out).Encode(f)) }
@@ -44,7 +46,7 @@ func receive(r *bufio.Reader, log func(string)) frame {
 		if f.Error != "" {
 			panic(fmt.Errorf("%s", f.Error))
 		}
-		if f.Activity != nil || f.Build != "" || f.Built {
+		if f.ExpectedBuilds > 0 || f.Activity != nil || f.Build != "" || f.Built || f.Failed {
 			send(os.Stdout, f)
 			continue
 		}

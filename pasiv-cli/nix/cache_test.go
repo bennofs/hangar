@@ -114,17 +114,25 @@ func TestStreamCache(t *testing.T) {
 		check(os.WriteFile(file, bytes.Repeat([]byte{byte(i)}, 200000+i), 0444))
 		paths = append(paths, run(nil, "nix", "store", "add", "--store", cache+"?secret-key="+dir+"/key", file))
 	}
-	records := s.streamCache(adapter, cache, paths)
+	s.adapter = adapter
+	var drvs []string
 	for _, path := range paths {
-		obj := records[path]
-		if obj == nil || inspect(s.f, obj.Tree, nil).Hash != obj.Hash {
+		drv := path + ".drv"
+		drvs = append(drvs, drv)
+		s.Objects[drv] = &Object{Tree: &Node{Kind: 'd'}, Plan: &Plan{Outputs: map[string]Output{"out": {Path: path}}}}
+	}
+	s.reserve(block)
+	s.publish(s.Objects)
+	s.substitute(cache, paths, drvs)
+	for i, path := range paths {
+		obj := s.Objects[path]
+		if obj == nil || obj.Drv != drvs[i] || inspect(s.f, obj.Tree, nil).Hash != obj.Hash {
 			t.Fatalf("invalid stream for %s", path)
 		}
 	}
 	if !strings.Contains(events.String(), "into PMEM") {
 		t.Fatal("incorrect streamed tree or missing progress")
 	}
-	s.publish(records)
 	if len(s.streamCache(adapter, cache, paths)) != 0 {
 		t.Fatal("downloaded existing object")
 	}

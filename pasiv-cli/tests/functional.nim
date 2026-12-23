@@ -624,6 +624,10 @@ EXPR
     # Set PASIV_TEST_NIXOS to a locked reference such as .#host. Repeat nix
     # after editing the flake to update the same VM. run boots its last system.
     if getEnv("PASIV_TEST_NIXOS") != "":
+      # On a terminal, cache checks precede the planned build count. Shared
+      # dependencies count once, and downloads have separate totals per cache.
+      # Nix shows running/completed/total while workers are active. A failed
+      # worker leaves the running count even if other jobs are still finishing.
       # --system is an alias for --nixos. Both report the configuration name.
       let id = pasiv("nix", vm, "--system", getEnv("PASIV_TEST_NIXOS"))
       doAssert pasiv("nix", vm, "--nixos", getEnv("PASIV_TEST_NIXOS")) == id
