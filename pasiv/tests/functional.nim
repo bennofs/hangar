@@ -1,5 +1,5 @@
 ## Run tests/run.sh root@TEST_HOST quick on a dedicated test host.
-## Use full for image, lease exhaustion, checkpoint and fault scenarios.
+## Use full for image, ID exhaustion, checkpoint and fault scenarios.
 ## Each example owns its resources. Follow the first two before using the
 ## shorthand in support.nim (createVm, exec, destroy) in later examples.
 import std/[os, osproc, strutils]
@@ -10,6 +10,63 @@ template example(title: string, body: untyped) =
   block:
     echo title
     body
+
+# A private catalog with one bit of VM identity lets us exhaust the pool.
+if existsEnv("PASIV_TEST_IDS"):
+  example "Size VM IDs from the IPv6 subnet and preserve them across restarts":
+    doAssert existsEnv("PASIV_TEST_ROOT") and brokerSocket == store / "api.sock"
+    proc launch(bits: int): Process =
+      removeFile(brokerSocket)
+      startProcess(getEnv("PASIV_TEST_BIN"), args = ["--ipv6-subnet", "fd2a:ba5e::/" & $bits],
+                   options = {poParentStreams})
+    proc ready(): bool =
+      try:
+        discard api("list_namespaces")
+        return true
+      except OSError: discard
+    template withPool(bits: int, body: untyped) =
+      block:
+        let daemon = launch(bits)
+        defer:
+          daemon.terminate()
+          discard daemon.waitForExit()
+          daemon.close()
+        eventually ready()
+        body
+    var record: JsonNode
+    withPool(63):
+      let a = createVm()
+      let b = createVm(%*{"uplink":"shared","links":{"1":{"vm":a,"interface":1}}})
+      doAssert a == "0" and b == "1"
+      record = api("create", %*{"kind":"metadata","allowed_extensions":["app"],
+        "spec":{"extension":"app","owner":{"vm":b},"data":{"vm":b}}})["metadata"]
+      expectError("copy", %*{"vm":b})
+      doAssert status(b)["network"][2].str == "fd2a:ba5e:0:1:0:ff:fe00:1"
+      expectError("create", %*{"kind":"vm","spec":{}})
+      deleteVm(a)
+      expectError("create", %*{"kind":"vm","spec":{}})
+    withPool(63):
+      expectError("create", %*{"kind":"vm","spec":{}})
+    let tooSmall = launch(64)
+    doAssert tooSmall.waitForExit(5000) > 0
+    tooSmall.close()
+    withPool(59):
+      doAssert vm("01")["vm"] == %"01"
+      doAssert vm("01")["spec"]["links"]["1"]["vm"] == %"00"
+      let metadata = api("get", %*{"kind":"metadata","id":record})["spec"]
+      doAssert metadata["owner"]["vm"] == %"01"
+      doAssert metadata["data"]["vm"] == %"1" # Application data stays opaque.
+      doAssert createVm() == "02"
+      let spec = vm("01")["spec"]
+      spec["volumes"]["root"]["share"] = %*{"02":"ro"}
+      updateVm("01", 1, spec)
+      doAssert vm("01")["spec"] == spec
+      deleteVm("02")
+      doAssert not vm("01")["spec"]["volumes"]["root"].hasKey("share")
+      deleteVm("01")
+    withPool(64):
+      expectError("create", %*{"kind":"vm","spec":{}})
+  quit(0)
 
 # First requests
 
@@ -337,7 +394,7 @@ chmod +x /mnt/.pasiv-init
 """)
   let pending = request("start", %*{"vm":id})
   proc waiting(): bool =
-    let disk = open(store / id / "disk")
+    let disk = open(store / runtimeId(id) / "disk")
     defer: disk.close()
     var marker = newString(7)
     disk.readBuffer(addr marker[0], marker.len) == marker.len and marker == "waiting"
@@ -430,7 +487,7 @@ example "Resize backing storage without starting a supervisor":
       "spec":{"volumes":{"root":{"size_bytes":4096 * (generation + 1)}}}})
   doAssert status(id)["applied_generation"] == %9
   doAssert vm(id)["spec"]["volumes"]["root"]["id"] == original
-  doAssert getFileSize(store / id / "disk") == 4096 * 9
+  doAssert getFileSize(store / runtimeId(id) / "disk") == 4096 * 9
   deleteVm(id)
 
 example "Clone only owned volumes and recheck disk permissions for copies":
@@ -444,14 +501,14 @@ example "Clone only owned volumes and recheck disk permissions for copies":
   change(owner, %*{"volumes":volumes})
   let external = %*{"volume":"logs","vm":owner}
   let local = %*{"volume":"root"}
-  let fixture = store / owner / "volume-logs"
+  let fixture = store / runtimeId(owner) / "volume-logs"
   let file = open(fixture, fmReadWriteExisting)
   file.write("volume contents")
   file.close()
   let fields = %*{"vm":owner,"source":{"volume":"logs"},"destination":local,
     "source_offset":0,"destination_offset":4096,"length":4096}
   api("clone_range", fields)
-  let disk = open(store / owner / "disk")
+  let disk = open(store / runtimeId(owner) / "disk")
   disk.setFilePos(4096)
   var contents = newString(15)
   doAssert disk.readChars(contents) == contents.len
@@ -473,6 +530,7 @@ example "Clone only owned volumes and recheck disk permissions for copies":
   expectError("start", %*{"vm":clone,"initrd":true})
   deleteVm(clone)
   deleteVm(reader)
+  doAssert not vm(owner)["spec"]["volumes"]["logs"].hasKey("share")
   deleteVm(owner)
 
 example "Resize live disk views independently and protect mapped PMEM on both backends":
@@ -501,7 +559,7 @@ example "Resize live disk views independently and protect mapped PMEM on both ba
     let request = %*{"kind":"vm","id":owner,"generation":before["generation"],"spec":smaller}
     expectError("update", request)
     doAssert vm(owner) == before
-    let path = store / owner / "volume-data"
+    let path = store / runtimeId(owner) / "volume-data"
     doAssert getFileSize(path) == 67108864
     api("pause", %*{"vm":id})
     expectError("update", request)
@@ -650,7 +708,7 @@ example "Reconcile exact reciprocal links across namespaces":
     change(b, %*{"links":{"2":{"vm":a,"interface":1}}})
   eventually "1 packets received" in exec(a, ping & " || true")
   proc peerIndex(): string =
-    let (output, code) = execCmdEx("ip -n pz" & a[0..11] & " -j link show peer1")
+    let (output, code) = execCmdEx("ip -n pz" & runtimeId(a) & " -j link show peer1")
     doAssert code == 0, output
     $parseJson(output)[0]["ifindex"]
   let before = peerIndex()
@@ -783,7 +841,7 @@ example "Connect and disconnect a running VM without rebooting":
     exec(id, "grep -qx 2 " & dad & " && grep -qx 3 " & delay)
     if online != "none":
       doAssert network(p).len == 4
-      exec(id, "ping -c1 -W5 " & addresses[0].str & " && ping6 -c3 -W2 " & addresses[2].str)
+      exec(id, "! ping -c1 -W1 " & addresses[0].str & " && ping6 -c3 -W2 " & addresses[2].str)
     else:
       doAssert network(p).kind == JNull
       exec(id, "! ping -c1 -W1 " & addresses[0].str & " && ! ping6 -c1 -W1 " & addresses[2].str)
@@ -800,7 +858,7 @@ if existsEnv("PASIV_IMAGES"):
     example "Boot the installed image with " & mode:
       let p = createVm(%*{"mode": mode, "backend": "cloud-hypervisor", "uplink": "shared"})
       let image = getEnv(if mode == "linux": "SYSTEMD_IMAGE" else: "UEFI_IMAGE")
-      let disk = store / p / "disk"
+      let disk = store / runtimeId(p) / "disk"
       # Test fixtures are trusted raw images. Never mount a VM disk here.
       doAssert execCmd("dd if=" & quoteShell(image) & " of=" & disk & " conv=notrunc bs=1M status=none") == 0
       api("start", %*{"vm": p})
@@ -961,12 +1019,12 @@ if existsEnv("PASIV_SNAPSHOTS"):
     killAndWait(src)
     let dst = api("copy", %*{"vm": src})["vm"].str
     let checkpoint = "checkpoint-" & status(src)["checkpoints"].elems[^1]["id"].str
-    let ram = store / src / checkpoint / "state/ram"
-    let copied = store / dst / checkpoint / "state/ram"
+    let ram = store / runtimeId(src) / checkpoint / "state/ram"
+    let copied = store / runtimeId(dst) / checkpoint / "state/ram"
     doAssert execCmd("test ! " & ram & " -ef " & copied & " && test $(stat -c %u:%a " & ram & ") = 0:444") == 0
     api("restore", %*{"vm": src})
     # Even root cannot write the backing through the jail mount.
-    doAssert execCmd("pid=$(systemctl show -p MainPID --value pasiv-" & src & ".service)\n" &
+    doAssert execCmd("pid=$(systemctl show -p MainPID --value pasiv-" & runtimeId(src) & ".service)\n" &
       "file=/proc/$pid/root/state/ram\n" &
       "test $file -ef " & ram & " && ! (exec 3>>$file) 2>/dev/null && " &
       """awk -v ino=$(stat -c %i $file) '$5 == ino && $2 == "rw-p" {found=1} END {exit !found}' /proc/$pid/maps""") == 0
@@ -987,8 +1045,10 @@ if existsEnv("PASIV_SNAPSHOTS"):
       exec(src, "rm /tmp/marker")
       api("restore", %*{"vm":dst})
       let readMac = "cat /sys/class/net/eth0/address"
-      doAssert exec(dst, readMac) != exec(src, readMac)
-      exec(dst, "sha256sum -c /tmp/hash && ping -c1 -W5 " & network(src)[0].str)
+      let mac = exec(dst, readMac).strip().replace(":", "")
+      doAssert mac == "02" & align(dst, 10, '0')
+      doAssert mac != exec(src, readMac).strip().replace(":", "")
+      exec(dst, "sha256sum -c /tmp/hash && ping6 -c1 -W5 " & network(src)[2].str)
       # Exercise both private writes to the original snapshot and fresh RAM
       # backed by sparse holes. The next checkpoint must capture both.
       exec(dst, "dd if=/dev/zero of=/tmp/marker bs=4K count=1 conv=notrunc && " &
@@ -1202,7 +1262,7 @@ example "Isolate resources and watches while sharing selected uplinks":
       b = api("copy", %*{"vm": a, "to_namespace": other})["vm"].str
       expectError("get", %*{"kind": "vm", "id": b})
     doAssert w.receive()["vm"] == %b
-    # Release the second lease before copying back into the small test pool.
+    # Detaching the uplink preserves the VM ID.
     updateVm(b, 1, %*{"uplink": "none"})
     discard w.receive()
     let back = api("copy", %*{"vm": b, "to_namespace": local})["vm"].str
@@ -1218,31 +1278,16 @@ example "Isolate resources and watches while sharing selected uplinks":
     exec(b, "! ping -c1 -W1 " & addresses[0].str & " && ! ping6 -c1 -W1 " & addresses[2].str)
     inNamespace local:
       change(a, %*{"uplink":"shared"})
-    exec(b, "ping -c1 -W5 " & addresses[0].str & " && ping6 -c3 -W2 " & addresses[2].str)
+    exec(b, "! ping -c1 -W1 " & addresses[0].str & " && ping6 -c3 -W2 " & addresses[2].str)
     let dest = network(b)
     inNamespace local:
       exec(a, "! ping -c1 -W1 " & dest[0].str & " && ! ping6 -c1 -W1 " & dest[2].str)
     destroy(b)
   let peer = createVm(uplink)
   api("start", %*{"vm": peer, "initrd": true})
-  exec(peer, "ping -c1 -W5 " & addresses[0].str & " && ping6 -c3 -W2 " & addresses[2].str)
+  exec(peer, "! ping -c1 -W1 " & addresses[0].str & " && ping6 -c3 -W2 " & addresses[2].str)
   destroy(peer)
   destroy(a)
-
-if existsEnv("PASIV_TEST_SUBNETS"):
-  example "Reuse leases and reject subnet exhaustion":
-    let a = createVm()
-    updateVm(a, 1, %*{"uplink": "shared"})
-    doAssert network(a)[0].str == "172.29.80.2" and network(a)[2].str.startsWith("fd2a:ba5e:")
-    let b = api("copy", %*{"vm": a})["vm"].str
-    doAssert network(b)[0].str == "172.29.80.3" and network(b)[2].str.startsWith("fd2a:ba5e:0:1:")
-    expectError("create", %*{"kind": "vm", "spec": {"uplink": "shared"}})
-    api("start", %*{"vm": a, "initrd": true})
-    api("start", %*{"vm": b, "initrd": true})
-    exec(a, "ip addr show eth0 | grep -q '172.29.80.2/29' && ip route | grep -q 'default via 172.29.80.1'")
-    exec(b, "ping -c1 -W5 172.29.80.2 && ping6 -c4 -W2 " & network(a)[2].str)
-    destroy(a)
-    destroy(b)
 
 # Shutdown and recovery
 

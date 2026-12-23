@@ -214,10 +214,23 @@ byte strings for I/O, `{"Size":[rows,cols]}` for resizing, and text items
 
 ## Networking and lifecycle
 
+A configured IPv6 /P provides 2^(64−P) global VM IDs, one per /64.
+The default /44 gives 20 bits. Pasiv accepts /26 through /64, reserving
+eight MAC bits for the interface index and two for local unicast flags.
+The low 38 MAC bits hold the ID. For example, VM `abcde` gets eth0
+`02:00:00:0a:bc:de` and `fd84:7061:737a:bcde::/64` in the default pool.
+
+Create and copy reserve an ID even without an uplink. A deleted ID stays
+unavailable for ten minutes across restarts. Exhaustion fails the request.
+Deletion also revokes grants to that ID. A smaller pool must fit every
+existing ID at startup. The API zero-pads hexadecimal IDs to the pool
+width (at least one digit). Catalog keys and disk paths omit leading zeros.
+Stop affected VMs before changing the IPv6 base address.
+
 A VM has two interfaces by default. Change the count while stopped without a checkpoint. The guest manages interfaces 1 and above. Interface 0 can carry peer links when `spec.uplink` is `"none"`, the default.
 
-- `"outbound"` permits internet access and initiation to shared VMs. Only established replies from other VMs are accepted.
-- `"shared"` also accepts connections from every uplinked VM across all namespaces. The guest is responsible for filtering.
+- `"outbound"` permits internet access and IPv6 connections to shared VMs. Only established replies from other VMs are accepted.
+- `"shared"` also accepts IPv6 connections from every uplinked VM across all namespaces. IPv4 between VMs requires a peer link. The guest is responsible for filtering.
 - Both modes validate source addresses, protect host services and apply the configured incoming chain to new external connections. The host can reach either kind of uplink. Switching between them preserves the lease.
 - For a direct Ethernet link, set VM A's `spec.links` to `{"0":{"vm":"B","interface":1}}` and VM B's to `{"1":{"vm":"A","interface":0}}`, substituting their actual IDs. Direct links forward Ethernet frames intact, including guest VLAN tags.
 - Each interface can instead carry multiple 802.1Q peer links. Set A's `spec.links` to `{"1.12":{"vm":"B","interface":0,"vlan":47}}` and B's to `{"0.47":{"vm":"A","interface":1,"vlan":12}}`. A sends and receives VLAN 12 on eth1, B uses VLAN 47 on eth0. Create VLAN devices inside each guest, for example `ip link set eth1 up`, `ip link add link eth1 name eth1.12 type vlan id 12` and `ip link set eth1.12 up`. The agent brings up a trunk on eth0 without starting DHCP. A tagged endpoint can also connect to a direct endpoint by omitting the remote `vlan` on the tagged side and using a plain key on the direct side.

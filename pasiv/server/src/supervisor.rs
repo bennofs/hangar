@@ -953,6 +953,7 @@ mod tests {
         let address = SocketAddr::from_abstract_name(random(12)?.as_bytes())?;
         let listener = UnixListener::bind_addr(&address)?;
         let mut vm = Vm {
+            id_width: 1,
             namespace: "test".into(),
             id: "vm".into(),
             state: "stopped".into(),

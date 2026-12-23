@@ -231,7 +231,37 @@ fn require_extension(identifier: &str, allowed: &[String]) -> Result<()> {
     Ok(())
 }
 
+// Catalog keys, storage and supervisor names never depend on display width.
+fn internal_id(id: &str) -> String {
+    if id.is_empty() || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return id.into();
+    }
+    let digits = id.trim_start_matches('0');
+    if digits.is_empty() {
+        "0".into()
+    } else {
+        digits.to_ascii_lowercase()
+    }
+}
+
 impl Machine {
+    fn map_ids(&mut self, map: impl Fn(&str) -> String) {
+        for link in self.links.values_mut() {
+            link.vm = map(&link.vm);
+        }
+        for r in std::iter::once(&mut self.disk).chain(self.pmem_links.values_mut()) {
+            if let Some(vm) = &mut r.vm {
+                *vm = map(vm);
+            }
+        }
+        for volume in self.volumes.values_mut() {
+            volume.share = std::mem::take(&mut volume.share)
+                .into_iter()
+                .map(|(id, grant)| (map(&id), grant))
+                .collect();
+        }
+    }
+
     fn check_extensions(&self, next: &Self, allowed: &[String]) -> Result<()> {
         for (key, value) in &next.extensions {
             ensure!(
@@ -359,6 +389,7 @@ impl Saved {
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Vm {
+    id_width: usize,
     namespace: String,
     cpu_weight: u16,
     state: String,
@@ -398,17 +429,23 @@ impl Vm {
         format!("pasiv-{}.service", self.id)
     }
     fn iface(&self) -> String {
-        format!("pz{}", &self.id[..12])
+        format!("pz{}", self.id)
     }
     fn mac_bytes(&self, i: u8) -> [u8; 6] {
-        let hash = blake3::hash(format!("{}:{i}", self.id).as_bytes());
-        let b = hash.as_bytes();
-        [(b[0] & 0xfc) | 2, b[1], b[2], b[3], b[4], b[5]]
+        // Keep the ID in the low 38 bits. The interface spans the remaining
+        // eight bits around Ethernet's local and unicast flags.
+        let [_, _, _, a, b, c, d, e] = u64::from_str_radix(&self.id, 16).unwrap().to_be_bytes();
+        [(i & 0xfc) | 2, (i << 6) | a, b, c, d, e]
     }
     fn mac(&self, i: u8) -> String {
         self.mac_bytes(i).map(|b| format!("{b:02x}")).join(":")
     }
+    fn public_id(&self, id: &str) -> String {
+        format!("{id:0>width$}", width = self.id_width)
+    }
     fn resource(&self) -> Value {
+        let mut machine = self.machine.clone();
+        machine.map_ids(|id| self.public_id(id));
         let observed = &self.live.observed;
         let mut disk = Value::Null;
         let mut pmems = BTreeMap::new();
@@ -424,7 +461,9 @@ impl Vm {
                 }
                 _ => "attached",
             };
-            let value = json!({"state":state,"reference":a.reference,"size_bytes":a.size,
+            let mut reference = a.reference.clone();
+            reference.vm = reference.vm.map(|id| self.public_id(&id));
+            let value = json!({"state":state,"reference":reference,"size_bytes":a.size,
                 "access":if a.ro {"ro"} else {"rw"},"id":a.id});
             if slot == "disk" {
                 disk = value
@@ -433,8 +472,8 @@ impl Vm {
             }
         }
         json!({
-            "vm":self.id, "generation":self.generation,
-            "spec":self.machine,
+            "vm":self.public_id(&self.id), "generation":self.generation,
+            "spec":machine,
             "status":{
                 "applied_generation":self.live.applied_generation,"errors":self.live.errors,
                 "boot_id":(self.state!="stopped").then_some(&self.live.boot_id),
@@ -453,10 +492,15 @@ impl Vm {
 }
 
 impl Vm {
+    #[cfg(test)]
     fn new(namespace: &str, machine: Machine) -> Result<Self> {
+        Self::with_id(namespace, machine, internal_id(&random(4)?), 1)
+    }
+    fn with_id(namespace: &str, machine: Machine, id: String, id_width: usize) -> Result<Self> {
         Ok(Self {
             namespace: namespace.into(),
-            id: random(12)?,
+            id_width,
+            id,
             generation: 1,
             cpu_weight: 100,
             state: "stopped".into(),

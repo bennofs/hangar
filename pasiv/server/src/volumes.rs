@@ -295,6 +295,9 @@ fn mapping(v: &Vm, slot: &str, r: &VolumeRef, len: u64) -> Result<u64> {
 }
 
 pub fn validate_imports(c: &Connection, v: &Vm, old: Option<&Vm>) -> Result<()> {
+    for id in v.machine.volumes.values().flat_map(|vol| vol.share.keys()) {
+        ensure!(global_vm(c, id)?.is_some(), "unknown volume recipient");
+    }
     for (slot, r) in v.desired_devices() {
         if old.is_some_and(|o| {
             o.machine.boot.backend == v.machine.boot.backend && o.desired_device(&slot) == Some(r)

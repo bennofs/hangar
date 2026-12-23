@@ -34,7 +34,7 @@ in {
     ipv6Subnet = lib.mkOption {
       type = lib.types.strMatching "[0-9A-Fa-f:]+/[0-9]+";
       default = "fd84:7061:7370::/44";
-      description = "IPv6 CIDR for routed guest /64 prefixes.";
+      description = "IPv6 CIDR (/26 through /64). Each /64 provides one VM ID, including VMs without an uplink.";
     };
     weirwallAddress = lib.mkOption {
       type = lib.types.nullOr (lib.types.strMatching "([0-9.]+|[[][0-9a-fA-F:.]+[]]):[0-9]+");

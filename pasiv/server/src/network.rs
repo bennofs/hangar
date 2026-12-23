@@ -146,6 +146,7 @@ table inet pasiv {{
   iifname "pz*" oifname != "pz*" masquerade
  }}
  chain forward {{
+  meta nfproto ipv4 iifname "pz*" oifname "pz*" drop
   iifname vmap @vm_out
   oifname vmap @vm_in
  }}
@@ -436,7 +437,7 @@ pub fn configure_tap(v: &Vm, lease: Lease) -> Result<()> {
     }
     local(&["link", "set", "tap0", "alias", "uplink"])?;
     net_batch("tc", &ns, &selector("tap0", "pass"))?;
-    local(&["link", "set", "tap0", "address", "02:02:02:02:02:03", "up"])?;
+    local(&["link", "set", "tap0", "address", "fe:ff:ff:ff:ff:ff", "up"])?;
     ip(&[
         "netns",
         "exec",
@@ -562,7 +563,7 @@ pub fn wire(v: &Vm, links: &BTreeMap<String, Link>) -> Result<()> {
         if current.get(&x) == Some(&alias) {
             current.remove(&x);
         } else {
-            create.push((format!("pz{}", &link.vm[..12]), x, alias, i, link));
+            create.push((format!("pz{}", link.vm), x, alias, i, link));
         }
     }
     for name in current.keys() {
@@ -619,6 +620,7 @@ mod tests {
             "add map inet pasiv vm_out { type ifname : verdict; }",
             "add map inet pasiv vm_in { type ifname : verdict; }",
             "iifname vmap @vm_input",
+            r#"meta nfproto ipv4 iifname "pz*" oifname "pz*" drop"#,
             "iifname vmap @vm_out",
             "oifname vmap @vm_in",
             "iifname \"pz*\" oifname != \"pz*\" masquerade",

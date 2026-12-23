@@ -288,9 +288,9 @@ fn volume_ref(volume: String, owner: Option<String>, size_bytes: Option<u64>) ->
 enum Uplink {
     /// No uplink (default)
     None,
-    /// Internet and connections to shared VMs, with established replies only
+    /// Internet and IPv6 connections to shared VMs, with established replies only
     Outbound,
-    /// Also accept connections from all uplinked VMs across namespaces
+    /// Also accept IPv6 connections from all uplinked VMs across namespaces
     Shared,
 }
 

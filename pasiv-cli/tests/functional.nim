@@ -84,9 +84,9 @@ proc firstVm() =
   # to trusted VMs. Guest requests always capture full state.
   doAssert inspect(vm)["spec"]["guest_checkpoint"] == %false
   let boot = pasiv("exec", "--tty=false", vm, "cat", "/proc/sys/kernel/random/boot_id")
-  # Outbound permits Internet access and connections to shared VMs. Only
-  # established replies can come back. Shared also accepts connections from
-  # any uplinked VM across namespaces. You can also use run --uplink outbound.
+  # Outbound permits Internet access and IPv6 connections to shared VMs.
+  # Shared also accepts IPv6 connections from uplinked VMs across namespaces.
+  # Use a direct peer link for IPv4 between VMs.
   pasiv("network", vm, "outbound")
   doAssert inspect(vm)["spec"]["uplink"] == %"outbound"
   pasiv("network", vm, "shared")

@@ -98,7 +98,7 @@ proc independentCrash() =
   for id in [a,b]:
     api("start", %*{"vm":id,"initrd":true})
   let boot = exec(a,"cat /proc/sys/kernel/random/boot_id")
-  doAssert execCmd("systemctl kill -s KILL pasiv-" & b & ".service") == 0
+  doAssert execCmd("systemctl kill -s KILL pasiv-" & runtimeId(b) & ".service") == 0
   eventually state(b) == "stopped"
   doAssert exec(a,"cat /proc/sys/kernel/random/boot_id") == boot
   exerciseRecovered(invariants())
@@ -156,7 +156,7 @@ proc checkpointConcurrency() =
   api("checkpoint", %*{"vm":id})
   let slot = status(id)["checkpoints"].elems[^1]["id"]
   api("pause", %*{"vm":id})
-  let path = store / id / "hold-sparse"
+  let path = store / runtimeId(id) / "hold-sparse"
   let gate = open(path, fmWrite)
   var locked = true
   defer:
@@ -205,7 +205,7 @@ proc atomicReplace() =
   let saved = status(source)["checkpoints"]
   doAssert saved.len == 2
   let checkpoint = "checkpoint-" & saved[1]["id"].str
-  writeFile(store / source / "tpm-state", "tpm")
+  writeFile(store / runtimeId(source) / "tpm-state", "tpm")
   let after = vmHash(source)
   doAssert before != after
   let replace = %*{"vm": target, "from": source, "if_hash": before}
@@ -220,7 +220,7 @@ proc atomicReplace() =
   doAssert vmHash(target) == before and vmHash(source) == after
   expectError("replace", %*{"vm": target, "from": source, "if_hash": after})
   block:
-    let fd = posix.open((store / source).cstring, posix.O_RDONLY)
+    let fd = posix.open((store / runtimeId(source)).cstring, posix.O_RDONLY)
     doAssert fd >= 0
     defer: discard posix.close(fd)
     doAssert flock(fd, exclusive) == 0
@@ -229,12 +229,12 @@ proc atomicReplace() =
   let replaced = api("replace", replace)
   doAssert replaced == vm(target) and replaced["spec"]["frozen"].bval
   doAssert replaced["vm"] == %target and status(target)["network"] == network
-  doAssert not dirExists(store / target)
+  doAssert not dirExists(store / runtimeId(target))
   doAssert replaced["status"]["checkpoints"] == saved
   doAssert vmHash(target) == after and vmHash(source) == after
   expectError("replace", replace)
   for name in ["disk", "tpm-state", checkpoint / "disk", checkpoint / "state/pmem"]:
-    checkIndependent(store / source / name, source, target, after)
+    checkIndependent(store / runtimeId(source) / name, source, target, after)
   setVm(source, false)
   doAssert vmHash(source) != after
   setVm(source, false, links)
@@ -275,8 +275,8 @@ proc scenario(op: string, point = "", mode = discover): seq[string] =
     fields = %*{"kind": "namespace", "id": ""}
   elif op != "create":
     source = createVm(config)
-    unit = "pasiv-supervisor-" & source & ".service"
-    socket = store / (source & ".sock")
+    unit = "pasiv-supervisor-" & runtimeId(source) & ".service"
+    socket = store / (runtimeId(source) & ".sock")
     fields = %*{"vm": source}
     if op == "resize":
       prepare(source)
@@ -380,14 +380,14 @@ proc scenario(op: string, point = "", mode = discover): seq[string] =
   else:
     doAssert after.len == 2 and vm(source)["generation"] == %2
   if op == "restore":
-    doAssert not fileExists(store / source / "disk.before")
+    doAssert not fileExists(store / runtimeId(source) / "disk.before")
   if op == "resize" and not appliedResize:
     awaitOnline(source)
   if op == "checkpoint":
     doAssert status(source)["checkpoints"].len == 0
-    for path in walkPattern(store / source / "checkpoint-*"):
+    for path in walkPattern(store / runtimeId(source) / "checkpoint-*"):
       doAssert false, "orphaned checkpoint: " & path
-    for path in walkPattern(store / source / "jail/save/*"):
+    for path in walkPattern(store / runtimeId(source) / "jail/save/*"):
       doAssert false, "orphaned snapshot file: " & path
   if crashed:
     exerciseRecovered(after)
@@ -404,7 +404,7 @@ proc scenario(op: string, point = "", mode = discover): seq[string] =
 
 proc background(point: string, crash: bool) =
   let id = createVm()
-  let unit = "pasiv-supervisor-" & id & ".service"
+  let unit = "pasiv-supervisor-" & runtimeId(id) & ".service"
   defer: clearFixtures()
   if point != "lock.vm.startup":
     api("start", %*{"vm": id, "initrd": true})
@@ -428,7 +428,7 @@ proc background(point: string, crash: bool) =
     else: raiseAssert "unexpected background fault"
     eventually not fileExists(store / "fault")
   if crash or point == "lock.vm.startup":
-    eventually restarts(unit) > previous and listening(store / (id & ".sock"))
+    eventually restarts(unit) > previous and listening(store / (runtimeId(id) & ".sock"))
   if point == "exit.received":
     eventually state(id) == "stopped"
     doAssert status(id)["exit"][0] == %23

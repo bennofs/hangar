@@ -46,7 +46,7 @@ pub fn check() -> Result<()> {
             v.id
         );
         if let Some(l) = v.lease {
-            leases.insert((v.id.clone(), l.guest.to_string(), l.subnet.to_string()));
+            leases.insert((v.id.clone(), l.guest.to_string()));
         }
         for slot in &v.checkpoints {
             ensure!(
@@ -74,9 +74,9 @@ pub fn check() -> Result<()> {
         resources.push(v.resource());
     }
     let actual = t
-        .prepare("SELECT vm,guest,subnet FROM leases")?
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-        .collect::<rusqlite::Result<BTreeSet<(String, String, String)>>>()?;
+        .prepare("SELECT vm,guest FROM leases")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<BTreeSet<(String, String)>>>()?;
     ensure!(leases == actual, "lease mismatch: {leases:?} vs {actual:?}");
     let mut dirs = BTreeSet::new();
     for entry in fs::read_dir(root())? {

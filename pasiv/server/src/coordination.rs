@@ -195,6 +195,7 @@ pub fn report(v: &mut Vm, kind: Report) -> Result<()> {
         Report::Start | Report::Restore(_) | Report::BootComplete(..)
     );
     let result: Vm = call(Request::Publish(v.version(), kind))?;
+    v.id_width = result.id_width;
     if boot {
         v.state = result.state;
         v.machine = result.machine;

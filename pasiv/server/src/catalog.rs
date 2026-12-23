@@ -21,6 +21,7 @@ fn unpack<T: serde::de::DeserializeOwned>(b: Vec<u8>) -> Result<T> {
 pub fn init() -> Result<()> {
     let mut c = db()?;
     schema(&c)?;
+    configure_ids(&mut c, startup_pool()?)?;
     for mut vm in all_vms(&c)? {
         if vm.state != "restoring" && vm.dir().join("changes").try_exists()? {
             let _guard = volumes::lock()?;
@@ -61,7 +62,10 @@ pub(super) fn schema(c: &Connection) -> Result<()> {
     CREATE TABLE IF NOT EXISTS storage_journal(
         vm TEXT PRIMARY KEY NOT NULL
     );
-    CREATE TABLE IF NOT EXISTS leases(vm TEXT PRIMARY KEY REFERENCES vms(id) ON DELETE CASCADE, guest TEXT UNIQUE, subnet TEXT UNIQUE);
+    CREATE TABLE IF NOT EXISTS id_config(singleton INTEGER PRIMARY KEY CHECK(singleton=1), width INTEGER NOT NULL);
+    INSERT OR IGNORE INTO id_config VALUES(1,1);
+    CREATE TABLE IF NOT EXISTS retired(id TEXT PRIMARY KEY, deleted REAL NOT NULL);
+    CREATE TABLE IF NOT EXISTS leases(vm TEXT PRIMARY KEY REFERENCES vms(id) ON DELETE CASCADE, guest TEXT UNIQUE);
     CREATE TABLE IF NOT EXISTS events(
         namespace TEXT REFERENCES namespaces(name), seq INTEGER, kind TEXT NOT NULL,
         resource_id TEXT NOT NULL, data BLOB NOT NULL, PRIMARY KEY(namespace,seq)
@@ -78,7 +82,7 @@ fn vms(c: &Connection, ns: Option<&str>, id: Option<&str>) -> Result<Vec<Vm>> {
         _ => ("", &[]),
     };
     let mut stmt = c.prepare(&format!(
-        "SELECT id,namespace,generation,spec,status,coalesce((SELECT weight FROM cpu WHERE vm=vms.id),100) FROM vms {filter} ORDER BY id"
+        "SELECT id,namespace,generation,spec,status,coalesce((SELECT weight FROM cpu WHERE vm=vms.id),100),(SELECT width FROM id_config) FROM vms {filter} ORDER BY id"
     ))?;
     stmt.query(args)?
         .and_then(|row| {
@@ -89,6 +93,7 @@ fn vms(c: &Connection, ns: Option<&str>, id: Option<&str>) -> Result<Vec<Vm>> {
                 generation: row.get(2)?,
                 machine: unpack(row.get(3)?)?,
                 cpu_weight: row.get(5)?,
+                id_width: row.get(6)?,
                 live,
                 checkpoints,
                 lease,
@@ -98,6 +103,48 @@ fn vms(c: &Connection, ns: Option<&str>, id: Option<&str>) -> Result<Vec<Vm>> {
         })
         .collect()
 }
+fn configure_ids(c: &mut Connection, pool: network::Pool) -> Result<()> {
+    let t = c.transaction_with_behavior(Immediate)?;
+    t.execute("UPDATE id_config SET width=?", [pool.width()])?;
+    for mut v in all_vms(&t)? {
+        let subnet = pool.subnet(&v.id)?;
+        ensure!(internal_id(&v.id) == v.id, "invalid catalog VM ID");
+        if let Some(lease) = &mut v.lease
+            && lease.subnet != subnet
+        {
+            ensure!(
+                v.state == "stopped",
+                "stop VM {} before changing its IPv6 network",
+                v.id
+            );
+            lease.subnet = subnet;
+            t.execute(
+                "UPDATE vms SET status=? WHERE id=?",
+                params![vm_status(&v)?, v.id],
+            )?;
+        }
+    }
+    t.commit()?;
+    Ok(())
+}
+
+// The same immediate transaction journals the selected ID before releasing
+// the writer lock. In-flight copies therefore count even before publication.
+fn free_id(t: &Transaction, pool: network::Pool, now: f64) -> Result<String> {
+    t.execute("DELETE FROM retired WHERE deleted <= ? - 600", [now])?;
+    let mut stmt = t.prepare(
+        "SELECT id FROM vms UNION SELECT id FROM retired
+        UNION SELECT vm FROM storage_journal WHERE length(vm) <= 10",
+    )?;
+    let used = stmt
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<BTreeSet<_>>>()?;
+    (0..pool.capacity())
+        .map(|n| format!("{n:x}"))
+        .find(|id| !used.contains(id))
+        .context("VM ID pool exhausted")
+}
+
 pub fn list_namespaces(c: &Connection, prefix: Option<&str>) -> Result<Vec<String>> {
     if let Some(owner) = prefix {
         validate_namespace(owner)?;
@@ -204,6 +251,30 @@ pub fn delete(v: &Vm) -> Result<()> {
         "VM changed"
     );
     volumes::can_retire(&t, &current)?;
+    let mut changed = Vec::new();
+    for mut owner in all_vms(&t)? {
+        if owner
+            .machine
+            .volumes
+            .values()
+            .any(|vol| vol.share.contains_key(&v.id))
+        {
+            for vol in owner
+                .machine
+                .volumes
+                .values_mut()
+                .chain(owner.live.owned.values_mut())
+            {
+                vol.share.remove(&v.id);
+            }
+            if owner.live.applied_generation == owner.generation {
+                owner.live.applied_generation += 1;
+            }
+            owner.generation += 1;
+            write_spec(&t, &mut owner)?;
+            changed.push(owner.id);
+        }
+    }
     delete_owned_metadata(&t, &v.namespace, &v.id)?;
     journal_storage(&t, v)?;
     ensure!(
@@ -213,8 +284,16 @@ pub fn delete(v: &Vm) -> Result<()> {
         )? == 1,
         "unknown VM"
     );
-    event(&t, &v.namespace, &json!({"deleted":true,"vm":v.id}))?;
+    event(
+        &t,
+        &v.namespace,
+        &json!({"deleted":true,"vm":v.public_id(&v.id)}),
+    )?;
+    t.execute("INSERT INTO retired VALUES(?,unixepoch('subsec'))", [&v.id])?;
     t.commit()?;
+    for id in changed {
+        coordination::wake(&id);
+    }
     fault_point!("delete.committed");
     rollback_provisioning(&mut c, v.storage())
 }
@@ -223,7 +302,8 @@ fn metadata_resource(row: &rusqlite::Row) -> Result<Value> {
     let extension: String = row.get(1)?;
     let name: Option<String> = row.get(2)?;
     let vm: Option<String> = row.get(3)?;
-    let owner = vm.map_or(Owner::Global, Owner::Vm);
+    let width: usize = row.get(6)?;
+    let owner = vm.map_or(Owner::Global, |id| Owner::Vm(format!("{id:0>width$}")));
     let generation: i64 = row.get(4)?;
     let data: Value = unpack(row.get(5)?)?;
     Ok(
@@ -231,8 +311,7 @@ fn metadata_resource(row: &rusqlite::Row) -> Result<Value> {
     )
 }
 
-const METADATA: &str =
-    "SELECT id,extension,name,owner_vm,generation,data FROM metadata WHERE namespace=?";
+const METADATA: &str = "SELECT id,extension,name,owner_vm,generation,data,(SELECT width FROM id_config) FROM metadata WHERE namespace=?";
 
 fn metadata(c: &Connection, ns: &str, id: &str) -> Result<Value> {
     lookup_metadata(c, "id=?", &[&ns, &id])
@@ -285,7 +364,7 @@ pub fn mutate_metadata(
     fault_point!("lock.catalog.metadata");
     let columns = |spec: &MetadataSpec| -> Result<_> {
         let vm = match &spec.owner {
-            Owner::Vm(id) => Some(load(&t, ns, id)?.id),
+            Owner::Vm(id) => Some(load(&t, ns, &internal_id(id))?.id),
             Owner::Global => None,
         };
         Ok((vm, pack(&spec.data)?))
@@ -388,7 +467,7 @@ fn snapshot(t: &Transaction, ns: &str, target: &Lookup) -> Result<Value> {
             let (cpus, memory_mib) = supervisor::host_capacity()?;
             let vms = list(t, ns)?;
             json!({
-                "global": {"cpus": cpus, "memory_mib": memory_mib},
+                "global": {"cpus": cpus, "memory_mib": memory_mib, "vm_id_width": startup_pool()?.width()},
                 "metadata": objects,
                 "vms": vms.iter().map(Vm::resource).collect::<Vec<_>>(),
             })
@@ -464,17 +543,19 @@ fn journal_storage(t: &Transaction, vm: &Vm) -> Result<()> {
     Ok(())
 }
 
-fn stage_storage(
-    c: &mut Connection,
-    vm: &mut Vm,
-    commit: impl FnOnce(&mut Connection, &mut Vm) -> Result<()>,
-) -> Result<()> {
-    let t = c.transaction_with_behavior(Immediate)?;
+fn stage_storage(t: Transaction, vm: &Vm) -> Result<()> {
     fault_point!("lock.catalog.stage");
     ensure!(!vm.dir().try_exists()?, "VM directory already exists");
     journal_storage(&t, vm)?;
     t.commit()?;
+    Ok(())
+}
 
+fn publish_storage(
+    c: &mut Connection,
+    vm: &mut Vm,
+    commit: impl FnOnce(&mut Connection, &mut Vm) -> Result<()>,
+) -> Result<()> {
     // Never hold the catalog write lock while copying disks or booting.
     if let Err(e) = commit(c, vm) {
         rollback_provisioning(c, vm.storage())?;
@@ -507,12 +588,16 @@ pub fn create_vm(c: &mut Connection, ns: &str, new: NewVm<'_>) -> Result<Value> 
             (m, Some((src, files)))
         }
     };
-    let mut v = Vm::new(ns, machine)?;
+    let pool = startup_pool()?;
+    let t = c.transaction_with_behavior(Immediate)?;
+    let now = t.query_row("SELECT unixepoch('subsec')", [], |row| row.get(0))?;
+    let mut v = Vm::with_id(ns, machine, free_id(&t, pool, now)?, pool.width())?;
     volumes::identify(&mut v, None)?;
     v.live.owned = v.machine.volumes.clone();
     v.validate()?;
+    stage_storage(t, &v)?;
     let blank = source.is_none();
-    stage_storage(c, &mut v, |c, v| {
+    publish_storage(c, &mut v, |c, v| {
         fs::create_dir(v.dir())?;
         if let Some((src, files)) = source {
             copy_files(v, src, files)?;
@@ -607,22 +692,22 @@ pub fn write_spec(t: &Transaction, v: &mut Vm) -> Result<()> {
     Ok(())
 }
 
-pub fn free_lease(t: &Connection) -> Result<network::Lease> {
+pub fn free_lease(t: &Connection, id: &str) -> Result<network::Lease> {
     let pool = startup_pool()?;
     let used = t
-        .prepare("SELECT guest FROM leases UNION ALL SELECT subnet FROM leases")?
+        .prepare("SELECT guest FROM leases")?
         .query_map([], |row| row.get(0))?
         .collect::<rusqlite::Result<_>>()?;
-    pool.allocate(&used)
+    pool.allocate(id, &used)
 }
 
 pub(super) fn assign_lease(t: &Connection, v: &mut Vm) -> Result<()> {
     if v.machine.uplink != Access::None {
         if v.lease.is_none() {
-            let l = free_lease(t)?;
+            let l = free_lease(t, &v.id)?;
             t.execute(
-                "INSERT INTO leases VALUES(?,?,?)",
-                params![v.id, l.guest.to_string(), l.subnet.to_string()],
+                "INSERT INTO leases VALUES(?,?)",
+                params![v.id, l.guest.to_string()],
             )?;
             v.lease = Some(l);
         }
@@ -660,7 +745,8 @@ pub fn replace_contents(
     };
     next.checkpoints.clear();
     next.validate()?;
-    stage_storage(c, &mut next, |c, v| {
+    stage_storage(c.transaction_with_behavior(Immediate)?, &next)?;
+    publish_storage(c, &mut next, |c, v| {
         fs::create_dir(v.dir())?;
         copy_files(
             v,
@@ -691,7 +777,8 @@ pub fn replace_contents(
 
 fn rollback_provisioning(c: &mut Connection, id: &str) -> Result<()> {
     ensure!(
-        id.len() == 24 && id.bytes().all(|b| b.is_ascii_hexdigit()),
+        (id.len() == 24 || (1..=10).contains(&id.len()))
+            && id.bytes().all(|b| b.is_ascii_hexdigit()),
         "invalid provisioning VM ID"
     );
     // A crash can precede mkdir or follow an earlier cleanup attempt.
@@ -709,6 +796,20 @@ fn rollback_provisioning(c: &mut Connection, id: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn id_reservations_and_cooldown() -> Result<()> {
+        let mut c = Connection::open_in_memory()?;
+        schema(&c)?;
+        let t = c.transaction_with_behavior(Immediate)?;
+        let pool = network::Pool::parse(["--ipv6-subnet=fd00::/63".into()])?;
+        t.execute("INSERT INTO retired VALUES('0',1000)", [])?;
+        assert_eq!(free_id(&t, pool, 1599.999)?, "1");
+        t.execute("INSERT INTO storage_journal VALUES('1')", [])?;
+        assert!(free_id(&t, pool, 1599.999).is_err());
+        assert_eq!(free_id(&t, pool, 1600.0)?, "0");
+        Ok(())
+    }
 
     #[test]
     fn list_namespaces_with_resources() -> Result<()> {

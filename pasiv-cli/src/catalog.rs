@@ -52,7 +52,7 @@ fn id(vm: &Value) -> &str {
 fn not_found(target: &str) -> String {
     format!("{target} not found. Check the name and namespace with pasiv ls")
 }
-fn validate(name: &str) -> Result<()> {
+fn validate(name: &str, global: &Value) -> Result<()> {
     ensure!(
         !name.is_empty()
             && name.len() <= 128
@@ -62,8 +62,9 @@ fn validate(name: &str) -> Result<()> {
         "Invalid name {name:?}. Use 1 to 128 letters, digits, dots, underscores or hyphens"
     );
     ensure!(
-        name.len() != 24 || !name.bytes().all(|b| b.is_ascii_hexdigit()),
-        "Choose a name other than 24 hexadecimal digits, which Pasiv reserves for IDs"
+        global["vm_id_width"].as_u64() != Some(name.len() as u64)
+            || !name.bytes().all(|b| b.is_ascii_hexdigit()),
+        "Choose a name that cannot be mistaken for a VM ID"
     );
     Ok(())
 }
@@ -125,10 +126,16 @@ impl<'a> Catalog<'a> {
     }
     pub(super) fn lookup(&self, target: &str) -> Result<Option<&Value>> {
         ensure!(!target.contains('/'), "expected a VM name or VM ID");
-        Ok(self
+        let mut matches = self
             .vms
             .iter()
-            .find(|vm| id(vm) == target || self.name(vm) == Some(target)))
+            .filter(|vm| id(vm) == target || self.name(vm) == Some(target));
+        let found = matches.next();
+        ensure!(
+            matches.next().is_none(),
+            "Ambiguous VM name and ID {target}"
+        );
+        Ok(found)
     }
     pub fn find(&self, target: &str) -> Result<&Value> {
         self.lookup(target)?.with_context(|| not_found(target))
@@ -198,7 +205,7 @@ impl<'a> Catalog<'a> {
         )
     }
     pub fn destination(&self, name: &str) -> Result<String> {
-        validate(name)?;
+        validate(name, &self.global)?;
         ensure!(self.lookup(name)?.is_none(), "{name} already exists");
         Ok(name.into())
     }
@@ -285,7 +292,7 @@ impl<'a> Catalog<'a> {
     }
     pub fn copy(&self, from: String, name: String, target: &Catalog) -> Result<()> {
         let name = name.as_str();
-        validate(name)?;
+        validate(name, &self.global)?;
         ensure!(target.lookup(name)?.is_none(), "{name} already exists");
         let mut args = json!({});
         if target.api.namespace != self.api.namespace {
@@ -403,7 +410,7 @@ impl<'a> Catalog<'a> {
             );
             Some(vm)
         } else {
-            validate(name)?;
+            validate(name, &self.global)?;
             ensure!(!r.no_create, not_found(name));
             if r.blank {
                 None

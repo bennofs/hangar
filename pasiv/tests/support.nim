@@ -81,3 +81,9 @@ proc awaitOnline*(id: string) =
   eventually exec(id, "grep -l '^offline$' /sys/devices/system/memory/memory*/state || true") == ""
 
 let store* = getEnv("PASIV_TEST_ROOT", "/var/lib/pasiv")
+
+# Runtime paths use the stable numeric key, independent of API padding.
+proc runtimeId*(id: string): string =
+  var first = 0
+  while first + 1 < id.len and id[first] == '0': inc first
+  id[first..^1]

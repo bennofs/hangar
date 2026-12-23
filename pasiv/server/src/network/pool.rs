@@ -88,21 +88,32 @@ impl Pool {
             "expected aligned IPv4 subnet with prefix length 1..30"
         );
         ensure!(
-            (1..=64).contains(&pool.bits6) && u128::from(pool.v6) << (pool.bits6) == 0,
-            "expected aligned IPv6 subnet with prefix length 1..64"
+            (26..=64).contains(&pool.bits6) && u128::from(pool.v6) << (pool.bits6) == 0,
+            "expected aligned IPv6 subnet with prefix length 26..64 (at most 38 VM ID bits)"
         );
         Ok(pool)
     }
-    pub fn allocate(self, used: &BTreeSet<String>) -> Result<Lease> {
+    pub fn capacity(self) -> u64 {
+        1 << (64 - self.bits6)
+    }
+    pub fn width(self) -> usize {
+        usize::from((64 - self.bits6).div_ceil(4).max(1))
+    }
+    pub fn subnet(self, id: &str) -> Result<Ipv6Addr> {
+        let n = u64::from_str_radix(id, 16)?;
+        ensure!(
+            n < self.capacity(),
+            "VM {id} does not fit configured IPv6 subnet"
+        );
+        Ok(Ipv6Addr::from(u128::from(self.v6) | (u128::from(n) << 64)))
+    }
+    pub fn allocate(self, id: &str, used: &BTreeSet<String>) -> Result<Lease> {
         let base = u32::from(self.v4);
         let guest = (2..(1u32 << (32 - self.bits4)) - 1)
             .map(|n| Ipv4Addr::from(base + n))
             .find(|a| !used.contains(&a.to_string()))
             .context("IPv4 subnet exhausted")?;
-        let subnet = (0..1u64 << (64 - self.bits6))
-            .map(|n| Ipv6Addr::from(u128::from(self.v6) + (u128::from(n) << 64)))
-            .find(|a| !used.contains(&a.to_string()))
-            .context("IPv6 subnet exhausted")?;
+        let subnet = self.subnet(id)?;
         Ok(Lease {
             guest,
             gateway: Ipv4Addr::from(base + 1),
@@ -116,6 +127,24 @@ impl Pool {
 mod tests {
     use super::*;
     #[test]
+    fn identity_bits_and_mac() -> Result<()> {
+        let pool = Pool::parse([])?;
+        assert_eq!((pool.capacity(), pool.width()), (1 << 20, 5));
+        assert_eq!(pool.subnet("abcde")?.to_string(), "fd84:7061:737a:bcde::");
+        let mut v = Vm::with_id("test", Machine::default(), "abcde".into(), 5)?;
+        assert_eq!(v.mac(0), "02:00:00:0a:bc:de");
+        let largest = Pool::parse(["--ipv6-subnet=fc00::/26".into()])?;
+        v.id = "3fffffffff".into();
+        assert!(largest.subnet(&v.id).is_ok());
+        assert!(largest.subnet("4000000000").is_err());
+        let macs: BTreeSet<_> = (0..255).map(|i| v.mac_bytes(i)).collect();
+        assert_eq!(macs.len(), 255);
+        assert!(macs.iter().all(|mac| mac[0] & 3 == 2));
+        assert!(!macs.contains(&[0xfe, 0xff, 0xff, 0xff, 0xff, 0xff]));
+        Ok(())
+    }
+
+    #[test]
     fn custom_subnets() {
         let pool = Pool::parse(
             [
@@ -127,13 +156,13 @@ mod tests {
         )
         .unwrap();
         let mut used = BTreeSet::new();
-        let first = pool.allocate(&used).unwrap();
+        let first = pool.allocate("0", &used).unwrap();
         assert_eq!(
             first.addresses([2, 0, 0, 0, 0, 1]),
             ["172.20.8.2", "172.20.8.1", "fd01:2::ff:fe00:1", "fe80::1"]
         );
-        used.extend([first.guest.to_string(), first.subnet.to_string()]);
-        let second = pool.allocate(&used).unwrap();
+        used.insert(first.guest.to_string());
+        let second = pool.allocate("1", &used).unwrap();
         assert_eq!(
             second.addresses([2, 0, 0, 0, 0, 1]),
             [
@@ -143,8 +172,8 @@ mod tests {
                 "fe80::1"
             ]
         );
-        used.insert(second.subnet.to_string());
-        assert!(pool.allocate(&used).is_err());
+        used.insert(second.guest.to_string());
+        assert!(pool.allocate("2", &used).is_err());
     }
     #[test]
     fn invalid_subnets() {
@@ -152,6 +181,7 @@ mod tests {
             "--ipv4-subnet=10.1.1.1/24",
             "--ipv4-subnet=10.0.0.0/31",
             "--ipv6-subnet=fd00::/65",
+            "--ipv6-subnet=fd00::/25",
             "--ipv6-subnet=fd00::1/48",
             "--ipv6-subnet=10.0.0.0/8",
         ] {

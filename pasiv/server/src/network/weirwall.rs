@@ -89,7 +89,7 @@ mod tests {
     #[test]
     fn only_advertise_configured_uplinks() {
         let pool = Pool::parse(["--weirwall-address", "127.0.0.1:8080"].map(String::from)).unwrap();
-        let lease = pool.allocate(&BTreeSet::new()).unwrap();
+        let lease = pool.allocate("0", &BTreeSet::new()).unwrap();
         let supervisor = Pool::parse(pool.args()).unwrap();
         assert_eq!(supervisor.weirwall, Some("127.0.0.1:8080".parse().unwrap()));
         assert_eq!(
@@ -116,7 +116,10 @@ mod tests {
     #[test]
     #[ignore = "requires root, unshare, ip, nft, python3 and curl"]
     fn live_forwarding() {
-        let lease = Pool::parse([]).unwrap().allocate(&BTreeSet::new()).unwrap();
+        let lease = Pool::parse([])
+            .unwrap()
+            .allocate("0", &BTreeSet::new())
+            .unwrap();
         let mut test = Command::new("unshare");
         test.args([
             "--net",

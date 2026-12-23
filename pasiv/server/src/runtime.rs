@@ -833,7 +833,7 @@ pub fn boot(v: &mut Vm, start: &Start) -> Result<()> {
     }
     if !v.mode().firmware() {
         let identity = Guest::Identity(
-            format!("p-{}", &v.id[..12]),
+            format!("p-{}", v.id),
             (0..v.machine.boot.interfaces).map(|i| v.mac(i)).collect(),
         );
         let stream = wait_guest(v, 1024)

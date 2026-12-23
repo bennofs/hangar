@@ -110,7 +110,36 @@ fn dispatch(client: &UnixStream) -> Result<()> {
     client.set_read_timeout(Some(Duration::from_secs(5)))?;
     client.set_write_timeout(Some(Duration::from_secs(5)))?;
     let mut input = BufReader::new(client.try_clone()?);
-    let request: Request = recv(&mut input)?;
+    let mut request: Request = recv(&mut input)?;
+    match &mut request.op {
+        Operation::Supervisor(VmControl { vm, .. })
+        | Operation::Broker(
+            BrokerOp::Get {
+                kind: Kind::Vm,
+                id: vm,
+                ..
+            }
+            | BrokerOp::Update {
+                kind: Kind::Vm,
+                id: vm,
+                ..
+            }
+            | BrokerOp::Delete {
+                kind: Kind::Vm,
+                id: vm,
+                ..
+            }
+            | BrokerOp::Copy { vm, .. }
+            | BrokerOp::Cpu { vm, .. }
+            | BrokerOp::Kill { vm }
+            | BrokerOp::Vsock { vm, .. },
+        ) => *vm = internal_id(vm),
+        Operation::Broker(BrokerOp::Replace { vm, from, .. }) => {
+            *vm = internal_id(vm);
+            *from = internal_id(from);
+        }
+        _ => {}
+    }
     validate_request(&request)?;
     // Keep room for control even if every ordinary slot is held by a long
     // watch, stream or unresponsive supervisor.
@@ -296,7 +325,8 @@ pub(super) fn create(
             allowed_extensions,
         ),
         Kind::Vm => {
-            let machine = from_value(spec)?;
+            let mut machine: Machine = from_value(spec)?;
+            machine.map_ids(internal_id);
             Machine::default().check_extensions(&machine, allowed_extensions)?;
             create_vm(c, ns, NewVm::Blank(machine))
         }
@@ -329,7 +359,11 @@ pub(super) fn update(
             );
         }
         Kind::Vm => SpecUpdate {
-            spec: from_value(spec)?,
+            spec: {
+                let mut machine: Machine = from_value(spec)?;
+                machine.map_ids(internal_id);
+                machine
+            },
             generation,
             allowed_extensions,
         },
@@ -432,7 +466,7 @@ pub fn try_connect(path: &Path) -> Result<Option<UnixStream>> {
 fn supervisor_socket(machine: &Vm, wait: bool) -> Result<Option<UnixStream>> {
     let id = machine.id.as_str();
     ensure!(
-        id.len() == 24 && id.bytes().all(|c| c.is_ascii_hexdigit()),
+        (1..=10).contains(&id.len()) && id.bytes().all(|c| c.is_ascii_hexdigit()),
         "invalid VM"
     );
     let path = root().join(format!("{id}.sock"));

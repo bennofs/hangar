@@ -10,6 +10,7 @@ impl Vm {
             self.live.boot_id == current.live.boot_id && self.storage() == current.storage(),
             "stale supervisor"
         );
+        self.id_width = current.id_width;
         self.machine = current.machine;
         self.generation = current.generation;
         self.lease = current.lease;
