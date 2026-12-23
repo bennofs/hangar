@@ -97,6 +97,8 @@ func (c Config) weirStream() io.ReadWriteCloser {
 }
 
 type buildEvent struct {
+	Lock   bool   `cbor:"lock,omitempty"`
+	Unlock bool   `cbor:"unlock,omitempty"`
 	Log    []byte `cbor:"log,omitempty"`
 	Length int64  `cbor:"length,omitempty"`
 	Done   bool   `cbor:"done,omitempty"`
@@ -124,6 +126,14 @@ func (s *Store) launch(job Job) Extent {
 		request["preboot"] = s.Current.descriptor()
 	}
 	check(enc.Encode(request))
+	// Grants and cleanup both mutate the same owner generation. Release
+	// on every exit, including a failed grant or a disconnected weir.
+	var unlock func()
+	defer func() {
+		if unlock != nil {
+			unlock()
+		}
+	}()
 	var result Extent
 	for {
 		var event buildEvent
@@ -139,6 +149,14 @@ func (s *Store) launch(job Job) Extent {
 			panic(fmt.Errorf("build weir failed for %s: %s", job.Drv, cleanLog([]byte(event.Error))))
 		}
 		switch {
+		case event.Lock:
+			require(unlock == nil, "nested builder grant lock")
+			unlock = lock(s.State + "/builder-grants.lock")
+			check(enc.Encode(true))
+		case event.Unlock:
+			require(unlock != nil, "unexpected builder grant unlock")
+			unlock()
+			unlock = nil
 		case event.Log != nil:
 			status(s.events, strings.TrimRight(cleanLog(event.Log), "\n"))
 		case event.Done:

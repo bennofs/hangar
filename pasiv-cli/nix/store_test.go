@@ -389,3 +389,21 @@ func TestChannelManifest(t *testing.T) {
 		t.Fatal("missing channel reference")
 	}
 }
+
+func TestCloneReader(t *testing.T) {
+	s := fixture(t)
+	file := s.State + "/input"
+	data := bytes.Repeat([]byte("unaligned result"), 5001)
+	check(os.WriteFile(file, data, 0600))
+	e := result(t, s, file)
+	volume := s.openMetadata()
+	defer volume.Close()
+	reader := cloneReader{volume}
+	tree := unpack(reader, e.Offset, e.Length, 1)[0]
+	if !bytes.Equal(readAt(reader, tree.Offset+37, tree.Size-37), data[37:]) ||
+		inspect(reader, tree, nil).Hash != inspect(s.f, tree, nil).Hash {
+		t.Fatal("direct read changed packed payload")
+	}
+	put(s.f, tree.Offset+tree.Size, []byte{1})
+	rejected(t, func() { unpack(reader, e.Offset, e.Length, 1) })
+}

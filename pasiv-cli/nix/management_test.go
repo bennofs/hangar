@@ -358,3 +358,90 @@ func TestEnrollmentBinding(t *testing.T) {
 	}
 	rejected(t, func() { c.boundLink(ip, strings.Repeat("b", 24)) })
 }
+
+func TestStagedBuild(t *testing.T) {
+	for _, fail := range []bool{false, true} {
+		s := fixture(t)
+		objects := map[string]*Object{}
+		var leaves, outputs []string
+		for _, letter := range strings.Split("abcdfghj", "") {
+			drv, out := testPath(letter, "leaf.drv"), testPath(letter, "leaf")
+			leaves = append(leaves, drv)
+			outputs = append(outputs, out)
+			objects[drv] = &Object{Tree: &Node{Kind: 'd'}, Plan: &Plan{Outputs: map[string]Output{"out": {Path: out}}}}
+		}
+		root, out := testPath("k", "root.drv"), testPath("k", "root")
+		plan := &Plan{Outputs: map[string]Output{"out": {Path: out}}}
+		plan.Inputs.Drvs = map[string]Input{}
+		for _, drv := range leaves {
+			plan.Inputs.Drvs[filepath.Base(drv)] = Input{Outputs: []string{"out"}}
+		}
+		if fail {
+			plan.Env = map[string]string{"disallowedReferences": outputs[0]}
+		}
+		objects[root] = &Object{Tree: &Node{Kind: 'd'}, Plan: plan, Refs: leaves}
+		s.reserve(block)
+		s.publish(objects)
+		file := s.State + "/out"
+		check(os.WriteFile(file, []byte("leaf"), 0600))
+		var calls atomic.Int32
+		build := func() {
+			s.build(root, func(j Job) Extent {
+				calls.Add(1)
+				require(len(j.Outputs) == 1 && j.View.Generation == 1, "unexpected assignment")
+				if j.Drv == root {
+					require(len(j.View.Layers) == 2, "missing input layer")
+					paths := publicationOrder(readMetadata(s.f, j.View.Layers[1].DB))
+					slices.Sort(paths)
+					require(slices.Equal(paths, outputs), "incorrect staged input closure")
+					check(os.WriteFile(file, []byte(outputs[0]), 0600))
+				} else {
+					require(len(j.View.Layers) == 1, "unrelated sibling exposed")
+				}
+				return result(t, s, file)
+			})
+		}
+		if fail {
+			rejected(t, build)
+		} else {
+			build()
+		}
+		s.refresh()
+		if calls.Load() != 9 || s.Generation != 2 || (s.Objects[out] != nil) == fail {
+			t.Fatal("wrong publication", calls.Load(), s.Generation)
+		}
+		for _, p := range outputs {
+			if s.Objects[p] == nil {
+				t.Fatal("lost verified dependency", p)
+			}
+		}
+		if !fail {
+			s.build(root, func(Job) Extent { panic("rebuilt cached graph") })
+		}
+	}
+}
+
+func TestSelectedDependencyOutputs(t *testing.T) {
+	s := fixture(t)
+	dep := testPath("a", "tools.drv")
+	bin, dev, debug := testPath("b", "bin"), testPath("c", "dev"), testPath("d", "debug")
+	s.Objects[dep] = &Object{Plan: &Plan{Outputs: map[string]Output{"bin": {Path: bin}, "dev": {Path: dev}, "debug": {Path: debug}}}}
+	parent := func(name string) *Plan {
+		plan := &Plan{}
+		plan.Inputs.Drvs = map[string]Input{filepath.Base(dep): {Outputs: []string{name}}}
+		return plan
+	}
+	g := buildGraph{base: *s, planning: true}
+	g.dependencies(parent("bin"))
+	g.dependencies(parent("dev"))
+	for _, p := range []string{bin, dev, debug} {
+		if _, ok := g.wanted.Load(p); ok != (p != debug) {
+			t.Fatal("incorrect cache selection", p)
+		}
+	}
+	s.Objects[bin] = &Object{}
+	s.Objects[dev] = &Object{}
+	execute := buildGraph{base: *s, launch: func(Job) Extent { panic("unrequested debug output forced a rebuild") }}
+	execute.dependencies(parent("bin"))
+	execute.dependencies(parent("dev"))
+}

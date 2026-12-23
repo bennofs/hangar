@@ -3,6 +3,7 @@ package pasivnix
 import (
 	"fmt"
 	"io"
+	"maps"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -60,11 +61,13 @@ type buildResult struct {
 	failure any
 }
 type buildGraph struct {
+	staged   *stagedBuild
 	planning bool
 	checked  atomic.Int64
 	base     Store
 	launch   func(Job) Extent
 	jobs     sync.Map
+	wanted   sync.Map // union of selected dependency outputs across all parents
 }
 
 // Walk the same DAG as execution, stopping at present outputs and cache
@@ -95,7 +98,7 @@ func (g *buildGraph) plan(drv string, r *buildResult) {
 	g.dependencies(plan)
 }
 
-func (s *Store) prepare(drv string) {
+func (s *Store) prepare(drv string) []string {
 	g := buildGraph{base: *s, planning: true}
 	if s.events != nil {
 		g.base.events = &eventWriter{out: s.events}
@@ -105,6 +108,7 @@ func (s *Store) prepare(drv string) {
 	}
 	g.run(drv)
 	var builds int
+	var locks []string
 	type batch struct{ drvs, paths []string }
 	batches := map[string]batch{}
 	g.jobs.Range(func(key, value any) bool {
@@ -112,10 +116,18 @@ func (s *Store) prepare(drv string) {
 		if r.cache != "" {
 			b := batches[r.cache]
 			b.drvs = append(b.drvs, key.(string))
-			b.paths = append(b.paths, r.paths...)
+			// Parent edges select outputs independently. Only the root
+			// requests every output. A cache miss still builds all of them.
+			for _, p := range r.paths {
+				if _, wanted := g.wanted.Load(p); wanted || key == drv {
+					b.paths = append(b.paths, p)
+				}
+			}
 			batches[r.cache] = b
 		} else if len(r.paths) > 0 {
 			builds++
+			_, outputs := s.derivation(key.(string))
+			locks = append(locks, outputs...)
 		}
 		return true
 	})
@@ -129,18 +141,49 @@ func (s *Store) prepare(drv string) {
 		slices.Sort(b.paths)
 		s.substitute(cache, slices.Compact(b.paths), b.drvs)
 	}
+	// Bound the file descriptors held across the graph. Small requests
+	// retain per-derivation publication and lock lifetimes.
+	if builds < 8 || len(locks) > 512 {
+		return nil
+	}
+	slices.Sort(locks)
+	// Distinct fixed-output derivations can name the same output. Let
+	// the ordinary per-output locks serialize those inside the graph.
+	if len(slices.Compact(locks)) != len(locks) {
+		return nil
+	}
+	return locks
 }
 
 // The initial catalog is immutable. Workers refresh their own snapshot
 // after dependencies finish and before writing any objects.
 func (s *Store) build(drv string, launch func(Job) Extent) []string {
-	s.prepare(drv)
-	g := buildGraph{base: *s, launch: launch}
+	locks := s.prepare(drv)
+	g := buildGraph{launch: launch}
+	if len(locks) > 0 {
+		// Global path order matches substitutions and multi-output jobs.
+		// Never wait for a claim with a worker slot held.
+		for _, p := range locks {
+			defer s.lockOutput(p)()
+		}
+		s.refresh()
+		g.staged = &stagedBuild{records: map[string]*Object{}}
+		// run drains all siblings even on failure. Preserve successful,
+		// independently verified dependencies before releasing the locks.
+		defer func() {
+			if len(g.staged.records) > 0 {
+				s.publish(g.staged.records)
+			}
+		}()
+	}
+	g.base = *s
 	if s.events != nil {
 		g.base.events = &eventWriter{out: s.events}
 	}
 	paths := g.run(drv)
-	s.refresh()
+	if g.staged == nil {
+		s.refresh()
+	}
 	return paths
 }
 
@@ -171,8 +214,22 @@ func (g *buildGraph) start(drv string) *buildResult {
 }
 func (g *buildGraph) dependencies(plan *Plan) {
 	var jobs []*buildResult
-	for input := range plan.Inputs.Drvs {
-		jobs = append(jobs, g.start(prefix+input))
+	for input, spec := range plan.Inputs.Drvs {
+		dep := prefix + input
+		outputs := g.base.Objects[dep].Plan.Outputs
+		missing := false
+		for _, name := range spec.Outputs {
+			path := outputs[name].Path
+			if g.base.Objects[path] == nil {
+				missing = true
+				if g.planning {
+					g.wanted.Store(path, true)
+				}
+			}
+		}
+		if missing {
+			jobs = append(jobs, g.start(dep))
+		}
 	}
 	// Drain every sibling before the RPC drops its GC lease and volume FD.
 	var failure any
@@ -249,4 +306,29 @@ func (w workers) verify(count int, task func(int)) {
 	if failure != nil {
 		panic(failure)
 	}
+}
+
+// A build RPC holds the GC lease through the last worker and publication.
+// Keep its immutable starting image and verified results separate. Disposable
+// workers only need an extra layer for new objects in their input closure.
+type stagedBuild struct {
+	seedMu  sync.Mutex
+	seed    *databaseSeed
+	mu      sync.Mutex
+	records map[string]*Object
+}
+
+func (b *stagedBuild) snapshot(s *Store) {
+	catalog := *s.Catalog
+	catalog.Objects = maps.Clone(s.Objects)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	maps.Copy(catalog.Objects, b.records)
+	s.Catalog = &catalog
+}
+
+func (b *stagedBuild) add(records map[string]*Object) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	maps.Copy(b.records, records)
 }

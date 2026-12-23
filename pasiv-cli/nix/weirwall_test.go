@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/fxamacker/cbor/v2"
+	"golang.org/x/sys/unix"
 )
 
 // Test the real HTTP upgrade, authorization headers and CBOR transaction.
@@ -87,7 +88,18 @@ func TestWeir(t *testing.T) {
 			s.events = &events
 			testWeir(t, &s.Config, func(job Job, enc *cbor.Encoder, dec *cbor.Decoder) {
 				require(job.Drv == "hello", "wrong assignment")
+				// The owner is locked for the initial grant, unlocked
+				// during execution, then locked again for cleanup.
+				acquire := func() {
+					check(enc.Encode(buildEvent{Lock: true}))
+					var ok bool
+					check(dec.Decode(&ok))
+					require(ok, "missing owner lock")
+				}
+				acquire()
+				check(enc.Encode(buildEvent{Unlock: true}))
 				check(enc.Encode(map[string][]byte{"log": []byte("build log\x1b\n")}))
+				acquire()
 				switch mode {
 				case "denied":
 					check(enc.Encode(map[string]any{"error": "builder failed", "code": 403}))
@@ -118,6 +130,9 @@ func TestWeir(t *testing.T) {
 			} else {
 				rejected(t, launch)
 			}
+			f := must(os.Open(s.State + "/builder-grants.lock"))
+			defer f.Close()
+			check(unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB))
 			if !strings.Contains(events.String(), "build log") || strings.Contains(events.String(), "001b") {
 				t.Fatal(events.String())
 			}

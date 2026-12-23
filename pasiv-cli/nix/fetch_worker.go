@@ -1,6 +1,7 @@
 package pasivnix
 
 import (
+	"bufio"
 	"context"
 	"encoding/base64"
 	"encoding/hex"
@@ -100,13 +101,16 @@ type cachedSource struct {
 }
 
 func (s *Store) importFetch(h fetchHint, e Extent) cachedSource {
-	header := readAt(s.f, e.Offset, block)
+	volume := s.openMetadata()
+	defer volume.Close()
+	reader := cloneReader{volume}
+	header := readAt(reader, e.Offset, block)
 	size := int64(le.Uint64(header))
 	modified := le.Uint64(header[8:])
 	require(size > 0 && size <= maxSourceNAR && block+align(size) == e.Length && modified <= 1<<40, "invalid fetch result")
 	hash := "sha256-" + base64.StdEncoding.EncodeToString(header[16:48])
 	require(h.NarHash == "" || h.NarHash == hash, "unexpected fetch digest")
-	obj := (&narArena{s: s}).read(io.NewSectionReader(s.f, e.Offset+block, size), cachePath{NarSize: size, NarHash: hash})
+	obj := (&narArena{s: s}).read(bufio.NewReaderSize(io.NewSectionReader(reader, e.Offset+block, size), 128<<10), cachePath{NarSize: size, NarHash: hash})
 	require(obj.Tree.Kind == 'd' && h.Type != "file" || obj.Tree.Kind == 'f' && h.Type == "file", "unexpected source type")
 	p := sourcePath("source", "source", must(hex.DecodeString(obj.Hash)), nil)
 	s.publishSource(p, obj)

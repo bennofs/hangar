@@ -24,6 +24,32 @@ func (c Config) databaseSeed() (seed databaseSeed) {
 	return
 }
 
+// The background publisher may reuse its extent while builders are still
+// booting. Keep one verified copy for this graph under its existing GC lease.
+// A later generation can then serve new clients without waiting for builds.
+func (b *stagedBuild) database(s *Store) *databaseSeed {
+	b.seedMu.Lock()
+	defer b.seedMu.Unlock()
+	if b.seed == nil {
+		safe(func() {
+			seed := s.databaseSeed()
+			if seed.Generation != s.Generation || seed.Data.Length == 0 {
+				return
+			}
+			volume := s.openMetadata()
+			defer volume.Close()
+			data := readMetadata(volume, seed.Data)
+			if sha256.Sum256(data) != seed.Digest {
+				return
+			}
+			seed.Data = s.append(data)
+			check(s.f.Sync())
+			b.seed = &seed
+		})
+	}
+	return b.seed
+}
+
 func (c Config) refreshDatabases() {
 	for {
 		safe(func() {

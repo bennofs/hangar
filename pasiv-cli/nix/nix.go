@@ -213,7 +213,7 @@ func (s *Store) registerSources(paths []string) {
 	register(s.State+"/nix", registration(registrations))
 }
 
-func checkFixed(f *os.File, obj *Object, o Output) {
+func checkFixed(f io.ReaderAt, obj *Object, o Output) {
 	if o.Hash == "" {
 		return
 	}

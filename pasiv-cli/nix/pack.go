@@ -35,7 +35,7 @@ func require(ok bool, msg string) {
 }
 func must[T any](v T, err error) T { check(err); return v }
 func align(n int64) int64          { return (n + block - 1) & -block }
-func readAt(f *os.File, off, n int64) []byte {
+func readAt(f io.ReaderAt, off, n int64) []byte {
 	b := make([]byte, n)
 	_, err := f.ReadAt(b, off)
 	check(err)
@@ -108,7 +108,7 @@ var decoder = must(cbor.DecOptions{
 	TagsMd: cbor.TagsForbidden, ExtraReturnErrors: cbor.ExtraDecErrorUnknownField,
 }.DecMode())
 
-func unpack(f *os.File, base, length int64, count int) []*Node {
+func unpack(f io.ReaderAt, base, length int64, count int) []*Node {
 	require(base >= 0 && base%block == 0 && length >= 2*block && length <= 1<<44 && base <= 1<<44-length, "invalid extent")
 	h := readAt(f, base, 24)
 	end := int64(le.Uint64(h[8:]))
@@ -205,7 +205,7 @@ func (s *scanner) word(b string) {
 	must(io.WriteString(s, b))
 	must(s.Write(make([]byte, -len(b)&7)))
 }
-func (s *scanner) node(f *os.File, n *Node) {
+func (s *scanner) node(f io.ReaderAt, n *Node) {
 	w := s.word
 	w("(")
 	w("type")
@@ -238,7 +238,7 @@ func (s *scanner) node(f *os.File, n *Node) {
 	}
 	w(")")
 }
-func inspect(f *os.File, n *Node, refs map[string]string) *Object {
+func inspect(f io.ReaderAt, n *Node, refs map[string]string) *Object {
 	h := sha256.New()
 	s := scanner{out: h, candidates: refs, found: map[string]bool{}}
 	s.word("nix-archive-1")
@@ -250,7 +250,7 @@ func inspect(f *os.File, n *Node, refs map[string]string) *Object {
 	sort.Strings(obj.Refs)
 	return obj
 }
-func flat(f *os.File, n *Node, h hash.Hash) []byte {
+func flat(f io.ReaderAt, n *Node, h hash.Hash) []byte {
 	require(n.Kind == 'f', "expected non-executable regular file")
 	must(io.CopyN(h, io.NewSectionReader(f, n.Offset, n.Size), n.Size))
 	return h.Sum(nil)

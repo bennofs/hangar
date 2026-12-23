@@ -399,6 +399,18 @@ graph, and output locks coalesce work across requests. Dependency waits
 do not hold worker slots. Cache transfers and verification share the same
 limit. Publication remains serialized.
 
+For requests with at least eight builds and at most 512 distinct output
+locks, the coordinator claims the outputs in path order and takes a fresh
+catalog snapshot. Graphs with duplicate output paths use the ordinary
+per-derivation locks. Each derivation still runs alone in a fresh VM.
+Dependent builders mount an additional read-only layer containing verified
+inputs from this request. A matching SQLite seed can supply the base
+registrations. The coordinator publishes verified results together after
+all workers finish, including successful dependencies of a failed build.
+Other requests waiting for those paths resume after publication.
+Managed builders serialize changes to the store VM's volume grants while
+their build commands run independently.
+
 * Evaluation writes local inputs directly into the writable store root. Uploads send missing objects in
   dependency order. The coordinator recomputes source identities and asks
   one libnix process per upload to validate and canonicalize derivations
@@ -407,6 +419,9 @@ limit. Publication remains serialized.
 * Before scheduling dependencies, the coordinator checks the configured
   caches for all missing outputs, respecting `allowSubstitutes`. A 404
   tries the next cache. If none has the outputs, scheduling continues.
+  The download includes only dependency outputs selected by the parents
+  and their signed reference closures. A local build still produces every
+  output of its derivation.
   A transport, signature or integrity failure aborts the request. The
   native adapter checks the signatures of the entire runtime closure
   using the coordinator's Nix keys. Existing catalog entries must match
@@ -425,7 +440,8 @@ limit. Publication remains serialized.
 * The coordinator never mounts a returned filesystem. It decodes a bounded
   CBOR tree with implicit output names, validates names, extents and padding,
   streams canonical NAR bytes through SHA-256 and the reference scanner,
-  and checks fixed hashes and output restrictions. Failed allocations stay
+  and checks fixed hashes and output restrictions. Direct reads bypass
+  stale guest cache pages after a host clone. Failed allocations stay
   unpublished. An input-addressed build can still produce bad bytes for
   its assigned outputs. This system does not prove reproducibility.
 * Each generation includes a merged EROFS prefix and a delta pointing to
@@ -579,8 +595,7 @@ content-addressed derivations are unsupported.
 
 The arena must be below 16 TiB. All attached guests can inspect raw
 bytes, including uncommitted ranges. Use one confidentiality domain. Quota enforcement and automated recovery are unavailable.
-The scheduler walks dependencies serially per request. Independent requests
-can run concurrently. Merged metadata and catalog serialization still scale
+Merged metadata and catalog serialization still scale
 with the full store per publication. There are no production performance
 or aggregate resident-memory measurements yet.
 

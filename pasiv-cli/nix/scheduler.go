@@ -142,16 +142,27 @@ func (s *Store) realise(drv string, g *buildGraph) []string {
 		inputs = append(inputs, prefix+file)
 	}
 	// Lock after dependencies, in a stable order across multi-output builds.
-	for _, p := range outputs {
-		defer s.lockOutput(p)()
+	if g.staged == nil {
+		for _, p := range outputs {
+			defer s.lockOutput(p)()
+		}
 	}
 	defer s.poolSlots.acquire()()
-	s.refresh()
+	if g.staged == nil {
+		s.refresh()
+	} else {
+		g.staged.snapshot(s)
+	}
 	if complete() {
 		return outputs
 	}
+	view := s.view(0)
+	extra := map[string]*Object{}
 	candidates := map[string]string{}
 	for p := range s.closure(inputs) {
+		if g.staged != nil && g.base.Objects[p] == nil {
+			extra[p] = s.Objects[p]
+		}
 		candidates[p[len(prefix):len(prefix)+32]] = p
 	}
 	for _, p := range outputs {
@@ -173,11 +184,23 @@ func (s *Store) realise(drv string, g *buildGraph) []string {
 	if launch == nil {
 		launch = s.launch
 	}
-	extent := launch(Job{Drv: drv, Outputs: outputs, View: s.view(0)})
-	trees := unpack(s.f, extent.Offset, extent.Length, len(outputs))
+	if len(extra) > 0 {
+		var end int64
+		require(load(s.State+"/tail", &end), "missing allocation journal")
+		view.Layers = append(view.Layers, s.layer(extra, end))
+		check(s.f.Sync())
+	}
+	if g.staged != nil && s.Current.ID != "" {
+		view.Database = g.staged.database(s)
+	}
+	extent := launch(Job{Drv: drv, Outputs: outputs, View: view})
+	volume := s.openMetadata()
+	defer volume.Close()
+	reader := cloneReader{volume}
+	trees := unpack(reader, extent.Offset, extent.Length, len(outputs))
 	verified := make([]*Object, len(outputs))
 	s.poolSlots.verify(len(outputs), func(i int) {
-		verified[i] = inspect(s.f, trees[i], candidates)
+		verified[i] = inspect(reader, trees[i], candidates)
 	})
 	records := map[string]*Object{}
 	for i, p := range outputs {
@@ -187,15 +210,22 @@ func (s *Store) realise(drv string, g *buildGraph) []string {
 		if old := s.Objects[p]; old != nil {
 			require(old.Hash == obj.Hash, "existing output changed")
 		}
+		if old, ok := s.Evicted[p]; ok {
+			require(old.Hash == obj.Hash, "conflicting retained store object")
+		}
 		s.Objects[p] = obj
 	}
 	for key, out := range plan.Outputs {
 		obj := records[out.Path]
-		checkFixed(s.f, obj, out)
+		checkFixed(reader, obj, out)
 		s.validateChecks(plan, key, obj)
 	}
-	status(s.events, "Pasiv: publishing "+drv)
-	s.publish(records)
+	if g.staged != nil {
+		g.staged.add(records)
+	} else {
+		status(s.events, "Pasiv: publishing "+drv)
+		s.publish(records)
+	}
 	return outputs
 }
 

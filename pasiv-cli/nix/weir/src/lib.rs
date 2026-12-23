@@ -259,7 +259,18 @@ impl Pasiv<'_> {
         Ok(())
     }
 
-    async fn destroy(&self, vm: &str) -> Result<()> {
+    // Only the coordinator synchronizes edits across independent Wasm
+    // instances. Worker logs cannot issue these control frames.
+    async fn lock_owner(&self) -> Result<()> {
+        self.ctx
+            .respond(to_vec(&fields([("lock", Value::Bool(true))])).unwrap());
+        if !matches!(from_slice::<bool>(&self.ctx.recv().await), Ok(true)) {
+            return Err(malformed());
+        }
+        Ok(())
+    }
+
+    async fn destroy(&self, vm: &str, lock_owner: bool) -> Result<()> {
         let args = fields([("kind", text("vm")), ("id", text(vm))]);
         let mut info = self.call("get", args.clone()).await?;
         if child(&mut info, "status")?.get(&text("state")) != Some(&text("stopped")) {
@@ -277,6 +288,9 @@ impl Pasiv<'_> {
                     break;
                 }
             }
+        }
+        if lock_owner {
+            self.lock_owner().await?;
         }
         self.call("delete", args).await?;
         Ok(())
@@ -420,11 +434,15 @@ impl Pasiv<'_> {
         // Deleting a VM frees its short ID before publication finishes.
         // Its incarnation, unlike that ID, belongs only to this job.
         let Some(Value::Text(incarnation)) = copy.remove(&text("incarnation")) else {
-            self.destroy(&vm).await?;
+            self.destroy(&vm, false).await?;
             return Err(malformed());
         };
         let volume = format!("result-{incarnation}");
         let owner = &self.cfg.owner;
+        let managed = preboot.is_some();
+        if managed {
+            self.lock_owner().await?;
+        }
         let grant = match self
             .submit_edit(owner, |spec| {
                 grant_builder(spec, &vm, &volume, self.cfg.result_bytes)
@@ -433,19 +451,24 @@ impl Pasiv<'_> {
         {
             Ok(grant) => grant,
             Err(e) => {
-                self.destroy(&vm).await?;
+                self.destroy(&vm, false).await?;
                 return Err(e);
             }
         };
         // Once accepted, even a failed reconciliation needs grant cleanup.
         let result = async {
-            self.wait_applied(owner, grant).await?;
+            let applied = self.wait_applied(owner, grant).await;
+            if managed {
+                self.ctx
+                    .respond(to_vec(&fields([("unlock", Value::Bool(true))])).unwrap());
+            }
+            applied?;
             self.execute(&vm, &volume, job, preboot).await
         }
         .await;
         // Pasiv deletes the stopped VM and revokes all its shares in
         // one transaction. Never edit a share by that reusable ID again.
-        self.destroy(&vm).await?;
+        self.destroy(&vm, managed).await?;
         let published = match result {
             Ok(n) => self.publish(&volume, n).await,
             Err(e) => Err(e),

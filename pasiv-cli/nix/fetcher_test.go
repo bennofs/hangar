@@ -114,7 +114,16 @@ func TestPrivateDatabaseSeed(t *testing.T) {
 	if !bytes.HasPrefix(must(os.ReadFile(db+"/db.sqlite")), []byte("SQLite format 3")) {
 		t.Fatal("not SQLite")
 	}
+	graph := new(stagedBuild)
+	private := graph.database(s)
+	if private == nil || private.Data.Offset == seed.Data.Offset {
+		t.Fatal("builder snapshot was not isolated")
+	}
 	put(s.f, seed.Data.Offset, []byte("torn"))
+	if graph.database(s) != private {
+		t.Fatal("builder snapshot changed during the graph")
+	}
+	private.install(s.f, state, bootstrap)
 	rejected(t, func() { seed.install(s.f, state, bootstrap) })
 	if !bytes.HasPrefix(must(os.ReadFile(db+"/db.sqlite")), []byte("SQLite format 3")) {
 		t.Fatal("invalid seed replaced private database")

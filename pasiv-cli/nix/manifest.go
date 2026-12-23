@@ -51,6 +51,20 @@ func readMetadata(volume *os.File, e Extent) []byte {
 	return data[:e.Length:e.Length]
 }
 
+// A host clone can replace blocks already in the coordinator's readahead
+// cache. Read the packed header, padding and payload through the same direct
+// descriptor. The pack parser and NAR scanner issue unaligned reads.
+type cloneReader struct{ volume *os.File }
+
+func (r cloneReader) ReadAt(p []byte, off int64) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	start := off &^ (block - 1)
+	data := readMetadata(r.volume, Extent{start, off - start + int64(len(p))})
+	return copy(p, data[off-start:]), nil
+}
+
 func (c Config) manifest() *Catalog {
 	volume := c.openMetadata()
 	defer volume.Close()
