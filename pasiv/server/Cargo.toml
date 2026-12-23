@@ -3,28 +3,28 @@ name = "pasiv-server"
 version = "0.1.0"
 edition = "2024"
 
-[dependencies]
-anyhow.workspace = true
-libc.workspace = true
-serde.workspace = true
-serde_bytes.workspace = true
-serde_json.workspace = true
-serde_cbor = "0.11"
-zstd = "0.13"
-pasiv-guest = { path = "../guest" }
-hex = "0.4"
-socket2.workspace = true
-rustix = { workspace = true, features = ["event", "fs", "mount", "net", "process"] }
-rusqlite = { version = "0.44.0", features = ["bundled", "fallible_uint"] }
-blake3 = "1"
-reflink-copy = "0.1.34"
-
 [[bin]]
 name = "pasivd"
 path = "src/main.rs"
 
 [features]
 fault-injection = ["pasiv-guest/fault-injection"]
+
+[dependencies]
+anyhow.workspace = true
+blake3 = "1"
+hex = "0.4"
+libc.workspace = true
+pasiv-guest = { path = "../guest" }
+reflink-copy = "0.1.34"
+rusqlite = { version = "0.44.0", features = ["bundled", "fallible_uint"] }
+rustix = { workspace = true, features = ["event", "fs", "mount", "net", "process"] }
+serde.workspace = true
+serde_bytes.workspace = true
+serde_cbor = "0.11"
+serde_json.workspace = true
+socket2.workspace = true
+zstd = "0.13"
 
 [lints]
 workspace = true
