@@ -95,8 +95,7 @@ fn vms(c: &Connection, ns: Option<&str>, id: Option<&str>) -> Result<Vec<Vm>> {
                 runtime: Runtime::default(),
                 checkpoints,
                 lease,
-                state,
-                graceful,
+                state: if graceful { State::Poweroff } else { state },
             })
         })
         .collect()
@@ -111,7 +110,7 @@ fn configure_ids(c: &mut Connection, pool: network::Pool) -> Result<()> {
             && lease.subnet != subnet
         {
             ensure!(
-                v.state == "stopped",
+                v.state == State::Stopped,
                 "stop VM {} before changing its IPv6 network",
                 v.id
             );
@@ -202,7 +201,13 @@ pub(super) fn event(c: &Connection, ns: &str, v: &Value) -> Result<()> {
     Ok(())
 }
 pub(super) fn vm_status(v: &Vm) -> Result<Vec<u8>> {
-    pack(&(&v.live, &v.checkpoints, v.lease, &v.state, v.graceful))
+    pack(&(
+        &v.live,
+        &v.checkpoints,
+        v.lease,
+        v.state.public(),
+        v.state == State::Poweroff,
+    ))
 }
 pub fn cpu_weight(c: &Connection, id: &str) -> Result<u16> {
     Ok(c.query_row(
@@ -229,7 +234,7 @@ pub fn set_cpu(c: &mut Connection, ns: &str, id: &str, weight: u16) -> Result<Va
     v.cpu_weight = weight;
     let resource = v.resource();
     event(&t, ns, &resource)?;
-    if v.live.observed.running && matches!(v.state.as_str(), "running" | "paused" | "stopping") {
+    if v.state.controllable() {
         control::apply(&v)?;
     }
     t.commit()?;
@@ -245,7 +250,7 @@ pub fn delete(v: &Vm) -> Result<()> {
     let current = load(&t, &v.namespace, &v.id)?;
     check_generation(v.generation, current.generation)?;
     ensure!(
-        current.state == "stopped" && v.live.boot_id == current.live.boot_id,
+        current.state == State::Stopped && v.live.boot_id == current.live.boot_id,
         "VM changed"
     );
     volumes::can_retire(&t, &current)?;
@@ -735,7 +740,7 @@ pub(super) fn assign_lease(t: &Connection, v: &mut Vm) -> Result<()> {
             )?;
             v.lease = Some(l);
         }
-    } else if v.state == "stopped" && v.lease.take().is_some() {
+    } else if v.state == State::Stopped && v.lease.take().is_some() {
         t.execute("DELETE FROM leases WHERE vm=?", [&v.id])?;
     }
     Ok(())
@@ -979,7 +984,7 @@ mod tests {
         assert!(mutate_metadata(&mut c, "two", owner(), &["app".into()]).is_err());
         let object = mutate_metadata(&mut c, "one", owner(), &["app".into()])?;
         assert_eq!(object["spec"]["owner"]["vm"], v.id);
-        v.state = "paused".into();
+        v.state = State::Paused;
         v.generation += 1;
         stage_publish(&mut c, &mut v)?.commit()?;
         assert!(stage_publish(&mut c, &mut v).is_err());

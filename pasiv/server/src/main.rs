@@ -331,7 +331,6 @@ struct Observed {
     oom: bool,
     cgroup: u64,
     uid: u32,
-    running: bool,
     exit: Option<(i32, u64)>,
 }
 
@@ -391,13 +390,44 @@ impl Saved {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum State {
+    Stopped,
+    Starting,
+    Restoring,
+    Running,
+    Paused,
+    Restarting,
+    Poweroff,
+    Stopping,
+}
+
+impl State {
+    fn public(self) -> Self {
+        if self == Self::Poweroff {
+            Self::Stopping
+        } else {
+            self
+        }
+    }
+    fn controllable(self) -> bool {
+        matches!(
+            self,
+            Self::Running | Self::Paused | Self::Poweroff | Self::Stopping
+        )
+    }
+    fn running(self) -> bool {
+        self.controllable() || self == Self::Restarting
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 struct Vm {
     id_width: usize,
     namespace: String,
     cpu_weight: u16,
-    state: String,
-    graceful: bool,
+    state: State,
     id: String,
     lease: Option<network::Lease>,
     generation: u64,
@@ -410,7 +440,7 @@ struct Vm {
 
 impl Vm {
     fn booting(&self) -> bool {
-        matches!(self.state.as_str(), "starting" | "restoring")
+        matches!(self.state, State::Starting | State::Restoring)
     }
     fn mode(&self) -> BootMode {
         self.live.observed.active.unwrap_or(self.machine.boot.mode)
@@ -482,14 +512,14 @@ impl Vm {
             "spec":machine,
             "status":{
                 "applied_generation":self.live.applied_generation,"errors":self.live.errors,
-                "boot_id":(self.state!="stopped").then_some(&self.live.boot_id),
+                "boot_id":(self.state!=State::Stopped).then_some(&self.live.boot_id),
                 "disk":disk,"pmem_links":pmems,
-                "cpu_weight":self.cpu_weight,"state":self.state,"running":observed.running,"exit":observed.exit,
-                "memory_mib":observed.plugged_mib.filter(|_|observed.running),
-                "balloon_mib":observed.balloon_mib.filter(|_|observed.running),
-                "oom":(observed.running && !self.mode().firmware()).then_some(observed.oom),
+                "cpu_weight":self.cpu_weight,"state":self.state.public(),"running":self.state.running(),"exit":observed.exit,
+                "memory_mib":observed.plugged_mib.filter(|_|self.state.running()),
+                "balloon_mib":observed.balloon_mib.filter(|_|self.state.running()),
+                "oom":(self.state.running() && !self.mode().firmware()).then_some(observed.oom),
                 "checkpoints":self.checkpoints.iter().map(|c| json!({"id":c.id,"kind":c.kind(),"boot":c.mode})).collect::<Vec<_>>(),
-                "boot":observed.active.filter(|_|observed.running),
+                "boot":observed.active.filter(|_|self.state.running()),
                 "weirwall_url":network::weirwall::url(POOL.get().and_then(|p| p.weirwall), self.lease),
                 "network":self.lease.map(|l| l.addresses(self.mac_bytes(0)))
             }
@@ -509,8 +539,7 @@ impl Vm {
             id,
             generation: 1,
             cpu_weight: 100,
-            state: "stopped".into(),
-            graceful: false,
+            state: State::Stopped,
             lease: None,
             machine,
             runtime: Runtime::default(),
@@ -617,7 +646,7 @@ impl Vm {
         next.machine = update.spec.clone();
         next.generation += 1;
         next.validate()?;
-        let stopped = self.state == "stopped";
+        let stopped = self.state == State::Stopped;
         let m = &next.machine;
         ensure!(!m.frozen || stopped, "running VM");
         ensure!(
@@ -696,6 +725,25 @@ fn start_unit(c: &mut Command, role: &'static str) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+fn root() -> PathBuf {
+    struct Directory(PathBuf);
+    impl Drop for Directory {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    thread_local! {
+        static ROOT: Directory = {
+            let path = env::temp_dir().join(random(12).unwrap());
+            fs::create_dir(&path).unwrap();
+            Directory(path)
+        };
+    }
+    ROOT.with(|dir| dir.0.clone())
+}
+
+#[cfg(not(test))]
 fn root() -> PathBuf {
     #[cfg(feature = "fault-injection")]
     if let Some(path) = env::var_os("PASIV_TEST_ROOT") {

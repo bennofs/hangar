@@ -518,7 +518,7 @@ pub fn lock() -> Result<File> {
 
 pub fn reciprocal(v: &Vm, i: &str, link: &Link, other: &Vm) -> bool {
     // Shutdown hooks can still need their peer until the guest powers off.
-    matches!(other.state.as_str(), "running" | "paused" | "stopping")
+    other.state.controllable()
         && other.id == link.vm
         && other
             .machine
@@ -651,8 +651,8 @@ mod tests {
     fn reciprocal_links_require_both_interfaces_and_ids() -> Result<()> {
         let mut a = Vm::new("a", Machine::default())?;
         let mut b = Vm::new("b", Machine::default())?;
-        a.state = "running".into();
-        b.state = "paused".into();
+        a.state = State::Running;
+        b.state = State::Paused;
         let link = Link {
             vm: b.id.clone(),
             interface: 1,
@@ -669,9 +669,9 @@ mod tests {
         );
         assert!(reciprocal(&a, "0.12", &link, &b));
         assert!(!reciprocal(&a, "0.13", &link, &b));
-        b.state = "stopping".into();
+        b.state = State::Stopping;
         assert!(reciprocal(&a, "0.12", &link, &b));
-        b.state = "stopped".into();
+        b.state = State::Stopped;
         assert!(!reciprocal(&a, "0.12", &link, &b));
         Ok(())
     }

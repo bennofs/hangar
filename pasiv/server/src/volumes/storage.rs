@@ -37,10 +37,10 @@ pub fn pending(v: &Vm) -> Result<bool> {
 }
 
 pub fn recover_pending(c: &Connection, v: &Vm) -> Result<()> {
-    if v.state != "restoring" && pending(v)? {
+    if v.state != State::Restoring && pending(v)? {
         let _guard = lock()?;
         let current = load(c, &v.namespace, &v.id)?;
-        if current.state != "restoring" {
+        if current.state != State::Restoring {
             recover(&current)?;
         }
     }
@@ -100,7 +100,8 @@ fn recover(v: &Vm) -> Result<()> {
     let changes = dir.join("changes");
     if changes.join("undo").try_exists()? {
         let undo: Undo = serde_cbor::from_slice(&fs::read(changes.join("undo"))?)?;
-        if undo.generation == v.live.storage_revision && (!undo.restoring || v.state == "restoring")
+        if undo.generation == v.live.storage_revision
+            && (!undo.restoring || v.state == State::Restoring)
         {
             let mut names = files(&dir)?
                 .keys()

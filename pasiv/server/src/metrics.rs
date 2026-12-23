@@ -29,7 +29,7 @@ pub fn namespace(machines: &[Vm]) -> Result<Value> {
     let mut running = 0;
     let mut disk_bytes = 0;
     for v in machines {
-        running += usize::from(v.live.observed.running);
+        running += usize::from(v.state.running());
         disk_bytes += disk_usage(&v.dir())?;
     }
     Ok(json!({"vms": machines.len(), "running_vms": running, "disk_bytes": disk_bytes}))
@@ -82,7 +82,7 @@ pub fn sample(v: &Vm) -> Result<Value> {
             },
         );
     }
-    if v.state == "paused" && !v.mode().firmware() {
+    if v.state == State::Paused && !v.mode().firmware() {
         missing.push("untrusted_guest".into());
     } else if !v.mode().firmware() {
         match runtime::guest(v, Guest::Metrics) {

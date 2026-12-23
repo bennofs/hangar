@@ -68,12 +68,14 @@ pub(super) fn flush(v: &mut Vm) {
     v.runtime.serial_writer = None;
 }
 
-pub(super) fn read(v: &Vm) -> Result<Vec<u8>> {
-    let log = v.runtime.log.lock().unwrap();
+pub(super) fn read(v: &super::Console) -> Result<Vec<u8>> {
+    let log = v.log.lock().unwrap();
     fault_point!("lock.serial.read");
-    if log.is_empty() && !v.live.observed.running {
+    if log.is_empty()
+        && let Some(path) = &v.saved
+    {
         drop(log);
-        Ok(match File::open(v.dir().join("serial.log")) {
+        Ok(match File::open(path) {
             Ok(f) => {
                 let mut bytes = Vec::new();
                 f.take(CAPACITY as u64).read_to_end(&mut bytes)?;

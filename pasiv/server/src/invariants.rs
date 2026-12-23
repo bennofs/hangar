@@ -22,8 +22,8 @@ pub fn check() -> Result<()> {
     for v in &all_vms(&t)? {
         v.validate()?;
         ensure!(
-            matches!(v.state.as_str(), "running" | "stopped" | "paused"),
-            "{} in {}",
+            matches!(v.state, State::Running | State::Stopped | State::Paused),
+            "{} in {:?}",
             v.id,
             v.state
         );
@@ -55,12 +55,7 @@ pub fn check() -> Result<()> {
                 v.id
             );
         }
-        let running = matches!(v.state.as_str(), "running" | "paused");
-        ensure!(
-            v.live.observed.running == running,
-            "unexpected VM status for {}",
-            v.id
-        );
+        let running = matches!(v.state, State::Running | State::Paused);
         ensure!(
             (runtime::pid(v)? != 0) == running,
             "unexpected VMM state for {}",

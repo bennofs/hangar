@@ -16,7 +16,7 @@ pub fn serve(id: &str) -> Result<()> {
     let Some(mut vm): Option<Vm> = coordination::call(Request::Recover(id.into()))? else {
         return Ok(());
     };
-    let startup_lock = if vm.state == "stopped" {
+    let startup_lock = if vm.state == State::Stopped {
         let lock = File::open(vm.dir())?;
         lock.lock()?;
         fault_point!("lock.vm.startup");
@@ -28,17 +28,18 @@ pub fn serve(id: &str) -> Result<()> {
     capacity(&mut vm)?;
     vm.prune_checkpoints();
     if let Err(e) = vm.recover() {
-        if vm.state == "restoring" {
+        if vm.state == State::Restoring {
             return Err(e);
         }
         eprintln!("recovery: {e:#}");
-        if !vm.graceful {
+        if vm.state != State::Poweroff {
             vm.shutdown()?;
         }
     }
     drop(startup_lock);
     let path = root().join(format!("{id}.sock"));
-    let mut listener = bind(&path)?;
+    let admission = Admission::start()?;
+    let mut listener = Arc::new(bind(&path)?);
     let mut stopping = None;
     let mut pending: Option<Pending> = None;
     let mut exports: Vec<Worker<()>> = Vec::new();
@@ -57,17 +58,17 @@ pub fn serve(id: &str) -> Result<()> {
                 Err(e) => eprintln!("watching {id}: {e:#}"),
             }
         }
-        if dirty && config.is_some() && !vm.graceful {
+        if dirty && config.is_some() && vm.state != State::Poweroff {
             let busy = pending.is_some();
-            blocking(&listener, &mut vm, |v| v.reconcile(busy, config.as_ref()))?;
+            admission.run(&listener, &mut vm, |v| v.reconcile(busy, config.as_ref()))?;
             dirty = false;
         }
-        if vm.state == "stopped"
+        if vm.state == State::Stopped
             && let Some(s) = stopping.take()
         {
             let _ = reply(&s, Ok(vm.resource()));
         }
-        let idle_ok = vm.is_idle() && exports.is_empty();
+        let idle_ok = vm.state == State::Stopped && exports.is_empty();
         if !idle_ok {
             idle = Instant::now();
         }
@@ -81,23 +82,22 @@ pub fn serve(id: &str) -> Result<()> {
                 &mut exports,
             )?;
             let current = global_vm(&db()?, id)?;
-            if current.is_none_or(|v| v.state == "stopped" && v.generation == vm.generation) {
+            if current.is_none_or(|v| v.state == State::Stopped && v.generation == vm.generation) {
                 break;
             }
-            listener = bind(&path)?;
+            listener = Arc::new(bind(&path)?);
             config = None;
             idle = Instant::now();
             continue;
         }
-        let active = vm.live.observed.running
+        let active = matches!(vm.state, State::Running | State::Poweroff)
             && vm.cpu_weight != 0
-            && vm.state != "paused"
             && pending.is_none();
         let retry = config.is_none() || active && !vm.live.errors.is_empty();
         let mut timeout = idle_ok.then(|| IDLE.saturating_sub(idle.elapsed()));
         if retry
             || (active
-                && !vm.graceful
+                && vm.state != State::Poweroff
                 && (vm.runtime.report.is_some()
                     || vm.live.observed.plugged_mib != Some(runtime::memory::target_mib(&vm))
                     || vm.runtime.balloon_pending
@@ -117,12 +117,12 @@ pub fn serve(id: &str) -> Result<()> {
         {
             fds.push(poll::readable(&w.pidfd));
             if active {
-                if !vm.graceful
+                if vm.state != State::Poweroff
                     && let Some(s) = &w.oom
                 {
                     fds.push(poll::readable(s));
                 }
-                if !vm.graceful
+                if vm.state != State::Poweroff
                     && vm.live.observed.exit.is_none()
                     && let Some(s) = &w.exit
                 {
@@ -153,8 +153,8 @@ pub fn serve(id: &str) -> Result<()> {
         for w in &exports {
             fds.push(poll::readable(&w.signal));
         }
-        if vm.graceful && !vm.live.observed.running
-            || vm.live.observed.exit.is_some() && active && !vm.graceful
+        if vm.state == State::Poweroff && vm.runtime.watch.is_none()
+            || vm.live.observed.exit.is_some() && active && vm.state != State::Poweroff
         {
             timeout = Some(Duration::ZERO);
         }
@@ -192,7 +192,7 @@ pub fn serve(id: &str) -> Result<()> {
         }
         let incoming = if command {
             let (s, _) = listener.accept()?;
-            receive(&s, &vm)?.map(|req| (s, req))
+            receive(&s, &Console::from(&vm))?.map(|req| (s, req))
         } else {
             None
         };
@@ -200,8 +200,8 @@ pub fn serve(id: &str) -> Result<()> {
             idle = Instant::now();
             config = None;
         }
-        if incoming.is_some() || (pending.is_none() && vm.state != "stopped") {
-            blocking(&listener, &mut vm, |vm| {
+        if incoming.is_some() || (pending.is_none() && vm.state != State::Stopped) {
+            admission.run(&listener, &mut vm, |vm| {
                 if let Some((s, req)) = incoming {
                     handle_connection(s, req, vm, &mut stopping, &mut pending, &mut exports)?;
                 }
@@ -209,7 +209,7 @@ pub fn serve(id: &str) -> Result<()> {
                     && let Err(e) = vm.tick(&mut pending)
                 {
                     eprintln!("monitor: {e:#}");
-                    if !vm.graceful {
+                    if vm.state != State::Poweroff {
                         vm.shutdown()?;
                     }
                 }
@@ -217,7 +217,7 @@ pub fn serve(id: &str) -> Result<()> {
             })?;
         }
     }
-    if vm.state == "stopped" {
+    if vm.state == State::Stopped {
         let _ = coordination::call::<()>(Request::Idle(id.into()));
     }
     let _ = fs::remove_file(path);
@@ -227,39 +227,54 @@ pub fn serve(id: &str) -> Result<()> {
     Ok(())
 }
 
-// A single worker owns mutations. Serve serial reads from the shared ring
-// while it waits on guest I/O. Reject conflicts without blocking later reads.
-fn blocking(
-    listener: &UnixListener,
-    vm: &mut Vm,
-    job: impl FnOnce(&mut Vm) -> Result<()> + Send,
-) -> Result<()> {
-    let console = vm.clone();
-    let (signal, sender) = UnixStream::pair()?;
-    thread::scope(|scope| {
-        let worker = thread::Builder::new().spawn_scoped(scope, move || {
-            let _notify = sender;
-            job(vm)
+// The supervisor owns all mutations. During a blocking call only the admission
+// thread accepts clients. The rendezvous cannot queue commands.
+struct Admission {
+    start: std::sync::mpsc::SyncSender<(Arc<UnixListener>, Console)>,
+    signal: UnixStream,
+}
+
+impl Admission {
+    fn start() -> Result<Self> {
+        let (start, jobs) = std::sync::mpsc::sync_channel::<(Arc<UnixListener>, Console)>(0);
+        let (signal, mut done) = UnixStream::pair()?;
+        thread::Builder::new().spawn(move || -> Result<()> {
+            for (listener, console) in jobs {
+                // Short jobs leave the next connection for normal dispatch.
+                let mut fds = [poll::readable(&done), poll::readable(&listener)];
+                poll::poll(&mut fds[..1], Some(Duration::from_millis(20)))?;
+                while fds[0].revents().is_empty() {
+                    poll::poll(&mut fds, None)?;
+                    if !fds[0].revents().is_empty() {
+                        break;
+                    }
+                    let (s, _) = listener.accept()?;
+                    if receive(&s, &console)?.is_some() {
+                        let _ = reply(&s, Err(anyhow::anyhow!("VM is busy")));
+                    }
+                }
+                done.read_exact(&mut [0])?;
+                done.write_all(&[1])?;
+            }
+            Ok(())
         })?;
-        // Let short jobs (including startup reconciliation) finish before
-        // accepting a connection. Pay this grace period only once, so probes
-        // and conflicts cannot delay each subsequent serial read.
-        let mut fds = [poll::readable(&signal), poll::readable(listener)];
-        poll::poll(&mut fds[..1], Some(Duration::from_millis(20)))?;
-        while fds[0].revents().is_empty() {
-            poll::poll(&mut fds, None)?;
-            if !fds[0].revents().is_empty() {
-                break;
-            }
-            let (s, _) = listener.accept()?;
-            if receive(&s, &console)?.is_some() {
-                let _ = reply(&s, Err(anyhow::anyhow!("VM is busy")));
-            }
-        }
-        worker
-            .join()
-            .map_err(|_| anyhow::anyhow!("VM worker failed"))?
-    })
+        Ok(Self { start, signal })
+    }
+
+    fn run(
+        &self,
+        listener: &Arc<UnixListener>,
+        vm: &mut Vm,
+        job: impl FnOnce(&mut Vm) -> Result<()>,
+    ) -> Result<()> {
+        self.start
+            .send((listener.clone(), Console::from(&*vm)))
+            .context("admission thread exited")?;
+        let result = job(vm);
+        (&self.signal).write_all(&[1])?;
+        (&self.signal).read_exact(&mut [0])?;
+        result
+    }
 }
 
 struct Worker<T> {
@@ -282,7 +297,26 @@ impl<T: Send + 'static> Worker<T> {
     }
 }
 
-fn receive(s: &UnixStream, v: &Vm) -> Result<Option<SupervisorOp>> {
+// Admission must not keep the VMM watch or serial FIFO open through a restart.
+struct Console {
+    id: String,
+    namespace: String,
+    log: Arc<Mutex<VecDeque<u8>>>,
+    saved: Option<PathBuf>,
+}
+
+impl From<&Vm> for Console {
+    fn from(v: &Vm) -> Self {
+        Self {
+            id: v.id.clone(),
+            namespace: v.namespace.clone(),
+            log: v.runtime.log.clone(),
+            saved: (!v.state.running()).then(|| v.dir().join("serial.log")),
+        }
+    }
+}
+
+fn receive(s: &UnixStream, v: &Console) -> Result<Option<SupervisorOp>> {
     s.set_read_timeout(Some(Duration::from_secs(5)))?;
     s.set_write_timeout(Some(Duration::from_secs(5)))?;
     let Ok(req) = recv_limited::<VmRequest>(&mut BufReader::new(s), 64 << 20) else {
@@ -317,7 +351,7 @@ fn drain_pending_commands(
         match listener.accept() {
             Ok((s, _)) => {
                 s.set_nonblocking(false)?;
-                if let Some(req) = receive(&s, vm)? {
+                if let Some(req) = receive(&s, &Console::from(&*vm))? {
                     handle_connection(s, req, vm, stopping, pending, exports)?;
                 }
             }
@@ -353,7 +387,7 @@ fn handle_connection(
             }
         },
         Err(e) => {
-            if !vm.graceful && !matches!(vm.state.as_str(), "stopped" | "running" | "paused") {
+            if vm.booting() || matches!(vm.state, State::Restarting | State::Stopping) {
                 vm.recover()?;
             }
             let _ = reply(&s, Err(e));
@@ -477,47 +511,31 @@ impl Pending {
     }
 }
 impl Vm {
-    fn is_idle(&self) -> bool {
-        self.state == "stopped" && !self.graceful
-    }
-    fn state(&mut self, state: &str) -> Result<()> {
-        self.state = state.into();
+    fn state(&mut self, state: State) -> Result<()> {
+        self.state = state;
         save(self)
     }
     fn stop(&mut self) -> Result<()> {
-        self.graceful = true;
-        self.state("stopping")?;
+        self.state(State::Poweroff)?;
         self.request_poweroff()
     }
     fn request_poweroff(&mut self) -> Result<()> {
-        if self.live.observed.running {
-            if self
-                .runtime
-                .watch
-                .as_ref()
-                .is_some_and(|w| matches!(w.wait_exit(Duration::ZERO), Ok(true)))
-            {
-                self.live.observed.running = false;
-            } else {
-                self.runtime.poweroff = runtime::request_poweroff(self)?.map(Arc::new);
-            }
+        if let Some(w) = &self.runtime.watch
+            && !w.wait_exit(Duration::ZERO)?
+        {
+            self.runtime.poweroff = runtime::request_poweroff(self)?.map(Arc::new);
         }
         Ok(())
     }
     pub fn shutdown(&mut self) -> Result<()> {
-        self.graceful = false;
-        self.state("stopping")?;
+        self.state(State::Stopping)?;
         self.cleanup()?;
-        self.state("stopped")
+        self.state(State::Stopped)
     }
     fn cleanup(&mut self) -> Result<()> {
         runtime::stop(self)?;
-        runtime::devices::clear(self)?;
+        volumes::unpin_all(self)?;
         self.live.devices.clear();
-        self.runtime.gate = None;
-        self.runtime.settings = None;
-        self.runtime.network = None;
-        self.runtime.deferred_recovery = false;
         if self.live.transition.is_none() {
             self.live.errors.clear();
         } else {
@@ -528,19 +546,19 @@ impl Vm {
         }
         self.live.transition = None;
         serial::flush(self);
-        self.live.observed.running = false;
         self.live.observed.active = None;
-        self.runtime.watch = None;
-        self.runtime.report = None;
-        self.runtime.poweroff = None;
+        self.runtime = Runtime {
+            log: self.runtime.log.clone(),
+            ..Default::default()
+        };
         Ok(())
     }
     fn rollback_start(&mut self) -> Result<()> {
         self.cleanup()?;
-        if self.state == "restoring" {
+        if self.state == State::Restoring {
             storage::rollback_restore(self)?;
         }
-        self.state("stopped")
+        self.state(State::Stopped)
     }
     fn start(&mut self, saved: Option<Saved>, temporary: Option<BootMode>) -> Result<()> {
         let restore = saved.is_some();
@@ -561,7 +579,7 @@ impl Vm {
         boot(&mut next, mode, saved)?;
         next.reconcile(false, None)?;
         launch(&next)?;
-        next.state = "running".into();
+        next.state = State::Running;
         let pci = next
             .live
             .devices
@@ -578,20 +596,24 @@ impl Vm {
     }
     fn restart(&mut self) -> Result<()> {
         // Never advertise stopped storage while another boot is imminent.
-        self.state("restarting")?;
+        self.state(State::Restarting)?;
         self.cleanup()?;
         self.start(None, None)
     }
     fn set_paused(&mut self, paused: bool) -> Result<()> {
         let (before, after) = if paused {
-            ("running", "paused")
+            (State::Running, State::Paused)
         } else {
-            ("paused", "running")
+            (State::Paused, State::Running)
         };
-        ensure!(self.state == before, "VM must be {before}");
+        ensure!(
+            self.state == before,
+            "VM must be {}",
+            if paused { "running" } else { "paused" }
+        );
         runtime::pause(self, paused)?;
         if let Err(e) = self.state(after) {
-            self.state = before.into();
+            self.state = before;
             if runtime::pause(self, !paused).is_err() {
                 self.shutdown()?;
             }
@@ -640,8 +662,8 @@ impl Vm {
                 Default::default()
             },
         };
-        let running = self.state == "running";
-        ensure!(running || self.state == "paused", "not running");
+        let running = self.state == State::Running;
+        ensure!(running || self.state == State::Paused, "not running");
         let mut pending = guest;
         let result = (|| {
             runtime::verify(self)?;
@@ -707,15 +729,12 @@ impl Vm {
             !busy || matches!(op, Resume {} | Metrics {}),
             "checkpoint in progress"
         );
-        ensure!(!self.graceful, "VM is stopping");
+        ensure!(self.state != State::Poweroff, "VM is stopping");
         self.desired(load(&db()?, &self.namespace, &self.id)?)?;
-        ensure!(
-            !self.live.observed.running || self.cpu_weight != 0,
-            "CPU frozen"
-        );
+        ensure!(!self.state.running() || self.cpu_weight != 0, "CPU frozen");
         // Another VM may be reading our stopped storage for a replacement.
         // Starting a guest also goes through this lock before publishing starting.
-        let _guard = if self.state == "stopped" {
+        let _guard = if self.state == State::Stopped {
             let dir = File::open(self.dir())?;
             dir.lock()?;
             fault_point!("lock.vm.command");
@@ -728,13 +747,13 @@ impl Vm {
         };
         match op {
             Export {} => {
-                ensure!(self.state == "stopped", "stop first");
+                ensure!(self.state == State::Stopped, "stop first");
                 return export::Snapshot::capture(self).map(Response::Export);
             }
             Serial {} => unreachable!("serial reads are served at admission"),
             Sync {} => {
                 ensure!(
-                    self.state == "running" && !self.mode().firmware(),
+                    self.state == State::Running && !self.mode().firmware(),
                     "sync requires a running managed guest"
                 );
                 runtime::guest(self, Guest::Sync)?;
@@ -742,7 +761,7 @@ impl Vm {
             }
             Metrics {} => {
                 let v = &*self;
-                let mut m = if v.live.observed.running {
+                let mut m = if v.state.running() {
                     metrics::sample(v)?
                 } else {
                     json!({})
@@ -772,11 +791,11 @@ impl Vm {
             Pause {} => self.set_paused(true)?,
             Resume {} => self.set_paused(false)?,
             Restart {} | Stop {} => {
-                ensure!(self.live.observed.running, "not running");
+                ensure!(self.state.running(), "not running");
                 match op {
                     Restart {} => self.restart()?,
                     _ => {
-                        if self.state == "paused" {
+                        if self.state == State::Paused {
                             self.set_paused(false)?;
                         }
                         self.stop()?;
@@ -805,7 +824,7 @@ impl Vm {
             Hash {} => return Ok(Response::Immediate(json!({"hash":export::vm_hash(self)?}))),
             Checkpoint { kind } => return self.capture(false, kind).map(Response::Captured),
             Discard { kind, checkpoint } => {
-                let _lock = if self.state != "stopped" {
+                let _lock = if self.state != State::Stopped {
                     let lock = File::open(self.dir())?;
                     lock.lock()?;
                     Some(lock)
@@ -819,8 +838,8 @@ impl Vm {
         Ok(Response::Immediate(self.resource()))
     }
     fn recover(&mut self) -> Result<()> {
-        match self.state.as_str() {
-            "running" | "paused" => {
+        match self.state {
+            State::Running | State::Paused => {
                 // After emergency kill the pmem helper may itself be wedged.
                 // Tear it down before trying to negotiate another round.
                 if self.live.transition.is_some() || runtime::pid(self)? == 0 {
@@ -832,25 +851,22 @@ impl Vm {
                 }
                 runtime::recover(self)?;
             }
-            "stopping" if self.graceful => {
+            State::Poweroff => {
                 let pid = runtime::pid(self)?;
-                self.live.observed.running = pid != 0;
-                if self.live.observed.running {
-                    if let Err(e) = runtime::watch(self, pid) {
-                        if e.downcast_ref::<rustix::io::Errno>() != Some(&rustix::io::Errno::SRCH) {
-                            return Err(e);
-                        }
-                        self.live.observed.running = false;
-                        self.runtime.watch = None;
-                    } else {
-                        serial::start(self)?;
+                if pid != 0 {
+                    match runtime::watch(self, pid) {
+                        Ok(()) => serial::start(self)?,
+                        Err(e)
+                            if e.downcast_ref::<rustix::io::Errno>()
+                                == Some(&rustix::io::Errno::SRCH) => {}
+                        Err(e) => return Err(e),
                     }
                 }
                 self.request_poweroff()?;
             }
-            "stopped" => (),
-            "starting" | "restoring" => self.rollback_start()?,
-            _ => self.shutdown()?,
+            State::Stopped => (),
+            State::Starting | State::Restoring => self.rollback_start()?,
+            State::Restarting | State::Stopping => self.shutdown()?,
         }
         Ok(())
     }
@@ -871,25 +887,21 @@ impl Vm {
         Ok(())
     }
     fn tick(&mut self, pending: &mut Option<Pending>) -> Result<()> {
-        if self.graceful {
-            if !self.live.observed.running
-                || self
-                    .runtime
-                    .watch
-                    .as_ref()
-                    .context("missing pidfd")?
-                    .wait_exit(Duration::ZERO)?
-            {
+        if self.state == State::Poweroff {
+            let exited = match &self.runtime.watch {
+                Some(w) => w.wait_exit(Duration::ZERO)?,
+                None => true,
+            };
+            if exited {
                 self.cleanup()?;
-                self.graceful = false;
-                return self.state("stopped");
+                return self.state(State::Stopped);
             }
             if pmem::pending(self)? {
                 pmem::complete(self, false)?;
             }
             return Ok(());
         }
-        if !self.live.observed.running {
+        if !self.state.running() {
             return Ok(());
         }
         let w = self.runtime.watch.as_ref().context("missing pidfd")?;
@@ -905,7 +917,7 @@ impl Vm {
         if self.runtime.deferred_recovery {
             return runtime::recover_settings(self);
         }
-        if self.state == "paused" {
+        if self.state == State::Paused {
             return Ok(());
         }
         if self.live.observed.exit.is_some() {
@@ -944,15 +956,15 @@ mod tests {
     use std::os::{linux::net::SocketAddrExt, unix::net::SocketAddr};
 
     #[test]
-    fn busy_worker_rejects_conflicts_and_keeps_serving_serial() -> Result<()> {
+    fn admission_survives_failed_jobs_and_serves_serial_while_busy() -> Result<()> {
         let address = SocketAddr::from_abstract_name(random(12)?.as_bytes())?;
-        let listener = UnixListener::bind_addr(&address)?;
+        let listener = Arc::new(UnixListener::bind_addr(&address)?);
+        let admission = Admission::start()?;
         let mut vm = Vm {
             id_width: 1,
             namespace: "test".into(),
             id: "vm".into(),
-            state: "stopped".into(),
-            graceful: false,
+            state: State::Stopped,
             cpu_weight: 100,
             generation: 1,
             machine: Machine::default(),
@@ -975,17 +987,24 @@ mod tests {
             Ok(BufReader::new(client))
         };
 
+        let owner = thread::current().id();
+        assert!(
+            admission
+                .run(&listener, &mut vm, |_| bail!("failed command"))
+                .is_err()
+        );
         // A short reconciliation leaves the next command for normal dispatch.
         let _client = request(SupervisorOp::Hash {})?;
-        blocking(&listener, &mut vm, |_| Ok(()))?;
+        admission.run(&listener, &mut vm, |_| Ok(()))?;
         listener.set_nonblocking(true)?;
         let (next, _) = listener.accept()?;
-        assert!(receive(&next, &vm)?.is_some());
+        assert!(receive(&next, &Console::from(&vm))?.is_some());
         listener.set_nonblocking(false)?;
 
         // Keep the worker occupied until both replies arrive. A disconnected
         // broker probe and a conflicting command must not hide a serial read.
-        blocking(&listener, &mut vm, |vm| {
+        admission.run(&listener, &mut vm, |vm| {
+            assert_eq!(thread::current().id(), owner);
             drop(UnixStream::connect_addr(&address)?);
             let busy: Value = recv(&mut request(SupervisorOp::Hash {})?)?;
             assert_eq!(busy["error"], "VM is busy");

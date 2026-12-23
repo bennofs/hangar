@@ -1,32 +1,8 @@
 use super::*;
 use coordination::DeviceOutcome;
 
-pub fn clear(v: &Vm) -> Result<()> {
-    let block = v.dir().join("block");
-    if block.try_exists()? {
-        fs::remove_file(block)?;
-    }
-    let dir = v.dir().join("pins");
-    if dir.try_exists()? {
-        fs::remove_dir_all(dir)?;
-    }
-    Ok(())
-}
-
 pub fn prepare(v: &mut Vm, start: &Start) -> Result<()> {
-    let _guard = volumes::lock()?;
-    clear(v)?;
-    let dir = v.dir().join("pins");
-    for mode in ["ro", "rw"] {
-        fs::create_dir_all(dir.join(mode))?;
-    }
-    v.live.devices = v
-        .desired_devices()
-        .map(|(slot, r)| {
-            let device = volumes::describe(v, r, &slot)?;
-            Ok((slot, device))
-        })
-        .collect::<Result<_>>()?;
+    coordination::report(v, Report::BootBegin(v.machine.volumes.clone()))?;
     if let Start::Restore(_, checkpoint) = start {
         for (id, a) in &mut v.live.devices {
             let saved = checkpoint
@@ -44,38 +20,20 @@ pub fn prepare(v: &mut Vm, start: &Start) -> Result<()> {
             "checkpoint device removed"
         );
     }
-    coordination::report(
-        v,
-        Report::BootBegin(v.live.devices.clone(), v.machine.volumes.clone()),
-    )?;
-    for (slot, a) in &v.live.devices {
-        volumes::pin(v, a, slot)?;
-    }
     Ok(())
 }
 
 // Hold shared file locks until the VMM and owned storage have both been captured.
 pub fn checkpoint(v: &mut Vm) -> Result<Vec<File>> {
     let _guard = volumes::lock()?;
-    let dir = v.dir();
     let mut pins = Vec::new();
     for (id, a) in &v.live.devices {
-        let path = if id == "disk" {
-            dir.join("block")
-        } else {
-            dir.join("pins").join(&a.path(id)[1..])
-        };
-        let file = File::open(path)?;
+        let file = File::open(a.pin(v, id))?;
         file.lock_shared()?;
-        let size = file.metadata()?.len();
-        if id == "disk" {
-            ensure!(a.size == size, "disk resize pending");
-        } else {
-            ensure!(
-                a.size == size,
-                "reattach {id} after resizing before a full checkpoint"
-            );
-        }
+        ensure!(
+            a.size == file.metadata()?.len(),
+            "match {id} to the backing size before a full checkpoint"
+        );
         pins.push(file);
     }
     Ok(pins)
@@ -123,7 +81,6 @@ pub fn attach_all(v: &mut Vm) -> Result<()> {
 }
 
 fn detach(v: &Vm, id: &str, a: &Attachment) -> Result<()> {
-    let pin = v.dir().join("pins").join(&a.path(id)[1..]);
     if v.machine.boot.backend == Backend::Firecracker {
         guest(
             v,
@@ -147,7 +104,6 @@ fn detach(v: &Vm, id: &str, a: &Attachment) -> Result<()> {
             "VMM exited during pmem ejection"
         );
     }
-    fs::remove_file(pin)?;
     Ok(())
 }
 
@@ -170,40 +126,21 @@ fn resize_disk(v: &Vm, size: u64) -> Result<()> {
     Ok(())
 }
 
-fn change(v: &mut Vm, slot: &str, reference: Option<&VolumeRef>) -> Result<()> {
-    let operation = random(12)?;
-    let mut device;
-    {
-        let _lock = volumes::lock()?;
-        device = match reference {
-            Some(r) => volumes::describe(v, r, slot)?,
-            None => v.live.devices[slot].clone(),
-        };
-        let tr = volumes::Transition {
-            slot: slot.into(),
-            operation: operation.clone(),
-            device: device.clone(),
-            detach: reference.is_none(),
-        };
-        coordination::report(v, Report::Begin(Box::new(tr)))?;
-        if slot != "disk"
-            && reference.is_some()
-            && let Err(e) = volumes::pin(v, &device, slot)
-        {
-            coordination::report(v, Report::Finish(operation, DeviceOutcome::Cancelled))?;
-            return Err(e);
-        }
-    }
-    if slot == "disk" {
-        resize_disk(v, device.size)?;
-    } else if reference.is_none() {
-        detach(v, slot, &device)?;
+fn change(v: &mut Vm, slot: &str) -> Result<()> {
+    coordination::report(v, Report::Begin(slot.into()))?;
+    let tr = v.live.transition.as_ref().context("missing reservation")?;
+    let pci = if slot == "disk" {
+        resize_disk(v, tr.device.size)?;
+        None
+    } else if tr.detach {
+        detach(v, slot, &tr.device)?;
+        None
     } else {
-        device.pci = attach(v, slot, &device)?;
-    }
+        attach(v, slot, &tr.device)?
+    };
     coordination::report(
         v,
-        Report::Finish(operation, DeviceOutcome::Applied(device.pci)),
+        Report::Finish(tr.operation.clone(), DeviceOutcome::Applied(pci)),
     )
 }
 
@@ -211,7 +148,7 @@ pub fn disk(v: &mut Vm) -> Result<()> {
     if v.live.devices["disk"].reference == v.machine.targets.disk {
         return Ok(());
     }
-    change(v, "disk", Some(&v.machine.targets.disk.clone()))
+    change(v, "disk")
 }
 
 pub fn pmems(v: &mut Vm) -> Result<()> {
@@ -219,13 +156,19 @@ pub fn pmems(v: &mut Vm) -> Result<()> {
         if let Some(slot) = id.strip_prefix("slot")
             && !v.machine.targets.pmem_links.contains_key(slot)
         {
-            change(v, &id, None)?;
+            change(v, &id)?;
         }
     }
-    for (slot, r) in v.machine.targets.pmem_links.clone() {
-        let id = format!("slot{slot}");
+    let slots = v
+        .machine
+        .targets
+        .pmem_links
+        .keys()
+        .map(|slot| format!("slot{slot}"))
+        .collect::<Vec<_>>();
+    for id in slots {
         if !v.live.devices.contains_key(&id) {
-            change(v, &id, Some(&r))?;
+            change(v, &id)?;
         }
     }
     Ok(())

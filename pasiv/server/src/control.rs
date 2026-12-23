@@ -51,9 +51,7 @@ pub fn apply(v: &Vm) -> Result<()> {
 pub fn reconcile(c: &mut Connection, v: &Vm) -> Result<()> {
     let t = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let current = load(&t, &v.namespace, &v.id)?;
-    if current.live.observed.running
-        && matches!(current.state.as_str(), "running" | "paused" | "stopping")
-    {
+    if current.state.controllable() {
         apply(&current)?;
     }
     Ok(())
@@ -68,7 +66,7 @@ fn restart_supervisor(id: &str) -> Result<()> {
 pub fn kill(c: &mut Connection, ns: &str, id: &str) -> Result<Value> {
     c.busy_timeout(Duration::from_millis(100))?;
     let v = load(c, ns, id)?;
-    if matches!(v.state.as_str(), "starting" | "restoring") {
+    if v.booting() {
         // A boot can be waiting on a template lock or helper before there
         // is a VMM. Serialize cancellation with publication either way.
         let t = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -98,10 +96,7 @@ pub fn kill(c: &mut Connection, ns: &str, id: &str) -> Result<Value> {
         coordination::wake(id);
         return Ok(current.resource());
     }
-    ensure!(
-        v.live.observed.running && matches!(v.state.as_str(), "running" | "paused" | "stopping"),
-        "not running"
-    );
+    ensure!(v.state.controllable(), "not running");
     let leaf = match workload(&v) {
         Ok(leaf) => Some(leaf),
         // A previous kill may have lost its recovery worker on broker
@@ -181,8 +176,7 @@ fn recover_killed(id: &str, cgroup: u64) -> Result<()> {
     let t = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     if let Some(current) = global_vm(&t, id)?
         && current.live.observed.cgroup == cgroup
-        && current.live.observed.running
-        && matches!(current.state.as_str(), "running" | "paused" | "stopping")
+        && current.state.controllable()
     {
         restart_supervisor(id)?;
     }

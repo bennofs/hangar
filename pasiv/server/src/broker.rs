@@ -93,7 +93,7 @@ fn clean_sockets(vms: &[Vm]) {
 
 fn reconnect(machine: &Vm) -> Result<()> {
     if machine.live.applied_generation != machine.generation
-        || machine.state != "stopped"
+        || machine.state != State::Stopped
         || storage::pending(machine)?
     {
         if let Err(e) = control::reconcile(&mut db()?, machine) {
@@ -167,10 +167,7 @@ fn dispatch(client: &UnixStream) -> Result<()> {
             ensure!(port == SESSION_PORT, "unsupported guest port");
             let v = load(&db()?, ns, &vm)?;
             ensure!(
-                v.state == "running"
-                    && v.cpu_weight != 0
-                    && v.live.observed.running
-                    && !v.mode().firmware(),
+                v.state == State::Running && v.cpu_weight != 0 && !v.mode().firmware(),
                 "workload unavailable"
             );
             runtime::verify(&v)?;
@@ -208,7 +205,7 @@ fn handle_request(client: &UnixStream, ns: &str, op: BrokerOp) -> Result<Value> 
             let src = load(&catalog, ns, &vm)?;
             ensure!(
                 src.dir() == dir
-                    && matches!(src.state.as_str(), "stopped" | "running" | "paused")
+                    && matches!(src.state, State::Stopped | State::Running | State::Paused)
                     && !storage::pending(&src)?,
                 "source VM busy"
             );
@@ -237,7 +234,9 @@ fn handle_request(client: &UnixStream, ns: &str, op: BrokerOp) -> Result<Value> 
             fault_point!("lock.replace.source");
             let source = load(&catalog, ns, &from)?;
             ensure!(
-                source.dir() == dir && source.state == "stopped" && !storage::pending(&source)?,
+                source.dir() == dir
+                    && source.state == State::Stopped
+                    && !storage::pending(&source)?,
                 "source VM busy"
             );
             let next = replace_contents(&mut catalog, &target, &source, &allowed_extensions)?;
@@ -368,7 +367,7 @@ fn stopped(c: &Connection, ns: &str, id: &str) -> Result<(File, Vm)> {
     let lock = File::open(&dir)?;
     lock.lock()?;
     let v = load(c, ns, id)?;
-    ensure!(v.dir() == dir && v.state == "stopped", "stop first");
+    ensure!(v.dir() == dir && v.state == State::Stopped, "stop first");
     ensure!(!storage::pending(&v)?, "storage recovery pending");
     Ok((lock, v))
 }

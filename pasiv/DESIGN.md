@@ -35,7 +35,7 @@ The broker and supervisors divide responsibility as follows.
 - The broker records device transitions before execution and confirms completion by operation ID. Transitional status reserves the resource until the outcome is known.
 - Volumes keep immutable IDs in the VM spec. Desired or observed attachments block grant revocation. PMEM replacement or remapping requires confirmed detachment.
 - Capture selects disk or full state. Discard drops RAM only or the entire checkpoint. Guest capture permission stays in the spec.
-- Supervisors sleep until an event or a pending retry. Workers handle blocking work. Conflicting mutations serialize while emergency control stays independent.
+- Supervisors sleep until an event or a pending retry. One thread mutates each VM. During blocking work an admission thread serves serial reads and rejects conflicting commands.
 - Report failures per subsystem and retain desired state. Roll back only to protect safety or data integrity.
 
 ## Conceptual model
@@ -357,8 +357,9 @@ builder receives only a blank disk and the checkpoint gate.
 `status.disk` is null without a disk attachment. `status.pmem_links` is
 keyed by slot. Each entry contains `reference`, the resolved volume `id`,
 `size_bytes`, `access` (`ro` or `rw`) and `state` (`attaching`, `attached` or
-`detaching`). The broker reserves the volume before pinning and checks the
-boot and operation IDs on completion. During disk resize both capacities
+`detaching`). The supervisor requests a slot. The broker resolves the current grant,
+reserves the mapping and pins the file before replying. It checks boot and
+operation IDs on completion. During disk resize both capacities
 remain reserved. Cancelling intent leaves reservations in force until
 the operation finishes. Recovery stops the VM before releasing ambiguous
 pins. A separate storage journal preserves old files and truncated data

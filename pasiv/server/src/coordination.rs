@@ -30,8 +30,7 @@ impl Version {
 // Only supervisor observations cross this boundary. Reservations and intent stay in the catalog.
 #[derive(PartialEq, Serialize, Deserialize)]
 pub struct Status {
-    state: String,
-    graceful: bool,
+    state: State,
     observed: Observed,
     applied: u64,
     errors: BTreeMap<String, String>,
@@ -40,8 +39,7 @@ pub struct Status {
 impl Vm {
     pub fn status(&self) -> Box<Status> {
         Box::new(Status {
-            state: self.state.clone(),
-            graceful: self.graceful,
+            state: self.state,
             observed: self.live.observed.clone(),
             applied: self.live.applied_generation,
             errors: self.live.errors.clone(),
@@ -62,9 +60,9 @@ pub enum Report {
     Restore(String),
     Captured(Saved),
     Discard(Option<String>, DiscardKind),
-    BootBegin(BTreeMap<String, Attachment>, BTreeMap<String, Volume>),
+    BootBegin(BTreeMap<String, Volume>),
     BootComplete(Box<Status>, BTreeMap<String, String>),
-    Begin(Box<volumes::Transition>),
+    Begin(String),
     Finish(String, DeviceOutcome),
     ReleaseLease,
 }
@@ -203,7 +201,7 @@ pub fn report(v: &mut Vm, kind: Report) -> Result<()> {
         v.live.errors = result.live.errors;
         v.live.applied_generation = result.live.applied_generation;
     }
-    if v.state == "stopped" && result.generation == v.generation {
+    if v.state == State::Stopped && result.generation == v.generation {
         v.live.applied_generation = result.live.applied_generation;
     }
     v.checkpoints = result.checkpoints;
@@ -237,7 +235,6 @@ impl Status {
             "invalid applied generation"
         );
         v.state = self.state;
-        v.graceful = self.graceful;
         v.live.observed = self.observed;
         if generation == v.generation {
             v.live.errors = self.errors;
@@ -248,14 +245,18 @@ impl Status {
 }
 
 fn publish(c: &mut Connection, version: Version, kind: Report) -> Result<Vm> {
+    let _guard = matches!(kind, Report::BootBegin(_) | Report::Begin(_))
+        .then(volumes::lock)
+        .transpose()?;
+    let mut pins = Vec::new();
     let t = c.transaction_with_behavior(Immediate)?;
     fault_point!("lock.catalog.save");
     let mut v = version.load(&t)?;
-    let previous = v.state.clone();
+    let previous = v.state;
     match kind {
         Report::Start | Report::Restore(_) => {
             ensure!(
-                matches!(v.state.as_str(), "stopped" | "restarting"),
+                matches!(v.state, State::Stopped | State::Restarting),
                 "boot already in progress"
             );
             check_generation(version.generation, v.generation)?;
@@ -263,24 +264,22 @@ fn publish(c: &mut Connection, version: Version, kind: Report) -> Result<Vm> {
             v.state = if let Report::Restore(id) = kind {
                 v.saved(Some(&id))?;
                 volumes::can_retire(&t, &v)?;
-                "restoring"
+                State::Restoring
             } else {
-                "starting"
-            }
-            .into();
+                State::Starting
+            };
             v.live.boot_id = random(12)?;
             v.live.errors.clear();
             v.live.applied_generation = 0;
             v.live.devices.clear();
-            if v.state == "starting" {
+            if v.state == State::Starting {
                 volumes::validate_imports(&t, &v, None)?;
             }
-            v.live.observed.running = false;
             v.live.observed.active = None;
         }
         Report::Captured(saved) => {
             ensure!(
-                matches!(v.state.as_str(), "running" | "paused"),
+                matches!(v.state, State::Running | State::Paused),
                 "not running"
             );
             ensure!(
@@ -304,20 +303,25 @@ fn publish(c: &mut Connection, version: Version, kind: Report) -> Result<Vm> {
                 discard == DiscardKind::Ram
             });
         }
-        Report::BootBegin(devices, volumes) => {
+        Report::BootBegin(volumes) => {
             // A boot reserves its entire device set once, fenced by the boot ID.
             ensure!(v.booting() && v.live.devices.is_empty(), "unexpected boot");
-            if v.state == "restoring" {
+            if v.state == State::Restoring {
                 v.live.restored_volumes = Some(volumes);
             } else {
                 ensure!(v.machine.volumes == volumes, "boot volumes changed");
             }
-            v.live.devices = devices;
-            volumes::verify_boot(&t, &v)?;
+            v.live.devices = v
+                .desired_devices()
+                .map(|(slot, r)| {
+                    let device = volumes::reserve(&t, &v, &slot, r, &mut pins)?;
+                    Ok((slot, device))
+                })
+                .collect::<Result<_>>()?;
         }
         Report::BootComplete(status, pci) => {
             ensure!(
-                v.booting() && !v.live.devices.is_empty() && status.state == "running",
+                v.booting() && !v.live.devices.is_empty() && status.state == State::Running,
                 "stale boot completion"
             );
             for (slot, address) in pci {
@@ -330,13 +334,13 @@ fn publish(c: &mut Connection, version: Version, kind: Report) -> Result<Vm> {
             status.apply(&mut v, version.generation)?;
             control::apply(&v)?;
         }
-        Report::Begin(tr) => {
+        Report::Begin(slot) => {
             ensure!(
-                v.state == "running" && v.live.transition.is_none(),
+                v.state == State::Running && v.live.transition.is_none(),
                 "device busy"
             );
-            volumes::verify_begin(&t, &v, &tr)?;
-            v.live.transition = Some(*tr);
+            check_generation(version.generation, v.generation)?;
+            v.live.transition = Some(volumes::begin(&t, &v, slot, &mut pins)?);
         }
         Report::Finish(op, result) => {
             let mut tr = v.live.transition.take().context("no device operation")?;
@@ -344,6 +348,7 @@ fn publish(c: &mut Connection, version: Version, kind: Report) -> Result<Vm> {
             match result {
                 DeviceOutcome::Cancelled => ensure!(!tr.detach, "cannot cancel detach"),
                 DeviceOutcome::Applied(_) if tr.detach => {
+                    fs::remove_file(tr.device.pin(&v, &tr.slot))?;
                     v.live.devices.remove(&tr.slot);
                 }
                 DeviceOutcome::Applied(pci) => {
@@ -358,24 +363,31 @@ fn publish(c: &mut Connection, version: Version, kind: Report) -> Result<Vm> {
             v.lease = None;
         }
         Report::Status(status) => {
-            let booting = v.booting();
+            // Only Start/Restore and BootComplete may cross a boot boundary.
+            use State::*;
+            ensure!(
+                previous == status.state
+                    || match status.state {
+                        Stopped => true,
+                        Stopping => previous != Stopped,
+                        Poweroff | Paused => previous == Running,
+                        Running => previous == Paused,
+                        Restarting => matches!(previous, Running | Paused),
+                        Starting | Restoring => false,
+                    },
+                "invalid lifecycle transition"
+            );
             status.apply(&mut v, version.generation)?;
-            if v.state == "stopped" && previous != v.state {
+            if v.state == State::Stopped && previous != v.state {
                 v.live.boot_id = random(12)?;
                 v.live.devices.clear();
                 v.live.transition = None;
                 v.live.restored_volumes = None;
-            } else {
-                ensure!(
-                    !v.booting() || previous == v.state,
-                    "missing boot reservation"
-                );
-                ensure!(!booting || v.state != "running", "missing boot completion");
             }
         }
     }
     let changed_state = previous != v.state;
-    if v.state == "running"
+    if v.state == State::Running
         && let Some(volumes) = v.live.restored_volumes.take()
         && volumes != v.machine.volumes
     {
@@ -387,7 +399,7 @@ fn publish(c: &mut Connection, version: Version, kind: Report) -> Result<Vm> {
         v.validate()?;
         catalog::write_spec(&t, &mut v)?;
     } else {
-        if v.state == "stopped" {
+        if v.state == State::Stopped {
             if changed_state && v.live.errors.is_empty() {
                 v.live.applied_generation = v.generation;
             }
@@ -400,10 +412,25 @@ fn publish(c: &mut Connection, version: Version, kind: Report) -> Result<Vm> {
         event(&t, &v.namespace, &v.resource())?;
     }
     t.commit()?;
-    if changed_state {
-        wake(&v.id);
+    // Reserve before exposing an inode. A lost reply leaves a durable transition
+    // for recovery. A failed hotplug pin has never reached the VMM.
+    if v.booting() && !pins.is_empty() {
+        volumes::prepare_pins(&v)?;
+    }
+    for (source, target) in pins {
+        if let Err(e) = fs::hard_link(source, target) {
+            if let Some(tr) = &v.live.transition {
+                publish(
+                    c,
+                    v.version(),
+                    Report::Finish(tr.operation.clone(), DeviceOutcome::Cancelled),
+                )?;
+            }
+            return Err(e.into());
+        }
     }
     if changed_state {
+        wake(&v.id);
         peers(&v);
     }
     Ok(v)
@@ -415,11 +442,13 @@ mod tests {
     fn publish(c: &mut Connection, v: Vm, kind: Report) -> Result<Vm> {
         super::publish(c, v.version(), kind)
     }
-    use volumes::{Grant, Transition};
+    use volumes::Grant;
     fn fixture(c: &Connection) -> Result<Vm> {
         let mut v = Vm::new("test", Machine::default())?;
         v.machine.volumes.get_mut("root").unwrap().size_bytes = Some(4096);
         volumes::identify(&mut v, None)?;
+        fs::create_dir_all(v.dir().join("pins/ro"))?;
+        volumes::provision(&v)?;
         c.execute(
             "INSERT OR IGNORE INTO namespaces(name) VALUES(?)",
             [&v.namespace],
@@ -452,8 +481,7 @@ mod tests {
         )
     }
     fn running(c: &mut Connection, v: &mut Vm) -> Result<()> {
-        v.state = "running".into();
-        v.live.observed.running = true;
+        v.state = State::Running;
         v.live.devices.insert(
             "disk".into(),
             Attachment {
@@ -553,31 +581,43 @@ mod tests {
     }
 
     #[test]
+    fn lifecycle_reports_cannot_bypass_boot_or_lose_poweroff_intent() -> Result<()> {
+        let mut c = Connection::open_in_memory()?;
+        schema(&c)?;
+        let mut v = fixture(&c)?;
+        let mut status = v.status();
+        status.state = State::Running;
+        assert!(publish(&mut c, v.clone(), Report::Status(status)).is_err());
+        running(&mut c, &mut v)?;
+        let mut stopping = v.status();
+        stopping.state = State::Poweroff;
+        publish(&mut c, v.clone(), Report::Status(stopping))?;
+        let current = load(&c, &v.namespace, &v.id)?;
+        assert_eq!(current.state, State::Poweroff);
+        assert_eq!(current.resource()["status"]["state"], "stopping");
+        assert!(current.resource()["status"]["running"].as_bool().unwrap());
+        assert!(publish(&mut c, v.clone(), Report::Status(v.status())).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn boot_reservation_is_once_per_boot_and_survives_status() -> Result<()> {
         let mut c = Connection::open_in_memory()?;
         schema(&c)?;
         let v = fixture(&c)?;
         let boot = publish(&mut c, v, Report::Start)?;
-        let disk = Attachment {
-            id: boot.machine.volumes["root"].id.clone(),
-            reference: boot.machine.targets.disk.clone(),
-            ro: false,
-            size: 4096,
-            pci: None,
-        };
-        let begin = || {
-            Report::BootBegin(
-                BTreeMap::from([("disk".into(), disk.clone())]),
-                boot.machine.volumes.clone(),
-            )
-        };
+        let begin = || Report::BootBegin(boot.machine.volumes.clone());
         let reserved = publish(&mut c, boot.clone(), begin())?;
+        assert!(runtime::same(
+            &boot.dir().join("block"),
+            &boot.dir().join("disk")
+        )?);
         assert_eq!(reserved.resource()["status"]["disk"]["state"], "attaching");
         assert!(publish(&mut c, boot.clone(), begin()).is_err());
         let current = publish(&mut c, boot.clone(), Report::Status(boot.status()))?;
         assert!(current.live.devices == reserved.live.devices);
         let mut stopped = boot.status();
-        stopped.state = "stopped".into();
+        stopped.state = State::Stopped;
         let stopped = publish(&mut c, boot.clone(), Report::Status(stopped))?;
         assert!(stopped.live.devices.is_empty());
         assert!(publish(&mut c, boot.clone(), begin()).is_err());
@@ -598,25 +638,17 @@ mod tests {
         };
         let v = publish(&mut c, v, Report::Captured(saved))?;
         let mut stopped = v.status();
-        stopped.state = "stopped".into();
-        stopped.observed.running = false;
+        stopped.state = State::Stopped;
         let v = publish(&mut c, v, Report::Status(stopped))?;
         let restore = publish(&mut c, v.clone(), Report::Restore(id))?;
         let mut volumes = v.machine.volumes.clone();
         let root = volumes.get_mut("root").unwrap();
         root.size_bytes = Some(8192);
-        let disk = Attachment {
-            id: root.id.clone(),
-            reference: v.machine.targets.disk.clone(),
-            ro: false,
-            size: 8192,
-            pci: None,
-        };
-        let reserved = publish(
-            &mut c,
-            restore,
-            Report::BootBegin(BTreeMap::from([("disk".into(), disk)]), volumes),
-        )?;
+        File::options()
+            .write(true)
+            .open(v.dir().join("disk"))?
+            .set_len(8192)?;
+        let reserved = publish(&mut c, restore, Report::BootBegin(volumes))?;
         assert!(reserved.machine.volumes == v.machine.volumes);
         assert!(reserved.live.restored_volumes.is_some());
         let rollback = publish(&mut c, reserved, Report::Status(v.status()))?;
@@ -635,31 +667,19 @@ mod tests {
         let mut spec = vm.machine.clone();
         spec.targets.disk.size_bytes = Some(2048);
         let desired = change(&mut c, &vm, spec)?;
-        let mut device = vm.live.devices["disk"].clone();
-        device.size = 2048;
-        device.reference = desired.machine.targets.disk.clone();
-        let pending = publish(
-            &mut c,
-            desired,
-            Report::Begin(Box::new(Transition {
-                operation: "resize".into(),
-                slot: "disk".into(),
-                detach: false,
-                device,
-            })),
-        )?;
+        let pending = publish(&mut c, desired, Report::Begin("disk".into()))?;
+        let op = pending.live.transition.as_ref().unwrap().operation.clone();
         let mut smaller = pending.clone();
         smaller.machine.volumes.get_mut("root").unwrap().size_bytes = Some(2048);
         assert!(volumes::validate_change(&c, &pending, &smaller).is_err());
         let resized = publish(
             &mut c,
             pending,
-            Report::Finish("resize".into(), DeviceOutcome::Applied(None)),
+            Report::Finish(op, DeviceOutcome::Applied(None)),
         )?;
         volumes::validate_change(&c, &resized, &smaller)?;
         let mut stopped = resized.status();
-        stopped.state = "stopped".into();
-        stopped.observed.running = false;
+        stopped.state = State::Stopped;
         let stopped = publish(&mut c, resized, Report::Status(stopped))?;
         assert!(publish(&mut c, stopped, Report::Start).is_err());
         Ok(())
@@ -698,19 +718,16 @@ mod tests {
             .pmem_links
             .insert("0".into(), v.machine.targets.disk.clone());
         assert!(change(&mut c, &desired, replacement).is_err());
-        let mut tr = Transition {
-            operation: "attach".into(),
-            slot: "slot0".into(),
-            detach: false,
-            device: Attachment {
-                id: owner.machine.volumes["root"].id.clone(),
-                reference,
-                size: 4096,
-                ro: true,
-                pci: None,
-            },
-        };
-        let pending = publish(&mut c, desired, Report::Begin(Box::new(tr.clone())))?;
+        let pin = desired.dir().join("pins/ro/slot0");
+        fs::write(&pin, b"busy")?;
+        assert!(publish(&mut c, desired.clone(), Report::Begin("slot0".into())).is_err());
+        assert!(load(&c, &v.namespace, &v.id)?.live.transition.is_none());
+        fs::remove_file(&pin)?;
+        assert!(publish(&mut c, v.clone(), Report::Begin("slot0".into())).is_err());
+        let pending = publish(&mut c, desired, Report::Begin("slot0".into()))?;
+        let tr = pending.live.transition.clone().unwrap();
+        assert!(tr.device.ro);
+        assert!(runtime::same(&pin, &owner.dir().join("disk"))?);
         assert_eq!(
             pending.resource()["status"]["pmem_links"]["0"]["state"],
             "attaching"
@@ -746,9 +763,9 @@ mod tests {
             attached.resource()["status"]["pmem_links"]["0"]["state"],
             "attached"
         );
-        tr.operation = "detach".into();
-        tr.detach = true;
-        let pending = publish(&mut c, attached, Report::Begin(Box::new(tr.clone())))?;
+        let pending = publish(&mut c, attached, Report::Begin("slot0".into()))?;
+        let tr = pending.live.transition.clone().unwrap();
+        assert!(tr.detach && pin.exists());
         assert_eq!(
             pending.resource()["status"]["pmem_links"]["0"]["state"],
             "detaching"
@@ -760,6 +777,7 @@ mod tests {
             pending,
             Report::Finish(tr.operation, DeviceOutcome::Applied(None)),
         )?;
+        assert!(!pin.exists());
         change(&mut c, &granted, owner.machine)?;
         Ok(())
     }

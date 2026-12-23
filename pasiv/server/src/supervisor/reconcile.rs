@@ -2,7 +2,10 @@ use super::*;
 
 impl Vm {
     pub(super) fn desired(&mut self, current: Vm) -> Result<()> {
-        if self.is_idle() && current.is_idle() && self.storage() != current.storage() {
+        if self.state == State::Stopped
+            && current.state == State::Stopped
+            && self.storage() != current.storage()
+        {
             *self = current;
             return capacity(self);
         }
@@ -125,8 +128,7 @@ impl Vm {
     ) -> Result<()> {
         let boot = self.booting();
         let before = self.status();
-        let running = self.live.observed.running
-            && (boot || (self.cpu_weight != 0 && self.state == "running"));
+        let running = boot || (self.cpu_weight != 0 && self.state == State::Running);
         if running {
             if self.runtime.deferred_recovery {
                 runtime::recover_settings(self)?;
@@ -146,7 +148,7 @@ impl Vm {
             }
         }
         if self.live.errors.is_empty()
-            && (running || self.is_idle())
+            && (running || self.state == State::Stopped)
             && (!busy || self.devices_match())
         {
             self.live.applied_generation = self.generation;

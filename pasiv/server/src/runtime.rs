@@ -154,7 +154,7 @@ fn vmm_request(v: &Vm, method: &str, path: &str, data: Value) -> Result<Value> {
         match socket(v, "api") {
             Ok(s) => break s,
             Err(e)
-                if matches!(v.state.as_str(), "starting" | "restoring")
+                if v.booting()
                     && e.downcast_ref::<std::io::Error>()
                         .is_some_and(|e| e.kind() == std::io::ErrorKind::ConnectionRefused)
                     && !v
@@ -472,7 +472,7 @@ pub fn recover(v: &mut Vm) -> Result<()> {
 }
 pub fn recover_settings(v: &mut Vm) -> Result<()> {
     v.runtime.deferred_recovery = false;
-    if v.state == "paused" {
+    if v.state == State::Paused {
         return ensure_paused(v, true);
     }
     ensure_running(v)
@@ -858,7 +858,6 @@ pub fn boot(v: &mut Vm, start: &Start) -> Result<()> {
     v.runtime.settings = None;
     v.runtime.network = Some((v.machine.targets.uplink, Default::default()));
     verify(v)?;
-    v.live.observed.running = true;
     Ok(())
 }
 fn configure(v: &Vm, kvm: Option<&str>) -> Result<()> {

@@ -54,6 +54,13 @@ pub struct Attachment {
 }
 
 impl Attachment {
+    pub fn pin(&self, v: &Vm, slot: &str) -> PathBuf {
+        if slot == "disk" {
+            v.dir().join("block")
+        } else {
+            v.dir().join("pins").join(&self.path(slot)[1..])
+        }
+    }
     pub fn path(&self, id: &str) -> String {
         format!("/{}/{id}", if self.ro { "ro" } else { "rw" })
     }
@@ -271,20 +278,12 @@ fn validate_consumers(
     Ok(())
 }
 
-enum Source<'a> {
-    Catalog(&'a Connection),
-    Backing,
-}
-
-fn lookup(source: Source<'_>, v: &Vm, r: &VolumeRef) -> Result<(Volume, bool, PathBuf)> {
+fn lookup(c: &Connection, v: &Vm, r: &VolumeRef) -> Result<(Volume, bool, PathBuf)> {
     let remote;
     let owner = if let Some(id) = &r.vm {
-        remote = match source {
-            Source::Catalog(c) => global_vm(c, id)?,
-            Source::Backing => global_vm(&db()?, id)?,
-        }
-        .context("unknown volume owner")?;
-        ensure!(remote.state != "restoring", "volume owner restoring");
+        remote = global_vm(c, id)?.context("unknown volume owner")?;
+        ensure!(remote.state != State::Restoring, "volume owner restoring");
+        ensure!(!storage::pending(&remote)?, "volume owner busy");
         &remote
     } else {
         v
@@ -301,12 +300,6 @@ fn lookup(source: Source<'_>, v: &Vm, r: &VolumeRef) -> Result<(Volume, bool, Pa
             .get(&v.id)
             .context("volume is not shared with this VM")?
             == Grant::Ro;
-    if matches!(source, Source::Backing) {
-        ensure!(
-            owner.id == v.id || !storage::pending(owner)?,
-            "volume owner busy"
-        );
-    }
     Ok((spec.clone(), ro, owner.dir().join(filename(&r.volume))))
 }
 
@@ -341,7 +334,7 @@ pub fn validate_imports(c: &Connection, v: &Vm, old: Option<&Vm>) -> Result<()> 
         }) {
             continue;
         }
-        let (volume, _, _) = lookup(Source::Catalog(c), v, r)?;
+        let (volume, _, _) = lookup(c, v, r)?;
         mapping(v, &slot, r, size(&volume)?)?;
     }
     Ok(())
@@ -349,7 +342,7 @@ pub fn validate_imports(c: &Connection, v: &Vm, old: Option<&Vm>) -> Result<()> 
 
 pub fn validate_change(c: &Connection, v: &Vm, next: &Vm) -> Result<()> {
     let disk = &next.machine.targets.disk;
-    if v.state != "stopped" && disk != &v.machine.targets.disk {
+    if v.state != State::Stopped && disk != &v.machine.targets.disk {
         ensure!(
             disk.volume == v.machine.targets.disk.volume && disk.vm == v.machine.targets.disk.vm,
             "stop before switching disks"
@@ -361,7 +354,7 @@ pub fn validate_change(c: &Connection, v: &Vm, next: &Vm) -> Result<()> {
         let key = format!("slot{slot}");
         let before = v.machine.targets.pmem_links.get(slot);
         ensure!(
-            v.state == "stopped" || before.is_none_or(|old| old == r),
+            v.state == State::Stopped || before.is_none_or(|old| old == r),
             "detach pmem before replacement"
         );
         if before.is_none() {
@@ -374,7 +367,7 @@ pub fn validate_change(c: &Connection, v: &Vm, next: &Vm) -> Result<()> {
     if v.machine.volumes == next.machine.volumes {
         return Ok(());
     }
-    ensure!(v.state != "restoring", "volume restore in progress");
+    ensure!(v.state != State::Restoring, "volume restore in progress");
     let peers = all_vms(c)?;
     for (name, old) in &v.machine.volumes {
         let new = next.machine.volumes.get(name);
@@ -416,53 +409,79 @@ impl Vm {
     }
 }
 
-fn verify_device(c: &Connection, v: &Vm, slot: &str, a: &Attachment) -> Result<()> {
-    ensure!(
-        v.desired_device(slot) == Some(&a.reference),
-        "superseded device intent"
-    );
-    let (volume, ro, _) = lookup(Source::Catalog(c), v, &a.reference)?;
-    ensure!(
-        volume.id == a.id
-            && ro == a.ro
-            && mapping(v, slot, &a.reference, size(&volume)?)? == a.size,
-        "device authorization changed"
-    );
+pub fn unpin_all(v: &Vm) -> Result<()> {
+    let _guard = volumes::lock()?;
+    clear_pins(v)
+}
+
+fn clear_pins(v: &Vm) -> Result<()> {
+    let block = v.dir().join("block");
+    if block.try_exists()? {
+        fs::remove_file(block)?;
+    }
+    let dir = v.dir().join("pins");
+    if dir.try_exists()? {
+        fs::remove_dir_all(dir)?;
+    }
     Ok(())
 }
-pub fn verify_begin(c: &Connection, v: &Vm, tr: &Transition) -> Result<()> {
-    ensure!(!tr.operation.is_empty(), "missing operation ID");
-    if tr.detach {
+
+pub fn prepare_pins(v: &Vm) -> Result<()> {
+    clear_pins(v)?;
+    let dir = v.dir().join("pins");
+    for mode in ["ro", "rw"] {
+        fs::create_dir_all(dir.join(mode))?;
+    }
+    Ok(())
+}
+
+pub fn reserve(
+    c: &Connection,
+    v: &Vm,
+    slot: &str,
+    r: &VolumeRef,
+    pins: &mut Vec<(PathBuf, PathBuf)>,
+) -> Result<Attachment> {
+    let (volume, ro, path) = lookup(c, v, r)?;
+    let len = path.metadata()?.len();
+    ensure!(len == size(&volume)?, "volume size changed");
+    let device = Attachment {
+        size: mapping(v, slot, r, len)?,
+        id: volume.id,
+        reference: r.clone(),
+        ro,
+        pci: None,
+    };
+    if let Some(current) = v.live.devices.get(slot) {
         ensure!(
-            tr.slot != "disk"
-                && v.live.devices.get(&tr.slot) == Some(&tr.device)
-                && v.desired_device(&tr.slot).is_none(),
-            "superseded detach"
+            slot == "disk" && current.id == device.id && current.ro == ro,
+            "device still attached"
         );
     } else {
-        let current = v.live.devices.get(&tr.slot);
-        if tr.slot == "disk" {
-            ensure!(
-                current.is_some_and(|a| a.id == tr.device.id && a.ro == tr.device.ro),
-                "disk identity changed"
-            );
-        } else {
-            ensure!(current.is_none(), "pmem still attached");
-        }
-        verify_device(c, v, &tr.slot, &tr.device)?;
+        pins.push((path, device.pin(v, slot)));
     }
-    Ok(())
+    Ok(device)
 }
-pub fn verify_boot(c: &Connection, v: &Vm) -> Result<()> {
-    ensure!(
-        v.live.devices.len() == 1 + v.machine.targets.pmem_links.len(),
-        "incomplete boot devices"
-    );
-    for (slot, a) in &v.live.devices {
-        verify_device(c, v, slot, a)?;
-    }
-    Ok(())
+
+pub fn begin(
+    c: &Connection,
+    v: &Vm,
+    slot: String,
+    pins: &mut Vec<(PathBuf, PathBuf)>,
+) -> Result<Transition> {
+    let desired = v.desired_device(&slot);
+    let device = match desired {
+        Some(r) => reserve(c, v, &slot, r, pins)?,
+        None => v.live.devices.get(&slot).context("missing device")?.clone(),
+    };
+    Ok(Transition {
+        operation: random(12)?,
+        slot,
+        detach: desired.is_none(),
+        device,
+    })
 }
+
 pub fn unused(v: &Vm) -> Result<()> {
     for name in v.machine.volumes.keys() {
         ensure!(
@@ -473,44 +492,15 @@ pub fn unused(v: &Vm) -> Result<()> {
     Ok(())
 }
 
-fn resolve(v: &Vm, r: &VolumeRef) -> Result<(PathBuf, bool, String)> {
-    let (volume, ro, path) = lookup(Source::Backing, v, r)?;
-    Ok((path, ro, volume.id))
-}
-
-pub fn describe(v: &Vm, r: &VolumeRef, slot: &str) -> Result<Attachment> {
-    let (path, ro, id) = resolve(v, r)?;
-    let size = mapping(v, slot, r, path.metadata()?.len())?;
-    Ok(Attachment {
-        id,
-        reference: r.clone(),
-        ro,
-        size,
-        pci: None,
-    })
-}
-
-pub fn pin(v: &Vm, a: &Attachment, slot: &str) -> Result<()> {
-    let (path, ro, id) = resolve(v, &a.reference)?;
-    ensure!(
-        a.id == id && a.ro == ro && a.size == path.metadata()?.len(),
-        "volume changed before pin"
-    );
-    let target = if slot == "disk" {
-        v.dir().join("block")
-    } else {
-        v.dir().join("pins").join(&a.path(slot)[1..])
-    };
-    fs::hard_link(path, target)?;
-    Ok(())
-}
-
 pub fn capacity(v: &Vm) -> Result<u64> {
     let _guard = lock()?;
     if let Some(disk) = v.live.devices.get("disk") {
         return Ok(disk.size);
     }
-    Ok(resolve(v, &v.machine.targets.disk)?.0.metadata()?.len())
+    Ok(lookup(&db()?, v, &v.machine.targets.disk)?
+        .2
+        .metadata()?
+        .len())
 }
 
 pub fn clone_range(

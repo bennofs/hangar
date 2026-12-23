@@ -102,7 +102,7 @@ pub fn sources(dir: &File, checkpoints: &[Saved]) -> Result<BTreeMap<String, Fil
 // disk also needs a stable view if its owner starts after we drop the lock.
 pub fn pin(dir: &File, vm: &Vm) -> Result<BTreeMap<String, File>> {
     let mut files = sources(dir, &vm.checkpoints)?;
-    if vm.state != "stopped" {
+    if vm.state != State::Stopped {
         return Ok(files);
     }
     for (path, file) in &mut files {
@@ -123,7 +123,7 @@ pub fn pin(dir: &File, vm: &Vm) -> Result<BTreeMap<String, File>> {
 
 impl Snapshot {
     pub fn capture(vm: &Vm) -> Result<Self> {
-        ensure!(!vm.live.observed.running, "stop first");
+        ensure!(!vm.state.running(), "stop first");
         if !vm.machine.exportable {
             return Ok(Self {
                 vm: vm.resource(),
@@ -213,7 +213,7 @@ fn file_hash(file: &File, buf: &mut [u8]) -> Result<blake3::Hash> {
 }
 
 pub fn vm_hash(vm: &Vm) -> Result<String> {
-    ensure!(vm.state == "stopped", "stop first");
+    ensure!(vm.state == State::Stopped, "stop first");
     let mut hash = blake3::Hasher::new_derive_key("pasiv VM contents v1");
     let mut buf = vec![0; CHUNK];
     let dir = directory(&File::open(root())?, vm.storage())?;
@@ -276,9 +276,9 @@ mod tests {
         let mut v = Vm::new("test", serde_json::from_value(json!({"exportable":false}))?)?;
         let vm = &mut v;
         vm.checkpoints.push(saved("a"));
-        vm.live.observed.running = true;
+        vm.state = State::Running;
         assert!(matches!(Snapshot::capture(vm), Err(e) if e.to_string() == "stop first"));
-        vm.live.observed.running = false;
+        vm.state = State::Stopped;
 
         let mut bytes = vec![];
         Snapshot::capture(vm)?.stream(&mut bytes)?;
@@ -336,7 +336,7 @@ mod tests {
     fn pinned_checkpoints_survive_concurrent_unlink() -> Result<()> {
         let base = env::temp_dir().join(random(12)?);
         let mut vm = Vm::new("test", Machine::default())?;
-        vm.state = "running".into();
+        vm.state = State::Running;
         vm.checkpoints = vec![saved("one"), saved("two")];
         for c in &vm.checkpoints {
             let path = base.join(c.name());
