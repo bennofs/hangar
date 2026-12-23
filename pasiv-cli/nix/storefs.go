@@ -45,8 +45,15 @@ func (c Config) storeRoot() int {
 	}
 	var original unix.Stat_t
 	check(unix.Stat(target, &original))
-	boot := localEROFS(bootstrapImage)
-	defer boot.Close()
+	var boot *os.File
+	if _, err := os.Stat("/run/pasiv-boot"); os.IsNotExist(err) {
+		boot = localEROFS(bootstrapImage)
+		defer boot.Close()
+	} else {
+		check(err)
+		boot = must(os.Open(target))
+		defer boot.Close()
+	}
 	mount := c.mountStore()
 	defer unix.Close(mount)
 	root := must(unix.Openat(mount, ".", unix.O_DIRECTORY|unix.O_CLOEXEC, 0))

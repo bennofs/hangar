@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"os/signal"
 	"slices"
 	"strconv"
+	"syscall"
 )
 
 func (c Config) authorizedKeys() []string {
@@ -38,6 +40,25 @@ func (c Config) Coordinator(args []string) {
 	}
 	s := openStore(c)
 	defer s.f.Close()
+	if len(args) == 2 && args[0] == "build-release" {
+		fmt.Println(s.buildRelease(args[1]))
+		return
+	}
+	if len(args) == 2 && args[0] == "activate" {
+		s.activate(args[1])
+		return
+	}
+	if len(args) == 3 && args[0] == "preboot" {
+		defer shared(c.State + "/gc.lock")()
+		s.refresh()
+		vm := args[1]
+		require(vmID.MatchString(vm), "invalid VM")
+		s.bindBoot(vm, args[2])
+		grant := s.clientVM("grant", vm)
+		require(grant.State == "active" || grant.State == "stopped", "unknown boot VM")
+		fmt.Println(s.offerBoot(vm, "", "").descriptor())
+		return
+	}
 	if len(args) > 0 && args[0] == "store-size" {
 		require(len(args) <= 2, "usage: pasiv-nix-coordinator store-size [BYTES]")
 		if len(args) == 2 {
@@ -70,9 +91,14 @@ func (c Config) Coordinator(args []string) {
 		return
 	}
 	require(len(args) == 1 && args[0] == "serve", "usage: pasiv-nix-coordinator serve|gc [keep-path ...]|store-size [BYTES]|list|add VM_ID PUBLIC_KEY|delete VM_ID")
+	stop := make(chan os.Signal, 1)
+	signal.Notify(stop, syscall.SIGTERM)
+	defer signal.Stop(stop)
+	var enrollment net.Listener
 	if c.dynamic() {
 		s.restorePeers()
 		l := must(net.Listen("tcp", c.EnrollmentAddress))
+		enrollment = l
 		defer l.Close()
 		go c.enrollments(l)
 	}
@@ -85,7 +111,17 @@ func (c Config) Coordinator(args []string) {
 	}
 	listener := c.listen()
 	defer listener.Close()
+	go func() {
+		<-stop
+		if enrollment != nil {
+			enrollment.Close()
+		}
+		listener.Close()
+	}()
 	c.acceptClients(listener, keys)
+	// Systemd sends SIGTERM only to the coordinator. All in-flight RPCs,
+	// including workers, retain shared GC leases until publication finishes.
+	lock(c.State + "/gc.lock")()
 }
 
 func (c Config) acceptClients(l net.Listener, keys []string) {

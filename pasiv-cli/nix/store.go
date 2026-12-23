@@ -61,16 +61,17 @@ type View struct {
 	Layers     []Layer
 }
 type Catalog struct {
-	Peers      []member
-	Dynamic    bool
-	Round      int
-	Retired    []Extent
-	Evicted    map[string]Tombstone
-	Members    []string
-	Objects    map[string]*Object
-	Generation int
-	Merged     Layer
-	Deltas     []Layer
+	Current, Previous Release
+	Peers             []member
+	Dynamic           bool
+	Round             int
+	Retired           []Extent
+	Evicted           map[string]Tombstone
+	Members           []string
+	Objects           map[string]*Object
+	Generation        int
+	Merged            Layer
+	Deltas            []Layer
 }
 type Store struct {
 	releaseCache func()

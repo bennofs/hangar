@@ -13,25 +13,15 @@ fn managed(spec: &Value, key: &str) -> bool {
     owner.is_string() && spec["links"][key] == json!({"vm":owner,"interface":1})
 }
 
-fn edit<T>(
-    api: &Api,
-    store: &Value,
-    mut initial: Option<&Catalog>,
-    mut change: impl FnMut(&Catalog, &mut Value) -> Result<T>,
-) -> Result<T> {
+fn edit<T>(api: &Api, store: &Value, mut change: impl FnMut(&mut Value) -> Result<T>) -> Result<T> {
+    let infra = store::internal(api)?;
     for _ in 0..32 {
-        let reloaded;
-        let catalog = match initial.take() {
-            Some(catalog) => catalog,
-            None => {
-                reloaded = Catalog::load(api)?;
-                &reloaded
-            }
-        };
-        let current = catalog.find(store["vm"].as_str().context("Missing coordinator ID")?)?;
+        let stores = Catalog::load(&infra)?;
+        let current = stores.find(store["vm"].as_str().context("Missing coordinator ID")?)?;
         let mut spec = current["spec"].clone();
         ensure!(
             current["vm"] == store["vm"]
+                && current["incarnation"] == store["incarnation"]
                 && current["generation"].is_u64()
                 && (spec["extensions"][MANAGED].is_null()
                     || spec["extensions"][MANAGED].is_object())
@@ -39,11 +29,11 @@ fn edit<T>(
                 && spec["interfaces"].as_u64().unwrap_or(0) >= 2,
             "Nix coordinator configuration changed"
         );
-        let result = change(catalog, &mut spec)?;
+        let result = change(&mut spec)?;
         if spec == current["spec"] {
             return Ok(result);
         }
-        match api.mutate(
+        match infra.mutate(
             "update",
             current,
             json!({"spec":spec,"allowed_extensions":["pasiv"]}),
@@ -57,26 +47,32 @@ fn edit<T>(
 }
 
 pub(super) fn configure(api: &Api, store: &Value, op: &str, vid: u16) -> Result<()> {
-    Builder { api, vm: store }
-        .exec(&[BOOT, op, &vid.to_string()], io::empty())
-        .with_context(|| format!("Failed to run {op} for VLAN {vid}"))?;
+    Builder {
+        api: &store::internal(api)?,
+        vm: store,
+    }
+    .exec(&[INSTALLED_BOOT, op, &vid.to_string()], io::empty())
+    .with_context(|| format!("Failed to run {op} for VLAN {vid}"))?;
     Ok(())
 }
 
 pub(super) fn bind_client(api: &Api, store: &Value, vid: u16, id: &str) -> Result<()> {
-    Builder { api, vm: store }
-        .exec(
-            &[BOOT, "coordinator-link", &vid.to_string(), id],
-            io::empty(),
-        )
-        .context("Could not prepare the coordinator for enrollment")?;
+    Builder {
+        api: &store::internal(api)?,
+        vm: store,
+    }
+    .exec(
+        &[INSTALLED_BOOT, "coordinator-link", &vid.to_string(), id],
+        io::empty(),
+    )
+    .context("Could not prepare the coordinator for enrollment")?;
     Ok(())
 }
 
 // The client VM stays alive until after cleanup. Other allocators cannot
 // reclaim its reservations between coordinator-unlink and the spec update.
 pub(super) fn release(api: &Api, store: &Value, client: &Value, keep: Option<u16>) -> Result<()> {
-    edit(api, store, None, |_, spec| {
+    edit(api, store, |spec| {
         for vid in VIDS {
             let key = format!("1.{vid}");
             if Some(vid) != keep && managed(spec, &key) && spec["links"][&key] == peer(client) {
@@ -92,24 +88,19 @@ pub(super) fn release(api: &Api, store: &Value, client: &Value, keep: Option<u16
     })
 }
 
-// A fresh copy cannot be in the first catalog. Its generation-checked
-// update below proves it is still present. A conflict reloads both peers.
-pub(super) fn connect(
-    api: &Api,
-    store: &Value,
-    client: &mut Value,
-    initial: Option<&Catalog>,
-) -> Result<u16> {
-    let mut just_copied = initial.is_some();
-    let (vid, stale) = edit(api, store, initial, |catalog, spec| {
+pub(super) fn connect(api: &Api, store: &Value, client: &mut Value) -> Result<u16> {
+    let (vid, stale) = edit(api, store, |spec| {
+        let catalog = Catalog::load(api)?;
         ensure!(
             spec["links"]["1"].is_null(),
             "Coordinator interface 1 is occupied"
         );
         let id = client["vm"].as_str().context("Missing client ID")?;
-        if !std::mem::take(&mut just_copied) {
-            ensure!(catalog.find(id)?["vm"] == id, "Nix client disappeared");
-        }
+        let live = catalog.find(id)?;
+        ensure!(
+            live["vm"] == id && live["incarnation"] == client["incarnation"],
+            "Nix client disappeared"
+        );
         let mut stale = Vec::new();
         let mut free = None;
         for vid in VIDS {

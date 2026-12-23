@@ -14,8 +14,8 @@ fail() { echo "pasiv-nix-boot: $*" >&2; exit 1; }
 peer=10.78.0.1
 
 validate_vm() {
-    case "$1" in *[!0-9a-f]*) fail "invalid VM ID" ;; esac
-    [ "${#1}" = 24 ] || fail "invalid VM ID"
+    case "$1" in ''|*[!0-9a-f]*) fail "invalid VM ID" ;; esac
+    [ "${#1}" -le 24 ] || fail "invalid VM ID"
 }
 
 validate_vid() {
@@ -45,7 +45,8 @@ client_link() {
 
 coordinator_ready() {
     # 0x2581 = 9601, TCP_LISTEN = 0x0A. Don't open a bogus enrollment.
-    /bin/awk '$2 == "01004E0A:2581" && $4 == "0A" { found=1 } END { exit !found }' /proc/net/tcp
+    "$bb" awk '$2 == "01004E0A:2581" && $4 == "0A" { found=1 } END { exit !found }' /proc/net/tcp || return 1
+    [ ! -f /etc/pasiv-store ] || "$bb" awk '$2 == "01004D0A:2580" && $4 == "0A" { found=1 } END { exit !found }' /proc/net/tcp
 }
 
 coordinator_link() {
@@ -73,6 +74,15 @@ coordinator_network() {
 }
 
 bootstrap() {
+    if [ -n "${PASIV_RUNTIME:-}" ]; then
+        export PATH="$($bb cat "$PASIV_RUNTIME/path"):/bin"
+        export SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
+        return
+    fi
+    if [ -f /etc/pasiv-store ]; then
+        export PATH=/run/current-system/sw/bin:/bin
+        return
+    fi
     [ -s "$image" ] || fail "missing pasiv-nix bootstrap image"
     if ! $bb mountpoint -q /nix/store; then
         $bb mkdir -p /nix/store
@@ -87,12 +97,13 @@ bootstrap() {
 
 disk() {
     [ ! -f /run/pasiv-nix-disk ] || fail "disk already mounted"
-    # The CLI builds the closure once on a template disk. Keep the same
-    # /etc paths in the tools initrd and on subsequent boots from this disk.
-    for file in "$image" /etc/pasiv-nix-path /etc/pasiv-nix-registration; do
-        [ -s "/mnt$file" ] || fail "missing $file on the Nix disk"
-        ln -s "/mnt$file" "$file"
-    done
+    # An explicitly supplied external coordinator uses a local closure.
+    if [ -z "${PASIV_RUNTIME:-}" ]; then
+        for file in "$image" /etc/pasiv-nix-path /etc/pasiv-nix-registration; do
+            [ -s "/mnt$file" ] || fail "missing $file on the Nix disk"
+            ln -s "/mnt$file" "$file"
+        done
+    fi
     if [ "$1" = new ]; then
         [ -f /mnt/etc/pasiv-nix-template ] || fail "expected a fresh Nix template"
         rm /mnt/etc/pasiv-nix-template
@@ -271,32 +282,6 @@ run_nix() (
     cat "$tmp/out"
 )
 
-# A private copy of the builder disk can be initialized before it has an
-# identity, network peer or store. The volume snapshot shares these blocks.
-seed_client() {
-    install_disk
-    rm /mnt/etc/pasiv-nix-client
-    cat > /mnt/.pasiv-init
-    chmod 755 /mnt/.pasiv-init
-    mkdir -p "$state/upper" "$state/work"
-    mount -t overlay overlay -o "lowerdir=/nix/store,upperdir=$state/upper,workdir=$state/work" /nix/store
-    local_store --load-db < /etc/pasiv-nix-registration
-    truncate -s 256G "$state/store.img"
-    mkfs.ext4 -q -F -b 4096 -E nodiscard,assume_storage_prezeroed=1,lazy_journal_init=1 "$state/store.img"
-    # The first boot starts without a workload. After provisioning, the
-    # standard entrypoint is persisted for all subsequent cold boots.
-    cat > /mnt/bin/pasiv-nix-entry <<'ENTRY'
-#!/run/busybox sh
-if [ ! -f /etc/pasiv-nix-env ]; then exec "$@"; fi
-exec /bin/bash -c 'declare -ar pasiv_args=("$@"); source /etc/pasiv-nix-env && exec "${pasiv_args[@]}"' pasiv-nix "$@"
-ENTRY
-    chmod 755 /mnt/bin/pasiv-nix-entry
-    cat > /mnt/.pasiv.json <<JSON
-{"args":["/bin/bash"],"env":["HOME=/root","USER=root","SHELL=/bin/bash","PATH=$PATH:/usr/bin","NIX_REMOTE=daemon"],"dir":"/","entrypoint":["/bin/pasiv-nix-entry"]}
-JSON
-    touch /mnt/etc/pasiv-nix-seed
-}
-
 prepare() {
     kind=$1
     shift
@@ -390,7 +375,16 @@ JSON
 
 root=/mnt
 if [ "$0" = /bin/pasiv-nix-boot ]; then root=; fi
+if [ -n "${PASIV_RUNTIME:-}" ]; then root=$PASIV_ROOT; fi
 case "${1:-}" in
+    coordinator-network)
+        export PATH=/run/current-system/sw/bin:/bin
+        coordinator_network
+        ip link show wg0 >/dev/null 2>&1 || ip link add wg0 type wireguard
+        wg set wg0 private-key "$state/wg.key"
+        ip address replace 10.77.0.1/24 dev wg0
+        ip link set wg0 up
+        exit ;;
     restore) [ ! -f /run/pasiv-nix-active ] || exit 0 ;;
     enroll|enroll-link)
         if [ -n "$root" ]; then
@@ -401,9 +395,8 @@ case "${1:-}" in
             "$bb" touch /run/pasiv-nix-disk /etc/pasiv-nix-client
         fi
         ;;
-    seed-client|coordinator-init|builder) disk new ;;
+    coordinator-init|builder) disk new ;;
     resume) disk resume "$2" ;;
-    coordinator-serve) [ -f /run/pasiv-nix-disk ] || disk existing ;;
     coordinator-ready) coordinator_ready; exit ;;
     coordinator-link)
         if [ "$#" = 3 ]; then
@@ -412,7 +405,7 @@ case "${1:-}" in
             until coordinator_ready; do
                 i=$((i + 1))
                 [ "$i" -lt 120 ] || fail "coordinator not ready"
-                sleep 0.25
+                "$bb" sleep 0.25
             done
         else
             [ "$#" = 2 ] || fail "expected peer VLAN and optional VM ID"
@@ -433,7 +426,6 @@ case "${1:-}" in
 esac
 bootstrap
 case "$1" in
-    seed-client) seed_client ;;
     enroll|enroll-link)
         [ "$#" = 3 ] && [ -n "$3" ] || fail "expected endpoint and VM ID"
         if [ "$1" = enroll-link ]; then
@@ -446,7 +438,13 @@ case "$1" in
             set -- enroll "$peer:9601" "$3"
         fi
         echo "$3" > "$state/vm-id"
-        if [ -z "$root" ]; then export PASIV_NIX_FRESH=1; fi
+        if [ -z "$root" ]; then
+            export PASIV_NIX_FRESH=1
+            if [ -n "${PASIV_RUNTIME:-}" ]; then
+                ln -sfn "$(command -v bash)" /bin/bash
+                write_defaults
+            fi
+        fi
         id=$(pasiv-nix-client enroll "$2" "$3")
         if [ -n "$root" ]; then cp /etc/pasiv-nix.json /mnt/etc/; fi
         printf '%s\n' "$id"
@@ -479,7 +477,13 @@ case "$1" in
         shift
         prepare "$@"
         ;;
-    restore) start_client connect ;;
+    restore)
+        if [ -n "${PASIV_RUNTIME:-}" ] && [ ! -f /etc/pasiv-nix-nixos ]; then
+            ln -sfn "$(command -v bash)" /bin/bash
+            write_defaults
+        fi
+        start_client connect
+        ;;
     coordinator-init)
         case "$2" in http://*|https://*) ;; *) fail "expected Weirwall URL" ;; esac
         case "$2" in *[!a-zA-Z0-9._:/%~\[\]-]*) fail "unsupported Weirwall URL" ;; esac
@@ -511,28 +515,6 @@ JSON
                 ip link del "eth1.$2"
             fi
         fi
-        ;;
-    coordinator-serve)
-        coordinator_network
-        export PASIV_NIX_CONFIG="$state/coordinator.json"
-        # Exec sessions start with the initrd's default PATH. Resolve the
-        # absolute binary before installing the administrative command.
-        coordinator=$(command -v pasiv-nix-coordinator)
-        case "$coordinator" in /nix/store/*) ;; *) fail "missing coordinator binary" ;; esac
-        cat > /bin/pasiv-nix-coordinator <<WRAPPER
-#!/run/busybox sh
-export PATH="$PATH" PASIV_NIX_CONFIG="$PASIV_NIX_CONFIG" SSL_CERT_FILE="$SSL_CERT_FILE"
-exec "$coordinator" "\$@"
-WRAPPER
-        chmod 755 /bin/pasiv-nix-coordinator
-        ip link add wg0 type wireguard
-        wg set wg0 private-key "$state/wg.key"
-        ip address add 10.77.0.1/24 dev wg0
-        ip link set wg0 up
-        # Local Nix commands on the coordinator require a writable store.
-        mkdir -p "$state/upper" "$state/work"
-        mount -t overlay overlay -o "lowerdir=/nix/store,upperdir=$state/upper,workdir=$state/work" /nix/store
-        exec "$coordinator" serve
         ;;
     builder)
         echo '{"Role":"builder","State":"/var/lib/pasiv-nix","VolumeBytes":1099511627776,"ResultBytes":17179869184}' > /etc/pasiv-nix.json

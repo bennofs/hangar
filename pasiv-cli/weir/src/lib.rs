@@ -26,7 +26,7 @@ fn authorize(configuration: &Value, sub: Option<&str>, input: Bytes) -> Option<B
     if input.len() > 4 << 20 {
         return None;
     }
-    let mut req = from_slice::<Request>(&input).ok()?;
+    let req = from_slice::<Request>(&input).ok()?;
     if req.version != 1 {
         return None;
     }
@@ -37,13 +37,27 @@ fn authorize(configuration: &Value, sub: Option<&str>, input: Bytes) -> Option<B
                 .and_then(|s| s.strip_prefix("::"))
                 .is_some_and(|suffix| !suffix.trim().is_empty())
     };
-    if let Operation::Broker(BrokerOp::ListNamespaces { prefix: filter }) = &mut req.op {
+    if let Operation::Broker(BrokerOp::ListNamespaces { .. }) = &req.op {
         if !req.namespace.is_empty() && !owned(&req.namespace) {
             return None;
         }
         // Listing spans namespaces. Only the trusted prefix may reach Pasiv.
-        *filter = Some(prefix.to_owned());
-        return to_vec(&req).ok();
+        // Flattened structs produce indefinite maps. The broker reads a
+        // definite-length request before handing off any trailing stream.
+        #[derive(serde::Serialize)]
+        struct List<'a> {
+            version: u8,
+            namespace: &'a str,
+            op: &'a str,
+            prefix: &'a str,
+        }
+        return to_vec(&List {
+            version: req.version,
+            namespace: &req.namespace,
+            op: "list_namespaces",
+            prefix,
+        })
+        .ok();
     }
     if let Operation::Broker(BrokerOp::Copy {
         to_namespace: Some(ns),
@@ -100,6 +114,21 @@ mod tests {
     }
 
     #[test]
+    fn bindings_are_scoped_to_the_owner() {
+        for op in ["bind", "unbind", "list_bindings"] {
+            let mut request =
+                json!({"op":op,"version":1,"namespace":"alice::test","client":"pasiv-nix"});
+            if op != "list_bindings" {
+                request["vm"] = json!("01");
+                request["incarnation"] = json!("token");
+            }
+            let bytes = to_vec(&request).unwrap();
+            assert!(allowed("alice", &bytes));
+            assert!(!allowed("bob", &bytes));
+        }
+    }
+
+    #[test]
     fn list_uses_only_the_configured_prefix() {
         for (configuration, sub, expected) in [
             (Value::Null, Some("alice"), "alice"),
@@ -117,6 +146,7 @@ mod tests {
                 json!({"version":1,"op":"list_namespaces","prefix":"other"}),
             ] {
                 let sent = authorize(&configuration, sub, to_vec(&request).unwrap()).unwrap();
+                assert_eq!(sent[0], 0xa4);
                 assert_eq!(
                     from_slice::<Value>(&sent).unwrap(),
                     config(

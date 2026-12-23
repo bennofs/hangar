@@ -48,6 +48,7 @@ func (c Config) daemon() {
 		time.Sleep(time.Second)
 		periodically(c.refresh)
 	}()
+	go c.refreshBoot()
 	go periodically(c.acknowledge)
 	go c.periodicReports()
 	// Let short-lived shells finish without racing a speculative upload

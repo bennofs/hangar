@@ -19,6 +19,10 @@ func Run(role string, start func(Config, []string)) {
 	}
 	c := config()
 	require(c.Role == role, "wrong role in configuration")
+	if role == "coordinator" && len(os.Args) > 1 && (os.Args[1] == "activate" || os.Args[1] == "build-release") {
+		start(c, os.Args[1:])
+		return
+	}
 	check(os.Setenv("NIX_STATE_DIR", c.State+"/nix-state"))
 	check(os.Setenv("NIX_CONFIG", "experimental-features = nix-command\nsubstituters =\nauto-optimise-store = false\nallow-import-from-derivation = false\n"))
 	start(c, os.Args[1:])

@@ -26,23 +26,22 @@ proc stageTwo() =
       createSymlink("/run" / name, roots / name)
 
 proc reporter() =
-  echo "1. Migrate a selected system from an older private tree"
+  echo "1. Root the selected system in the shared profiles"
   putEnv("NIX_STATE_DIR", state)
   putEnv("NIX_STORE_DIR", "/run/store")
   putEnv("NIX_REMOTE", "local")
   putEnv("NIX_CONFIG", "build-users-group =")
-  for dir in [state / "gcroots", state / "profiles", profiles]: createDir(dir)
+  for dir in [state / "gcroots", state / "profiles", profiles, roots]: createDir(dir)
   let selected = add("selected")
-  createSymlink(selected, state / "gcroots/system")
-  createSymlink(state / "gcroots/system", profiles / "system")
-  # Source just the two boot functions. The rest expects a running guest.
-  run("""sed -n -e '/^upgrade_nix_roots() {/,/^}/p' -e '/^share_nix_roots() {/,/^}/p' ../nix-boot.sh > /run/roots.sh
+  createSymlink(selected, roots / "system")
+  createSymlink(roots / "system", profiles / "system")
+  # Source just the root sharing function. The rest expects a running guest.
+  run("""sed -n -e '/^share_nix_roots() {/,/^}/p' ../nix-boot.sh > /run/roots.sh
 set -eu
 . /run/roots.sh
 state=/run/pasiv-nix
 roots=/nix/var/nix/gcroots
 bb=busybox
-upgrade_nix_roots
 share_nix_roots""")
   doAssert expandSymlink(profiles / "system") == roots / "system"
   doAssert expandFilename(profiles / "system") == selected

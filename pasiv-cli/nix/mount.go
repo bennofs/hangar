@@ -135,6 +135,10 @@ func (c Config) apply(v View, prune, replay bool) {
 	if !active && !replay && m.Boot == "" && c.Role == "client" && v.Database != nil &&
 		v.Reset && v.Database.Generation == v.Generation && os.Getenv("PASIV_NIX_FRESH") == "1" {
 		safe(func() {
+			// A managed boot has no standalone closure to register first.
+			if _, err := os.Stat(c.State + "/nix-state/db/schema"); os.IsNotExist(err) {
+				run(nil, "nix-store", "--store", "local", "--init")
+			}
 			v.Database.install(volume, c.State, must(os.ReadFile("/etc/pasiv-nix-registration")))
 			pub.db = nil
 		})

@@ -15,6 +15,7 @@ case "$1" in
     reconnect) connect_client; exit ;;
 esac
 SH
+ln -s "$(command -v busybox)" /run/busybox
 ln -s "$1" /run/pasiv-nix-client
 sed -e 's|^export HOME=.*|export PATH=/run:$PATH|' -e 's|^state=.*|state=/run/$guest|' \
     -e '/^case "${1:-}" in$/i . /run/fixtures' \

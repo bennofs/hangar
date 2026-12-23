@@ -210,6 +210,7 @@ type Upload struct {
 	Drv    json.RawMessage
 }
 type Response struct {
+	Release *Release      `json:",omitempty"`
 	Fetcher *fetcherImage `json:",omitempty"`
 	Paths   []string
 	View    View
@@ -297,6 +298,16 @@ func (s *Store) serve(in io.Reader, out io.Writer) {
 		}
 	case "build":
 		reply.Paths = s.build(req.Path, nil)
+	case "bootstrap":
+		require(s.dynamic() && req.Boot != "", "expected managed client")
+		for _, p := range s.Peers {
+			if p.Key == s.peer {
+				r := s.offerBoot(p.VM, req.Boot, req.Path)
+				reply.Release = &r
+				break
+			}
+		}
+		require(reply.Release != nil, "missing boot lease")
 	case "online", "roots", "shutdown":
 		if s.managed() {
 			s.recordClient(req)

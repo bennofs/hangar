@@ -1,4 +1,4 @@
-//! Public wire types from pasiv/server/src/api.rs.
+//! Public wire types from pasiv/server/src/main.rs.
 //! Use Weirwall’s re-export of serde_cbor::Value.
 use serde::{Deserialize, Serialize};
 
@@ -30,6 +30,19 @@ pub enum Kind {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum BrokerOp {
+    Bind {
+        vm: String,
+        incarnation: String,
+        client: String,
+    },
+    Unbind {
+        vm: String,
+        incarnation: String,
+        client: String,
+    },
+    ListBindings {
+        client: String,
+    },
     ListNamespaces {
         prefix: Option<String>,
     },

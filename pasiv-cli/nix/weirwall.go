@@ -81,7 +81,11 @@ func (s *Store) launch(job Job) Extent {
 		check(f.Close())
 		save(lease, job.View)
 	}
-	check(enc.Encode(map[string]string{"job": base64.RawStdEncoding.EncodeToString(jsonBytes(job))}))
+	request := map[string]string{"job": base64.RawStdEncoding.EncodeToString(jsonBytes(job))}
+	if s.Current.ID != "" {
+		request["preboot"] = s.Current.descriptor()
+	}
+	check(enc.Encode(request))
 	var result Extent
 	for {
 		var event buildEvent

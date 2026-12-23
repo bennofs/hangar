@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"os"
+	"strings"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -39,10 +40,22 @@ func (c Config) refreshDatabases() {
 
 // Build an isolated SQLite database from the same immutable catalog as the
 // merged layer. The daemon's own database contains unrelated private inputs.
-func (s *Store) publishDatabase(bootstrap []byte) {
-	dir := must(os.MkdirTemp("", "pasiv-db-"))
-	defer os.RemoveAll(dir)
+func (s *Store) loadDatabase(dir string, bootstrap []byte) {
+	// Nix reads each derivation while loading its output mappings. Link
+	// the validated files into the temporary store before loading the DB.
+	check(os.MkdirAll(dir+"/nix/store", 0755))
+	for p := range s.Objects {
+		if strings.HasSuffix(p, ".drv") {
+			check(os.Link(s.State+"/nix"+p, dir+p))
+		}
+	}
 	run(append(bootstrap, registration(s.Objects)...), "nix-store", "--store", dir, "--load-db")
+}
+
+func (s *Store) publishDatabase(bootstrap []byte) {
+	dir := must(os.MkdirTemp(s.State, "pasiv-db-"))
+	defer os.RemoveAll(dir)
+	s.loadDatabase(dir, bootstrap)
 	db := dir + "/nix/var/nix/db/"
 	// The last connection must have checkpointed all SQLite transactions.
 	if fi, err := os.Stat(db + "db.sqlite-wal"); !os.IsNotExist(err) {

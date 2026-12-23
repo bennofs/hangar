@@ -20,7 +20,7 @@ import (
 
 const clientState = "/var/lib/pasiv-nix"
 
-var vmID = regexp.MustCompile("^[0-9a-f]{24}$")
+var vmID = regexp.MustCompile("^[0-9a-f]{1,24}$")
 
 type member struct{ VM, Key, IP string }
 type welcome struct {
@@ -38,11 +38,19 @@ type vmReply struct {
 }
 
 func (c Config) clientVM(action, vm string) vmReply {
+	return c.clientRequest(action, vm, "")
+}
+
+func (c Config) clientRequest(action, vm, incarnation string) vmReply {
 	conn := c.weirStream()
 	defer conn.Close()
 	timer := time.AfterFunc(30*time.Second, func() { conn.Close() })
 	defer timer.Stop()
-	check(cbor.NewEncoder(conn).Encode(map[string]string{"action": action, "vm": vm}))
+	req := map[string]string{"action": action, "vm": vm}
+	if incarnation != "" {
+		req["incarnation"] = incarnation
+	}
+	check(cbor.NewEncoder(conn).Encode(req))
 	var reply vmReply
 	check(cbor.NewDecoder(io.LimitReader(conn, 65536)).Decode(&reply))
 	require(reply.Error == "", "client weir: "+reply.Error)
@@ -236,7 +244,7 @@ func enroll(args []string) {
 	// A fresh disk has only the local bootstrap. Mount it while the
 	// coordinator authorizes the peer. No PMEM or shared data is read
 	// before online. The daemon verifies the mount ID and retries on failure.
-	if os.Getenv("PASIV_NIX_FRESH") == "1" {
+	if os.Getenv("PASIV_NIX_FRESH") == "1" && os.Getenv("PASIV_RUNTIME") == "" {
 		done := make(chan struct{})
 		go func() {
 			defer close(done)

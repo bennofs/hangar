@@ -46,6 +46,19 @@ func (s *Store) touch(paths []string) {
 
 func (s *Store) reportedRoots() []string {
 	var roots []string
+	for _, release := range []Release{s.Current, s.Previous} {
+		if release.ID != "" {
+			roots = append(roots, release.ID)
+		}
+	}
+	for _, r := range s.releases() {
+		if r.Runtime != "" {
+			roots = append(roots, r.Runtime)
+		}
+		if r.Image != "" {
+			roots = append(roots, r.Image)
+		}
+	}
 	for _, id := range s.Clients {
 		var r clientReport
 		if load(s.reportPath(id), &r) {
@@ -207,6 +220,9 @@ func (c Config) maintenance() {
 						s.deleteMember(p.VM, true)
 					}
 				})
+			}
+			if s.dynamic() {
+				safe(s.reapBoots)
 			}
 			s.autoCollect()
 		})

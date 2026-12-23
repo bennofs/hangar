@@ -13,7 +13,7 @@ test package. The flake also exposes the components separately.
 
 | Output | Entrypoint | Responsibility |
 | --- | --- | --- |
-| `#bootstrap` | `pasiv-nix-bootstrap.erofs`, `pasiv-nix-path`, `pasiv-nix-registration` | Seed the managed VM template |
+| `#bootstrap` | `/preboot` in a standalone EROFS image | Mount the shared runtime before enrollment |
 | `#coordinator` | `pasiv-nix-coordinator serve` | Authenticate clients, schedule builds, publish results and manage the arena |
 | `#client` | `pasiv-nix-client daemon` | Serve local Nix sessions, mount StoreFS, upload inputs and report pins |
 | `#builder` | `pasiv-nix-builder ENCODED_JOB` | Execute one assignment in a disposable VM |
@@ -43,40 +43,36 @@ from releases without per-image tree indexes.
 
 ## Managed enrollment and tools boot
 
-On first use, the packaged CLI sends the locked pasiv-nix source to the
-tools initrd of the builder template VM. Nix in that guest builds
-`#bootstrap` for the guest architecture. This requires outbound access to
-fetch the pinned inputs, dependencies and build tools. The resulting
-files go in `/etc` on the template disk. The CLI installs `nix-boot.sh`
-as `/bin/pasiv-nix-boot` on that disk. To initialize a managed store
-before creating the first client, run `pasiv nix --store-size 64GiB`.
-To build just the template files locally, run
-`nix build ./pasiv-cli#bootstrap` from the repository root.
+The CLI creates the store VM and disposable workers in
+`<target namespace>::nix`. The store VM builds the locked release in
+its own tools initrd, then boots a minimal NixOS system. This first build
+needs outbound access. Run `pasiv nix --store-size 64GiB` to initialize
+the store before launching a client.
 
-The coordinator, clients and disposable builders each start from a copy
-of the stopped template. Keep the template free of credentials and
-role-specific state. The coordinator can start new builders after the CLI
-exits. Restarting a VM reuses the bootstrap on its own disk.
+The CLI checks the internal namespace's `nix/release` metadata on managed
+launches. Run `pasiv nix upgrade` to perform the same check explicitly.
+The store serializes upgrades, reuses published inputs, publishes the
+new closure, switches the running system and checks both listeners.
+A changed coordinator drains active work and restarts. A failed switch
+attempts to restore the previous release. The CLI writes the namespace
+version and source digest after readiness. Retry an interrupted upgrade
+with the same CLI. Start with a fresh namespace for this layout.
 
-With an existing managed store, the CLI prepares a frozen disk named
-`_nix_client` once from the builder. It contains the guest init, a formatted
-sparse StoreFS image and the bootstrap database. It has no client identity,
-WireGuard key, peer link, attached store or running VM.
+The CLI creates each client directly in the target namespace. Before
+attaching PMEM, the store binds the VM incarnation and records a GC root
+for its first boot. The standalone EROFS helper maps the shared runtime
+and unmounts its own image before enrollment. In the background the client
+copies and verifies the image on its disk, atomically selects it, then
+acknowledges the change. The coordinator keeps running and selected
+runtimes rooted across updates. A stopped client can boot independently
+and refresh its disk when it reconnects.
 
-The CLI keeps one unused client named `_nix_ready` per managed namespace.
-Run `pasiv nix --prewarm` to prepare it ahead of the first launch.
-The client boots from a fresh disk copy, enrolls, attaches the store and
-starts its daemon. It reads flake metadata offline without evaluating any
-packages. A launch takes exclusive ownership by deleting the unique name
-binding. A separate CLI process prepares the next client in the background.
-If the slot is empty or still warming, the launch boots its own fresh copy.
-A used client never goes back into the slot. The standby consumes one VLAN
-and a running VM. Set `PASIV_NIX_PREWARM=0` to bypass automatic claim and
-refill. Stop and remove an existing standby to release its resources.
-
+Run `pasiv nix --prewarm` to enroll a single-use standby in advance.
+The internal namespace stores the reservation in `nix/standby`. A launch
+claims the VM by deleting that reservation and refills the slot in the
+background. Set `PASIV_NIX_PREWARM=0` to bypass automatic claim and refill.
 Package and development shells start on that boot. NixOS reboots into
-systemd after preparing the selected system. The CLI refreshes the disk
-when its init or boot script changes.
+systemd after preparing the selected system.
 
 On a terminal the guest runs Nix with a private PTY for native progress
 counters. The command's stdout stays separate for scripts and system paths.
@@ -88,14 +84,9 @@ init detects `/etc/pasiv-nix-client` and runs `/bin/pasiv-nix-boot restore`
 before starting the workload. The shutdown command reports final GC roots
 before the network goes down.
 
-The bootstrap contains the client, coordinator, builder, native adapter,
-Nix and system tools. Its EROFS image at
-`/etc/pasiv-nix-bootstrap.erofs` contains store basenames at the root.
-Mount it temporarily at `/nix/store`, prepend `/etc/pasiv-nix-path`'s
-contents to PATH and load `/etc/pasiv-nix-registration` with
-`nix-store --store local --load-db` and the role's
-`NIX_STATE_DIR=$State/nix-state`. Keep that image available after StoreFS
-takes over. The tools initrd uses the VM’s configured memory.
+For an explicitly supplied external coordinator, the client builds
+`#standalone` in its tools initrd and keeps the full bootstrap closure
+on its own disk at `/etc/pasiv-nix-bootstrap.erofs`.
 
 ### Shared flake fetcher cache
 
@@ -131,9 +122,6 @@ schema, bootstrap and checksum before installing a private copy. Missing
 or incompatible snapshots fall back to normal registration. Returning
 clients always keep their private database and unpublished paths.
 
-Existing templates retain their installed boot scripts and binaries. Use
-a fresh namespace to try the updated bootstrap without replacing a store.
-
 ### Dynamic enrollment
 
 For dynamic enrollment start with an empty arena, a dedicated WireGuard
@@ -152,8 +140,8 @@ configured on it. Use a dedicated IPv4 /24. For example:
 `WeirTokenFile` contains a delegated bearer for the scoped weir. It goes
 directly to `/stream` and excludes `Weir` and `CredentialFile`. Use the
 weir configuration below with `"initrd_builder":true` for tools boot.
-This starts a disposable template copy in initrd mode, mounts its root
-disk at `/mnt` and runs `/mnt/bin/pasiv-nix-boot builder JOB`.
+Managed workers boot a fresh VM in initrd mode and read their runtime
+and build inputs from the store.
 Set `client_namespace` if client VMs
 belong to a different namespace. The upstream must authorize both
 namespaces. Keep the namespace assignments fixed throughout the arena's
@@ -396,7 +384,7 @@ limit. Publication remains serialized.
   The client receives download, import and verification progress. The
   coordinator publishes the closure together only after all checks pass.
   Failed imports leave unpublished reservations in the arena.
-* The build weir copies the template, grants read-only store access and exclusive
+* The build weir provisions a worker, grants read-only store access and exclusive
   write access to one coordinator-owned result volume, then boots the worker.
   A dry run must select exactly the assigned derivation, even for
   `preferLocalBuild`. The weir destroys the VM and revokes its grants
@@ -418,8 +406,8 @@ limit. Publication remains serialized.
 * Each client opens `State/store.img` through an autoclearing loop device,
   creates a detached `storefs` mount with `nosuid,nodev`, restores the guest
   store's owner, group and mode, and installs bootstrap names before attaching
-  it at `/nix/store`. A separate read-only loop device supplies the prebuilt
-  bootstrap EROFS image. It uses no PMEM blocks and needs no PMEM lease.
+  it at `/nix/store`. Managed VMs use the pinned shared runtime for these names.
+  Standalone VMs use a local EROFS image on a read-only loop device.
   Local files use writable ext4 inodes. Bootstrap and published objects
   use immutable EROFS inodes in the same filesystem. Lookups
   between objects stay on one mount, including with `RESOLVE_NO_XDEV`.

@@ -13,6 +13,7 @@ import (
 // Alternate the only two mutable pages. A torn or concurrently overwritten
 // record fails its checksum. The referenced layers never change.
 type Manifest struct {
+	Current    Release `cbor:",omitempty"`
 	Round      int
 	Generation int
 	Merged     Layer
@@ -21,7 +22,7 @@ type Manifest struct {
 
 func (s *Store) announce() {
 	slot := make([]byte, block)
-	data := must(cbor.Marshal(Manifest{s.Round, s.Generation, s.Merged, s.Deltas}))
+	data := must(cbor.Marshal(Manifest{s.Current, s.Round, s.Generation, s.Merged, s.Deltas}))
 	require(len(data) <= block-36, "manifest overflow")
 	le.PutUint32(slot[32:], uint32(len(data)))
 	copy(slot[36:], data)
@@ -67,7 +68,7 @@ func (c Config) manifest() *Catalog {
 			best = m
 		}
 	}
-	return &Catalog{Round: best.Round, Generation: best.Generation, Merged: best.Merged, Deltas: best.Deltas}
+	return &Catalog{Current: best.Current, Round: best.Round, Generation: best.Generation, Merged: best.Merged, Deltas: best.Deltas}
 }
 
 func (c Config) latest(since int) View {

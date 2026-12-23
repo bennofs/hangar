@@ -22,7 +22,7 @@ func (c Config) rpc(req Request, inputs map[string]Info) Response {
 	in := c.dialCoordinator()
 	defer in.Close()
 	switch req.Op {
-	case "online", "roots", "shutdown", "pins":
+	case "bootstrap", "online", "roots", "shutdown", "pins":
 		check(in.SetDeadline(time.Now().Add(time.Minute)))
 	}
 	out := bufio.NewReader(in)

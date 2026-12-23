@@ -3,7 +3,7 @@
 use super::*;
 use std::os::unix::process::CommandExt;
 
-pub(super) const NAME: &str = "_nix_ready";
+const NAME: &str = "nix/standby";
 
 pub(super) fn enabled() -> bool {
     std::env::var("PASIV_NIX_PREWARM").as_deref() != Ok("0")
@@ -23,53 +23,48 @@ fn discard(api: &Api, store: &Value, vm: &Value) {
     import::discard_vm(api, vm);
 }
 
+// A standby is already the future user VM. Its reservation lives with the
+// coordinator, so claiming it neither changes identity nor copies live links.
 pub(super) fn fill(c: &Catalog, options: &StoreOptions, progress: &Progress) -> Result<()> {
-    // Background work must never bootstrap another namespace after a
-    // login change or recreate a coordinator the user has just deleted.
+    let infra = store::internal(c.api)?;
     let background = std::env::var("PASIV_NIX_REFILL_STORE").ok();
     if let Some(id) = &background {
         ensure!(
-            c.find(store::STORE)?["vm"] == *id,
+            Catalog::load(&infra)?.find(store::STORE)?["vm"] == *id,
             "Coordinator changed during refill"
         );
-        if c.lookup(NAME)?.is_some() {
+    }
+    let store = store::ensure_running(c, background.is_some(), options, progress)?;
+    while let Some(slot) = store::global(&infra, NAME)? {
+        let data = &slot["spec"]["data"];
+        let current = Catalog::load(c.api)?;
+        let vm = current
+            .lookup(data["vm"].as_str().context("Missing standby ID")?)?
+            .filter(|v| v["incarnation"] == data["incarnation"]);
+        if vm.is_some_and(|vm| usable(vm, &store, data)) {
             return Ok(());
         }
-    }
-    let store = store::ensure_running(c, true, options, progress)?;
-    if c.lookup(NAME)?.is_some() {
-        loop {
-            let current = Catalog::load(c.api)?;
-            let Some(vm) = current.lookup(NAME)? else {
-                break;
-            };
-            let slot = current
-                .name_binding(vm)
-                .context("Missing standby binding")?;
-            let data = &slot["spec"]["data"];
-            if data["nix"] == "ready" && usable(vm, &store.vm, data)? {
-                return Ok(());
-            }
-            ensure!(
-                matches!(data["nix"].as_str(), Some("warming" | "ready")),
-                "{NAME} is occupied"
-            );
-            if data["nix"] == "ready" || expired(data) {
-                if take(&current, slot)? {
-                    discard(c.api, &store.vm, vm);
-                    break;
-                }
-                continue;
-            }
+        if data["state"] == "warming" && !expired(data) && vm.is_some() {
             ensure!(
                 !INTERRUPTED.load(Ordering::Relaxed),
                 "Nix prewarm interrupted"
             );
             thread::sleep(Duration::from_millis(250));
+            continue;
+        }
+        if take(&infra, &slot)?
+            && let Some(vm) = vm
+        {
+            discard(c.api, &store.vm, vm)
         }
     }
-    let mut vm = store::prepared_client(c, &store, progress)?;
-    let slot = match c.reserve_name(&vm, NAME, json!({"nix":"warming","started":now()})) {
+    let mut vm = store::client(c.api)?;
+    let slot = match store::save_global(
+        &infra,
+        NAME,
+        None,
+        json!({"state":"warming","vm":vm["vm"],"incarnation":vm["incarnation"],"started":now()}),
+    ) {
         Ok(slot) => slot,
         Err(e) => {
             import::discard_vm(c.api, &vm);
@@ -80,7 +75,7 @@ pub(super) fn fill(c: &Catalog, options: &StoreOptions, progress: &Progress) -> 
         }
     };
     (|| -> Result<()> {
-        provision(c, &mut vm, Some(&store.vm), None, true, true, progress)?;
+        provision(c, &mut vm, Some(&store.vm), None, options, true, progress)?;
         progress.stage("Starting the standby Nix daemon");
         Builder {
             api: c.api,
@@ -89,13 +84,16 @@ pub(super) fn fill(c: &Catalog, options: &StoreOptions, progress: &Progress) -> 
         .exec(&[INSTALLED_BOOT, "prewarm"], io::empty())?;
         Ok(())
     })()
-    .inspect_err(|_| discard(c.api, &store.vm, &vm))?;
-    let mut spec = slot["spec"].clone();
-    spec["data"] =
-        json!({"nix":"ready","version":store::client_version()?,"generation":vm["generation"]});
-    // A lost response could mean a successful publication and even a claim.
-    // Never destroy the guest after attempting to publish it.
-    c.api.mutate("update", &slot, json!({"spec":spec}))?;
+    .inspect_err(|_| {
+        let _ = take(&infra, &slot);
+        discard(c.api, &store.vm, &vm)
+    })?;
+    store::save_global(
+        &infra,
+        NAME,
+        Some(&slot),
+        json!({"state":"ready","vm":vm["vm"],"incarnation":vm["incarnation"],"release":store.release,"generation":vm["generation"]}),
+    )?;
     Ok(())
 }
 
@@ -103,47 +101,52 @@ fn expired(data: &Value) -> bool {
     now().saturating_sub(data["started"].as_u64().unwrap_or_default()) > 300
 }
 
-fn usable(vm: &Value, store: &Value, data: &Value) -> Result<bool> {
-    Ok(data["nix"] == "ready"
-        && data["version"] == store::client_version()?
+fn usable(vm: &Value, store: &store::Managed, data: &Value) -> bool {
+    data["state"] == "ready"
+        && data["release"] == store.release
         && data["generation"] == vm["generation"]
         && vm["status"]["state"] == "running"
         && vm["status"]["boot"] == "exec"
-        && vm["spec"]["pmem_links"]["0"] == json!({"vm":store["vm"],"volume":"store"})
-        && vm["spec"]["links"]["1"]["vm"] == store["vm"])
+        && vm["spec"]["pmem_links"]["0"] == json!({"vm":store.vm["vm"],"volume":"store"})
+        && vm["spec"]["links"]["1"]["vm"] == store.vm["vm"]
 }
 
-// A binding has a random, immutable ID. A successful deletion is the
-// exclusive right to consume or retire this client. A stale catalog can
-// never delete a replacement by name. Publication also requires the same
-// binding to still exist, so a late publisher cannot resurrect a slot.
-fn take(c: &Catalog, slot: &Value) -> Result<bool> {
-    match c.api.mutate("delete", slot, json!({})) {
+fn take(api: &Api, slot: &Value) -> Result<bool> {
+    match api.mutate("delete", slot, json!({})) {
         Ok(_) => Ok(true),
         Err(e) if e.to_string().contains("unknown metadata") => Ok(false),
         Err(e) => Err(e),
     }
 }
 
-pub(super) fn claim(c: &Catalog, store: &Value, progress: &Progress) -> Result<Option<Value>> {
-    let Some(vm) = c.lookup(NAME)? else {
-        return Ok(None);
-    };
-    let Some(slot) = c.name_binding(vm) else {
+pub(super) fn claim(
+    c: &Catalog,
+    store: &store::Managed,
+    progress: &Progress,
+) -> Result<Option<Value>> {
+    let infra = store::internal(c.api)?;
+    let Some(slot) = store::global(&infra, NAME)? else {
         return Ok(None);
     };
     let data = &slot["spec"]["data"];
-    if data["nix"] != "ready" && !(data["nix"] == "warming" && expired(data)) {
+    if data["state"] != "ready" && !expired(data) {
+        return Ok(None);
+    }
+    if !take(&infra, &slot)? {
+        return Ok(None);
+    }
+    let current = Catalog::load(c.api)?;
+    let Some(vm) = current
+        .lookup(data["vm"].as_str().context("Missing standby VM")?)?
+        .filter(|v| v["incarnation"] == data["incarnation"])
+    else {
+        return Ok(None);
+    };
+    if !usable(vm, store, data) {
+        discard(c.api, &store.vm, vm);
         return Ok(None);
     }
     progress.stage("Claiming the pre-warmed Nix client");
-    if !take(c, slot)? {
-        return Ok(None);
-    }
-    if !usable(vm, store, data)? {
-        discard(c.api, store, vm);
-        return Ok(None);
-    }
     Ok(Some(vm.clone()))
 }
 

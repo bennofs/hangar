@@ -17,12 +17,12 @@
         bootstrapSource = pkgs.runCommand "pasiv-nix-source.tar" {} ''
           cd ${./nix}
           tar --sort=name --mode=u+w --mtime=@1 --owner=0 --group=0 -cf "$out" \
-            flake.lock *.nix nix-boot.sh go.mod go.sum *.go cmd native
+            flake.lock *.nix *.sh go.mod go.sum *.go cmd native
         '';
         cli = {
           src = pkgs.lib.cleanSourceWith {
             src = ./.;
-            filter = path: type: craneLib.filterCargoSources path type || path == toString ./nix/nix-boot.sh;
+            filter = path: type: craneLib.filterCargoSources path type || path == toString ./nix/nix-boot.sh || path == toString ./nix/preboot.sh || path == toString ./nix/install.sh;
           };
           strictDeps = true;
         };

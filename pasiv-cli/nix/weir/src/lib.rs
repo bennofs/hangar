@@ -16,19 +16,21 @@ struct Config {
     #[serde(default)]
     initrd_builder: bool,
     owner: String,
-    template: String,
+    template: Option<String>,
     result_bytes: u64,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Start {
+    preboot: Option<String>,
     job: String,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Client {
+    incarnation: Option<String>,
     action: String,
     vm: String,
 }
@@ -166,23 +168,48 @@ impl Pasiv<'_> {
 
     // Keep the namespace and the sole editable grant in trusted configuration.
     // Only the exact Pasiv lookup error means the VM no longer exists.
-    async fn client(&self, Client { action, vm }: Client) -> Result<()> {
-        if vm.len() != 24
+    async fn client(
+        &self,
+        Client {
+            action,
+            vm,
+            incarnation,
+        }: Client,
+    ) -> Result<()> {
+        if vm.is_empty()
+            || vm.len() > 24
             || !vm
                 .bytes()
                 .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
             || vm == self.cfg.owner
-            || vm == self.cfg.template
+            || self.cfg.template.as_deref() == Some(vm.as_str())
         {
             return Err(Denial::new(400, "invalid client VM"));
         }
+        let ns = self
+            .cfg
+            .client_namespace
+            .as_ref()
+            .unwrap_or(&self.cfg.namespace);
         let state = match action.as_str() {
+            "bind" | "unbind" => {
+                let incarnation = incarnation.ok_or_else(malformed)?;
+                let conn = self.ctx.open("pasiv");
+                conn.send(
+                    to_vec(&fields([
+                        ("namespace", text(ns)),
+                        ("version", Value::Integer(1)),
+                        ("op", text(&action)),
+                        ("vm", text(&vm)),
+                        ("incarnation", text(&incarnation)),
+                        ("client", text(&format!("pasiv-nix-{}", self.cfg.owner))),
+                    ]))
+                    .unwrap(),
+                );
+                reply(&conn).await?;
+                action.clone()
+            }
             "state" | "grant" => {
-                let ns = self
-                    .cfg
-                    .client_namespace
-                    .as_ref()
-                    .unwrap_or(&self.cfg.namespace);
                 let conn = self.ctx.open("pasiv");
                 conn.send(
                     to_vec(&fields([
@@ -204,7 +231,7 @@ impl Pasiv<'_> {
         if action == "grant" && state == "deleted" {
             return Err(Denial::new(404, "unknown client VM"));
         }
-        if action != "state" {
+        if matches!(action.as_str(), "grant" | "revoke") {
             self.edit(&self.cfg.owner, |spec| {
                 let store = child(child(spec, "volumes")?, "store")?;
                 let share = map(store
@@ -255,7 +282,13 @@ impl Pasiv<'_> {
         Ok(())
     }
 
-    async fn execute(&self, vm: &str, volume: &str, job: String) -> Result<u64> {
+    async fn execute(
+        &self,
+        vm: &str,
+        volume: &str,
+        job: String,
+        preboot: Option<String>,
+    ) -> Result<u64> {
         let link = |name| {
             Value::Map(fields([
                 ("vm", text(&self.cfg.owner)),
@@ -286,7 +319,17 @@ impl Pasiv<'_> {
             ]),
         )
         .await?;
-        let args = Value::Array(if self.cfg.initrd_builder {
+        let args = Value::Array(if let Some(descriptor) = preboot {
+            vec![
+                text("/bin/sh"),
+                text("-ec"),
+                text(include_str!("../../preboot.sh")),
+                text("preboot"),
+                text("worker"),
+                Value::Text(descriptor),
+                Value::Text(job),
+            ]
+        } else if self.cfg.initrd_builder {
             vec![
                 text("/bin/sh"),
                 text("-ec"),
@@ -348,10 +391,29 @@ impl Pasiv<'_> {
         Ok(())
     }
 
-    async fn build(&self, job: String) -> Result<()> {
-        let mut copy = self
-            .call("copy", fields([("vm", text(&self.cfg.template))]))
-            .await?;
+    async fn build(&self, job: String, preboot: Option<String>) -> Result<()> {
+        let mut copy = if let Some(template) = &self.cfg.template {
+            self.call("copy", fields([("vm", text(template))])).await?
+        } else {
+            if preboot.is_none() || !self.cfg.initrd_builder {
+                return Err(malformed());
+            }
+            let spec = fields([
+                ("mode", text("linux")),
+                ("init_args", Value::Array(vec![text("container")])),
+                ("uplink", text("outbound")),
+                (
+                    "volumes",
+                    Value::Map(fields([("root", Value::Map(Fields::new()))])),
+                ),
+                ("disk", Value::Map(fields([("volume", text("root"))]))),
+            ]);
+            self.call(
+                "create",
+                fields([("kind", text("vm")), ("spec", Value::Map(spec))]),
+            )
+            .await?
+        };
         let Some(Value::Text(vm)) = copy.remove(&text("vm")) else {
             return Err(malformed());
         };
@@ -372,7 +434,7 @@ impl Pasiv<'_> {
         // Once accepted, even a failed reconciliation needs grant cleanup.
         let result = async {
             self.wait_applied(owner, grant).await?;
-            self.execute(&vm, &volume, job).await
+            self.execute(&vm, &volume, job, preboot).await
         }
         .await;
         // Never clone a volume with a live writer. Revoke before disclosing
@@ -479,7 +541,7 @@ pub async fn handle(ctx: &Context, input: Bytes) -> Result<()> {
         return Pasiv { ctx, cfg }.client(client).await;
     }
     let err = || Denial::new(400, "expected a base64 job");
-    let Start { job } = from_slice(&input).map_err(|_| err())?;
+    let Start { job, preboot } = from_slice(&input).map_err(|_| err())?;
     if job.is_empty()
         || job.len() > 128 * 1024
         || !job
@@ -488,7 +550,7 @@ pub async fn handle(ctx: &Context, input: Bytes) -> Result<()> {
     {
         return Err(err());
     }
-    Pasiv { ctx, cfg }.build(job).await
+    Pasiv { ctx, cfg }.build(job, preboot).await
 }
 
 weirwall_weir::export!(handle);

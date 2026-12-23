@@ -192,7 +192,11 @@ impl<'a> Catalog<'a> {
     pub fn inspect(&self, target: &str) -> Result<()> {
         let vm = self.find(target)?;
         let mut info = self.describe(vm);
-        let sample = self.api.call("metrics", json!({"vm":vm["vm"]}))?;
+        // Live disk usage may be unavailable while a VM is frozen or changing state.
+        let sample = match self.api.call("metrics", json!({"vm":vm["vm"]})) {
+            Err(e) if matches!(e.to_string().as_str(), "CPU frozen" | "VM is busy") => Value::Null,
+            result => result?,
+        };
         info["disk_bytes"] = sample["disk_bytes"].clone();
         info["disk_capacity_bytes"] = sample["capacity_bytes"].clone();
         print_json(info)
@@ -234,10 +238,6 @@ impl<'a> Catalog<'a> {
         self.save_record(vm, json!({"source":from}))
             .context("VM replaced, but could not save its source")
     }
-    pub(super) fn name_binding(&self, vm: &Value) -> Option<&Value> {
-        self.names.get(id(vm))
-    }
-
     pub(super) fn reserve_name(&self, vm: &Value, name: &str, data: Value) -> Result<Value> {
         self.api.call(
             "create",

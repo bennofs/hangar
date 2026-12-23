@@ -15,6 +15,7 @@
           # Recreate the relative Cargo dependency without copying the server.
           postUnpack = ''
             mkdir -p pasiv-cli/nix weirwall
+            cp ${./preboot.sh} pasiv-cli/nix/preboot.sh
             cp -R ${../../weirwall/weir} weirwall/weir
             mv "$sourceRoot" pasiv-cli/nix/weir
             sourceRoot=pasiv-cli/nix/weir
@@ -63,13 +64,27 @@
           ln -s ${adapter}/libexec/pasiv-nix-adapter "$out/libexec/"
         ''));
         inherit (components binaries) client coordinator builder;
-      in {
+        guest = components (binaries.overrideAttrs { doCheck = false; });
+        systemClosure = (nixpkgs.lib.nixosSystem {
+          inherit system;
+          specialArgs.coordinator = guest.coordinator;
+          modules = [ ./system.nix ];
+        }).config.system.build.toplevel;
+      in rec {
         inherit adapter weir client coordinator builder;
         # Run compatibility checks on the packaged components, not every
         # time the tools guest provisions a fresh namespace.
-        bootstrap = import ./bootstrap.nix ({
-          inherit pkgs;
-        } // components (binaries.overrideAttrs { doCheck = false; }));
+        bootstrap = import ./bootstrap.nix { inherit pkgs; };
+        standalone = import ./standalone.nix ({ inherit pkgs; } // guest);
+        runtime = import ./runtime.nix { inherit pkgs; inherit (guest) builder client; };
+        release = pkgs.runCommand "pasiv-release" {} ''
+          mkdir "$out"
+          ln -s ${systemClosure} "$out/system"
+          ln -s ${bootstrap} "$out/bootstrap"
+          ln -s ${runtime} "$out/runtime"
+          ln -s ${guest.coordinator} "$out/coordinator"
+          install -Dm755 ${./nix-boot.sh} "$out/boot"
+        '';
         default = pkgs.symlinkJoin {
           name = "pasiv-nix";
           paths = [ client coordinator builder weir ];

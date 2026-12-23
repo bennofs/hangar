@@ -506,18 +506,12 @@ proc volumesAndReplacement() =
   pasiv("rm", vm)
 
 proc nixEnvironments() =
-  # Set PASIV_TEST_NIX=1 to run these examples. The packaged CLI uploads pinned
-  # pasiv-nix sources once per namespace. Nix in the tools VM builds the bootstrap
-  # image with outbound access. For a development CLI set PASIV_NIX_BOOTSTRAP_SRC
-  # to a trusted source tar with flake.nix, flake.lock and nix-boot.sh at its root.
-  # Each disk carries its own /bin/pasiv-nix-boot alongside the image.
-  # The CLI freezes _nix_builder for builds. With a managed store it also
-  # prepares _nix_client once. This frozen disk has no network or store link.
-  # Every launch boots a new copy and enrolls it with a fresh identity.
-  # On a terminal, Nix shows native build and download counters on stderr
-  # for --packages, --flake and --system. Set PASIV_NIX_TIMINGS=1 for timings.
-  # With Weirwall it also copies the template to create the managed _nix_store.
-  # The CLI does not migrate those stores or their enrolled clients.
+  # With PASIV_TEST_NIX=1, create a managed store in a fresh namespace.
+  # The store VM builds the initial release in its tools initrd. Further
+  # launches upgrade it in place when the packaged source changes.
+  let internal = getEnv("PASIV_NAMESPACE", "default") & "::nix"
+  proc coordinator(): JsonNode =
+    parseJson(pasiv("--namespace", internal, "inspect", "_nix_store"))
   # When creating the store, pasiv uses the Weirwall origin advertised by the
   # started VM (http://<gateway>:1055 with forwarding enabled), falling back
   # to the login origin. If that origin is unreachable from the VM, override it
@@ -526,7 +520,6 @@ proc nixEnvironments() =
   # --coordinator HOST:9601 or PASIV_NIX_COORDINATOR (also works over a socket).
   if getEnv("PASIV_TEST_NIX") == "1":
     echo "14. Start a Nix environment and reuse the installed disk"
-    var seed: string
     if getEnv("PASIV_NIX_COORDINATOR") == "":
       # This capacity sets garbage collection thresholds for the shared store.
       # It leaves the volume size unchanged and does not cap allocations.
@@ -538,33 +531,49 @@ proc nixEnvironments() =
       doAssert pasiv("nix", "--store-size", "64GiB") == $(64'i64 shl 30)
       doAssert pasiv("nix", "--show-store-size") == $(64'i64 shl 30)
 
-      let builder = inspect("_nix_builder")
-      doAssert builder["frozen"].bval and builder["status"]["state"] == %"stopped"
-      # A fresh tools boot must be able to restore the coordinator from disk.
-      pasiv("stop", "_nix_store")
+      # The namespace owns a NixOS coordinator. Retrying an upgrade or
+      # starting a stopped system preserves its identity and configured size.
+      let owner = coordinator()["vm"]
+      doAssert coordinator()["spec"]["init_args"][0] == %"systemd"
+      pasiv("nix", "upgrade")
+      pasiv("nix", "upgrade")
+      doAssert coordinator()["vm"] == owner
+      pasiv("--namespace", internal, "stop", "_nix_store")
       doAssert pasiv("nix", "--show-store-size") == $(64'i64 shl 30)
+      doAssert coordinator()["vm"] == owner
 
-      # Prime one single-use client. Repeating --prewarm keeps the same VM.
-      # No package has been selected yet. The next launch claims that VM.
+      # The next client is prepared directly in its final namespace.
       pasiv("nix", "--prewarm")
-      let pending = inspect("_nix_ready")
-      doAssert pending["state"] == %"running"
-      let ready = pending["vm"].str
       pasiv("nix", "--prewarm")
-      doAssert inspect("_nix_ready")["vm"].str == ready
       pasiv("nix", vm, "-d", "--store-size", "128GiB", "--packages", "hello", "git")
-      doAssert inspect(vm)["vm"].str == ready
-      # Automatic refill uses a new identity. Wait for it before inspecting.
-      pasiv("nix", "--prewarm")
-      doAssert inspect("_nix_ready")["vm"].str != ready
-      doAssert inspect("_nix_builder")["vm"] == builder["vm"]
-      let templateVm = inspect("_nix_client")
-      doAssert templateVm["frozen"].bval and templateVm["status"]["state"] == %"stopped"
-      doAssert templateVm["checkpoint"] == %"none"
-      doAssert templateVm["spec"]["links"] == newJObject()
-      doAssert templateVm["spec"]["pmem_links"] == newJObject()
-      seed = templateVm["vm"].str
       doAssert pasiv("nix", "--show-store-size") == $(128'i64 shl 30)
+      pasiv("exec", vm, "/bin/bash", "-ec", """
+        for i in {1..100}; do
+          test -s /var/lib/pasiv-nix/boot && break
+          sleep .1
+        done
+        read -r offset length meta size end runtime digest < /var/lib/pasiv-nix/boot
+        test -s "/var/lib/pasiv-nix/$digest.erofs"
+        ! /run/busybox mountpoint -q /run/preboot
+      """)
+
+      # Force a cache miss with a unique derivation. The builder receives
+      # Bash from the shared runtime and publishes the result to the client.
+      let build = """
+        shell=$(readlink -f /bin/bash)
+        expr=$(cat <<EXPR
+          derivation {
+            name = "pasiv-$1";
+            system = builtins.currentSystem;
+            builder = (builtins.storePath "${shell%/bin/bash}") + "/bin/bash";
+            args = [ "-c" "echo built-on-pasiv > \$out" ];
+          }
+EXPR
+        )
+        result=$(nix build --impure --no-link --print-out-paths --expr "$expr")
+        cat "$result"
+      """
+      doAssert pasiv("exec", "--tty=false", vm, "/bin/bash", "-ec", build, "build", vm) == "built-on-pasiv"
 
       # Change the capacity while the client runs. Both standalone commands
       # print the effective size in bytes.
@@ -577,7 +586,7 @@ proc nixEnvironments() =
     # from deleted clients. Up to 253 managed clients can share one store.
     if getEnv("PASIV_NIX_COORDINATOR") == "":
       let client = inspect(vm)
-      let store = inspect("_nix_store")
+      let store = coordinator()
       for item in [client, store]:
         doAssert item["spec"]["uplink"] == %"outbound" and item["spec"]["interfaces"].getInt >= 2
       let link = client["spec"]["links"]["1"]
@@ -597,8 +606,6 @@ proc nixEnvironments() =
     # cache mount and a private store database snapshot can speed up setup.
     # The coordinator publishes inputs and store registrations only.
     pasiv("nix", vm, "--tty=false", "--packages", "hello", "--", "hello")
-    if getEnv("PASIV_NIX_COORDINATOR") == "":
-      doAssert inspect("_nix_client")["vm"].str == seed
     pasiv("rm", vm)
 
     # Point PASIV_TEST_FLAKE at a locked flake with a devShell named dev.

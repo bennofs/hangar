@@ -34,7 +34,7 @@ struct StoreOptions {
     /// Override the Weirwall origin advertised to the new coordinator
     #[arg(long, env = "PASIV_NIX_GUEST_WEIRWALL_URL")]
     guest_weirwall_url: Option<String>,
-    /// Trusted pasiv-nix source tar for building the template in development
+    /// Trusted source archive for local development
     #[arg(long, env = "PASIV_NIX_BOOTSTRAP_SRC")]
     bootstrap_src: Option<PathBuf>,
     /// Trusted pasiv_nix.wasm for development (receives delegated Pasiv access)
@@ -42,9 +42,18 @@ struct StoreOptions {
     weir_wasm: Option<PathBuf>,
 }
 
+#[derive(Subcommand)]
+enum Action {
+    /// Ensure the managed Nix store is running the packaged release
+    Upgrade,
+}
+
 #[derive(Args)]
+#[command(subcommand_negates_reqs = true, subcommand_precedence_over_arg = true)]
 #[command(group(clap::ArgGroup::new("source").requires("vm").args(["flake", "packages", "nixos"])))]
 pub struct Nix {
+    #[command(subcommand)]
+    action: Option<Action>,
     #[arg(requires = "source", required_unless_present_any = ["store_size", "show_store_size", "prewarm"])]
     vm: Option<String>,
     /// Prepare one unused client for the next managed launch
@@ -323,41 +332,24 @@ fn provision(
     vm: &mut Value,
     store: Option<&Value>,
     coordinator: Option<&str>,
-    installed: bool,
+    options: &StoreOptions,
     tty: bool,
     progress: &Progress,
 ) -> Result<()> {
     let api = c.api;
+    let installed = store.is_some();
+    progress.stage("Preparing the client disk");
+    store::prepare_disk(api, vm, store, options)?;
     let vlan = if let Some(store) = store {
-        progress.stage("Connecting the VM to the Nix store network");
-        if installed {
-            vm["spec"]["tty"] = json!(tty);
-        }
-        // A coordinator created by --prewarm is newer than the initial catalog.
-        let initial = (installed && c.lookup(store::STORE)?.is_some()).then_some(c);
-        let vid = links::connect(api, store, vm, initial)?;
-        if installed {
-            progress.stage("Booting the prepared Nix client");
-            // The coordinator can configure its end of the VLAN while
-            // the client boots. Join before enrollment or cleanup.
-            thread::scope(|scope| -> Result<()> {
-                let id = vm["vm"].as_str().context("Missing client ID")?.to_owned();
-                let link = scope.spawn(move || links::bind_client(api, store, vid, &id));
-                *vm = api.start(vm, false, true)?;
-                link.join()
-                    .map_err(|_| anyhow::anyhow!("Nix network setup panicked"))?
-            })?;
-        } else {
-            links::configure(api, store, "coordinator-link", vid)?;
-        }
+        vm["spec"]["tty"] = json!(tty);
+        let vid = links::connect(api, store, vm)?;
+        let id = vm["vm"].as_str().context("Missing client ID")?;
+        links::bind_client(api, store, vid, id)?;
+        *vm = api.start(vm, false, true)?;
         Some(vid.to_string())
     } else {
         None
     };
-    if !installed {
-        progress.stage("Booting the tools VM and mounting the Nix disk");
-        *vm = start_tools(api, vm)?;
-    }
     let id = vm["vm"].as_str().context("Missing VM ID")?;
     let builder = Builder { api, vm };
     let (op, target) = match vlan.as_deref() {
@@ -378,6 +370,9 @@ fn provision(
             && store.is_none_or(|store| store["vm"] == owner),
         "Invalid coordinator VM ID"
     );
+    if installed {
+        return Ok(());
+    }
     progress.stage("Attaching the shared Nix store");
     let mut spec = vm["spec"].clone();
     spec["pmem_links"]["0"] = json!({"vm":owner,"volume":"store"});
@@ -389,27 +384,28 @@ impl Nix {
     pub fn run(self, c: &Catalog, progress: Progress) -> Result<()> {
         let api = c.api;
         import::handle_interrupts()?;
+        if self.action.is_some() {
+            ensure!(
+                self.coordinator.is_none(),
+                "Upgrade requires a managed store"
+            );
+            store::ensure_running(c, false, &self.store, &progress)?;
+            return Ok(());
+        }
         if self.prewarm {
             return warm::fill(c, &self.store, &progress);
         }
         let Some(name) = self.vm.as_deref() else {
-            if self.show_store_size {
-                c.find(store::STORE)?;
-            }
-            let store = store::ensure_running(c, false, &self.store, &progress)?;
+            let store = store::ensure_running(c, self.show_store_size, &self.store, &progress)?;
             progress.stage("Checking Nix store capacity");
-            println!("{}", store::size(api, &store.vm, self.store_size)?);
+            println!(
+                "{}",
+                store::size(&store::internal(api)?, &store.vm, self.store_size)?
+            );
             return Ok(());
         };
         let existing = c.lookup(name)?;
         let nixos = self.nixos.is_some();
-        ensure!(
-            !matches!(
-                name,
-                "_nix_store" | "_nix_builder" | store::CLIENT | warm::NAME
-            ),
-            "Reserved Nix VM name"
-        );
         if let Some(vm) = existing {
             ensure!(
                 nixos
@@ -433,15 +429,16 @@ impl Nix {
         let kind = source.kind;
         let fresh = existing.is_none();
         let managed = match existing {
-            None if self.coordinator.is_none() => Some(store::ensure_running(
-                c,
-                self.store_size.is_none(),
-                &self.store,
-                &progress,
-            )?),
+            None if self.coordinator.is_none() => {
+                Some(store::ensure_running(c, false, &self.store, &progress)?)
+            }
             Some(vm)
-                if c.lookup(store::STORE)?
-                    .is_some_and(|store| vm["spec"]["pmem_links"]["0"]["vm"] == store["vm"]) =>
+                if self.coordinator.is_none()
+                    && Catalog::load(&store::internal(api)?)?
+                        .lookup(store::STORE)?
+                        .is_some_and(|store| {
+                            vm["spec"]["pmem_links"]["0"]["vm"] == store["vm"]
+                        }) =>
             {
                 Some(store::ensure_running(c, false, &self.store, &progress)?)
             }
@@ -451,17 +448,15 @@ impl Nix {
         if let Some(bytes) = self.store_size {
             let store = store.context("--store-size requires a managed Nix coordinator")?;
             progress.stage("Setting Nix store capacity");
-            store::size(api, store, Some(bytes))?;
+            store::size(&store::internal(api)?, store, Some(bytes))?;
         }
         if let (Some(store), Some(vm)) = (store, existing) {
             progress.stage("Restoring the Nix store network link");
             links::resume(api, store, vm)?;
         }
-        // An existing coordinator can service a prepared client. Keep
-        // standalone enrollment and initial namespace setup compatible.
-        let installed = fresh && managed.is_some() && c.lookup(store::STORE)?.is_some();
+        let installed = fresh && managed.is_some();
         let warm = if installed && warm::enabled() {
-            warm::claim(c, store.unwrap(), &progress)?
+            warm::claim(c, managed.as_ref().unwrap(), &progress)?
         } else {
             None
         };
@@ -475,8 +470,7 @@ impl Nix {
                 vm.clone()
             }
             None if claimed => warm.unwrap(),
-            None if installed => store::prepared_client(c, managed.as_ref().unwrap(), &progress)?,
-            None => store::client(c, managed.as_ref(), &self.store, &progress)?,
+            None => store::client(api)?,
         };
         let tty = self.tty.unwrap_or(true);
         let mut tools = false;
@@ -496,7 +490,7 @@ impl Nix {
                     &mut vm,
                     store,
                     self.coordinator.as_deref(),
-                    installed,
+                    &self.store,
                     !nixos && tty,
                     &progress,
                 )?;
@@ -624,6 +618,7 @@ mod tests {
             let nix = parse(args).unwrap();
             assert_eq!(nix.store_size, Some(64 << 30));
         }
+        assert!(parse(&["upgrade"]).unwrap().action.is_some());
         assert!(parse(&["--prewarm"]).unwrap().prewarm);
         parse(&["--show-store-size"]).unwrap();
         parse(&["vm", "--packages", "hello", "--", "hello"]).unwrap();
