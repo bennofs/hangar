@@ -2,13 +2,11 @@ package pasivnix
 
 import (
 	"bytes"
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
@@ -120,28 +118,29 @@ func TestWorkerGraph(t *testing.T) {
 func TestDynamicMembers(t *testing.T) {
 	s := fixture(t)
 	s.EnrollmentAddress = ":9601"
-	s.Address = "10.77.0.1:9600"
 	s.refresh()
-	id := strings.Repeat("a", 24)
-	key := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{1}, 32))
-	other := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{2}, 32))
-	m := s.allocateMember(id, key)
-	if m.IP != "10.77.0.2" {
-		t.Fatal(m)
-	}
-	s.Peers = []member{m}
-	s.Members = []string{key}
-	save(s.State+"/catalog", s.Catalog)
+	p := member{"a", "first", "fd42::2"}
+	s.journalMember(p)
+	s.journalMember(p)
 	s.refresh()
-	if !slices.Equal(s.Clients, []string{key}) {
+	if !slices.Equal(s.Clients, []string{"first"}) {
 		t.Fatal("lost membership before first publication")
 	}
-	rejected(t, func() { s.allocateMember(id, other) })
-	rejected(t, func() { s.allocateMember(strings.Repeat("b", 24), key) })
-	rejected(t, func() { s.allocateMember(id, "invalid") })
-	if s.allocateMember(strings.Repeat("b", 24), other).IP != "10.77.0.3" {
-		t.Fatal("reused address")
+	for _, bad := range []member{{"b", "second", p.IP}, {"b", p.Incarnation, "fd42::3"}, {p.VM, "second", "fd42::3"}} {
+		rejected(t, func() { s.journalMember(bad) })
 	}
+	s.peer = s.clientIncarnation(p.IP)
+	if s.peer != p.Incarnation {
+		t.Fatal("incorrect reader")
+	}
+	rejected(t, func() { s.clientIncarnation("fd42::3") })
+	s.serve(strings.NewReader(`{"Op":"view","Incarnation":"first"}`+"\n"), io.Discard)
+	rejected(t, func() { s.serve(strings.NewReader(`{"Op":"view","Incarnation":"previous"}`+"\n"), io.Discard) })
+	// The address is reassigned while an accepted socket is still idle.
+	s.Peers[0].Incarnation = "replacement"
+	s.Members[0] = "replacement"
+	save(s.State+"/catalog", s.Catalog)
+	rejected(t, func() { s.serve(strings.NewReader(`{"Op":"view","Incarnation":"first"}`+"\n"), io.Discard) })
 }
 
 func TestStoreSize(t *testing.T) {
@@ -180,7 +179,7 @@ func TestAutoGCAndReboot(t *testing.T) {
 	s.refresh()
 	key := "peer"
 	s.peer = key
-	s.Peers = []member{{VM: strings.Repeat("a", 24), Key: key}}
+	s.Peers = []member{{VM: strings.Repeat("a", 24), Incarnation: key}}
 	s.Members = []string{key}
 	save(s.State+"/catalog", s.Catalog)
 	s.refresh()
@@ -232,7 +231,7 @@ func TestDelegatedWeirShutdown(t *testing.T) {
 	check(os.Mkdir(s.State+"/reports", 0700))
 	s.EnrollmentAddress = ":9601"
 	s.Clients = []string{"key"}
-	s.Peers = []member{{VM: strings.Repeat("b", 24), Key: "key"}}
+	s.Peers = []member{{VM: strings.Repeat("b", 24), Incarnation: "key"}}
 	s.Round, s.Generation = 2, 2
 	s.Retired = []Extent{{2 * block, 3 * block}}
 	s.Dynamic = true
@@ -276,7 +275,7 @@ func testClientWeir(t *testing.T, s *Store, reply func(map[string]string) string
 		var req map[string]string
 		check(cbor.NewDecoder(b).Decode(&req))
 		state := reply(req)
-		check(cbor.NewEncoder(conn).Encode(vmReply{Owner: strings.Repeat("c", 24), State: state}))
+		check(cbor.NewEncoder(conn).Encode(vmReply{Owner: strings.Repeat("c", 24), State: state, IP: "fd42::3", Incarnation: "second"}))
 	}))
 	t.Cleanup(server.Close)
 	s.WeirwallURL = server.URL
@@ -287,25 +286,24 @@ func testClientWeir(t *testing.T, s *Store, reply func(map[string]string) string
 func TestEnrollmentDuringSync(t *testing.T) {
 	s := fixture(t)
 	s.EnrollmentAddress = ":9601"
-	s.Address = "10.77.0.1:9600"
+	s.Address = "[fd42::1]:9600"
 	s.refresh()
 	s.Round, s.Generation = 1, 1
 	s.Retired = []Extent{{2 * block, block}}
-	s.Peers = []member{{VM: strings.Repeat("a", 24), Key: "first", IP: "10.77.0.2"}}
+	s.Peers = []member{{VM: strings.Repeat("a", 24), Incarnation: "first", IP: "fd42::2"}}
 	s.Members = []string{"first"}
 	save(s.State+"/catalog", s.Catalog)
 	s.refresh()
 	testClientWeir(t, s, func(req map[string]string) string {
-		if req["action"] != "state" && req["action"] != "grant" {
+		if req["action"] == "bind" {
+			return "bind"
+		}
+		if req["action"] != "identity" && req["action"] != "grant" {
 			t.Error(req)
 		}
 		return "active"
 	})
-	public := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{1}, 32))
-	check(os.WriteFile(s.State+"/wg", []byte("#!/bin/sh\necho "+public+"\n"), 0700))
-	check(os.WriteFile(s.State+"/ip", []byte("#!/bin/sh\nexit 0\n"), 0700))
-	t.Setenv("PATH", s.State)
-	key := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{2}, 32))
+	key := "second"
 	vm := strings.Repeat("b", 24)
 	enrolling := openStore(s.Config)
 	defer enrolling.f.Close()
@@ -322,10 +320,10 @@ func TestEnrollmentDuringSync(t *testing.T) {
 	defer func() { release(); <-collected }()
 	<-waiting
 	done := make(chan welcome, 1)
-	go func() { done <- enrolling.addMember(vm, key) }()
+	go func() { done <- enrolling.enrollMember(vm, key, "fd42::3") }()
 	select {
 	case w := <-done:
-		if w.IP != "10.77.0.3" {
+		if w.Address != s.Address {
 			t.Fatal(w)
 		}
 	case <-time.After(5 * time.Second):
@@ -341,22 +339,63 @@ func TestEnrollmentDuringSync(t *testing.T) {
 	if !slices.Equal(s.pool().Free, s.Retired) {
 		t.Fatal("blocks still fenced after both clients reported")
 	}
-	rejected(t, func() { s.journalMember(vm, key) })
 }
 
 func TestEnrollmentBinding(t *testing.T) {
-	c := Config{State: t.TempDir()}
-	check(os.Mkdir(c.State+"/links", 0700))
-	vm := strings.Repeat("a", 24)
-	ip := netip.MustParseAddr("10.78.0.4")
-	if c.boundLink(ip, vm) {
-		t.Fatal("missing link trusted")
+	s := fixture(t)
+	s.EnrollmentAddress = "[fd42::1]:9601"
+	s.refresh()
+	var bound, deleted atomic.Bool
+	testClientWeir(t, s, func(req map[string]string) string {
+		switch req["action"] {
+		case "identity":
+			return "active"
+		case "bind":
+			if req["incarnation"] != "second" {
+				t.Error(req)
+			}
+			bound.Store(true)
+			return "bind"
+		case "grant":
+			if !bound.Load() {
+				t.Error("grant before bind")
+			}
+			return "active"
+		case "state":
+			if deleted.Load() {
+				return "deleted"
+			}
+			return "active"
+		case "revoke":
+			return "revoked"
+		case "unbind":
+			var catalog Catalog
+			if req["incarnation"] != "second" || !load(s.State+"/catalog", &catalog) || len(catalog.Peers) != 0 {
+				t.Error("released before membership removal")
+			}
+			bound.Store(false)
+			return "unbind"
+		}
+		t.Error(req)
+		return "unknown"
+	})
+	rejected(t, func() { s.enrollMember("b", "second", "fd42::4") })
+	rejected(t, func() { s.enrollMember("b", "previous", "fd42::3") })
+	if bound.Load() {
+		t.Fatal("bound a mismatched client")
 	}
-	check(os.WriteFile(c.State+"/links/3", []byte(vm+"\n"), 0600))
-	if !c.boundLink(ip, vm) || c.boundLink(netip.MustParseAddr("10.77.0.4"), vm) {
-		t.Fatal("incorrect VLAN binding")
+	s.enrollMember("b", "second", "fd42::3")
+	s.deleteMember("b", true)
+	s.reapBoots()
+	if !bound.Load() {
+		t.Fatal("released living client")
 	}
-	rejected(t, func() { c.boundLink(ip, strings.Repeat("b", 24)) })
+	deleted.Store(true)
+	s.deleteMember("b", true)
+	s.reapBoots()
+	if bound.Load() {
+		t.Fatal("leaked binding")
+	}
 }
 
 func TestStagedBuild(t *testing.T) {

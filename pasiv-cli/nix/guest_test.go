@@ -297,7 +297,7 @@ func testGuestDaemon(t *testing.T, coordinator Config) {
 		require(client.latest(before.Generation).Reset, "expected delta overflow")
 	}()
 	last := prefix + strings.Repeat("0", 32) + "-gap-9"
-	run(nil, "env", "PASIV_NIX_CONFIG=/tmp/client.json", "nsenter", "-t", os.Getenv("PN_CLIENT_PID"), "-n", "pasiv-nix-client", "refresh", last)
+	run(nil, "env", "PASIV_NIX_CONFIG=/tmp/client.json", "pasiv-nix-client", "refresh", last)
 	run(nil, "nix-store", "--check-validity", last)
 	require(string(must(os.ReadFile(last))) == string(must(os.ReadFile("/etc/passwd"))), "missing catch-up data")
 	require(os.SameFile(must(fd.Stat()), must(os.Stat(path))), "catch-up replaced existing inode")
@@ -382,11 +382,10 @@ func deliverResult(coordinator Config, f *os.File, length int64, enc *cbor.Encod
 	check(enc.Encode(buildEvent{Done: true}))
 }
 func startGuestDaemon(t *testing.T, coordinator Config) Config {
-	coordinator.Address = "10.77.0.1:9600"
-	coordinator.WireGuard = "wg-server"
+	coordinator.Address = "[fd42::1]:9600"
 	check(os.WriteFile("/tmp/coordinator.json", jsonBytes(coordinator), 0600))
 	client := Config{State: "/state/client", Role: "client", Volume: coordinator.Volume,
-		WireGuard: "wg-client", Address: coordinator.Address, CoordinatorKey: os.Getenv("PN_SERVER")}
+		Address: coordinator.Address, ClientIP: os.Getenv("PN_WRITER")}
 	server := exec.Command("pasiv-nix-coordinator", "serve")
 	server.Env = append(os.Environ(), "PASIV_NIX_CONFIG=/tmp/coordinator.json")
 	server.Stderr = os.Stderr
@@ -394,7 +393,7 @@ func startGuestDaemon(t *testing.T, coordinator Config) Config {
 	t.Cleanup(func() { server.Process.Kill(); server.Wait() })
 	check(os.WriteFile("/tmp/client.json", jsonBytes(client), 0600))
 	t.Setenv("PASIV_NIX_CONFIG", "/tmp/client.json")
-	daemon := exec.Command("nsenter", "-t", os.Getenv("PN_CLIENT_PID"), "-n", "pasiv-nix-client", "daemon")
+	daemon := exec.Command("pasiv-nix-client", "daemon")
 	daemon.Stderr = os.Stderr
 	check(daemon.Start())
 	t.Cleanup(func() { daemon.Process.Kill(); daemon.Wait() })

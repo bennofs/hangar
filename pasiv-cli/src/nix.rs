@@ -76,8 +76,8 @@ pub struct Nix {
     /// Install or update nixosConfigurations.<name> and boot systemd
     #[arg(long, visible_alias="system", value_name="DIR#NAME", conflicts_with_all=["command","tty"])]
     nixos: Option<String>,
-    /// Coordinator address reachable from the guest
-    #[arg(long, env = "PASIV_NIX_COORDINATOR", value_name = "HOST:PORT")]
+    /// IPv6 enrollment address of a shared Pasiv coordinator
+    #[arg(long, env = "PASIV_NIX_COORDINATOR", value_name = "[IPv6]:PORT")]
     coordinator: Option<String>,
     /// Evaluate on the host and transfer derivations and sources
     #[arg(long, requires = "vm")]
@@ -339,26 +339,24 @@ fn provision(
     let api = c.api;
     let installed = store.is_some();
     progress.stage("Preparing the client disk");
-    store::prepare_disk(api, vm, store, options)?;
-    let vlan = if let Some(store) = store {
-        vm["spec"]["tty"] = json!(tty);
-        let vid = links::connect(api, store, vm)?;
-        let id = vm["vm"].as_str().context("Missing client ID")?;
-        links::bind_client(api, store, vid, id)?;
+    store::prepare_disk(api, vm, store, options, tty)?;
+    let target = if let Some(store) = store {
         *vm = api.start(vm, false, true)?;
-        Some(vid.to_string())
+        format!("[{}]:9601", store::ipv6(store)?)
     } else {
-        None
+        coordinator.context("Missing coordinator")?.to_owned()
     };
     let id = vm["vm"].as_str().context("Missing VM ID")?;
+    let incarnation = vm["incarnation"]
+        .as_str()
+        .context("Missing client incarnation")?;
     let builder = Builder { api, vm };
-    let (op, target) = match vlan.as_deref() {
-        Some(vid) => ("enroll-link", vid),
-        None => ("enroll", coordinator.context("Missing coordinator")?),
-    };
     progress.stage("Enrolling the VM with the Nix coordinator");
     let output = builder
-        .exec(&[boot(installed), op, target, id], io::empty())
+        .exec(
+            &[boot(installed), "enroll", &target, id, incarnation],
+            io::empty(),
+        )
         .context("Nix enrollment failed")?;
     let owner = std::str::from_utf8(&output)?.trim();
     ensure!(
@@ -449,10 +447,6 @@ impl Nix {
             let store = store.context("--store-size requires a managed Nix coordinator")?;
             progress.stage("Setting Nix store capacity");
             store::size(&store::internal(api)?, store, Some(bytes))?;
-        }
-        if let (Some(store), Some(vm)) = (store, existing) {
-            progress.stage("Restoring the Nix store network link");
-            links::resume(api, store, vm)?;
         }
         let installed = fresh && managed.is_some();
         let warm = if installed && warm::enabled() {
@@ -562,11 +556,6 @@ impl Nix {
         if let Err(e) = result {
             progress.stage("Cleaning up the failed Nix setup");
             if fresh {
-                if let Some(store) = store
-                    && let Err(cleanup) = links::release(api, store, &vm, None)
-                {
-                    eprintln!("pasiv: Could not release Nix links: {cleanup:#}");
-                }
                 import::discard_vm(api, &vm);
             } else if tools && let Err(stop) = api.mutate("stop", &vm, json!({})) {
                 eprintln!("pasiv: Could not stop tools VM: {stop:#}");
@@ -591,7 +580,6 @@ impl Nix {
     }
 }
 
-mod links;
 mod progress;
 mod warm;
 pub(crate) use progress::Progress;

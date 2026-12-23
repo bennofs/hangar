@@ -124,6 +124,7 @@ fn provision_packages(l: &TcpListener, store: Option<Value>, wrong_owner: bool) 
             "descriptor",
             0,
         );
+        vm["spec"]["tty"] = json!(true);
         vm["spec"]["pmem_links"] = json!({"0":{"vm":"store-id","volume":"store"}});
         assert_eq!(call(l, "update", "new", &vm)["spec"], vm["spec"]);
     }
@@ -143,92 +144,20 @@ fn provision_packages(l: &TcpListener, store: Option<Value>, wrong_owner: bool) 
         assert_eq!(args["args"][4], "descriptor");
         assert!(receive_exec(&f, "", 0).starts_with(b"#!/run/busybox"));
         call(l, "stop", "new", &vm);
-        vm["spec"]["tty"] = json!(true);
     } else {
         assert!(args["args"][2].as_str().unwrap().contains("#standalone"));
         assert!(!receive_exec(&f, "", 0).is_empty());
     }
-    let mut store = store;
-    let enroll = if let Some(store) = &mut store {
-        assert_eq!(spec["interfaces"], 2);
-        // Another client wins VID 1. Preserve that live client, an unrelated
-        // link, and reclaim only the marked link to the deleted client.
-        infra(l, "get", json!({"vms":[store],"metadata":[]}));
-        call(l, "get", "", &json!({"vms":[vm],"metadata":[]}));
-        let req = call(
-            l,
-            "update",
-            "store-id",
-            &json!({"error":"expected generation 2"}),
-        );
-        assert_eq!(req["generation"], 1);
-        assert_eq!(req["spec"]["links"]["1.1"]["vm"], "new");
-        store["generation"] = json!(2);
-        store["spec"]["links"] = json!({
-            "1.1":{"vm":"live","interface":1},
-            "1.2":{"vm":"unrelated","interface":1},
-            "1.3":{"vm":"deleted","interface":1}
-        });
-        store["spec"]["extensions"]["pasiv/nix-links"] = json!({"1.1":"live","1.3":"deleted"});
-        infra(l, "get", json!({"vms":[store],"metadata":[]}));
-        call(
-            l,
-            "get",
-            "",
-            &json!({"vms":[vm,{"vm":"live"}],"metadata":[]}),
-        );
-        store["generation"] = json!(3);
-        store["spec"]["links"]["1.3"]["vm"] = json!("new");
-        store["spec"]["extensions"]["pasiv/nix-links"]["1.3"] = json!("new");
-        let req = call(l, "update", "store-id", store);
-        assert_eq!(req["generation"], 2);
-        assert_eq!(req["allowed_extensions"], json!(["pasiv"]));
-        assert_eq!(req["spec"], store["spec"]);
-        exec(
-            l,
-            "store-id",
-            json!([INSTALLED, "coordinator-unlink", "3"]),
-            "",
-            0,
-        );
-        vm["spec"]["links"]["1"] = json!({"vm":"store-id","interface":1,"vlan":3});
-        vm["generation"] = json!(2);
-        let req = call(l, "update", "new", &vm);
-        assert_eq!(req["generation"], 1);
-        assert_eq!(req["spec"], vm["spec"]);
-        exec(
-            l,
-            "store-id",
-            json!([INSTALLED, "coordinator-link", "3", "new"]),
-            "",
-            0,
-        );
+    assert_eq!(spec["interfaces"], 1);
+    let enroll = if store.is_some() {
         assert_eq!(call(l, "start", "new", &vm)["exec"], true);
-        json!([INSTALLED, "enroll-link", "3", "new"])
+        json!([INSTALLED, "enroll", "[fd42::1]:9601", "new", "token"])
     } else {
-        json!([BOOT, "enroll", "server:9601", "new"])
+        json!([BOOT, "enroll", "[fd42::9]:9601", "new", "token"])
     };
 
     if wrong_owner {
         exec(l, "new", enroll, "other-store\n", 0);
-        let mut store = store.unwrap();
-        infra(l, "get", json!({"vms":[store],"metadata":[]}));
-        exec(
-            l,
-            "store-id",
-            json!([INSTALLED, "coordinator-unlink", "3"]),
-            "",
-            0,
-        );
-        store["spec"]["links"]
-            .as_object_mut()
-            .unwrap()
-            .remove("1.3");
-        store["spec"]["extensions"]["pasiv/nix-links"]
-            .as_object_mut()
-            .unwrap()
-            .remove("1.3");
-        assert_eq!(call(l, "update", "store-id", &store)["spec"], store["spec"]);
         call(l, "kill", "new", &json!({"status":{"state":"running"}}));
         let watch = accept(l);
         assert_eq!(
@@ -306,7 +235,7 @@ fn explicit_coordinator_and_fresh_vm_only() {
             "packages",
             "-d",
             "--coordinator",
-            "server:9601",
+            "[fd42::9]:9601",
             "--packages",
             "hello",
             "git",
@@ -340,9 +269,9 @@ fn start_store(l: &TcpListener, advertised: Option<Value>) -> Value {
     let spec = request_in(&s, INFRA)["spec"].clone();
     assert_eq!(spec["volumes"]["store"]["size_bytes"], 1u64 << 40);
     assert_eq!(spec["pmem_links"]["0"], json!({"volume":"store"}));
-    assert_eq!(spec["uplink"], "outbound");
-    assert_eq!(spec["interfaces"], 2);
-    let mut vm = json!({"vm":"store-id","spec":spec,"generation":1,"status":{"boot":"initrd"}});
+    assert_eq!(spec["uplink"], "shared");
+    assert_eq!(spec["interfaces"], 1);
+    let mut vm = json!({"vm":"store-id","spec":spec,"generation":1,"status":{"boot":"initrd","network":["192.0.2.2","192.0.2.1","fd42::1","fe80::1"]}});
     reply(&s, vm.clone());
     if let Some(url) = advertised {
         vm["status"]["weirwall_url"] = url;
@@ -429,6 +358,7 @@ fn automatic_store_delegates_only_to_the_scoped_weir_and_revokes_on_failure() {
             assert!(receive_exec(&f, "", 0).starts_with(b"\x7fELF"));
             let (f, job) = internal_exec(l, "store-id");
             assert_eq!(job["args"][5], expected_url);
+            assert_eq!(job["args"][7], "fd42::1");
             assert_eq!(receive_exec(&f, "", 0), b"pinned-source");
             let (s, headers) = http(l, "POST /weir", None);
             assert!(headers.contains("application/cbor"));
@@ -559,11 +489,10 @@ fn nixos_update_reuses_disk_and_only_uploads_tracked_flake_files() {
             let mut vm = json!({"vm":"host","spec":{"mode":"linux","init_args":["systemd"],"pmem_links":{"0":{"vm":"owner","volume":"store"}}},"status":{"state":"running"}});
             let record = json!({"extension":"pasiv/cli/v1","spec":{"owner":{"vm":"host"},"data":{"nix":"nixos"}}});
             if managed {
-                vm["spec"]["interfaces"] = json!(2);
+                vm["spec"]["interfaces"] = json!(1);
                 vm["spec"]["uplink"] = json!("outbound");
-                vm["spec"]["links"]["1"] = json!({"vm":"owner","interface":1,"vlan":253});
                 let store = json!({"vm":"owner","spec":{
-                    "uplink":"outbound","interfaces":2,"links":{"1.253":{"vm":"host","interface":1}},
+                    "uplink":"shared","interfaces":1,
                     "pmem_links":{"0":{"volume":"store"}},"volumes":{"store":{"size_bytes":1u64<<40}}
                 },"status":{"state":"running","boot":"initrd"}});
                 reply(&s, json!({"vms":[vm],"metadata":[record]}));
@@ -603,13 +532,6 @@ fn nixos_update_reuses_disk_and_only_uploads_tracked_flake_files() {
                 exec(l, "owner", json!([INSTALLED, "coordinator-ready"]), "", 0);
                 let meta = infra(l, "create", json!({}));
                 assert_eq!(meta["spec"]["data"]["policy"].as_str().unwrap().len(), 64);
-                exec(
-                    l,
-                    "owner",
-                    json!([INSTALLED, "coordinator-link", "253"]),
-                    "",
-                    0,
-                );
             } else {
                 reply(&s, json!({"vms":[vm],"metadata":[record]}));
                 infra(l, "get", json!({"vms":[],"metadata":[]}));

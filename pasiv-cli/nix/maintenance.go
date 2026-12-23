@@ -92,10 +92,10 @@ func (s *Store) releaseStopped() {
 	}
 	for _, p := range s.Peers {
 		var r clientReport
-		if load(s.reportPath(p.Key), &r) && r.Shutdown {
+		if load(s.reportPath(p.Incarnation), &r) && r.Shutdown {
 			safe(func() {
 				if s.clientVM("state", p.VM).State == "stopped" {
-					s.report(p.Key, s.Round, s.Generation, r.Private)
+					s.report(p.Incarnation, s.Round, s.Generation, r.Private)
 				}
 			})
 		}

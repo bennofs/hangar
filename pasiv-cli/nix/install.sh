@@ -48,11 +48,10 @@ if [ "$1" = init ]; then
     PATH="$system/sw/bin:/bin"
     export PATH
     umask 077
-    wg genkey > "$state/wg.key"
     cat > "$state/coordinator.json" <<JSON
 {"Role":"coordinator","State":"$state","VolumeBytes":1099511627776,"ResultBytes":17179869184,"FetcherCache":true,
- "TrustedCaches":["https://cache.nixos.org"],"WireGuard":"wg0","Address":"10.77.0.1:9600",
- "EnrollmentAddress":"10.78.0.1:9601","WireGuardPort":51820,"WeirwallURL":"$2","WeirTokenFile":"$state/token"}
+ "TrustedCaches":["https://cache.nixos.org"],"Address":"[$4]:9600",
+ "EnrollmentAddress":"[$4]:9601","WeirwallURL":"$2","WeirTokenFile":"$state/token"}
 JSON
     PASIV_NIX_CONFIG="$state/coordinator.json" "$release/coordinator/bin/pasiv-nix-coordinator" activate "$release"
     echo "$3" > "$state/release"

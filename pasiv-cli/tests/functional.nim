@@ -518,7 +518,7 @@ proc nixEnvironments() =
   # to the login origin. If that origin is unreachable from the VM, override it
   # with --guest-weirwall-url or PASIV_NIX_GUEST_WEIRWALL_URL.
   # For an existing coordinator, use
-  # --coordinator HOST:9601 or PASIV_NIX_COORDINATOR (also works over a socket).
+  # --coordinator [fd42::1]:9601 or PASIV_NIX_COORDINATOR (also works over a socket).
   if getEnv("PASIV_TEST_NIX") == "1":
     echo "14. Start a Nix environment and reuse the installed disk"
     if getEnv("PASIV_NIX_COORDINATOR") == "":
@@ -589,18 +589,22 @@ EXPR
       doAssert pasiv("nix", "--show-store-size") == $(256'i64 shl 30)
     else:
       pasiv("nix", vm, "-d", "--packages", "hello", "git")
-    # Each managed client gets a direct link on eth1 to a separate store VLAN.
-    # Both use eth0 for outbound access. The next provisioning reclaims VLANs
-    # from deleted clients. Up to 253 managed clients can share one store.
+    # The store accepts connections on its shared Pasiv IPv6 address.
+    # Clients only need outbound access. PMEM still carries the store data.
     if getEnv("PASIV_NIX_COORDINATOR") == "":
       let client = inspect(vm)
       let store = coordinator()
+      doAssert client["spec"]["uplink"] == %"outbound"
+      doAssert store["spec"]["uplink"] == %"shared"
       for item in [client, store]:
-        doAssert item["spec"]["uplink"] == %"outbound" and item["spec"]["interfaces"].getInt >= 2
-      let link = client["spec"]["links"]["1"]
-      doAssert link["vm"] == store["vm"] and link["interface"] == %1
-      doAssert link["vlan"].getInt in 1..253
-      doAssert store["spec"]["links"]["1." & $link["vlan"]] == %*{"vm":client["vm"], "interface":1}
+        doAssert item["spec"]["interfaces"] == %1
+        doAssert not item["spec"].hasKey("links") or item["spec"]["links"].len == 0
+      doAssert client["spec"]["pmem_links"]["0"]["vm"] == store["vm"]
+      # The binding reserves this address until the store drops the reader.
+      let members = parseJson(pasiv("--namespace", internal, "exec", "--tty=false",
+        "_nix_store", "/bin/pasiv-nix-coordinator", "list"))
+      doAssert members.elems.anyIt(it["VM"] == client["vm"] and
+        it["Incarnation"] == client["incarnation"] and it["IP"] == client["status"]["network"][2])
     pasiv("exec", vm, "hello")
     pasiv("exec", vm, "git", "--version")
     pasiv("stop", vm)

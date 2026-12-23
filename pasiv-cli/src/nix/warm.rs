@@ -16,13 +16,6 @@ fn now() -> u64 {
         .as_secs()
 }
 
-fn discard(api: &Api, store: &Value, vm: &Value) {
-    if let Err(e) = links::release(api, store, vm, None) {
-        eprintln!("pasiv: Could not release warm client link ({e:#})");
-    }
-    import::discard_vm(api, vm);
-}
-
 // A standby is already the future user VM. Its reservation lives with the
 // coordinator, so claiming it neither changes identity nor copies live links.
 pub(super) fn fill(c: &Catalog, options: &StoreOptions, progress: &Progress) -> Result<()> {
@@ -55,7 +48,7 @@ pub(super) fn fill(c: &Catalog, options: &StoreOptions, progress: &Progress) -> 
         if take(&infra, &slot)?
             && let Some(vm) = vm
         {
-            discard(c.api, &store.vm, vm)
+            import::discard_vm(c.api, vm)
         }
     }
     let mut vm = store::client(c.api)?;
@@ -86,7 +79,7 @@ pub(super) fn fill(c: &Catalog, options: &StoreOptions, progress: &Progress) -> 
     })()
     .inspect_err(|_| {
         let _ = take(&infra, &slot);
-        discard(c.api, &store.vm, &vm)
+        import::discard_vm(c.api, &vm)
     })?;
     store::save_global(
         &infra,
@@ -108,7 +101,7 @@ fn usable(vm: &Value, store: &store::Managed, data: &Value) -> bool {
         && vm["status"]["state"] == "running"
         && vm["status"]["boot"] == "exec"
         && vm["spec"]["pmem_links"]["0"] == json!({"vm":store.vm["vm"],"volume":"store"})
-        && vm["spec"]["links"]["1"]["vm"] == store.vm["vm"]
+        && vm["spec"]["uplink"] == "outbound"
 }
 
 fn take(api: &Api, slot: &Value) -> Result<bool> {
@@ -143,7 +136,7 @@ pub(super) fn claim(
         return Ok(None);
     };
     if !usable(vm, store, data) {
-        discard(c.api, &store.vm, vm);
+        import::discard_vm(c.api, vm);
         return Ok(None);
     }
     progress.stage("Claiming the pre-warmed Nix client");

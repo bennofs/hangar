@@ -16,25 +16,24 @@ import (
 )
 
 type Config struct {
-	arena                              *cloneArena
-	claims                             *cacheClaims
-	hints                              chan fetchBatch
-	FetcherCache                       bool
-	Workers, GCHigh, GCLow             int
-	poolSlots                          workers
-	EnrollmentAddress, WeirTokenFile   string
-	WireGuardPort                      uint16
-	ClientIP, Endpoint, VM             string
-	Role                               string
-	WeirwallURL, Weir, CredentialFile  string
-	TrustedCaches                      []string
-	Clients                            []string
-	peer                               string
-	Socket                             string
-	State, Volume, Result              string
-	WireGuard, Address, CoordinatorKey string
-	AppendOnlyClients                  []string
-	ResultBytes, VolumeBytes           int64
+	arena                             *cloneArena
+	claims                            *cacheClaims
+	hints                             chan fetchBatch
+	FetcherCache                      bool
+	Workers, GCHigh, GCLow            int
+	poolSlots                         workers
+	EnrollmentAddress, WeirTokenFile  string
+	ClientIP, Incarnation, VM         string
+	Role                              string
+	WeirwallURL, Weir, CredentialFile string
+	TrustedCaches                     []string
+	Clients                           []string
+	peer                              string
+	Socket                            string
+	State, Volume, Result             string
+	Address                           string
+	AppendOnlyClients                 []string
+	ResultBytes, VolumeBytes          int64
 }
 type Tombstone struct{ Hash, Source string }
 

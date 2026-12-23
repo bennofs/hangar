@@ -25,6 +25,7 @@ func (c Config) rpc(req Request, inputs map[string]Info) Response {
 	}
 	out := bufio.NewReader(in)
 	enc := json.NewEncoder(in)
+	req.Incarnation = c.Incarnation
 	check(enc.Encode(req))
 	if req.Op == "sync" {
 		response := receive(out, printStatus)
@@ -215,9 +216,6 @@ func (c Config) Client(argv []string) {
 	require(len(argv) > 0, "usage: pasiv-nix-client daemon|sync|prune")
 	op, args := argv[0], argv[1:]
 	switch op {
-	case "connect":
-		c.connect()
-		return
 	case "shutdown":
 		c.reportRoots(true)
 		return

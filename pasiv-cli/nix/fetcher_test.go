@@ -63,8 +63,8 @@ func TestLegacyFetcherPins(t *testing.T) {
 	s := fixture(t)
 	s.EnrollmentAddress = ":9601"
 	vm := strings.Repeat("b", 24)
-	s.peer = "trusted-wireguard-key"
-	s.Peers = []member{{VM: vm, Key: s.peer}}
+	s.peer = "client-incarnation"
+	s.Peers = []member{{VM: vm, Incarnation: s.peer}}
 	var stopped atomic.Bool
 	testClientWeir(t, s, func(req map[string]string) string {
 		if req["action"] != "state" || req["vm"] != vm {

@@ -227,7 +227,8 @@ func (s *Store) realise(drv string, g *buildGraph) []string {
 
 // Newline-framed control messages with explicitly sized binary source bodies.
 type Request struct {
-	Hints []fetchHint `json:",omitempty"`
+	Incarnation string      `json:",omitempty"`
+	Hints       []fetchHint `json:",omitempty"`
 
 	Boot     string   `json:",omitempty"`
 	Roots    []string `json:",omitempty"`
@@ -278,7 +279,7 @@ func (s *Store) serve(in io.Reader, out io.Writer) {
 		defer shared(s.State + "/gc.lock")()
 		s.refresh()
 		if s.dynamic() {
-			require(slices.Contains(s.Clients, s.peer), "unknown dynamic peer")
+			require(req.Incarnation == s.peer && slices.Contains(s.Clients, s.peer), "client incarnation changed")
 		}
 	}
 	s.events = out
@@ -351,7 +352,7 @@ func (s *Store) serve(in io.Reader, out io.Writer) {
 	case "bootstrap":
 		require(s.dynamic() && req.Boot != "", "expected managed client")
 		for _, p := range s.Peers {
-			if p.Key == s.peer {
+			if p.Incarnation == s.peer {
 				r := s.offerBoot(p.VM, req.Boot, req.Path)
 				reply.Release = &r
 				break

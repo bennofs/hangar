@@ -103,6 +103,14 @@ pub(super) struct Managed {
     pub release: String,
 }
 
+pub(super) fn ipv6(vm: &Value) -> Result<std::net::Ipv6Addr> {
+    vm["status"]["network"][2]
+        .as_str()
+        .context("Missing Pasiv IPv6 address")?
+        .parse()
+        .context("Invalid Pasiv IPv6 address")
+}
+
 fn ready(api: &Api, vm: &Value) -> Result<()> {
     for _ in 0..120 {
         match (Builder { api, vm }).exec(&[INSTALLED_BOOT, "coordinator-ready"], io::empty()) {
@@ -120,7 +128,7 @@ fn ready(api: &Api, vm: &Value) -> Result<()> {
 }
 
 pub(super) fn client(api: &Api) -> Result<Value> {
-    api.create(&json!({"mode":"linux","init_args":["container"],"uplink":"outbound","interfaces":2,"pmems":1,"volumes":{"root":{}},"disk":{"volume":"root"}}))
+    api.create(&json!({"mode":"linux","init_args":["container"],"uplink":"outbound","interfaces":1,"pmems":1,"volumes":{"root":{}},"disk":{"volume":"root"}}))
 }
 
 fn format_disk(guest: &Builder) -> Result<()> {
@@ -133,6 +141,7 @@ pub(super) fn prepare_disk(
     vm: &mut Value,
     store: Option<&Value>,
     o: &StoreOptions,
+    tty: bool,
 ) -> Result<()> {
     let id = vm["vm"].as_str().context("Missing client ID")?;
     let desc = if let Some(store) = store {
@@ -153,6 +162,7 @@ pub(super) fn prepare_disk(
             io::empty(),
         )?;
         let mut spec = vm["spec"].clone();
+        spec["tty"] = json!(tty);
         spec["pmem_links"]["0"] = json!({"vm":store["vm"],"volume":"store"});
         *vm = api.mutate("update", vm, json!({"spec":spec}))?;
         Some(String::from_utf8(bytes)?)
@@ -279,8 +289,7 @@ pub(super) fn ensure_running(
         let spec = &vm["spec"];
         ensure!(
             catalog.record(vm)["nix"] == "store"
-                && spec["uplink"] == "outbound"
-                && spec["interfaces"].as_u64().unwrap_or(0) >= 2
+                && spec["uplink"] == "shared"
                 && spec["pmem_links"]["0"] == json!({"volume":"store"})
                 && spec["volumes"]["store"]["size_bytes"] == STORE_BYTES
                 && spec["init_args"][0] == "systemd",
@@ -352,8 +361,8 @@ pub(super) fn ensure_running(
         ensure!(wasm.is_some(), "Missing Nix Weirwall policy");
         progress.stage("Installing the shared Nix store in the tools initrd");
         let vm = api.create(&json!({
-            "mode":"linux","init_args":["systemd"],"interfaces":2,
-            "uplink":"outbound","pmems":1,
+            "mode":"linux","init_args":["systemd"],"interfaces":1,
+            "uplink":"shared","pmems":1,
             "volumes":{"root":{},"store":{"size_bytes":STORE_BYTES}},
             "disk":{"volume":"root"},"pmem_links":{"0":{"volume":"store"}}
         }))?;
@@ -373,7 +382,16 @@ pub(super) fn ensure_running(
             let guest = Builder { api, vm: &tools };
             format_disk(&guest)?;
             guest.exec(
-                &["sh", "-ec", INSTALL, "install", "init", url, &release],
+                &[
+                    "sh",
+                    "-ec",
+                    INSTALL,
+                    "install",
+                    "init",
+                    url,
+                    &release,
+                    &ipv6(&tools)?.to_string(),
+                ],
                 source(options)?,
             )?;
             let grant = token.insert(delegate(&vm)?);

@@ -130,7 +130,7 @@ func (c Config) relayFetches() {
 			conn := c.dialCoordinator()
 			defer conn.Close()
 			check(conn.SetDeadline(time.Now().Add(3 * time.Second)))
-			check(json.NewEncoder(conn).Encode(Request{Op: "fetch", Hints: hints}))
+			check(json.NewEncoder(conn).Encode(Request{Op: "fetch", Hints: hints, Incarnation: c.Incarnation}))
 			receive(bufio.NewReader(conn), func(string) {})
 		})
 	}

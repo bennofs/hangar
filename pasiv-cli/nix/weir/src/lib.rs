@@ -191,6 +191,7 @@ impl Pasiv<'_> {
             .client_namespace
             .as_ref()
             .unwrap_or(&self.cfg.namespace);
+        let mut response = fields([("owner", text(&self.cfg.owner))]);
         let state = match action.as_str() {
             "bind" | "unbind" => {
                 let incarnation = incarnation.ok_or_else(malformed)?;
@@ -209,7 +210,7 @@ impl Pasiv<'_> {
                 reply(&conn).await?;
                 action.clone()
             }
-            "state" | "grant" => {
+            "state" | "grant" | "identity" => {
                 let conn = self.ctx.open("pasiv");
                 conn.send(
                     to_vec(&fields([
@@ -223,7 +224,23 @@ impl Pasiv<'_> {
                 );
                 let bytes = conn.recv().await?.ok_or_else(malformed)?;
                 let mut info: Fields = from_slice(&bytes).map_err(|_| malformed())?;
-                client_state(&mut info, &vm)?
+                let state = client_state(&mut info, &vm)?;
+                if action == "identity" {
+                    let Some(Value::Text(incarnation)) = info.remove(&text("incarnation")) else {
+                        return Err(malformed());
+                    };
+                    let Some(Value::Array(network)) =
+                        child(&mut info, "status")?.get(&text("network"))
+                    else {
+                        return Err(malformed());
+                    };
+                    let Some(Value::Text(ip)) = network.get(2) else {
+                        return Err(malformed());
+                    };
+                    response.insert(text("ip"), text(ip));
+                    response.insert(text("incarnation"), text(&incarnation));
+                }
+                state
             }
             "revoke" => "revoked".to_string(),
             _ => return Err(Denial::new(400, "invalid client action")),
@@ -249,13 +266,8 @@ impl Pasiv<'_> {
             })
             .await?;
         }
-        self.ctx.respond(
-            to_vec(&fields([
-                ("state", text(&state)),
-                ("owner", text(&self.cfg.owner)),
-            ]))
-            .unwrap(),
-        );
+        response.insert(text("state"), text(&state));
+        self.ctx.respond(to_vec(&response).unwrap());
         Ok(())
     }
 

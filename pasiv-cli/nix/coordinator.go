@@ -13,23 +13,23 @@ import (
 	"syscall"
 )
 
-func (c Config) authorizedKeys() []string {
+func (c Config) authorizedAddresses() []string {
 	if c.dynamic() {
 		require(len(c.Clients) == 0 && len(c.AppendOnlyClients) == 0, "dynamic clients cannot be mixed with static clients")
 		return nil
 	}
-	keys := c.Clients
-	if len(keys) == 0 {
-		keys = c.AppendOnlyClients
+	addresses := c.Clients
+	if len(addresses) == 0 {
+		addresses = c.AppendOnlyClients
 	} else {
 		require(len(c.AppendOnlyClients) == 0, "cannot mix GC and append-only clients")
 	}
-	require(len(keys) > 0, "no authorized WireGuard clients")
-	for i, key := range keys {
-		checkKey(key)
-		require(!slices.Contains(keys[:i], key), "duplicate client key")
+	require(len(addresses) > 0, "no authorized IPv6 clients")
+	for i, ip := range addresses {
+		ipv6(ip)
+		require(!slices.Contains(addresses[:i], ip), "duplicate client address")
 	}
-	return keys
+	return addresses
 }
 
 func (c Config) Coordinator(args []string) {
@@ -37,7 +37,7 @@ func (c Config) Coordinator(args []string) {
 		c.installPolicy(args[1], must(io.ReadAll(io.LimitReader(os.Stdin, 65536))))
 		return
 	}
-	keys := c.authorizedKeys()
+	addresses := c.authorizedAddresses()
 	if c.managed() {
 		c.thresholds()
 		check(os.MkdirAll(c.State+"/reports", 0700))
@@ -82,8 +82,8 @@ func (c Config) Coordinator(args []string) {
 			check(json.NewEncoder(os.Stdout).Encode(append([]member{}, s.Peers...)))
 			return
 		case "add":
-			require(len(args) == 3, "add VM_ID PUBLIC_KEY")
-			check(json.NewEncoder(os.Stdout).Encode(s.addMember(args[1], args[2])))
+			require(len(args) == 3, "add VM_ID INCARNATION")
+			check(json.NewEncoder(os.Stdout).Encode(s.enrollMember(args[1], args[2], "")))
 			return
 		case "delete":
 			require(len(args) == 2, "delete VM_ID")
@@ -95,7 +95,7 @@ func (c Config) Coordinator(args []string) {
 		s.collect(args[1:])
 		return
 	}
-	require(len(args) == 1 && args[0] == "serve", "usage: pasiv-nix-coordinator serve|gc [keep-path ...]|store-size [BYTES]|list|add VM_ID PUBLIC_KEY|delete VM_ID")
+	require(len(args) == 1 && args[0] == "serve", "usage: pasiv-nix-coordinator serve|gc [keep-path ...]|store-size [BYTES]|list|add VM_ID INCARNATION|delete VM_ID")
 	c.arena = &cloneArena{}
 	s.recoverPublication()
 	stop := make(chan os.Signal, 1)
@@ -103,8 +103,10 @@ func (c Config) Coordinator(args []string) {
 	defer signal.Stop(stop)
 	var enrollment net.Listener
 	if c.dynamic() {
-		s.restorePeers()
-		l := must(net.Listen("tcp", c.EnrollmentAddress))
+		s.restoreMembers()
+		addr := endpoint(c.EnrollmentAddress)
+		require(addr.Addr() == endpoint(c.Address).Addr(), "enrollment and RPC addresses differ")
+		l := must(net.Listen("tcp6", addr.String()))
 		enrollment = l
 		defer l.Close()
 		go c.enrollments(l)
@@ -126,13 +128,13 @@ func (c Config) Coordinator(args []string) {
 		}
 		listener.Close()
 	}()
-	c.acceptClients(listener, keys)
+	c.acceptClients(listener, addresses)
 	// Systemd sends SIGTERM only to the coordinator. All in-flight RPCs,
 	// including workers, retain shared GC leases until publication finishes.
 	lock(c.State + "/gc.lock")()
 }
 
-func (c Config) acceptClients(l net.Listener, keys []string) {
+func (c Config) acceptClients(l net.Listener, addresses []string) {
 	if c.poolSlots == nil {
 		c.poolSlots = c.workerPool()
 	}
@@ -145,22 +147,27 @@ func (c Config) acceptClients(l net.Listener, keys []string) {
 			}
 			check(err)
 		}
-		go c.session(conn, keys)
+		go c.session(conn, addresses)
 	}
 }
 
 // Each connection owns its own catalog snapshot, volume descriptor,
 // identity and event sink. Only durable state and file locks are shared.
-func (c Config) session(conn net.Conn, keys []string) {
+func (c Config) session(conn net.Conn, addresses []string) {
 	defer conn.Close()
 	defer func() {
 		if err := recover(); err != nil {
 			fmt.Fprintln(os.Stderr, "coordinator session:", err)
 		}
 	}()
-	c.peer = c.wireGuardPeer(conn.RemoteAddr().(*net.TCPAddr).AddrPort().Addr().Unmap())
-	require(c.dynamic() || slices.Contains(keys, c.peer), "unauthorized WireGuard peer")
+	ip := conn.RemoteAddr().(*net.TCPAddr).AddrPort().Addr().String()
+	require(c.dynamic() || slices.Contains(addresses, ip), "unauthorized IPv6 client")
 	s := openStore(c)
 	defer s.f.Close()
+	if c.dynamic() {
+		s.peer = s.clientIncarnation(ip)
+	} else {
+		s.peer = ip
+	}
 	s.serve(conn, conn)
 }

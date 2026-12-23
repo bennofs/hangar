@@ -9,7 +9,6 @@ package=${PN_PACKAGE:-$(nix build --no-link --print-out-paths .)}
 tmp=$(mktemp -d)
 trap 'chmod -R u+w "$tmp"; rm -rf "$tmp"' EXIT
 mkdir "$tmp/tree"
-cp test-wireguard.sh "$tmp/tree/"
 CGO_ENABLED=0 go test -c -o "$tmp/tree/test"
 (
   cd "$tmp/tree"
@@ -49,7 +48,7 @@ CGO_ENABLED=0 go test -c -o "$tmp/tree/test"
   cp /etc/mke2fs.conf etc/
   cp /usr/bin/find bin/gnu-find
   { ldd /usr/sbin/dmsetup; ldd /usr/sbin/mkfs.ext4; ldd /usr/sbin/losetup; ldd /usr/bin/find; } | grep -o '/[^ ]*' | sort -u | xargs cp -L --parents -t .
-  for tool in ip wg nsenter unshare; do
+  for tool in ip nsenter unshare; do
     rm -f "bin/$tool"
     cp -L "$(command -v "$tool")" "bin/$tool"
     ldd "bin/$tool" | grep -o '/[^ ]*' | sort -u | xargs cp -L --parents -t .
@@ -94,9 +93,9 @@ case "$(cat /proc/cmdline)" in
 esac
 case "$testname" in
   TestGuest|TestGuestCompatibility)
-    modprobe wireguard || poweroff -f
-    . /test-wireguard.sh
-    set +eu
+    export PN_WRITER=fd42::2 PN_READER=fd42::3
+    ip -6 addr add fd42::1/128 dev lo || poweroff -f
+    ip -6 addr add "$PN_WRITER/128" dev lo || poweroff -f
     device=$(losetup -r -f --show /etc/pasiv-nix-bootstrap.erofs) || poweroff -f
     mount -t erofs -o ro "$device" /nix/store || poweroff -f
     losetup -d "$device" || poweroff -f
