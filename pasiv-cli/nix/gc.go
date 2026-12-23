@@ -199,6 +199,10 @@ func (s *Store) collectLocked(roots []string) {
 	var end int64
 	require(load(s.State+"/tail", &end), "missing allocation journal")
 	merged := s.layer(s.Objects, end)
+	if dead > 0 {
+		s.Database = nil
+	}
+	s.nextGeneration(nil)
 	// All writers are fenced, including uncertain remote clones. Subtract
 	// live files, new metadata and already-free space from the allocated
 	// prefix. This also retires partial imports, unused slab tails and old
@@ -212,12 +216,11 @@ func (s *Store) collectLocked(roots []string) {
 	}
 	used = append(used, s.legacyFetcherPins()...)
 	used = append(used, s.arenaMetadata())
-	used = append(used, s.databaseSeed().Data)
+	used = append(used, s.Database.extent())
 	used = append(used, s.pool().Free...)
 	s.Retired = subtract([]Extent{{2 * block, end - 2*block}}, ranges(used))
 	s.Deltas = nil
 	s.Merged = merged
-	s.Generation++
 	s.Round = s.Generation
 	check(s.f.Sync())
 	save(s.State+"/catalog", s.Catalog)

@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"os"
 	"strings"
-	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -19,70 +18,105 @@ type databaseSeed struct {
 	Schema            string
 }
 
-func (c Config) databaseSeed() (seed databaseSeed) {
-	load(c.State+"/database-seed", &seed)
-	return
-}
-
-// The background publisher may reuse its extent while builders are still
-// booting. Keep one verified copy for this graph under its existing GC lease.
-// A later generation can then serve new clients without waiting for builds.
-func (b *stagedBuild) database(s *Store) *databaseSeed {
-	b.seedMu.Lock()
-	defer b.seedMu.Unlock()
-	if b.seed == nil {
-		safe(func() {
-			seed := s.databaseSeed()
-			if seed.Generation != s.Generation || seed.Data.Length == 0 {
-				return
-			}
-			volume := s.openMetadata()
-			defer volume.Close()
-			data := readMetadata(volume, seed.Data)
-			if sha256.Sum256(data) != seed.Digest {
-				return
-			}
-			seed.Data = s.append(data)
-			check(s.f.Sync())
-			b.seed = &seed
-		})
+func (seed *databaseSeed) extent() Extent {
+	if seed == nil {
+		return Extent{}
 	}
-	return b.seed
+	return seed.Data
 }
 
-func (c Config) refreshDatabases() {
-	for {
-		safe(func() {
-			if c.manifest().Generation == c.databaseSeed().Generation {
-				return
-			}
-			s := openStore(c)
-			defer s.f.Close()
-			s.publishDatabase(must(os.ReadFile("/etc/pasiv-nix-registration")))
-		})
-		time.Sleep(5 * time.Second)
+// Recover a catalog committed before a crash in announce, or upgrade a
+// catalog that predates inline snapshots. Do this before accepting readers.
+func (s *Store) recoverPublication() {
+	defer shared(s.State + "/gc.lock")()
+	defer lock(s.State + "/publish.lock")()
+	s.refresh()
+	if s.Generation == 0 {
+		return
 	}
+	old := s.Database
+	s.prepareDatabase(s.Generation, nil)
+	if old != s.Database {
+		check(s.f.Sync())
+		save(s.State+"/catalog", s.Catalog)
+	}
+	s.announce()
 }
 
-// Build an isolated SQLite database from the same immutable catalog as the
-// merged layer. The daemon's own database contains unrelated private inputs.
-func (s *Store) loadDatabase(dir string, bootstrap []byte) {
+// The publication lock (or exclusive GC lease) covers the layer, its
+// registrations and this snapshot through the durable catalog commit.
+func (s *Store) nextGeneration(fresh map[string]*Object) {
+	previous := s.Generation
+	s.Generation++
+	s.prepareDatabase(previous, fresh)
+}
+
+// Never carry a stale database forward on failure. The layer always
+// contains the full registrations needed for a conventional import.
+func (s *Store) prepareDatabase(previous int, fresh map[string]*Object) {
+	old := s.Database
+	s.Database = nil
+	if s.Role != "coordinator" {
+		return
+	}
+	safe(func() {
+		// Managed activation starts in the tools initrd before NixOS
+		// installs the empty bootstrap registration.
+		bootstrap, err := os.ReadFile("/etc/pasiv-nix-registration")
+		if !os.IsNotExist(err) {
+			check(err)
+		}
+		if old != nil && old.Generation == previous && old.Bootstrap == sha256.Sum256(bootstrap) {
+			safe(func() { s.Database = s.extendDatabase(old, bootstrap, fresh) })
+		}
+		if s.Database == nil {
+			s.Database = s.buildDatabase(bootstrap, s.Objects, nil, "")
+		}
+	})
+}
+
+func (s *Store) extendDatabase(old *databaseSeed, bootstrap []byte, fresh map[string]*Object) *databaseSeed {
+	volume := s.openMetadata()
+	defer volume.Close()
+	data := old.read(volume)
+	if len(fresh) > 0 {
+		return s.buildDatabase(bootstrap, fresh, data, old.Schema)
+	}
+	if old.Generation == s.Generation {
+		return old
+	}
+	// Release changes and collections without removals can share the bytes.
+	next := *old
+	next.Generation = s.Generation
+	return &next
+}
+
+func (s *Store) loadRegistrations(dir string, bootstrap []byte, objects map[string]*Object) {
 	// Nix reads each derivation while loading its output mappings. Link
 	// the validated files into the temporary store before loading the DB.
 	check(os.MkdirAll(dir+"/nix/store", 0755))
-	for p := range s.Objects {
+	for p := range objects {
 		if strings.HasSuffix(p, ".drv") {
 			check(os.Link(s.State+"/nix"+p, dir+p))
 		}
 	}
-	run(append(bootstrap, registration(s.Objects)...), "nix-store", "--store", dir, "--load-db")
+	run(append(bootstrap, registration(objects)...), "nix-store", "--store", dir, "--load-db")
 }
 
-func (s *Store) publishDatabase(bootstrap []byte) {
+// Only the coordinator writes this scratch store. Never open the shared
+// extent as a writable SQLite file or import the validation store's DB.
+func (s *Store) buildDatabase(bootstrap []byte, objects map[string]*Object, base []byte, schema string) *databaseSeed {
 	dir := must(os.MkdirTemp(s.State, "pasiv-db-"))
 	defer os.RemoveAll(dir)
-	s.loadDatabase(dir, bootstrap)
 	db := dir + "/nix/var/nix/db/"
+	if base != nil {
+		check(os.MkdirAll(db, 0755))
+		check(os.WriteFile(db+"schema", []byte(schema), 0644))
+		check(os.WriteFile(db+"db.sqlite", base, 0644))
+		s.loadRegistrations(dir, nil, objects)
+	} else {
+		s.loadRegistrations(dir, bootstrap, objects)
+	}
 	// The last connection must have checkpointed all SQLite transactions.
 	if fi, err := os.Stat(db + "db.sqlite-wal"); !os.IsNotExist(err) {
 		check(err)
@@ -94,31 +128,25 @@ func (s *Store) publishDatabase(bootstrap []byte) {
 	require(n > 0 && n%block == 0, "invalid database size")
 	seed := databaseSeed{Generation: s.Generation, Bootstrap: sha256.Sum256(bootstrap),
 		Digest: sha256.Sum256(data), Schema: string(must(os.ReadFile(db + "schema")))}
-	defer shared(s.State + "/gc.lock")()
-	if s.manifest().Generation != s.Generation {
-		return
-	}
-	// Readers verify their private copy. If another publication overtakes a
-	// paused reader it can always fall back to the layer's registration.
-	old := s.databaseSeed()
-	pos := old.Data.Offset
-	if old.Data.Length < n {
-		pos = s.reserve(n)
-	}
-	seed.Data = Extent{pos, n}
-	put(s.f, pos, data)
-	check(s.f.Sync())
-	save(s.State+"/database-seed", seed)
+	// Keep published extents immutable until GC. An in-flight builder
+	// graph can use its original view through its existing shared lease.
+	seed.Data = s.append(data)
+	return &seed
+}
+
+func (seed databaseSeed) read(volume *os.File) []byte {
+	e := seed.Data
+	require(e.Offset >= 2*block && e.Offset%block == 0 && e.Length > 0 && e.Length <= maxMetadata && e.Length%block == 0, "invalid database seed")
+	data := readMetadata(volume, e)
+	require(sha256.Sum256(data) == seed.Digest, "stale database seed")
+	return data
 }
 
 func (seed databaseSeed) install(volume *os.File, state string, bootstrap []byte) {
-	e := seed.Data
-	require(e.Offset >= 2*block && e.Offset%block == 0 && e.Length > 0 && e.Length <= maxMetadata && e.Length%block == 0, "invalid database seed")
 	require(sha256.Sum256(bootstrap) == seed.Bootstrap, "different bootstrap")
 	db := state + "/nix-state/db"
 	require(string(must(os.ReadFile(db+"/schema"))) == seed.Schema, "different database schema")
-	data := readMetadata(volume, e)
-	require(sha256.Sum256(data) == seed.Digest, "stale database seed")
+	data := seed.read(volume)
 	// Swap as a directory so no old WAL or shared memory file is visible.
 	tmp := must(os.MkdirTemp(state+"/nix-state", ".db-"))
 	defer os.RemoveAll(tmp)

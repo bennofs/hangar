@@ -89,7 +89,7 @@ func (s *Store) activate(path string) {
 	}
 	// A release-only publication has no delta. Force readers spanning it to
 	// reload the merged view instead of indexing the preceding delta.
-	s.Generation++
+	s.nextGeneration(nil)
 	s.Deltas = nil
 	check(s.f.Sync())
 	save(s.State+"/catalog", s.Catalog)
@@ -234,7 +234,7 @@ func (s *Store) buildRelease(src string) string {
 	s.refresh()
 	dir := must(os.MkdirTemp(s.State, "upgrade-cache-"))
 	defer os.RemoveAll(dir)
-	s.loadDatabase(dir, nil)
+	s.loadRegistrations(dir, nil, s.Objects)
 	fd := s.lower(s.Merged, s.Volume)
 	defer unix.Close(fd)
 	mount := dir + "/nix/store"

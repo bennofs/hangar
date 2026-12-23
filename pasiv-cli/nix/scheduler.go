@@ -190,9 +190,6 @@ func (s *Store) realise(drv string, g *buildGraph) []string {
 		view.Layers = append(view.Layers, s.layer(extra, end))
 		check(s.f.Sync())
 	}
-	if g.staged != nil && s.Current.ID != "" {
-		view.Database = g.staged.database(s)
-	}
 	extent := launch(Job{Drv: drv, Outputs: outputs, View: view})
 	reader, release := s.readClone(extent)
 	defer release()
@@ -402,9 +399,6 @@ func (s *Store) serve(in io.Reader, out io.Writer) {
 		if s.FetcherCache {
 			if p := s.fetcher().Image; s.Objects[p] != nil {
 				reply.FetcherPath = p
-			}
-			if db := s.databaseSeed(); db.Generation != 0 && db.Generation == s.Generation {
-				reply.View.Database = &db
 			}
 		}
 	}

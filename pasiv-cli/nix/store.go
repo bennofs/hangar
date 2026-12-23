@@ -63,6 +63,7 @@ type View struct {
 	Layers     []Layer
 }
 type Catalog struct {
+	Database          *databaseSeed `cbor:",omitempty"`
 	Current, Previous Release
 	Peers             []member
 	Dynamic           bool
@@ -237,7 +238,7 @@ func (s *Store) publish(records map[string]*Object) {
 	if len(fresh) != len(s.Objects) {
 		delta = s.layer(fresh, end)
 	}
-	s.Generation++
+	s.nextGeneration(fresh)
 	s.Deltas = append(s.Deltas, delta)
 	if len(s.Deltas) > 8 {
 		s.Deltas = s.Deltas[1:]
@@ -253,6 +254,7 @@ func (s *Catalog) view(since int) View {
 	v := View{Generation: s.Generation, Round: s.Round}
 	if s.Generation > 0 {
 		v.Reset = true
+		v.Database = s.Database
 		v.Layers = []Layer{s.Merged}
 	}
 	return v

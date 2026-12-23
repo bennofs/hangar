@@ -204,7 +204,7 @@ func (s *Store) autoCollect() {
 	if used*100 < capacity*high {
 		return
 	}
-	meta := s.arenaMetadata().Length + bytesIn(s.Merged.metadata()) + bytesIn(s.legacyFetcherPins()) + s.databaseSeed().Data.Length
+	meta := s.arenaMetadata().Length + bytesIn(s.Merged.metadata()) + bytesIn(s.legacyFetcherPins()) + s.Database.extent().Length
 	budget := capacity*low/100 - 2*block - meta - bytesIn(pool.Retired)
 	keep := s.lru(s.reportedRoots(), budget)
 	if len(keep) == len(s.Objects) {

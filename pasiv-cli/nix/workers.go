@@ -312,8 +312,6 @@ func (w workers) verify(count int, task func(int)) {
 // Keep its immutable starting image and verified results separate. Disposable
 // workers only need an extra layer for new objects in their input closure.
 type stagedBuild struct {
-	seedMu  sync.Mutex
-	seed    *databaseSeed
 	mu      sync.Mutex
 	records map[string]*Object
 }

@@ -148,12 +148,17 @@ requested outputs and register GC roots. The native Nix evaluation cache
 remains private to that client.
 Explicit local evaluation skips the guest fetcher cache.
 
-The coordinator also prepares an isolated SQLite store database from the
-bootstrap registration and the published store catalog. It checks for a
-new generation every five seconds. Fresh clients verify the generation,
-schema, bootstrap and checksum before installing a private copy. Missing
-or incompatible snapshots fall back to normal registration. Returning
-clients always keep their private database and unpublished paths.
+Each store generation publishes its layers and a checkpointed SQLite
+snapshot together. The coordinator applies new registrations to a private
+copy of the previous snapshot and rebuilds from the live catalog after
+removals. Startup repairs missing or damaged snapshots before serving
+clients. GC reclaims obsolete copies after readers release them.
+
+Fresh clients and disposable builders verify the generation, schema,
+bootstrap and checksum before installing a private copy. Builders then
+register any additional staged inputs. Missing or incompatible snapshots
+fall back to normal registration. Returning clients always keep their
+private database and unpublished paths.
 
 ### Dynamic enrollment
 

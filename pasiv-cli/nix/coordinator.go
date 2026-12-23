@@ -97,6 +97,7 @@ func (c Config) Coordinator(args []string) {
 	}
 	require(len(args) == 1 && args[0] == "serve", "usage: pasiv-nix-coordinator serve|gc [keep-path ...]|store-size [BYTES]|list|add VM_ID PUBLIC_KEY|delete VM_ID")
 	c.arena = &cloneArena{}
+	s.recoverPublication()
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGTERM)
 	defer signal.Stop(stop)
@@ -114,7 +115,6 @@ func (c Config) Coordinator(args []string) {
 		if c.FetcherCache {
 			c.hints = make(chan fetchBatch, 64)
 			go c.refreshFetchers()
-			go c.refreshDatabases()
 		}
 	}
 	listener := c.listen()
