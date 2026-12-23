@@ -1,7 +1,10 @@
 # Building and testing Pasiv
 
 Run `./build` for the default flake package or `./build --dev` for a native
-Cargo build of the host daemon with the same Nix guest and runtime closure.
+Cargo build of the host binaries with the same Nix guest and runtime closure.
+Keep `pasiv-router` (DHCP and IPv6 advertisements) and `pasiv-pmem`
+(checkpoint gate) beside the real `pasivd` executable. The daemon starts
+them directly as per-VM systemd services. Both builds arrange this automatically.
 The wrapper serializes builds across worktrees. Run
 `cargo test --workspace --all-features` for local tests.
 

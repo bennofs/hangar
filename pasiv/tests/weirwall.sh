@@ -1,4 +1,4 @@
-# Run by network::weirwall::tests::live_forwarding in a fresh host netns.
+# Run by network::live_forwarding in a fresh host netns.
 set -eu
 : "${BASE:?Run through the live_forwarding test in an isolated network namespace}"
 router=ww-router-$$

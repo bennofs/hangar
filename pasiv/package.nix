@@ -10,7 +10,7 @@ let
         src = lib.fileset.toSource {
           root = ./.;
           fileset = lib.fileset.unions ([
-            ./Cargo.lock ./Cargo.toml ./server/Cargo.toml ./guest/Cargo.toml
+            ./Cargo.lock ./Cargo.toml ./server/Cargo.toml ./guest/Cargo.toml ./router/Cargo.toml ./pmem/Cargo.toml
           ] ++ sources);
         };
         cargoExtraArgs = "--locked --offline " + flags;
@@ -25,19 +25,21 @@ let
     cargoBuildExtraArgs = lib.optionalString faultInjection "--features pasiv-guest/fault-injection";
   };
   guest = import ./guest { inherit pkgs init; };
-  host = build pkgs "pasiv" [ ./server/src ./guest/src/lib.rs ] "-p pasiv-server" {
+  host = build pkgs "pasiv" [ ./server/src ./router/src ./pmem/src ./guest/src/lib.rs ] "-p pasiv-server -p pasiv-router -p pasiv-pmem" {
     cargoBuildExtraArgs = lib.optionalString faultInjection "--features pasiv-server/fault-injection";
   };
-  # Snapshot the daemon for development builds.
+  # Snapshot the host binaries for development builds.
   bin = if devBin == null then "${host}/bin" else pkgs.runCommand "pasiv-dev" { nativeBuildInputs = [ pkgs.patchelf ]; buildInputs = [ pkgs.stdenv.cc.cc.lib ]; } ''
     mkdir -p $out
     cp ${builtins.path {
       path = devBin;
       name = "pasiv-dev-bin";
-      filter = path: type: type == "regular" && baseNameOf path == "pasivd";
+      filter = path: type: type == "regular" && builtins.elem (baseNameOf path) [ "pasivd" "pasiv-router" "pasiv-pmem" ];
     }}/* $out/
-    chmod +w $out/pasivd
-    patchelf --set-interpreter ${pkgs.stdenv.cc.bintools.dynamicLinker} --set-rpath ${lib.makeLibraryPath [ pkgs.stdenv.cc.cc.lib pkgs.glibc ]} $out/pasivd
+    for exe in $out/*; do
+      chmod +w "$exe"
+      patchelf --set-interpreter ${pkgs.stdenv.cc.bintools.dynamicLinker} --set-rpath ${lib.makeLibraryPath [ pkgs.stdenv.cc.cc.lib pkgs.glibc ]} "$exe"
+    done
   '';
   # Cloud Hypervisor uses a single read-only firmware image and emulated
   # variables. Secure Boot support does not enroll any keys.

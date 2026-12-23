@@ -1,5 +1,7 @@
+//! Public API, supervisor admission, and emergency cgroup control.
 use super::*;
-mod relay;
+use std::os::fd::AsRawFd;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 pub(super) fn serve(pool: network::Pool) -> Result<()> {
     fs::create_dir_all(root())?;
@@ -25,13 +27,11 @@ pub(super) fn serve(pool: network::Pool) -> Result<()> {
 
     let socket = PathBuf::from("/run/pasiv.sock");
     #[cfg(feature = "fault-injection")]
-    let socket = env::var_os("PASIV_TEST_SOCKET")
-        .map(PathBuf::from)
-        .unwrap_or(socket);
+    let socket = faults::socket(socket);
     let public = bind(&socket)?;
-    let mut listeners = [poll::readable(&private), poll::readable(&public)];
+    let mut listeners = [readable(&private), readable(&public)];
     loop {
-        poll::poll(&mut listeners, None)?;
+        poll(&mut listeners, None)?;
         if !listeners[0].revents().is_empty() {
             accept(&private, coordination::serve);
         }
@@ -59,8 +59,6 @@ fn accept(listener: &UnixListener, handle: impl FnOnce(UnixStream) + Send + 'sta
     };
     let _ = thread::Builder::new().spawn(move || handle(s));
 }
-
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 static CONNECTIONS: AtomicUsize = AtomicUsize::new(0);
 static ORDINARY: AtomicUsize = AtomicUsize::new(0);
@@ -94,9 +92,9 @@ fn clean_sockets(vms: &[Vm]) {
 fn reconnect(machine: &Vm) -> Result<()> {
     if machine.live.applied_generation != machine.generation
         || machine.state != State::Stopped
-        || storage::pending(machine)?
+        || volumes::pending(machine)?
     {
-        if let Err(e) = control::reconcile(&mut db()?, machine) {
+        if let Err(e) = reconcile_cpu(&mut db()?, machine) {
             eprintln!("reconciling CPU for {}: {e:#}", machine.id);
         }
         // Recovery can itself wait on a frozen guest. Launch this supervisor
@@ -172,7 +170,7 @@ fn dispatch(client: &UnixStream) -> Result<()> {
             );
             runtime::verify(&v)?;
             let guest = runtime::connect_guest(&v, port)?;
-            return relay::relay(input, guest);
+            return relay(input, guest);
         }
         Operation::Broker(op) => handle_request(client, ns, op),
     };
@@ -206,11 +204,11 @@ fn handle_request(client: &UnixStream, ns: &str, op: BrokerOp) -> Result<Value> 
             ensure!(
                 src.dir() == dir
                     && matches!(src.state, State::Stopped | State::Running | State::Paused)
-                    && !storage::pending(&src)?,
+                    && !volumes::pending(&src)?,
                 "source VM busy"
             );
             // Open every committed file before allowing discard. Live disks can still change.
-            let files = export::pin(&lock, &src)?;
+            let files = volumes::pin(&lock, &src)?;
             drop(guard);
             drop(lock);
             create_vm(
@@ -227,7 +225,7 @@ fn handle_request(client: &UnixStream, ns: &str, op: BrokerOp) -> Result<Value> 
         } => {
             ensure!(vm != from, "cannot replace a VM from itself");
             let (_target_lock, target) = stopped(&catalog, ns, &vm)?;
-            ensure!(export::vm_hash(&target)? == if_hash, "VM hash mismatch");
+            ensure!(volumes::vm_hash(&target)? == if_hash, "VM hash mismatch");
             let dir = load(&catalog, ns, &from)?.dir();
             let lock = File::open(&dir)?;
             lock.try_lock_shared().context("source VM busy")?;
@@ -236,7 +234,7 @@ fn handle_request(client: &UnixStream, ns: &str, op: BrokerOp) -> Result<Value> 
             ensure!(
                 source.dir() == dir
                     && source.state == State::Stopped
-                    && !storage::pending(&source)?,
+                    && !volumes::pending(&source)?,
                 "source VM busy"
             );
             let next = replace_contents(&mut catalog, &target, &source, &allowed_extensions)?;
@@ -250,7 +248,7 @@ fn handle_request(client: &UnixStream, ns: &str, op: BrokerOp) -> Result<Value> 
             coordination::wake(&vm);
             Ok(value)
         }
-        BrokerOp::Kill { vm } => control::kill(&mut catalog, ns, &vm),
+        BrokerOp::Kill { vm } => kill(&mut catalog, ns, &vm),
         BrokerOp::Vsock { .. } => unreachable!("raw stream handled in dispatch"),
         BrokerOp::ListNamespaces { prefix } => {
             Ok(json!(list_namespaces(&catalog, prefix.as_deref())?))
@@ -295,7 +293,7 @@ fn handle_request(client: &UnixStream, ns: &str, op: BrokerOp) -> Result<Value> 
             id,
             allowed_extensions,
         } => delete_resource(&mut catalog, ns, kind, id, &allowed_extensions),
-        BrokerOp::Metrics {} => metrics::namespace(&list(&catalog, ns)?),
+        BrokerOp::Metrics {} => supervisor::namespace_metrics(&list(&catalog, ns)?),
     }
 }
 
@@ -368,7 +366,7 @@ fn stopped(c: &Connection, ns: &str, id: &str) -> Result<(File, Vm)> {
     lock.lock()?;
     let v = load(c, ns, id)?;
     ensure!(v.dir() == dir && v.state == State::Stopped, "stop first");
-    ensure!(!storage::pending(&v)?, "storage recovery pending");
+    ensure!(!volumes::pending(&v)?, "storage recovery pending");
     Ok((lock, v))
 }
 
@@ -463,14 +461,7 @@ fn supervisor_socket(machine: &Vm, wait: bool) -> Result<Option<UnixStream>> {
     }
     let mut command = exec_unit(&format!("pasiv-supervisor-{id}"));
     #[cfg(feature = "fault-injection")]
-    if env::var_os("PASIV_TEST_ROOT").is_some() {
-        command.arg("--setenv=PASIV_TEST_ROOT");
-        for key in ["PASIV_TEST_TABLE", "PASIV_TEST_MEMORY_MIB"] {
-            if env::var_os(key).is_some() {
-                command.arg(format!("--setenv={key}"));
-            }
-        }
-    }
+    faults::supervisor_env(&mut command);
     command
         .arg("--slice=pasiv.slice")
         .arg("--property=Restart=on-failure")
@@ -501,100 +492,440 @@ fn supervisor_socket(machine: &Vm, wait: bool) -> Result<Option<UnixStream>> {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn supervisor_replies_stream_before_completion() -> Result<()> {
-        let (client, output) = UnixStream::pair()?;
-        let (supervisor, source) = UnixStream::pair()?;
-        client.set_read_timeout(Some(Duration::from_secs(2)))?;
-        let mut client = BufReader::new(client);
-        let worker = thread::spawn(move || forward_reply(&output, source));
-        for frame in [
-            json!({"type":"captured"}),
-            json!({"type":"done","vm":{"id":"v"}}),
-        ] {
-            send(&supervisor, &frame)?;
-            assert_eq!(recv::<Value>(&mut client)?, frame);
-        }
-        drop(supervisor);
-        worker.join().unwrap()?;
-        let (supervisor, source) = UnixStream::pair()?;
-        drop(supervisor);
-        assert!(forward_reply(client.get_ref(), source).is_err());
-        Ok(())
-    }
+// Only the broker changes CPU policy. Systemd owns the units, but emergency
+// operations need neither a system bus round trip nor a supervisor RPC.
 
-    #[test]
-    fn list_namespaces_request() -> Result<()> {
-        for (fields, owner) in [
-            (json!({"version":1,"op":"list_namespaces"}), None),
-            (
-                json!({"version":1,"op":"list_namespaces","namespace":"","prefix":"alice"}),
-                Some("alice"),
-            ),
-        ] {
-            let r: Request = serde_cbor::from_slice(&serde_cbor::to_vec(&fields)?)?;
-            validate_request(&r)?;
-            let Operation::Broker(BrokerOp::ListNamespaces { prefix }) = r.op else {
-                panic!()
-            };
-            assert_eq!(prefix.as_deref(), owner);
+fn slice(v: &Vm) -> PathBuf {
+    Path::new("/sys/fs/cgroup/pasiv.slice").join(format!("pasiv-{}.slice", v.id))
+}
+
+// Pin this boot's leaf before touching it. A restarted VM has the same
+// systemd name but a new cgroup. Never signal a PID or reopen by unit name.
+fn workload(v: &Vm) -> Result<File> {
+    let dir = File::open(slice(v).join(v.unit()))?;
+    ensure!(
+        dir.metadata()?.ino() == v.live.observed.cgroup,
+        "VM boot changed"
+    );
+    Ok(dir)
+}
+
+fn at(dir: &File, name: &str) -> PathBuf {
+    PathBuf::from(format!("/proc/self/fd/{}/{name}", dir.as_raw_fd()))
+}
+
+pub fn launched(v: &mut Vm) -> Result<()> {
+    v.live.observed.cgroup = fs::metadata(slice(v).join(v.unit()))?.ino();
+    v.cpu_weight = cpu_weight(&db()?, &v.id)?;
+    // The guest must finish its boot handshake before we can freeze it.
+    if v.cpu_weight != 0 {
+        apply_cpu(v)?;
+    }
+    Ok(())
+}
+
+pub fn frozen(v: &Vm) -> Result<bool> {
+    Ok(fs::read_to_string(at(&workload(v)?, "cgroup.freeze"))?.trim() == "1")
+}
+
+pub fn apply_cpu(v: &Vm) -> Result<()> {
+    let leaf = workload(v)?;
+    if v.cpu_weight != 0 {
+        fs::write(at(&leaf, "../cpu.weight"), v.cpu_weight.to_string())?;
+    }
+    fs::write(
+        at(&leaf, "cgroup.freeze"),
+        if v.cpu_weight == 0 { "1" } else { "0" },
+    )?;
+    Ok(())
+}
+
+pub fn reconcile_cpu(c: &mut Connection, v: &Vm) -> Result<()> {
+    let t = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let current = load(&t, &v.namespace, &v.id)?;
+    if current.state.controllable() {
+        apply_cpu(&current)?;
+    }
+    Ok(())
+}
+
+fn restart_supervisor(id: &str) -> Result<()> {
+    let path = format!("/sys/fs/cgroup/pasiv.slice/pasiv-supervisor-{id}.service/cgroup.kill");
+    fs::write(path, "1")?;
+    Ok(())
+}
+
+fn kill(c: &mut Connection, ns: &str, id: &str) -> Result<Value> {
+    c.busy_timeout(Duration::from_millis(100))?;
+    let v = load(c, ns, id)?;
+    if v.booting() {
+        // A boot can be waiting on a template lock or helper before there
+        // is a VMM. Serialize cancellation with publication either way.
+        let t = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut current = load(&t, ns, id)?;
+        ensure!(
+            current.state == v.state && current.live.boot_id == v.live.boot_id,
+            "VM boot changed"
+        );
+        match fs::write(
+            slice(&current).join(current.unit()).join("cgroup.kill"),
+            "1",
+        ) {
+            Ok(()) => (),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e.into()),
         }
-        let fields = json!({"version":1,"op":"metrics"});
+        restart_supervisor(&v.id)?;
+        // A boot completion may already be waiting on this transaction.
+        // Fence the old reporter without releasing any of its pins.
+        current.live.boot_id = random(12)?;
+        t.execute(
+            "UPDATE vms SET status=? WHERE id=?",
+            params![vm_status(&current)?, id],
+        )?;
+        event(&t, ns, &current.resource())?;
+        t.commit()?;
+        coordination::wake(id);
+        return Ok(current.resource());
+    }
+    ensure!(v.state.controllable(), "not running");
+    let leaf = match workload(&v) {
+        Ok(leaf) => Some(leaf),
+        // A previous kill may have lost its recovery worker on broker
+        // restart. A repeat request can still rescue a stuck supervisor.
+        Err(e)
+            if e.downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            None
+        }
+        Err(e) => return Err(e),
+    };
+    if let Some(dir) = &leaf {
+        fs::write(at(dir, "cgroup.kill"), "1")?;
+    }
+    schedule_recovery(&v, leaf)?;
+    Ok(v.resource())
+}
+
+struct Recovery {
+    id: String,
+    cgroup: u64,
+    due: Instant,
+    // Pin the leaf until the identity check so its inode cannot be reused.
+    _leaf: Option<File>,
+}
+
+static PENDING: Mutex<VecDeque<Recovery>> = Mutex::new(VecDeque::new());
+
+fn schedule_recovery(v: &Vm, leaf: Option<File>) -> Result<()> {
+    let mut pending = PENDING.lock().unwrap();
+    if pending
+        .iter()
+        .any(|r| r.id == v.id && r.cgroup == v.live.observed.cgroup)
+    {
+        return Ok(());
+    }
+    // One worker per nonempty queue. Repeated kills cannot create more
+    // threads or postpone the first check for this boot.
+    if pending.is_empty() {
+        thread::Builder::new().spawn(recovery_worker)?;
+    }
+    pending.push_back(Recovery {
+        id: v.id.clone(),
+        cgroup: v.live.observed.cgroup,
+        due: Instant::now() + Duration::from_secs(1),
+        _leaf: leaf,
+    });
+    Ok(())
+}
+
+fn recovery_worker() {
+    loop {
+        let (id, cgroup, due) = {
+            let pending = PENDING.lock().unwrap();
+            let Some(r) = pending.front() else { return };
+            (r.id.clone(), r.cgroup, r.due)
+        };
+        thread::sleep(due.saturating_duration_since(Instant::now()));
+        if let Err(e) = recover_killed(&id, cgroup) {
+            eprintln!("recovering killed VM {id}: {e:#}");
+        }
+        let mut pending = PENDING.lock().unwrap();
+        pending.pop_front();
+        if pending.is_empty() {
+            return;
+        }
+    }
+}
+
+fn recover_killed(id: &str, cgroup: u64) -> Result<()> {
+    let mut c = db()?;
+
+    // Restart a wedged supervisor through Restart=on-failure. Serialize the
+    // final identity check with lifecycle publication so a newer boot cannot
+    // be interrupted. Recovery cleans up the now absent VMM.
+    let t = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    if let Some(current) = global_vm(&t, id)?
+        && current.live.observed.cgroup == cgroup
+        && current.state.controllable()
+    {
+        restart_supervisor(id)?;
+    }
+    Ok(())
+}
+
+// Duplex Unix socket transport. No knowledge of VM state or message framing.
+// Keep both readers: either handshake can read the first payload bytes.
+// Once connected, EOF and I/O errors must never append a broker frame.
+fn relay(input: BufReader<UnixStream>, guest: BufReader<UnixStream>) -> Result<()> {
+    use rustix::event::{PollFd, PollFlags};
+    use std::io::{BufRead, ErrorKind};
+
+    // Nonblocking writes bypass SO_SNDTIMEO. Keep the client's existing
+    // write limit while output is queued, even if input keeps arriving.
+    let write_limit = input.get_ref().write_timeout()?;
+    let mut blocked = None;
+    let mut streams = [input, guest];
+    for s in &streams {
+        s.get_ref().set_nonblocking(true)?;
+    }
+    let mut eof = [false; 2];
+    while eof != [true, true] {
+        // Each reader is also its direction's bounded write queue. After a
+        // half-close, keep watching for a full disconnect on the idle end.
+        let mut fds = [0, 1].map(|i| {
+            if eof[i] {
+                PollFd::new(streams[i].get_ref(), PollFlags::empty())
+            } else if streams[i].buffer().is_empty() {
+                readable(streams[i].get_ref())
+            } else {
+                PollFd::new(streams[1 - i].get_ref(), PollFlags::OUT)
+            }
+        });
+        let timeout =
+            blocked.map(|deadline: Instant| deadline.saturating_duration_since(Instant::now()));
+        if timeout == Some(Duration::ZERO) || !matches!(poll(&mut fds, timeout), Ok(1..)) {
+            break;
+        }
+        let events = fds.map(|fd| fd.revents());
+        for i in 0..2 {
+            if events[i].is_empty() {
+                continue;
+            }
+            if eof[i] {
+                return Ok(());
+            }
+            let [a, b] = &mut streams;
+            let (src, mut dst) = if i == 0 {
+                (a, b.get_ref())
+            } else {
+                (b, a.get_ref())
+            };
+            match src.fill_buf().and_then(|bytes| dst.write(bytes)) {
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => (),
+                // The destination may have closed after sending its final
+                // bytes. Drain those in the other direction before returning.
+                Ok(0) | Err(_) => {
+                    eof[i] = true;
+                    let _ = dst.shutdown(std::net::Shutdown::Write);
+                }
+                Ok(n) => {
+                    src.consume(n);
+                    if i == 1 {
+                        blocked = None;
+                    }
+                }
+            }
+            if i == 1
+                && !src.buffer().is_empty()
+                && let Some(limit) = write_limit
+            {
+                blocked.get_or_insert_with(|| Instant::now() + limit);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn supervisor_replies_stream_before_completion() -> Result<()> {
+    let (client, output) = UnixStream::pair()?;
+    let (supervisor, source) = UnixStream::pair()?;
+    client.set_read_timeout(Some(Duration::from_secs(2)))?;
+    let mut client = BufReader::new(client);
+    let worker = thread::spawn(move || forward_reply(&output, source));
+    for frame in [
+        json!({"type":"captured"}),
+        json!({"type":"done","vm":{"id":"v"}}),
+    ] {
+        send(&supervisor, &frame)?;
+        assert_eq!(recv::<Value>(&mut client)?, frame);
+    }
+    drop(supervisor);
+    worker.join().unwrap()?;
+    let (supervisor, source) = UnixStream::pair()?;
+    drop(supervisor);
+    assert!(forward_reply(client.get_ref(), source).is_err());
+    Ok(())
+}
+
+#[test]
+fn list_namespaces_request() -> Result<()> {
+    for (fields, owner) in [
+        (json!({"version":1,"op":"list_namespaces"}), None),
+        (
+            json!({"version":1,"op":"list_namespaces","namespace":"","prefix":"alice"}),
+            Some("alice"),
+        ),
+    ] {
         let r: Request = serde_cbor::from_slice(&serde_cbor::to_vec(&fields)?)?;
-        assert!(validate_request(&r).is_err());
-        Ok(())
+        validate_request(&r)?;
+        let Operation::Broker(BrokerOp::ListNamespaces { prefix }) = r.op else {
+            panic!()
+        };
+        assert_eq!(prefix.as_deref(), owner);
     }
+    let fields = json!({"version":1,"op":"metrics"});
+    let r: Request = serde_cbor::from_slice(&serde_cbor::to_vec(&fields)?)?;
+    assert!(validate_request(&r).is_err());
+    Ok(())
+}
 
-    #[test]
-    fn broker_checks_update_specs_before_lookup() {
-        let mut c = rusqlite::Connection::open_in_memory().unwrap();
-        for fields in [
-            json!({"kind":"vm","id":"v","spec":{"links":[],"frozen":false}}),
-            json!({"kind":"metadata","id":"m","spec":{}}),
-            json!({"kind":"metadata","id":"m","spec":{"extension":"app","owner":"global","data":0,"extra":false}}),
-        ] {
-            let mut request = fields.clone();
-            request["namespace"] = json!("test");
-            request["version"] = json!(1);
-            request["op"] = json!("update");
-            request["generation"] = json!(1);
-            let r: Request =
-                serde_cbor::from_slice(&serde_cbor::to_vec(&request).unwrap()).unwrap();
-            let Operation::Broker(BrokerOp::Update {
-                kind,
-                id,
-                generation,
-                spec,
-                allowed_extensions,
-            }) = r.op
-            else {
-                panic!()
-            };
-            let err = update(
-                &mut c,
-                "test",
-                kind,
-                id,
-                generation,
-                spec,
-                allowed_extensions,
-            )
-            .unwrap_err();
-            assert!(err.is::<serde_cbor::Error>(), "{fields}: {err}");
-        }
+#[test]
+fn broker_checks_update_specs_before_lookup() {
+    let mut c = rusqlite::Connection::open_in_memory().unwrap();
+    for fields in [
+        json!({"kind":"vm","id":"v","spec":{"links":[],"frozen":false}}),
+        json!({"kind":"metadata","id":"m","spec":{}}),
+        json!({"kind":"metadata","id":"m","spec":{"extension":"app","owner":"global","data":0,"extra":false}}),
+    ] {
+        let mut request = fields.clone();
+        request["namespace"] = json!("test");
+        request["version"] = json!(1);
+        request["op"] = json!("update");
+        request["generation"] = json!(1);
+        let r: Request = serde_cbor::from_slice(&serde_cbor::to_vec(&request).unwrap()).unwrap();
+        let Operation::Broker(BrokerOp::Update {
+            kind,
+            id,
+            generation,
+            spec,
+            allowed_extensions,
+        }) = r.op
+        else {
+            panic!()
+        };
         let err = update(
             &mut c,
             "test",
-            Kind::Namespace,
-            String::new(),
-            1,
-            serde_cbor::Value::Null,
-            vec![],
+            kind,
+            id,
+            generation,
+            spec,
+            allowed_extensions,
         )
         .unwrap_err();
-        assert_eq!(err.to_string(), "cannot update namespace");
+        assert!(err.is::<serde_cbor::Error>(), "{fields}: {err}");
     }
+    let err = update(
+        &mut c,
+        "test",
+        Kind::Namespace,
+        String::new(),
+        1,
+        serde_cbor::Value::Null,
+        vec![],
+    )
+    .unwrap_err();
+    assert_eq!(err.to_string(), "cannot update namespace");
+}
+
+#[test]
+fn raw_relay_preserves_handshake_read_ahead_and_half_closes() -> Result<()> {
+    use std::{io::BufRead, net::Shutdown};
+    let (mut client, input) = UnixStream::pair()?;
+    let (mut peer, guest) = UnixStream::pair()?;
+    let mut input = BufReader::new(input);
+    let mut guest = BufReader::new(guest);
+    let mut request = serde_cbor::to_vec(&json!({
+        "version":1, "namespace":"test", "op":"vsock", "vm":"v", "port":1025
+    }))?;
+    request.extend_from_slice(b"\x00\xffinput");
+    client.write_all(&request)?;
+    client.shutdown(Shutdown::Write)?;
+    let request: Request = recv(&mut input)?;
+    assert!(matches!(
+        request.op,
+        Operation::Broker(BrokerOp::Vsock { port: 1025, .. })
+    ));
+    peer.write_all(b"OK 42\noutput\xff")?;
+    guest.read_line(&mut String::new())?;
+    assert!(!input.buffer().is_empty() && !guest.buffer().is_empty());
+    let worker = thread::spawn(move || relay(input, guest));
+    let mut bytes = vec![];
+    peer.read_to_end(&mut bytes)?;
+    assert_eq!(bytes, b"\x00\xffinput");
+    peer.write_all(b"tail")?;
+    peer.shutdown(Shutdown::Write)?;
+    bytes.clear();
+    client.read_to_end(&mut bytes)?;
+    assert_eq!(bytes, b"output\xfftail");
+    worker.join().unwrap()
+}
+
+#[test]
+fn raw_relay_releases_idle_peer_after_disconnect() -> Result<()> {
+    for disconnect_client in [true, false] {
+        let (client, input) = UnixStream::pair()?;
+        let (peer, guest) = UnixStream::pair()?;
+        let (closing, mut idle) = if disconnect_client {
+            (client, peer)
+        } else {
+            (peer, client)
+        };
+        idle.set_read_timeout(Some(Duration::from_secs(2)))?;
+        let (done, finished) = std::sync::mpsc::channel();
+        let worker = thread::spawn(move || {
+            let result = relay(BufReader::new(input), BufReader::new(guest));
+            let _ = done.send(result);
+        });
+        closing.shutdown(std::net::Shutdown::Write)?;
+        assert_eq!(idle.read(&mut [0])?, 0);
+        drop(closing);
+        finished.recv_timeout(Duration::from_secs(2))??;
+        worker.join().unwrap();
+    }
+    Ok(())
+}
+
+#[test]
+fn raw_relay_keeps_reverse_traffic_moving_under_backpressure() -> Result<()> {
+    let (mut client, input) = UnixStream::pair()?;
+    let (mut peer, guest) = UnixStream::pair()?;
+    for s in [&client, &peer] {
+        s.set_read_timeout(Some(Duration::from_secs(3)))?;
+        s.set_write_timeout(Some(Duration::from_secs(3)))?;
+    }
+    let worker = thread::spawn(move || relay(BufReader::new(input), BufReader::new(guest)));
+    client.set_nonblocking(true)?;
+    let mut sent = 0;
+    loop {
+        match client.write(&[42; 8192]) {
+            Ok(n) => sent += n,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    client.set_nonblocking(false)?;
+    client.shutdown(std::net::Shutdown::Write)?;
+    peer.write_all(b"reply")?;
+    let mut reply = [0; 5];
+    client.read_exact(&mut reply)?;
+    assert_eq!(&reply, b"reply");
+    let mut received = Vec::new();
+    peer.read_to_end(&mut received)?;
+    assert_eq!(received, vec![42; sent]);
+    drop(peer);
+    worker.join().unwrap()
 }

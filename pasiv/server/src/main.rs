@@ -1,13 +1,15 @@
 use anyhow::{Context, Result, bail, ensure};
 use pasiv_guest::*;
 use rusqlite::{Connection, params};
+use rustix::event::{PollFd, PollFlags};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     env,
     fs::{self, File},
-    io::{BufReader, Read, Write},
+    io::{self, BufReader, Read, Write},
+    os::fd::AsFd,
     os::unix::{
         fs::{MetadataExt, PermissionsExt},
         net::{UnixListener, UnixStream},
@@ -19,52 +21,21 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[cfg(feature = "fault-injection")]
-fn fault_point(name: &str, trace: bool) -> Result<()> {
-    if cfg!(test) && env::var_os("PASIV_TEST_ROOT").is_none() {
-        return Ok(());
-    }
-    // A trace exists only during a successful discovery request. Background
-    // monitor hooks (the two-argument macro) run independently of requests.
-    if trace {
-        match File::options().append(true).open(root().join("trace")) {
-            Ok(mut f) => f.write_all(format!("{name}\n").as_bytes())?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-            Err(e) => return Err(e.into()),
-        }
-    }
-    inject_fault(&root().join("fault"), name)
-}
-macro_rules! fault_point {
-    ($name:literal) => {
-        #[cfg(feature = "fault-injection")]
-        $crate::fault_point($name, true)?;
-    };
-    ($name:literal, $on_error:expr) => {
-        #[cfg(feature = "fault-injection")]
-        if $crate::fault_point($name, false).is_err() {
-            $on_error
-        }
-    };
-}
+#[macro_use]
+mod faults;
 
-mod api;
 mod broker;
 mod catalog;
 mod coordination;
-use coordination::{Report, save};
-mod control;
-mod export;
-mod invariants;
-mod metrics;
+mod devices;
 mod network;
-mod poll;
 mod runtime;
 mod supervisor;
 mod volumes;
-use api::*;
+
 use catalog::*;
-use volumes::{Attachment, Volume, VolumeRef, storage};
+use coordination::{Report, save};
+use volumes::{Attachment, Volume, VolumeRef};
 
 static POOL: std::sync::OnceLock<network::Pool> = std::sync::OnceLock::new();
 
@@ -79,13 +50,7 @@ fn main() -> Result<()> {
     let first = args.next();
     match first.as_deref() {
         #[cfg(feature = "fault-injection")]
-        Some("check-invariants") => return invariants::check(),
-        Some("pmem") => return runtime::pmem::serve(&args.next().context("pmem state")?),
-        Some("router") => {
-            return network::advertisements::serve(serde_json::from_str(
-                &args.next().context("lease")?,
-            )?);
-        }
+        Some("check-invariants") => return faults::check(),
         Some("supervise") => {
             let id = args.next().context("VM")?;
             POOL.set(network::Pool::parse(args)?).unwrap();
@@ -520,7 +485,7 @@ impl Vm {
                 "oom":(self.state.running() && !self.mode().firmware()).then_some(observed.oom),
                 "checkpoints":self.checkpoints.iter().map(|c| json!({"id":c.id,"kind":c.kind(),"boot":c.mode})).collect::<Vec<_>>(),
                 "boot":observed.active.filter(|_|self.state.running()),
-                "weirwall_url":network::weirwall::url(POOL.get().and_then(|p| p.weirwall), self.lease),
+                "weirwall_url":network::weirwall_url(POOL.get().and_then(|p| p.weirwall), self.lease),
                 "network":self.lease.map(|l| l.addresses(self.mac_bytes(0)))
             }
         })
@@ -554,7 +519,7 @@ impl Vm {
     fn validate(&self) -> Result<()> {
         let m = &self.machine;
         if m.targets.memory_mib != 0 || m.targets.balloon_mib != 0 {
-            runtime::memory::validate(m, supervisor::host_capacity()?.1)?;
+            devices::validate_memory(m, supervisor::host_capacity()?.1)?;
         }
         ensure!(
             !m.boot.mode.firmware() || m.boot.backend == Backend::CloudHypervisor,
@@ -679,7 +644,7 @@ fn check_generation(generation: u64, current: u64) -> Result<()> {
     Ok(())
 }
 
-pub fn run(c: &mut Command) -> Result<String> {
+fn run(c: &mut Command) -> Result<String> {
     let program = c.get_program().to_string_lossy().into_owned();
     let o = c.output().with_context(|| format!("running {program}"))?;
     check_output(&program, &o)?;
@@ -687,7 +652,7 @@ pub fn run(c: &mut Command) -> Result<String> {
 }
 
 // Never include argv, environment or stdout. They can contain credentials.
-pub fn check_output(program: &str, output: &std::process::Output) -> Result<()> {
+fn check_output(program: &str, output: &std::process::Output) -> Result<()> {
     if output.status.success() {
         return Ok(());
     }
@@ -702,7 +667,7 @@ pub fn check_output(program: &str, output: &std::process::Output) -> Result<()> 
     Err(error)
 }
 
-pub fn random(n: usize) -> Result<String> {
+fn random(n: usize) -> Result<String> {
     let mut b = vec![0; n];
     File::open("/dev/urandom")?.read_exact(&mut b)?;
     Ok(hex::encode(b))
@@ -746,8 +711,8 @@ fn root() -> PathBuf {
 #[cfg(not(test))]
 fn root() -> PathBuf {
     #[cfg(feature = "fault-injection")]
-    if let Some(path) = env::var_os("PASIV_TEST_ROOT") {
-        return path.into();
+    if let Some(path) = faults::test_root() {
+        return path;
     }
     PathBuf::from("/var/lib/pasiv")
 }
@@ -771,91 +736,441 @@ fn validate_namespace(ns: &str) -> Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+#[derive(Serialize, Deserialize)]
+struct Request {
+    #[serde(default)]
+    namespace: String,
+    version: u8,
+    #[serde(flatten)]
+    op: Operation,
+}
 
-    #[test]
-    fn vm_spec_defaults_and_unknown_fields() {
-        let spec: Machine = serde_json::from_value(json!({"tty":true})).unwrap();
-        assert!(
-            spec.targets.uplink == Access::None && !spec.frozen && spec.targets.links.is_empty()
+// Metrics can address either the namespace or a supervised VM.
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum Operation {
+    Broker(BrokerOp),
+    Supervisor(VmControl),
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Kind {
+    Namespace,
+    Vm,
+    Metadata,
+}
+
+impl Kind {
+    fn validate_id(self, id: &str) -> Result<()> {
+        ensure!(
+            matches!(self, Self::Namespace) == id.is_empty(),
+            "only namespace requires an empty id"
         );
-        assert!(spec.boot.tty);
-        assert!(!spec.boot.nested);
-        assert!(!spec.guest_checkpoint);
-        assert!(spec.exportable);
-        assert_eq!(spec.targets.memory_mib, 0);
-        assert_eq!(spec.targets.balloon_mib, 0);
-        let nested: Machine = serde_json::from_value(json!({"nested":true})).unwrap();
-        assert!(nested.boot.nested);
-        assert_eq!(serde_json::to_value(nested).unwrap()["nested"], true);
-        assert!(spec.boot.mode == BootMode::Linux);
-        assert!(serde_json::from_value::<Machine>(json!({"checkpoint":"disk"})).is_err());
-        for invalid in [
-            json!({"mode":"initrd"}),
-            json!({"mode":"exec"}),
-            json!({"mode":"container"}),
-            json!({"mode":"systemd"}),
-            json!({"boot":{}}),
-            json!({"args":[]}),
-            json!({"stop_on_exit":false}),
-            json!({"checkpoint":false}),
-            json!({"nested":"true"}),
-            json!({"balloon_mib":-1}),
-            json!({"uplink":true}),
-            json!({"uplink":"invalid"}),
-            json!({"links":{"0":{"vm":"v","interface":1,"extra":false}}}),
-        ] {
-            assert!(
-                serde_json::from_value::<Machine>(invalid.clone()).is_err(),
-                "{invalid}"
-            );
-        }
-        assert_eq!(spec.boot.interfaces, 2);
-        let explicit: Machine = serde_json::from_value(json!({"interfaces": 5})).unwrap();
-        assert_eq!(explicit.boot.interfaces, 5);
-        assert!(serde_json::from_value::<Machine>(json!({"vm":"v","extra":0})).is_err());
+        Ok(())
     }
+}
 
-    #[test]
-    fn interface_zero_has_one_upstream() -> Result<()> {
-        let mut v = Vm::new(
-            "test",
-            serde_json::from_value(json!({"links":{"0":{"vm":"other","interface":1}}}))?,
-        )?;
-        v.validate()?;
-        v.machine.targets.uplink = Access::Outbound;
-        assert!(v.validate().is_err());
-        v.machine.targets.uplink = Access::None;
-        let mut link = v.machine.targets.links.remove("0").unwrap();
-        for key in [
-            "01", "2", "-1", "256", "0.", "1.0", "1.4095", "1.01", "1.1.1", "01.2", "2.1",
-        ] {
-            v.machine.targets.links.insert(key.into(), link.clone());
-            assert!(v.validate().is_err());
-            v.machine.targets.links.clear();
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+enum BrokerOp {
+    ListNamespaces {
+        prefix: Option<String>,
+    },
+    Get {
+        kind: Kind,
+        id: String,
+        #[serde(default)]
+        watch: bool,
+    },
+    GetByName {
+        extension: String,
+        name: String,
+        #[serde(default)]
+        watch: bool,
+    },
+    Create {
+        #[serde(default)]
+        allowed_extensions: Vec<String>,
+        kind: Kind,
+        spec: serde_cbor::Value,
+    },
+    Update {
+        #[serde(default)]
+        allowed_extensions: Vec<String>,
+        kind: Kind,
+        id: String,
+        generation: u64,
+        spec: serde_cbor::Value,
+    },
+    Delete {
+        #[serde(default)]
+        allowed_extensions: Vec<String>,
+        kind: Kind,
+        id: String,
+    },
+    Replace {
+        vm: String,
+        #[serde(default)]
+        allowed_extensions: Vec<String>,
+        from: String,
+        if_hash: String,
+    },
+    Copy {
+        vm: String,
+        #[serde(
+            default,
+            deserialize_with = "optional_string",
+            skip_serializing_if = "Option::is_none"
+        )]
+        to_namespace: Option<String>,
+    },
+    Kill {
+        vm: String,
+    },
+    Cpu {
+        vm: String,
+        weight: u16,
+    },
+    Metrics {},
+    Vsock {
+        vm: String,
+        port: u32,
+    },
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LocalVolumeRef {
+    volume: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct VmControl {
+    vm: String,
+    #[serde(flatten)]
+    op: SupervisorOp,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+enum SupervisorOp {
+    Sync {},
+    Metrics {},
+    Serial {},
+    Export {},
+    Start {
+        #[serde(default)]
+        initrd: bool,
+        #[serde(default)]
+        exec: bool,
+    },
+    Restore {
+        #[serde(
+            default,
+            deserialize_with = "optional_string",
+            skip_serializing_if = "Option::is_none"
+        )]
+        checkpoint: Option<String>,
+    },
+    Stop {},
+    Restart {},
+    Pause {},
+    Resume {},
+    CloneRange {
+        source: LocalVolumeRef,
+        destination: LocalVolumeRef,
+        source_offset: u64,
+        destination_offset: u64,
+        length: u64,
+    },
+    Hash {},
+    Checkpoint {
+        #[serde(default)]
+        kind: Capture,
+    },
+    Discard {
+        #[serde(
+            default,
+            deserialize_with = "optional_string",
+            skip_serializing_if = "Option::is_none"
+        )]
+        checkpoint: Option<String>,
+        #[serde(default)]
+        kind: DiscardKind,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Capture {
+    Disk,
+    #[default]
+    Full,
+}
+
+#[derive(Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum DiscardKind {
+    Ram,
+    #[default]
+    All,
+}
+
+fn optional_string<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(d).map(Some)
+}
+
+fn readable(s: &impl AsFd) -> PollFd<'_> {
+    PollFd::new(s, PollFlags::IN)
+}
+
+fn poll(fds: &mut [PollFd<'_>], timeout: Option<Duration>) -> io::Result<usize> {
+    let start = Instant::now();
+    loop {
+        let remaining = timeout
+            .map(|d| d.saturating_sub(start.elapsed()).try_into())
+            .transpose()
+            .map_err(|_| io::ErrorKind::InvalidInput)?;
+        match rustix::event::poll(fds, remaining.as_ref()) {
+            Err(rustix::io::Errno::INTR) => continue,
+            result => return result.map_err(Into::into),
         }
-        link.vlan = Some(4094);
-        for key in ["0.1", "0.4094", "1"] {
-            v.machine.targets.links.insert(key.into(), link.clone());
-        }
-        v.validate()?;
-        v.machine.targets.uplink = Access::Shared;
-        assert!(v.validate().is_err());
-        v.machine.targets.uplink = Access::None;
-        v.machine.targets.links.insert("0".into(), link.clone());
+    }
+}
+
+#[test]
+fn vm_spec_defaults_and_unknown_fields() {
+    let spec: Machine = serde_json::from_value(json!({"tty":true})).unwrap();
+    assert!(spec.targets.uplink == Access::None && !spec.frozen && spec.targets.links.is_empty());
+    assert!(spec.boot.tty);
+    assert!(!spec.boot.nested);
+    assert!(!spec.guest_checkpoint);
+    assert!(spec.exportable);
+    assert_eq!(spec.targets.memory_mib, 0);
+    assert_eq!(spec.targets.balloon_mib, 0);
+    let nested: Machine = serde_json::from_value(json!({"nested":true})).unwrap();
+    assert!(nested.boot.nested);
+    assert_eq!(serde_json::to_value(nested).unwrap()["nested"], true);
+    assert!(spec.boot.mode == BootMode::Linux);
+    assert!(serde_json::from_value::<Machine>(json!({"checkpoint":"disk"})).is_err());
+    for invalid in [
+        json!({"mode":"initrd"}),
+        json!({"mode":"exec"}),
+        json!({"mode":"container"}),
+        json!({"mode":"systemd"}),
+        json!({"boot":{}}),
+        json!({"args":[]}),
+        json!({"stop_on_exit":false}),
+        json!({"checkpoint":false}),
+        json!({"nested":"true"}),
+        json!({"balloon_mib":-1}),
+        json!({"uplink":true}),
+        json!({"uplink":"invalid"}),
+        json!({"links":{"0":{"vm":"v","interface":1,"extra":false}}}),
+    ] {
+        assert!(
+            serde_json::from_value::<Machine>(invalid.clone()).is_err(),
+            "{invalid}"
+        );
+    }
+    assert_eq!(spec.boot.interfaces, 2);
+    let explicit: Machine = serde_json::from_value(json!({"interfaces": 5})).unwrap();
+    assert_eq!(explicit.boot.interfaces, 5);
+    assert!(serde_json::from_value::<Machine>(json!({"vm":"v","extra":0})).is_err());
+}
+
+#[test]
+fn interface_zero_has_one_upstream() -> Result<()> {
+    let mut v = Vm::new(
+        "test",
+        serde_json::from_value(json!({"links":{"0":{"vm":"other","interface":1}}}))?,
+    )?;
+    v.validate()?;
+    v.machine.targets.uplink = Access::Outbound;
+    assert!(v.validate().is_err());
+    v.machine.targets.uplink = Access::None;
+    let mut link = v.machine.targets.links.remove("0").unwrap();
+    for key in [
+        "01", "2", "-1", "256", "0.", "1.0", "1.4095", "1.01", "1.1.1", "01.2", "2.1",
+    ] {
+        v.machine.targets.links.insert(key.into(), link.clone());
         assert!(v.validate().is_err());
         v.machine.targets.links.clear();
-        for vid in [0, 4095] {
-            link.vlan = Some(vid);
-            v.machine.targets.links.insert("1".into(), link.clone());
-            assert!(v.validate().is_err());
-        }
-        link.vlan = None;
-        link.vm = v.id.clone();
-        v.machine.targets.links.insert("1".into(), link);
+    }
+    link.vlan = Some(4094);
+    for key in ["0.1", "0.4094", "1"] {
+        v.machine.targets.links.insert(key.into(), link.clone());
+    }
+    v.validate()?;
+    v.machine.targets.uplink = Access::Shared;
+    assert!(v.validate().is_err());
+    v.machine.targets.uplink = Access::None;
+    v.machine.targets.links.insert("0".into(), link.clone());
+    assert!(v.validate().is_err());
+    v.machine.targets.links.clear();
+    for vid in [0, 4095] {
+        link.vlan = Some(vid);
+        v.machine.targets.links.insert("1".into(), link.clone());
         assert!(v.validate().is_err());
-        Ok(())
+    }
+    link.vlan = None;
+    link.vm = v.id.clone();
+    v.machine.targets.links.insert("1".into(), link);
+    assert!(v.validate().is_err());
+    Ok(())
+}
+
+#[cfg(test)]
+fn wire(mut fields: Value) -> Vec<u8> {
+    fields["namespace"] = json!("test");
+    fields["version"] = json!(1);
+    serde_cbor::to_vec(&fields).unwrap()
+}
+
+#[test]
+fn flat_requests_round_trip() {
+    for fields in [
+        json!({"op":"get","kind":"namespace","id":""}),
+        json!({"op":"get_by_name","extension":"app","name":"key","watch":true}),
+        json!({"op":"get","kind":"vm","id":"v"}),
+        json!({"op":"create","allowed_extensions":["app"],"kind":"vm","spec":{}}),
+        json!({"op":"checkpoint","vm":"v","kind":"disk"}),
+        json!({"op":"restore","vm":"v","checkpoint":"abc"}),
+        json!({"op":"discard","vm":"v","checkpoint":"abc","kind":"ram"}),
+        json!({"op":"discard","vm":"v","kind":"ram"}),
+        json!({"op":"create","kind":"metadata","spec":{"extension":"app","owner":{"vm":"v"},"data":null}}),
+        json!({"op":"update","allowed_extensions":["app"],"kind":"metadata","id":"m","generation":1,"spec":{"extension":"app","owner":"global","data":0}}),
+        json!({"op":"update","kind":"vm","id":"v","generation":1,"spec":{"tty":true}}),
+        json!({"op":"kill","vm":"v"}),
+        json!({"op":"cpu","vm":"v","weight":0}),
+        json!({"op":"cpu","vm":"v","weight":10000}),
+        json!({"op":"pause","vm":"v"}),
+        json!({"op":"resume","vm":"v"}),
+        json!({"op":"restart","vm":"v"}),
+        json!({"op":"metrics"}),
+        json!({"op":"metrics","vm":"v"}),
+        json!({"op":"export","vm":"v"}),
+        json!({"op":"hash","vm":"v"}),
+        json!({"op":"clone_range","vm":"v","source":{"volume":"root"},"destination":{"volume":"data"},"source_offset":0,"destination_offset":4096,"length":4096}),
+        json!({"op":"replace","allowed_extensions":["app"],"vm":"v","from":"q","if_hash":"h"}),
+        json!({"op":"copy","vm":"v"}),
+        json!({"op":"copy","vm":"v","to_namespace":"other"}),
+        json!({"op":"checkpoint","vm":"v"}),
+        json!({"op":"sync","vm":"v"}),
+        json!({"op":"restore","vm":"v"}),
+        json!({"op":"discard","vm":"v"}),
+        json!({"op":"vsock","vm":"v","port":1025}),
+        json!({"op":"start","vm":"v","exec":true}),
+        json!({"op":"start","vm":"v","initrd":true}),
+        json!({"op":"delete","allowed_extensions":["app"],"kind":"metadata","id":"m"}),
+        json!({"op":"delete","kind":"vm","id":"p"}),
+    ] {
+        let req: Request = serde_cbor::from_slice(&wire(fields.clone()))
+            .unwrap_or_else(|e| panic!("{fields}: {e}"));
+        let bytes = serde_cbor::to_vec(&req).unwrap();
+        let map: Value = serde_cbor::from_slice(&bytes).unwrap();
+        for (key, value) in fields.as_object().unwrap() {
+            if key == "spec" {
+                for (field, expected) in value.as_object().unwrap() {
+                    assert_eq!(map[key][field], *expected);
+                }
+            } else {
+                assert_eq!(map[key], *value);
+            }
+        }
+        serde_cbor::from_slice::<Request>(&bytes).unwrap();
+    }
+}
+
+#[test]
+fn supervisor_command_keeps_flat_vm_target() -> Result<()> {
+    let fields = json!({"namespace":"test","vm":"v","command":{
+        "op":"start","initrd":true,"exec":false
+    }});
+    let request: VmRequest = serde_cbor::from_slice(&serde_cbor::to_vec(&fields)?)?;
+    assert_eq!(request.vm, "v");
+    assert!(matches!(
+        &request.command,
+        SupervisorOp::Start {
+            initrd: true,
+            exec: false
+        }
+    ));
+    let encoded: Value = serde_cbor::from_slice(&serde_cbor::to_vec(&request)?)?;
+    assert_eq!(encoded, fields);
+    Ok(())
+}
+
+#[test]
+fn clone_range_rejects_vm_qualified_endpoints() {
+    let local = json!({"volume":"root"});
+    let shared = json!({"vm":"peer","volume":"data"});
+    for (source, destination) in [(&shared, &local), (&local, &shared), (&shared, &shared)] {
+        let fields = json!({
+            "op":"clone_range", "vm":"v", "source":source, "destination":destination,
+            "source_offset":0, "destination_offset":4096, "length":4096
+        });
+        assert!(serde_cbor::from_slice::<Request>(&wire(fields)).is_err());
+    }
+}
+
+#[test]
+fn validate_resource_ids() {
+    assert!(Kind::Namespace.validate_id("").is_ok());
+    assert!(Kind::Namespace.validate_id("x").is_err());
+    for kind in [Kind::Vm, Kind::Metadata] {
+        assert!(kind.validate_id("").is_err());
+        assert!(kind.validate_id("x").is_ok());
+    }
+}
+
+#[test]
+fn reject_invalid_fields_before_dispatch() {
+    for fields in [
+        json!({"op":"get","kind":"namespace"}),
+        json!({"op":"get","kind":"vm","id":"v","fresh":false}),
+        json!({"op":"get","vm":"v"}),
+        json!({"op":"get","extension":"app","name":"key"}),
+        json!({"op":"create_metadata","extension":"app","spec":{"owner":"global","data":0}}),
+        json!({"op":"create","kind":"vm","id":"v","spec":{}}),
+        json!({"op":"get_by_name","extension":"app","name":"key","kind":"metadata"}),
+        json!({"op":"create","id":null,"spec":{}}),
+        json!({"op":"update","vm":"v","id":"v","generation":1,"spec":{}}),
+        json!({"op":"update","extension":"app","generation":1,"spec":{}}),
+        json!({"op":"update","metadata":"m","extension":"app","name":"key","generation":1,"spec":{}}),
+        json!({"op":"get","id":"v","vm":null}),
+        json!({"op":"get","extension":"app"}),
+        json!({"op":"get","metadata":"m","name":"n","extension":"app"}),
+        json!({"op":"metrics","id":"v"}),
+        json!({"op":"start","vm":"v","watch":false}),
+        json!({"op":"kill","vm":"v","id":"v"}),
+        json!({"op":"cpu","vm":"v","weight":-1}),
+        json!({"op":"cpu","vm":"v","weight":1.5}),
+        json!({"op":"cpu","vm":"v","weight":true}),
+        json!({"op":"export","id":"v"}),
+        json!({"op":"replace","vm":"v","from":"q"}),
+        json!({"op":"hash","id":"v"}),
+        json!({"op":"copy","id":"v"}),
+        json!({"op":"copy","vm":"v","to_namespace":null}),
+        json!({"op":"copy","vm":"v","to_namespace":1}),
+        json!({"op":"export","vm":"v","path":"disk"}),
+        json!({"op":"copy","vm":"v","fresh":true}),
+        json!({"op":"suspend","vm":"v"}),
+        json!({"op":"resume","id":"v"}),
+        json!({"op":"exec","vm":"v","args":["sh"],"main":true}),
+        json!({"op":"attach","vm":"v"}),
+        json!({"op":"exec","vm":"v","args":["sh"]}),
+        json!({"op":"attach","vm":"v","tty":false}),
+        json!({"op":"create","spec":{},"generation":null}),
+        json!({"op":"create","vm":"v","spec":{}}),
+        json!({"op":"update","vm":"v","spec":{}}),
+        json!({"op":"update","vm":"v","generation":1,"spec":{},"watch":false}),
+        json!({"op":"delete","metadata":"m","name":null}),
+    ] {
+        assert!(
+            serde_cbor::from_slice::<Request>(&wire(fields.clone())).is_err(),
+            "{fields}"
+        );
     }
 }

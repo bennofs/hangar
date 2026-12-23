@@ -357,12 +357,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "pasiv-pmem"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "fuser",
+ "rustix",
+]
+
+[[package]]
+name = "pasiv-router"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "rustix",
+ "socket2",
+]
+
+[[package]]
 name = "pasiv-server"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "blake3",
- "fuser",
  "hex",
  "libc",
  "pasiv-guest",

@@ -1,38 +1,15 @@
 //! Operations on a single locked VM. All host paths are derived from broker IDs.
 use super::*;
-pub mod devices;
-pub mod memory;
-pub mod pmem;
-mod sparse;
-mod template;
-mod tpm;
+
 use std::io::BufRead;
 use std::os::{
     fd::AsRawFd,
     unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt},
 };
-pub fn clone_file(src: &Path, dst: &Path, mode: u32) -> Result<()> {
-    let input = File::options()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(src)?;
-    ensure!(input.metadata()?.is_file(), "expected regular file");
-    clone_open(&input, dst, mode)
-}
-pub(super) fn clone_open(input: &File, dst: &Path, mode: u32) -> Result<()> {
-    let output = File::create_new(dst)?;
-    fault_point!("clone.created");
-    rustix::fs::ioctl_ficlone(&output, input)
-        .context("cloning disk or snapshot (store requires reflink support)")?;
-    output.set_permissions(fs::Permissions::from_mode(mode))?;
-    output.sync_all()?;
-    fault_point!("disk.cloned");
-    Ok(())
-}
 pub(super) fn pid(v: &Vm) -> Result<u32> {
     unit_pid(&v.unit())
 }
-fn unit_pid(unit: &str) -> Result<u32> {
+pub(super) fn unit_pid(unit: &str) -> Result<u32> {
     run(Command::new("systemctl").args(["show", "--value", "-p", "MainPID", unit]))
         .and_then(|pid| Ok(pid.parse()?))
         .with_context(|| format!("reading MainPID for {unit}"))
@@ -147,7 +124,7 @@ pub fn api(v: &Vm, method: &str, path: &str, data: Value) -> Result<Value> {
         .with_context(|| format!("{} {method} {path}", v.machine.boot.backend.exe()))
 }
 
-fn vmm_request(v: &Vm, method: &str, path: &str, data: Value) -> Result<Value> {
+pub(super) fn vmm_request(v: &Vm, method: &str, path: &str, data: Value) -> Result<Value> {
     // bind(2) publishes the path before listen(2). Only retry a refused
     // connection during launch, never a request that may have been sent.
     let mut s = loop {
@@ -293,15 +270,15 @@ fn wait_guest(v: &Vm, port: u32) -> Result<BufReader<UnixStream>> {
     }
 }
 
-fn process_fd(pid: u32) -> Result<File> {
+pub(super) fn process_fd(pid: u32) -> Result<File> {
     use rustix::process::{Pid, PidfdFlags, pidfd_open};
     let pid = Pid::from_raw(pid.try_into()?).context("missing service PID")?;
     Ok(File::from(pidfd_open(pid, PidfdFlags::empty())?))
 }
 
-fn exited(pidfd: &File, interval: Duration) -> Result<bool> {
-    let mut fd = [poll::readable(pidfd)];
-    let n = poll::poll(&mut fd, Some(interval))?;
+pub(super) fn exited(pidfd: &File, interval: Duration) -> Result<bool> {
+    let mut fd = [readable(pidfd)];
+    let n = poll(&mut fd, Some(interval))?;
     ensure!(
         !fd[0].revents().contains(rustix::event::PollFlags::NVAL),
         "invalid process watch"
@@ -462,9 +439,9 @@ pub fn recover(v: &mut Vm) -> Result<()> {
     watch(v, pid(v)?)?;
     verify(v)?;
     if v.mode() == BootMode::Windows {
-        tpm::verify(v)?;
+        verify_tpm(v)?;
     }
-    if control::frozen(v)? {
+    if broker::frozen(v)? {
         v.runtime.deferred_recovery = true;
         return Ok(());
     }
@@ -514,8 +491,8 @@ fn release_units(v: &Vm) -> Result<()> {
     release_transient_units(&[
         v.unit(),
         format!("pasiv-dhcp-{}.service", v.id),
-        tpm::unit(v),
-        pmem::unit(v),
+        tpm_unit(v),
+        devices::pmem_unit(v),
     ])
 }
 
@@ -583,7 +560,7 @@ pub(super) fn release_transient_units(units: &[String]) -> Result<()> {
 
 pub fn stop(v: &Vm) -> Result<()> {
     release_units(v)?;
-    pmem::cleanup(v)?;
+    devices::pmem_cleanup(v)?;
     fault_point!("runtime.units.released");
     network::remove(v)?;
     for name in ["jail", "tpm-jail"] {
@@ -644,17 +621,17 @@ fn launch(v: &mut Vm, state: Option<&Path>, building: bool) -> Result<PathBuf> {
         property(s)
     }
     if v.mode() == BootMode::Windows {
-        tpm::start(v)?;
-        property(&format!("BindsTo={}", tpm::unit(v)));
-        property(&format!("After={}", tpm::unit(v)));
+        start_tpm(v)?;
+        property(&format!("BindsTo={}", tpm_unit(v)));
+        property(&format!("After={}", tpm_unit(v)));
         property(&format!(
             "BindReadOnlyPaths={}/tpm-jail/io:/tpm",
             v.dir().display()
         ));
     }
-    pmem::start(v, state)?;
-    property(&format!("BindsTo={}", pmem::unit(v)));
-    property(&format!("After={}", pmem::unit(v)));
+    devices::pmem_start(v, state)?;
+    property(&format!("BindsTo={}", devices::pmem_unit(v)));
+    property(&format!("After={}", devices::pmem_unit(v)));
     property(&format!("BindPaths={}/pmem/gate:/pmem", v.dir().display()));
     property(&format!("RootDirectory={}", jail.display()));
     property(&format!("NetworkNamespacePath=/run/netns/{}", v.iface()));
@@ -748,7 +725,7 @@ fn launch(v: &mut Vm, state: Option<&Path>, building: bool) -> Result<PathBuf> {
         );
     }
     fault_point!("vm.vmm.ready");
-    control::launched(v)?;
+    broker::launched(v)?;
     v.live.observed.uid = fs::metadata(format!("/proc/{main_pid}"))?.uid();
     let process = verify(v)?;
     std::os::unix::fs::chown(
@@ -757,7 +734,7 @@ fn launch(v: &mut Vm, state: Option<&Path>, building: bool) -> Result<PathBuf> {
         Some(v.live.observed.uid),
     )?;
     if v.mode() == BootMode::Windows {
-        tpm::verify(v)?;
+        verify_tpm(v)?;
     }
     network::tap(v)?;
     fault_point!("vm.network.ready");
@@ -784,7 +761,7 @@ pub fn boot(v: &mut Vm, start: &Start) -> Result<()> {
     stop(v).context("clearing previous VM runtime before boot")?;
     devices::prepare(v, start)?;
     let template = if matches!(start, Start::Cold) && !v.mode().firmware() {
-        Some(template::acquire(v, kvm)?)
+        Some(acquire_template(v, kvm)?)
     } else {
         None
     };
@@ -829,7 +806,7 @@ pub fn boot(v: &mut Vm, start: &Start) -> Result<()> {
     }
     if let Some(loaded) = template {
         drop(loaded);
-        template::resume(v)?;
+        resume_template(v)?;
     }
     if !v.mode().firmware() {
         let identity = Guest::Identity(
@@ -862,7 +839,7 @@ pub fn boot(v: &mut Vm, start: &Start) -> Result<()> {
 }
 fn configure(v: &Vm, kvm: Option<&str>) -> Result<()> {
     let machine = &v.machine;
-    let base = memory::boot_mib(v);
+    let base = devices::boot_mib(v);
     let extra = (v.runtime.memory - base).next_multiple_of(128);
     // Allow some hotplugged blocks to hold kernel allocations (including
     // page metadata) when boot memory is small relative to total RAM.
@@ -983,17 +960,6 @@ pub fn pause(v: &Vm, yes: bool) -> Result<()> {
     }
     Ok(())
 }
-pub fn clone_storage(src: &Path, dst: &Path) -> Result<()> {
-    for name in volumes::files(src)?.keys() {
-        let file = volumes::filename(name);
-        clone_file(&src.join(&file), &dst.join(&file), 0o666)?;
-    }
-    if src.join("tpm-state").try_exists()? {
-        clone_file(&src.join("tpm-state"), &dst.join("tpm-state"), 0o600)?;
-    }
-    Ok(())
-}
-
 // Files in the VMM's save directory are temporary. Published snapshots
 // live in checkpoint slots outside the jail.
 pub fn clear_snapshot_files(v: &Vm) -> Result<()> {
@@ -1016,7 +982,7 @@ pub fn snapshot(v: &Vm, dest: &Path) -> Result<()> {
     clear_snapshot_files(v)?;
     {
         let _guard = volumes::lock()?;
-        clone_storage(&v.dir(), dest)?;
+        volumes::clone_storage(&v.dir(), dest)?;
     }
     fault_point!("snapshot.disk");
     save_memory(v)?;
@@ -1086,20 +1052,335 @@ pub fn finish_snapshot(v: &Vm, dest: &Path, gate: [u8; 2]) -> Result<()> {
             // The fault suite can hold this worker while exercising the
             // command loop, independent of host speed or snapshot size.
             #[cfg(feature = "fault-injection")]
-            if let Ok(gate) = File::open(v.dir().join("hold-sparse")) {
-                gate.lock_shared()?;
-            }
-            sparse::punch_zeros(&file, meta.len()).context("sparsifying guest RAM")?;
+            faults::hold(v.dir().join("hold-sparse"))?;
+            volumes::punch_zeros(&file, meta.len()).context("sparsifying guest RAM")?;
             fault_point!("snapshot.sparse");
             // A VMM could retain writable descriptors to staging. Only share
             // the new, broker-owned read-only inode between saved VMs.
-            clone_open(&file, &target, 0o444)?;
+            volumes::clone_open(&file, &target, 0o444)?;
         } else {
-            clone_file(&entry.path(), &target, 0o444)?;
+            volumes::clone_file(&entry.path(), &target, 0o444)?;
             fs::remove_file(entry.path())?;
         }
     }
     ensure!(state.join(ram).is_file(), "missing snapshot RAM");
     fs::set_permissions(state, fs::Permissions::from_mode(0o555))?;
     Ok(())
+}
+
+// Host-local boot checkpoints. Never checkpoint a tenant's disk or uplink.
+
+struct Template {
+    state: PathBuf,
+    // A competing supervisor must not replace the files during snapshot load.
+    _lock: File,
+}
+
+fn slot(v: &Vm) -> String {
+    let machine = &v.machine;
+    let mut name = format!(
+        "{}-{}-{}-{}nic",
+        machine.boot.backend.exe(),
+        if machine.boot.nested {
+            "nested"
+        } else {
+            "plain"
+        },
+        if v.mode() == BootMode::Initrd {
+            "tools"
+        } else {
+            "linux"
+        },
+        machine.boot.interfaces,
+    );
+    // Cloud Hypervisor's copy-on-write restore requires fixed RAM.
+    if machine.boot.backend == Backend::CloudHypervisor {
+        name.push_str(&format!("-{}mib", v.runtime.memory));
+    }
+    name
+}
+
+fn fingerprint(v: &Vm, kvm: Option<&str>) -> Result<String> {
+    // Nix store paths identify immutable inputs. Exclude changing cpu MHz,
+    // scheduler statistics and other per-boot noise from the CPU signature.
+    let cpu = fs::read_to_string("/proc/cpuinfo")?;
+    let features: Vec<_> = cpu
+        .lines()
+        .take_while(|line| !line.is_empty())
+        .filter(|line| {
+            line.split_once(':').is_some_and(|(key, _)| {
+                matches!(
+                    key.trim(),
+                    "vendor_id"
+                        | "cpu family"
+                        | "model"
+                        | "stepping"
+                        | "microcode"
+                        | "flags"
+                        | "Features"
+                        | "CPU implementer"
+                        | "CPU variant"
+                        | "CPU part"
+                        | "CPU revision"
+                )
+            })
+        })
+        .collect();
+    let inputs = (
+        "pasiv-boot-v6",
+        env::var("PASIV_GUEST")?,
+        binary(v)?.canonicalize()?,
+        fs::read_to_string("/proc/version")?,
+        features,
+        kvm,
+        v.runtime.cpus,
+        v.runtime.memory,
+        devices::boot_mib(v),
+        v.machine.boot.interfaces,
+        v.live.devices["disk"].size,
+        v.live.devices["disk"].ro,
+    );
+    Ok(blake3::hash(&serde_cbor::to_vec(&inputs)?)
+        .to_hex()
+        .to_string())
+}
+
+fn valid(dir: &Path, hash: &str, backend: Backend) -> bool {
+    fs::read_to_string(dir.join("hash")).is_ok_and(|stored| stored == hash)
+        && valid_files(dir, backend)
+}
+
+fn valid_files(dir: &Path, backend: Backend) -> bool {
+    let files: &[&str] = match backend {
+        Backend::Firecracker => &["vm"],
+        Backend::CloudHypervisor => &["config.json", "state.json"],
+    };
+    files.iter().copied().chain([ram_file(backend)]).all(|f| {
+        let path = dir.join("state").join(f);
+        verify_ram(&path).is_ok() && path.metadata().is_ok_and(|m| m.len() > 0)
+    })
+}
+
+fn acquire_template(v: &Vm, kvm: Option<&str>) -> Result<Template> {
+    let dir = root().join("templates").join(slot(v));
+    fs::create_dir_all(&dir)?;
+    let hash = fingerprint(v, kvm)?;
+    let lock = File::open(&dir)?;
+    // A hit can load in parallel with other readers. Recheck after
+    // upgrading because another supervisor may have completed the build.
+    lock.lock_shared()?;
+    if !valid(&dir, &hash, v.machine.boot.backend) {
+        lock.unlock()?;
+        lock.lock()?;
+        if !valid(&dir, &hash, v.machine.boot.backend) {
+            rebuild(v, kvm, &dir, &lock, &hash)?;
+        }
+    }
+    Ok(Template {
+        state: dir.join("state"),
+        _lock: lock,
+    })
+}
+
+fn rebuild(v: &Vm, kvm: Option<&str>, dir: &Path, lock: &File, hash: &str) -> Result<()> {
+    // The hash is the commit record. A crash leaves at most one
+    // incomplete slot, never a second generation to garbage collect.
+    let marker = dir.join("hash");
+    if marker.try_exists()? {
+        fs::remove_file(&marker)?;
+    }
+    let state = dir.join("state");
+    if state.try_exists()? {
+        fs::remove_dir_all(&state)?;
+    }
+    lock.sync_all()?;
+    let mut builder = v.clone();
+    builder.lease = None;
+    builder.machine.targets.uplink = Access::None;
+    builder.machine.targets.links.clear();
+    let result = generate(&mut builder, kvm, dir);
+    let cleanup = stop(&builder);
+    result.context("creating shared boot checkpoint")?;
+    cleanup?;
+    ensure!(
+        valid_files(dir, v.machine.boot.backend),
+        "incomplete boot checkpoint"
+    );
+    File::open(&state)?.sync_all()?;
+    let mut commit = File::create_new(&marker)?;
+    commit.write_all(hash.as_bytes())?;
+    commit.sync_all()?;
+    lock.sync_all()?;
+    Ok(())
+}
+
+fn generate(v: &mut Vm, kvm: Option<&str>, dir: &Path) -> Result<()> {
+    launch(v, None, true)?;
+    configure(v, kvm)?;
+    let watch = v.runtime.watch.as_ref().context("missing template VMM")?;
+    // No active vsock connections in the snapshot. The early listener
+    // announces itself on the serial console before it blocks in accept().
+    loop {
+        let ready = v
+            .runtime
+            .log
+            .lock()
+            .unwrap()
+            .make_contiguous()
+            .windows(BOOT_READY.len())
+            .any(|w| w == BOOT_READY.as_bytes());
+        if ready {
+            break;
+        }
+        ensure!(
+            !watch.wait_exit(Duration::from_millis(25))?,
+            "guest did not reach pre-disk checkpoint"
+        );
+    }
+    // Capture only boot RAM. After restore, devices::apply grows each clone
+    // to its own target without needing to unplug pinned guest pages.
+    pause(v, true)?;
+    save_memory(v)?;
+    // Close all staging writers before publishing shared, root-owned files.
+    release_units(v)?;
+    finish_snapshot(v, dir, *b"-E")
+}
+
+fn resume_template(v: &Vm) -> Result<()> {
+    let mut stream = wait_guest(v, BOOT_PORT).context("connecting to restored boot listener")?;
+    send(
+        stream.get_mut(),
+        &BootIdentity {
+            seed: random(32)?,
+            realtime: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?,
+            init: (v.mode() != BootMode::Initrd).then(|| ImageInit {
+                args: v.machine.boot.init_args.clone(),
+                exec: v.mode() == BootMode::Exec,
+                tty: v.machine.boot.tty,
+            }),
+        },
+    )?;
+    if let Some(error) =
+        recv::<Option<String>>(&mut stream).context("initializing clone identity")?
+    {
+        bail!("{error}");
+    }
+    Ok(())
+}
+
+// A VMM can use its TPM control socket but cannot read or replace its state.
+
+fn tpm_unit(v: &Vm) -> String {
+    format!("pasiv-tpm-{}.service", v.id)
+}
+
+fn verify_tpm(v: &Vm) -> Result<u32> {
+    let p = PathBuf::from(format!("/proc/{}", unit_pid(&tpm_unit(v))?));
+    let uid = fs::metadata(&p)?.uid();
+    let jail = v.dir().join("tpm-jail");
+    let exe = env::var("PASIV_SWTPM")?;
+    verify_process(&p, uid, &jail, Path::new(&exe))?;
+    ensure!(uid != v.live.observed.uid, "shared TPM and VMM identity");
+    ensure!(
+        same(&p.join("root/state"), &v.dir().join("tpm-state"))?
+            && !p.join("root/dev/kvm").try_exists()?
+            && !p.join("root/dev/net/tun").try_exists()?,
+        "invalid TPM sandbox"
+    );
+    Ok(uid)
+}
+
+fn start_tpm(v: &Vm) -> Result<()> {
+    ensure!(unit_pid(&tpm_unit(v))? == 0, "software TPM already running");
+    let jail = v.dir().join("tpm-jail");
+    if jail.try_exists()? {
+        fs::remove_dir_all(&jail)?;
+    }
+    let io = jail.join("io");
+    fs::create_dir_all(&io)?;
+    // The broker's 0700 store hides this directory from host users. Only
+    // this VM receives a read-only bind of it, never the TPM root.
+    fs::set_permissions(&io, fs::Permissions::from_mode(0o777))?;
+    let state = v.dir().join("tpm-state");
+    let file = File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&state)?;
+    ensure!(file.metadata()?.is_file(), "invalid TPM state");
+
+    let mut cmd = exec_unit(&tpm_unit(v));
+    cmd.arg(format!("--slice=pasiv-{}.slice", v.id));
+    for prop in [
+        "DynamicUser=yes",
+        "PrivatePIDs=yes",
+        "PrivateNetwork=yes",
+        "PrivateIPC=yes",
+        "PrivateDevices=yes",
+        "MountAPIVFS=no",
+        "ProtectSystem=strict",
+        "ProtectHome=yes",
+        "ProtectKernelModules=yes",
+        "ProtectKernelTunables=yes",
+        "ProtectKernelLogs=yes",
+        "ProtectControlGroups=yes",
+        "ProtectClock=yes",
+        "ProtectHostname=yes",
+        "CapabilityBoundingSet=",
+        "NoNewPrivileges=yes",
+        "RestrictAddressFamilies=AF_UNIX",
+        "RestrictNamespaces=yes",
+        "RestrictRealtime=yes",
+        "RestrictSUIDSGID=yes",
+        "LockPersonality=yes",
+        "MemoryDenyWriteExecute=yes",
+        "SystemCallArchitectures=native",
+        "SystemCallFilter=@system-service",
+        "SystemCallFilter=~@privileged @resources @mount @debug @keyring",
+        "LimitCORE=0",
+        "LimitNOFILE=64",
+        "LimitFSIZE=8M",
+        "MemoryMax=64M",
+        "TasksMax=8",
+        "UMask=0077",
+        "TimeoutStopSec=2s",
+        "ReadWritePaths=+/io",
+    ] {
+        cmd.arg(format!("--property={prop}"));
+    }
+    cmd.arg(format!("--property=RootDirectory={}", jail.display()))
+        .arg(format!("--property=BindPaths={}:/state", state.display()));
+    for path in fs::read_to_string(env::var("PASIV_SWTPM_CLOSURE")?)?.lines() {
+        cmd.arg(format!("--property=BindReadOnlyPaths={path}"));
+    }
+    cmd.arg(env::var("PASIV_SWTPM")?).args([
+        "socket",
+        "--tpm2",
+        "--seccomp",
+        "action=kill",
+        "--ctrl",
+        "type=unixio,path=/io/control,mode=0666",
+        "--tpmstate",
+        "backend-uri=file:///state,mode=0600,lock",
+    ]);
+    start_unit(&mut cmd, "starting software TPM")?;
+    // swtpm opens state on the first INIT from Cloud Hypervisor. Assign
+    // this boot's dynamic UID before the VMM can connect.
+    let uid = verify_tpm(v)?;
+    std::os::unix::fs::fchown(&file, Some(uid), Some(uid))?;
+    let pidfd = process_fd(unit_pid(&tpm_unit(v))?)?;
+    loop {
+        if fs::symlink_metadata(io.join("control")).is_ok_and(|m| m.file_type().is_socket()) {
+            // Once bound, the helper needs no writable directory.
+            fs::set_permissions(&io, fs::Permissions::from_mode(0o755))?;
+            return Ok(());
+        }
+        ensure!(
+            !exited(&pidfd, Duration::from_millis(10))?,
+            "software TPM exited before creating its control socket"
+        );
+    }
 }

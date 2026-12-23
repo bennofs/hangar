@@ -1,0 +1,16 @@
+[package]
+name = "pasiv-pmem"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow.workspace = true
+fuser = { version = "0.22", default-features = false }
+rustix = { workspace = true, features = ["thread"] }
+
+[[bin]]
+name = "pasiv-pmem"
+path = "src/main.rs"
+
+[lints]
+workspace = true

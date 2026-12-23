@@ -1,9 +1,7 @@
 //! One serialized command loop per VM, independent of the API listener.
 use super::*;
 use coordination::Request;
-use runtime::pmem;
-mod reconcile;
-mod serial;
+use std::os::unix::fs::OpenOptionsExt;
 
 #[derive(Serialize)]
 struct SerialData {
@@ -24,7 +22,7 @@ pub fn serve(id: &str) -> Result<()> {
     } else {
         None
     };
-    storage::recover_pending(&db()?, &vm)?;
+    volumes::recover_pending(&db()?, &vm)?;
     capacity(&mut vm)?;
     vm.prune_checkpoints();
     if let Err(e) = vm.recover() {
@@ -99,15 +97,15 @@ pub fn serve(id: &str) -> Result<()> {
             || (active
                 && vm.state != State::Poweroff
                 && (vm.runtime.report.is_some()
-                    || vm.live.observed.plugged_mib != Some(runtime::memory::target_mib(&vm))
+                    || vm.live.observed.plugged_mib != Some(devices::target_mib(&vm))
                     || vm.runtime.balloon_pending
                     || vm.live.observed.balloon_mib != Some(vm.machine.targets.balloon_mib)))
         {
             timeout = Some(Duration::from_secs(1));
         }
-        let mut fds = vec![poll::readable(&listener)];
+        let mut fds = vec![readable(&listener)];
         let config_fd = config.as_ref().map(|watch| {
-            fds.push(poll::readable(&watch.socket));
+            fds.push(readable(&watch.socket));
             fds.len() - 1
         });
         let mut exit = None;
@@ -115,12 +113,12 @@ pub fn serve(id: &str) -> Result<()> {
         if pending.is_none()
             && let Some(w) = &vm.runtime.watch
         {
-            fds.push(poll::readable(&w.pidfd));
+            fds.push(readable(&w.pidfd));
             if active {
                 if vm.state != State::Poweroff
                     && let Some(s) = &w.oom
                 {
-                    fds.push(poll::readable(s));
+                    fds.push(readable(s));
                 }
                 if vm.state != State::Poweroff
                     && vm.live.observed.exit.is_none()
@@ -128,21 +126,21 @@ pub fn serve(id: &str) -> Result<()> {
                 {
                     exit = Some(fds.len());
                     fds.push(if let Some(report) = &vm.runtime.report {
-                        poll::readable(&report.peer)
+                        readable(&report.peer)
                     } else {
-                        poll::readable(s)
+                        readable(s)
                     });
                 }
                 if vm.runtime.gate.is_none() {
-                    vm.runtime.gate = Some(pmem::watch(&vm)?);
+                    vm.runtime.gate = Some(devices::pmem_watch(&vm)?);
                 }
                 gate = Some(fds.len());
-                fds.push(poll::readable(vm.runtime.gate.as_ref().unwrap()));
+                fds.push(readable(vm.runtime.gate.as_ref().unwrap()));
             }
         }
         let snapshot = pending.as_ref().map(|p| {
             if let Some(w) = &p.worker {
-                fds.push(poll::readable(&w.signal));
+                fds.push(readable(&w.signal));
                 Some(fds.len() - 1)
             } else {
                 timeout = Some(Duration::ZERO);
@@ -151,14 +149,14 @@ pub fn serve(id: &str) -> Result<()> {
         });
         let first_export = fds.len();
         for w in &exports {
-            fds.push(poll::readable(&w.signal));
+            fds.push(readable(&w.signal));
         }
         if vm.state == State::Poweroff && vm.runtime.watch.is_none()
             || vm.live.observed.exit.is_some() && active && vm.state != State::Poweroff
         {
             timeout = Some(Duration::ZERO);
         }
-        let timed_out = poll::poll(&mut fds, timeout)? == 0;
+        let timed_out = poll(&mut fds, timeout)? == 0;
         let ready = |i: usize| !fds[i].revents().is_empty();
         let command = ready(0);
         let changed = config_fd.is_some_and(ready);
@@ -241,10 +239,10 @@ impl Admission {
         thread::Builder::new().spawn(move || -> Result<()> {
             for (listener, console) in jobs {
                 // Short jobs leave the next connection for normal dispatch.
-                let mut fds = [poll::readable(&done), poll::readable(&listener)];
-                poll::poll(&mut fds[..1], Some(Duration::from_millis(20)))?;
+                let mut fds = [readable(&done), readable(&listener)];
+                poll(&mut fds[..1], Some(Duration::from_millis(20)))?;
                 while fds[0].revents().is_empty() {
-                    poll::poll(&mut fds, None)?;
+                    poll(&mut fds, None)?;
                     if !fds[0].revents().is_empty() {
                         break;
                     }
@@ -325,7 +323,7 @@ fn receive(s: &UnixStream, v: &Console) -> Result<Option<SupervisorOp>> {
     if req.vm != v.id || req.namespace != v.namespace {
         let _ = reply(s, Err(anyhow::anyhow!("unknown VM")));
     } else if matches!(req.command, SupervisorOp::Serial {}) {
-        match serial::read(v) {
+        match read_serial(v) {
             Ok(data) => {
                 let _ = send(s, &SerialData { data });
             }
@@ -400,10 +398,10 @@ enum Response {
     Immediate(Value),
     Stopping,
     Captured(Pending),
-    Export(export::Snapshot),
+    Export(volumes::Snapshot),
 }
 
-fn start_export(s: &UnixStream, snapshot: export::Snapshot) -> Result<Worker<()>> {
+fn start_export(s: &UnixStream, snapshot: volumes::Snapshot) -> Result<Worker<()>> {
     let output = s.try_clone()?;
     output.set_write_timeout(Some(Duration::from_secs(60)))?;
     Worker::spawn(move || {
@@ -424,10 +422,7 @@ pub fn host_capacity() -> Result<(u16, u64)> {
         * 2;
     // Bound the size of each full RAM image in the repeated fault sweep.
     #[cfg(feature = "fault-injection")]
-    let memory = match env::var("PASIV_TEST_MEMORY_MIB") {
-        Ok(limit) => memory.min(limit.parse()?),
-        Err(_) => memory,
-    };
+    let memory = faults::memory_limit(memory)?;
     Ok((cpus, memory))
 }
 pub(super) fn capacity(v: &mut Vm) -> Result<()> {
@@ -452,7 +447,7 @@ fn boot(v: &mut Vm, mode: BootMode, restore: Option<Saved>) -> Result<()> {
     v.live.observed.exit = None;
     let _ = fs::remove_file(v.dir().join("serial.log"));
     v.runtime.log.lock().unwrap().clear();
-    serial::start(v)?;
+    start_serial(v)?;
     runtime::boot(v, &start)?;
 
     Ok(())
@@ -545,7 +540,7 @@ impl Vm {
                 .or_insert_with(|| "stopped after an interrupted device operation".into());
         }
         self.live.transition = None;
-        serial::flush(self);
+        flush_serial(self);
         self.live.observed.active = None;
         self.runtime = Runtime {
             log: self.runtime.log.clone(),
@@ -556,7 +551,7 @@ impl Vm {
     fn rollback_start(&mut self) -> Result<()> {
         self.cleanup()?;
         if self.state == State::Restoring {
-            storage::rollback_restore(self)?;
+            volumes::rollback_restore(self)?;
         }
         self.state(State::Stopped)
     }
@@ -569,7 +564,7 @@ impl Vm {
         let mut next = self.clone();
         if let Some(c) = &saved {
             let src = c.dir(&next);
-            storage::restore(&mut next, &src)?;
+            volumes::restore(&mut next, &src)?;
         }
         let mode = saved
             .as_ref()
@@ -590,7 +585,7 @@ impl Vm {
         coordination::report(&mut next, Report::BootComplete(status, pci))?;
         *self = next;
         if restore {
-            storage::finish(self)?;
+            volumes::finish(self)?;
         }
         Ok(())
     }
@@ -677,18 +672,18 @@ impl Vm {
             let dir = saved.dir(self);
             fs::create_dir(&dir)?;
             let gate = if kind == Capture::Full {
-                let _pins = runtime::devices::checkpoint(self)?;
-                let gate = pmem::snapshot(self, guest)?;
+                let _pins = devices::checkpoint(self)?;
+                let gate = devices::pmem_snapshot(self, guest)?;
                 runtime::snapshot(self, &dir)?;
                 Some(gate)
             } else {
                 let _guard = volumes::lock()?;
-                runtime::clone_storage(&self.dir(), &dir)?;
+                volumes::clone_storage(&self.dir(), &dir)?;
                 None
             };
             if guest {
                 fault_point!("pmem.captured");
-                pmem::complete(self, true)?;
+                devices::pmem_complete(self, true)?;
                 pending = false;
                 fault_point!("pmem.completed");
             }
@@ -705,7 +700,7 @@ impl Vm {
         if result.is_err() {
             self.prune_checkpoints();
             let mut failure = if pending {
-                pmem::complete(self, false).err()
+                devices::pmem_complete(self, false).err()
             } else {
                 None
             };
@@ -748,7 +743,7 @@ impl Vm {
         match op {
             Export {} => {
                 ensure!(self.state == State::Stopped, "stop first");
-                return export::Snapshot::capture(self).map(Response::Export);
+                return volumes::Snapshot::capture(self).map(Response::Export);
             }
             Serial {} => unreachable!("serial reads are served at admission"),
             Sync {} => {
@@ -762,11 +757,11 @@ impl Vm {
             Metrics {} => {
                 let v = &*self;
                 let mut m = if v.state.running() {
-                    metrics::sample(v)?
+                    sample(v)?
                 } else {
                     json!({})
                 };
-                m["disk_bytes"] = json!(metrics::disk_usage(&v.dir())?);
+                m["disk_bytes"] = json!(disk_usage(&v.dir())?);
                 m["capacity_bytes"] = json!(volumes::capacity(v)?);
                 return Ok(Response::Immediate(m));
             }
@@ -821,7 +816,7 @@ impl Vm {
                 )?;
                 return Ok(Response::Immediate(json!({})));
             }
-            Hash {} => return Ok(Response::Immediate(json!({"hash":export::vm_hash(self)?}))),
+            Hash {} => return Ok(Response::Immediate(json!({"hash":volumes::vm_hash(self)?}))),
             Checkpoint { kind } => return self.capture(false, kind).map(Response::Captured),
             Discard { kind, checkpoint } => {
                 let _lock = if self.state != State::Stopped {
@@ -845,9 +840,9 @@ impl Vm {
                 if self.live.transition.is_some() || runtime::pid(self)? == 0 {
                     return self.shutdown();
                 }
-                serial::start(self)?;
-                if pmem::pending(self)? {
-                    pmem::complete(self, false)?;
+                start_serial(self)?;
+                if devices::pmem_pending(self)? {
+                    devices::pmem_complete(self, false)?;
                 }
                 runtime::recover(self)?;
             }
@@ -855,7 +850,7 @@ impl Vm {
                 let pid = runtime::pid(self)?;
                 if pid != 0 {
                     match runtime::watch(self, pid) {
-                        Ok(()) => serial::start(self)?,
+                        Ok(()) => start_serial(self)?,
                         Err(e)
                             if e.downcast_ref::<rustix::io::Errno>()
                                 == Some(&rustix::io::Errno::SRCH) => {}
@@ -896,8 +891,8 @@ impl Vm {
                 self.cleanup()?;
                 return self.state(State::Stopped);
             }
-            if pmem::pending(self)? {
-                pmem::complete(self, false)?;
+            if devices::pmem_pending(self)? {
+                devices::pmem_complete(self, false)?;
             }
             return Ok(());
         }
@@ -911,7 +906,7 @@ impl Vm {
             }
             return self.shutdown();
         }
-        if control::frozen(self)? {
+        if broker::frozen(self)? {
             return Ok(());
         }
         if self.runtime.deferred_recovery {
@@ -929,16 +924,16 @@ impl Vm {
         }
         let oom = reported && !self.live.observed.oom;
         self.live.observed.oom |= oom;
-        let changed = runtime::memory::poll(self);
-        if runtime::memory::poll_balloon(self) || changed || oom {
+        let changed = devices::poll_memory(self);
+        if devices::poll_balloon(self) || changed || oom {
             save(self)?;
         }
-        if pmem::pending(self)? {
+        if devices::pmem_pending(self)? {
             if !load(&db()?, &self.namespace, &self.id)?
                 .machine
                 .guest_checkpoint
             {
-                pmem::complete(self, false)?;
+                devices::pmem_complete(self, false)?;
             } else {
                 match self.capture(true, Capture::Full) {
                     Ok(capture) => *pending = Some(capture),
@@ -950,69 +945,401 @@ impl Vm {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::os::{linux::net::SocketAddrExt, unix::net::SocketAddr};
-
-    #[test]
-    fn admission_survives_failed_jobs_and_serves_serial_while_busy() -> Result<()> {
-        let address = SocketAddr::from_abstract_name(random(12)?.as_bytes())?;
-        let listener = Arc::new(UnixListener::bind_addr(&address)?);
-        let admission = Admission::start()?;
-        let mut vm = Vm {
-            id_width: 1,
-            namespace: "test".into(),
-            id: "vm".into(),
-            state: State::Stopped,
-            cpu_weight: 100,
-            generation: 1,
-            machine: Machine::default(),
-            live: VmStatus::default(),
-            runtime: Runtime::default(),
-            lease: None,
-            checkpoints: vec![],
-        };
-        let request = |op| -> Result<_> {
-            let client = UnixStream::connect_addr(&address)?;
-            client.set_read_timeout(Some(Duration::from_secs(2)))?;
-            send(
-                &client,
-                &VmRequest {
-                    namespace: "test".into(),
-                    vm: "vm".into(),
-                    command: op,
-                },
-            )?;
-            Ok(BufReader::new(client))
-        };
-
-        let owner = thread::current().id();
-        assert!(
-            admission
-                .run(&listener, &mut vm, |_| bail!("failed command"))
-                .is_err()
+impl Vm {
+    fn desired(&mut self, current: Vm) -> Result<()> {
+        if self.state == State::Stopped
+            && current.state == State::Stopped
+            && self.storage() != current.storage()
+        {
+            *self = current;
+            return capacity(self);
+        }
+        ensure!(
+            self.live.boot_id == current.live.boot_id && self.storage() == current.storage(),
+            "stale supervisor"
         );
-        // A short reconciliation leaves the next command for normal dispatch.
-        let _client = request(SupervisorOp::Hash {})?;
-        admission.run(&listener, &mut vm, |_| Ok(()))?;
-        listener.set_nonblocking(true)?;
-        let (next, _) = listener.accept()?;
-        assert!(receive(&next, &Console::from(&vm))?.is_some());
-        listener.set_nonblocking(false)?;
-
-        // Keep the worker occupied until both replies arrive. A disconnected
-        // broker probe and a conflicting command must not hide a serial read.
-        admission.run(&listener, &mut vm, |vm| {
-            assert_eq!(thread::current().id(), owner);
-            drop(UnixStream::connect_addr(&address)?);
-            let busy: Value = recv(&mut request(SupervisorOp::Hash {})?)?;
-            assert_eq!(busy["error"], "VM is busy");
-            vm.runtime.log.lock().unwrap().extend(b"ready");
-            let serial: BTreeMap<String, serde_bytes::ByteBuf> =
-                recv(&mut request(SupervisorOp::Serial {})?)?;
-            assert_eq!(&serial["data"][..], b"ready");
-            Ok(())
-        })
+        self.id_width = current.id_width;
+        self.machine = current.machine;
+        self.generation = current.generation;
+        self.lease = current.lease;
+        self.cpu_weight = current.cpu_weight;
+        self.live.errors = current.live.errors;
+        self.live.applied_generation = current.live.applied_generation;
+        self.live.storage_revision = current.live.storage_revision;
+        capacity(self)
     }
+
+    fn settings(&mut self) -> Result<()> {
+        let target = (
+            self.machine.targets.memory_mib,
+            self.machine.targets.balloon_mib,
+        );
+        if self.runtime.settings == Some(target) {
+            return Ok(());
+        }
+        if let Some((memory_mib, balloon_mib)) = self.runtime.settings.take() {
+            if balloon_mib != target.1 {
+                self.live.observed.oom = false;
+                if let Some(w) = &self.runtime.watch {
+                    w.oom_reported();
+                }
+            }
+            devices::update_memory(self, memory_mib, balloon_mib)?;
+        } else {
+            devices::apply_memory(self)?;
+            devices::set_balloon(self)?;
+            devices::read_balloon(self);
+        }
+        self.runtime.settings = Some(target);
+        Ok(())
+    }
+
+    fn network(&mut self, watch: Option<&coordination::Watch>) -> Result<()> {
+        let boot = self.booting();
+        let uplink = self.machine.targets.uplink;
+        let old = self.runtime.network.clone();
+        let links;
+        {
+            let _guard = network::lock()?;
+            // A peer may have changed its offer while we waited for the network lock.
+            links = if let Some(watch) = watch
+                && let Some(links) = watch.current_links()?
+            {
+                links.clone()
+            } else {
+                let (snapshot, current) = coordination::watch(&self.id)?.context("VM deleted")?;
+                check_generation(self.generation, current.generation)?;
+                snapshot.links
+            };
+            if !boot
+                && !(uplink == Access::None && self.lease.is_some())
+                && old
+                    .as_ref()
+                    .is_some_and(|(a, l)| *a == uplink && *l == links)
+            {
+                return Ok(());
+            }
+            // A partial host or guest update invalidates the cached topology,
+            // even if the next request cancels back to the old configuration.
+            self.runtime.network = None;
+            let was = old.as_ref().map(|(access, _)| *access != Access::None);
+            let host = uplink != Access::None;
+            // Resetting a peer TAP would discard the ingress selector even
+            // when its existing veth pair is already correct after recovery.
+            let reset = was.map_or(host || self.lease.is_some(), |attached| attached != host);
+            if self.machine.boot.interfaces > 0 && reset {
+                network::disconnect(self)?;
+                if host {
+                    network::configure_tap(self, self.lease.context("missing lease")?)?;
+                    network::attach(self)?;
+                }
+            } else if host && !boot {
+                network::policy(self)?;
+            }
+            network::wire(self, &links)?;
+        }
+        if uplink == Access::None && self.lease.is_some() {
+            coordination::report(self, Report::ReleaseLease)?;
+        }
+        if boot
+            || old.as_ref().is_none_or(|(a, l)| {
+                (*a == Access::None) != (uplink == Access::None)
+                    || l.get("0") != links.get("0")
+                    || l.keys().any(|k| k.starts_with("0."))
+                        != links.keys().any(|k| k.starts_with("0."))
+            })
+        {
+            guest_link(self, &links)?;
+        }
+        self.runtime.network = Some((uplink, links));
+        Ok(())
+    }
+
+    fn subsystem(&mut self, key: &str, apply: impl FnOnce(&mut Self) -> Result<()>) {
+        match apply(self) {
+            Ok(()) => {
+                self.live.errors.remove(key);
+            }
+            Err(e) => {
+                self.live.errors.insert(key.into(), diagnostic(&e));
+            }
+        }
+    }
+
+    fn reconcile(&mut self, busy: bool, watch: Option<&coordination::Watch>) -> Result<()> {
+        let boot = self.booting();
+        let before = self.status();
+        let running = boot || (self.cpu_weight != 0 && self.state == State::Running);
+        if running {
+            if self.runtime.deferred_recovery {
+                runtime::recover_settings(self)?;
+            }
+            self.subsystem("memory", Self::settings);
+            self.subsystem("network", |v| v.network(watch));
+        }
+        if !busy && !boot && running {
+            self.subsystem("disk", devices::disk);
+            if self.live.transition.is_none() {
+                self.subsystem("pmem_links", devices::pmems);
+            }
+            if self.live.transition.is_some() {
+                // A lost VMM reply leaves the active mapping uncertain.
+                self.shutdown()?;
+                return Ok(());
+            }
+        }
+        if self.live.errors.is_empty()
+            && (running || self.state == State::Stopped)
+            && (!busy || self.devices_match())
+        {
+            self.live.applied_generation = self.generation;
+        }
+        let after = self.status();
+        if !boot && after != before {
+            coordination::report(self, Report::Status(after))?;
+        }
+        Ok(())
+    }
+}
+
+// Drain the serial FIFO while the VM runs and retain its last 64 KiB.
+const CAPACITY: usize = 64 * 1024;
+
+fn start_serial(v: &mut Vm) -> Result<()> {
+    let path = v.dir().join("serial");
+    if !path.try_exists()? {
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            &path,
+            rustix::fs::FileType::Fifo,
+            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+            0,
+        )?;
+    }
+    // Closing the last writer releases the reader after a failed boot.
+    v.runtime.serial_writer = Some(Arc::new(
+        File::options().read(true).write(true).open(&path)?,
+    ));
+    let mut pipe = File::open(path)?;
+    let ring = v.runtime.log.clone();
+    thread::Builder::new().spawn(move || {
+        let mut buf = [0; 8192];
+        while let Ok(n) = pipe.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            let mut log = ring.lock().unwrap();
+            fault_point!("lock.serial.write", continue);
+            log.extend(&buf[..n]);
+            let discard = log.len().saturating_sub(CAPACITY);
+            log.drain(..discard);
+        }
+    })?;
+    Ok(())
+}
+
+fn flush_serial(v: &mut Vm) {
+    let path = v.dir().join("serial.log");
+    if let Ok(log) = v.runtime.log.lock()
+        && !log.is_empty()
+    {
+        let tmp = v.dir().join("serial.log.tmp");
+        let bytes: Vec<_> = log.iter().copied().collect();
+        drop(log);
+        if let Ok(mut f) = File::options()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)
+            && f.write_all(&bytes).is_ok()
+        {
+            let _ = fs::rename(&tmp, &path);
+        } else {
+            let _ = fs::remove_file(&tmp);
+        }
+    }
+    v.runtime.serial_writer = None;
+}
+
+fn read_serial(v: &Console) -> Result<Vec<u8>> {
+    let log = v.log.lock().unwrap();
+    fault_point!("lock.serial.read");
+    if log.is_empty()
+        && let Some(path) = &v.saved
+    {
+        drop(log);
+        Ok(match File::open(path) {
+            Ok(f) => {
+                let mut bytes = Vec::new();
+                f.take(CAPACITY as u64).read_to_end(&mut bytes)?;
+                bytes
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => return Err(e.into()),
+        })
+    } else {
+        Ok(log.iter().copied().collect())
+    }
+}
+
+fn disk_usage(dir: &Path) -> Result<u64> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e.into()),
+    };
+    let mut total = 0u64;
+    for entry in entries {
+        let entry = entry?;
+        let meta = match entry.metadata() {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+        };
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if meta.is_file() && name != "block" {
+            total += meta.blocks() * 512;
+        } else if meta.is_dir() && (name.starts_with("checkpoint-") || name == "state") {
+            total += disk_usage(&entry.path())?;
+        }
+    }
+    Ok(total)
+}
+pub fn namespace_metrics(machines: &[Vm]) -> Result<Value> {
+    let mut running = 0;
+    let mut disk_bytes = 0;
+    for v in machines {
+        running += usize::from(v.state.running());
+        disk_bytes += disk_usage(&v.dir())?;
+    }
+    Ok(json!({"vms": machines.len(), "running_vms": running, "disk_bytes": disk_bytes}))
+}
+fn sample(v: &Vm) -> Result<Value> {
+    let start = Instant::now();
+    let mut data = json!({"timestamp":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs_f64()});
+    let mut missing = Vec::new();
+    let mut read = |k: &str, path: PathBuf, fields: &str| {
+        let text = fs::read_to_string(path).unwrap_or_default();
+        let lines: Vec<_> = text
+            .lines()
+            .filter(|l| fields.is_empty() || fields.split_whitespace().any(|f| l.starts_with(f)))
+            .collect();
+        if lines.is_empty() {
+            missing.push(k.to_owned())
+        } else {
+            data[k] = json!(lines)
+        }
+    };
+
+    let p = runtime::verify(v)?;
+    let cg = fs::read_to_string(p.join("cgroup"))?;
+    let group = Path::new("/sys/fs/cgroup").join(
+        cg.trim()
+            .strip_prefix("0::/")
+            .context("unified cgroup hierarchy required")?,
+    );
+    read(
+        "smaps_kib",
+        p.join("smaps_rollup"),
+        "Pss: Shared_Clean: Private_Dirty: Swap:",
+    );
+    for key in [
+        "memory.current",
+        "memory.swap.current",
+        "memory.zswap.current",
+        "memory.events",
+        "memory.pressure",
+        "io.pressure",
+        "memory.stat",
+    ] {
+        read(
+            key,
+            group.join(key),
+            if key == "memory.stat" {
+                "pgmajfault"
+            } else {
+                ""
+            },
+        );
+    }
+    if v.state == State::Paused && !v.mode().firmware() {
+        missing.push("untrusted_guest".into());
+    } else if !v.mode().firmware() {
+        match runtime::guest(v, Guest::Metrics) {
+            Ok(s) => data["untrusted_guest"] = json!(s),
+            Err(_) => missing.push("untrusted_guest".into()),
+        }
+    }
+    data["actual_bytes"] = json!(devices::actual_mib(v)? << 20);
+    data["missing"] = json!(missing);
+    data["stale"] = json!(start.elapsed() > Duration::from_secs(2));
+    Ok(data)
+}
+
+#[cfg(test)]
+use std::os::{linux::net::SocketAddrExt, unix::net::SocketAddr};
+
+#[test]
+fn admission_survives_failed_jobs_and_serves_serial_while_busy() -> Result<()> {
+    let address = SocketAddr::from_abstract_name(random(12)?.as_bytes())?;
+    let listener = Arc::new(UnixListener::bind_addr(&address)?);
+    let admission = Admission::start()?;
+    let mut vm = Vm {
+        id_width: 1,
+        namespace: "test".into(),
+        id: "vm".into(),
+        state: State::Stopped,
+        cpu_weight: 100,
+        generation: 1,
+        machine: Machine::default(),
+        live: VmStatus::default(),
+        runtime: Runtime::default(),
+        lease: None,
+        checkpoints: vec![],
+    };
+    let request = |op| -> Result<_> {
+        let client = UnixStream::connect_addr(&address)?;
+        client.set_read_timeout(Some(Duration::from_secs(2)))?;
+        send(
+            &client,
+            &VmRequest {
+                namespace: "test".into(),
+                vm: "vm".into(),
+                command: op,
+            },
+        )?;
+        Ok(BufReader::new(client))
+    };
+
+    let owner = thread::current().id();
+    assert!(
+        admission
+            .run(&listener, &mut vm, |_| bail!("failed command"))
+            .is_err()
+    );
+    // A short reconciliation leaves the next command for normal dispatch.
+    let _client = request(SupervisorOp::Hash {})?;
+    admission.run(&listener, &mut vm, |_| Ok(()))?;
+    listener.set_nonblocking(true)?;
+    let (next, _) = listener.accept()?;
+    assert!(receive(&next, &Console::from(&vm))?.is_some());
+    listener.set_nonblocking(false)?;
+
+    // Keep the worker occupied until both replies arrive. A disconnected
+    // broker probe and a conflicting command must not hide a serial read.
+    admission.run(&listener, &mut vm, |vm| {
+        assert_eq!(thread::current().id(), owner);
+        drop(UnixStream::connect_addr(&address)?);
+        let busy: Value = recv(&mut request(SupervisorOp::Hash {})?)?;
+        assert_eq!(busy["error"], "VM is busy");
+        vm.runtime.log.lock().unwrap().extend(b"ready");
+        let serial: BTreeMap<String, serde_bytes::ByteBuf> =
+            recv(&mut request(SupervisorOp::Serial {})?)?;
+        assert_eq!(&serial["data"][..], b"ready");
+        Ok(())
+    })
 }

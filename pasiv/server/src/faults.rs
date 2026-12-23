@@ -1,8 +1,97 @@
-#![cfg(feature = "fault-injection")]
+//! Failure injection and consistency checks for the fault suite.
+macro_rules! fault_point {
+    ($name:literal) => {
+        #[cfg(feature = "fault-injection")]
+        $crate::faults::fault_point($name, true)?;
+    };
+    ($name:literal, $on_error:expr) => {
+        #[cfg(feature = "fault-injection")]
+        if $crate::faults::fault_point($name, false).is_err() {
+            $on_error
+        }
+    };
+}
 
-//! Read persisted state independently of the broker, before a retry can repair it.
+#[cfg(feature = "fault-injection")]
 use super::*;
 
+#[cfg(feature = "fault-injection")]
+pub fn fault_point(name: &str, trace: bool) -> Result<()> {
+    if cfg!(test) && env::var_os("PASIV_TEST_ROOT").is_none() {
+        return Ok(());
+    }
+    // A trace exists only during a successful discovery request. Background
+    // monitor hooks (the two-argument macro) run independently of requests.
+    if trace {
+        match File::options().append(true).open(root().join("trace")) {
+            Ok(mut f) => f.write_all(format!("{name}\n").as_bytes())?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    inject_fault(&root().join("fault"), name)
+}
+
+#[cfg(all(feature = "fault-injection", not(test)))]
+pub fn test_root() -> Option<PathBuf> {
+    env::var_os("PASIV_TEST_ROOT").map(PathBuf::from)
+}
+
+#[cfg(feature = "fault-injection")]
+pub fn socket(default: PathBuf) -> PathBuf {
+    env::var_os("PASIV_TEST_SOCKET")
+        .map(PathBuf::from)
+        .unwrap_or(default)
+}
+
+#[cfg(feature = "fault-injection")]
+pub fn hold(path: PathBuf) -> Result<()> {
+    if let Ok(gate) = File::open(path) {
+        gate.lock_shared()?;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "fault-injection")]
+pub fn supervisor_env(command: &mut Command) {
+    if env::var_os("PASIV_TEST_ROOT").is_some() {
+        command.arg("--setenv=PASIV_TEST_ROOT");
+        for key in ["PASIV_TEST_TABLE", "PASIV_TEST_MEMORY_MIB"] {
+            if env::var_os(key).is_some() {
+                command.arg(format!("--setenv={key}"));
+            }
+        }
+    }
+}
+
+#[cfg(feature = "fault-injection")]
+pub fn memory_limit(memory: u64) -> Result<u64> {
+    match env::var("PASIV_TEST_MEMORY_MIB") {
+        Ok(limit) => Ok(memory.min(limit.parse()?)),
+        Err(_) => Ok(memory),
+    }
+}
+
+#[cfg(feature = "fault-injection")]
+pub fn network_rules(host: bool, rules: &str) -> Result<String> {
+    let rules = if host && let Ok(table) = env::var("PASIV_TEST_TABLE") {
+        ensure!(
+            table
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_'),
+            "invalid test table"
+        );
+        rules
+            .replace("inet pasiv", &format!("inet {table}"))
+            .replace(r#"iifname "pz*" oifname != "pz*" masquerade"#, "")
+    } else {
+        rules.to_owned()
+    };
+    Ok(rules)
+}
+
+#[cfg(feature = "fault-injection")]
+/// Read persisted state independently of the broker before a retry can repair it.
 pub fn check() -> Result<()> {
     ensure!(
         env::var_os("PASIV_TEST_ROOT").is_some(),

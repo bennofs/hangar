@@ -1,9 +1,14 @@
 //! One isolated tap, one preassigned IPv4 address and one SLAAC prefix.
 //! No lease database, relays, DNS listener or off-link replies.
-use super::*;
+use anyhow::{Context, Result, ensure};
+use rustix::event::{PollFd, PollFlags, poll};
 use socket2::{Domain, Protocol, Socket, Type};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV6, UdpSocket};
 use std::os::unix::net::UnixDatagram;
+use std::{
+    env,
+    time::{Duration, Instant},
+};
 
 const COOKIE: [u8; 4] = [99, 130, 83, 99];
 const LEASE: u32 = 120;
@@ -86,13 +91,12 @@ fn advertisement(subnet: Ipv6Addr) -> Vec<u8> {
     ra
 }
 
-pub fn serve(lease: Lease) -> Result<()> {
-    let Lease {
-        guest,
-        gateway,
-        bits,
-        subnet,
-    } = lease;
+fn main() -> Result<()> {
+    let mut args = env::args().skip(1);
+    let guest = args.next().context("guest IPv4 address")?.parse()?;
+    let gateway = args.next().context("gateway IPv4 address")?.parse()?;
+    let bits: u8 = args.next().context("IPv4 prefix length")?.parse()?;
+    let subnet = args.next().context("IPv6 subnet")?.parse()?;
     ensure!((1..=30).contains(&bits), "invalid DHCP mask");
     let v4 = Socket::new(Domain::IPV4, Type::DGRAM, None)?;
     v4.bind_device(Some(b"tap0"))?;
@@ -109,7 +113,10 @@ pub fn serve(lease: Lease) -> Result<()> {
     let v6 = UdpSocket::from(v6);
     let all_nodes = SocketAddrV6::new("ff02::1".parse()?, 0, 0, index);
     let ra = advertisement(subnet);
-    let mut fds = [poll::readable(&v4), poll::readable(&v6)];
+    let mut fds = [
+        PollFd::new(&v4, PollFlags::IN),
+        PollFd::new(&v6, PollFlags::IN),
+    ];
     let mut buf = [0; 2048];
     let mut next = Instant::now();
     let mut earliest = next;
@@ -125,7 +132,10 @@ pub fn serve(lease: Lease) -> Result<()> {
             next
         };
         let timeout = deadline.saturating_duration_since(Instant::now());
-        poll::poll(&mut fds, Some(timeout))?;
+        match poll(&mut fds, Some(&timeout.try_into()?)) {
+            Err(rustix::io::Errno::INTR) => continue,
+            result => result?,
+        };
         if !fds[0].revents().is_empty() {
             let (n, src) = v4.recv_from(&mut buf)?;
             if src.port() == 68

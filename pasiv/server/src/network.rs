@@ -1,10 +1,10 @@
 //! A separate network namespace gives every VMM the same restore-safe tap name.
 //! The host firewall is installed before the uplink is brought up.
 use super::*;
-pub mod advertisements;
-pub mod weirwall;
 use std::fmt::Write as _;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::process::Stdio;
+
 fn ip(args: &[&str]) -> Result<()> {
     // These arguments are broker-generated interface names, addresses and
     // fixed operations. Never log subprocess output or policy contents.
@@ -13,8 +13,7 @@ fn ip(args: &[&str]) -> Result<()> {
         .with_context(|| format!("ip {}", args.join(" ")))?;
     Ok(())
 }
-mod pool;
-pub use pool::{Lease, Pool};
+
 fn unlink(v: &Vm) -> Result<()> {
     let h = v.iface();
     // sysfs can be mounted for a different network namespace than the
@@ -66,10 +65,7 @@ pub fn attach(v: &Vm) -> Result<()> {
     ip(&["-6", "addr", "add", "fe80::1/64", "dev", &h, "nodad"])?;
     let target = startup_pool()?.weirwall;
     if let Some(target) = target {
-        apply(
-            Some(&h),
-            &namespace_rules(&weirwall::router_rules(target, lease)),
-        )?;
+        apply(Some(&h), &namespace_rules(&router_rules(target, lease)))?;
         if target.ip().is_loopback() {
             run(Command::new("sysctl")
                 .args(["-qw", &format!("net.ipv4.conf.{h}.route_localnet=1")]))?;
@@ -186,11 +182,11 @@ fn host_rules(
     access: Access,
     target: Option<std::net::SocketAddr>,
 ) -> String {
-    let weirwall::Rules {
+    let WeirwallRules {
         nat,
         input,
         forward,
-    } = weirwall::host_rules(h, guest, prefix, target);
+    } = weirwall_rules(h, guest, prefix, target);
     let peer_policy = if access == Access::Shared {
         "accept"
     } else {
@@ -247,21 +243,7 @@ fn apply(ns: Option<&str>, rules: &str) -> Result<()> {
         .spawn()
         .context("starting nft")?;
     #[cfg(feature = "fault-injection")]
-    let rules = if ns.is_none()
-        && let Ok(table) = env::var("PASIV_TEST_TABLE")
-    {
-        ensure!(
-            table
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_'),
-            "invalid test table"
-        );
-        rules
-            .replace("inet pasiv", &format!("inet {table}"))
-            .replace(r#"iifname "pz*" oifname != "pz*" masquerade"#, "")
-    } else {
-        rules.to_owned()
-    };
+    let rules = faults::network_rules(ns.is_none(), rules)?;
     let write = child.stdin.take().unwrap().write_all(rules.as_bytes());
     check_output("nft", &child.wait_with_output()?).context("applying network policy")?;
     write.context("writing nft rules")
@@ -284,12 +266,11 @@ fn advertise(v: &Vm, lease: Lease) -> Result<()> {
         "--property=AmbientCapabilities=CAP_NET_BIND_SERVICE CAP_NET_RAW",
         "--property=Restart=on-failure",
     ])
-    .arg(match env::var("PASIV_BIN") {
-        Ok(bin) => PathBuf::from(bin),
-        Err(_) => env::current_exe()?,
-    })
-    .arg("router")
-    .arg(serde_json::to_string(&lease)?);
+    .arg(env::current_exe()?.with_file_name("pasiv-router"))
+    .arg(lease.guest.to_string())
+    .arg(lease.gateway.to_string())
+    .arg(lease.bits.to_string())
+    .arg(lease.subnet.to_string());
     start_unit(&mut cmd, "starting DHCP router")?;
     Ok(())
 }
@@ -608,103 +589,444 @@ pub fn wire(v: &Vm, links: &BTreeMap<String, Link>) -> Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+// Allocate a fixed IPv4 address and a routed SLAAC /64 per uplink.
+// Keep the lease with the VM so daemon restarts never renumber live guests.
 
-    #[test]
-    fn incoming_rules_define_shared_vmaps_and_base_chains() {
-        let rules = incoming_rules("tcp dport 443 accept");
-        for expected in [
-            "add table inet pasiv",
-            "add map inet pasiv vm_input { type ifname : verdict; }",
-            "add map inet pasiv vm_out { type ifname : verdict; }",
-            "add map inet pasiv vm_in { type ifname : verdict; }",
-            "iifname vmap @vm_input",
-            r#"meta nfproto ipv4 iifname "pz*" oifname "pz*" drop"#,
-            "iifname vmap @vm_out",
-            "oifname vmap @vm_in",
-            "iifname \"pz*\" oifname != \"pz*\" masquerade",
-            "tcp dport 443 accept",
-        ] {
-            assert!(rules.contains(expected), "missing {expected} in:\n{rules}");
-        }
+#[derive(Debug, Clone, Copy)]
+pub struct Pool {
+    v4: Ipv4Addr,
+    bits4: u8,
+    v6: Ipv6Addr,
+    bits6: u8,
+    pub weirwall: Option<SocketAddr>,
+}
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
+pub struct Lease {
+    pub guest: Ipv4Addr,
+    pub gateway: Ipv4Addr,
+    pub bits: u8,
+    pub subnet: Ipv6Addr,
+}
+impl Lease {
+    pub fn router6(self) -> Ipv6Addr {
+        Ipv6Addr::from(u128::from(self.subnet) + 1)
     }
-
-    #[test]
-    fn remove_rules_destroy_elements_and_chains() {
-        let rules = remove_rules("pzabcdef012345");
-        for expected in [
-            "destroy element inet pasiv vm_input { \"pzabcdef012345\" }",
-            "destroy element inet pasiv vm_out { \"pzabcdef012345\" }",
-            "destroy element inet pasiv vm_in { \"pzabcdef012345\" }",
-            "destroy chain inet pasiv in_pzabcdef012345",
-            "destroy chain inet pasiv out_pzabcdef012345",
-            "destroy chain inet pasiv fwd_in_pzabcdef012345",
-        ] {
-            assert!(rules.contains(expected), "missing {expected} in:\n{rules}");
-        }
-        assert!(!rules.contains("destroy table inet pz"));
+    pub fn addresses(self, [a, b, c, d, e, f]: [u8; 6]) -> [String; 4] {
+        // Linux SLAAC uses the modified EUI-64 of the restored guest NIC.
+        let iid = u64::from_be_bytes([a ^ 2, b, c, 0xff, 0xfe, d, e, f]);
+        [
+            self.guest.to_string(),
+            self.gateway.to_string(),
+            Ipv6Addr::from(u128::from(self.subnet) | u128::from(iid)).to_string(),
+            "fe80::1".into(),
+        ]
     }
-
-    #[test]
-    fn reciprocal_links_require_both_interfaces_and_ids() -> Result<()> {
-        let mut a = Vm::new("a", Machine::default())?;
-        let mut b = Vm::new("b", Machine::default())?;
-        a.state = State::Running;
-        b.state = State::Paused;
-        let link = Link {
-            vm: b.id.clone(),
-            interface: 1,
-            vlan: Some(47),
+    pub fn prefix(self) -> String {
+        format!("{}/64", self.subnet)
+    }
+}
+impl Pool {
+    pub fn args(self) -> Vec<String> {
+        let mut args = vec![
+            format!("--ipv4-subnet={}/{}", self.v4, self.bits4),
+            format!("--ipv6-subnet={}/{}", self.v6, self.bits6),
+        ];
+        if let Some(address) = self.weirwall {
+            args.push(format!("--weirwall-address={address}"));
+        }
+        args
+    }
+    pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Self> {
+        let mut ipv4 = "10.192.0.0/10".to_owned();
+        let mut ipv6 = "fd84:7061:7370::/44".to_owned();
+        let mut weirwall = None;
+        let mut args = args.into_iter();
+        while let Some(opt) = args.next() {
+            let (flag, value) = match opt.split_once('=') {
+                Some((k, v)) => (k, v.to_owned()),
+                None => (opt.as_str(), args.next().context("expected option value")?),
+            };
+            match flag {
+                "--ipv4-subnet" => ipv4 = value,
+                "--ipv6-subnet" => ipv6 = value,
+                "--weirwall-address" => {
+                    let address: SocketAddr = value.parse().context("expected Weirwall IP:port")?;
+                    ensure!(
+                        !address.ip().is_unspecified()
+                            && !address.ip().is_multicast()
+                            && address.port() != 0
+                            && !matches!(address, SocketAddr::V6(v6) if v6.ip().is_loopback() || v6.scope_id() != 0 || v6.ip().to_ipv4_mapped().is_some()),
+                        "expected a concrete Weirwall endpoint"
+                    );
+                    weirwall = Some(address);
+                }
+                _ => bail!("unknown option {flag}"),
+            }
+        }
+        let (a, b) = ipv4.split_once('/').context("expected IPv4 CIDR")?;
+        let (c, d) = ipv6.split_once('/').context("expected IPv6 CIDR")?;
+        let pool = Self {
+            v4: a.parse()?,
+            bits4: b.parse()?,
+            v6: c.parse()?,
+            bits6: d.parse()?,
+            weirwall,
         };
-        assert!(!reciprocal(&a, "0.12", &link, &b));
-        b.machine.targets.links.insert(
-            "1.47".into(),
-            Link {
-                vm: a.id.clone(),
-                interface: 0,
-                vlan: Some(12),
-            },
+        ensure!(
+            (1..=30).contains(&pool.bits4) && u32::from(pool.v4) << (pool.bits4) == 0,
+            "expected aligned IPv4 subnet with prefix length 1..30"
         );
-        assert!(reciprocal(&a, "0.12", &link, &b));
-        assert!(!reciprocal(&a, "0.13", &link, &b));
-        b.state = State::Stopping;
-        assert!(reciprocal(&a, "0.12", &link, &b));
-        b.state = State::Stopped;
-        assert!(!reciprocal(&a, "0.12", &link, &b));
-        Ok(())
+        ensure!(
+            (26..=64).contains(&pool.bits6) && u128::from(pool.v6) << (pool.bits6) == 0,
+            "expected aligned IPv6 subnet with prefix length 26..64 (at most 38 VM ID bits)"
+        );
+        Ok(pool)
     }
-    #[test]
-    fn outbound_accepts_only_peer_replies() {
-        let rules = host_rules("pz1", "10.0.0.1", "fd00::/64", Access::Outbound, None);
-        assert!(rules.contains(
-            r#"iifname "pz*" ct direction reply ct state established accept
+    pub fn capacity(self) -> u64 {
+        1 << (64 - self.bits6)
+    }
+    pub fn width(self) -> usize {
+        usize::from((64 - self.bits6).div_ceil(4).max(1))
+    }
+    pub fn subnet(self, id: &str) -> Result<Ipv6Addr> {
+        let n = u64::from_str_radix(id, 16)?;
+        ensure!(
+            n < self.capacity(),
+            "VM {id} does not fit configured IPv6 subnet"
+        );
+        Ok(Ipv6Addr::from(u128::from(self.v6) | (u128::from(n) << 64)))
+    }
+    pub fn allocate(self, id: &str, used: &BTreeSet<String>) -> Result<Lease> {
+        let base = u32::from(self.v4);
+        let guest = (2..(1u32 << (32 - self.bits4)) - 1)
+            .map(|n| Ipv4Addr::from(base + n))
+            .find(|a| !used.contains(&a.to_string()))
+            .context("IPv4 subnet exhausted")?;
+        let subnet = self.subnet(id)?;
+        Ok(Lease {
+            guest,
+            gateway: Ipv4Addr::from(base + 1),
+            bits: self.bits4,
+            subnet,
+        })
+    }
+}
+
+// Translate the guest gateway in the router. For host loopback, use a
+// link-local hop so only the host end of this veth needs route_localnet.
+
+const PORT: u16 = 1055;
+const HOP: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(169, 254, 105, 5)), PORT);
+
+fn origin(target: SocketAddr, lease: Lease) -> SocketAddr {
+    let ip = match target {
+        SocketAddr::V4(_) => lease.gateway.into(),
+        SocketAddr::V6(_) => lease.router6().into(),
+    };
+    SocketAddr::new(ip, PORT)
+}
+
+pub fn weirwall_url(target: Option<SocketAddr>, lease: Option<Lease>) -> Option<String> {
+    Some(format!("http://{}", origin(target?, lease?)))
+}
+
+fn router_rules(target: SocketAddr, lease: Lease) -> String {
+    let gateway = origin(target, lease).ip();
+    let next = if target.ip().is_loopback() {
+        HOP
+    } else {
+        target
+    };
+    let family = if target.is_ipv4() { "ip" } else { "ip6" };
+    let dest = next.ip();
+    let port = next.port();
+    format!(
+        r#"
+ chain pre {{ type nat hook prerouting priority dstnat; policy accept;
+  iifname "tap0" {family} daddr {gateway} tcp dport {PORT} dnat {family} to {next}
+ }}
+ chain guard {{ type filter hook forward priority -10; policy accept;
+  iifname "tap0" {family} daddr {dest} tcp dport {port} ct status dnat ct original {family} daddr {gateway} ct original proto-dst {PORT} accept
+  iifname "tap0" {family} daddr {dest} tcp dport {port} drop
+  iifname "tap0" ct direction original ct status dnat drop
+ }}"#
+    )
+}
+
+#[derive(Default)]
+struct WeirwallRules {
+    nat: String,
+    input: String,
+    forward: String,
+}
+
+fn weirwall_rules(h: &str, guest: &str, prefix: &str, target: Option<SocketAddr>) -> WeirwallRules {
+    let Some(target) = target else {
+        return WeirwallRules::default();
+    };
+    let (family, source) = if target.is_ipv4() {
+        ("ip", guest)
+    } else {
+        ("ip6", prefix)
+    };
+    let endpoint = format!(
+        "{family} saddr {source} {family} daddr {} tcp dport {}",
+        target.ip(),
+        target.port()
+    );
+    if target.ip().is_loopback() {
+        let hop = HOP.ip();
+        return WeirwallRules {
+            nat: format!(
+                r#"add chain inet pasiv nat_{h}
+add rule inet pasiv nat_{h} ip saddr {guest} ip daddr {hop} tcp dport {PORT} dnat ip to {target}
+add element inet pasiv vm_nat {{ "{h}" : jump nat_{h} }}"#
+            ),
+            input: format!(
+                "{endpoint} ct status dnat ct original ip daddr {hop} ct original proto-dst {PORT} accept"
+            ),
+            forward: String::new(),
+        };
+    }
+    WeirwallRules {
+        nat: String::new(),
+        input: format!("{endpoint} accept"),
+        forward: format!("{endpoint} accept"),
+    }
+}
+
+#[test]
+fn incoming_rules_define_shared_vmaps_and_base_chains() {
+    let rules = incoming_rules("tcp dport 443 accept");
+    for expected in [
+        "add table inet pasiv",
+        "add map inet pasiv vm_input { type ifname : verdict; }",
+        "add map inet pasiv vm_out { type ifname : verdict; }",
+        "add map inet pasiv vm_in { type ifname : verdict; }",
+        "iifname vmap @vm_input",
+        r#"meta nfproto ipv4 iifname "pz*" oifname "pz*" drop"#,
+        "iifname vmap @vm_out",
+        "oifname vmap @vm_in",
+        "iifname \"pz*\" oifname != \"pz*\" masquerade",
+        "tcp dport 443 accept",
+    ] {
+        assert!(rules.contains(expected), "missing {expected} in:\n{rules}");
+    }
+}
+
+#[test]
+fn remove_rules_destroy_elements_and_chains() {
+    let rules = remove_rules("pzabcdef012345");
+    for expected in [
+        "destroy element inet pasiv vm_input { \"pzabcdef012345\" }",
+        "destroy element inet pasiv vm_out { \"pzabcdef012345\" }",
+        "destroy element inet pasiv vm_in { \"pzabcdef012345\" }",
+        "destroy chain inet pasiv in_pzabcdef012345",
+        "destroy chain inet pasiv out_pzabcdef012345",
+        "destroy chain inet pasiv fwd_in_pzabcdef012345",
+    ] {
+        assert!(rules.contains(expected), "missing {expected} in:\n{rules}");
+    }
+    assert!(!rules.contains("destroy table inet pz"));
+}
+
+#[test]
+fn reciprocal_links_require_both_interfaces_and_ids() -> Result<()> {
+    let mut a = Vm::new("a", Machine::default())?;
+    let mut b = Vm::new("b", Machine::default())?;
+    a.state = State::Running;
+    b.state = State::Paused;
+    let link = Link {
+        vm: b.id.clone(),
+        interface: 1,
+        vlan: Some(47),
+    };
+    assert!(!reciprocal(&a, "0.12", &link, &b));
+    b.machine.targets.links.insert(
+        "1.47".into(),
+        Link {
+            vm: a.id.clone(),
+            interface: 0,
+            vlan: Some(12),
+        },
+    );
+    assert!(reciprocal(&a, "0.12", &link, &b));
+    assert!(!reciprocal(&a, "0.13", &link, &b));
+    b.state = State::Stopping;
+    assert!(reciprocal(&a, "0.12", &link, &b));
+    b.state = State::Stopped;
+    assert!(!reciprocal(&a, "0.12", &link, &b));
+    Ok(())
+}
+#[test]
+fn outbound_accepts_only_peer_replies() {
+    let rules = host_rules("pz1", "10.0.0.1", "fd00::/64", Access::Outbound, None);
+    assert!(rules.contains(
+        r#"iifname "pz*" ct direction reply ct state established accept
   iifname "pz*" drop"#
-        ));
-        assert!(rules.contains("ip saddr != 10.0.0.1 drop"));
-        assert!(rules.contains("ip6 saddr != fd00::/64 drop"));
+    ));
+    assert!(rules.contains("ip saddr != 10.0.0.1 drop"));
+    assert!(rules.contains("ip6 saddr != fd00::/64 drop"));
+}
+#[test]
+fn host_rules_return_for_vm_to_vm_and_populate_vmaps() {
+    let rules = host_rules(
+        "pzabcdef012345",
+        "10.192.0.2",
+        "fd84:7061:7370::/64",
+        Access::Shared,
+        None,
+    );
+    assert!(rules.contains("oifname \"pz*\" return"));
+    assert!(!rules.contains("oifname \"pz*\" accept"));
+    assert!(rules.contains("iifname \"pz*\" accept"));
+    assert!(rules.contains(
+        "add element inet pasiv vm_input { \"pzabcdef012345\" : jump in_pzabcdef012345 }"
+    ));
+    assert!(rules.contains(
+        "add element inet pasiv vm_out { \"pzabcdef012345\" : jump out_pzabcdef012345 }"
+    ));
+    assert!(rules.contains(
+        "add element inet pasiv vm_in { \"pzabcdef012345\" : jump fwd_in_pzabcdef012345 }"
+    ));
+}
+
+#[test]
+fn identity_bits_and_mac() -> Result<()> {
+    let pool = Pool::parse([])?;
+    assert_eq!((pool.capacity(), pool.width()), (1 << 20, 5));
+    assert_eq!(pool.subnet("abcde")?.to_string(), "fd84:7061:737a:bcde::");
+    let mut v = Vm::with_id("test", Machine::default(), "abcde".into(), 5)?;
+    assert_eq!(v.mac(0), "02:00:00:0a:bc:de");
+    let largest = Pool::parse(["--ipv6-subnet=fc00::/26".into()])?;
+    v.id = "3fffffffff".into();
+    assert!(largest.subnet(&v.id).is_ok());
+    assert!(largest.subnet("4000000000").is_err());
+    let macs: BTreeSet<_> = (0..255).map(|i| v.mac_bytes(i)).collect();
+    assert_eq!(macs.len(), 255);
+    assert!(macs.iter().all(|mac| mac[0] & 3 == 2));
+    assert!(!macs.contains(&[0xfe, 0xff, 0xff, 0xff, 0xff, 0xff]));
+    Ok(())
+}
+
+#[test]
+fn custom_subnets() {
+    let pool = Pool::parse(
+        [
+            "--ipv4-subnet",
+            "172.20.8.0/29",
+            "--ipv6-subnet=fd01:2::/63",
+        ]
+        .map(String::from),
+    )
+    .unwrap();
+    let mut used = BTreeSet::new();
+    let first = pool.allocate("0", &used).unwrap();
+    assert_eq!(
+        first.addresses([2, 0, 0, 0, 0, 1]),
+        ["172.20.8.2", "172.20.8.1", "fd01:2::ff:fe00:1", "fe80::1"]
+    );
+    used.insert(first.guest.to_string());
+    let second = pool.allocate("1", &used).unwrap();
+    assert_eq!(
+        second.addresses([2, 0, 0, 0, 0, 1]),
+        [
+            "172.20.8.3",
+            "172.20.8.1",
+            "fd01:2:0:1:0:ff:fe00:1",
+            "fe80::1"
+        ]
+    );
+    used.insert(second.guest.to_string());
+    assert!(pool.allocate("2", &used).is_err());
+}
+#[test]
+fn invalid_subnets() {
+    for flag in [
+        "--ipv4-subnet=10.1.1.1/24",
+        "--ipv4-subnet=10.0.0.0/31",
+        "--ipv6-subnet=fd00::/65",
+        "--ipv6-subnet=fd00::/25",
+        "--ipv6-subnet=fd00::1/48",
+        "--ipv6-subnet=10.0.0.0/8",
+    ] {
+        assert!(Pool::parse([flag.into()]).is_err());
     }
-    #[test]
-    fn host_rules_return_for_vm_to_vm_and_populate_vmaps() {
-        let rules = host_rules(
-            "pzabcdef012345",
-            "10.192.0.2",
-            "fd84:7061:7370::/64",
-            Access::Shared,
+}
+
+#[test]
+fn only_advertise_configured_uplinks() {
+    let pool = Pool::parse(["--weirwall-address", "127.0.0.1:8080"].map(String::from)).unwrap();
+    let lease = pool.allocate("0", &BTreeSet::new()).unwrap();
+    let supervisor = Pool::parse(pool.args()).unwrap();
+    assert_eq!(supervisor.weirwall, Some("127.0.0.1:8080".parse().unwrap()));
+    assert_eq!(
+        weirwall_url(supervisor.weirwall, Some(lease)).unwrap(),
+        "http://10.192.0.1:1055"
+    );
+    assert_eq!(
+        weirwall_url(Some("[fd95::12]:8080".parse().unwrap()), Some(lease)).unwrap(),
+        "http://[fd84:7061:7370::1]:1055"
+    );
+    assert_eq!(weirwall_url(supervisor.weirwall, None), None);
+    assert_eq!(
+        weirwall_url(Pool::parse([]).unwrap().weirwall, Some(lease)),
+        None
+    );
+    for bad in [
+        "localhost:8080",
+        "127.0.0.1",
+        "0.0.0.0:8080",
+        "[::1]:8080",
+        "[fd95::12]:0",
+    ] {
+        assert!(Pool::parse([format!("--weirwall-address={bad}")]).is_err());
+    }
+}
+
+#[test]
+#[ignore = "requires root, unshare, ip, nft, python3 and curl"]
+fn live_forwarding() {
+    let lease = Pool::parse([])
+        .unwrap()
+        .allocate("0", &BTreeSet::new())
+        .unwrap();
+    let mut test = Command::new("unshare");
+    test.args([
+        "--net",
+        "bash",
+        "-ec",
+        include_str!("../../tests/weirwall.sh"),
+    ])
+    .env("BASE", incoming_rules(""))
+    .env("REMOVE", remove_rules("pztest"))
+    .env("DISABLED", namespace_rules(""))
+    .env(
+        "HOST_OFF",
+        host_rules(
+            "pztest",
+            &lease.guest.to_string(),
+            &lease.prefix(),
+            Access::Outbound,
             None,
+        ),
+    );
+    for (family, address) in [("V4", "127.0.0.1:8080"), ("V6", "[fd95::12]:8080")] {
+        let target = address.parse().unwrap();
+        test.env(
+            format!("ROUTER_{family}"),
+            namespace_rules(&router_rules(target, lease)),
+        )
+        .env(
+            format!("HOST_{family}"),
+            host_rules(
+                "pztest",
+                &lease.guest.to_string(),
+                &lease.prefix(),
+                Access::Outbound,
+                Some(target),
+            ),
         );
-        assert!(rules.contains("oifname \"pz*\" return"));
-        assert!(!rules.contains("oifname \"pz*\" accept"));
-        assert!(rules.contains("iifname \"pz*\" accept"));
-        assert!(rules.contains(
-            "add element inet pasiv vm_input { \"pzabcdef012345\" : jump in_pzabcdef012345 }"
-        ));
-        assert!(rules.contains(
-            "add element inet pasiv vm_out { \"pzabcdef012345\" : jump out_pzabcdef012345 }"
-        ));
-        assert!(rules.contains(
-            "add element inet pasiv vm_in { \"pzabcdef012345\" : jump fwd_in_pzabcdef012345 }"
-        ));
     }
+    assert!(test.status().unwrap().success());
 }

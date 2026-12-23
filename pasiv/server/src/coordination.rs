@@ -130,7 +130,7 @@ fn dispatch(s: &UnixStream) -> Result<()> {
         Request::Recover(id) => {
             let vm = global_vm(&c, &id)?;
             if let Some(v) = &vm
-                && let Err(e) = control::reconcile(&mut c, v)
+                && let Err(e) = broker::reconcile_cpu(&mut c, v)
             {
                 eprintln!("recovering CPU: {e:#}");
             }
@@ -171,7 +171,7 @@ pub struct Watch {
 
 impl Watch {
     pub fn current_links(&self) -> Result<Option<&BTreeMap<String, Link>>> {
-        let changed = poll::poll(&mut [poll::readable(&self.socket)], Some(Duration::ZERO))?;
+        let changed = poll(&mut [readable(&self.socket)], Some(Duration::ZERO))?;
         Ok((changed == 0).then_some(&self.links))
     }
 }
@@ -332,7 +332,7 @@ fn publish(c: &mut Connection, version: Version, kind: Report) -> Result<Vm> {
                     .pci = Some(address);
             }
             status.apply(&mut v, version.generation)?;
-            control::apply(&v)?;
+            broker::apply_cpu(&v)?;
         }
         Report::Begin(slot) => {
             ensure!(
@@ -437,417 +437,414 @@ fn publish(c: &mut Connection, version: Version, kind: Report) -> Result<Vm> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    fn publish(c: &mut Connection, v: Vm, kind: Report) -> Result<Vm> {
-        super::publish(c, v.version(), kind)
-    }
-    use volumes::Grant;
-    fn fixture(c: &Connection) -> Result<Vm> {
-        let mut v = Vm::new("test", Machine::default())?;
-        v.machine.volumes.get_mut("root").unwrap().size_bytes = Some(4096);
-        volumes::identify(&mut v, None)?;
-        fs::create_dir_all(v.dir().join("pins/ro"))?;
-        volumes::provision(&v)?;
-        c.execute(
-            "INSERT OR IGNORE INTO namespaces(name) VALUES(?)",
-            [&v.namespace],
-        )?;
-        c.execute(
-            "INSERT INTO vms VALUES(?,?,?,?,?)",
-            params![
-                v.id,
-                v.namespace,
-                v.generation,
-                serde_blob(&v.machine)?,
-                vm_status(&v)?
-            ],
-        )?;
-        Ok(v)
-    }
-    fn serde_blob(m: &Machine) -> Result<Vec<u8>> {
-        Ok(zstd::bulk::compress(&serde_cbor::to_vec(m)?, 1)?)
-    }
-    fn change(c: &mut Connection, v: &Vm, spec: Machine) -> Result<Vm> {
-        update(
-            c,
-            &v.namespace,
-            &v.id,
-            &SpecUpdate {
-                spec,
-                generation: v.generation,
-                allowed_extensions: vec![],
-            },
-        )
-    }
-    fn running(c: &mut Connection, v: &mut Vm) -> Result<()> {
-        v.state = State::Running;
-        v.live.devices.insert(
-            "disk".into(),
-            Attachment {
-                id: v.machine.volumes["root"].id.clone(),
-                reference: v.machine.targets.disk.clone(),
-                ro: false,
-                size: 4096,
-                pci: None,
-            },
-        );
-        c.execute(
-            "UPDATE vms SET status=? WHERE id=?",
-            params![vm_status(v)?, v.id],
-        )?;
-        Ok(())
-    }
-
-    #[test]
-    fn checkpoint_ids_survive_conversion_and_stale_status() -> Result<()> {
-        let mut c = Connection::open_in_memory()?;
-        schema(&c)?;
-        let mut v = fixture(&c)?;
-        running(&mut c, &mut v)?;
-        let first = random(12)?;
-        let second = random(12)?;
-        let capture = |id: &str| {
-            Report::Captured(Saved {
-                id: id.into(),
-                mode: Some(BootMode::Initrd),
-                devices: v.live.devices.clone(),
-            })
-        };
-        let a = publish(&mut c, v.clone(), capture(&first))?;
-        assert!(publish(&mut c, a.clone(), capture(&first)).is_err());
-        let b = publish(&mut c, a, capture(&second))?;
-        assert_eq!(b.saved(None)?.id, second);
-        let converted = publish(
-            &mut c,
-            b,
-            Report::Discard(Some(first.clone()), DiscardKind::Ram),
-        )?;
-        assert!(converted.saved(Some(&first))?.devices.is_empty());
-        let current = publish(&mut c, v.clone(), Report::Status(v.status()))?;
-        assert_eq!(current.checkpoints.len(), 2);
-        assert!(current.saved(Some(&first))?.kind() == Capture::Disk);
-        assert!(current.saved(None)?.kind() == Capture::Full);
-        let remaining = publish(
-            &mut c,
-            current,
-            Report::Discard(Some(second.clone()), DiscardKind::All),
-        )?;
-        assert_eq!(remaining.saved(None)?.id, first);
-        assert!(
-            publish(
-                &mut c,
-                remaining.clone(),
-                Report::Discard(Some(second), DiscardKind::All)
-            )
-            .is_err()
-        );
-        assert_eq!(
-            load(&c, &remaining.namespace, &remaining.id)?
-                .checkpoints
-                .len(),
-            1
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn intent_survives_old_status_and_boot_fencing() -> Result<()> {
-        let mut c = Connection::open_in_memory()?;
-        schema(&c)?;
-        let mut v = fixture(&c)?;
-        let mut spec = v.machine.clone();
-        spec.volumes.get_mut("root").unwrap().id = "other".into();
-        assert!(change(&mut c, &v, spec).is_err());
-        let mut spec = v.machine.clone();
-        spec.volumes.get_mut("root").unwrap().id.clear();
-        let next = change(&mut c, &v, spec)?;
-        assert_eq!(
-            next.machine.volumes["root"].id,
-            v.machine.volumes["root"].id
-        );
-        let boot = publish(&mut c, next, Report::Start)?;
-        assert!(publish(&mut c, v.clone(), Report::Status(v.status())).is_err());
-        let mut intended = boot.machine.clone();
-        intended.guest_checkpoint = true;
-        let new = change(&mut c, &boot, intended)?;
-        v = boot;
-        v.live.errors.insert("memory".into(), "obsolete".into());
-        let status = publish(&mut c, v.clone(), Report::Status(v.status()))?;
-        assert_eq!(status.generation, new.generation);
-        assert!(status.machine.guest_checkpoint && status.live.errors.is_empty());
-        assert_ne!(status.live.applied_generation, status.generation);
-        Ok(())
-    }
-
-    #[test]
-    fn lifecycle_reports_cannot_bypass_boot_or_lose_poweroff_intent() -> Result<()> {
-        let mut c = Connection::open_in_memory()?;
-        schema(&c)?;
-        let mut v = fixture(&c)?;
-        let mut status = v.status();
-        status.state = State::Running;
-        assert!(publish(&mut c, v.clone(), Report::Status(status)).is_err());
-        running(&mut c, &mut v)?;
-        let mut stopping = v.status();
-        stopping.state = State::Poweroff;
-        publish(&mut c, v.clone(), Report::Status(stopping))?;
-        let current = load(&c, &v.namespace, &v.id)?;
-        assert_eq!(current.state, State::Poweroff);
-        assert_eq!(current.resource()["status"]["state"], "stopping");
-        assert!(current.resource()["status"]["running"].as_bool().unwrap());
-        assert!(publish(&mut c, v.clone(), Report::Status(v.status())).is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn boot_reservation_is_once_per_boot_and_survives_status() -> Result<()> {
-        let mut c = Connection::open_in_memory()?;
-        schema(&c)?;
-        let v = fixture(&c)?;
-        let boot = publish(&mut c, v, Report::Start)?;
-        let begin = || Report::BootBegin(boot.machine.volumes.clone());
-        let reserved = publish(&mut c, boot.clone(), begin())?;
-        assert!(runtime::same(
-            &boot.dir().join("block"),
-            &boot.dir().join("disk")
-        )?);
-        assert_eq!(reserved.resource()["status"]["disk"]["state"], "attaching");
-        assert!(publish(&mut c, boot.clone(), begin()).is_err());
-        let current = publish(&mut c, boot.clone(), Report::Status(boot.status()))?;
-        assert!(current.live.devices == reserved.live.devices);
-        let mut stopped = boot.status();
-        stopped.state = State::Stopped;
-        let stopped = publish(&mut c, boot.clone(), Report::Status(stopped))?;
-        assert!(stopped.live.devices.is_empty());
-        assert!(publish(&mut c, boot.clone(), begin()).is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn cancelled_restore_keeps_the_committed_volumes() -> Result<()> {
-        let mut c = Connection::open_in_memory()?;
-        schema(&c)?;
-        let mut v = fixture(&c)?;
-        running(&mut c, &mut v)?;
-        let id = random(12)?;
-        let saved = Saved {
-            id: id.clone(),
-            mode: None,
-            devices: Default::default(),
-        };
-        let v = publish(&mut c, v, Report::Captured(saved))?;
-        let mut stopped = v.status();
-        stopped.state = State::Stopped;
-        let v = publish(&mut c, v, Report::Status(stopped))?;
-        let restore = publish(&mut c, v.clone(), Report::Restore(id))?;
-        let mut volumes = v.machine.volumes.clone();
-        let root = volumes.get_mut("root").unwrap();
-        root.size_bytes = Some(8192);
-        File::options()
-            .write(true)
-            .open(v.dir().join("disk"))?
-            .set_len(8192)?;
-        let reserved = publish(&mut c, restore, Report::BootBegin(volumes))?;
-        assert!(reserved.machine.volumes == v.machine.volumes);
-        assert!(reserved.live.restored_volumes.is_some());
-        let rollback = publish(&mut c, reserved, Report::Status(v.status()))?;
-        assert!(rollback.live.restored_volumes.is_none());
-        assert!(rollback.machine.volumes == v.machine.volumes);
-        assert_eq!(rollback.generation, v.generation);
-        Ok(())
-    }
-
-    #[test]
-    fn shrink_requires_confirmed_capacity_and_new_boot_requires_exact_size() -> Result<()> {
-        let mut c = Connection::open_in_memory()?;
-        schema(&c)?;
-        let mut vm = fixture(&c)?;
-        running(&mut c, &mut vm)?;
-        let mut spec = vm.machine.clone();
-        spec.targets.disk.size_bytes = Some(2048);
-        let desired = change(&mut c, &vm, spec)?;
-        let pending = publish(&mut c, desired, Report::Begin("disk".into()))?;
-        let op = pending.live.transition.as_ref().unwrap().operation.clone();
-        let mut smaller = pending.clone();
-        smaller.machine.volumes.get_mut("root").unwrap().size_bytes = Some(2048);
-        assert!(volumes::validate_change(&c, &pending, &smaller).is_err());
-        let resized = publish(
-            &mut c,
-            pending,
-            Report::Finish(op, DeviceOutcome::Applied(None)),
-        )?;
-        volumes::validate_change(&c, &resized, &smaller)?;
-        let mut stopped = resized.status();
-        stopped.state = State::Stopped;
-        let stopped = publish(&mut c, resized, Report::Status(stopped))?;
-        assert!(publish(&mut c, stopped, Report::Start).is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn cancelled_attach_reserves_until_confirmed_detach() -> Result<()> {
-        let mut c = Connection::open_in_memory()?;
-        schema(&c)?;
-        let mut v = fixture(&c)?;
-        running(&mut c, &mut v)?;
-        let owner = fixture(&c)?;
-        let mut grants = owner.machine.clone();
-        grants
-            .volumes
-            .get_mut("root")
-            .unwrap()
-            .share
-            .insert(v.id.clone(), Grant::Ro);
-        let granted = change(&mut c, &owner, grants)?;
-        let mut spec = v.machine.clone();
-        spec.pmems = 1;
-        let reference = VolumeRef {
-            size_bytes: None,
-            volume: "root".into(),
-            vm: Some(owner.id.clone()),
-        };
-        spec.targets
-            .pmem_links
-            .insert("0".into(), reference.clone());
-        let desired = change(&mut c, &v, spec.clone())?;
-        assert!(change(&mut c, &granted, owner.machine.clone()).is_err());
-        let mut replacement = spec.clone();
-        replacement
-            .targets
-            .pmem_links
-            .insert("0".into(), v.machine.targets.disk.clone());
-        assert!(change(&mut c, &desired, replacement).is_err());
-        let pin = desired.dir().join("pins/ro/slot0");
-        fs::write(&pin, b"busy")?;
-        assert!(publish(&mut c, desired.clone(), Report::Begin("slot0".into())).is_err());
-        assert!(load(&c, &v.namespace, &v.id)?.live.transition.is_none());
-        fs::remove_file(&pin)?;
-        assert!(publish(&mut c, v.clone(), Report::Begin("slot0".into())).is_err());
-        let pending = publish(&mut c, desired, Report::Begin("slot0".into()))?;
-        let tr = pending.live.transition.clone().unwrap();
-        assert!(tr.device.ro);
-        assert!(runtime::same(&pin, &owner.dir().join("disk"))?);
-        assert_eq!(
-            pending.resource()["status"]["pmem_links"]["0"]["state"],
-            "attaching"
-        );
-        let mut stale = pending.clone();
-        stale.live.transition = None;
-        stale.live.devices.clear();
-        stale.live.storage_revision += 1;
-        stale.live.restored_volumes = Some(Default::default());
-        let kept = publish(&mut c, stale.clone(), Report::Status(stale.status()))?;
-        assert!(kept.live.transition == pending.live.transition);
-        assert!(kept.live.devices == pending.live.devices);
-        assert!(kept.live.restored_volumes.is_none());
-        assert_eq!(kept.live.storage_revision, pending.live.storage_revision);
-        let cancelled = change(&mut c, &pending, v.machine.clone())?;
-        assert!(change(&mut c, &granted, owner.machine.clone()).is_err());
-        assert!(change(&mut c, &cancelled, spec.clone()).is_err());
-        assert!(
-            publish(
-                &mut c,
-                pending.clone(),
-                Report::Finish("wrong".into(), DeviceOutcome::Applied(None))
-            )
-            .is_err()
-        );
-        let attached = publish(
-            &mut c,
-            pending,
-            Report::Finish(tr.operation, DeviceOutcome::Applied(None)),
-        )?;
-        assert!(attached.machine.targets.pmem_links.is_empty());
-        assert_eq!(
-            attached.resource()["status"]["pmem_links"]["0"]["state"],
-            "attached"
-        );
-        let pending = publish(&mut c, attached, Report::Begin("slot0".into()))?;
-        let tr = pending.live.transition.clone().unwrap();
-        assert!(tr.detach && pin.exists());
-        assert_eq!(
-            pending.resource()["status"]["pmem_links"]["0"]["state"],
-            "detaching"
-        );
-        assert!(change(&mut c, &granted, owner.machine.clone()).is_err());
-        assert!(change(&mut c, &pending, spec).is_err());
-        publish(
-            &mut c,
-            pending,
-            Report::Finish(tr.operation, DeviceOutcome::Applied(None)),
-        )?;
-        assert!(!pin.exists());
-        change(&mut c, &granted, owner.machine)?;
-        Ok(())
-    }
-
-    #[test]
-    fn both_watches_wake_when_peer_becomes_reciprocal() -> Result<()> {
-        let mut c = Connection::open_in_memory()?;
-        schema(&c)?;
-        let mut a = fixture(&c)?;
-        let mut b = fixture(&c)?;
-        running(&mut c, &mut a)?;
-        running(&mut c, &mut b)?;
-        let mut left = a.machine.clone();
-        left.targets.links.insert(
-            "0".into(),
-            Link {
-                vm: b.id.clone(),
-                interface: 1,
-                vlan: None,
-            },
-        );
-        let a = change(&mut c, &a, left)?;
-        assert!(effective(&c, &a)?.is_empty());
-        let mut receivers = Vec::new();
-        for v in [&a, &b] {
-            let (s, r) = UnixStream::pair()?;
-            r.set_read_timeout(Some(Duration::from_secs(1)))?;
-            WATCHES.lock().unwrap().insert(v.id.clone(), s);
-            let watch = Watch {
-                socket: r,
-                links: effective(&c, v)?,
-            };
-            assert!(watch.current_links()?.is_some());
-            receivers.push(watch);
-        }
-        let mut right = b.machine.clone();
-        right.targets.links.insert(
-            "1".into(),
-            Link {
-                vm: a.id.clone(),
-                interface: 0,
-                vlan: None,
-            },
-        );
-        let b = change(&mut c, &b, right)?;
-        for watch in receivers {
-            assert!(watch.current_links()?.is_none());
-        }
-        assert!(
-            effective(&c, &a)? == a.machine.targets.links
-                && effective(&c, &b)? == b.machine.targets.links
-        );
-        Ok(())
-    }
+fn publish_vm(c: &mut Connection, v: Vm, kind: Report) -> Result<Vm> {
+    publish(c, v.version(), kind)
+}
+#[cfg(test)]
+use volumes::Grant;
+#[cfg(test)]
+fn fixture(c: &Connection) -> Result<Vm> {
+    let mut v = Vm::new("test", Machine::default())?;
+    v.machine.volumes.get_mut("root").unwrap().size_bytes = Some(4096);
+    volumes::identify(&mut v, None)?;
+    fs::create_dir_all(v.dir().join("pins/ro"))?;
+    volumes::provision(&v)?;
+    c.execute(
+        "INSERT OR IGNORE INTO namespaces(name) VALUES(?)",
+        [&v.namespace],
+    )?;
+    c.execute(
+        "INSERT INTO vms VALUES(?,?,?,?,?)",
+        params![
+            v.id,
+            v.namespace,
+            v.generation,
+            serde_blob(&v.machine)?,
+            vm_status(&v)?
+        ],
+    )?;
+    Ok(v)
+}
+#[cfg(test)]
+fn serde_blob(m: &Machine) -> Result<Vec<u8>> {
+    Ok(zstd::bulk::compress(&serde_cbor::to_vec(m)?, 1)?)
+}
+#[cfg(test)]
+fn change(c: &mut Connection, v: &Vm, spec: Machine) -> Result<Vm> {
+    update(
+        c,
+        &v.namespace,
+        &v.id,
+        &SpecUpdate {
+            spec,
+            generation: v.generation,
+            allowed_extensions: vec![],
+        },
+    )
+}
+#[cfg(test)]
+fn running(c: &mut Connection, v: &mut Vm) -> Result<()> {
+    v.state = State::Running;
+    v.live.devices.insert(
+        "disk".into(),
+        Attachment {
+            id: v.machine.volumes["root"].id.clone(),
+            reference: v.machine.targets.disk.clone(),
+            ro: false,
+            size: 4096,
+            pci: None,
+        },
+    );
+    c.execute(
+        "UPDATE vms SET status=? WHERE id=?",
+        params![vm_status(v)?, v.id],
+    )?;
+    Ok(())
 }
 
-#[cfg(test)]
-mod wire_tests {
-    use super::*;
-    #[test]
-    fn report_round_trip_preserves_boot_and_status() -> Result<()> {
-        let mut v = Vm::new("one", Machine::default())?;
-        volumes::identify(&mut v, None)?;
-        let wire = serde_cbor::to_vec(&Request::Publish(v.version(), Report::Status(v.status())))?;
-        let Request::Publish(version, Report::Status(status)) = serde_cbor::from_slice(&wire)?
-        else {
-            bail!("wrong operation")
+#[test]
+fn checkpoint_ids_survive_conversion_and_stale_status() -> Result<()> {
+    let mut c = Connection::open_in_memory()?;
+    schema(&c)?;
+    let mut v = fixture(&c)?;
+    running(&mut c, &mut v)?;
+    let first = random(12)?;
+    let second = random(12)?;
+    let capture = |id: &str| {
+        Report::Captured(Saved {
+            id: id.into(),
+            mode: Some(BootMode::Initrd),
+            devices: v.live.devices.clone(),
+        })
+    };
+    let a = publish_vm(&mut c, v.clone(), capture(&first))?;
+    assert!(publish_vm(&mut c, a.clone(), capture(&first)).is_err());
+    let b = publish_vm(&mut c, a, capture(&second))?;
+    assert_eq!(b.saved(None)?.id, second);
+    let converted = publish_vm(
+        &mut c,
+        b,
+        Report::Discard(Some(first.clone()), DiscardKind::Ram),
+    )?;
+    assert!(converted.saved(Some(&first))?.devices.is_empty());
+    let current = publish_vm(&mut c, v.clone(), Report::Status(v.status()))?;
+    assert_eq!(current.checkpoints.len(), 2);
+    assert!(current.saved(Some(&first))?.kind() == Capture::Disk);
+    assert!(current.saved(None)?.kind() == Capture::Full);
+    let remaining = publish_vm(
+        &mut c,
+        current,
+        Report::Discard(Some(second.clone()), DiscardKind::All),
+    )?;
+    assert_eq!(remaining.saved(None)?.id, first);
+    assert!(
+        publish_vm(
+            &mut c,
+            remaining.clone(),
+            Report::Discard(Some(second), DiscardKind::All)
+        )
+        .is_err()
+    );
+    assert_eq!(
+        load(&c, &remaining.namespace, &remaining.id)?
+            .checkpoints
+            .len(),
+        1
+    );
+    Ok(())
+}
+
+#[test]
+fn intent_survives_old_status_and_boot_fencing() -> Result<()> {
+    let mut c = Connection::open_in_memory()?;
+    schema(&c)?;
+    let mut v = fixture(&c)?;
+    let mut spec = v.machine.clone();
+    spec.volumes.get_mut("root").unwrap().id = "other".into();
+    assert!(change(&mut c, &v, spec).is_err());
+    let mut spec = v.machine.clone();
+    spec.volumes.get_mut("root").unwrap().id.clear();
+    let next = change(&mut c, &v, spec)?;
+    assert_eq!(
+        next.machine.volumes["root"].id,
+        v.machine.volumes["root"].id
+    );
+    let boot = publish_vm(&mut c, next, Report::Start)?;
+    assert!(publish_vm(&mut c, v.clone(), Report::Status(v.status())).is_err());
+    let mut intended = boot.machine.clone();
+    intended.guest_checkpoint = true;
+    let new = change(&mut c, &boot, intended)?;
+    v = boot;
+    v.live.errors.insert("memory".into(), "obsolete".into());
+    let status = publish_vm(&mut c, v.clone(), Report::Status(v.status()))?;
+    assert_eq!(status.generation, new.generation);
+    assert!(status.machine.guest_checkpoint && status.live.errors.is_empty());
+    assert_ne!(status.live.applied_generation, status.generation);
+    Ok(())
+}
+
+#[test]
+fn lifecycle_reports_cannot_bypass_boot_or_lose_poweroff_intent() -> Result<()> {
+    let mut c = Connection::open_in_memory()?;
+    schema(&c)?;
+    let mut v = fixture(&c)?;
+    let mut status = v.status();
+    status.state = State::Running;
+    assert!(publish_vm(&mut c, v.clone(), Report::Status(status)).is_err());
+    running(&mut c, &mut v)?;
+    let mut stopping = v.status();
+    stopping.state = State::Poweroff;
+    publish_vm(&mut c, v.clone(), Report::Status(stopping))?;
+    let current = load(&c, &v.namespace, &v.id)?;
+    assert_eq!(current.state, State::Poweroff);
+    assert_eq!(current.resource()["status"]["state"], "stopping");
+    assert!(current.resource()["status"]["running"].as_bool().unwrap());
+    assert!(publish_vm(&mut c, v.clone(), Report::Status(v.status())).is_err());
+    Ok(())
+}
+
+#[test]
+fn boot_reservation_is_once_per_boot_and_survives_status() -> Result<()> {
+    let mut c = Connection::open_in_memory()?;
+    schema(&c)?;
+    let v = fixture(&c)?;
+    let boot = publish_vm(&mut c, v, Report::Start)?;
+    let begin = || Report::BootBegin(boot.machine.volumes.clone());
+    let reserved = publish_vm(&mut c, boot.clone(), begin())?;
+    assert!(runtime::same(
+        &boot.dir().join("block"),
+        &boot.dir().join("disk")
+    )?);
+    assert_eq!(reserved.resource()["status"]["disk"]["state"], "attaching");
+    assert!(publish_vm(&mut c, boot.clone(), begin()).is_err());
+    let current = publish_vm(&mut c, boot.clone(), Report::Status(boot.status()))?;
+    assert!(current.live.devices == reserved.live.devices);
+    let mut stopped = boot.status();
+    stopped.state = State::Stopped;
+    let stopped = publish_vm(&mut c, boot.clone(), Report::Status(stopped))?;
+    assert!(stopped.live.devices.is_empty());
+    assert!(publish_vm(&mut c, boot.clone(), begin()).is_err());
+    Ok(())
+}
+
+#[test]
+fn cancelled_restore_keeps_the_committed_volumes() -> Result<()> {
+    let mut c = Connection::open_in_memory()?;
+    schema(&c)?;
+    let mut v = fixture(&c)?;
+    running(&mut c, &mut v)?;
+    let id = random(12)?;
+    let saved = Saved {
+        id: id.clone(),
+        mode: None,
+        devices: Default::default(),
+    };
+    let v = publish_vm(&mut c, v, Report::Captured(saved))?;
+    let mut stopped = v.status();
+    stopped.state = State::Stopped;
+    let v = publish_vm(&mut c, v, Report::Status(stopped))?;
+    let restore = publish_vm(&mut c, v.clone(), Report::Restore(id))?;
+    let mut volumes = v.machine.volumes.clone();
+    let root = volumes.get_mut("root").unwrap();
+    root.size_bytes = Some(8192);
+    File::options()
+        .write(true)
+        .open(v.dir().join("disk"))?
+        .set_len(8192)?;
+    let reserved = publish_vm(&mut c, restore, Report::BootBegin(volumes))?;
+    assert!(reserved.machine.volumes == v.machine.volumes);
+    assert!(reserved.live.restored_volumes.is_some());
+    let rollback = publish_vm(&mut c, reserved, Report::Status(v.status()))?;
+    assert!(rollback.live.restored_volumes.is_none());
+    assert!(rollback.machine.volumes == v.machine.volumes);
+    assert_eq!(rollback.generation, v.generation);
+    Ok(())
+}
+
+#[test]
+fn shrink_requires_confirmed_capacity_and_new_boot_requires_exact_size() -> Result<()> {
+    let mut c = Connection::open_in_memory()?;
+    schema(&c)?;
+    let mut vm = fixture(&c)?;
+    running(&mut c, &mut vm)?;
+    let mut spec = vm.machine.clone();
+    spec.targets.disk.size_bytes = Some(2048);
+    let desired = change(&mut c, &vm, spec)?;
+    let pending = publish_vm(&mut c, desired, Report::Begin("disk".into()))?;
+    let op = pending.live.transition.as_ref().unwrap().operation.clone();
+    let mut smaller = pending.clone();
+    smaller.machine.volumes.get_mut("root").unwrap().size_bytes = Some(2048);
+    assert!(volumes::validate_change(&c, &pending, &smaller).is_err());
+    let resized = publish_vm(
+        &mut c,
+        pending,
+        Report::Finish(op, DeviceOutcome::Applied(None)),
+    )?;
+    volumes::validate_change(&c, &resized, &smaller)?;
+    let mut stopped = resized.status();
+    stopped.state = State::Stopped;
+    let stopped = publish_vm(&mut c, resized, Report::Status(stopped))?;
+    assert!(publish_vm(&mut c, stopped, Report::Start).is_err());
+    Ok(())
+}
+
+#[test]
+fn cancelled_attach_reserves_until_confirmed_detach() -> Result<()> {
+    let mut c = Connection::open_in_memory()?;
+    schema(&c)?;
+    let mut v = fixture(&c)?;
+    running(&mut c, &mut v)?;
+    let owner = fixture(&c)?;
+    let mut grants = owner.machine.clone();
+    grants
+        .volumes
+        .get_mut("root")
+        .unwrap()
+        .share
+        .insert(v.id.clone(), Grant::Ro);
+    let granted = change(&mut c, &owner, grants)?;
+    let mut spec = v.machine.clone();
+    spec.pmems = 1;
+    let reference = VolumeRef {
+        size_bytes: None,
+        volume: "root".into(),
+        vm: Some(owner.id.clone()),
+    };
+    spec.targets
+        .pmem_links
+        .insert("0".into(), reference.clone());
+    let desired = change(&mut c, &v, spec.clone())?;
+    assert!(change(&mut c, &granted, owner.machine.clone()).is_err());
+    let mut replacement = spec.clone();
+    replacement
+        .targets
+        .pmem_links
+        .insert("0".into(), v.machine.targets.disk.clone());
+    assert!(change(&mut c, &desired, replacement).is_err());
+    let pin = desired.dir().join("pins/ro/slot0");
+    fs::write(&pin, b"busy")?;
+    assert!(publish_vm(&mut c, desired.clone(), Report::Begin("slot0".into())).is_err());
+    assert!(load(&c, &v.namespace, &v.id)?.live.transition.is_none());
+    fs::remove_file(&pin)?;
+    assert!(publish_vm(&mut c, v.clone(), Report::Begin("slot0".into())).is_err());
+    let pending = publish_vm(&mut c, desired, Report::Begin("slot0".into()))?;
+    let tr = pending.live.transition.clone().unwrap();
+    assert!(tr.device.ro);
+    assert!(runtime::same(&pin, &owner.dir().join("disk"))?);
+    assert_eq!(
+        pending.resource()["status"]["pmem_links"]["0"]["state"],
+        "attaching"
+    );
+    let mut stale = pending.clone();
+    stale.live.transition = None;
+    stale.live.devices.clear();
+    stale.live.storage_revision += 1;
+    stale.live.restored_volumes = Some(Default::default());
+    let kept = publish_vm(&mut c, stale.clone(), Report::Status(stale.status()))?;
+    assert!(kept.live.transition == pending.live.transition);
+    assert!(kept.live.devices == pending.live.devices);
+    assert!(kept.live.restored_volumes.is_none());
+    assert_eq!(kept.live.storage_revision, pending.live.storage_revision);
+    let cancelled = change(&mut c, &pending, v.machine.clone())?;
+    assert!(change(&mut c, &granted, owner.machine.clone()).is_err());
+    assert!(change(&mut c, &cancelled, spec.clone()).is_err());
+    assert!(
+        publish_vm(
+            &mut c,
+            pending.clone(),
+            Report::Finish("wrong".into(), DeviceOutcome::Applied(None))
+        )
+        .is_err()
+    );
+    let attached = publish_vm(
+        &mut c,
+        pending,
+        Report::Finish(tr.operation, DeviceOutcome::Applied(None)),
+    )?;
+    assert!(attached.machine.targets.pmem_links.is_empty());
+    assert_eq!(
+        attached.resource()["status"]["pmem_links"]["0"]["state"],
+        "attached"
+    );
+    let pending = publish_vm(&mut c, attached, Report::Begin("slot0".into()))?;
+    let tr = pending.live.transition.clone().unwrap();
+    assert!(tr.detach && pin.exists());
+    assert_eq!(
+        pending.resource()["status"]["pmem_links"]["0"]["state"],
+        "detaching"
+    );
+    assert!(change(&mut c, &granted, owner.machine.clone()).is_err());
+    assert!(change(&mut c, &pending, spec).is_err());
+    publish_vm(
+        &mut c,
+        pending,
+        Report::Finish(tr.operation, DeviceOutcome::Applied(None)),
+    )?;
+    assert!(!pin.exists());
+    change(&mut c, &granted, owner.machine)?;
+    Ok(())
+}
+
+#[test]
+fn both_watches_wake_when_peer_becomes_reciprocal() -> Result<()> {
+    let mut c = Connection::open_in_memory()?;
+    schema(&c)?;
+    let mut a = fixture(&c)?;
+    let mut b = fixture(&c)?;
+    running(&mut c, &mut a)?;
+    running(&mut c, &mut b)?;
+    let mut left = a.machine.clone();
+    left.targets.links.insert(
+        "0".into(),
+        Link {
+            vm: b.id.clone(),
+            interface: 1,
+            vlan: None,
+        },
+    );
+    let a = change(&mut c, &a, left)?;
+    assert!(effective(&c, &a)?.is_empty());
+    let mut receivers = Vec::new();
+    for v in [&a, &b] {
+        let (s, r) = UnixStream::pair()?;
+        r.set_read_timeout(Some(Duration::from_secs(1)))?;
+        WATCHES.lock().unwrap().insert(v.id.clone(), s);
+        let watch = Watch {
+            socket: r,
+            links: effective(&c, v)?,
         };
-        assert_eq!(version.boot, v.live.boot_id);
-        assert_eq!(status.state, v.state);
-        Ok(())
+        assert!(watch.current_links()?.is_some());
+        receivers.push(watch);
     }
+    let mut right = b.machine.clone();
+    right.targets.links.insert(
+        "1".into(),
+        Link {
+            vm: a.id.clone(),
+            interface: 0,
+            vlan: None,
+        },
+    );
+    let b = change(&mut c, &b, right)?;
+    for watch in receivers {
+        assert!(watch.current_links()?.is_none());
+    }
+    assert!(
+        effective(&c, &a)? == a.machine.targets.links
+            && effective(&c, &b)? == b.machine.targets.links
+    );
+    Ok(())
+}
+
+#[test]
+fn report_round_trip_preserves_boot_and_status() -> Result<()> {
+    let mut v = Vm::new("one", Machine::default())?;
+    volumes::identify(&mut v, None)?;
+    let wire = serde_cbor::to_vec(&Request::Publish(v.version(), Report::Status(v.status())))?;
+    let Request::Publish(version, Report::Status(status)) = serde_cbor::from_slice(&wire)? else {
+        bail!("wrong operation")
+    };
+    assert_eq!(version.boot, v.live.boot_id);
+    assert_eq!(status.state, v.state);
+    Ok(())
 }

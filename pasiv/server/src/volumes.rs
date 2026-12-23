@@ -1,8 +1,10 @@
 //! Owned files are private to the catalog. Only a pinned, authorized inode
 //! enters a VMM jail. Pins survive supervisor loss. The catalog protects mapped extents.
 use super::*;
-pub mod storage;
-use std::os::unix::fs::FileExt;
+use rustix::fs::{
+    Dir, FallocateFlags, Mode, OFlags, SeekFrom, fallocate, ioctl_ficlone, openat, seek,
+};
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
 
 #[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -283,7 +285,7 @@ fn lookup(c: &Connection, v: &Vm, r: &VolumeRef) -> Result<(Volume, bool, PathBu
     let owner = if let Some(id) = &r.vm {
         remote = global_vm(c, id)?.context("unknown volume owner")?;
         ensure!(remote.state != State::Restoring, "volume owner restoring");
-        ensure!(!storage::pending(&remote)?, "volume owner busy");
+        ensure!(!pending(&remote)?, "volume owner busy");
         &remote
     } else {
         v
@@ -410,7 +412,7 @@ impl Vm {
 }
 
 pub fn unpin_all(v: &Vm) -> Result<()> {
-    let _guard = volumes::lock()?;
+    let _guard = lock()?;
     clear_pins(v)
 }
 
@@ -560,52 +562,802 @@ fn copy_range(input: &File, output: &File, from: u64, to: u64, len: u64) -> Resu
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use rustix::fs::{MemfdFlags, memfd_create};
+// The directory lock excludes replacement. The volume lock excludes new mappings
+// until the broker commits the file sizes or rolls them back.
 
-    #[test]
-    fn defaults_and_slot_validation() -> Result<()> {
-        let v = Vm::new("test", Machine::default())?;
-        let spec = &v.resource()["spec"];
-        assert_eq!(spec["volumes"], json!({"root":{}}));
-        assert_eq!(spec["disk"], json!({"volume":"root"}));
-        assert_eq!(spec["pmems"], 0);
-        assert_eq!(spec["pmem_links"], json!({}));
-        for bad in [
-            json!({"volumes":{}}),
-            json!({"volumes":{"root":{"size_bytes":0}}}),
-            json!({"volumes":{"root":{},"../disk":{}}}),
-            json!({"pmem_links":{"0":{"volume":"root"}}}),
-            json!({"pmems":2,"pmem_links":{"01":{"volume":"root"}}}),
-            json!({"pmems":1,"pmem_links":{"0":{"volume":"missing"}}}),
-        ] {
-            assert!(validate(&Vm::new("test", serde_json::from_value(bad)?)?).is_err());
+pub fn with_edit(
+    c: &mut Connection,
+    before: &Vm,
+    change: &SpecUpdate,
+    publish: impl FnOnce(&mut Connection) -> Result<Vm>,
+) -> Result<Vm> {
+    let dir = File::open(before.dir())?;
+    dir.try_lock().context("VM storage busy")?;
+    let _guard = lock()?;
+    ensure!(!pending(before)?, "storage recovery pending");
+    // File I/O stays outside the SQLite writer. Revalidate at publication
+    // because intent, grants and device completions can change meanwhile.
+    let next = {
+        let snapshot = c.transaction()?;
+        catalog::validate_update(&snapshot, before, change)?
+    };
+    match edit(before, &next).and_then(|_| publish(c)) {
+        Ok(committed) => {
+            if let Err(e) = finish(&committed) {
+                eprintln!("retiring storage journal: {e:#}");
+            }
+            Ok(committed)
         }
-        let external =
-            serde_json::from_value(json!({"volumes":{},"disk":{"vm":"peer","volume":"other"}}))?;
-        validate(&Vm::new("test", external)?)?;
+        Err(e) => {
+            recover(&load(c, &before.namespace, &before.id)?)?;
+            Err(e)
+        }
+    }
+}
+
+pub fn pending(v: &Vm) -> Result<bool> {
+    Ok(v.dir().join("changes").try_exists()?)
+}
+
+pub fn recover_pending(c: &Connection, v: &Vm) -> Result<()> {
+    if v.state != State::Restoring && pending(v)? {
+        let _guard = lock()?;
+        let current = load(c, &v.namespace, &v.id)?;
+        if current.state != State::Restoring {
+            recover(&current)?;
+        }
+    }
+    Ok(())
+}
+
+pub fn rollback_restore(v: &Vm) -> Result<()> {
+    let _guard = lock()?;
+    recover(v)
+}
+
+// Intent may change during I/O. Only publication of the materialized storage
+// revision retires this undo record.
+#[derive(Serialize, Deserialize)]
+struct Undo {
+    generation: u64,
+    restoring: bool,
+    lengths: BTreeMap<String, u64>,
+}
+
+fn begin_edit(v: &Vm, restoring: bool) -> Result<()> {
+    let dir = v.dir();
+    let mut lengths = files(&dir)?
+        .into_iter()
+        .map(|(n, len)| (filename(&n), len))
+        .collect::<BTreeMap<_, _>>();
+    if restoring && dir.join("tpm-state").try_exists()? {
+        lengths.insert("tpm-state".into(), dir.join("tpm-state").metadata()?.len());
+    }
+    let changes = dir.join("changes");
+    fs::create_dir(&changes)?;
+    let undo = Undo {
+        generation: v.live.storage_revision,
+        restoring,
+        lengths,
+    };
+    fs::write(changes.join("tmp"), serde_cbor::to_vec(&undo)?)?;
+    fs::rename(changes.join("tmp"), changes.join("undo"))?;
+    Ok(())
+}
+
+pub fn finish(v: &Vm) -> Result<()> {
+    let changes = v.dir().join("changes");
+    if changes.try_exists()? {
+        let retired = v.dir().join("retired");
+        if retired.try_exists()? {
+            fs::remove_dir_all(&retired)?;
+        }
+        fs::rename(changes, &retired)?;
+        fs::remove_dir_all(retired)?;
+    }
+    Ok(())
+}
+
+fn recover(v: &Vm) -> Result<()> {
+    let dir = v.dir();
+    let changes = dir.join("changes");
+    if changes.join("undo").try_exists()? {
+        let undo: Undo = serde_cbor::from_slice(&fs::read(changes.join("undo"))?)?;
+        if undo.generation == v.live.storage_revision
+            && (!undo.restoring || v.state == State::Restoring)
+        {
+            let mut names = files(&dir)?
+                .keys()
+                .map(|n| filename(n))
+                .collect::<BTreeSet<_>>();
+            if undo.restoring {
+                names.insert("tpm-state".into());
+            }
+            names.extend(undo.lengths.keys().cloned());
+            for name in names {
+                let path = dir.join(&name);
+                let old = changes.join(&name);
+                if old.try_exists()? {
+                    fs::rename(old, path)?;
+                } else if let Some(len) = undo.lengths.get(&name) {
+                    if path.metadata()?.len() != *len {
+                        let f = File::options().write(true).open(&path)?;
+                        f.lock()?;
+                        let before = changes.join(format!("resize-{name}"));
+                        let current = f.metadata()?.len();
+                        f.set_len(*len)?;
+                        if current < *len && before.try_exists()? {
+                            copy_range(&File::open(before)?, &f, current, current, *len - current)?;
+                        }
+                        f.unlock()?;
+                    }
+                } else if path.try_exists()? {
+                    fs::remove_file(path)?;
+                }
+            }
+        }
+    }
+    finish(v)
+}
+
+pub fn files_changed(old: &Machine, new: &Machine) -> bool {
+    old.volumes.len() != new.volumes.len()
+        || old.volumes.iter().any(|(name, spec)| {
+            new.volumes
+                .get(name)
+                .is_none_or(|n| n.size_bytes != spec.size_bytes)
+        })
+}
+
+fn edit(before: &Vm, v: &Vm) -> Result<()> {
+    begin_edit(before, false)?;
+    let dir = v.dir();
+    for (name, old) in &before.machine.volumes {
+        let file = filename(name);
+        let path = dir.join(&file);
+        let Some(new) = v.machine.volumes.get(name).filter(|new| new.id == old.id) else {
+            ensure!(path.metadata()?.nlink() == 1, "volume {name} is attached");
+            fs::rename(&path, dir.join("changes").join(file))?;
+            continue;
+        };
+        if new.size_bytes == old.size_bytes {
+            continue;
+        }
+        let meta = path.metadata()?;
+        let len = size(new)?;
+        let f = File::options().write(true).open(&path)?;
+        f.try_lock().context("volume busy")?;
+        if len < meta.len() {
+            // Retain original extents for rollback without replacing an inode
+            // that an active block consumer has open.
+            let changes = dir.join("changes");
+            clone_file(&path, &changes.join("shrinking"), 0o600)?;
+            fs::rename(
+                changes.join("shrinking"),
+                changes.join(format!("resize-{file}")),
+            )?;
+        }
+        f.set_len(len)?;
+        f.unlock()?;
+    }
+    for (name, spec) in &v.machine.volumes {
+        if !before.machine.volumes.contains_key(name) {
+            create(&dir.join(filename(name)), spec)?;
+        }
+    }
+    #[cfg(feature = "fault-injection")]
+    faults::hold(dir.join("hold-edit"))?;
+    Ok(())
+}
+
+pub fn restore(v: &mut Vm, src: &Path) -> Result<()> {
+    let _guard = lock()?;
+    unused(v)?;
+    let dir = v.dir();
+    let saved = files(src)?;
+    begin_edit(v, true)?;
+    for name in v
+        .machine
+        .volumes
+        .keys()
+        .map(|n| filename(n))
+        .chain(["tpm-state".into()])
+    {
+        if dir.join(&name).try_exists()? {
+            fs::rename(dir.join(&name), dir.join("changes").join(&name))?;
+        }
+    }
+    clone_storage(src, &dir)?;
+    v.machine.volumes.retain(|name, _| saved.contains_key(name));
+    for (name, len) in saved {
+        let spec = v.machine.volumes.entry(name).or_default();
+        if spec.id.is_empty() {
+            spec.id = random(12)?;
+        }
+        if size(spec)? != len {
+            spec.size_bytes = Some(len);
+        }
+    }
+    v.validate()
+        .context("checkpoint volumes do not match disk or pmem references")?;
+    Ok(())
+}
+
+pub fn clone_file(src: &Path, dst: &Path, mode: u32) -> Result<()> {
+    let input = File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(src)?;
+    ensure!(input.metadata()?.is_file(), "expected regular file");
+    clone_open(&input, dst, mode)
+}
+pub(super) fn clone_open(input: &File, dst: &Path, mode: u32) -> Result<()> {
+    let output = File::create_new(dst)?;
+    fault_point!("clone.created");
+    ioctl_ficlone(&output, input)
+        .context("cloning disk or snapshot (store requires reflink support)")?;
+    output.set_permissions(fs::Permissions::from_mode(mode))?;
+    output.sync_all()?;
+    fault_point!("disk.cloned");
+    Ok(())
+}
+pub fn clone_storage(src: &Path, dst: &Path) -> Result<()> {
+    for name in files(src)?.keys() {
+        let file = filename(name);
+        clone_file(&src.join(&file), &dst.join(&file), 0o666)?;
+    }
+    if src.join("tpm-state").try_exists()? {
+        clone_file(&src.join("tpm-state"), &dst.join("tpm-state"), 0o600)?;
+    }
+    Ok(())
+}
+
+// Capture under the VM lock. Anonymous reflinks survive rename and unlink,
+// and dropping the last descriptor cleans up even on disconnect or crash.
+
+const CHUNK: usize = 256 * 1024;
+const READ: OFlags = OFlags::RDONLY
+    .union(OFlags::CLOEXEC)
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::NONBLOCK);
+
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum Item<'a> {
+    Begin {
+        vm: &'a Value,
+    },
+    File {
+        path: &'a str,
+        size: u64,
+    },
+    Data {
+        offset: u64,
+        #[serde(with = "serde_bytes")]
+        data: &'a [u8],
+    },
+    EndFile,
+    Done,
+}
+
+pub(super) struct Snapshot {
+    vm: Value,
+    files: BTreeMap<String, File>,
+}
+
+fn directory(parent: &File, name: &str) -> Result<File> {
+    Ok(openat(parent, name, READ | OFlags::DIRECTORY, Mode::empty())?.into())
+}
+
+pub fn sources(dir: &File, checkpoints: &[Saved]) -> Result<BTreeMap<String, File>> {
+    let mut files = BTreeMap::new();
+    let mut add = |parent: &File, prefix: &str, name: &str, optional: bool| -> Result<()> {
+        let file = match openat(parent, name, READ, Mode::empty()) {
+            Err(rustix::io::Errno::NOENT) if optional => return Ok(()),
+            result => File::from(result?),
+        };
+        ensure!(file.metadata()?.is_file(), "expected regular file");
+        files.insert(format!("{prefix}{name}"), file);
         Ok(())
+    };
+    fn owned(dir: &File) -> Result<Vec<String>> {
+        let mut names = Vec::new();
+        for entry in Dir::read_from(dir)? {
+            let entry = entry?;
+            let file = entry.file_name().to_str()?;
+            if let Some(name) = file.strip_prefix("volume-") {
+                ensure!(name_ok(name) && name != "root", "invalid volume name");
+                names.push(file.to_owned());
+            }
+        }
+        Ok(names)
+    }
+    add(dir, "", "disk", true)?;
+    for file in owned(dir)? {
+        add(dir, "", &file, false)?;
+    }
+    add(dir, "", "tpm-state", true)?;
+    for saved in checkpoints {
+        let checkpoint = directory(dir, &saved.name())?;
+        let prefix = format!("{}/", saved.name());
+        add(&checkpoint, &prefix, "disk", true)?;
+        for file in owned(&checkpoint)? {
+            add(&checkpoint, &prefix, &file, false)?;
+        }
+        add(&checkpoint, &prefix, "tpm-state", true)?;
+        if saved.mode.is_none() {
+            continue;
+        }
+        let prefix = format!("{prefix}state/");
+        let state = directory(&checkpoint, "state")?;
+        for entry in Dir::read_from(&state)? {
+            let entry = entry?;
+            let name = entry.file_name().to_str()?;
+            if matches!(name, "." | "..") {
+                continue;
+            }
+            ensure!(
+                !name.contains(['\\', ':']) && !name.chars().any(char::is_control),
+                "invalid state filename"
+            );
+            add(&state, &prefix, name, false)?;
+        }
+    }
+    Ok(files)
+}
+
+// Open descriptors pin immutable checkpoints even after unlink. A stopped
+// disk also needs a stable view if its owner starts after we drop the lock.
+pub fn pin(dir: &File, vm: &Vm) -> Result<BTreeMap<String, File>> {
+    let mut files = sources(dir, &vm.checkpoints)?;
+    if vm.state != State::Stopped {
+        return Ok(files);
+    }
+    for (path, file) in &mut files {
+        if path.contains('/') {
+            continue;
+        }
+        let clone = File::from(openat(
+            dir,
+            ".",
+            OFlags::TMPFILE | OFlags::RDWR | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        )?);
+        ioctl_ficlone(&clone, &*file).context("pinning storage")?;
+        *file = clone;
+    }
+    Ok(files)
+}
+
+impl Snapshot {
+    pub fn capture(vm: &Vm) -> Result<Self> {
+        ensure!(!vm.state.running(), "stop first");
+        if !vm.machine.exportable {
+            return Ok(Self {
+                vm: vm.resource(),
+                files: BTreeMap::new(),
+            });
+        }
+        let dir = directory(&File::open(root())?, vm.storage())?;
+        let files = pin(&dir, vm)?;
+        Ok(Self {
+            vm: vm.resource(),
+            files,
+        })
     }
 
-    #[test]
-    fn clone_edges_bounds_and_overlap() -> Result<()> {
-        let src = File::from(memfd_create("source", MemfdFlags::CLOEXEC)?);
-        let dst = File::from(memfd_create("destination", MemfdFlags::CLOEXEC)?);
-        src.write_all_at(b"abcdef", 0)?;
-        dst.write_all_at(b"------", 0)?;
-        copy_range(&src, &dst, 2, 1, 3)?;
-        let mut bytes = [0; 6];
-        dst.read_exact_at(&mut bytes, 0)?;
-        assert_eq!(&bytes, b"-cde--");
-        assert!(copy_range(&src, &dst, 0, 0, 0).is_err());
-        assert!(copy_range(&src, &dst, 0, u64::MAX, 1).is_err());
-        assert!(copy_range(&src, &dst, 4, 0, 3).is_err());
-        assert!(copy_range(&src, &src, 0, 1, 3).is_err());
-        copy_range(&src, &src, 0, 3, 3)?;
-        src.read_exact_at(&mut bytes, 0)?;
-        assert_eq!(&bytes, b"abcabc");
-        Ok(())
+    pub fn stream(self, mut output: impl Write) -> Result<()> {
+        send(&mut output, &Item::Begin { vm: &self.vm })?;
+        let mut buf = vec![0; CHUNK];
+        for (path, file) in self.files {
+            let (prefix, name) = path
+                .rsplit_once('/')
+                .map_or((String::new(), path.as_str()), |(p, n)| {
+                    (format!("{p}/"), n)
+                });
+            let path = if !prefix.ends_with("state/")
+                && let Some(volume) = name.strip_prefix("volume-")
+            {
+                format!("{prefix}volumes/{volume}")
+            } else {
+                path
+            };
+            let size = file.metadata()?.len();
+            send(&mut output, &Item::File { path: &path, size })?;
+            for_data(&file, size, 1, &mut buf, |offset, data| {
+                send(&mut output, &Item::Data { offset, data })
+            })?;
+            send(&mut output, &Item::EndFile)?;
+        }
+        send(output, &Item::Done)
     }
+}
+
+// Skip holes in exported files and unplugged RAM. Round extents outwards
+// for hashing so each aligned block is visited at most once.
+fn for_extents(
+    file: &File,
+    size: u64,
+    align: u64,
+    mut visit: impl FnMut(u64, u64) -> Result<()>,
+) -> Result<()> {
+    let mut offset = 0;
+    while offset < size {
+        let start = match seek(file, SeekFrom::Data(offset)) {
+            Ok(pos) => pos,
+            Err(rustix::io::Errno::NXIO) => break,
+            Err(e) => return Err(e.into()),
+        };
+        let end = seek(file, SeekFrom::Hole(start))?;
+        ensure!(start < end && end <= size, "invalid file extent");
+        let end = end.next_multiple_of(align).min(size);
+        visit(start / align * align, end)?;
+        offset = end;
+    }
+    Ok(())
+}
+
+fn for_data(
+    file: &File,
+    size: u64,
+    align: u64,
+    buf: &mut [u8],
+    mut visit: impl FnMut(u64, &[u8]) -> Result<()>,
+) -> Result<()> {
+    for_extents(file, size, align, |mut offset, end| {
+        while offset < end {
+            let len = (end - offset).min(buf.len() as u64) as usize;
+            file.read_exact_at(&mut buf[..len], offset)?;
+            visit(offset, &buf[..len])?;
+            offset += len as u64;
+        }
+        Ok(())
+    })
+}
+
+fn file_hash(file: &File, buf: &mut [u8]) -> Result<blake3::Hash> {
+    const BLOCK: usize = 4096;
+    let size = file.metadata()?.len();
+    let mut hash = blake3::Hasher::new();
+    hash.update(&size.to_le_bytes());
+    for_data(file, size, BLOCK as u64, buf, |offset, data| {
+        for (i, block) in data.chunks(BLOCK).enumerate() {
+            if block.iter().any(|&b| b != 0) {
+                hash.update(&(offset + (i * BLOCK) as u64).to_le_bytes());
+                hash.update(block);
+            }
+        }
+        Ok(())
+    })?;
+    Ok(hash.finalize())
+}
+
+pub fn vm_hash(vm: &Vm) -> Result<String> {
+    ensure!(vm.state == State::Stopped, "stop first");
+    let mut hash = blake3::Hasher::new_derive_key("pasiv VM contents v1");
+    let mut buf = vec![0; CHUNK];
+    let dir = directory(&File::open(root())?, vm.storage())?;
+    let files = sources(&dir, &vm.checkpoints)?;
+    // Frozen is local lifecycle policy, retained by replace.
+    let mut contents = vm.machine.clone();
+    contents.frozen = false;
+    for volume in contents.volumes.values_mut() {
+        volume.id.clear();
+    }
+    let mut checkpoints = vm.checkpoints.clone();
+    for c in &mut checkpoints {
+        for a in c.devices.values_mut().filter(|a| a.reference.vm.is_none()) {
+            a.id.clear();
+        }
+    }
+    hash.update(&serde_cbor::to_vec(&(
+        &contents,
+        &checkpoints,
+        files.len(),
+    ))?);
+    for (path, file) in files {
+        hash.update(&serde_cbor::to_vec(&path)?);
+        hash.update(file_hash(&file, &mut buf)?.as_bytes());
+    }
+    Ok(hash.finalize().to_hex().to_string())
+}
+
+// Reclaim zero-filled pages without copying the RAM image or changing offsets.
+const PAGE: usize = 4096;
+const BUFFER: usize = 1024 * 1024;
+
+fn punch(file: &File, start: u64, end: u64) -> Result<()> {
+    if start < end {
+        fallocate(
+            file,
+            FallocateFlags::PUNCH_HOLE | FallocateFlags::KEEP_SIZE,
+            start,
+            end - start,
+        )?;
+    }
+    Ok(())
+}
+
+pub(super) fn punch_zeros(file: &File, size: u64) -> Result<()> {
+    let mut buffer = vec![0; BUFFER];
+    for_extents(file, size, 1, |mut pos, end| {
+        // Keep runs open across read boundaries, batching adjacent pages.
+        let mut start = pos;
+        while pos < end {
+            let len = (end - pos).min(BUFFER as u64) as usize;
+            file.read_exact_at(&mut buffer[..len], pos)?;
+            for page in buffer[..len].chunks(PAGE) {
+                if page != [0; PAGE] {
+                    punch(file, start, pos)?;
+                    start = pos + page.len() as u64;
+                }
+                pos += page.len() as u64;
+            }
+        }
+        punch(file, start, end)
+    })
+}
+
+#[cfg(test)]
+use rustix::fs::{MemfdFlags, memfd_create};
+#[test]
+fn defaults_and_slot_validation() -> Result<()> {
+    let v = Vm::new("test", Machine::default())?;
+    let spec = &v.resource()["spec"];
+    assert_eq!(spec["volumes"], json!({"root":{}}));
+    assert_eq!(spec["disk"], json!({"volume":"root"}));
+    assert_eq!(spec["pmems"], 0);
+    assert_eq!(spec["pmem_links"], json!({}));
+    for bad in [
+        json!({"volumes":{}}),
+        json!({"volumes":{"root":{"size_bytes":0}}}),
+        json!({"volumes":{"root":{},"../disk":{}}}),
+        json!({"pmem_links":{"0":{"volume":"root"}}}),
+        json!({"pmems":2,"pmem_links":{"01":{"volume":"root"}}}),
+        json!({"pmems":1,"pmem_links":{"0":{"volume":"missing"}}}),
+    ] {
+        assert!(validate(&Vm::new("test", serde_json::from_value(bad)?)?).is_err());
+    }
+    let external =
+        serde_json::from_value(json!({"volumes":{},"disk":{"vm":"peer","volume":"other"}}))?;
+    validate(&Vm::new("test", external)?)?;
+    Ok(())
+}
+
+#[test]
+fn clone_edges_bounds_and_overlap() -> Result<()> {
+    let src = File::from(memfd_create("source", MemfdFlags::CLOEXEC)?);
+    let dst = File::from(memfd_create("destination", MemfdFlags::CLOEXEC)?);
+    src.write_all_at(b"abcdef", 0)?;
+    dst.write_all_at(b"------", 0)?;
+    copy_range(&src, &dst, 2, 1, 3)?;
+    let mut bytes = [0; 6];
+    dst.read_exact_at(&mut bytes, 0)?;
+    assert_eq!(&bytes, b"-cde--");
+    assert!(copy_range(&src, &dst, 0, 0, 0).is_err());
+    assert!(copy_range(&src, &dst, 0, u64::MAX, 1).is_err());
+    assert!(copy_range(&src, &dst, 4, 0, 3).is_err());
+    assert!(copy_range(&src, &src, 0, 1, 3).is_err());
+    copy_range(&src, &src, 0, 3, 3)?;
+    src.read_exact_at(&mut bytes, 0)?;
+    assert_eq!(&bytes, b"abcabc");
+    Ok(())
+}
+
+#[cfg(test)]
+use serde_cbor::Value as Cbor;
+#[cfg(test)]
+use std::os::unix::fs::symlink;
+
+#[test]
+fn sparse_hash_is_independent_of_allocation() -> Result<()> {
+    let disk = File::from(memfd_create("disk", MemfdFlags::CLOEXEC)?);
+    let size = (1u64 << 40) + 7;
+    disk.set_len(size)?;
+    let mut buf = vec![0; CHUNK];
+    let empty = file_hash(&disk, &mut buf)?;
+    disk.write_all_at(&[0; 8192], 0)?;
+    assert_eq!(empty, file_hash(&disk, &mut buf)?);
+    disk.write_all_at(&[1], size - 1)?;
+    let last = file_hash(&disk, &mut buf)?;
+    assert_ne!(empty, last);
+    disk.write_all_at(&[0], size - 1)?;
+    disk.write_all_at(&[1], 6)?;
+    assert_ne!(last, file_hash(&disk, &mut buf)?);
+    disk.write_all_at(&[0], 6)?;
+    assert_eq!(empty, file_hash(&disk, &mut buf)?);
+    disk.set_len(size - 1)?;
+    assert_ne!(empty, file_hash(&disk, &mut buf)?);
+    Ok(())
+}
+
+#[test]
+fn metadata_only_export() -> Result<()> {
+    let mut v = Vm::new("test", serde_json::from_value(json!({"exportable":false}))?)?;
+    let vm = &mut v;
+    vm.checkpoints.push(saved("a"));
+    vm.state = State::Running;
+    assert!(matches!(Snapshot::capture(vm), Err(e) if e.to_string() == "stop first"));
+    vm.state = State::Stopped;
+
+    let mut bytes = vec![];
+    Snapshot::capture(vm)?.stream(&mut bytes)?;
+    let mut input = &bytes[..];
+    let begin = recv::<Value>(&mut input)?;
+    assert_eq!(begin, json!({"type":"begin","vm":vm.resource()}));
+    assert_eq!(begin["vm"]["spec"]["exportable"], false);
+    assert_eq!(begin["vm"]["status"]["checkpoints"][0]["kind"], "full");
+    assert_eq!(recv::<Value>(&mut input)?, json!({"type":"done"}));
+    assert!(input.is_empty());
+    Ok(())
+}
+
+#[test]
+fn sparse_sequence() -> Result<()> {
+    let disk = File::from(memfd_create("disk", MemfdFlags::CLOEXEC)?);
+    let start = 1u64 << 33;
+    disk.write_all_at(&vec![7; CHUNK + 4096], start)?;
+    disk.set_len(start * 2)?;
+    let snapshot = Snapshot {
+        vm: json!({"vm":"test"}),
+        files: BTreeMap::from([("disk".into(), disk)]),
+    };
+    let mut bytes = vec![];
+    snapshot.stream(&mut bytes)?;
+    let mut input = &bytes[..];
+    assert_eq!(
+        recv::<Value>(&mut input)?,
+        json!({"type":"begin","vm":{"vm":"test"}})
+    );
+    assert_eq!(
+        recv::<Value>(&mut input)?,
+        json!({"type":"file","path":"disk","size":start*2})
+    );
+    for (offset, len) in [(start, CHUNK), (start + CHUNK as u64, 4096)] {
+        let item: BTreeMap<String, Cbor> = recv(&mut input)?;
+        assert_eq!(item["type"], Cbor::Text("data".into()));
+        assert_eq!(item["offset"], Cbor::Integer(offset.into()));
+        assert!(item["data"] == Cbor::Bytes(vec![7; len]));
+    }
+    assert_eq!(recv::<Value>(&mut input)?, json!({"type":"end_file"}));
+    assert_eq!(recv::<Value>(&mut input)?, json!({"type":"done"}));
+    assert!(input.is_empty());
+    Ok(())
+}
+
+#[cfg(test)]
+fn saved(id: &str) -> Saved {
+    Saved {
+        id: id.into(),
+        mode: Some(BootMode::Initrd),
+        devices: Default::default(),
+    }
+}
+#[test]
+fn pinned_checkpoints_survive_concurrent_unlink() -> Result<()> {
+    let base = env::temp_dir().join(random(12)?);
+    let mut vm = Vm::new("test", Machine::default())?;
+    vm.state = State::Running;
+    vm.checkpoints = vec![saved("one"), saved("two")];
+    for c in &vm.checkpoints {
+        let path = base.join(c.name());
+        fs::create_dir_all(path.join("state"))?;
+        fs::write(path.join("disk"), c.id.as_bytes())?;
+        fs::write(path.join("state/ram"), b"ram")?;
+    }
+    let files = pin(&File::open(&base)?, &vm)?;
+    fs::remove_dir_all(&base)?;
+    assert_eq!(files.len(), 4);
+    for c in &vm.checkpoints {
+        let mut buf = [0; 3];
+        files[&format!("{}/disk", c.name())].read_exact_at(&mut buf, 0)?;
+        assert_eq!(buf, c.id.as_bytes());
+    }
+    Ok(())
+}
+
+#[test]
+fn only_active_regular_files() -> Result<()> {
+    let base = env::temp_dir().join(random(12)?);
+    fs::create_dir(&base)?;
+    let dir = File::open(&base)?;
+    let active = base.join("checkpoint-b");
+    let state = active.join("state");
+    fs::create_dir_all(&state)?;
+    symlink("checkpoint-b", base.join("checkpoint-a"))?;
+    for name in [
+        "disk",
+        "tpm-state",
+        "checkpoint-b/disk",
+        "checkpoint-b/tpm-state",
+        "checkpoint-b/state/ram",
+        "checkpoint-b/state/vm",
+        "checkpoint-b/state/memory-ranges",
+        "checkpoint-b/state/config.json",
+        "serial",
+    ] {
+        File::create(base.join(name))?;
+    }
+    assert_eq!(sources(&dir, &[])?.len(), 2);
+    assert_eq!(
+        sources(&dir, &[saved("b")])?
+            .into_keys()
+            .collect::<Vec<_>>(),
+        [
+            "checkpoint-b/disk",
+            "checkpoint-b/state/config.json",
+            "checkpoint-b/state/memory-ranges",
+            "checkpoint-b/state/ram",
+            "checkpoint-b/state/vm",
+            "checkpoint-b/tpm-state",
+            "disk",
+            "tpm-state"
+        ]
+    );
+    assert!(sources(&dir, &[saved("a")]).is_err());
+    symlink("ram", state.join("link"))?;
+    assert!(sources(&dir, &[saved("b")]).is_err());
+    fs::remove_file(base.join("tpm-state"))?;
+    assert_eq!(sources(&dir, &[])?.len(), 1);
+    symlink("missing", base.join("tpm-state"))?;
+    assert!(sources(&dir, &[]).is_err());
+    fs::remove_file(base.join("tpm-state"))?;
+    fs::remove_file(base.join("disk"))?;
+    fs::remove_file(state.join("link"))?;
+    File::create(base.join("volume-data"))?;
+    File::create(active.join("volume-old"))?;
+    File::create(base.join("block"))?;
+    let files = sources(&dir, &[saved("b")])?;
+    assert!(files.contains_key("volume-data"));
+    assert!(files.contains_key("checkpoint-b/volume-old"));
+    assert!(!files.contains_key("disk") && !files.contains_key("block"));
+    fs::remove_dir_all(base)?;
+    Ok(())
+}
+
+#[test]
+fn disconnected_reader_aborts_stream() -> Result<()> {
+    let (writer, reader) = UnixStream::pair()?;
+    drop(reader);
+    let snapshot = Snapshot {
+        vm: json!({}),
+        files: BTreeMap::new(),
+    };
+    assert!(snapshot.stream(writer).is_err());
+    Ok(())
+}
+
+#[test]
+fn only_zero_runs_are_deallocated() -> Result<()> {
+    let file = File::from(memfd_create("snapshot", MemfdFlags::CLOEXEC)?);
+    let mut bytes = vec![0u8; 5 * BUFFER + 19];
+    // Nonzero boundary bytes, a run crossing read buffers, an existing
+    // gap and an unaligned final extent.
+    bytes[PAGE - 1] = 1;
+    bytes[2 * BUFFER] = 2;
+    bytes[4 * BUFFER + PAGE] = 3;
+    *bytes.last_mut().unwrap() = 4;
+    file.write_all_at(&bytes[..3 * BUFFER], 0)?;
+    file.write_all_at(&bytes[4 * BUFFER..], (4 * BUFFER) as u64)?;
+    let before = file.metadata()?.blocks();
+    for _ in 0..2 {
+        punch_zeros(&file, bytes.len() as u64)?;
+        let meta = file.metadata()?;
+        assert_eq!(meta.len(), bytes.len() as u64);
+        assert!(meta.blocks() < before);
+        let mut actual = vec![0; bytes.len()];
+        file.read_exact_at(&mut actual, 0)?;
+        assert!(actual == bytes);
+    }
+    Ok(())
+}
+
+#[test]
+fn zero_image_keeps_its_logical_length() -> Result<()> {
+    let file = File::from(memfd_create("snapshot", MemfdFlags::CLOEXEC)?);
+    file.write_all_at(&vec![0; BUFFER], 0)?;
+    punch_zeros(&file, BUFFER as u64)?;
+    assert_eq!(file.metadata()?.len(), BUFFER as u64);
+    assert_eq!(file.metadata()?.blocks(), 0);
+    Ok(())
 }

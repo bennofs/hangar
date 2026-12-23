@@ -23,7 +23,7 @@ pub fn init() -> Result<()> {
     schema(&c)?;
     configure_ids(&mut c, startup_pool()?)?;
     for vm in all_vms(&c)? {
-        storage::recover_pending(&c, &vm)?;
+        volumes::recover_pending(&c, &vm)?;
     }
     // Only the broker stages and retires VM storage. Replay before accepting requests.
     let ids = c
@@ -235,7 +235,7 @@ pub fn set_cpu(c: &mut Connection, ns: &str, id: &str, weight: u16) -> Result<Va
     let resource = v.resource();
     event(&t, ns, &resource)?;
     if v.state.controllable() {
-        control::apply(&v)?;
+        broker::apply_cpu(&v)?;
     }
     t.commit()?;
     Ok(resource)
@@ -517,8 +517,8 @@ fn watch_events(
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         if events.is_empty() {
-            let mut fd = [poll::readable(s), poll::readable(&changes)];
-            poll::poll(&mut fd, None)?;
+            let mut fd = [readable(s), readable(&changes)];
+            poll(&mut fd, None)?;
             if !fd[0].revents().is_empty() {
                 return Ok(Value::Null);
             }
@@ -665,7 +665,7 @@ fn copy_files(v: &mut Vm, from: &Vm, files: BTreeMap<String, File>) -> Result<()
         } else {
             0o666
         };
-        runtime::clone_open(&file, &dir.join(path), mode)?;
+        volumes::clone_open(&file, &dir.join(path), mode)?;
     }
     for c in &v.checkpoints {
         if c.mode.is_some() {
@@ -688,7 +688,7 @@ pub fn validate_update(c: &Connection, before: &Vm, change: &SpecUpdate) -> Resu
 }
 
 pub fn commit_update(c: &mut Connection, before: &Vm, change: &SpecUpdate) -> Result<Vm> {
-    let files = storage::files_changed(&before.machine, &change.spec);
+    let files = volumes::files_changed(&before.machine, &change.spec);
     let publish = |c: &mut Connection| -> Result<Vm> {
         let t = c.transaction_with_behavior(Immediate)?;
         let mut next = validate_update(&t, before, change)?;
@@ -700,7 +700,7 @@ pub fn commit_update(c: &mut Connection, before: &Vm, change: &SpecUpdate) -> Re
         Ok(next)
     };
     if files {
-        storage::with_edit(c, before, change, publish)
+        volumes::with_edit(c, before, change, publish)
     } else {
         publish(c)
     }
@@ -779,7 +779,7 @@ pub fn replace_contents(
         copy_files(
             v,
             src,
-            export::sources(&File::open(src.dir())?, &src.checkpoints)?,
+            volumes::sources(&File::open(src.dir())?, &src.checkpoints)?,
         )?;
         fault_point!("storage.ready");
         let t = stage_publish(c, v)?;
@@ -821,273 +821,268 @@ fn rollback_provisioning(c: &mut Connection, id: &str) -> Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+#[test]
+fn id_reservations_and_cooldown() -> Result<()> {
+    let mut c = Connection::open_in_memory()?;
+    schema(&c)?;
+    let t = c.transaction_with_behavior(Immediate)?;
+    let pool = network::Pool::parse(["--ipv6-subnet=fd00::/63".into()])?;
+    t.execute("INSERT INTO retired VALUES('0',1000)", [])?;
+    assert_eq!(free_id(&t, pool, 1599.999)?, "1");
+    t.execute("INSERT INTO storage_journal VALUES('1')", [])?;
+    assert!(free_id(&t, pool, 1599.999).is_err());
+    assert_eq!(free_id(&t, pool, 1600.0)?, "0");
+    Ok(())
+}
 
-    #[test]
-    fn id_reservations_and_cooldown() -> Result<()> {
-        let mut c = Connection::open_in_memory()?;
-        schema(&c)?;
-        let t = c.transaction_with_behavior(Immediate)?;
-        let pool = network::Pool::parse(["--ipv6-subnet=fd00::/63".into()])?;
-        t.execute("INSERT INTO retired VALUES('0',1000)", [])?;
-        assert_eq!(free_id(&t, pool, 1599.999)?, "1");
-        t.execute("INSERT INTO storage_journal VALUES('1')", [])?;
-        assert!(free_id(&t, pool, 1599.999).is_err());
-        assert_eq!(free_id(&t, pool, 1600.0)?, "0");
-        Ok(())
-    }
+#[test]
+fn list_namespaces_with_resources() -> Result<()> {
+    let c = Connection::open_in_memory()?;
+    schema(&c)?;
+    c.execute_batch(
+        "INSERT INTO namespaces(name) VALUES
+            ('alice::z'),('alice::a'),('alice::empty'),('alice::  '),
+            ('alice2::a'),('al%_::b'),('plain');
+         INSERT INTO vms VALUES ('vm','alice::z',1,X'',X''),('q','plain',1,X'',X'');
+         INSERT INTO metadata(id,namespace,extension,generation,data)
+            SELECT name,name,'app',1,X'' FROM namespaces WHERE name != 'alice::empty';",
+    )?;
+    assert_eq!(
+        list_namespaces(&c, None)?,
+        [
+            "al%_::b",
+            "alice2::a",
+            "alice::  ",
+            "alice::a",
+            "alice::z",
+            "plain"
+        ]
+    );
+    assert_eq!(
+        list_namespaces(&c, Some("alice"))?,
+        ["alice::a", "alice::z"]
+    );
+    assert_eq!(list_namespaces(&c, Some("al%_"))?, ["al%_::b"]);
+    assert!(list_namespaces(&c, Some("Alice"))?.is_empty());
+    assert!(list_namespaces(&c, Some(" ")).is_err());
+    assert!(list_namespaces(&c, Some(&"é".repeat(128))).is_err());
+    Ok(())
+}
 
-    #[test]
-    fn list_namespaces_with_resources() -> Result<()> {
-        let c = Connection::open_in_memory()?;
-        schema(&c)?;
-        c.execute_batch(
-            "INSERT INTO namespaces(name) VALUES
-                ('alice::z'),('alice::a'),('alice::empty'),('alice::  '),
-                ('alice2::a'),('al%_::b'),('plain');
-             INSERT INTO vms VALUES ('vm','alice::z',1,X'',X''),('q','plain',1,X'',X'');
-             INSERT INTO metadata(id,namespace,extension,generation,data)
-                SELECT name,name,'app',1,X'' FROM namespaces WHERE name != 'alice::empty';",
-        )?;
-        assert_eq!(
-            list_namespaces(&c, None)?,
-            [
-                "al%_::b",
-                "alice2::a",
-                "alice::  ",
-                "alice::a",
-                "alice::z",
-                "plain"
-            ]
-        );
-        assert_eq!(
-            list_namespaces(&c, Some("alice"))?,
-            ["alice::a", "alice::z"]
-        );
-        assert_eq!(list_namespaces(&c, Some("al%_"))?, ["al%_::b"]);
-        assert!(list_namespaces(&c, Some("Alice"))?.is_empty());
-        assert!(list_namespaces(&c, Some(" ")).is_err());
-        assert!(list_namespaces(&c, Some(&"é".repeat(128))).is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn denied_creates_leave_no_namespace_or_events() -> Result<()> {
-        let mut c = Connection::open_in_memory()?;
-        schema(&c)?;
-        for key in ["app", "", "/path", "app/", "other/path"] {
-            let spec = json!({"extensions": {(key): null}});
-            assert!(
-                broker::create(
-                    &mut c,
-                    "test",
-                    Kind::Vm,
-                    serde_cbor::value::to_value(spec)?,
-                    &["app".into()]
-                )
-                .is_err()
-            );
-        }
-        let spec = json!({"extension":"app/cli/v1","owner":"global","data":false});
-        let create = |c: &mut Connection, allowed: &[String]| {
-            broker::create(
-                c,
-                "test",
-                Kind::Metadata,
-                serde_cbor::value::to_value(&spec)?,
-                allowed,
-            )
-        };
-        assert!(create(&mut c, &[]).is_err());
-        assert_eq!(
-            c.query_row("SELECT count(*) FROM namespaces", [], |row| row
-                .get::<_, i64>(0))?,
-            0
-        );
-        let object = create(&mut c, &["app".into()])?;
-        let id = object["metadata"].as_str().unwrap();
-        let delete = || MetadataOp::Delete {
-            metadata: id.into(),
-        };
-        assert!(mutate_metadata(&mut c, "test", delete(), &["app/cli/v1".into()]).is_err());
+#[test]
+fn denied_creates_leave_no_namespace_or_events() -> Result<()> {
+    let mut c = Connection::open_in_memory()?;
+    schema(&c)?;
+    for key in ["app", "", "/path", "app/", "other/path"] {
+        let spec = json!({"extensions": {(key): null}});
         assert!(
-            mutate_metadata(
+            broker::create(
                 &mut c,
                 "test",
-                MetadataOp::Update {
-                    id: id.into(),
-                    generation: 1,
-                    spec: serde_json::from_value(spec)?
-                },
-                &[]
+                Kind::Vm,
+                serde_cbor::value::to_value(spec)?,
+                &["app".into()]
             )
             .is_err()
         );
-        assert_eq!(metadata(&c, "test", id)?, object);
-        assert_eq!(sequence(&c, "test")?, 1);
-        mutate_metadata(&mut c, "test", delete(), &["app".into()])?;
-        assert!(metadata(&c, "test", id).is_err());
-        Ok(())
     }
-
-    #[test]
-    fn cpu_policy_survives_stale_supervisor_publication() -> Result<()> {
-        let mut c = Connection::open_in_memory()?;
-        schema(&c)?;
-        let mut v = Vm::new("one", Machine::default())?;
-        c.execute("INSERT INTO namespaces(name) VALUES('one'),('two')", [])?;
-        c.execute(
-            "INSERT INTO vms VALUES(?,?,?,?,?)",
-            params![v.id, v.namespace, 1, pack(&v.machine)?, vm_status(&v)?],
-        )?;
-        assert_eq!(load(&c, "one", &v.id)?.cpu_weight, 100);
-        assert!(set_cpu(&mut c, "two", &v.id, 0).is_err());
-        assert!(set_cpu(&mut c, "one", &v.id, 10001).is_err());
-        assert_eq!(sequence(&c, "one")?, 0);
-        let frozen = set_cpu(&mut c, "one", &v.id, 0)?;
-        assert_eq!(frozen["status"]["cpu_weight"], 0);
-        assert_eq!(frozen["generation"], 1);
-        assert_eq!(frozen["status"]["state"], "stopped");
-        v.generation += 1;
-        stage_publish(&mut c, &mut v)?.commit()?;
-        assert_eq!(v.cpu_weight, 0);
-        assert_eq!(sequence(&c, "one")?, 2);
-        let event: Vec<u8> =
-            c.query_row("SELECT data FROM events WHERE seq=2", [], |row| row.get(0))?;
-        assert_eq!(unpack::<Value>(event)?, v.resource());
-        set_cpu(&mut c, "one", &v.id, 10000)?;
-        assert_eq!(load(&c, "one", &v.id)?.cpu_weight, 10000);
-        Ok(())
-    }
-
-    #[test]
-    fn vm_identity_and_metadata_are_namespace_scoped() -> Result<()> {
-        let mut c = Connection::open_in_memory()?;
-        schema(&c)?;
-        let mut v = Vm::new("one", Machine::default())?;
-        c.execute("INSERT INTO namespaces(name) VALUES('one'),('two')", [])?;
-        c.execute(
-            "INSERT INTO vms VALUES(?,?,?,?,?)",
-            params![v.id, v.namespace, 1, pack(&v.machine)?, vm_status(&v)?],
-        )?;
-        assert!(load(&c, "two", &v.id).is_err());
-        let owner = || {
-            MetadataOp::Create(MetadataSpec {
-                extension: "app".into(),
-                name: None,
-                owner: Owner::Vm(v.id.clone()),
-                data: Value::Null,
-            })
-        };
-        assert!(mutate_metadata(&mut c, "two", owner(), &["app".into()]).is_err());
-        let object = mutate_metadata(&mut c, "one", owner(), &["app".into()])?;
-        assert_eq!(object["spec"]["owner"]["vm"], v.id);
-        v.state = State::Paused;
-        v.generation += 1;
-        stage_publish(&mut c, &mut v)?.commit()?;
-        assert!(stage_publish(&mut c, &mut v).is_err());
-        assert_eq!(load(&c, "one", &v.id)?.resource(), v.resource());
-        let t = c.transaction()?;
-        delete_owned_metadata(&t, "one", &v.id)?;
-        assert!(metadata(&t, "one", object["metadata"].as_str().unwrap()).is_err());
-        Ok(())
-    }
-    #[test]
-    fn metadata_update_requires_a_complete_spec() -> Result<()> {
-        let mut c = Connection::open_in_memory()?;
-        schema(&c)?;
-        let spec = json!({"extension":"app","name":"key","owner":"global","data":{}});
-        let object = broker::create(
-            &mut c,
+    let spec = json!({"extension":"app/cli/v1","owner":"global","data":false});
+    let create = |c: &mut Connection, allowed: &[String]| {
+        broker::create(
+            c,
             "test",
             Kind::Metadata,
             serde_cbor::value::to_value(&spec)?,
-            &["app".into()],
-        )?;
-        assert_eq!(object["spec"], spec);
-        let id = object["metadata"].as_str().unwrap();
-        let mut replace = |spec: Value| {
-            broker::update(
-                &mut c,
-                "test",
-                Kind::Metadata,
-                id.into(),
-                1,
-                serde_cbor::value::to_value(spec)?,
-                vec!["app".into()],
-            )
-        };
-        for field in ["extension", "name", "owner", "data"] {
-            let mut invalid = spec.clone();
-            invalid.as_object_mut().unwrap().remove(field);
-            assert!(replace(invalid).is_err());
-        }
-        for field in ["extension", "name"] {
-            let mut invalid = spec.clone();
-            invalid[field] = json!("changed");
-            assert!(replace(invalid).is_err());
-        }
-        let mut next = object["spec"].clone();
-        next["data"] = Value::Null;
-        let updated = replace(next.clone())?;
-        assert_eq!(updated["spec"], next);
-        assert_eq!(updated["generation"], 2);
-        assert!(replace(next).is_err());
-        Ok(())
-    }
+            allowed,
+        )
+    };
+    assert!(create(&mut c, &[]).is_err());
+    assert_eq!(
+        c.query_row("SELECT count(*) FROM namespaces", [], |row| row
+            .get::<_, i64>(0))?,
+        0
+    );
+    let object = create(&mut c, &["app".into()])?;
+    let id = object["metadata"].as_str().unwrap();
+    let delete = || MetadataOp::Delete {
+        metadata: id.into(),
+    };
+    assert!(mutate_metadata(&mut c, "test", delete(), &["app/cli/v1".into()]).is_err());
+    assert!(
+        mutate_metadata(
+            &mut c,
+            "test",
+            MetadataOp::Update {
+                id: id.into(),
+                generation: 1,
+                spec: serde_json::from_value(spec)?
+            },
+            &[]
+        )
+        .is_err()
+    );
+    assert_eq!(metadata(&c, "test", id)?, object);
+    assert_eq!(sequence(&c, "test")?, 1);
+    mutate_metadata(&mut c, "test", delete(), &["app".into()])?;
+    assert!(metadata(&c, "test", id).is_err());
+    Ok(())
+}
 
-    #[test]
-    fn watch_catches_up_and_wakes_across_connections() -> Result<()> {
-        let path = env::temp_dir().join(format!("pasiv-watch-{}", random(12)?));
-        let mut writer = Connection::open(&path)?;
-        schema(&writer)?;
-        writer.execute("INSERT INTO namespaces(name) VALUES('test')", [])?;
-        let reader = Connection::open(&path)?;
-        let (client, server) = UnixStream::pair()?;
-        client.set_read_timeout(Some(Duration::from_secs(3)))?;
-        let mut input = BufReader::new(client);
-        let object = |generation| json!({"vm":"v","generation":generation});
-        event(&writer, "test", &object(1))?;
-        let watcher = thread::spawn(move || watch_events(&reader, &server, "test", object(0), 0));
-        for i in 0..=1 {
-            assert_eq!(recv::<Value>(&mut input)?, object(i));
-        }
-        let tx = writer.transaction()?;
-        for i in 2..=130 {
-            event(&tx, "test", &object(i))?;
-        }
-        // Flush dirty pages before commit, as a large transaction would.
-        tx.cache_flush()?;
-        tx.commit()?;
-        for i in 2..=130 {
-            assert_eq!(recv::<Value>(&mut input)?, object(i));
-        }
-        drop(input);
-        assert_eq!(watcher.join().unwrap()?, Value::Null);
-        drop(writer);
-        fs::remove_file(path)?;
-        Ok(())
-    }
+#[test]
+fn cpu_policy_survives_stale_supervisor_publication() -> Result<()> {
+    let mut c = Connection::open_in_memory()?;
+    schema(&c)?;
+    let mut v = Vm::new("one", Machine::default())?;
+    c.execute("INSERT INTO namespaces(name) VALUES('one'),('two')", [])?;
+    c.execute(
+        "INSERT INTO vms VALUES(?,?,?,?,?)",
+        params![v.id, v.namespace, 1, pack(&v.machine)?, vm_status(&v)?],
+    )?;
+    assert_eq!(load(&c, "one", &v.id)?.cpu_weight, 100);
+    assert!(set_cpu(&mut c, "two", &v.id, 0).is_err());
+    assert!(set_cpu(&mut c, "one", &v.id, 10001).is_err());
+    assert_eq!(sequence(&c, "one")?, 0);
+    let frozen = set_cpu(&mut c, "one", &v.id, 0)?;
+    assert_eq!(frozen["status"]["cpu_weight"], 0);
+    assert_eq!(frozen["generation"], 1);
+    assert_eq!(frozen["status"]["state"], "stopped");
+    v.generation += 1;
+    stage_publish(&mut c, &mut v)?.commit()?;
+    assert_eq!(v.cpu_weight, 0);
+    assert_eq!(sequence(&c, "one")?, 2);
+    let event: Vec<u8> =
+        c.query_row("SELECT data FROM events WHERE seq=2", [], |row| row.get(0))?;
+    assert_eq!(unpack::<Value>(event)?, v.resource());
+    set_cpu(&mut c, "one", &v.id, 10000)?;
+    assert_eq!(load(&c, "one", &v.id)?.cpu_weight, 10000);
+    Ok(())
+}
 
-    #[test]
-    fn watch_retention_is_per_namespace() -> Result<()> {
-        let c = Connection::open_in_memory()?;
-        schema(&c)?;
-        c.execute("INSERT INTO namespaces(name) VALUES('quiet'),('busy')", [])?;
-        event(&c, "quiet", &json!({"vm":"vm"}))?;
-        for i in 1..=4097 {
-            event(&c, "busy", &json!({"vm":"vm","generation":i}))?;
-        }
-        assert_eq!(sequence(&c, "quiet")?, 1);
-        assert_eq!(sequence(&c, "busy")?, 4097);
-        let oldest: i64 = c.query_row(
-            "SELECT min(seq) FROM events WHERE namespace='busy'",
-            [],
-            |r| r.get(0),
-        )?;
-        assert_eq!(oldest, 2);
-        Ok(())
+#[test]
+fn vm_identity_and_metadata_are_namespace_scoped() -> Result<()> {
+    let mut c = Connection::open_in_memory()?;
+    schema(&c)?;
+    let mut v = Vm::new("one", Machine::default())?;
+    c.execute("INSERT INTO namespaces(name) VALUES('one'),('two')", [])?;
+    c.execute(
+        "INSERT INTO vms VALUES(?,?,?,?,?)",
+        params![v.id, v.namespace, 1, pack(&v.machine)?, vm_status(&v)?],
+    )?;
+    assert!(load(&c, "two", &v.id).is_err());
+    let owner = || {
+        MetadataOp::Create(MetadataSpec {
+            extension: "app".into(),
+            name: None,
+            owner: Owner::Vm(v.id.clone()),
+            data: Value::Null,
+        })
+    };
+    assert!(mutate_metadata(&mut c, "two", owner(), &["app".into()]).is_err());
+    let object = mutate_metadata(&mut c, "one", owner(), &["app".into()])?;
+    assert_eq!(object["spec"]["owner"]["vm"], v.id);
+    v.state = State::Paused;
+    v.generation += 1;
+    stage_publish(&mut c, &mut v)?.commit()?;
+    assert!(stage_publish(&mut c, &mut v).is_err());
+    assert_eq!(load(&c, "one", &v.id)?.resource(), v.resource());
+    let t = c.transaction()?;
+    delete_owned_metadata(&t, "one", &v.id)?;
+    assert!(metadata(&t, "one", object["metadata"].as_str().unwrap()).is_err());
+    Ok(())
+}
+#[test]
+fn metadata_update_requires_a_complete_spec() -> Result<()> {
+    let mut c = Connection::open_in_memory()?;
+    schema(&c)?;
+    let spec = json!({"extension":"app","name":"key","owner":"global","data":{}});
+    let object = broker::create(
+        &mut c,
+        "test",
+        Kind::Metadata,
+        serde_cbor::value::to_value(&spec)?,
+        &["app".into()],
+    )?;
+    assert_eq!(object["spec"], spec);
+    let id = object["metadata"].as_str().unwrap();
+    let mut replace = |spec: Value| {
+        broker::update(
+            &mut c,
+            "test",
+            Kind::Metadata,
+            id.into(),
+            1,
+            serde_cbor::value::to_value(spec)?,
+            vec!["app".into()],
+        )
+    };
+    for field in ["extension", "name", "owner", "data"] {
+        let mut invalid = spec.clone();
+        invalid.as_object_mut().unwrap().remove(field);
+        assert!(replace(invalid).is_err());
     }
+    for field in ["extension", "name"] {
+        let mut invalid = spec.clone();
+        invalid[field] = json!("changed");
+        assert!(replace(invalid).is_err());
+    }
+    let mut next = object["spec"].clone();
+    next["data"] = Value::Null;
+    let updated = replace(next.clone())?;
+    assert_eq!(updated["spec"], next);
+    assert_eq!(updated["generation"], 2);
+    assert!(replace(next).is_err());
+    Ok(())
+}
+
+#[test]
+fn watch_catches_up_and_wakes_across_connections() -> Result<()> {
+    let path = env::temp_dir().join(format!("pasiv-watch-{}", random(12)?));
+    let mut writer = Connection::open(&path)?;
+    schema(&writer)?;
+    writer.execute("INSERT INTO namespaces(name) VALUES('test')", [])?;
+    let reader = Connection::open(&path)?;
+    let (client, server) = UnixStream::pair()?;
+    client.set_read_timeout(Some(Duration::from_secs(3)))?;
+    let mut input = BufReader::new(client);
+    let object = |generation| json!({"vm":"v","generation":generation});
+    event(&writer, "test", &object(1))?;
+    let watcher = thread::spawn(move || watch_events(&reader, &server, "test", object(0), 0));
+    for i in 0..=1 {
+        assert_eq!(recv::<Value>(&mut input)?, object(i));
+    }
+    let tx = writer.transaction()?;
+    for i in 2..=130 {
+        event(&tx, "test", &object(i))?;
+    }
+    // Flush dirty pages before commit, as a large transaction would.
+    tx.cache_flush()?;
+    tx.commit()?;
+    for i in 2..=130 {
+        assert_eq!(recv::<Value>(&mut input)?, object(i));
+    }
+    drop(input);
+    assert_eq!(watcher.join().unwrap()?, Value::Null);
+    drop(writer);
+    fs::remove_file(path)?;
+    Ok(())
+}
+
+#[test]
+fn watch_retention_is_per_namespace() -> Result<()> {
+    let c = Connection::open_in_memory()?;
+    schema(&c)?;
+    c.execute("INSERT INTO namespaces(name) VALUES('quiet'),('busy')", [])?;
+    event(&c, "quiet", &json!({"vm":"vm"}))?;
+    for i in 1..=4097 {
+        event(&c, "busy", &json!({"vm":"vm","generation":i}))?;
+    }
+    assert_eq!(sequence(&c, "quiet")?, 1);
+    assert_eq!(sequence(&c, "busy")?, 4097);
+    let oldest: i64 = c.query_row(
+        "SELECT min(seq) FROM events WHERE namespace='busy'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(oldest, 2);
+    Ok(())
 }

@@ -1,11 +1,19 @@
 //! FUSE checkpoint gate. A restarted supervisor can reconnect to the same gate.
-use super::*;
+use anyhow::{Context, Result, ensure};
 use fuser::{
     Config, Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation, INodeNo,
     KernelConfig, LockOwner, Notifier, OpenFlags, ReplyAttr, ReplyData, ReplyEntry, ReplyWrite,
     Request, Session, SessionACL, WriteFlags,
 };
-use std::{ffi::OsStr, io, os::unix::net::UnixListener, time::UNIX_EPOCH};
+use std::{
+    env,
+    ffi::OsStr,
+    io::{self, Read, Write},
+    os::unix::net::{UnixListener, UnixStream},
+    sync::{Arc, Mutex},
+    thread,
+    time::{Duration, UNIX_EPOCH},
+};
 
 const ROOT: INodeNo = INodeNo(1);
 const GATE: INodeNo = INodeNo(2);
@@ -152,8 +160,9 @@ impl Filesystem for Gate {
     }
 }
 
-pub fn serve(initial: &str) -> Result<()> {
+fn main() -> Result<()> {
     use rustix::thread::{Gid, Uid, set_thread_gid, set_thread_groups, set_thread_uid};
+    let initial = env::args().nth(1).context("pmem state")?;
     let state: [u8; 2] = initial.as_bytes().try_into()?;
     ensure!(
         matches!(&state, b"-E" | [b'0' | b'1', b'A' | b'B' | b'E']),
