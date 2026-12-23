@@ -101,9 +101,8 @@ type cachedSource struct {
 }
 
 func (s *Store) importFetch(h fetchHint, e Extent) cachedSource {
-	volume := s.openMetadata()
-	defer volume.Close()
-	reader := cloneReader{volume}
+	reader, release := s.readClone(e)
+	defer release()
 	header := readAt(reader, e.Offset, block)
 	size := int64(le.Uint64(header))
 	modified := le.Uint64(header[8:])

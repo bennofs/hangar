@@ -194,9 +194,8 @@ func (s *Store) realise(drv string, g *buildGraph) []string {
 		view.Database = g.staged.database(s)
 	}
 	extent := launch(Job{Drv: drv, Outputs: outputs, View: view})
-	volume := s.openMetadata()
-	defer volume.Close()
-	reader := cloneReader{volume}
+	reader, release := s.readClone(extent)
+	defer release()
 	trees := unpack(reader, extent.Offset, extent.Length, len(outputs))
 	verified := make([]*Object, len(outputs))
 	s.poolSlots.verify(len(outputs), func(i int) {

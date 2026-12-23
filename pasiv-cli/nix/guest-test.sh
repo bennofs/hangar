@@ -84,6 +84,10 @@ ip link set lo up
 sleep 0.3
 case "$(cat /proc/cmdline)" in
   *pn.vfs*) testname=TestGuestVFS ;;
+  *pn.clone*)
+    PN_DISPOSABLE_GUEST=1 /test -test.run '^$' -test.bench '^BenchmarkClone$' -test.count 3 -test.v
+    poweroff -f
+    ;;
   *pn.bench*) testname=TestGuestPaths ;;
   *pn.compat*) testname=TestGuestCompatibility ;;
   *) testname=TestGuest ;;
@@ -116,9 +120,13 @@ boot() {
     --pmem "file=$tmp/store,size=256M,discard_writes=$2" --serial tty --console off \
     </dev/null >"$tmp/$1.log" 2>&1 || { cat "$tmp/$1.log"; return 1; }
   cat "$tmp/$1.log"
+  if [[ $1 == clone ]]; then
+    grep -q '^PASS' "$tmp/$1.log" && grep -q '^BenchmarkClone/large/dax-' "$tmp/$1.log"
+    return
+  fi
   grep -q '^PASS' "$tmp/$1.log" && grep -q 'PASS: TestGuest' "$tmp/$1.log"
 }
-if [[ ${PN_GUEST_ONLY:-} == compat || ${PN_GUEST_ONLY:-} == bench || ${PN_GUEST_ONLY:-} == vfs ]]; then
+if [[ ${PN_GUEST_ONLY:-} == clone || ${PN_GUEST_ONLY:-} == compat || ${PN_GUEST_ONLY:-} == bench || ${PN_GUEST_ONLY:-} == vfs ]]; then
   boot "$PN_GUEST_ONLY" off
   exit
 fi

@@ -16,6 +16,7 @@ import (
 )
 
 type Config struct {
+	arena                              *cloneArena
 	claims                             *cacheClaims
 	hints                              chan fetchBatch
 	FetcherCache                       bool

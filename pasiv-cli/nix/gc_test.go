@@ -18,6 +18,8 @@ func TestGC(t *testing.T) {
 	makeObject := func() *Object {
 		return &Object{Tree: &Node{Kind: 'f', Offset: s.reserve(block), Size: 12}}
 	}
+	arena := s.append(make([]byte, 2*block))
+	save(s.State+"/clone-arena", arena)
 	left, right, live := makeObject(), makeObject(), makeObject()
 	live.Refs = []string{b}
 	s.publish(map[string]*Object{a: left, b: right, c: live})
@@ -38,6 +40,9 @@ func TestGC(t *testing.T) {
 	rejected(t, func() { s.report("b", 2, 2, []Extent{{0, block}}) })
 	rejected(t, func() { s.report("x", 2, 2, nil) })
 	s.report("b", 2, 2, nil)
+	if !slices.Equal(subtract([]Extent{arena}, s.pool().Free), []Extent{arena}) {
+		t.Fatal("arena metadata returned to allocator")
+	}
 	if !slices.Equal(s.pool().Retired, []Extent{pin}) {
 		t.Fatal("unexpected retirement ledger")
 	}

@@ -96,6 +96,7 @@ func (c Config) Coordinator(args []string) {
 		return
 	}
 	require(len(args) == 1 && args[0] == "serve", "usage: pasiv-nix-coordinator serve|gc [keep-path ...]|store-size [BYTES]|list|add VM_ID PUBLIC_KEY|delete VM_ID")
+	c.arena = &cloneArena{}
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGTERM)
 	defer signal.Stop(stop)

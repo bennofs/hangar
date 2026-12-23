@@ -211,6 +211,7 @@ func (s *Store) collectLocked(roots []string) {
 		}
 	}
 	used = append(used, s.legacyFetcherPins()...)
+	used = append(used, s.arenaMetadata())
 	used = append(used, s.databaseSeed().Data)
 	used = append(used, s.pool().Free...)
 	s.Retired = subtract([]Extent{{2 * block, end - 2*block}}, ranges(used))

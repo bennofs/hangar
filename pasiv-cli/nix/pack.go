@@ -36,6 +36,9 @@ func require(ok bool, msg string) {
 func must[T any](v T, err error) T { check(err); return v }
 func align(n int64) int64          { return (n + block - 1) & -block }
 func readAt(f io.ReaderAt, off, n int64) []byte {
+	if m, ok := f.(mappedClone); ok {
+		return m.slice(off, n)
+	}
 	b := make([]byte, n)
 	_, err := f.ReadAt(b, off)
 	check(err)
@@ -205,6 +208,13 @@ func (s *scanner) word(b string) {
 	must(io.WriteString(s, b))
 	must(s.Write(make([]byte, -len(b)&7)))
 }
+func writeContents(w io.Writer, f io.ReaderAt, n *Node) {
+	if m, ok := f.(mappedClone); ok {
+		must(w.Write(m.slice(n.Offset, n.Size)))
+		return
+	}
+	must(io.CopyN(w, io.NewSectionReader(f, n.Offset, n.Size), n.Size))
+}
 func (s *scanner) node(f io.ReaderAt, n *Node) {
 	w := s.word
 	w("(")
@@ -233,7 +243,7 @@ func (s *scanner) node(f io.ReaderAt, n *Node) {
 		}
 		w("contents")
 		check(binary.Write(s, le, n.Size))
-		must(io.CopyN(s, io.NewSectionReader(f, n.Offset, n.Size), n.Size))
+		writeContents(s, f, n)
 		must(s.Write(make([]byte, -n.Size&7)))
 	}
 	w(")")
@@ -252,6 +262,6 @@ func inspect(f io.ReaderAt, n *Node, refs map[string]string) *Object {
 }
 func flat(f io.ReaderAt, n *Node, h hash.Hash) []byte {
 	require(n.Kind == 'f', "expected non-executable regular file")
-	must(io.CopyN(h, io.NewSectionReader(f, n.Offset, n.Size), n.Size))
+	writeContents(h, f, n)
 	return h.Sum(nil)
 }

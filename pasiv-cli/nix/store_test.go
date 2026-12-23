@@ -407,3 +407,39 @@ func TestCloneReader(t *testing.T) {
 	put(s.f, tree.Offset+tree.Size, []byte{1})
 	rejected(t, func() { unpack(reader, e.Offset, e.Length, 1) })
 }
+
+func TestMappedClone(t *testing.T) {
+	s := fixture(t)
+	dir := t.TempDir()
+	file := dir + "/input"
+	data := bytes.Repeat([]byte("unaligned result"), 5001)
+	check(os.WriteFile(file, data, 0600))
+	e := result(t, s, dir)
+	s.arena = &cloneArena{}
+	s.arena.once.Do(func() { s.arena.file = s.f })
+	var obj *Object
+	func() {
+		reader, release := s.readClone(e)
+		defer release()
+		m, ok := reader.(mappedClone)
+		if !ok {
+			t.Fatal("expected mapping")
+		}
+		tree := unpack(m, e.Offset, e.Length, 1)[0].Children[0]
+		obj = inspect(m, tree, nil)
+		if got := flat(m, tree, sha256.New()); !bytes.Equal(got, flat(s.f, tree, sha256.New())) {
+			t.Fatal("different flat hash")
+		}
+		if obj.Hash != inspect(s.f, tree, nil).Hash {
+			t.Fatal("different NAR hash")
+		}
+		rejected(t, func() { m.slice(e.Offset-1, 1) })
+		rejected(t, func() { m.slice(e.Offset+e.Length, 1) })
+	}()
+	// Check that no unpacked metadata points into the released mapping.
+	if string(obj.Tree.Name) != "input" || !bytes.Equal(readAt(s.f, obj.Tree.Offset, obj.Tree.Size), data) {
+		t.Fatal("lost file")
+	}
+	put(s.f, obj.Tree.Offset+obj.Tree.Size, []byte{1})
+	rejected(t, func() { reader, release := s.readClone(e); defer release(); unpack(reader, e.Offset, e.Length, 1) })
+}
