@@ -88,7 +88,7 @@ func (s *Store) journalMember(p member) {
 	s.Peers = append(s.Peers, p)
 	s.Members = append(s.Members, p.Incarnation)
 	defer lock(s.State + "/allocation.lock")()
-	save(s.State+"/catalog", s.Catalog)
+	s.commitCatalog(nil, false)
 }
 
 // Resolve the source before reading the request. The caller rechecks the
@@ -117,14 +117,12 @@ func (s *Store) deleteMember(vm string, prune bool) {
 		if s.Round > 0 {
 			pool := s.pool()
 			delete(pool.Reports, p.Incarnation)
-			save(s.State+"/pool", pool)
+			s.catalog.save("pool", pool)
 		}
-		if err := os.Remove(s.reportPath(p.Incarnation)); !os.IsNotExist(err) {
-			check(err)
-		}
+		must(s.catalog.db.Exec("DELETE FROM journal WHERE name=?", s.reportPath(p.Incarnation)))
 		s.Peers = append(s.Peers[:i], s.Peers[i+1:]...)
 		s.Members = append(s.Members[:i], s.Members[i+1:]...)
-		save(s.State+"/catalog", s.Catalog)
+		s.commitCatalog(nil, false)
 		return
 	}
 	require(prune, "unknown client")

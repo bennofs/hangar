@@ -56,6 +56,29 @@ void importDerivations(const std::string & root)
     }
 }
 
+// Keep libnix initialized across publications. Release the last SQLite
+// connection before acknowledging each batch so the snapshot includes
+// the transaction and the next request can use a restored working copy.
+void registerBatches(const std::string & root)
+{
+    std::string length;
+    while (std::getline(std::cin, length)) {
+        auto n = std::stoull(length);
+        std::string bytes(n, '\0');
+        if (!std::cin.read(bytes.data(), n))
+            throw Error("incomplete registration batch");
+        {
+            auto store = openStore(root);
+            ValidPathInfos infos;
+            std::istringstream input(std::move(bytes));
+            while (auto info = decodeValidPathInfo(*store, input))
+                infos.emplace(info->path, *info);
+            dynamic_cast<LocalStore &>(*store).registerValidPaths(infos);
+        }
+        std::cout << "ok" << std::endl;
+    }
+}
+
 // Only invalidate dead registrations. The client removes dead routes and shadowed
 // names, and the coordinator owns all physical reclamation.
 class RotationStore final : public LocalStore {
@@ -342,6 +365,7 @@ int main(int argc, char ** argv)
         nix::initNix();
         if (argc == 3 && std::string_view(argv[1]) == "--fetch-cache") { cacheSource(argv[2]); return 0; }
         if (argc >= 4) { streamCache(argv[2], argv + 3); return 0; }
+        if (std::string_view(argv[1]) == "--register") { registerBatches(argv[2]); return 0; }
         if (std::string_view(argv[1]) == "--import-drvs") { importDerivations(argv[2]); return 0; }
         auto cfg = nix::make_ref<nix::LocalStoreConfig>(nix::StoreConfig::Params{});
         // Publications can arrive asynchronously from another process.

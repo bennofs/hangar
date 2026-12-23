@@ -626,7 +626,8 @@ EXPR
     # Separate the guest command from package names with --. Even with
     # a warm store, this new client evaluates nixpkgs#hello itself. A PMEM
     # cache mount and a private store database snapshot can speed up setup.
-    # The coordinator publishes inputs and store registrations only.
+    # A verified dependency becomes available to other requests as soon as
+    # its generation is published, even if its parent is still building.
     pasiv("nix", vm, "--tty=false", "--packages", "hello", "--", "hello")
     pasiv("rm", vm)
 

@@ -45,7 +45,7 @@ func TestIPv6RPC(t *testing.T) {
 	s.Generation, s.Round = 1, 1
 	s.Members = []string{"fd42::3", "fd42::2"}
 	s.Clients = s.Members
-	save(s.State+"/catalog", s.Catalog)
+	s.commitCatalog(nil, false)
 	s.Address = c.Address
 	for _, mode := range []string{"denied", "authorized"} {
 		keys := s.authorizedAddresses()

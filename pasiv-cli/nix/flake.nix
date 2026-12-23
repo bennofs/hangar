@@ -66,7 +66,7 @@
           pname = "pasiv-nix";
           version = "0.1.0";
           src = ./.;
-          vendorHash = "sha256-tL6z8FKp+ehOx3+Qm28iuKVchaMF7d29/CDuxC+CGHA=";
+          vendorHash = "sha256-50pjgpNIIMZOjqCY4nbc7QKMBcuTArsJmz60hUY/zMU=";
           env.CGO_ENABLED = 0;
           subPackages = map (role: "cmd/pasiv-nix-${role}") roles;
           doCheck = true;

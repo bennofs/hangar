@@ -19,20 +19,20 @@ type clientReport struct {
 }
 
 func (s *Store) reportPath(key string) string {
-	return s.State + "/reports/" + strings.ReplaceAll(key, "/", "_")
+	return "reports/" + strings.ReplaceAll(key, "/", "_")
 }
 
 func (s *Store) recordClient(req Request) {
 	require(s.managed() && req.Boot != "" && len(req.Boot) <= 64, "invalid client session")
 	path := s.reportPath(s.peer)
-	defer lock(path + ".lock")()
+	defer lock(s.State + "/" + path + ".lock")()
 	var prev clientReport
-	load(path, &prev)
+	s.catalog.load(path, &prev)
 	if req.Op == "online" {
 		prev.Boot = req.Boot
 		prev.Shutdown = false
 		prev.Private = nil
-		save(path, prev)
+		s.catalog.save(path, prev)
 		return
 	}
 	require(!s.dynamic() || prev.Boot == req.Boot, "stale client session")
@@ -44,7 +44,7 @@ func (s *Store) recordClient(req Request) {
 		s.report(s.peer, req.Round, req.Since, req.Pins)
 	}
 	s.validatePins(req.Private)
-	save(path, clientReport{req.Boot, req.Roots, req.Op == "shutdown", req.Private})
+	s.catalog.save(path, clientReport{req.Boot, req.Roots, req.Op == "shutdown", req.Private})
 	s.touch(req.Roots)
 }
 

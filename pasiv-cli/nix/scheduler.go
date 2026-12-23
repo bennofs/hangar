@@ -106,9 +106,7 @@ func (p *Plan) allowSubstitutes() bool {
 
 func (s *Store) derivation(drv string) (*Plan, []string) {
 	pathName(drv)
-	o := s.Objects[drv]
-	require(o != nil && o.Plan != nil, "unregistered derivation")
-	plan := o.Plan
+	plan := s.plan(drv)
 	var outputs []string
 	for _, desc := range plan.Outputs {
 		outputs = append(outputs, desc.Path)
@@ -135,34 +133,23 @@ func (s *Store) realise(drv string, g *buildGraph) []string {
 	for input, spec := range plan.Inputs.Drvs {
 		dep := prefix + input
 		for _, name := range spec.Outputs {
-			inputs = append(inputs, s.Objects[dep].Plan.Outputs[name].Path)
+			inputs = append(inputs, s.plan(dep).Outputs[name].Path)
 		}
 	}
 	for _, file := range plan.Inputs.Srcs {
 		inputs = append(inputs, prefix+file)
 	}
 	// Lock after dependencies, in a stable order across multi-output builds.
-	if g.staged == nil {
-		for _, p := range outputs {
-			defer s.lockOutput(p)()
-		}
+	for _, p := range outputs {
+		defer s.lockOutput(p)()
 	}
 	defer s.poolSlots.acquire()()
-	if g.staged == nil {
-		s.refresh()
-	} else {
-		g.staged.snapshot(s)
-	}
+	s.refresh()
 	if complete() {
 		return outputs
 	}
-	view := s.view(0)
-	extra := map[string]*Object{}
 	candidates := map[string]string{}
 	for p := range s.closure(inputs) {
-		if g.staged != nil && g.base.Objects[p] == nil {
-			extra[p] = s.Objects[p]
-		}
 		candidates[p[len(prefix):len(prefix)+32]] = p
 	}
 	for _, p := range outputs {
@@ -184,13 +171,7 @@ func (s *Store) realise(drv string, g *buildGraph) []string {
 	if launch == nil {
 		launch = s.launch
 	}
-	if len(extra) > 0 {
-		var end int64
-		require(load(s.State+"/tail", &end), "missing allocation journal")
-		view.Layers = append(view.Layers, s.layer(extra, end))
-		check(s.f.Sync())
-	}
-	extent := launch(Job{Drv: drv, Outputs: outputs, View: view})
+	extent := launch(Job{Drv: drv, Outputs: outputs, View: s.view(0)})
 	reader, release := s.readClone(extent)
 	defer release()
 	trees := unpack(reader, extent.Offset, extent.Length, len(outputs))
@@ -216,12 +197,8 @@ func (s *Store) realise(drv string, g *buildGraph) []string {
 		checkFixed(reader, obj, out)
 		s.validateChecks(plan, key, obj)
 	}
-	if g.staged != nil {
-		g.staged.add(records)
-	} else {
-		status(s.events, "Pasiv: publishing "+drv)
-		s.publish(records)
-	}
+	status(s.events, "Pasiv: publishing "+drv)
+	s.publish(records)
 	return outputs
 }
 
@@ -376,7 +353,7 @@ func (s *Store) serve(in io.Reader, out io.Writer) {
 		}
 		if len(missing) > 0 {
 			var end int64
-			require(load(s.State+"/tail", &end), "missing allocation journal")
+			require(s.catalog.load("tail", &end), "missing allocation journal")
 			reply.View.Increment = s.layer(missing, end)
 			check(s.f.Sync())
 		}

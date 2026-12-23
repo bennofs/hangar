@@ -274,7 +274,7 @@ func (s *Store) substitute(cache string, outputs []string, drvs []string) bool {
 	// A substitution-only request supplies no trusted derivation metadata.
 	// Only the signed cache may establish path identities and references.
 	for _, drv := range drvs {
-		for _, o := range s.Objects[drv].Plan.Outputs {
+		for _, o := range s.plan(drv).Outputs {
 			if obj := records[o.Path]; obj != nil {
 				checkFixed(s.f, obj, o)
 				obj.Drv = drv

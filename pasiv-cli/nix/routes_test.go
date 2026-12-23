@@ -117,7 +117,8 @@ func TestLivePublication(t *testing.T) {
 	s.publish(map[string]*Object{old: s.local(t.TempDir())})
 	s.publish(map[string]*Object{fresh: s.local(t.TempDir())})
 	delta := s.Deltas[len(s.Deltas)-1]
-	v := View{Reset: true, Layers: []Layer{s.Merged}, Increment: delta}
+	v := s.view(0)
+	v.Increment = delta
 	volume := s.openMetadata()
 	defer volume.Close()
 	pub := readPublication(volume, v, true, true)

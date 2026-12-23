@@ -139,7 +139,7 @@ func TestDynamicMembers(t *testing.T) {
 	// The address is reassigned while an accepted socket is still idle.
 	s.Peers[0].Incarnation = "replacement"
 	s.Members[0] = "replacement"
-	save(s.State+"/catalog", s.Catalog)
+	s.commitCatalog(nil, false)
 	rejected(t, func() { s.serve(strings.NewReader(`{"Op":"view","Incarnation":"first"}`+"\n"), io.Discard) })
 }
 
@@ -181,7 +181,7 @@ func TestAutoGCAndReboot(t *testing.T) {
 	s.peer = key
 	s.Peers = []member{{VM: strings.Repeat("a", 24), Incarnation: key}}
 	s.Members = []string{key}
-	save(s.State+"/catalog", s.Catalog)
+	s.commitCatalog(nil, false)
 	s.refresh()
 	a, b, c, d := testPath("a", "old"), testPath("b", "recent"), testPath("c", "root"), testPath("d", "dep")
 	objects := map[string]*Object{}
@@ -213,7 +213,7 @@ func TestAutoGCAndReboot(t *testing.T) {
 	s.recordClient(Request{Op: "online", Boot: "second"})
 	rejected(t, func() { s.recordClient(Request{Op: "shutdown", Since: 2, Round: 2, Boot: "first"}) })
 	var current clientReport
-	if !load(s.reportPath(key), &current) || current.Shutdown || !slices.Contains(current.Roots, c) {
+	if !s.catalog.load(s.reportPath(key), &current) || current.Shutdown || !slices.Contains(current.Roots, c) {
 		t.Fatal("lost reboot fence or roots")
 	}
 	v := shutdownView{Boot: "first", Generation: 1, Names: []string{a, b}}
@@ -236,9 +236,9 @@ func TestDelegatedWeirShutdown(t *testing.T) {
 	s.Retired = []Extent{{2 * block, 3 * block}}
 	s.Dynamic = true
 	s.Members = s.Clients
-	save(s.State+"/catalog", s.Catalog)
+	s.commitCatalog(nil, false)
 	held := []Extent{{3 * block, block}}
-	save(s.reportPath("key"), clientReport{Boot: "one", Shutdown: true, Private: held})
+	s.catalog.save(s.reportPath("key"), clientReport{Boot: "one", Shutdown: true, Private: held})
 	var stopped atomic.Bool
 	testClientWeir(t, s, func(req map[string]string) string {
 		if req["action"] != "state" {
@@ -292,7 +292,7 @@ func TestEnrollmentDuringSync(t *testing.T) {
 	s.Retired = []Extent{{2 * block, block}}
 	s.Peers = []member{{VM: strings.Repeat("a", 24), Incarnation: "first", IP: "fd42::2"}}
 	s.Members = []string{"first"}
-	save(s.State+"/catalog", s.Catalog)
+	s.commitCatalog(nil, false)
 	s.refresh()
 	testClientWeir(t, s, func(req map[string]string) string {
 		if req["action"] == "bind" {
@@ -369,8 +369,7 @@ func TestEnrollmentBinding(t *testing.T) {
 		case "revoke":
 			return "revoked"
 		case "unbind":
-			var catalog Catalog
-			if req["incarnation"] != "second" || !load(s.State+"/catalog", &catalog) || len(catalog.Peers) != 0 {
+			if req["incarnation"] != "second" || len(s.catalog.readHead().Peers) != 0 {
 				t.Error("released before membership removal")
 			}
 			bound.Store(false)
@@ -398,7 +397,7 @@ func TestEnrollmentBinding(t *testing.T) {
 	}
 }
 
-func TestStagedBuild(t *testing.T) {
+func TestImmediateBuildPublication(t *testing.T) {
 	for _, fail := range []bool{false, true} {
 		s := fixture(t)
 		objects := map[string]*Object{}
@@ -427,15 +426,17 @@ func TestStagedBuild(t *testing.T) {
 		build := func() {
 			s.build(root, func(j Job) Extent {
 				calls.Add(1)
-				require(len(j.Outputs) == 1 && j.View.Generation == 1, "unexpected assignment")
+				require(len(j.Outputs) == 1, "unexpected assignment")
 				if j.Drv == root {
-					require(len(j.View.Layers) == 2, "missing input layer")
-					paths := publicationOrder(readMetadata(s.f, j.View.Layers[1].DB))
-					slices.Sort(paths)
-					require(slices.Equal(paths, outputs), "incorrect staged input closure")
+					require(j.View.Generation == 9, "dependencies not published")
+					// A different session must see every dependency before this root finishes.
+					other := openStore(s.Config)
+					defer other.f.Close()
+					for _, p := range outputs {
+						require(other.Objects[p] != nil, "missing dependency")
+					}
+					require(other.manifest().Generation == 9, "dependencies not announced")
 					check(os.WriteFile(file, []byte(outputs[0]), 0600))
-				} else {
-					require(len(j.View.Layers) == 1, "unrelated sibling exposed")
 				}
 				return result(t, s, file)
 			})
@@ -446,7 +447,11 @@ func TestStagedBuild(t *testing.T) {
 			build()
 		}
 		s.refresh()
-		if calls.Load() != 9 || s.Generation != 2 || (s.Objects[out] != nil) == fail {
+		want := 10
+		if fail {
+			want = 9
+		}
+		if calls.Load() != 9 || s.Generation != want || (s.Objects[out] != nil) == fail {
 			t.Fatal("wrong publication", calls.Load(), s.Generation)
 		}
 		for _, p := range outputs {

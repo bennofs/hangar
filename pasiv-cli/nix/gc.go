@@ -108,7 +108,7 @@ type Pool struct {
 
 func (s *Store) pool() Pool {
 	var p Pool
-	load(s.State+"/pool", &p)
+	s.catalog.load("pool", &p)
 	if p.Round != s.Round {
 		require(p.Round < s.Round, "GC journal ahead of catalog")
 		p.Round = s.Round
@@ -148,19 +148,15 @@ func (s *Store) acceptPins(id string, pins []Extent) {
 	if s.dynamic() {
 		// Enrollment can commit after the RPC captured its catalog snapshot.
 		// Read just the current membership under the same allocation lock.
-		var current struct {
-			Dynamic bool
-			Round   int
-			Members []string
-		}
-		require(load(s.State+"/catalog", &current) && current.Dynamic && current.Round == s.Round, "invalid membership catalog")
+		current := s.catalog.readHead()
+		require(current.Dynamic && current.Round == s.Round, "invalid membership catalog")
 		clients = current.Members
 	}
 	var held []Extent
 	for _, client := range clients {
 		xs, ok := p.Reports[client]
 		if !ok {
-			save(s.State+"/pool", p)
+			s.catalog.save("pool", p)
 			return
 		}
 		held = append(held, xs...)
@@ -168,7 +164,7 @@ func (s *Store) acceptPins(id string, pins []Extent) {
 	available := subtract(p.Retired, ranges(held))
 	p.Retired = subtract(p.Retired, available)
 	p.Free = ranges(append(p.Free, available...))
-	save(s.State+"/pool", p)
+	s.catalog.save("pool", p)
 }
 
 // Manual and automatic collections take the exclusive lease. All RPCs hold
@@ -197,7 +193,7 @@ func (s *Store) collectLocked(roots []string) {
 		dead++
 	}
 	var end int64
-	require(load(s.State+"/tail", &end), "missing allocation journal")
+	require(s.catalog.load("tail", &end), "missing allocation journal")
 	merged := s.layer(s.Objects, end)
 	if dead > 0 {
 		s.Database = nil
@@ -207,7 +203,7 @@ func (s *Store) collectLocked(roots []string) {
 	// live files, new metadata and already-free space from the allocated
 	// prefix. This also retires partial imports, unused slab tails and old
 	// indexes. Even previously pinned extents wait for fresh reports.
-	require(load(s.State+"/tail", &end), "missing allocation journal")
+	require(s.catalog.load("tail", &end), "missing allocation journal")
 	used := append(kept.blocks(), merged.metadata()...)
 	for _, r := range s.releases() {
 		if r.Meta.Length > 0 {
@@ -221,9 +217,10 @@ func (s *Store) collectLocked(roots []string) {
 	s.Retired = subtract([]Extent{{2 * block, end - 2*block}}, ranges(used))
 	s.Deltas = nil
 	s.Merged = merged
+	s.BaseGeneration = s.Generation
 	s.Round = s.Generation
 	check(s.f.Sync())
-	save(s.State+"/catalog", s.Catalog)
+	s.commitCatalog(nil, true)
 	s.announce()
 	s.releaseStopped()
 	fmt.Printf("generation %d: retired %d paths, kept %d; awaiting client pins\n", s.Generation, dead, len(live))

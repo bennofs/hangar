@@ -82,17 +82,23 @@ func (s *Store) activate(path string) {
 		n := s.Objects[boot].Tree
 		require(n.Kind == 'f' && n.Size > 0 && n.Size <= 16<<20 && n.Size%block == 0, "invalid bootstrap image")
 		var end int64
-		require(load(s.State+"/tail", &end), "missing allocation journal")
+		require(s.catalog.load("tail", &end), "missing allocation journal")
 		meta := s.append(image(objects, end))
 		s.Previous = s.Current
 		s.Current = Release{ID: path, Image: boot, Runtime: runtime, Boot: Extent{n.Offset, n.Size}, Meta: meta, End: end, Digest: sha256.Sum256(readAt(s.f, n.Offset, n.Size))}
 	}
 	// A release-only publication has no delta. Force readers spanning it to
 	// reload the merged view instead of indexing the preceding delta.
+	if len(s.pendingLayers()) > 0 {
+		var end int64
+		require(s.catalog.load("tail", &end), "missing allocation journal")
+		s.mergeBase(end)
+	}
 	s.nextGeneration(nil)
+	s.BaseGeneration = s.Generation
 	s.Deltas = nil
 	check(s.f.Sync())
-	save(s.State+"/catalog", s.Catalog)
+	s.commitCatalog(nil, false)
 	s.announce()
 }
 
@@ -235,7 +241,13 @@ func (s *Store) buildRelease(src string) string {
 	dir := must(os.MkdirTemp(s.State, "upgrade-cache-"))
 	defer os.RemoveAll(dir)
 	s.loadRegistrations(dir, nil, s.Objects)
-	fd := s.lower(s.Merged, s.Volume)
+	layer := s.Merged
+	if len(s.pendingLayers()) > 0 {
+		var end int64
+		require(s.catalog.load("tail", &end), "missing allocation journal")
+		layer = s.layer(s.Objects, end)
+	}
+	fd := s.lower(layer, s.Volume)
 	defer unix.Close(fd)
 	mount := dir + "/nix/store"
 	check(unix.MoveMount(fd, "", unix.AT_FDCWD, mount, unix.MOVE_MOUNT_F_EMPTY_PATH))

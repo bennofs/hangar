@@ -16,6 +16,9 @@ import (
 )
 
 type Config struct {
+	registrar                         *registrar
+	compact                           chan struct{}
+	catalog                           *catalogDB
 	arena                             *cloneArena
 	claims                            *cacheClaims
 	hints                             chan fetchBatch
@@ -46,7 +49,7 @@ type Object struct {
 	Size      int64
 	Refs      []string
 	Drv       string
-	Plan      *Plan
+	Plan      *Plan `cbor:"-"`
 }
 type Extent struct{ Offset, Length int64 }
 type Layer struct {
@@ -72,6 +75,7 @@ type Catalog struct {
 	Members           []string
 	Objects           map[string]*Object
 	Generation        int
+	BaseGeneration    int
 	Merged            Layer
 	Deltas            []Layer
 }
@@ -139,6 +143,9 @@ func load(path string, v any) bool {
 	return true
 }
 func openStore(c Config) *Store {
+	if c.catalog == nil {
+		c.catalog = openCatalog(c.State)
+	}
 	if c.poolSlots == nil {
 		c.poolSlots = c.workerPool()
 	}
@@ -149,8 +156,7 @@ func openStore(c Config) *Store {
 	return s
 }
 func (s *Store) refresh() {
-	catalog := &Catalog{Objects: map[string]*Object{}}
-	load(s.State+"/catalog", catalog)
+	catalog := s.catalog.snapshot()
 	if s.dynamic() {
 		require(catalog.Dynamic || catalog.Generation == 0 && len(catalog.Members) == 0, "cannot change membership mode")
 		catalog.Dynamic = true
@@ -168,7 +174,7 @@ func (s *Store) reserve(size int64) int64 {
 	require(size > 0 && size%block == 0, "invalid reservation")
 	if s.managed() {
 		var pool Pool
-		load(s.State+"/pool", &pool)
+		s.catalog.load("pool", &pool)
 		for i, e := range pool.Free {
 			if e.Length < size {
 				continue
@@ -177,14 +183,14 @@ func (s *Store) reserve(size int64) int64 {
 			if e.Length == size {
 				pool.Free = slices.Delete(pool.Free, i, i+1)
 			}
-			save(s.State+"/pool", pool)
+			s.catalog.save("pool", pool)
 			return e.Offset
 		}
 	}
 	tail := int64(2 * block)
-	load(s.State+"/tail", &tail)
+	s.catalog.load("tail", &tail)
 	require(size > 0 && size%block == 0 && size <= s.capacity-tail, "invalid or exhausted arena allocation")
-	save(s.State+"/tail", tail+size)
+	s.catalog.save("tail", tail+size)
 	return tail
 }
 func (s *Store) append(b []byte) Extent {
@@ -231,20 +237,24 @@ func (s *Store) publish(records map[string]*Object) {
 		}
 	}
 	var end int64
-	require(load(s.State+"/tail", &end), "missing allocation journal")
-	s.Merged = s.layer(s.Objects, end)
+	require(s.catalog.load("tail", &end), "missing allocation journal")
+	// A full ring is the backstop for an offline or lagging compactor.
+	if s.Generation == 0 || len(s.pendingLayers()) == maxDeltas {
+		s.mergeBase(end)
+	}
 	delta := s.Merged
-	if len(fresh) != len(s.Objects) {
+	if s.Generation != 0 {
 		delta = s.layer(fresh, end)
 	}
 	s.nextGeneration(fresh)
 	s.Deltas = append(s.Deltas, delta)
-	if len(s.Deltas) > 8 {
+	if len(s.Deltas) > maxDeltas {
 		s.Deltas = s.Deltas[1:]
 	}
 	check(s.f.Sync())
-	save(s.State+"/catalog", s.Catalog)
+	s.commitCatalog(fresh, false)
 	s.announce()
+	s.requestCompaction()
 }
 func (s *Catalog) view(since int) View {
 	if since != 0 {
@@ -254,7 +264,7 @@ func (s *Catalog) view(since int) View {
 	if s.Generation > 0 {
 		v.Reset = true
 		v.Database = s.Database
-		v.Layers = []Layer{s.Merged}
+		v.Layers = append([]Layer{s.Merged}, s.pendingLayers()...)
 	}
 	return v
 }

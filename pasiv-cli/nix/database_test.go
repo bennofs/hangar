@@ -12,7 +12,7 @@ func TestPrivateDatabaseSeed(t *testing.T) {
 	isolateNix(t, t.TempDir())
 	bootstrap := []byte(prefix + strings.Repeat("a", 32) + "-bootstrap\n" + strings.Repeat("0", 64) + "\n1\n\n0\n")
 	s.Generation = 4
-	seed := s.buildDatabase(bootstrap, s.Objects, nil, "")
+	seed := s.buildDatabase(bootstrap, s.Objects, nil)
 	if seed.Generation != 4 || seed.Data.Length == 0 {
 		t.Fatal("no database snapshot")
 	}
@@ -49,6 +49,11 @@ func TestDatabasePublication(t *testing.T) {
 	s := fixture(t)
 	isolateNix(t, t.TempDir())
 	s.Role = "coordinator"
+	if adapter := os.Getenv("PN_ADAPTER"); adapter != "" {
+		s.adapter = adapter
+		s.registrar = &registrar{}
+		defer s.registrar.close()
+	}
 	s.Clients = []string{"a"}
 	check(os.Mkdir(s.State+"/builders", 0700))
 	a, b := prefix+strings.Repeat("a", 32)+"-a", prefix+strings.Repeat("b", 32)+"-b"
@@ -96,7 +101,7 @@ func TestDatabasePublication(t *testing.T) {
 		t.Fatal("unchanged catalog did not reuse immutable bytes")
 	}
 	s.Database = nil
-	save(s.State+"/catalog", s.Catalog)
+	s.commitCatalog(nil, false)
 	put(s.f, int64(s.Generation%2)*block, make([]byte, block))
 	check(s.f.Sync())
 	s.recoverPublication()

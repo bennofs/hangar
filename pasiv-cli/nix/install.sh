@@ -29,7 +29,12 @@ tar -xf - -C "$src"
 if [ "$1" = init ]; then
     release=$(nix build --no-update-lock-file --no-link --print-out-paths --cores 2 "path:$src#release")
 else
-    release=$(unshare -m --propagation private /bin/pasiv-nix-coordinator build-release "$src")
+    # Keep the new binary available to resume an interrupted one-way migration.
+    builder=/bin/pasiv-nix-coordinator
+    if [ -L "$state/migrating" ]; then
+        builder="$state/migrating/coordinator/bin/pasiv-nix-coordinator"
+    fi
+    release=$(unshare -m --propagation private "$builder" build-release "$src")
 fi
 system=$(readlink "$release/system")
 test -x "$system/init"
@@ -71,6 +76,9 @@ activate() {
     if [ "$(readlink -f /run/current-system)" != "$(readlink -f "$1/system")" ]; then
         "$1/system/bin/switch-to-configuration" test >&2 || return 1
     fi
+    if [ -L "$state/migrating" ]; then
+        systemctl start pasiv-store || return 1
+    fi
     ready || return 1
     select_release "$1" || return 1
     sync
@@ -78,11 +86,24 @@ activate() {
 if [ "$old" != "$release" ]; then
     ln -sfn "$old" /nix/var/nix/gcroots/pasiv-previous
 fi
+# Drain the legacy writer before importing its catalog and allocation journal.
+# Once SQLite owns the arena, an older coordinator cannot safely roll it back.
+if [ ! -e "$state/catalog.sqlite" ] || [ -L "$state/migrating" ]; then
+    systemctl stop pasiv-store
+    ln -sfn "$release" /nix/var/nix/gcroots/pasiv-migrating
+    ln -sfn /nix/var/nix/gcroots/pasiv-migrating "$state/migrating"
+    sync
+fi
 if ! activate "$release"; then
+    if [ -L "$state/migrating" ]; then
+        echo 'SQLite migration interrupted. Retry the upgrade with this CLI.' >&2
+        exit 1
+    fi
     echo 'Activation failed, restoring previous store release' >&2
     activate "$old"
     exit 1
 fi
+rm -f "$state/migrating" /nix/var/nix/gcroots/pasiv-migrating
 echo "$3" > "$state/release.next"
 mv -Tf "$state/release.next" "$state/release"
 sync

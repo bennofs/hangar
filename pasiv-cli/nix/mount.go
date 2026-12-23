@@ -136,9 +136,7 @@ func (c Config) apply(v View, prune, replay bool) {
 		v.Reset && v.Database.Generation == v.Generation && (c.Role == "builder" || c.Role == "client" && os.Getenv("PASIV_NIX_FRESH") == "1") {
 		safe(func() {
 			v.Database.install(volume, c.State, must(os.ReadFile("/etc/pasiv-nix-registration")))
-			// The seed covers the merged base only. A disposable builder
-			// may also have verified inputs staged by this request.
-			pub.db = pub.db[v.Layers[0].DB.Length:]
+			pub.db = nil
 		})
 	}
 	register("local", pub.db)

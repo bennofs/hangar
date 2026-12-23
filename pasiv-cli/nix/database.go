@@ -1,9 +1,12 @@
 package pasivnix
 
 import (
+	"bufio"
 	"crypto/sha256"
 	"fmt"
+	"io"
 	"os"
+	"os/exec"
 	"strings"
 
 	"golang.org/x/sys/unix"
@@ -38,7 +41,7 @@ func (s *Store) recoverPublication() {
 	s.prepareDatabase(s.Generation, nil)
 	if old != s.Database {
 		check(s.f.Sync())
-		save(s.State+"/catalog", s.Catalog)
+		s.commitCatalog(nil, false)
 	}
 	s.announce()
 }
@@ -70,18 +73,20 @@ func (s *Store) prepareDatabase(previous int, fresh map[string]*Object) {
 			safe(func() { s.Database = s.extendDatabase(old, bootstrap, fresh) })
 		}
 		if s.Database == nil {
-			s.Database = s.buildDatabase(bootstrap, s.Objects, nil, "")
+			s.Database = s.buildDatabase(bootstrap, s.Objects, nil)
 		}
 	})
 }
 
 func (s *Store) extendDatabase(old *databaseSeed, bootstrap []byte, fresh map[string]*Object) *databaseSeed {
+	if len(fresh) > 0 {
+		return s.buildDatabase(bootstrap, fresh, old)
+	}
+	// Startup recovery must check the published bytes even if the private
+	// working copy is intact.
 	volume := s.openMetadata()
 	defer volume.Close()
-	data := old.read(volume)
-	if len(fresh) > 0 {
-		return s.buildDatabase(bootstrap, fresh, data, old.Schema)
-	}
+	old.read(volume)
 	if old.Generation == s.Generation {
 		return old
 	}
@@ -100,19 +105,50 @@ func (s *Store) loadRegistrations(dir string, bootstrap []byte, objects map[stri
 			check(os.Link(s.State+"/nix"+p, dir+p))
 		}
 	}
-	run(append(bootstrap, registration(objects)...), "nix-store", "--store", dir, "--load-db")
+	data := append(bootstrap, registration(objects)...)
+	if s.registrar != nil && dir == s.State+"/publication-nix" {
+		s.registrar.register(s.adapter, dir, data)
+		return
+	}
+	run(data, "nix-store", "--store", dir, "--load-db")
 }
 
-// Only the coordinator writes this scratch store. Never open the shared
-// extent as a writable SQLite file or import the validation store's DB.
-func (s *Store) buildDatabase(bootstrap []byte, objects map[string]*Object, base []byte, schema string) *databaseSeed {
-	dir := must(os.MkdirTemp(s.State, "pasiv-db-"))
-	defer os.RemoveAll(dir)
+// This writable copy is a cache, serialized by the publication lock. A
+// crash can leave it ahead of SQLite's committed head. Reuse it only when
+// the checkpointed bytes and schema match the previous immutable seed.
+func (seed databaseSeed) matches(db string) bool {
+	for _, suffix := range []string{"-journal", "-wal"} {
+		if fi, err := os.Stat(db + "db.sqlite" + suffix); !os.IsNotExist(err) && (err != nil || fi.Size() != 0) {
+			return false
+		}
+	}
+	schema, err := os.ReadFile(db + "schema")
+	if err != nil || string(schema) != seed.Schema {
+		return false
+	}
+	fi, err := os.Stat(db + "db.sqlite")
+	if err != nil || fi.Size() != seed.Data.Length || fi.Size() > maxMetadata {
+		return false
+	}
+	data, err := os.ReadFile(db + "db.sqlite")
+	return err == nil && sha256.Sum256(data) == seed.Digest
+}
+
+func (s *Store) buildDatabase(bootstrap []byte, objects map[string]*Object, base *databaseSeed) *databaseSeed {
+	dir := s.State + "/publication-nix"
 	db := dir + "/nix/var/nix/db/"
+	if base == nil || !base.matches(db) {
+		check(os.RemoveAll(dir))
+		if base != nil {
+			volume := s.openMetadata()
+			defer volume.Close()
+			data := base.read(volume)
+			check(os.MkdirAll(db, 0755))
+			check(os.WriteFile(db+"schema", []byte(base.Schema), 0644))
+			check(os.WriteFile(db+"db.sqlite", data, 0644))
+		}
+	}
 	if base != nil {
-		check(os.MkdirAll(db, 0755))
-		check(os.WriteFile(db+"schema", []byte(schema), 0644))
-		check(os.WriteFile(db+"db.sqlite", base, 0644))
 		s.loadRegistrations(dir, nil, objects)
 	} else {
 		s.loadRegistrations(dir, bootstrap, objects)
@@ -168,4 +204,41 @@ func (seed databaseSeed) install(volume *os.File, state string, bootstrap []byte
 	defer dir.Close()
 	check(dir.Sync())
 	fmt.Fprintln(os.Stderr, "Pasiv: installed Nix database snapshot", seed.Generation)
+}
+
+// One adapter per serving coordinator. The publication lock serializes
+// batches, including with standalone admin commands in other processes.
+type registrar struct {
+	cmd    *exec.Cmd
+	input  io.WriteCloser
+	output *bufio.Reader
+}
+
+func (r *registrar) close() {
+	if r.cmd != nil {
+		r.input.Close()
+		r.cmd.Wait()
+		*r = registrar{}
+	}
+}
+
+func (r *registrar) register(adapter, dir string, data []byte) {
+	done := false
+	defer func() {
+		if !done {
+			r.close()
+		}
+	}()
+	if r.cmd == nil {
+		cmd := exec.Command(adapter, "--register", dir)
+		cmd.Stderr = os.Stderr
+		r.input = must(cmd.StdinPipe())
+		r.output = bufio.NewReader(must(cmd.StdoutPipe()))
+		check(cmd.Start())
+		r.cmd = cmd
+	}
+	must(fmt.Fprintln(r.input, len(data)))
+	must(r.input.Write(data))
+	require(must(r.output.ReadString('\n')) == "ok\n", "registration failed")
+	done = true
 }

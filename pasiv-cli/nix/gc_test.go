@@ -142,7 +142,7 @@ func TestPinSnapshotRecovery(t *testing.T) {
 	s.Round, s.Generation = 2, 3
 	s.Members = s.Clients
 	s.Retired = []Extent{{3 * block, 2 * block}, {6 * block, block}}
-	save(s.State+"/catalog", s.Catalog)
+	s.commitCatalog(nil, false)
 	s.report("a", 2, 3, []Extent{{2 * block, 2 * block}, {5 * block, 4 * block}})
 	s.report("b", 2, 3, []Extent{{4 * block, block}})
 	restarted := openStore(s.Config)

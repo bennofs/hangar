@@ -21,7 +21,7 @@ func TestReleaseLeases(t *testing.T) {
 	}
 	a, b, c := create("1"), create("2"), create("3")
 	s.Current = a
-	save(s.State+"/catalog", s.Catalog)
+	s.commitCatalog(nil, false)
 	s.announce()
 	if s.manifest().Current != a {
 		t.Fatal("missing bootstrap descriptor")
@@ -31,7 +31,7 @@ func TestReleaseLeases(t *testing.T) {
 	}
 	s.Current = c
 	s.Previous = b
-	save(s.State+"/catalog", s.Catalog)
+	s.commitCatalog(nil, false)
 	s.collect(nil)
 	if s.Objects[a.Image] == nil || s.Objects[a.Runtime] == nil {
 		t.Fatal("GC reclaimed in-flight boot")

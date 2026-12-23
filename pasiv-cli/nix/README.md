@@ -148,19 +148,24 @@ requested outputs and register GC roots. The native Nix evaluation cache
 remains private to that client.
 Explicit local evaluation skips the guest fetcher cache.
 
-Each store generation publishes its layers and a checkpointed SQLite
-snapshot together. The coordinator applies new registrations to a private
-copy of the previous snapshot and rebuilds from the live catalog after
-removals. Startup repairs missing or damaged snapshots before serving
-clients. GC reclaims obsolete copies after readers release them.
+The coordinator uses a private SQLite database at `State/catalog.sqlite`.
+It commits the publication head and new path records together after flushing
+the arena. Allocation reservations, pin reports, client roots and access
+times have independent transaction lifetimes. Parsed build plans live in
+memory and are reconstructed from validated derivations on demand.
 
-Fresh clients and disposable builders verify the generation, bootstrap
-and checksum, then install the published schema and SQLite database
-together without running `nix-store --init`. If a bootstrap database
-already exists, its schema must match. Builders then register any
-additional staged inputs. Missing or incompatible snapshots
-fall back to normal registration. Returning clients always keep their
-private database and unpublished paths.
+The first upgrade from the CBOR catalog drains the previous coordinator
+and imports its state. This conversion is one-way. Retry an interrupted
+conversion with the same CLI. Keep the validation store under `State/nix`
+and upgrade clients, builders and coordinator together.
+
+The coordinator registers new paths in a private working copy of the Nix
+database. A matching checkpointed copy can be reused across publications.
+Each generation advertises a full immutable SQLite snapshot when available.
+Fresh clients and builders verify the generation, bootstrap and checksum
+and install the schema and database before Nix opens the store. A valid
+snapshot covers every layer in the view. Missing or incompatible snapshots
+fall back to registration. Returning clients keep their private databases.
 
 ### Dynamic enrollment
 
@@ -406,15 +411,9 @@ graph, and output locks coalesce work across requests. Dependency waits
 do not hold worker slots. Cache transfers and verification share the same
 limit. Publication remains serialized.
 
-For requests with at least eight builds and at most 512 distinct output
-locks, the coordinator claims the outputs in path order and takes a fresh
-catalog snapshot. Graphs with duplicate output paths use the ordinary
-per-derivation locks. Each derivation still runs alone in a fresh VM.
-Dependent builders mount an additional read-only layer containing verified
-inputs from this request. A matching SQLite seed can supply the base
-registrations. The coordinator publishes verified results together after
-all workers finish, including successful dependencies of a failed build.
-Other requests waiting for those paths resume after publication.
+Each verified derivation publishes its outputs together before releasing
+the output locks. Other requests can reuse them while the original graph
+continues. Successful dependencies remain available if a parent fails.
 Managed builders serialize changes to the store VM's volume grants while
 their build commands run independently.
 
@@ -451,14 +450,15 @@ their build commands run independently.
   stale guest cache pages after a host clone. Failed allocations stay
   unpublished. An input-addressed build can still produce bad bytes for
   its assigned outputs. This system does not prove reproducibility.
-* Each generation includes a merged EROFS prefix and a delta pointing to
-  the same arena data through read-only dm-linear devices. Two alternating
-  checksummed manifest pages advertise committed generations. A fresh client
-  uses the merged prefix at boot. An active client mounts only increments.
-  If more than eight publications were missed or a collection intervened,
-  the coordinator builds a catch-up image containing only live objects
-  published since that client's generation. The merged registration and
-  tree indexes can still be read for GC without mounting the merged image.
+* Each generation has a base EROFS layer and up to eight incremental
+  layers referencing the same arena. Two alternating checksummed manifest
+  pages advertise committed generations. A fresh client mounts the complete
+  view. An active client mounts only increments. After four outstanding
+  increments the coordinator starts merging a new base in the background.
+  Newer publications survive the merge. A full ring forces a synchronous
+  merge before another increment can displace an uncovered layer. Clients
+  that miss the history window or span a collection request a catch-up
+  image of live paths published since their last generation.
 * Each client opens `State/store.img` through an autoclearing loop device,
   creates a detached `storefs` mount with `nosuid,nodev`, restores the guest
   store's owner, group and mode, and installs bootstrap names before attaching
@@ -602,8 +602,8 @@ content-addressed derivations are unsupported.
 
 The arena must be below 16 TiB. All attached guests can inspect raw
 bytes, including uncommitted ranges. Use one confidentiality domain. Quota enforcement and automated recovery are unavailable.
-Merged metadata and catalog serialization still scale
-with the full store per publication. There are no production performance
+Compaction still traverses the full store. Each published Nix database
+snapshot requires a full copy. There are no production performance
 or aggregate resident-memory measurements yet.
 
 ## Tests

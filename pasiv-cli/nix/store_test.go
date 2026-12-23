@@ -36,7 +36,7 @@ func fixture(t *testing.T) *Store {
 	check(f.Truncate(512 << 20))
 	check(f.Close())
 	s := openStore(Config{State: dir, Volume: volume})
-	t.Cleanup(func() { s.f.Close() })
+	t.Cleanup(func() { s.f.Close(); s.catalog.db.Close() })
 	return s
 }
 func result(t *testing.T, s *Store, files ...string) Extent {
@@ -167,6 +167,15 @@ func TestNixGraph(t *testing.T) {
 	if len(s.Objects) != 4 {
 		t.Fatal("missing inputs")
 	}
+	// Reopen with an empty process cache. Plans are parsed on demand from
+	// the validated derivations, never serialized with the path records.
+	check(s.catalog.db.Close())
+	s.catalog = openCatalog(s.State)
+	defer s.catalog.db.Close()
+	s.refresh()
+	if s.Objects[drv].Plan != nil {
+		t.Fatal("plan persisted across restart")
+	}
 	check(os.WriteFile(s.State+"/result", []byte("ok"), 0644))
 	var count atomic.Int32
 	var wg sync.WaitGroup
@@ -216,7 +225,7 @@ func TestNixGraph(t *testing.T) {
 		check(os.Link(root+p, target+p))
 	}
 	register(target, registration(s.Objects))
-	if run(nil, "nix-store", "--store", target, "-q", "--outputs", drv) != s.Objects[drv].Plan.Outputs["out"].Path {
+	if run(nil, "nix-store", "--store", target, "-q", "--outputs", drv) != s.plan(drv).Outputs["out"].Path {
 		t.Fatal("bad output")
 	}
 }

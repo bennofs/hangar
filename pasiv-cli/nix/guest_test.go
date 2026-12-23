@@ -3,6 +3,7 @@ package pasivnix
 import (
 	"encoding/base64"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -391,6 +392,20 @@ func startGuestDaemon(t *testing.T, coordinator Config) Config {
 	server.Stderr = os.Stderr
 	check(server.Start())
 	t.Cleanup(func() { server.Process.Kill(); server.Wait() })
+	// An existing catalog may take longer to open and recover than the
+	// client's Unix socket takes to appear. Wait for the coordinator first.
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		conn, err := net.DialTimeout("tcp6", coordinator.Address, time.Second)
+		if err == nil {
+			conn.Close()
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("coordinator did not listen: %v", err)
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
 	check(os.WriteFile("/tmp/client.json", jsonBytes(client), 0600))
 	t.Setenv("PASIV_NIX_CONFIG", "/tmp/client.json")
 	daemon := exec.Command("pasiv-nix-client", "daemon")

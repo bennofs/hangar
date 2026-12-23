@@ -43,6 +43,8 @@ func (c Config) Coordinator(args []string) {
 		check(os.MkdirAll(c.State+"/reports", 0700))
 		check(os.MkdirAll(c.State+"/builders", 0700))
 	}
+	c.catalog = openCatalog(c.State)
+	defer c.catalog.db.Close()
 	s := openStore(c)
 	defer s.f.Close()
 	if len(args) == 2 && args[0] == "build-release" {
@@ -69,7 +71,7 @@ func (c Config) Coordinator(args []string) {
 		if len(args) == 2 {
 			size := int64(must(strconv.ParseUint(args[1], 10, 63)))
 			require(size > 0 && size <= s.capacity, "store size must be positive and within arena capacity")
-			save(s.State+"/store-size", size)
+			s.catalog.save("store-size", size)
 			fmt.Println(size)
 		} else {
 			fmt.Println(s.gcCapacity())
@@ -97,7 +99,14 @@ func (c Config) Coordinator(args []string) {
 	}
 	require(len(args) == 1 && args[0] == "serve", "usage: pasiv-nix-coordinator serve|gc [keep-path ...]|store-size [BYTES]|list|add VM_ID INCARNATION|delete VM_ID")
 	c.arena = &cloneArena{}
+	c.registrar = &registrar{}
+	defer c.registrar.close()
+	s.registrar = c.registrar
 	s.recoverPublication()
+	c.compact = make(chan struct{}, 1)
+	s.compact = c.compact
+	go c.compactLayers()
+	s.requestCompaction()
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGTERM)
 	defer signal.Stop(stop)

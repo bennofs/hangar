@@ -130,9 +130,9 @@ func (d *drvImporter) add(p string, raw json.RawMessage) *Object {
 	obj.Plan = &plan
 	for key, input := range plan.Inputs.Drvs {
 		dep := s.Objects[prefix+key]
-		require(dep != nil && dep.Plan != nil && len(input.DynamicOutputs) == 0, "missing or dynamic derivation")
+		require(dep != nil && len(input.DynamicOutputs) == 0, "missing or dynamic derivation")
 		for _, name := range input.Outputs {
-			_, ok := dep.Plan.Outputs[name]
+			_, ok := s.plan(prefix + key).Outputs[name]
 			require(ok, "missing input output")
 		}
 		obj.Refs = append(obj.Refs, prefix+key)

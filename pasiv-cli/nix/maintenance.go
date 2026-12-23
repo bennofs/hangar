@@ -32,16 +32,17 @@ func (s *Store) touch(paths []string) {
 	if len(paths) == 0 {
 		return
 	}
-	defer lock(s.State + "/access.lock")()
-	times := map[string]int64{}
-	load(s.State+"/access", &times)
+	tx := must(s.catalog.db.Begin())
+	defer tx.Rollback()
+	stmt := must(tx.Prepare("INSERT OR REPLACE INTO access VALUES(?,?)"))
+	defer stmt.Close()
 	now := time.Now().UnixNano()
 	for _, p := range paths {
 		if s.Objects[p] != nil {
-			times[p] = now
+			must(stmt.Exec(p, now))
 		}
 	}
-	save(s.State+"/access", times)
+	check(tx.Commit())
 }
 
 func (s *Store) reportedRoots() []string {
@@ -73,7 +74,7 @@ func (s *Store) reportedRoots() []string {
 	}
 	for _, id := range s.Clients {
 		var r clientReport
-		if load(s.reportPath(id), &r) {
+		if s.catalog.load(s.reportPath(id), &r) {
 			for _, p := range r.Roots {
 				if s.Objects[p] != nil {
 					roots = append(roots, p)
@@ -92,7 +93,7 @@ func (s *Store) releaseStopped() {
 	}
 	for _, p := range s.Peers {
 		var r clientReport
-		if load(s.reportPath(p.Incarnation), &r) && r.Shutdown {
+		if s.catalog.load(s.reportPath(p.Incarnation), &r) && r.Shutdown {
 			safe(func() {
 				if s.clientVM("state", p.VM).State == "stopped" {
 					s.report(p.Incarnation, s.Round, s.Generation, r.Private)
@@ -116,7 +117,15 @@ func bytesIn(xs []Extent) int64 {
 // A root and all its references always win over the budget.
 func (s *Store) lru(roots []string, budget int64) []string {
 	times := map[string]int64{}
-	load(s.State+"/access", &times)
+	rows := must(s.catalog.db.Query("SELECT path,touched FROM access"))
+	defer rows.Close()
+	for rows.Next() {
+		var p string
+		var t int64
+		check(rows.Scan(&p, &t))
+		times[p] = t
+	}
+	check(rows.Err())
 	var paths []string
 	for p, o := range s.Objects {
 		paths = append(paths, p)
@@ -174,7 +183,7 @@ func (s *Store) lru(roots []string, budget int64) []string {
 
 func (s *Store) gcCapacity() int64 {
 	var size int64
-	if !load(s.State+"/store-size", &size) {
+	if !s.catalog.load("store-size", &size) {
 		return s.capacity
 	}
 	require(size > 0 && size <= s.capacity, "invalid stored GC capacity")
@@ -197,7 +206,7 @@ func (s *Store) autoCollect() {
 		}
 	}
 	var end int64
-	require(load(s.State+"/tail", &end), "missing allocation journal")
+	require(s.catalog.load("tail", &end), "missing allocation journal")
 	high, low := s.thresholds()
 	capacity := s.gcCapacity()
 	used := end - bytesIn(pool.Free)
@@ -205,6 +214,9 @@ func (s *Store) autoCollect() {
 		return
 	}
 	meta := s.arenaMetadata().Length + bytesIn(s.Merged.metadata()) + bytesIn(s.legacyFetcherPins()) + s.Database.extent().Length
+	for _, l := range s.pendingLayers() {
+		meta += bytesIn(l.metadata())
+	}
 	budget := capacity*low/100 - 2*block - meta - bytesIn(pool.Retired)
 	keep := s.lru(s.reportedRoots(), budget)
 	if len(keep) == len(s.Objects) {
