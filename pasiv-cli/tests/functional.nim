@@ -508,7 +508,8 @@ proc volumesAndReplacement() =
 proc nixEnvironments() =
   # With PASIV_TEST_NIX=1, create a managed store in a fresh namespace.
   # The store VM builds the initial release in its tools initrd. Further
-  # launches upgrade it in place when the packaged source changes.
+  # launches upgrade it in place when the packaged source changes. A new
+  # builder policy replaces the old grant after active builds finish.
   let internal = getEnv("PASIV_NAMESPACE", "default") & "::nix"
   proc coordinator(): JsonNode =
     parseJson(pasiv("--namespace", internal, "inspect", "_nix_store"))
@@ -557,17 +558,24 @@ proc nixEnvironments() =
         ! /run/busybox mountpoint -q /run/preboot
       """)
 
-      # Force a cache miss with a unique derivation. The builder receives
-      # Bash from the shared runtime and publishes the result to the client.
+      # Queue more derivations than worker slots. A new builder can reuse
+      # a VM ID while the previous result is still being published. Each
+      # output must remain readable and contain the right job number.
       let build = """
         shell=$(readlink -f /bin/bash)
         expr=$(cat <<EXPR
-          derivation {
-            name = "pasiv-$1";
-            system = builtins.currentSystem;
-            builder = (builtins.storePath "${shell%/bin/bash}") + "/bin/bash";
-            args = [ "-c" "echo built-on-pasiv > \$out" ];
-          }
+          let
+            build = name: script: derivation {
+              inherit name;
+              system = builtins.currentSystem;
+              builder = (builtins.storePath "${shell%/bin/bash}") + "/bin/bash";
+              allowSubstitutes = false;
+              args = [ "-c" script ];
+            };
+            job = i: build "pasiv-$1-\${toString i}" "echo \${toString i} > \$out";
+            check = i: "read n < \${job i}; test \"\$n\" = \${toString i} || exit 1";
+          in build "pasiv-$1" (builtins.concatStringsSep ";" (builtins.genList check 16)
+            + "; echo built-on-pasiv > \$out")
 EXPR
         )
         result=$(nix build --impure --no-link --print-out-paths --expr "$expr")

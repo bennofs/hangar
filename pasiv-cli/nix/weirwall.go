@@ -15,6 +15,40 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// Update the delegated policy without exposing either credential in
+// arguments or logs. Drain jobs using the old grant before revoking it.
+func (c Config) installPolicy(release string, token []byte) {
+	require(c.WeirTokenFile != "" && len(token) > 0 && len(token) < 65536 && !bytes.ContainsAny(token, " \r\n\t"), "invalid builder policy")
+	defer lock(c.State + "/upgrade.lock")()
+	require(strings.TrimSpace(string(must(os.ReadFile(c.State+"/release")))) == release, "store changed during policy update")
+	defer lock(c.State + "/gc.lock")()
+	path := c.WeirTokenFile
+	pending := path + ".retired"
+	revoke := func(old []byte) {
+		client := http.Client{Timeout: 30 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+		req := must(http.NewRequest("DELETE", strings.TrimRight(c.WeirwallURL, "/")+"/weir", nil))
+		req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(string(old)))
+		resp := must(client.Do(req))
+		resp.Body.Close()
+		require(resp.StatusCode == http.StatusNoContent || resp.StatusCode == http.StatusUnauthorized, "revoking previous builder policy: "+resp.Status)
+		check(os.Remove(pending))
+	}
+	current := must(os.ReadFile(path))
+	if old, err := os.ReadFile(pending); err == nil {
+		if !bytes.Equal(old, current) {
+			revoke(old)
+		}
+	} else if !os.IsNotExist(err) {
+		panic(err)
+	}
+	if bytes.Equal(current, token) {
+		return
+	}
+	writeFile(pending, current)
+	writeFile(path, token)
+	revoke(current)
+}
+
 // Exchange a coordinator-only credential for one named weir. Neither this
 // process nor the client needs permission to invoke the Pasiv API directly.
 func (c Config) weirStream() io.ReadWriteCloser {

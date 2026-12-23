@@ -543,7 +543,17 @@ fn nixos_update_reuses_disk_and_only_uploads_tracked_flake_files() {
     let reference = format!("{}#host", dir.path().display());
     for (fail, managed) in [(true, false), (false, false), (false, true)] {
         let flag = if managed { "--system" } else { "--nixos" };
-        let out = run(&["nix", "host", flag, &reference], |l| {
+        let policy = dir.path().join("policy.wasm");
+        std::fs::write(&policy, b"test-policy").unwrap();
+        let args = [
+            "nix",
+            "host",
+            flag,
+            &reference,
+            "--weir-wasm",
+            policy.to_str().unwrap(),
+        ];
+        let out = run(&args, |l| {
             let s = accept(l);
             assert_eq!(request(&s)["kind"], "namespace");
             let mut vm = json!({"vm":"host","spec":{"mode":"linux","init_args":["systemd"],"pmem_links":{"0":{"vm":"owner","volume":"store"}}},"status":{"state":"running"}});
@@ -569,8 +579,30 @@ fn nixos_update_reuses_disk_and_only_uploads_tracked_flake_files() {
                 let (f, job) = internal_exec(l, "owner");
                 assert_eq!(job["args"][5], "upgrade");
                 receive_exec(&f, "", 0);
+                let (s, _) = http(l, "POST /weir", None);
+                let Cbor::Map(reg) = recv_frame(&s) else {
+                    panic!()
+                };
+                assert_eq!(
+                    reg[&Cbor::Text("wasm".into())],
+                    Cbor::Bytes(b"test-policy".to_vec())
+                );
+                respond_on(s, "200 OK", r#"{"token":"replacement"}"#);
+                let input = exec(
+                    l,
+                    "owner",
+                    json!([
+                        "/bin/pasiv-nix-coordinator",
+                        "install-policy",
+                        job["args"][7]
+                    ]),
+                    "",
+                    0,
+                );
+                assert_eq!(input, b"replacement");
                 exec(l, "owner", json!([INSTALLED, "coordinator-ready"]), "", 0);
-                infra(l, "create", json!({}));
+                let meta = infra(l, "create", json!({}));
+                assert_eq!(meta["spec"]["data"]["policy"].as_str().unwrap().len(), 64);
                 exec(
                     l,
                     "owner",

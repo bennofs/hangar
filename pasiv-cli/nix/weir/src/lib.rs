@@ -417,14 +417,20 @@ impl Pasiv<'_> {
         let Some(Value::Text(vm)) = copy.remove(&text("vm")) else {
             return Err(malformed());
         };
-        let volume = format!("result-{vm}");
-        let owner = &self.cfg.owner;
-        let change = |action| {
-            let vm = &vm;
-            let volume = &volume;
-            move |spec: &mut Fields| grants(spec, vm, volume, self.cfg.result_bytes, action)
+        // Deleting a VM frees its short ID before publication finishes.
+        // Its incarnation, unlike that ID, belongs only to this job.
+        let Some(Value::Text(incarnation)) = copy.remove(&text("incarnation")) else {
+            self.destroy(&vm).await?;
+            return Err(malformed());
         };
-        let grant = match self.submit_edit(owner, change(Action::Grant)).await {
+        let volume = format!("result-{incarnation}");
+        let owner = &self.cfg.owner;
+        let grant = match self
+            .submit_edit(owner, |spec| {
+                grant_builder(spec, &vm, &volume, self.cfg.result_bytes)
+            })
+            .await
+        {
             Ok(grant) => grant,
             Err(e) => {
                 self.destroy(&vm).await?;
@@ -437,16 +443,15 @@ impl Pasiv<'_> {
             self.execute(&vm, &volume, job, preboot).await
         }
         .await;
-        // Never clone a volume with a live writer. Revoke before disclosing
-        // length and wait for an explicit reservation by the coordinator.
+        // Pasiv deletes the stopped VM and revokes all its shares in
+        // one transaction. Never edit a share by that reusable ID again.
         self.destroy(&vm).await?;
-        let published = async {
-            let n = result?;
-            self.edit(owner, change(Action::Revoke)).await?;
-            self.publish(&volume, n).await
-        }
-        .await;
-        self.edit(owner, change(Action::Remove)).await?;
+        let published = match result {
+            Ok(n) => self.publish(&volume, n).await,
+            Err(e) => Err(e),
+        };
+        self.edit(owner, |spec| remove_result(spec, &volume))
+            .await?;
         published?;
         self.ctx
             .respond(to_vec(&fields([("done", Value::Bool(true))])).unwrap());
@@ -454,41 +459,37 @@ impl Pasiv<'_> {
     }
 }
 
-#[derive(Clone, Copy)]
-enum Action {
-    Grant,
-    Revoke,
-    Remove,
-}
-
-fn grants(spec: &mut Fields, vm: &str, volume: &str, size: u64, action: Action) -> Result<()> {
+fn grant_builder(spec: &mut Fields, vm: &str, volume: &str, size: u64) -> Result<()> {
     let volumes = child(spec, "volumes")?;
+    if volumes.contains_key(&text(volume)) {
+        return Err(Denial::new(409, "duplicate builder result volume"));
+    }
     let store = child(volumes, "store")?;
     let share = map(store
         .entry(text("share"))
         .or_insert_with(|| Value::Map(Fields::new())))?;
-    match action {
-        Action::Grant => {
-            if share.insert(text(vm), text("ro")).is_some() || volumes.contains_key(&text(volume)) {
-                return Err(Denial::new(409, "duplicate builder grant"));
-            }
-            volumes.insert(
-                text(volume),
-                Value::Map(fields([
-                    ("size_bytes", Value::Integer(size.into())),
-                    ("share", Value::Map(fields([(vm, text("rw"))]))),
-                ])),
-            );
-        }
-        Action::Revoke => {
-            share.remove(&text(vm));
-            child(volumes, volume)?.remove(&text("share"));
-        }
-        Action::Remove => {
-            share.remove(&text(vm));
-            volumes.remove(&text(volume));
-        }
+    if share.contains_key(&text(vm)) {
+        return Err(Denial::new(409, "duplicate builder grant"));
     }
+    share.insert(text(vm), text("ro"));
+    volumes.insert(
+        text(volume),
+        Value::Map(fields([
+            ("size_bytes", Value::Integer(size.into())),
+            ("share", Value::Map(fields([(vm, text("rw"))]))),
+        ])),
+    );
+    Ok(())
+}
+
+fn remove_result(spec: &mut Fields, volume: &str) -> Result<()> {
+    let volumes = child(spec, "volumes")?;
+    if let Some(share) = child(volumes, volume)?.get_mut(&text("share"))
+        && !map(share)?.is_empty()
+    {
+        return Err(Denial::new(409, "builder result still shared"));
+    }
+    volumes.remove(&text(volume));
     Ok(())
 }
 
@@ -613,27 +614,33 @@ mod tests {
         let original = spec.clone();
         let size = 1 << 30;
 
-        grants(&mut spec, "a", "result-a", size, Action::Grant).unwrap();
-        grants(&mut spec, "b", "result-b", size, Action::Grant).unwrap();
-        assert!(grants(&mut spec, "a", "result-a", size, Action::Grant).is_err());
-        grants(&mut spec, "a", "result-a", size, Action::Revoke).unwrap();
+        grant_builder(&mut spec, "a", "result-first", size).unwrap();
+        assert!(grant_builder(&mut spec, "a", "result-other", size).is_err());
+        assert!(remove_result(&mut spec, "result-first").is_err());
+
+        // Model the catalog's atomic share removal on VM deletion. The
+        // allocator can reuse "a" while the first result is being cloned.
+        let deleted = |spec: &mut Fields| {
+            for volume in child(spec, "volumes").unwrap().values_mut() {
+                child(map(volume).unwrap(), "share")
+                    .unwrap()
+                    .remove(&text("a"));
+            }
+        };
+        deleted(&mut spec);
+        grant_builder(&mut spec, "a", "result-second", size).unwrap();
+        remove_result(&mut spec, "result-first").unwrap();
         let vols = child(&mut spec, "volumes").unwrap();
         assert_eq!(
             child(child(vols, "store").unwrap(), "share").unwrap(),
-            &fields([("client", text("ro")), ("b", text("ro"))])
-        );
-        assert!(
-            !child(vols, "result-a")
-                .unwrap()
-                .contains_key(&text("share"))
+            &fields([("client", text("ro")), ("a", text("ro"))])
         );
         assert_eq!(
-            child(child(vols, "result-b").unwrap(), "share").unwrap(),
-            &fields([("b", text("rw"))])
+            child(child(vols, "result-second").unwrap(), "share").unwrap(),
+            &fields([("a", text("rw"))])
         );
-        grants(&mut spec, "a", "result-a", size, Action::Remove).unwrap();
-        // Direct removal is the cleanup path after a failed build.
-        grants(&mut spec, "b", "result-b", size, Action::Remove).unwrap();
+        deleted(&mut spec);
+        remove_result(&mut spec, "result-second").unwrap();
         assert_eq!(spec, original);
     }
 

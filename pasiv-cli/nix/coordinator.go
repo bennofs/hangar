@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/signal"
@@ -32,6 +33,10 @@ func (c Config) authorizedKeys() []string {
 }
 
 func (c Config) Coordinator(args []string) {
+	if len(args) == 2 && args[0] == "install-policy" {
+		c.installPolicy(args[1], must(io.ReadAll(io.LimitReader(os.Stdin, 65536))))
+		return
+	}
 	keys := c.authorizedKeys()
 	if c.managed() {
 		c.thresholds()

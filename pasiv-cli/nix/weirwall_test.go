@@ -51,6 +51,33 @@ func testWeir(t *testing.T, c *Config, run func(Job, *cbor.Encoder, *cbor.Decode
 	t.Cleanup(server.Close)
 }
 
+func TestInstallPolicy(t *testing.T) {
+	dir := t.TempDir()
+	path := dir + "/token"
+	writeFile(path, []byte("first"))
+	writeFile(dir+"/release", []byte("current\n"))
+	var revoked []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "DELETE" || r.URL.Path != "/weir" || string(must(os.ReadFile(path))) != "second" {
+			t.Error("revoked before replacement")
+		}
+		revoked = append(revoked, r.Header.Get("Authorization"))
+		if len(revoked) == 1 {
+			w.WriteHeader(503)
+			return
+		}
+		w.WriteHeader(204)
+	}))
+	defer server.Close()
+	c := Config{State: dir, WeirTokenFile: path, WeirwallURL: server.URL}
+	rejected(t, func() { c.installPolicy("stale", []byte("wrong")) })
+	rejected(t, func() { c.installPolicy("current", []byte("second")) })
+	c.installPolicy("current", []byte("second"))
+	if strings.Join(revoked, ",") != "Bearer first,Bearer first" || string(must(os.ReadFile(path))) != "second" {
+		t.Fatal("policy rotation did not retry safely")
+	}
+}
+
 func TestWeir(t *testing.T) {
 	for _, mode := range []string{"ok", "denied", "oversize", "no-ack", "early-ack"} {
 		t.Run(mode, func(t *testing.T) {

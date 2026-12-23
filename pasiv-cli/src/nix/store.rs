@@ -239,6 +239,34 @@ pub(super) fn ensure_running(
     let catalog = Catalog::load(api)?;
     let meta = global(api, "nix/release")?;
     let release = fingerprint(options)?;
+    // The delegated Wasm is installed separately from the guest release.
+    // Rebuilding the coordinator alone leaves the old policy in effect.
+    let wasm = options
+        .weir_wasm
+        .as_deref()
+        .or(option_env!("PASIV_NIX_WEIR_WASM").map(Path::new))
+        .map(fs::read)
+        .transpose()?;
+    let previous_policy = meta
+        .as_ref()
+        .and_then(|m| m["spec"]["data"]["policy"].as_str());
+    let policy = wasm.as_ref().map(|bytes| {
+        use sha2::{Digest, Sha256};
+        format!("{:x}", Sha256::digest(bytes))
+    });
+    let update_policy = policy.is_some() && policy.as_deref() != previous_policy;
+    let delegate = |vm: &Value| -> Result<String> {
+        let Transport::Weirwall(client) = api.transport.as_ref() else {
+            bail!("Installing the Nix builder policy requires authenticated Weirwall access")
+        };
+        client.delegate(
+            wasm.as_deref().context("Missing Nix Weirwall policy")?,
+            json!({
+                "namespace":api.namespace, "client_namespace":c.api.namespace,
+                "owner":vm["vm"], "result_bytes":16u64<<30, "initrd_builder":true
+            }),
+        )
+    };
     if let Some(m) = &meta {
         ensure!(
             m["spec"]["data"]["version"]
@@ -270,11 +298,19 @@ pub(super) fn ensure_running(
             Some("stopped") => api.start(vm, false, false)?,
             _ => bail!("Resume the Nix coordinator first"),
         };
-        if meta.as_ref().is_some_and(|m| {
-            m["spec"]["data"]["release"] == release && m["spec"]["data"]["version"] == VERSION
-        }) {
+        if !update_policy
+            && meta.as_ref().is_some_and(|m| {
+                m["spec"]["data"]["release"] == release && m["spec"]["data"]["version"] == VERSION
+            })
+        {
             ready(api, &vm)?;
             return Ok(Managed { vm, release });
+        }
+        if update_policy {
+            ensure!(
+                matches!(api.transport.as_ref(), Transport::Weirwall(_)),
+                "Updating the Nix builder policy requires authenticated Weirwall access"
+            );
         }
         progress.stage("Upgrading the Nix store in place");
         let previous = meta
@@ -294,6 +330,14 @@ pub(super) fn ensure_running(
             ],
             source(options)?,
         )?;
+        if update_policy {
+            progress.stage("Updating the Nix builder policy");
+            let grant = delegate(&vm)?;
+            Builder { api, vm: &vm }.exec(
+                &["/bin/pasiv-nix-coordinator", "install-policy", &release],
+                grant.as_bytes(),
+            )?;
+        }
         vm
     } else {
         ensure!(
@@ -305,12 +349,7 @@ pub(super) fn ensure_running(
                 "Creating {STORE} needs authenticated Weirwall access. Use --weirwall-url without PASIV_SOCKET or supply --coordinator"
             )
         };
-        let path = options
-            .weir_wasm
-            .as_deref()
-            .or(option_env!("PASIV_NIX_WEIR_WASM").map(Path::new))
-            .context("Missing Nix Weirwall policy")?;
-        let wasm = fs::read(path)?;
+        ensure!(wasm.is_some(), "Missing Nix Weirwall policy");
         progress.stage("Installing the shared Nix store in the tools initrd");
         let vm = api.create(&json!({
             "mode":"linux","init_args":["systemd"],"interfaces":2,
@@ -337,11 +376,7 @@ pub(super) fn ensure_running(
                 &["sh", "-ec", INSTALL, "install", "init", url, &release],
                 source(options)?,
             )?;
-            let config = json!({
-                "namespace":api.namespace, "client_namespace":c.api.namespace,
-                "owner":vm["vm"], "result_bytes":16u64<<30, "initrd_builder":true
-            });
-            let grant = token.insert(client.delegate(&wasm, config)?);
+            let grant = token.insert(delegate(&vm)?);
             guest.exec(
                 &[
                     "sh",
@@ -366,7 +401,7 @@ pub(super) fn ensure_running(
         })?
     };
     ready(api, &vm)?;
-    let data = json!({"version":VERSION,"release":release,"store":vm["vm"],"incarnation":vm["incarnation"]});
+    let data = json!({"version":VERSION,"release":release,"policy":policy.as_deref().or(previous_policy),"store":vm["vm"],"incarnation":vm["incarnation"]});
     if let Err(e) = save_global(api, "nix/release", meta.as_ref(), data.clone()) {
         ensure!(
             global(api, "nix/release")?.is_some_and(|m| m["spec"]["data"] == data),
