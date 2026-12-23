@@ -439,8 +439,8 @@ their build commands run independently.
   Failed imports leave unpublished reservations in the arena.
 * The build weir provisions a worker, grants read-only store access and exclusive
   write access to one coordinator-owned result volume, then boots the worker.
-  A dry run must select exactly the assigned derivation, even for
-  `preferLocalBuild`. The weir destroys the VM and revokes its grants
+  The worker builds locally with substitution disabled and checks the returned
+  paths against its assignment before packing them. The weir destroys the VM and revokes its grants
   before issuing one aligned Pasiv `clone_range` into reserved space.
 * The coordinator never mounts a returned filesystem. It decodes a bounded
   CBOR tree with implicit output names, validates names, extents and padding,

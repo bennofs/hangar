@@ -181,6 +181,22 @@ func TestNixGraph(t *testing.T) {
 				if !j.View.Reset || len(j.Outputs) != 1 {
 					panic("bad assignment")
 				}
+				// Check the scheduler's dependency registrations against Nix
+				// without starting a second Nix process in production workers.
+				worker := must(os.MkdirTemp(s.State, "plan-"))
+				check(os.MkdirAll(worker+prefix, 0755))
+				for _, path := range all {
+					check(os.Link(root+path, worker+path))
+				}
+				for _, layer := range j.View.Layers {
+					register(worker, readAt(other.f, layer.DB.Offset, layer.DB.Length))
+				}
+				var pending []struct{ DrvPath string }
+				check(json.Unmarshal([]byte(run(nil, "nix", "build", "--store", worker, "--dry-run", "--json",
+					"--quiet", "--no-link", "--option", "builders", "", "--option", "substitute", "false", j.Drv+"^*")), &pending))
+				if len(pending) != 1 || pending[0].DrvPath != j.Drv {
+					t.Errorf("assignment %s planned %v", j.Drv, pending)
+				}
 				return result(t, other, s.State+"/result")
 			})
 		}()
@@ -442,4 +458,34 @@ func TestMappedClone(t *testing.T) {
 	}
 	put(s.f, obj.Tree.Offset+obj.Tree.Size, []byte{1})
 	rejected(t, func() { reader, release := s.readClone(e); defer release(); unpack(reader, e.Offset, e.Length, 1) })
+}
+
+func TestBuilderOutputs(t *testing.T) {
+	dir := t.TempDir()
+	c := Config{State: dir, Result: dir + "/result"}
+	// Simulate an already installed view and count calls to the local Nix CLI.
+	save(dir+"/mounted", Mounted{Boot: bootID(), Generation: 1})
+	check(os.WriteFile(c.Result, nil, 0600))
+	output := dir + "/out"
+	check(os.WriteFile(output, []byte("value"), 0600))
+	sh := must(exec.LookPath("sh"))
+	check(os.WriteFile(dir+"/nix", []byte("#!"+sh+"\necho \"$@\" >> \"$CALLS\"\necho \"$OUTPUT\"\n"), 0700))
+	t.Setenv("CALLS", dir+"/calls")
+	t.Setenv("OUTPUT", output)
+	t.Setenv("PATH", dir)
+	job := Job{Drv: "/nix/store/test.drv", View: View{Generation: 1}}
+	build := func(outputs ...string) {
+		job.Outputs = outputs
+		c.Builder([]string{base64.RawStdEncoding.EncodeToString(jsonBytes(job))})
+	}
+	rejected(t, func() { build(dir + "/wrong") })
+	rejected(t, func() { build(output, dir+"/missing") })
+	if must(os.Stat(c.Result)).Size() != 0 {
+		t.Fatal("packed an unexpected result")
+	}
+	build(output)
+	calls := string(must(os.ReadFile(dir + "/calls")))
+	if strings.Count(calls, "\n") != 3 || strings.Contains(calls, "--dry-run") || must(os.Stat(c.Result)).Size() == 0 {
+		t.Fatalf("expected one build per assignment, got %q", calls)
+	}
 }

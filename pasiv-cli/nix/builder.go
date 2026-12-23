@@ -19,12 +19,10 @@ func (c Config) Builder(argv []string) {
 		return
 	}
 	c.install(job.View)
-	// All dependencies must already be registered. No substituters or other builders.
-	args := []string{"nix", "build", "--store", "local", "--option", "builders", "", "--option", "substitute", "false", "--option", "max-jobs", "1", "--no-link", job.Drv + "^*"}
-	var pending []struct{ DrvPath string }
-	check(json.Unmarshal([]byte(run(nil, append(args, "--dry-run", "--json", "--quiet")...)), &pending))
-	require(len(pending) == 1 && pending[0].DrvPath == job.Drv, "worker must realise exactly one derivation")
-	built := strings.Fields(run(nil, append(args, "--print-out-paths", "--print-build-logs")...))
+	// Only the assigned output paths may be packed for the coordinator.
+	built := strings.Fields(run(nil, "nix", "build", "--store", "local",
+		"--option", "builders", "", "--option", "substitute", "false", "--option", "max-jobs", "1",
+		"--no-link", "--print-out-paths", "--print-build-logs", job.Drv+"^*"))
 	require(len(built) == len(job.Outputs), "unexpected number of outputs")
 	for _, p := range job.Outputs {
 		require(slices.Contains(built, p), "unexpected output path")
