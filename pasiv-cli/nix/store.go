@@ -24,7 +24,8 @@ type Config struct {
 	hints                             chan fetchBatch
 	FetcherCache                      bool
 	Workers, GCHigh, GCLow            int
-	poolSlots                         workers
+	poolSlots                         *workers
+	configPath                        string
 	EnrollmentAddress, WeirTokenFile  string
 	ClientIP, Incarnation, VM         string
 	Role                              string
@@ -302,6 +303,7 @@ func config() Config {
 	}
 	var c Config
 	check(json.Unmarshal(must(os.ReadFile(path)), &c))
+	c.configPath = path
 	require(filepath.IsAbs(c.State) && !strings.HasPrefix(c.State, prefix), "invalid state directory")
 	check(os.MkdirAll(c.State, 0700))
 	if c.VolumeBytes != 0 {

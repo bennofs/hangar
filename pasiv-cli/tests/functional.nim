@@ -568,6 +568,19 @@ proc nixEnvironments() =
         ! /run/busybox mountpoint -q /run/preboot
       """)
 
+      # Each worker gets one reusable result volume. The private sparse
+      # source used to reset slots is never granted to a builder.
+      proc resultSlots(): JsonNode =
+        result = newJObject()
+        for name, volume in coordinator()["spec"]["volumes"]:
+          if name.startsWith("result-"):
+            if name.endsWith("-zero"):
+              doAssert not volume.hasKey("share") or volume["share"].len == 0
+            else:
+              result[name] = volume["id"]
+      let slots = resultSlots()
+      doAssert slots.len == 8
+
       # Queue more derivations than worker slots. A new builder can reuse
       # a VM ID while the previous result is still being published. Each
       # output must remain readable and contain the right job number.
@@ -592,6 +605,22 @@ EXPR
         cat "$result"
       """
       doAssert pasiv("exec", "--tty=false", vm, "/bin/bash", "-ec", build, "build", vm) == "built-on-pasiv"
+      doAssert resultSlots() == slots
+
+      # On this fresh store, set Workers to two and then restore the
+      # default. The coordinator drains workers and keeps surviving IDs.
+      proc resize(edit: string, count: int): JsonNode =
+        pasiv("--namespace", internal, "exec", "--tty=false", "_nix_store",
+          "/bin/sh", "-ec", """sed -i "$1" /var/lib/pasiv-nix/coordinator.json""", "edit", edit)
+        for i in 1..60:
+          result = resultSlots()
+          if result.len == count: return
+          sleep(250)
+        doAssert false, "timed out resizing result volumes"
+      let small = resize("""1s/^{/{"Workers":2,/""", 2)
+      let restored = resize("""1s/^{"Workers":2,/{/""", 8)
+      for name, id in small:
+        doAssert slots[name] == id and restored[name] == id
 
       # Change the capacity while the client runs. Both standalone commands
       # print the effective size in bytes.

@@ -38,6 +38,9 @@ func (c Config) clientVM(action, vm string) vmReply {
 }
 
 func (c Config) clientRequest(action, vm, incarnation string) vmReply {
+	if action == "grant" || action == "revoke" {
+		defer lock(c.State + "/builder-grants.lock")()
+	}
 	conn := c.weirStream()
 	defer conn.Close()
 	timer := time.AfterFunc(30*time.Second, func() { conn.Close() })

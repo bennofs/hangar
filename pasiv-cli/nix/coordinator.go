@@ -41,8 +41,8 @@ func (c Config) Coordinator(args []string) {
 	if c.managed() {
 		c.thresholds()
 		check(os.MkdirAll(c.State+"/reports", 0700))
-		check(os.MkdirAll(c.State+"/builders", 0700))
 	}
+	check(os.MkdirAll(c.State+"/builders", 0700))
 	c.catalog = openCatalog(c.State)
 	defer c.catalog.db.Close()
 	s := openStore(c)
@@ -121,6 +121,9 @@ func (c Config) Coordinator(args []string) {
 		go c.enrollments(l)
 	}
 	c.poolSlots = c.workerPool()
+	if c.WeirwallURL != "" {
+		go c.watchWorkers()
+	}
 	if c.managed() {
 		go c.maintenance()
 		if c.FetcherCache {

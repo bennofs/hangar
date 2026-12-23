@@ -58,7 +58,7 @@ func (s *Store) streamCache(adapter, cache string, paths []string) map[string]*O
 	// One full-duplex socket per independent NAR stream. The control
 	// pipes carry only metadata, selection and live Nix activity events.
 	var sockets []*os.File
-	for range min(16, cap(s.poolSlots)) {
+	for range min(16, cap(s.poolSlots.slots)) {
 		pair := must(unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0))
 		local, peer := os.NewFile(uintptr(pair[0]), "parser"), os.NewFile(uintptr(pair[1]), "cache")
 		defer local.Close()

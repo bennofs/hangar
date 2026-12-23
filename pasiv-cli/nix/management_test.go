@@ -22,7 +22,7 @@ func testPath(letter, name string) string { return prefix + strings.Repeat(lette
 
 func TestWorkerGraph(t *testing.T) {
 	s := fixture(t)
-	if cap(s.poolSlots) != 8 {
+	if cap(s.poolSlots.slots) != 8 {
 		t.Fatal("wrong default")
 	}
 	s.poolSlots = Config{Workers: 2}.workerPool()

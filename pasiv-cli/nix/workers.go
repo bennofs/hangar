@@ -10,30 +10,42 @@ import (
 
 // All sessions share slots. Never hold one across dependency waits.
 // A cache batch may borrow idle slots without blocking.
-type workers chan struct{}
+type workers struct {
+	gate   sync.RWMutex
+	slots  chan struct{}
+	poolMu sync.Mutex
+	pool   string
+}
 
-func (c Config) workerPool() workers {
+func (c Config) parallelism() int {
 	n := c.Workers
 	if n == 0 {
 		n = 8
 	}
 	require(n > 0 && n <= 1024, "invalid worker count")
-	return make(workers, n)
+	return n
 }
-func (w workers) acquire() func() {
-	w <- struct{}{}
-	return func() { <-w }
+
+func (c Config) workerPool() *workers {
+	return &workers{slots: make(chan struct{}, c.parallelism())}
 }
-func (w workers) borrow(limit int) (int, func()) {
+
+func (w *workers) acquire() func() {
+	w.gate.RLock()
+	w.slots <- struct{}{}
+	return func() { <-w.slots; w.gate.RUnlock() }
+}
+
+func (w *workers) borrow(limit int) (int, func()) {
 	n := min(1, limit)
 	release := func() {
 		for range n - 1 {
-			<-w
+			<-w.slots
 		}
 	}
 	for n < limit {
 		select {
-		case w <- struct{}{}:
+		case w.slots <- struct{}{}:
 			n++
 		default:
 			return n, release
@@ -247,7 +259,7 @@ func (c *cacheClaims) claim(paths []string) func() {
 	}
 }
 
-func (w workers) verify(count int, task func(int)) {
+func (w *workers) verify(count int, task func(int)) {
 	lanes, release := w.borrow(count)
 	defer release()
 	failures := make(chan any, lanes)

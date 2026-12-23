@@ -411,6 +411,15 @@ graph, and output locks coalesce work across requests. Dependency waits
 do not hold worker slots. Cache transfers and verification share the same
 limit. Publication remains serialized.
 
+The store VM keeps one sparse result volume per worker and one private
+sparse zero source. The coordinator checks its JSON configuration every
+two seconds for changes to `Workers` (1–1024, zero or omitted selects
+eight). On a managed store edit `/var/lib/pasiv-nix/coordinator.json`
+atomically. Active workers finish before the coordinator adds or removes
+volumes and updates the shared concurrency limit. Retained slots keep
+their volume IDs across resizing and restarts. Other settings still need
+a restart.
+
 Each verified derivation publishes its outputs together before releasing
 the output locks. Other requests can reuse them while the original graph
 continues. Successful dependencies remain available if a parent fails.
@@ -438,8 +447,11 @@ their build commands run independently.
   The client receives download, import and verification progress. The
   coordinator publishes the closure together only after all checks pass.
   Failed imports leave unpublished reservations in the arena.
-* The build weir provisions a worker, grants read-only store access and exclusive
-  write access to one coordinator-owned result volume, then boots the worker.
+* The coordinator leases a result slot through the end of the output clone.
+  The build weir replaces the entire slot with a clone of the private zero
+  source before granting access, including bytes beyond any prior output.
+  It provisions a fresh worker, grants read-only store access and exclusive
+  write access to the slot, then boots the worker.
   The worker builds locally with substitution disabled and checks the returned
   paths against its assignment before packing them. The weir destroys the VM and revokes its grants
   before issuing one aligned Pasiv `clone_range` into reserved space.
@@ -533,6 +545,9 @@ GC takes the exclusive coordinator lease. It waits for active requests and
 blocks new ones during publication. A disconnected weir leaves a durable
 lease in `State/builders` that blocks GC until the operator verifies that the
 worker is destroyed and no clone remains in flight before clearing the lease.
+An unresolved `slot-*` lease also prevents reuse of that slot and blocks
+pool resizing and startup reconciliation. The coordinator retries automatically
+once the lease is cleared.
 
 Each client independently runs Nix's collector over the disappeared paths.
 The adapter invalidates dead database entries while retaining runtime,

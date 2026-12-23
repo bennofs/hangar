@@ -97,16 +97,18 @@ func (c Config) weirStream() io.ReadWriteCloser {
 }
 
 type buildEvent struct {
-	Lock   bool   `cbor:"lock,omitempty"`
-	Unlock bool   `cbor:"unlock,omitempty"`
-	Log    []byte `cbor:"log,omitempty"`
-	Length int64  `cbor:"length,omitempty"`
-	Done   bool   `cbor:"done,omitempty"`
-	Error  string `cbor:"error,omitempty"`
+	Released bool   `cbor:"released,omitempty"`
+	Lock     bool   `cbor:"lock,omitempty"`
+	Unlock   bool   `cbor:"unlock,omitempty"`
+	Log      []byte `cbor:"log,omitempty"`
+	Length   int64  `cbor:"length,omitempty"`
+	Done     bool   `cbor:"done,omitempty"`
+	Error    string `cbor:"error,omitempty"`
 }
 
 func (s *Store) launch(job Job) Extent {
 	status(s.events, "Pasiv: starting a disposable builder for "+job.Drv)
+	pool := s.ensureResults()
 	conn := s.weirStream()
 	defer conn.Close()
 	if job.Fetch != nil {
@@ -114,14 +116,8 @@ func (s *Store) launch(job Job) Extent {
 		defer timer.Stop()
 	}
 	dec, enc := cbor.NewDecoder(conn), cbor.NewEncoder(conn)
-	var lease string
-	if s.managed() {
-		f := must(os.CreateTemp(s.State+"/builders", "job-"))
-		lease = f.Name()
-		check(f.Close())
-		save(lease, job.View)
-	}
-	request := map[string]string{"job": base64.RawStdEncoding.EncodeToString(jsonBytes(job))}
+	slot, lease := s.leaseResult(job.View)
+	request := map[string]any{"job": base64.RawStdEncoding.EncodeToString(jsonBytes(job)), "pool": pool, "slot": slot}
 	if s.Current.ID != "" {
 		request["preboot"] = s.Current.descriptor()
 	}
@@ -141,9 +137,7 @@ func (s *Store) launch(job Job) Extent {
 			panic(fmt.Errorf("build weir disconnected for %s: %w", job.Drv, err))
 		}
 		if event.Error != "" {
-			// A rejected fetch (e.g. a nonexistent revision) has no input view
-			// and no possible clone before we issue a destination offset.
-			if job.Fetch != nil && lease != "" && result.Length == 0 {
+			if event.Released && result.Length == 0 {
 				check(os.Remove(lease))
 			}
 			panic(fmt.Errorf("build weir failed for %s: %s", job.Drv, cleanLog([]byte(event.Error))))
@@ -162,9 +156,7 @@ func (s *Store) launch(job Job) Extent {
 		case event.Done:
 			require(result.Length != 0, "unexpected clone acknowledgement")
 			check(unix.Fadvise(int(s.f.Fd()), result.Offset, result.Length, unix.FADV_DONTNEED))
-			if lease != "" {
-				check(os.Remove(lease))
-			}
+			check(os.Remove(lease))
 			return result
 		default:
 			n := event.Length

@@ -22,7 +22,16 @@ struct Config {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct Pool {
+    pool: String,
+    workers: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Start {
+    pool: String,
+    slot: u32,
     preboot: Option<String>,
     job: String,
 }
@@ -282,6 +291,11 @@ impl Pasiv<'_> {
         Ok(())
     }
 
+    fn unlock_owner(&self) {
+        self.ctx
+            .respond(to_vec(&fields([("unlock", Value::Bool(true))])).unwrap());
+    }
+
     async fn destroy(&self, vm: &str, lock_owner: bool) -> Result<()> {
         let args = fields([("kind", text("vm")), ("id", text(vm))]);
         let mut info = self.call("get", args.clone()).await?;
@@ -294,7 +308,7 @@ impl Pasiv<'_> {
             loop {
                 let mut event = reply(&conn).await?;
                 if event.get(&text("deleted")) == Some(&Value::Bool(true)) {
-                    return Ok(());
+                    return Err(Denial::new(409, "builder disappeared before cleanup"));
                 }
                 if child(&mut event, "status")?.get(&text("state")) == Some(&text("stopped")) {
                     break;
@@ -401,13 +415,17 @@ impl Pasiv<'_> {
         self.ctx
             .respond(to_vec(&fields([("length", Value::Integer(length.into()))])).unwrap());
         let offset = destination(&self.ctx.recv().await, length)?;
+        self.clone_range(volume, "store", offset, length).await
+    }
+
+    async fn clone_range(&self, source: &str, dest: &str, offset: u64, length: u64) -> Result<()> {
         let local = |name| Value::Map(fields([("volume", text(name))]));
         self.call(
             "clone_range",
             fields([
                 ("vm", text(&self.cfg.owner)),
-                ("source", local(volume)),
-                ("destination", local("store")),
+                ("source", local(source)),
+                ("destination", local(dest)),
                 ("source_offset", Value::Integer(0)),
                 ("destination_offset", Value::Integer(offset.into())),
                 ("length", Value::Integer(length.into())),
@@ -417,7 +435,21 @@ impl Pasiv<'_> {
         Ok(())
     }
 
-    async fn build(&self, job: String, preboot: Option<String>) -> Result<()> {
+    async fn build(
+        &self,
+        Start {
+            job,
+            preboot,
+            pool,
+            slot,
+        }: Start,
+    ) -> Result<()> {
+        let prefix = pool_prefix(&pool, slot.checked_add(1).ok_or_else(malformed)?)?;
+        let volume = format!("{prefix}{slot}");
+        // A worker can dirty arbitrary offsets, even on failure. Replace the
+        // entire slot with holes from a private sparse volume before granting it.
+        self.clone_range(&format!("{prefix}zero"), &volume, 0, self.cfg.result_bytes)
+            .await?;
         let mut copy = if let Some(template) = &self.cfg.template {
             self.call("copy", fields([("vm", text(template))])).await?
         } else {
@@ -443,18 +475,8 @@ impl Pasiv<'_> {
         let Some(Value::Text(vm)) = copy.remove(&text("vm")) else {
             return Err(malformed());
         };
-        // Deleting a VM frees its short ID before publication finishes.
-        // Its incarnation, unlike that ID, belongs only to this job.
-        let Some(Value::Text(incarnation)) = copy.remove(&text("incarnation")) else {
-            self.destroy(&vm, false).await?;
-            return Err(malformed());
-        };
-        let volume = format!("result-{incarnation}");
         let owner = &self.cfg.owner;
-        let managed = preboot.is_some();
-        if managed {
-            self.lock_owner().await?;
-        }
+        self.lock_owner().await?;
         let grant = match self
             .submit_edit(owner, |spec| {
                 grant_builder(spec, &vm, &volume, self.cfg.result_bytes)
@@ -470,35 +492,89 @@ impl Pasiv<'_> {
         // Once accepted, even a failed reconciliation needs grant cleanup.
         let result = async {
             let applied = self.wait_applied(owner, grant).await;
-            if managed {
-                self.ctx
-                    .respond(to_vec(&fields([("unlock", Value::Bool(true))])).unwrap());
-            }
+            self.unlock_owner();
             applied?;
             self.execute(&vm, &volume, job, preboot).await
         }
         .await;
         // Pasiv deletes the stopped VM and revokes all its shares in
         // one transaction. Never edit a share by that reusable ID again.
-        self.destroy(&vm, managed).await?;
-        let published = match result {
-            Ok(n) => self.publish(&volume, n).await,
-            Err(e) => Err(e),
-        };
-        self.edit(owner, |spec| remove_result(spec, &volume))
-            .await?;
-        published?;
+        self.destroy(&vm, true).await?;
+        self.unlock_owner();
+        match result {
+            Ok(n) => self.publish(&volume, n).await?,
+            Err(e) => {
+                // Execution failed, but deletion is confirmed and no clone
+                // started. A transport or publication error stays quarantined.
+                self.ctx.respond(
+                    to_vec(&fields([
+                        ("released", Value::Bool(true)),
+                        ("error", text(&e.message)),
+                    ]))
+                    .unwrap(),
+                );
+                return Ok(());
+            }
+        }
         self.ctx
             .respond(to_vec(&fields([("done", Value::Bool(true))])).unwrap());
         Ok(())
     }
 }
 
+fn pool_prefix(pool: &str, workers: u32) -> Result<String> {
+    if pool.len() != 26
+        || !pool.bytes().all(|b| b.is_ascii_alphanumeric())
+        || !(1..=1024).contains(&workers)
+    {
+        return Err(Denial::new(400, "invalid result pool"));
+    }
+    Ok(format!("result-{pool}-"))
+}
+
+fn idle_volume(volume: &mut Fields, size: u64) -> Result<()> {
+    if volume.get(&text("size_bytes")) != Some(&Value::Integer(size.into()))
+        || (volume.contains_key(&text("share")) && !child(volume, "share")?.is_empty())
+    {
+        return Err(Denial::new(409, "builder result volume busy or wrong size"));
+    }
+    Ok(())
+}
+
+fn resize_pool(spec: &mut Fields, prefix: &str, workers: u32, size: u64) -> Result<()> {
+    let volumes = child(spec, "volumes")?;
+    let mut retire = Vec::new();
+    for (name, volume) in volumes.iter_mut() {
+        let Value::Text(key) = name else {
+            return Err(malformed());
+        };
+        let Some(suffix) = key.strip_prefix(prefix) else {
+            continue;
+        };
+        idle_volume(map(volume)?, size)?;
+        if suffix != "zero" && suffix.parse::<u32>().map_err(|_| malformed())? >= workers {
+            retire.push(name.clone());
+        }
+    }
+    for key in retire {
+        volumes.remove(&key);
+    }
+    for suffix in (0..workers)
+        .map(|i| i.to_string())
+        .chain(["zero".to_owned()])
+    {
+        volumes
+            .entry(text(&format!("{prefix}{suffix}")))
+            .or_insert_with(|| Value::Map(fields([("size_bytes", Value::Integer(size.into()))])));
+    }
+    Ok(())
+}
+
 fn grant_builder(spec: &mut Fields, vm: &str, volume: &str, size: u64) -> Result<()> {
     let volumes = child(spec, "volumes")?;
-    if volumes.contains_key(&text(volume)) {
-        return Err(Denial::new(409, "duplicate builder result volume"));
-    }
+    let result = child(volumes, volume)?;
+    idle_volume(result, size)?;
+    result.insert(text("share"), Value::Map(fields([(vm, text("rw"))])));
     let store = child(volumes, "store")?;
     let share = map(store
         .entry(text("share"))
@@ -507,24 +583,6 @@ fn grant_builder(spec: &mut Fields, vm: &str, volume: &str, size: u64) -> Result
         return Err(Denial::new(409, "duplicate builder grant"));
     }
     share.insert(text(vm), text("ro"));
-    volumes.insert(
-        text(volume),
-        Value::Map(fields([
-            ("size_bytes", Value::Integer(size.into())),
-            ("share", Value::Map(fields([(vm, text("rw"))]))),
-        ])),
-    );
-    Ok(())
-}
-
-fn remove_result(spec: &mut Fields, volume: &str) -> Result<()> {
-    let volumes = child(spec, "volumes")?;
-    if let Some(share) = child(volumes, volume)?.get_mut(&text("share"))
-        && !map(share)?.is_empty()
-    {
-        return Err(Denial::new(409, "builder result still shared"));
-    }
-    volumes.remove(&text(volume));
     Ok(())
 }
 
@@ -576,8 +634,20 @@ pub async fn handle(ctx: &Context, input: Bytes) -> Result<()> {
     if let Ok(client) = from_slice::<Client>(&input) {
         return Pasiv { ctx, cfg }.client(client).await;
     }
+    if let Ok(Pool { pool, workers }) = from_slice::<Pool>(&input) {
+        let prefix = pool_prefix(&pool, workers)?;
+        let pasiv = Pasiv { ctx, cfg };
+        pasiv
+            .edit(&pasiv.cfg.owner, |spec| {
+                resize_pool(spec, &prefix, workers, pasiv.cfg.result_bytes)
+            })
+            .await?;
+        ctx.respond(to_vec(&fields([("done", Value::Bool(true))])).unwrap());
+        return Ok(());
+    }
     let err = || Denial::new(400, "expected a base64 job");
-    let Start { job, preboot } = from_slice(&input).map_err(|_| err())?;
+    let start: Start = from_slice(&input).map_err(|_| err())?;
+    let job = &start.job;
     if job.is_empty()
         || job.len() > 128 * 1024
         || !job
@@ -586,7 +656,7 @@ pub async fn handle(ctx: &Context, input: Bytes) -> Result<()> {
     {
         return Err(err());
     }
-    Pasiv { ctx, cfg }.build(job, preboot).await
+    Pasiv { ctx, cfg }.build(start).await
 }
 
 weirwall_weir::export!(handle);
@@ -644,39 +714,43 @@ mod tests {
     fn only_release_the_current_builders_grants() {
         let clients = fields([("client", text("ro"))]);
         let store = fields([("id", text("store-id")), ("share", Value::Map(clients))]);
-        let volumes = fields([("store", Value::Map(store))]);
+        let volumes = fields([("store", Value::Map(store.clone()))]);
         let mut spec = fields([("volumes", Value::Map(volumes))]);
-        let original = spec.clone();
         let size = 1 << 30;
 
-        grant_builder(&mut spec, "a", "result-first", size).unwrap();
-        assert!(grant_builder(&mut spec, "a", "result-other", size).is_err());
-        assert!(remove_result(&mut spec, "result-first").is_err());
+        resize_pool(&mut spec, "result-", 2, size).unwrap();
+        grant_builder(&mut spec, "a", "result-1", size).unwrap();
+        assert!(grant_builder(&mut spec, "b", "result-1", size).is_err());
+        assert!(resize_pool(&mut spec, "result-", 1, size).is_err());
 
         // Model the catalog's atomic share removal on VM deletion. The
         // allocator can reuse "a" while the first result is being cloned.
         let deleted = |spec: &mut Fields| {
             for volume in child(spec, "volumes").unwrap().values_mut() {
-                child(map(volume).unwrap(), "share")
-                    .unwrap()
-                    .remove(&text("a"));
+                if let Ok(share) = child(map(volume).unwrap(), "share") {
+                    share.remove(&text("a"));
+                }
             }
         };
         deleted(&mut spec);
-        grant_builder(&mut spec, "a", "result-second", size).unwrap();
-        remove_result(&mut spec, "result-first").unwrap();
+        grant_builder(&mut spec, "a", "result-0", size).unwrap();
+
         let vols = child(&mut spec, "volumes").unwrap();
         assert_eq!(
             child(child(vols, "store").unwrap(), "share").unwrap(),
             &fields([("client", text("ro")), ("a", text("ro"))])
         );
         assert_eq!(
-            child(child(vols, "result-second").unwrap(), "share").unwrap(),
+            child(child(vols, "result-0").unwrap(), "share").unwrap(),
             &fields([("a", text("rw"))])
         );
         deleted(&mut spec);
-        remove_result(&mut spec, "result-second").unwrap();
-        assert_eq!(spec, original);
+        resize_pool(&mut spec, "result-", 1, size).unwrap();
+        let vols = child(&mut spec, "volumes").unwrap();
+        assert_eq!(vols.len(), 3);
+        assert!(vols.contains_key(&text("result-zero")));
+        assert!(!vols.contains_key(&text("result-1")));
+        assert_eq!(vols[&text("store")], Value::Map(store));
     }
 
     #[test]
