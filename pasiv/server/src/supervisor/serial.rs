@@ -23,11 +23,11 @@ pub(super) fn start(v: &mut Vm) -> Result<()> {
         )?;
     }
     // Closing the last writer releases the reader after a failed boot.
-    v.live.serial_writer = Some(Arc::new(
+    v.runtime.serial_writer = Some(Arc::new(
         File::options().read(true).write(true).open(&path)?,
     ));
     let mut pipe = File::open(path)?;
-    let ring = v.live.log.clone();
+    let ring = v.runtime.log.clone();
     thread::Builder::new().spawn(move || {
         let mut buf = [0; 8192];
         while let Ok(n) = pipe.read(&mut buf) {
@@ -46,7 +46,7 @@ pub(super) fn start(v: &mut Vm) -> Result<()> {
 
 pub(super) fn flush(v: &mut Vm) {
     let path = v.dir().join("serial.log");
-    if let Ok(log) = v.live.log.lock()
+    if let Ok(log) = v.runtime.log.lock()
         && !log.is_empty()
     {
         let tmp = v.dir().join("serial.log.tmp");
@@ -65,11 +65,11 @@ pub(super) fn flush(v: &mut Vm) {
             let _ = fs::remove_file(&tmp);
         }
     }
-    v.live.serial_writer = None;
+    v.runtime.serial_writer = None;
 }
 
 pub(super) fn read(v: &Vm) -> Result<Vec<u8>> {
-    let log = v.live.log.lock().unwrap();
+    let log = v.runtime.log.lock().unwrap();
     fault_point!("lock.serial.read");
     if log.is_empty() && !v.live.observed.running {
         drop(log);

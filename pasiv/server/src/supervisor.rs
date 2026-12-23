@@ -24,11 +24,7 @@ pub fn serve(id: &str) -> Result<()> {
     } else {
         None
     };
-    if vm.dir().join("changes").try_exists()? && vm.state != "restoring" {
-        let _guard = volumes::lock()?;
-        let mut current = load(&db()?, &vm.namespace, id)?;
-        volumes::recover(&mut current)?;
-    }
+    storage::recover_pending(&db()?, &vm)?;
     capacity(&mut vm)?;
     vm.prune_checkpoints();
     if let Err(e) = vm.recover() {
@@ -102,10 +98,10 @@ pub fn serve(id: &str) -> Result<()> {
         if retry
             || (active
                 && !vm.graceful
-                && (vm.live.report.is_some()
+                && (vm.runtime.report.is_some()
                     || vm.live.observed.plugged_mib != Some(runtime::memory::target_mib(&vm))
-                    || vm.live.balloon_pending
-                    || vm.live.observed.balloon_mib != Some(vm.machine.balloon_mib)))
+                    || vm.runtime.balloon_pending
+                    || vm.live.observed.balloon_mib != Some(vm.machine.targets.balloon_mib)))
         {
             timeout = Some(Duration::from_secs(1));
         }
@@ -117,7 +113,7 @@ pub fn serve(id: &str) -> Result<()> {
         let mut exit = None;
         let mut gate = None;
         if pending.is_none()
-            && let Some(w) = &vm.live.watch
+            && let Some(w) = &vm.runtime.watch
         {
             fds.push(poll::readable(&w.pidfd));
             if active {
@@ -131,17 +127,17 @@ pub fn serve(id: &str) -> Result<()> {
                     && let Some(s) = &w.exit
                 {
                     exit = Some(fds.len());
-                    fds.push(if let Some(report) = &vm.live.report {
+                    fds.push(if let Some(report) = &vm.runtime.report {
                         poll::readable(&report.peer)
                     } else {
                         poll::readable(s)
                     });
                 }
-                if vm.live.gate.is_none() {
-                    vm.live.gate = Some(pmem::watch(&vm)?);
+                if vm.runtime.gate.is_none() {
+                    vm.runtime.gate = Some(pmem::watch(&vm)?);
                 }
                 gate = Some(fds.len());
-                fds.push(poll::readable(vm.live.gate.as_ref().unwrap()));
+                fds.push(poll::readable(vm.runtime.gate.as_ref().unwrap()));
             }
         }
         let snapshot = pending.as_ref().map(|p| {
@@ -182,17 +178,17 @@ pub fn serve(id: &str) -> Result<()> {
             config = None;
         }
         if requested {
-            vm.live.gate = None;
+            vm.runtime.gate = None;
         }
         if reported {
             vm.receive_exit()?;
         } else if vm
-            .live
+            .runtime
             .report
             .as_ref()
             .is_some_and(runtime::ExitReport::expired)
         {
-            vm.live.report = None;
+            vm.runtime.report = None;
         }
         let incoming = if command {
             let (s, _) = listener.accept()?;
@@ -401,12 +397,12 @@ pub fn host_capacity() -> Result<(u16, u64)> {
     Ok((cpus, memory))
 }
 pub(super) fn capacity(v: &mut Vm) -> Result<()> {
-    (v.live.cpus, v.live.memory) = host_capacity()?;
+    (v.runtime.cpus, v.runtime.memory) = host_capacity()?;
     if v.mode() != BootMode::Initrd
         && v.machine.boot.backend == Backend::CloudHypervisor
-        && v.machine.memory_mib != 0
+        && v.machine.targets.memory_mib != 0
     {
-        v.live.memory = v.machine.memory_mib;
+        v.runtime.memory = v.machine.targets.memory_mib;
     }
     Ok(())
 }
@@ -421,7 +417,7 @@ fn boot(v: &mut Vm, mode: BootMode, restore: Option<Saved>) -> Result<()> {
     };
     v.live.observed.exit = None;
     let _ = fs::remove_file(v.dir().join("serial.log"));
-    v.live.log.lock().unwrap().clear();
+    v.runtime.log.lock().unwrap().clear();
     serial::start(v)?;
     runtime::boot(v, &start)?;
 
@@ -432,7 +428,7 @@ fn guest_link(v: &Vm, links: &BTreeMap<String, Link>) -> Result<()> {
     if v.machine.boot.interfaces == 0 || v.mode().firmware() {
         return Ok(());
     }
-    let link = if v.machine.uplink != Access::None {
+    let link = if v.machine.targets.uplink != Access::None {
         Uplink::Host
     } else if links.contains_key("0") {
         Uplink::Peer
@@ -496,14 +492,14 @@ impl Vm {
     fn request_poweroff(&mut self) -> Result<()> {
         if self.live.observed.running {
             if self
-                .live
+                .runtime
                 .watch
                 .as_ref()
                 .is_some_and(|w| matches!(w.wait_exit(Duration::ZERO), Ok(true)))
             {
                 self.live.observed.running = false;
             } else {
-                self.live.poweroff = runtime::request_poweroff(self)?.map(Arc::new);
+                self.runtime.poweroff = runtime::request_poweroff(self)?.map(Arc::new);
             }
         }
         Ok(())
@@ -518,10 +514,10 @@ impl Vm {
         runtime::stop(self)?;
         runtime::devices::clear(self)?;
         self.live.devices.clear();
-        self.live.gate = None;
-        self.live.settings = None;
-        self.live.network = None;
-        self.live.deferred_recovery = false;
+        self.runtime.gate = None;
+        self.runtime.settings = None;
+        self.runtime.network = None;
+        self.runtime.deferred_recovery = false;
         if self.live.transition.is_none() {
             self.live.errors.clear();
         } else {
@@ -534,16 +530,15 @@ impl Vm {
         serial::flush(self);
         self.live.observed.running = false;
         self.live.observed.active = None;
-        self.live.watch = None;
-        self.live.report = None;
-        self.live.poweroff = None;
+        self.runtime.watch = None;
+        self.runtime.report = None;
+        self.runtime.poweroff = None;
         Ok(())
     }
     fn rollback_start(&mut self) -> Result<()> {
         self.cleanup()?;
         if self.state == "restoring" {
-            let _guard = volumes::lock()?;
-            volumes::recover(self)?;
+            storage::rollback_restore(self)?;
         }
         self.state("stopped")
     }
@@ -556,7 +551,7 @@ impl Vm {
         let mut next = self.clone();
         if let Some(c) = &saved {
             let src = c.dir(&next);
-            volumes::restore(&mut next, &src)?;
+            storage::restore(&mut next, &src)?;
         }
         let mode = saved
             .as_ref()
@@ -577,7 +572,7 @@ impl Vm {
         coordination::report(&mut next, Report::BootComplete(status, pci))?;
         *self = next;
         if restore {
-            volumes::finish(self)?;
+            storage::finish(self)?;
         }
         Ok(())
     }
@@ -846,7 +841,7 @@ impl Vm {
                             return Err(e);
                         }
                         self.live.observed.running = false;
-                        self.live.watch = None;
+                        self.runtime.watch = None;
                     } else {
                         serial::start(self)?;
                     }
@@ -860,8 +855,8 @@ impl Vm {
         Ok(())
     }
     fn receive_exit(&mut self) -> Result<()> {
-        let w = self.live.watch.as_ref().context("missing VMM watch")?;
-        if let Some((code, peer)) = w.exit_report(&mut self.live.report) {
+        let w = self.runtime.watch.as_ref().context("missing VMM watch")?;
+        if let Some((code, peer)) = w.exit_report(&mut self.runtime.report) {
             fault_point!("exit.received", return Ok(()));
             self.live.observed.exit = Some((
                 code,
@@ -879,7 +874,7 @@ impl Vm {
         if self.graceful {
             if !self.live.observed.running
                 || self
-                    .live
+                    .runtime
                     .watch
                     .as_ref()
                     .context("missing pidfd")?
@@ -897,7 +892,7 @@ impl Vm {
         if !self.live.observed.running {
             return Ok(());
         }
-        let w = self.live.watch.as_ref().context("missing pidfd")?;
+        let w = self.runtime.watch.as_ref().context("missing pidfd")?;
         if w.wait_exit(Duration::ZERO)? {
             if w.reboot_requested() {
                 return self.restart();
@@ -907,7 +902,7 @@ impl Vm {
         if control::frozen(self)? {
             return Ok(());
         }
-        if self.live.deferred_recovery {
+        if self.runtime.deferred_recovery {
             return runtime::recover_settings(self);
         }
         if self.state == "paused" {
@@ -918,7 +913,7 @@ impl Vm {
         }
         let reported = w.oom_reported();
         if reported {
-            self.live.balloon_poll = None;
+            self.runtime.balloon_poll = None;
         }
         let oom = reported && !self.live.observed.oom;
         self.live.observed.oom |= oom;
@@ -961,7 +956,8 @@ mod tests {
             cpu_weight: 100,
             generation: 1,
             machine: Machine::default(),
-            live: Runtime::default(),
+            live: VmStatus::default(),
+            runtime: Runtime::default(),
             lease: None,
             checkpoints: vec![],
         };
@@ -993,7 +989,7 @@ mod tests {
             drop(UnixStream::connect_addr(&address)?);
             let busy: Value = recv(&mut request(SupervisorOp::Hash {})?)?;
             assert_eq!(busy["error"], "VM is busy");
-            vm.live.log.lock().unwrap().extend(b"ready");
+            vm.runtime.log.lock().unwrap().extend(b"ready");
             let serial: BTreeMap<String, serde_bytes::ByteBuf> =
                 recv(&mut request(SupervisorOp::Serial {})?)?;
             assert_eq!(&serial["data"][..], b"ready");

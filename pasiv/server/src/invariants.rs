@@ -41,7 +41,7 @@ pub fn check() -> Result<()> {
             );
         }
         ensure!(
-            (v.machine.uplink != Access::None) == v.lease.is_some(),
+            (v.machine.targets.uplink != Access::None) == v.lease.is_some(),
             "invalid uplink {}",
             v.id
         );

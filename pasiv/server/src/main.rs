@@ -64,7 +64,7 @@ mod supervisor;
 mod volumes;
 use api::*;
 use catalog::*;
-use volumes::{Attachment, Volume, VolumeRef};
+use volumes::{Attachment, Volume, VolumeRef, storage};
 
 static POOL: std::sync::OnceLock<network::Pool> = std::sync::OnceLock::new();
 
@@ -207,17 +207,25 @@ impl Default for BootConfig {
 struct Machine {
     #[serde(flatten)]
     boot: BootConfig,
+    #[serde(flatten)]
+    targets: LiveConfig,
     extensions: BTreeMap<String, Value>,
-    memory_mib: u64,
-    balloon_mib: u32,
     guest_checkpoint: bool,
     exportable: bool,
-    uplink: Access,
     frozen: bool,
-    links: BTreeMap<String, Link>,
     volumes: BTreeMap<String, Volume>,
-    disk: VolumeRef,
     pmems: u8,
+}
+
+// Only these fields require supervisor reconciliation.
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+struct LiveConfig {
+    memory_mib: u64,
+    balloon_mib: u32,
+    uplink: Access,
+    links: BTreeMap<String, Link>,
+    disk: VolumeRef,
     pmem_links: BTreeMap<String, VolumeRef>,
 }
 
@@ -246,10 +254,11 @@ fn internal_id(id: &str) -> String {
 
 impl Machine {
     fn map_ids(&mut self, map: impl Fn(&str) -> String) {
-        for link in self.links.values_mut() {
+        for link in self.targets.links.values_mut() {
             link.vm = map(&link.vm);
         }
-        for r in std::iter::once(&mut self.disk).chain(self.pmem_links.values_mut()) {
+        for r in std::iter::once(&mut self.targets.disk).chain(self.targets.pmem_links.values_mut())
+        {
             if let Some(vm) = &mut r.vm {
                 *vm = map(vm);
             }
@@ -287,20 +296,28 @@ impl Default for Machine {
         Self {
             boot: BootConfig::default(),
             extensions: BTreeMap::new(),
-            memory_mib: 0,
-            balloon_mib: 0,
+            targets: LiveConfig::default(),
             guest_checkpoint: false,
             exportable: true,
-            uplink: Access::None,
             frozen: false,
-            links: Default::default(),
             volumes: BTreeMap::from([("root".into(), Volume::default())]),
+            pmems: 0,
+        }
+    }
+}
+
+impl Default for LiveConfig {
+    fn default() -> Self {
+        Self {
+            memory_mib: 0,
+            balloon_mib: 0,
+            uplink: Access::None,
+            links: Default::default(),
             disk: VolumeRef {
                 size_bytes: None,
                 volume: "root".into(),
                 vm: None,
             },
-            pmems: 0,
             pmem_links: BTreeMap::new(),
         }
     }
@@ -319,50 +336,37 @@ struct Observed {
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
-struct Runtime {
+struct VmStatus {
     #[serde(flatten)]
     observed: Observed,
     boot_id: String,
     applied_generation: u64,
     errors: BTreeMap<String, String>,
-    owned: BTreeMap<String, Volume>,
+    // A restore publishes the checkpoint volume set only after boot succeeds.
+    restored_volumes: Option<BTreeMap<String, Volume>>,
     storage_revision: u64,
     transition: Option<volumes::Transition>,
-    #[serde(skip)]
-    settings: Option<(u64, u32)>,
-    #[serde(skip)]
-    network: Option<(Access, BTreeMap<String, Link>)>,
-    #[serde(skip)]
-    gate: Option<Arc<UnixStream>>,
-
     devices: BTreeMap<String, Attachment>,
-    #[serde(skip)]
-    cpus: u16,
-    #[serde(skip)]
-    memory: u64,
-    #[serde(skip)]
-    memory_poll: Option<Instant>,
-    #[serde(skip)]
-    balloon_poll: Option<Instant>,
-    #[serde(skip)]
-    balloon_applied: Option<Instant>,
-    // Deferred inflation uses the latest target, even if it changed during hotplug.
-    #[serde(skip)]
-    balloon_pending: bool,
     // A replacement publishes a new storage directory without changing the VM ID.
     storage: Option<String>,
+}
 
-    #[serde(skip)]
+#[derive(Clone, Default)]
+struct Runtime {
+    settings: Option<(u64, u32)>,
+    network: Option<(Access, BTreeMap<String, Link>)>,
+    gate: Option<Arc<UnixStream>>,
+    cpus: u16,
+    memory: u64,
+    memory_poll: Option<Instant>,
+    balloon_poll: Option<Instant>,
+    balloon_applied: Option<Instant>,
+    balloon_pending: bool,
     deferred_recovery: bool,
-    #[serde(skip)]
     watch: Option<Arc<runtime::Watch>>,
-    #[serde(skip)]
     report: Option<runtime::ExitReport>,
-    #[serde(skip)]
     log: Arc<Mutex<VecDeque<u8>>>,
-    #[serde(skip)]
     serial_writer: Option<Arc<File>>,
-    #[serde(skip)]
     poweroff: Option<Arc<UnixStream>>,
 }
 #[derive(Clone, Serialize, Deserialize)]
@@ -398,7 +402,9 @@ struct Vm {
     lease: Option<network::Lease>,
     generation: u64,
     machine: Machine,
-    live: Runtime,
+    live: VmStatus,
+    #[serde(skip)]
+    runtime: Runtime,
     checkpoints: Vec<Saved>,
 }
 
@@ -507,7 +513,8 @@ impl Vm {
             graceful: false,
             lease: None,
             machine,
-            live: Runtime {
+            runtime: Runtime::default(),
+            live: VmStatus {
                 boot_id: random(12)?,
                 applied_generation: 1,
                 ..Default::default()
@@ -517,7 +524,7 @@ impl Vm {
     }
     fn validate(&self) -> Result<()> {
         let m = &self.machine;
-        if m.memory_mib != 0 || m.balloon_mib != 0 {
+        if m.targets.memory_mib != 0 || m.targets.balloon_mib != 0 {
             runtime::memory::validate(m, supervisor::host_capacity()?.1)?;
         }
         ensure!(
@@ -533,11 +540,11 @@ impl Vm {
             "nested virtualization requires x86-64"
         );
         ensure!(
-            m.boot.interfaces > 0 || m.uplink == Access::None,
+            m.boot.interfaces > 0 || m.targets.uplink == Access::None,
             "no uplink interface"
         );
         volumes::validate(self)?;
-        for (key, peer) in &m.links {
+        for (key, peer) in &m.targets.links {
             let (port, vlan) = key
                 .split_once('.')
                 .map_or((key.as_str(), None), |(p, v)| (p, Some(v)));
@@ -549,7 +556,7 @@ impl Vm {
                     "invalid VLAN"
                 );
                 ensure!(
-                    !m.links.contains_key(port),
+                    !m.targets.links.contains_key(port),
                     "cannot mix direct and VLAN links on one interface"
                 );
             }
@@ -560,7 +567,7 @@ impl Vm {
             ensure!(
                 i.to_string() == port
                     && i < m.boot.interfaces
-                    && (i != 0 || m.uplink == Access::None),
+                    && (i != 0 || m.targets.uplink == Access::None),
                 "unavailable interface"
             );
             ensure!(!peer.vm.is_empty() && peer.vm != self.id, "invalid peer");
@@ -602,7 +609,7 @@ struct VmRequest {
 }
 
 impl Vm {
-    fn apply_update(&self, update: &SpecUpdate) -> Result<Self> {
+    fn apply_update(&self, c: &Connection, update: &SpecUpdate) -> Result<Self> {
         check_generation(update.generation, self.generation)?;
         self.machine
             .check_extensions(&update.spec, &update.allowed_extensions)?;
@@ -610,6 +617,30 @@ impl Vm {
         next.machine = update.spec.clone();
         next.generation += 1;
         next.validate()?;
+        let stopped = self.state == "stopped";
+        let m = &next.machine;
+        ensure!(!m.frozen || stopped, "running VM");
+        ensure!(
+            m.boot == self.machine.boot || (stopped && self.checkpoints.is_empty()),
+            "configuration requires cold stopped VM"
+        );
+        ensure!(
+            m.targets.memory_mib == self.machine.targets.memory_mib
+                || m.boot.backend == Backend::Firecracker
+                || (stopped && self.checkpoints.iter().all(|c| c.mode.is_none())),
+            "Cloud Hypervisor memory changes require a stopped VM without a full checkpoint"
+        );
+        volumes::identify(&mut next, Some(self))?;
+        volumes::validate_change(c, self, &next)?;
+        next.live.errors.clear();
+        let unchanged = self.machine.targets == next.machine.targets;
+        if stopped
+            || unchanged
+                && self.live.errors.is_empty()
+                && self.generation == self.live.applied_generation
+        {
+            next.live.applied_generation = next.generation;
+        }
         Ok(next)
     }
 }
@@ -699,13 +730,15 @@ mod tests {
     #[test]
     fn vm_spec_defaults_and_unknown_fields() {
         let spec: Machine = serde_json::from_value(json!({"tty":true})).unwrap();
-        assert!(spec.uplink == Access::None && !spec.frozen && spec.links.is_empty());
+        assert!(
+            spec.targets.uplink == Access::None && !spec.frozen && spec.targets.links.is_empty()
+        );
         assert!(spec.boot.tty);
         assert!(!spec.boot.nested);
         assert!(!spec.guest_checkpoint);
         assert!(spec.exportable);
-        assert_eq!(spec.memory_mib, 0);
-        assert_eq!(spec.balloon_mib, 0);
+        assert_eq!(spec.targets.memory_mib, 0);
+        assert_eq!(spec.targets.balloon_mib, 0);
         let nested: Machine = serde_json::from_value(json!({"nested":true})).unwrap();
         assert!(nested.boot.nested);
         assert_eq!(serde_json::to_value(nested).unwrap()["nested"], true);
@@ -744,36 +777,36 @@ mod tests {
             serde_json::from_value(json!({"links":{"0":{"vm":"other","interface":1}}}))?,
         )?;
         v.validate()?;
-        v.machine.uplink = Access::Outbound;
+        v.machine.targets.uplink = Access::Outbound;
         assert!(v.validate().is_err());
-        v.machine.uplink = Access::None;
-        let mut link = v.machine.links.remove("0").unwrap();
+        v.machine.targets.uplink = Access::None;
+        let mut link = v.machine.targets.links.remove("0").unwrap();
         for key in [
             "01", "2", "-1", "256", "0.", "1.0", "1.4095", "1.01", "1.1.1", "01.2", "2.1",
         ] {
-            v.machine.links.insert(key.into(), link.clone());
+            v.machine.targets.links.insert(key.into(), link.clone());
             assert!(v.validate().is_err());
-            v.machine.links.clear();
+            v.machine.targets.links.clear();
         }
         link.vlan = Some(4094);
         for key in ["0.1", "0.4094", "1"] {
-            v.machine.links.insert(key.into(), link.clone());
+            v.machine.targets.links.insert(key.into(), link.clone());
         }
         v.validate()?;
-        v.machine.uplink = Access::Shared;
+        v.machine.targets.uplink = Access::Shared;
         assert!(v.validate().is_err());
-        v.machine.uplink = Access::None;
-        v.machine.links.insert("0".into(), link.clone());
+        v.machine.targets.uplink = Access::None;
+        v.machine.targets.links.insert("0".into(), link.clone());
         assert!(v.validate().is_err());
-        v.machine.links.clear();
+        v.machine.targets.links.clear();
         for vid in [0, 4095] {
             link.vlan = Some(vid);
-            v.machine.links.insert("1".into(), link.clone());
+            v.machine.targets.links.insert("1".into(), link.clone());
             assert!(v.validate().is_err());
         }
         link.vlan = None;
         link.vm = v.id.clone();
-        v.machine.links.insert("1".into(), link);
+        v.machine.targets.links.insert("1".into(), link);
         assert!(v.validate().is_err());
         Ok(())
     }

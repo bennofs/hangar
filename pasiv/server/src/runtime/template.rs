@@ -26,7 +26,7 @@ fn slot(v: &Vm) -> String {
     );
     // Cloud Hypervisor's copy-on-write restore requires fixed RAM.
     if machine.boot.backend == Backend::CloudHypervisor {
-        name.push_str(&format!("-{}mib", v.live.memory));
+        name.push_str(&format!("-{}mib", v.runtime.memory));
     }
     name
 }
@@ -64,8 +64,8 @@ fn fingerprint(v: &Vm, kvm: Option<&str>) -> Result<String> {
         fs::read_to_string("/proc/version")?,
         features,
         kvm,
-        v.live.cpus,
-        v.live.memory,
+        v.runtime.cpus,
+        v.runtime.memory,
         memory::boot_mib(v),
         v.machine.boot.interfaces,
         v.live.devices["disk"].size,
@@ -127,8 +127,8 @@ fn rebuild(v: &Vm, kvm: Option<&str>, dir: &Path, lock: &File, hash: &str) -> Re
     lock.sync_all()?;
     let mut builder = v.clone();
     builder.lease = None;
-    builder.machine.uplink = Access::None;
-    builder.machine.links.clear();
+    builder.machine.targets.uplink = Access::None;
+    builder.machine.targets.links.clear();
     let result = generate(&mut builder, kvm, dir);
     let cleanup = stop(&builder);
     result.context("creating shared boot checkpoint")?;
@@ -148,12 +148,12 @@ fn rebuild(v: &Vm, kvm: Option<&str>, dir: &Path, lock: &File, hash: &str) -> Re
 fn generate(v: &mut Vm, kvm: Option<&str>, dir: &Path) -> Result<()> {
     launch(v, None, true)?;
     configure(v, kvm)?;
-    let watch = v.live.watch.as_ref().context("missing template VMM")?;
+    let watch = v.runtime.watch.as_ref().context("missing template VMM")?;
     // No active vsock connections in the snapshot. The early listener
     // announces itself on the serial console before it blocks in accept().
     loop {
         let ready = v
-            .live
+            .runtime
             .log
             .lock()
             .unwrap()

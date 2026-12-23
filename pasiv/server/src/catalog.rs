@@ -22,11 +22,8 @@ pub fn init() -> Result<()> {
     let mut c = db()?;
     schema(&c)?;
     configure_ids(&mut c, startup_pool()?)?;
-    for mut vm in all_vms(&c)? {
-        if vm.state != "restoring" && vm.dir().join("changes").try_exists()? {
-            let _guard = volumes::lock()?;
-            volumes::recover(&mut vm)?;
-        }
+    for vm in all_vms(&c)? {
+        storage::recover_pending(&c, &vm)?;
     }
     // Only the broker stages and retires VM storage. Replay before accepting requests.
     let ids = c
@@ -95,6 +92,7 @@ fn vms(c: &Connection, ns: Option<&str>, id: Option<&str>) -> Result<Vec<Vm>> {
                 cpu_weight: row.get(5)?,
                 id_width: row.get(6)?,
                 live,
+                runtime: Runtime::default(),
                 checkpoints,
                 lease,
                 state,
@@ -259,12 +257,13 @@ pub fn delete(v: &Vm) -> Result<()> {
             .values()
             .any(|vol| vol.share.contains_key(&v.id))
         {
-            for vol in owner
-                .machine
-                .volumes
-                .values_mut()
-                .chain(owner.live.owned.values_mut())
-            {
+            for vol in owner.machine.volumes.values_mut().chain(
+                owner
+                    .live
+                    .restored_volumes
+                    .iter_mut()
+                    .flat_map(|volumes| volumes.values_mut()),
+            ) {
                 vol.share.remove(&v.id);
             }
             if owner.live.applied_generation == owner.generation {
@@ -575,12 +574,12 @@ pub fn create_vm(c: &mut Connection, ns: &str, new: NewVm<'_>) -> Result<Value> 
         NewVm::Copy(src, files) => {
             let mut m = src.machine.clone();
             m.frozen = false;
-            m.links.clear();
+            m.targets.links.clear();
             for spec in m.volumes.values_mut() {
                 spec.share.clear();
                 spec.id.clear();
             }
-            for r in std::iter::once(&mut m.disk).chain(m.pmem_links.values_mut()) {
+            for r in std::iter::once(&mut m.targets.disk).chain(m.targets.pmem_links.values_mut()) {
                 if r.vm.as_ref() == Some(&src.id) {
                     r.vm = None;
                 }
@@ -593,7 +592,6 @@ pub fn create_vm(c: &mut Connection, ns: &str, new: NewVm<'_>) -> Result<Value> 
     let now = t.query_row("SELECT unixepoch('subsec')", [], |row| row.get(0))?;
     let mut v = Vm::with_id(ns, machine, free_id(&t, pool, now)?, pool.width())?;
     volumes::identify(&mut v, None)?;
-    v.live.owned = v.machine.volumes.clone();
     v.validate()?;
     stage_storage(t, &v)?;
     let blank = source.is_none();
@@ -677,6 +675,32 @@ pub fn stage_publish<'a>(c: &'a mut Connection, v: &mut Vm) -> Result<Transactio
     write_spec(&t, v)?;
     Ok(t)
 }
+
+pub fn validate_update(c: &Connection, before: &Vm, change: &SpecUpdate) -> Result<Vm> {
+    let current = load(c, &before.namespace, &before.id)?;
+    ensure!(current.storage() == before.storage(), "storage replaced");
+    current.apply_update(c, change)
+}
+
+pub fn commit_update(c: &mut Connection, before: &Vm, change: &SpecUpdate) -> Result<Vm> {
+    let files = storage::files_changed(&before.machine, &change.spec);
+    let publish = |c: &mut Connection| -> Result<Vm> {
+        let t = c.transaction_with_behavior(Immediate)?;
+        let mut next = validate_update(&t, before, change)?;
+        if files {
+            next.live.storage_revision += 1;
+        }
+        write_spec(&t, &mut next)?;
+        t.commit()?;
+        Ok(next)
+    };
+    if files {
+        storage::with_edit(c, before, change, publish)
+    } else {
+        publish(c)
+    }
+}
+
 pub fn write_spec(t: &Transaction, v: &mut Vm) -> Result<()> {
     fault_point!("lock.catalog.publish");
     refresh_cpu(t, v)?;
@@ -702,7 +726,7 @@ pub fn free_lease(t: &Connection, id: &str) -> Result<network::Lease> {
 }
 
 pub(super) fn assign_lease(t: &Connection, v: &mut Vm) -> Result<()> {
-    if v.machine.uplink != Access::None {
+    if v.machine.targets.uplink != Access::None {
         if v.lease.is_none() {
             let l = free_lease(t, &v.id)?;
             t.execute(
@@ -736,10 +760,9 @@ pub fn replace_contents(
         volume.id.clear();
     }
     volumes::identify(&mut next, Some(target))?;
-    next.live = Runtime {
+    next.live = VmStatus {
         boot_id: random(12)?,
         applied_generation: next.generation,
-        owned: next.machine.volumes.clone(),
         storage: Some(random(12)?),
         ..Default::default()
     };

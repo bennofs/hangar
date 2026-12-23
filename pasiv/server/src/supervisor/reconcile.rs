@@ -17,20 +17,22 @@ impl Vm {
         self.cpu_weight = current.cpu_weight;
         self.live.errors = current.live.errors;
         self.live.applied_generation = current.live.applied_generation;
-        self.live.owned = current.live.owned;
         self.live.storage_revision = current.live.storage_revision;
         capacity(self)
     }
 
     fn settings(&mut self) -> Result<()> {
-        let target = (self.machine.memory_mib, self.machine.balloon_mib);
-        if self.live.settings == Some(target) {
+        let target = (
+            self.machine.targets.memory_mib,
+            self.machine.targets.balloon_mib,
+        );
+        if self.runtime.settings == Some(target) {
             return Ok(());
         }
-        if let Some((memory_mib, balloon_mib)) = self.live.settings.take() {
+        if let Some((memory_mib, balloon_mib)) = self.runtime.settings.take() {
             if balloon_mib != target.1 {
                 self.live.observed.oom = false;
-                if let Some(w) = &self.live.watch {
+                if let Some(w) = &self.runtime.watch {
                     w.oom_reported();
                 }
             }
@@ -40,14 +42,14 @@ impl Vm {
             runtime::memory::set_balloon(self)?;
             runtime::memory::read_balloon(self);
         }
-        self.live.settings = Some(target);
+        self.runtime.settings = Some(target);
         Ok(())
     }
 
     fn network(&mut self, watch: Option<&coordination::Watch>) -> Result<()> {
         let boot = self.booting();
-        let uplink = self.machine.uplink;
-        let old = self.live.network.clone();
+        let uplink = self.machine.targets.uplink;
+        let old = self.runtime.network.clone();
         let links;
         {
             let _guard = network::lock()?;
@@ -71,7 +73,7 @@ impl Vm {
             }
             // A partial host or guest update invalidates the cached topology,
             // even if the next request cancels back to the old configuration.
-            self.live.network = None;
+            self.runtime.network = None;
             let was = old.as_ref().map(|(access, _)| *access != Access::None);
             let host = uplink != Access::None;
             // Resetting a peer TAP would discard the ingress selector even
@@ -101,7 +103,7 @@ impl Vm {
         {
             guest_link(self, &links)?;
         }
-        self.live.network = Some((uplink, links));
+        self.runtime.network = Some((uplink, links));
         Ok(())
     }
 
@@ -126,7 +128,7 @@ impl Vm {
         let running = self.live.observed.running
             && (boot || (self.cpu_weight != 0 && self.state == "running"));
         if running {
-            if self.live.deferred_recovery {
+            if self.runtime.deferred_recovery {
                 runtime::recover_settings(self)?;
             }
             self.subsystem("memory", Self::settings);

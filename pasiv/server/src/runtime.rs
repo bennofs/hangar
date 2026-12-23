@@ -158,7 +158,7 @@ fn vmm_request(v: &Vm, method: &str, path: &str, data: Value) -> Result<Value> {
                     && e.downcast_ref::<std::io::Error>()
                         .is_some_and(|e| e.kind() == std::io::ErrorKind::ConnectionRefused)
                     && !v
-                        .live
+                        .runtime
                         .watch
                         .as_ref()
                         .context("missing VMM watch")?
@@ -281,7 +281,7 @@ fn guest_reply(v: &Vm, stream: UnixStream) -> Result<String> {
 // Retry only the transport handshake. Once the guest has accepted a
 // request, propagate its response (including explicit setup failures).
 fn wait_guest(v: &Vm, port: u32) -> Result<BufReader<UnixStream>> {
-    let watch = v.live.watch.as_ref().context("missing VMM watch")?;
+    let watch = v.runtime.watch.as_ref().context("missing VMM watch")?;
     loop {
         match connect_guest(v, port) {
             Ok(s) => return Ok(s),
@@ -447,7 +447,7 @@ pub(super) fn watch(v: &mut Vm, pid: u32) -> Result<()> {
         fs::rename(path, v.dir().join(format!("jail/io/vsock_{port}")))?;
         Ok(Some(listener))
     };
-    v.live.watch = Some(
+    v.runtime.watch = Some(
         Watch {
             pidfd,
             exit: listen("exit", EXIT_PORT)?,
@@ -465,13 +465,13 @@ pub fn recover(v: &mut Vm) -> Result<()> {
         tpm::verify(v)?;
     }
     if control::frozen(v)? {
-        v.live.deferred_recovery = true;
+        v.runtime.deferred_recovery = true;
         return Ok(());
     }
     recover_settings(v)
 }
 pub fn recover_settings(v: &mut Vm) -> Result<()> {
-    v.live.deferred_recovery = false;
+    v.runtime.deferred_recovery = false;
     if v.state == "paused" {
         return ensure_paused(v, true);
     }
@@ -730,7 +730,7 @@ fn launch(v: &mut Vm, state: Option<&Path>, building: bool) -> Result<PathBuf> {
     let main_pid = pid(v)?;
     watch(v, main_pid)
         .with_context(|| format!("watching VMM. See journalctl -b -u {}", v.unit()))?;
-    let watch = v.live.watch.as_ref().context("missing VMM watch")?;
+    let watch = v.runtime.watch.as_ref().context("missing VMM watch")?;
     let api_path = jail.join("io/api");
     loop {
         match api_path.symlink_metadata() {
@@ -840,7 +840,7 @@ pub fn boot(v: &mut Vm, start: &Start) -> Result<()> {
             .with_context(|| {
                 format!(
                     "guest boot with {} MiB RAM (see journalctl -b -u {})",
-                    v.live.memory,
+                    v.runtime.memory,
                     v.unit()
                 )
             })?
@@ -854,9 +854,9 @@ pub fn boot(v: &mut Vm, start: &Start) -> Result<()> {
     fault_point!("guest.sent");
     // Firecracker accepts resize requests only after driver activation.
     v.live.observed.oom = false;
-    v.live.balloon_pending = false;
-    v.live.settings = None;
-    v.live.network = Some((v.machine.uplink, Default::default()));
+    v.runtime.balloon_pending = false;
+    v.runtime.settings = None;
+    v.runtime.network = Some((v.machine.targets.uplink, Default::default()));
     verify(v)?;
     v.live.observed.running = true;
     Ok(())
@@ -864,7 +864,7 @@ pub fn boot(v: &mut Vm, start: &Start) -> Result<()> {
 fn configure(v: &Vm, kvm: Option<&str>) -> Result<()> {
     let machine = &v.machine;
     let base = memory::boot_mib(v);
-    let extra = (v.live.memory - base).next_multiple_of(128);
+    let extra = (v.runtime.memory - base).next_multiple_of(128);
     // Allow some hotplugged blocks to hold kernel allocations (including
     // page metadata) when boot memory is small relative to total RAM.
     let mut cmdline = format!(
@@ -882,7 +882,7 @@ fn configure(v: &Vm, kvm: Option<&str>) -> Result<()> {
     if machine.boot.backend == Backend::Firecracker {
         put(
             "/machine-config",
-            json!({"vcpu_count":v.live.cpus,"mem_size_mib":base}),
+            json!({"vcpu_count":v.runtime.cpus,"mem_size_mib":base}),
         )?;
         // Firecracker exposes host KVM features by default. Clear VMX
         // (CPUID.1:ECX[5]) and SVM (CPUID.80000001:ECX[2]) on every vCPU.
@@ -931,7 +931,7 @@ fn configure(v: &Vm, kvm: Option<&str>) -> Result<()> {
         put("/actions", json!({"action_type":"InstanceStart"}))?;
     } else {
         let mut config = json!({
-            "cpus":{"boot_vcpus":v.live.cpus,"max_vcpus":v.live.cpus,"nested":machine.boot.nested},
+            "cpus":{"boot_vcpus":v.runtime.cpus,"max_vcpus":v.runtime.cpus,"nested":machine.boot.nested},
             "memory":{"size":base<<20},
             "pmem":[{"file":"/pmem"}],
             "disks":[{"id":"d0","path":"/disk0","image_type":"Raw","readonly":v.live.devices["disk"].ro}],

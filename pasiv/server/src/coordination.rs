@@ -84,7 +84,7 @@ pub fn wake(id: &str) {
     WATCHES.lock().unwrap().remove(id);
 }
 pub fn peers(v: &Vm) {
-    for link in v.machine.links.values() {
+    for link in v.machine.targets.links.values() {
         wake(&link.vm);
     }
 }
@@ -94,7 +94,7 @@ pub fn path() -> PathBuf {
 
 fn effective(c: &Connection, v: &Vm) -> Result<BTreeMap<String, Link>> {
     let mut links = BTreeMap::new();
-    for (i, link) in &v.machine.links {
+    for (i, link) in &v.machine.targets.links {
         if let Some(other) = global_vm(c, &link.vm)?
             && network::reciprocal(v, i, link, &other)
         {
@@ -221,77 +221,10 @@ pub fn report(v: &mut Vm, kind: Report) -> Result<()> {
 pub fn update(c: &mut Connection, ns: &str, id: &str, change: &SpecUpdate) -> Result<Vm> {
     let before = load(c, ns, id)?;
     check_generation(change.generation, before.generation)?;
-    // Lock files before SQLite, as in boot reservation and copy. A stale
-    // request cannot change which files are locked after the generation check.
-    let files = volumes::files_changed(&before.machine, &change.spec);
-    let _locks = if files {
-        let dir = File::open(before.dir())?;
-        dir.try_lock().context("VM storage busy")?;
-        let guard = volumes::lock()?;
-        ensure!(
-            !before.dir().join("changes").try_exists()?,
-            "storage recovery pending"
-        );
-        Some((dir, guard))
-    } else {
-        None
-    };
-    let t = c.transaction_with_behavior(Immediate)?;
-    let v = load(&t, ns, id)?;
-    ensure!(v.storage() == before.storage(), "storage replaced");
-    let mut next = v.apply_update(change)?;
-    let stopped = v.state == "stopped";
-    let m = &next.machine;
-    ensure!(!m.frozen || stopped, "running VM");
-    ensure!(
-        m.boot == v.machine.boot || (stopped && v.checkpoints.is_empty()),
-        "configuration requires cold stopped VM"
-    );
-    ensure!(
-        m.memory_mib == v.machine.memory_mib
-            || m.boot.backend == Backend::Firecracker
-            || (stopped && v.checkpoints.iter().all(|c| c.mode.is_none())),
-        "Cloud Hypervisor memory changes require a stopped VM without a full checkpoint"
-    );
-    volumes::identify(&mut next, Some(&v))?;
-    volumes::validate_change(&t, &v, &next)?;
-    next.live.errors.clear();
-    let unchanged = v.machine.memory_mib == next.machine.memory_mib
-        && v.machine.balloon_mib == next.machine.balloon_mib
-        && v.machine.uplink == next.machine.uplink
-        && v.machine.links == next.machine.links
-        && v.machine.disk == next.machine.disk
-        && v.machine.pmem_links == next.machine.pmem_links;
-    if stopped || unchanged && v.live.errors.is_empty() && v.generation == v.live.applied_generation
-    {
-        next.live.applied_generation = next.generation;
-    }
-    if v.machine.volumes != next.machine.volumes {
-        next.live.owned = next.machine.volumes.clone();
-    }
-    if files {
-        next.live.storage_revision += 1;
-    }
-    catalog::write_spec(&t, &mut next)?;
-    if files {
-        let result = (|| -> Result<()> {
-            volumes::edit(&v, &next)?;
-            t.commit()?;
-            Ok(())
-        })();
-        if let Err(e) = result {
-            volumes::recover(&mut load(c, ns, id)?)?;
-            return Err(e);
-        }
-        if let Err(e) = volumes::finish(&next) {
-            eprintln!("retiring storage journal: {e:#}");
-        }
-    } else {
-        t.commit()?;
-    }
+    let next = catalog::commit_update(c, &before, change)?;
     wake(id);
-    if v.machine.links != next.machine.links {
-        peers(&v);
+    if before.machine.targets.links != next.machine.targets.links {
+        peers(&before);
         peers(&next);
     }
     Ok(next)
@@ -327,7 +260,6 @@ fn publish(c: &mut Connection, version: Version, kind: Report) -> Result<Vm> {
             );
             check_generation(version.generation, v.generation)?;
             ensure!(!v.machine.frozen, "frozen VM");
-            ensure!(v.live.owned == v.machine.volumes, "storage changes pending");
             v.state = if let Report::Restore(id) = kind {
                 v.saved(Some(&id))?;
                 volumes::can_retire(&t, &v)?;
@@ -376,7 +308,7 @@ fn publish(c: &mut Connection, version: Version, kind: Report) -> Result<Vm> {
             // A boot reserves its entire device set once, fenced by the boot ID.
             ensure!(v.booting() && v.live.devices.is_empty(), "unexpected boot");
             if v.state == "restoring" {
-                v.live.owned = volumes;
+                v.live.restored_volumes = Some(volumes);
             } else {
                 ensure!(v.machine.volumes == volumes, "boot volumes changed");
             }
@@ -421,7 +353,7 @@ fn publish(c: &mut Connection, version: Version, kind: Report) -> Result<Vm> {
             }
         }
         Report::ReleaseLease => {
-            ensure!(v.machine.uplink == Access::None, "uplink changed");
+            ensure!(v.machine.targets.uplink == Access::None, "uplink changed");
             t.execute("DELETE FROM leases WHERE vm=?", [&v.id])?;
             v.lease = None;
         }
@@ -432,9 +364,7 @@ fn publish(c: &mut Connection, version: Version, kind: Report) -> Result<Vm> {
                 v.live.boot_id = random(12)?;
                 v.live.devices.clear();
                 v.live.transition = None;
-                if previous == "restoring" {
-                    v.live.owned = v.machine.volumes.clone();
-                }
+                v.live.restored_volumes = None;
             } else {
                 ensure!(
                     !v.booting() || previous == v.state,
@@ -445,19 +375,20 @@ fn publish(c: &mut Connection, version: Version, kind: Report) -> Result<Vm> {
         }
     }
     let changed_state = previous != v.state;
-    let restore =
-        v.state == "running" && previous == "restoring" && v.live.owned != v.machine.volumes;
-    if restore {
+    if v.state == "running"
+        && let Some(volumes) = v.live.restored_volumes.take()
+        && volumes != v.machine.volumes
+    {
         if v.live.applied_generation == v.generation {
             v.live.applied_generation += 1;
         }
-        v.machine.volumes = v.live.owned.clone();
+        v.machine.volumes = volumes;
         v.generation += 1;
         v.validate()?;
         catalog::write_spec(&t, &mut v)?;
     } else {
         if v.state == "stopped" {
-            if changed_state && v.live.owned == v.machine.volumes && v.live.errors.is_empty() {
+            if changed_state && v.live.errors.is_empty() {
                 v.live.applied_generation = v.generation;
             }
             assign_lease(&t, &mut v)?;
@@ -469,7 +400,7 @@ fn publish(c: &mut Connection, version: Version, kind: Report) -> Result<Vm> {
         event(&t, &v.namespace, &v.resource())?;
     }
     t.commit()?;
-    if changed_state || restore {
+    if changed_state {
         wake(&v.id);
     }
     if changed_state {
@@ -489,7 +420,6 @@ mod tests {
         let mut v = Vm::new("test", Machine::default())?;
         v.machine.volumes.get_mut("root").unwrap().size_bytes = Some(4096);
         volumes::identify(&mut v, None)?;
-        v.live.owned = v.machine.volumes.clone();
         c.execute(
             "INSERT OR IGNORE INTO namespaces(name) VALUES(?)",
             [&v.namespace],
@@ -528,7 +458,7 @@ mod tests {
             "disk".into(),
             Attachment {
                 id: v.machine.volumes["root"].id.clone(),
-                reference: v.machine.disk.clone(),
+                reference: v.machine.targets.disk.clone(),
                 ro: false,
                 size: 4096,
                 pci: None,
@@ -630,7 +560,7 @@ mod tests {
         let boot = publish(&mut c, v, Report::Start)?;
         let disk = Attachment {
             id: boot.machine.volumes["root"].id.clone(),
-            reference: boot.machine.disk.clone(),
+            reference: boot.machine.targets.disk.clone(),
             ro: false,
             size: 4096,
             pci: None,
@@ -655,17 +585,59 @@ mod tests {
     }
 
     #[test]
+    fn cancelled_restore_keeps_the_committed_volumes() -> Result<()> {
+        let mut c = Connection::open_in_memory()?;
+        schema(&c)?;
+        let mut v = fixture(&c)?;
+        running(&mut c, &mut v)?;
+        let id = random(12)?;
+        let saved = Saved {
+            id: id.clone(),
+            mode: None,
+            devices: Default::default(),
+        };
+        let v = publish(&mut c, v, Report::Captured(saved))?;
+        let mut stopped = v.status();
+        stopped.state = "stopped".into();
+        stopped.observed.running = false;
+        let v = publish(&mut c, v, Report::Status(stopped))?;
+        let restore = publish(&mut c, v.clone(), Report::Restore(id))?;
+        let mut volumes = v.machine.volumes.clone();
+        let root = volumes.get_mut("root").unwrap();
+        root.size_bytes = Some(8192);
+        let disk = Attachment {
+            id: root.id.clone(),
+            reference: v.machine.targets.disk.clone(),
+            ro: false,
+            size: 8192,
+            pci: None,
+        };
+        let reserved = publish(
+            &mut c,
+            restore,
+            Report::BootBegin(BTreeMap::from([("disk".into(), disk)]), volumes),
+        )?;
+        assert!(reserved.machine.volumes == v.machine.volumes);
+        assert!(reserved.live.restored_volumes.is_some());
+        let rollback = publish(&mut c, reserved, Report::Status(v.status()))?;
+        assert!(rollback.live.restored_volumes.is_none());
+        assert!(rollback.machine.volumes == v.machine.volumes);
+        assert_eq!(rollback.generation, v.generation);
+        Ok(())
+    }
+
+    #[test]
     fn shrink_requires_confirmed_capacity_and_new_boot_requires_exact_size() -> Result<()> {
         let mut c = Connection::open_in_memory()?;
         schema(&c)?;
         let mut vm = fixture(&c)?;
         running(&mut c, &mut vm)?;
         let mut spec = vm.machine.clone();
-        spec.disk.size_bytes = Some(2048);
+        spec.targets.disk.size_bytes = Some(2048);
         let desired = change(&mut c, &vm, spec)?;
         let mut device = vm.live.devices["disk"].clone();
         device.size = 2048;
-        device.reference = desired.machine.disk.clone();
+        device.reference = desired.machine.targets.disk.clone();
         let pending = publish(
             &mut c,
             desired,
@@ -715,13 +687,16 @@ mod tests {
             volume: "root".into(),
             vm: Some(owner.id.clone()),
         };
-        spec.pmem_links.insert("0".into(), reference.clone());
+        spec.targets
+            .pmem_links
+            .insert("0".into(), reference.clone());
         let desired = change(&mut c, &v, spec.clone())?;
         assert!(change(&mut c, &granted, owner.machine.clone()).is_err());
         let mut replacement = spec.clone();
         replacement
+            .targets
             .pmem_links
-            .insert("0".into(), v.machine.disk.clone());
+            .insert("0".into(), v.machine.targets.disk.clone());
         assert!(change(&mut c, &desired, replacement).is_err());
         let mut tr = Transition {
             operation: "attach".into(),
@@ -744,11 +719,11 @@ mod tests {
         stale.live.transition = None;
         stale.live.devices.clear();
         stale.live.storage_revision += 1;
-        stale.live.owned.clear();
+        stale.live.restored_volumes = Some(Default::default());
         let kept = publish(&mut c, stale.clone(), Report::Status(stale.status()))?;
         assert!(kept.live.transition == pending.live.transition);
         assert!(kept.live.devices == pending.live.devices);
-        assert!(kept.live.owned == pending.live.owned);
+        assert!(kept.live.restored_volumes.is_none());
         assert_eq!(kept.live.storage_revision, pending.live.storage_revision);
         let cancelled = change(&mut c, &pending, v.machine.clone())?;
         assert!(change(&mut c, &granted, owner.machine.clone()).is_err());
@@ -766,7 +741,7 @@ mod tests {
             pending,
             Report::Finish(tr.operation, DeviceOutcome::Applied(None)),
         )?;
-        assert!(attached.machine.pmem_links.is_empty());
+        assert!(attached.machine.targets.pmem_links.is_empty());
         assert_eq!(
             attached.resource()["status"]["pmem_links"]["0"]["state"],
             "attached"
@@ -798,7 +773,7 @@ mod tests {
         running(&mut c, &mut a)?;
         running(&mut c, &mut b)?;
         let mut left = a.machine.clone();
-        left.links.insert(
+        left.targets.links.insert(
             "0".into(),
             Link {
                 vm: b.id.clone(),
@@ -821,7 +796,7 @@ mod tests {
             receivers.push(watch);
         }
         let mut right = b.machine.clone();
-        right.links.insert(
+        right.targets.links.insert(
             "1".into(),
             Link {
                 vm: a.id.clone(),
@@ -833,7 +808,10 @@ mod tests {
         for watch in receivers {
             assert!(watch.current_links()?.is_none());
         }
-        assert!(effective(&c, &a)? == a.machine.links && effective(&c, &b)? == b.machine.links);
+        assert!(
+            effective(&c, &a)? == a.machine.targets.links
+                && effective(&c, &b)? == b.machine.targets.links
+        );
         Ok(())
     }
 }

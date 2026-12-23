@@ -1,6 +1,7 @@
 //! Owned files are private to the catalog. Only a pinned, authorized inode
 //! enters a VMM jail. Pins survive supervisor loss. The catalog protects mapped extents.
 use super::*;
+pub mod storage;
 use std::os::unix::fs::FileExt;
 
 #[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -115,7 +116,7 @@ pub fn validate(v: &Vm) -> Result<()> {
             "invalid volume share"
         );
     }
-    for slot in v.machine.pmem_links.keys() {
+    for slot in v.machine.targets.pmem_links.keys() {
         let index = slot.parse::<u8>().context("invalid pmem slot")?;
         ensure!(
             index < v.machine.pmems && index.to_string() == *slot,
@@ -187,7 +188,9 @@ pub fn identify(v: &mut Vm, old: Option<&Vm>) -> Result<()> {
             None => random(12)?,
         };
     }
-    for r in std::iter::once(&mut v.machine.disk).chain(v.machine.pmem_links.values_mut()) {
+    for r in std::iter::once(&mut v.machine.targets.disk)
+        .chain(v.machine.targets.pmem_links.values_mut())
+    {
         if r.vm.as_ref() == Some(&v.id) {
             r.vm = None;
         }
@@ -196,7 +199,7 @@ pub fn identify(v: &mut Vm, old: Option<&Vm>) -> Result<()> {
 }
 
 fn refs(v: &Vm) -> impl Iterator<Item = &VolumeRef> {
-    std::iter::once(&v.machine.disk).chain(v.machine.pmem_links.values())
+    std::iter::once(&v.machine.targets.disk).chain(v.machine.targets.pmem_links.values())
 }
 pub fn observed(v: &Vm) -> impl Iterator<Item = (&str, &Attachment)> {
     v.live
@@ -211,17 +214,59 @@ pub fn observed(v: &Vm) -> impl Iterator<Item = (&str, &Attachment)> {
         )
 }
 
+// A foreign reference reserves its grant even while stopped. Both ends of
+// an in-flight transition reserve their mapped extents until confirmation.
+fn imports<'a>(peer: &'a Vm, owner: &'a Vm) -> impl Iterator<Item = &'a str> {
+    refs(peer)
+        .chain(observed(peer).map(|(_, a)| &a.reference))
+        .filter(move |r| r.vm.as_ref() == Some(&owner.id))
+        .map(|r| r.volume.as_str())
+}
+
 pub fn can_retire(c: &Connection, v: &Vm) -> Result<()> {
-    for peer in all_vms(c)? {
-        if v.id == peer.id {
+    ensure!(
+        all_vms(c)?
+            .iter()
+            .all(|peer| imports(peer, v).next().is_none()),
+        "volume is desired or attached by another VM"
+    );
+    Ok(())
+}
+
+fn validate_consumers(
+    peers: &[Vm],
+    owner: &Vm,
+    name: &str,
+    old: &Volume,
+    new: Option<&Volume>,
+) -> Result<()> {
+    for peer in peers {
+        let mapped = observed(peer)
+            .filter(|(_, a)| a.id == old.id)
+            .map(|(_, a)| a.size)
+            .max();
+        if mapped.is_none() && !imports(peer, owner).any(|n| n == name) {
             continue;
         }
+        let spec = new.context("volume desired or attached")?;
         ensure!(
-            !refs(&peer)
-                .chain(observed(&peer).map(|(_, a)| &a.reference))
-                .any(|r| r.vm.as_ref() == Some(&v.id)),
-            "volume is desired or attached by another VM"
+            spec.share.get(&peer.id) == old.share.get(&peer.id),
+            "detach volume {name} before changing its grant"
         );
+        if let Some(len) = mapped
+            && spec.size_bytes != old.size_bytes
+        {
+            ensure!(
+                len <= size(spec)?,
+                "volume {name} has a larger active mapping"
+            );
+            let attaching = peer
+                .live
+                .transition
+                .as_ref()
+                .is_some_and(|tr| tr.device.id == old.id && !tr.detach);
+            ensure!(!peer.booting() && !attaching, "attachment in progress");
+        }
     }
     Ok(())
 }
@@ -244,11 +289,11 @@ fn lookup(source: Source<'_>, v: &Vm, r: &VolumeRef) -> Result<(Volume, bool, Pa
     } else {
         v
     };
-    let volumes = if owner.state == "restoring" {
-        &owner.live.owned
-    } else {
-        &owner.machine.volumes
-    };
+    let volumes = owner
+        .live
+        .restored_volumes
+        .as_ref()
+        .unwrap_or(&owner.machine.volumes);
     let spec = volumes.get(&r.volume).context("unknown volume")?;
     let ro = owner.id != v.id
         && *spec
@@ -258,16 +303,8 @@ fn lookup(source: Source<'_>, v: &Vm, r: &VolumeRef) -> Result<(Volume, bool, Pa
             == Grant::Ro;
     if matches!(source, Source::Backing) {
         ensure!(
-            owner.id == v.id || !owner.dir().join("changes").try_exists()?,
+            owner.id == v.id || !storage::pending(owner)?,
             "volume owner busy"
-        );
-        ensure!(
-            owner
-                .live
-                .owned
-                .get(&r.volume)
-                .is_some_and(|o| o.id == spec.id && o.size_bytes == spec.size_bytes),
-            "volume changes pending"
         );
     }
     Ok((spec.clone(), ro, owner.dir().join(filename(&r.volume))))
@@ -311,18 +348,18 @@ pub fn validate_imports(c: &Connection, v: &Vm, old: Option<&Vm>) -> Result<()> 
 }
 
 pub fn validate_change(c: &Connection, v: &Vm, next: &Vm) -> Result<()> {
-    let disk = &next.machine.disk;
-    if v.state != "stopped" && disk != &v.machine.disk {
+    let disk = &next.machine.targets.disk;
+    if v.state != "stopped" && disk != &v.machine.targets.disk {
         ensure!(
-            disk.volume == v.machine.disk.volume && disk.vm == v.machine.disk.vm,
+            disk.volume == v.machine.targets.disk.volume && disk.vm == v.machine.targets.disk.vm,
             "stop before switching disks"
         );
         ensure!(!v.booting(), "disk boot in progress");
     }
     validate_imports(c, next, Some(v))?;
-    for (slot, r) in &next.machine.pmem_links {
+    for (slot, r) in &next.machine.targets.pmem_links {
         let key = format!("slot{slot}");
-        let before = v.machine.pmem_links.get(slot);
+        let before = v.machine.targets.pmem_links.get(slot);
         ensure!(
             v.state == "stopped" || before.is_none_or(|old| old == r),
             "detach pmem before replacement"
@@ -341,41 +378,8 @@ pub fn validate_change(c: &Connection, v: &Vm, next: &Vm) -> Result<()> {
     let peers = all_vms(c)?;
     for (name, old) in &v.machine.volumes {
         let new = next.machine.volumes.get(name);
-        if new == Some(old) {
-            continue;
-        }
-        for peer in &peers {
-            let desired = peer.id != v.id
-                && refs(peer).any(|r| r.vm.as_ref() == Some(&v.id) && r.volume == *name);
-            let attached = observed(peer).any(|(_, a)| a.id == old.id);
-            if desired || attached {
-                let spec = new.context("volume desired or attached")?;
-                ensure!(
-                    spec.share.get(&peer.id) == old.share.get(&peer.id),
-                    "detach volume {name} before changing its grant"
-                );
-            }
-            if let Some(new) = new
-                && new.size_bytes != old.size_bytes
-                && attached
-            {
-                let target = size(new)?;
-                for (_, a) in observed(peer).filter(|(_, a)| a.id == old.id) {
-                    ensure!(
-                        a.size <= target,
-                        "volume {name} has a larger active mapping"
-                    );
-                }
-                ensure!(
-                    !peer.booting()
-                        && !peer
-                            .live
-                            .transition
-                            .as_ref()
-                            .is_some_and(|tr| tr.device.id == old.id && !tr.detach),
-                    "attachment in progress"
-                );
-            }
+        if new != Some(old) {
+            validate_consumers(&peers, v, name, old, new)?;
         }
     }
     Ok(())
@@ -383,8 +387,9 @@ pub fn validate_change(c: &Connection, v: &Vm, next: &Vm) -> Result<()> {
 
 impl Vm {
     pub fn desired_devices(&self) -> impl Iterator<Item = (String, &VolumeRef)> {
-        std::iter::once(("disk".into(), &self.machine.disk)).chain(
+        std::iter::once(("disk".into(), &self.machine.targets.disk)).chain(
             self.machine
+                .targets
                 .pmem_links
                 .iter()
                 .map(|(i, r)| (format!("slot{i}"), r)),
@@ -392,14 +397,17 @@ impl Vm {
     }
     fn desired_device(&self, slot: &str) -> Option<&VolumeRef> {
         if slot == "disk" {
-            Some(&self.machine.disk)
+            Some(&self.machine.targets.disk)
         } else {
-            self.machine.pmem_links.get(slot.strip_prefix("slot")?)
+            self.machine
+                .targets
+                .pmem_links
+                .get(slot.strip_prefix("slot")?)
         }
     }
 
     pub fn devices_match(&self) -> bool {
-        self.live.devices.len() == 1 + self.machine.pmem_links.len()
+        self.live.devices.len() == 1 + self.machine.targets.pmem_links.len()
             && self
                 .live
                 .devices
@@ -447,7 +455,7 @@ pub fn verify_begin(c: &Connection, v: &Vm, tr: &Transition) -> Result<()> {
 }
 pub fn verify_boot(c: &Connection, v: &Vm) -> Result<()> {
     ensure!(
-        v.live.devices.len() == 1 + v.machine.pmem_links.len(),
+        v.live.devices.len() == 1 + v.machine.targets.pmem_links.len(),
         "incomplete boot devices"
     );
     for (slot, a) in &v.live.devices {
@@ -456,7 +464,7 @@ pub fn verify_boot(c: &Connection, v: &Vm) -> Result<()> {
     Ok(())
 }
 pub fn unused(v: &Vm) -> Result<()> {
-    for name in v.live.owned.keys() {
+    for name in v.machine.volumes.keys() {
         ensure!(
             v.dir().join(filename(name)).metadata()?.nlink() == 1,
             "volume {name} is attached"
@@ -502,7 +510,7 @@ pub fn capacity(v: &Vm) -> Result<u64> {
     if let Some(disk) = v.live.devices.get("disk") {
         return Ok(disk.size);
     }
-    Ok(resolve(v, &v.machine.disk)?.0.metadata()?.len())
+    Ok(resolve(v, &v.machine.targets.disk)?.0.metadata()?.len())
 }
 
 pub fn clone_range(
@@ -559,172 +567,6 @@ fn copy_range(input: &File, output: &File, from: u64, to: u64, len: u64) -> Resu
             pos += n as u64;
         }
     }
-    Ok(())
-}
-
-// Intent may change during I/O. Only publication of the materialized storage
-// revision retires this undo record.
-#[derive(Serialize, Deserialize)]
-struct Undo {
-    generation: u64,
-    restoring: bool,
-    lengths: BTreeMap<String, u64>,
-}
-
-fn begin(v: &Vm, restoring: bool) -> Result<()> {
-    let dir = v.dir();
-    let mut lengths = files(&dir)?
-        .into_iter()
-        .map(|(n, len)| (filename(&n), len))
-        .collect::<BTreeMap<_, _>>();
-    if restoring && dir.join("tpm-state").try_exists()? {
-        lengths.insert("tpm-state".into(), dir.join("tpm-state").metadata()?.len());
-    }
-    let changes = dir.join("changes");
-    fs::create_dir(&changes)?;
-    let undo = Undo {
-        generation: v.live.storage_revision,
-        restoring,
-        lengths,
-    };
-    fs::write(changes.join("tmp"), serde_cbor::to_vec(&undo)?)?;
-    fs::rename(changes.join("tmp"), changes.join("undo"))?;
-    Ok(())
-}
-
-pub fn finish(v: &Vm) -> Result<()> {
-    let changes = v.dir().join("changes");
-    if changes.try_exists()? {
-        let retired = v.dir().join("retired");
-        if retired.try_exists()? {
-            fs::remove_dir_all(&retired)?;
-        }
-        fs::rename(changes, &retired)?;
-        fs::remove_dir_all(retired)?;
-    }
-    Ok(())
-}
-
-pub fn recover(v: &mut Vm) -> Result<()> {
-    let dir = v.dir();
-    let changes = dir.join("changes");
-    if changes.join("undo").try_exists()? {
-        let undo: Undo = serde_cbor::from_slice(&fs::read(changes.join("undo"))?)?;
-        if undo.generation == v.live.storage_revision && (!undo.restoring || v.state == "restoring")
-        {
-            let mut names = files(&dir)?
-                .keys()
-                .map(|n| filename(n))
-                .collect::<BTreeSet<_>>();
-            if undo.restoring {
-                names.insert("tpm-state".into());
-            }
-            names.extend(undo.lengths.keys().cloned());
-            for name in names {
-                let path = dir.join(&name);
-                let old = changes.join(&name);
-                if old.try_exists()? {
-                    fs::rename(old, path)?;
-                } else if let Some(len) = undo.lengths.get(&name) {
-                    if path.metadata()?.len() != *len {
-                        let f = File::options().write(true).open(&path)?;
-                        f.lock()?;
-                        let before = changes.join(format!("resize-{name}"));
-                        let current = f.metadata()?.len();
-                        f.set_len(*len)?;
-                        if current < *len && before.try_exists()? {
-                            copy_range(&File::open(before)?, &f, current, current, *len - current)?;
-                        }
-                        f.unlock()?;
-                    }
-                } else if path.try_exists()? {
-                    fs::remove_file(path)?;
-                }
-            }
-        }
-    }
-    finish(v)
-}
-
-pub fn files_changed(old: &Machine, new: &Machine) -> bool {
-    old.volumes.len() != new.volumes.len()
-        || old.volumes.iter().any(|(name, spec)| {
-            new.volumes
-                .get(name)
-                .is_none_or(|n| n.size_bytes != spec.size_bytes)
-        })
-}
-
-pub fn edit(before: &Vm, v: &Vm) -> Result<()> {
-    begin(before, false)?;
-    let dir = v.dir();
-    for (name, old) in &before.machine.volumes {
-        let file = filename(name);
-        let path = dir.join(&file);
-        let Some(new) = v.machine.volumes.get(name).filter(|new| new.id == old.id) else {
-            ensure!(path.metadata()?.nlink() == 1, "volume {name} is attached");
-            fs::rename(&path, dir.join("changes").join(file))?;
-            continue;
-        };
-        if new.size_bytes == old.size_bytes {
-            continue;
-        }
-        let meta = path.metadata()?;
-        let len = size(new)?;
-        let f = File::options().write(true).open(&path)?;
-        f.try_lock().context("volume busy")?;
-        if len < meta.len() {
-            // Retain original extents for rollback without replacing an inode
-            // that an active block consumer has open.
-            let changes = dir.join("changes");
-            runtime::clone_file(&path, &changes.join("shrinking"), 0o600)?;
-            fs::rename(
-                changes.join("shrinking"),
-                changes.join(format!("resize-{file}")),
-            )?;
-        }
-        f.set_len(len)?;
-        f.unlock()?;
-    }
-    for (name, spec) in &v.machine.volumes {
-        if !before.machine.volumes.contains_key(name) {
-            create(&dir.join(filename(name)), spec)?;
-        }
-    }
-    Ok(())
-}
-
-pub fn restore(v: &mut Vm, src: &Path) -> Result<()> {
-    let _guard = lock()?;
-    unused(v)?;
-    let dir = v.dir();
-    let saved = files(src)?;
-    begin(v, true)?;
-    for name in v
-        .machine
-        .volumes
-        .keys()
-        .map(|n| filename(n))
-        .chain(["tpm-state".into()])
-    {
-        if dir.join(&name).try_exists()? {
-            fs::rename(dir.join(&name), dir.join("changes").join(&name))?;
-        }
-    }
-    runtime::clone_storage(src, &dir)?;
-    v.machine.volumes.retain(|name, _| saved.contains_key(name));
-    for (name, len) in saved {
-        let spec = v.machine.volumes.entry(name).or_default();
-        if spec.id.is_empty() {
-            spec.id = random(12)?;
-        }
-        if size(spec)? != len {
-            spec.size_bytes = Some(len);
-        }
-    }
-    v.live.owned = v.machine.volumes.clone();
-    v.validate()
-        .context("checkpoint volumes do not match disk or pmem references")?;
     Ok(())
 }
 

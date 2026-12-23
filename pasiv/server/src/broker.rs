@@ -94,7 +94,7 @@ fn clean_sockets(vms: &[Vm]) {
 fn reconnect(machine: &Vm) -> Result<()> {
     if machine.live.applied_generation != machine.generation
         || machine.state != "stopped"
-        || machine.dir().join("changes").try_exists()?
+        || storage::pending(machine)?
     {
         if let Err(e) = control::reconcile(&mut db()?, machine) {
             eprintln!("reconciling CPU for {}: {e:#}", machine.id);
@@ -209,8 +209,7 @@ fn handle_request(client: &UnixStream, ns: &str, op: BrokerOp) -> Result<Value> 
             ensure!(
                 src.dir() == dir
                     && matches!(src.state.as_str(), "stopped" | "running" | "paused")
-                    && src.live.owned == src.machine.volumes
-                    && !dir.join("changes").try_exists()?,
+                    && !storage::pending(&src)?,
                 "source VM busy"
             );
             // Open every committed file before allowing discard. Live disks can still change.
@@ -231,10 +230,6 @@ fn handle_request(client: &UnixStream, ns: &str, op: BrokerOp) -> Result<Value> 
         } => {
             ensure!(vm != from, "cannot replace a VM from itself");
             let (_target_lock, target) = stopped(&catalog, ns, &vm)?;
-            ensure!(
-                target.live.owned == target.machine.volumes,
-                "storage changes pending"
-            );
             ensure!(export::vm_hash(&target)? == if_hash, "VM hash mismatch");
             let dir = load(&catalog, ns, &from)?.dir();
             let lock = File::open(&dir)?;
@@ -242,10 +237,7 @@ fn handle_request(client: &UnixStream, ns: &str, op: BrokerOp) -> Result<Value> 
             fault_point!("lock.replace.source");
             let source = load(&catalog, ns, &from)?;
             ensure!(
-                source.dir() == dir
-                    && source.state == "stopped"
-                    && source.machine.volumes == source.live.owned
-                    && !dir.join("changes").try_exists()?,
+                source.dir() == dir && source.state == "stopped" && !storage::pending(&source)?,
                 "source VM busy"
             );
             let next = replace_contents(&mut catalog, &target, &source, &allowed_extensions)?;
@@ -377,10 +369,7 @@ fn stopped(c: &Connection, ns: &str, id: &str) -> Result<(File, Vm)> {
     lock.lock()?;
     let v = load(c, ns, id)?;
     ensure!(v.dir() == dir && v.state == "stopped", "stop first");
-    ensure!(
-        !dir.join("changes").try_exists()?,
-        "storage recovery pending"
-    );
+    ensure!(!storage::pending(&v)?, "storage recovery pending");
     Ok((lock, v))
 }
 

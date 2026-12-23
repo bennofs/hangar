@@ -136,7 +136,7 @@ fn detach(v: &Vm, id: &str, a: &Attachment) -> Result<()> {
     // Cloud Hypervisor only requests ACPI ejection. Keep the pin until the
     // guest has acknowledged removal and the VMM has unmapped the device.
     let maps = verify(v)?.join("maps");
-    let watch = v.live.watch.as_ref().context("missing VMM watch")?;
+    let watch = v.runtime.watch.as_ref().context("missing VMM watch")?;
     let path = a.path(id);
     while fs::read_to_string(&maps)?
         .lines()
@@ -208,21 +208,21 @@ fn change(v: &mut Vm, slot: &str, reference: Option<&VolumeRef>) -> Result<()> {
 }
 
 pub fn disk(v: &mut Vm) -> Result<()> {
-    if v.live.devices["disk"].reference == v.machine.disk {
+    if v.live.devices["disk"].reference == v.machine.targets.disk {
         return Ok(());
     }
-    change(v, "disk", Some(&v.machine.disk.clone()))
+    change(v, "disk", Some(&v.machine.targets.disk.clone()))
 }
 
 pub fn pmems(v: &mut Vm) -> Result<()> {
     for id in v.live.devices.keys().cloned().collect::<Vec<_>>() {
         if let Some(slot) = id.strip_prefix("slot")
-            && !v.machine.pmem_links.contains_key(slot)
+            && !v.machine.targets.pmem_links.contains_key(slot)
         {
             change(v, &id, None)?;
         }
     }
-    for (slot, r) in v.machine.pmem_links.clone() {
+    for (slot, r) in v.machine.targets.pmem_links.clone() {
         let id = format!("slot{slot}");
         if !v.live.devices.contains_key(&id) {
             change(v, &id, Some(&r))?;

@@ -101,7 +101,7 @@ pub fn policy(v: &Vm) -> Result<()> {
             &v.iface(),
             &lease.guest.to_string(),
             &lease.prefix(),
-            v.machine.uplink,
+            v.machine.targets.uplink,
             startup_pool()?.weirwall,
         ),
     )
@@ -522,6 +522,7 @@ pub fn reciprocal(v: &Vm, i: &str, link: &Link, other: &Vm) -> bool {
         && other.id == link.vm
         && other
             .machine
+            .targets
             .links
             .get(&link.key())
             .is_some_and(|back| back.vm == v.id && back.key() == i)
@@ -658,7 +659,7 @@ mod tests {
             vlan: Some(47),
         };
         assert!(!reciprocal(&a, "0.12", &link, &b));
-        b.machine.links.insert(
+        b.machine.targets.links.insert(
             "1.47".into(),
             Link {
                 vm: a.id.clone(),

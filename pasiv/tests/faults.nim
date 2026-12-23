@@ -147,6 +147,38 @@ proc checkIndependent(path, source, target: string, expected: JsonNode) =
 proc flock(fd, operation: cint): cint {.importc, header: "<sys/file.h>".}
 var exclusive {.importc: "LOCK_EX", header: "<sys/file.h>".}: cint
 
+proc storageConcurrency() =
+  # Competing intent can commit while a file edit is staged. A stale
+  # publisher must restore the tail without overwriting the newer spec.
+  let id = createVm(%*{"volumes":{"root":{"size_bytes":8192}}})
+  let dir = store / runtimeId(id)
+  let data = repeat('a', 4096) & repeat('b', 4096)
+  writeFile(dir / "disk", data)
+  let current = vm(id)
+  let smaller = current["spec"].copy()
+  smaller["volumes"]["root"]["size_bytes"] = %4096
+  let gate = open(dir / "hold-edit", fmWrite)
+  doAssert flock(gate.getFileHandle(), exclusive) == 0
+  let stream = request("update", %*{"kind":"vm","id":id,
+    "generation":current["generation"],"spec":smaller})
+  defer: stream.close()
+  try:
+    eventually getFileSize(dir / "disk") == 4096
+    let changed = current["spec"].copy()
+    changed["guest_checkpoint"] = %true
+    updateVm(id, current["generation"].getInt, changed)
+  finally:
+    gate.close()
+    removeFile(dir / "hold-edit")
+  doAssert "expected generation" in stream.receive()["error"].str
+  let after = vm(id)
+  doAssert after["generation"].getInt == current["generation"].getInt + 1
+  doAssert after["spec"]["guest_checkpoint"].bval
+  doAssert after["spec"]["volumes"] == current["spec"]["volumes"]
+  doAssert readFile(dir / "disk") == data
+  doAssert not dirExists(dir / "changes")
+  deleteVm(id)
+
 proc checkpointConcurrency() =
   # Hold the worker at sparse file processing to test the command loop
   # without relying on the relative speed of the client and host storage.
@@ -636,6 +668,7 @@ if existsEnv("PASIV_CRASHES_ONLY"):
   quit(0)
 
 lockTests()
+storageConcurrency()
 checkpointConcurrency()
 
 block:
