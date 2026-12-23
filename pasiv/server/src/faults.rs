@@ -17,7 +17,7 @@ pub(super) use enabled::*;
 
 #[cfg(feature = "fault-injection")]
 mod enabled {
-    use crate::{Access, State, Vm, catalog, root, runtime, volumes};
+    use crate::{Access, State, Vm, catalog, root, runtime, storage_root, volumes};
     use anyhow::{Context, Result, ensure};
     use pasiv_guest::inject_fault;
     use rusqlite::Connection;
@@ -150,7 +150,7 @@ mod enabled {
 
     fn check_storage(expected: BTreeSet<PathBuf>) -> Result<()> {
         let mut dirs = BTreeSet::new();
-        for entry in fs::read_dir(root())? {
+        for entry in fs::read_dir(storage_root())? {
             let entry = entry?;
             if entry.file_type()?.is_dir() && entry.file_name() != "templates" {
                 dirs.insert(entry.path());

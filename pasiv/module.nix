@@ -105,6 +105,7 @@ in {
     systemd.services.pasiv = {
       wantedBy = [ "multi-user.target" ];
       after = [ "network.target" "systemd-modules-load.service" ];
+      unitConfig.RequiresMountsFor = "/var/lib/pasiv/storage";
       reloadTriggers = [ incoming ];
       environment.PASIV_INCOMING_RULES_FILE = "/etc/pasiv/incoming.nft";
       serviceConfig = {

@@ -152,7 +152,7 @@ proc storageAdmission() =
   # Hold the only worker after materializing a resize. The fifth waiting
   # request must fail before reserving an ID or publishing any catalog state.
   let id = createVm(%*{"volumes":{"root":{"size_bytes":4096}}})
-  let dir = store / runtimeId(id)
+  let dir = storage / runtimeId(id)
   let gate = open(dir / "hold-edit", fmWrite)
   doAssert flock(gate.getFileHandle(), exclusive) == 0
   let resize = request("update", %*{"kind":"vm","id":id,"generation":1,
@@ -195,7 +195,7 @@ proc storageConcurrency(point = "") =
   # Competing intent can commit while a file edit is staged. A stale
   # publisher must restore the tail without overwriting the newer spec.
   let id = createVm(%*{"volumes":{"root":{"size_bytes":8192}}})
-  let dir = store / runtimeId(id)
+  let dir = storage / runtimeId(id)
   let data = repeat('a', 4096) & repeat('b', 4096)
   writeFile(dir / "disk", data)
   let current = vm(id)
@@ -246,7 +246,7 @@ proc checkpointConcurrency() =
   api("checkpoint", %*{"vm":id})
   let slot = status(id)["checkpoints"].elems[^1]["id"]
   api("pause", %*{"vm":id})
-  let path = store / runtimeId(id) / "hold-sparse"
+  let path = storage / runtimeId(id) / "hold-sparse"
   let gate = open(path, fmWrite)
   var locked = true
   defer:
@@ -295,7 +295,7 @@ proc atomicReplace() =
   let saved = status(source)["checkpoints"]
   doAssert saved.len == 2
   let checkpoint = "checkpoint-" & saved[1]["id"].str
-  writeFile(store / runtimeId(source) / "tpm-state", "tpm")
+  writeFile(storage / runtimeId(source) / "tpm-state", "tpm")
   let after = vmHash(source)
   doAssert before != after
   let replace = %*{"vm": target, "from": source, "if_hash": before}
@@ -310,7 +310,7 @@ proc atomicReplace() =
   doAssert vmHash(target) == before and vmHash(source) == after
   expectError("replace", %*{"vm": target, "from": source, "if_hash": after})
   block:
-    let fd = posix.open((store / runtimeId(source)).cstring, posix.O_RDONLY)
+    let fd = posix.open((storage / runtimeId(source)).cstring, posix.O_RDONLY)
     doAssert fd >= 0
     defer: discard posix.close(fd)
     doAssert flock(fd, exclusive) == 0
@@ -319,12 +319,12 @@ proc atomicReplace() =
   let replaced = api("replace", replace)
   doAssert replaced == vm(target) and replaced["spec"]["frozen"].bval
   doAssert replaced["vm"] == %target and status(target)["network"] == network
-  doAssert not dirExists(store / runtimeId(target))
+  doAssert not dirExists(storage / runtimeId(target))
   doAssert replaced["status"]["checkpoints"] == saved
   doAssert vmHash(target) == after and vmHash(source) == after
   expectError("replace", replace)
   for name in ["disk", "tpm-state", checkpoint / "disk", checkpoint / "state/pmem"]:
-    checkIndependent(store / runtimeId(source) / name, source, target, after)
+    checkIndependent(storage / runtimeId(source) / name, source, target, after)
   setVm(source, false)
   doAssert vmHash(source) != after
   setVm(source, false, links)
@@ -470,14 +470,14 @@ proc scenario(op: string, point = "", mode = discover): seq[string] =
   else:
     doAssert after.len == 2 and vm(source)["generation"] == %2
   if op == "restore":
-    doAssert not fileExists(store / runtimeId(source) / "disk.before")
+    doAssert not fileExists(storage / runtimeId(source) / "disk.before")
   if op == "resize" and not appliedResize:
     awaitOnline(source)
   if op == "checkpoint":
     doAssert status(source)["checkpoints"].len == 0
-    for path in walkPattern(store / runtimeId(source) / "checkpoint-*"):
+    for path in walkPattern(storage / runtimeId(source) / "checkpoint-*"):
       doAssert false, "orphaned checkpoint: " & path
-    for path in walkPattern(store / runtimeId(source) / "jail/save/*"):
+    for path in walkPattern(storage / runtimeId(source) / "jail/save/*"):
       doAssert false, "orphaned snapshot file: " & path
   if crashed:
     exerciseRecovered(after)

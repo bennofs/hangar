@@ -4,7 +4,7 @@ use crate::faults;
 use crate::{
     Access, Backend, BootMode, Start, State, Vm, add_properties, bind_closure, broker,
     check_output, devices, diagnostic, exec_unit, ignore_not_found, network, poll, random,
-    readable, root, run, start_unit, volumes,
+    readable, run, start_unit, storage_root, volumes,
 };
 use anyhow::{Context, Result, bail, ensure};
 use pasiv_guest::{
@@ -609,7 +609,7 @@ struct Template {
 }
 
 fn acquire_template(vm: &Vm, kvm: Option<&str>) -> Result<Template> {
-    let dir = root().join("templates").join(slot(vm));
+    let dir = storage_root().join("templates").join(slot(vm));
     fs::create_dir_all(&dir)?;
     let hash = fingerprint(vm, kvm)?;
     let lock = File::open(&dir)?;

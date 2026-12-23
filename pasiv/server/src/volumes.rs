@@ -4,7 +4,7 @@
 use crate::faults;
 use crate::{
     Backend, Machine, Saved, SpecUpdate, State, Vm, catalog, ignore_not_found, lock_file, random,
-    root,
+    storage_root,
 };
 use anyhow::{Context, Result, ensure};
 use pasiv_guest::send;
@@ -735,7 +735,7 @@ impl Snapshot {
                 files: BTreeMap::new(),
             });
         }
-        let dir = directory(&File::open(root())?, vm.storage())?;
+        let dir = directory(&File::open(storage_root())?, vm.storage())?;
         let files = pin(&dir, vm)?;
         Ok(Self {
             vm: vm.resource(),
@@ -911,14 +911,14 @@ pub fn size(spec: &Volume) -> Result<u64> {
     if let Some(n) = spec.size_bytes {
         return Ok(n);
     }
-    let stat = rustix::fs::statvfs(root())?;
+    let stat = rustix::fs::statvfs(storage_root())?;
     Ok(stat.f_blocks * stat.f_frsize)
 }
 
 fn create(path: &Path, spec: &Volume) -> Result<()> {
     let f = File::create_new(path)?;
     f.set_len(size(spec)?)?;
-    // The catalog directory is root-only. Inside the jail the mount flags
+    // The storage directory is under a root-only parent. Inside the jail the mount flags
     // enforce each grant independently of the VMM's transient uid.
     f.set_permissions(fs::Permissions::from_mode(0o666))?;
     Ok(())
@@ -1033,7 +1033,7 @@ pub fn vm_hash(vm: &Vm) -> Result<String> {
     ensure!(vm.state == State::Stopped, "stop first");
     let mut hash = blake3::Hasher::new_derive_key("pasiv VM contents v1");
     let mut buf = vec![0; CHUNK];
-    let dir = directory(&File::open(root())?, vm.storage())?;
+    let dir = directory(&File::open(storage_root())?, vm.storage())?;
     let files = sources(&dir, &vm.checkpoints)?;
     // Frozen is local lifecycle policy, retained by replace.
     let mut contents = vm.machine.clone();

@@ -21,6 +21,9 @@ if existsEnv("PASIV_TEST_IDS"):
 example "Create a VM and inspect its resource":
   let machine = api("create", %*{"kind": "vm", "spec": {}})
   let vmId = machine["vm"]
+  let vmDir = storage / runtimeId(vmId.str)
+  doAssert fileExists(store / "catalog.db")
+  doAssert fileExists(vmDir / "disk")
   doAssert machine["status"]["state"] == %"stopped"
   doAssert machine["spec"]["uplink"] == %"none"
   doAssert machine["spec"]["links"] == newJObject()
@@ -41,6 +44,7 @@ example "Create a VM and inspect its resource":
   doAssert machine in api("get", %*{"kind": "namespace", "id": ""})["vms"]
   doAssert api("get", %*{"kind": "vm", "id": vmId}) == machine
   deleteVm(vmId.str)
+  doAssert not dirExists(vmDir)
 
 example "Boot a blank disk into the tools initrd and run a command":
   let machine = api("create", %*{"kind": "vm", "spec": {}})
@@ -281,7 +285,7 @@ example "Tools use host RAM and disk boots honor the configured target":
 
 example "Reuse tools templates across disk RAM targets with the same NIC count":
   if hostMiB() >= 1024:
-    let templates = store / "templates"
+    let templates = storage / "templates"
     let marker = templates / "firecracker-plain-tools-2nic" / "hash"
     let id = createVm()
     api("start", %*{"vm": id, "initrd": true})
@@ -359,7 +363,7 @@ example "Reuse the pre-disk checkpoint and keep late module loading available":
     eventually status(id)["memory_mib"] == %hostMiB()
     let boot = exec(id, "cat /proc/sys/kernel/random/boot_id")
     let fixed = if backend == "firecracker": "" else: "-" & $hostMiB() & "mib"
-    let slot = store / "templates" / (backend & "-plain-linux-2nic" & fixed)
+    let slot = storage / "templates" / (backend & "-plain-linux-2nic" & fixed)
     let backing = slot / "state" / (if backend == "firecracker": "ram" else: "memory-ranges")
     let before = getFileInfo(backing).id
     api("stop", %*{"vm": id})
@@ -423,7 +427,7 @@ chmod +x /mnt/.pasiv-init
 """)
   let pending = request("start", %*{"vm":id})
   proc waiting(): bool =
-    let disk = open(store / runtimeId(id) / "disk")
+    let disk = open(storage / runtimeId(id) / "disk")
     defer: disk.close()
     var marker = newString(7)
     disk.readBuffer(addr marker[0], marker.len) == marker.len and marker == "waiting"
@@ -516,7 +520,7 @@ example "Resize backing storage without starting a supervisor":
       "spec":{"volumes":{"root":{"size_bytes":4096 * (generation + 1)}}}})
   doAssert status(id)["applied_generation"] == %9
   doAssert vm(id)["spec"]["volumes"]["root"]["id"] == original
-  doAssert getFileSize(store / runtimeId(id) / "disk") == 4096 * 9
+  doAssert getFileSize(storage / runtimeId(id) / "disk") == 4096 * 9
   deleteVm(id)
 
 example "Clone only owned volumes and recheck disk permissions for copies":
@@ -530,14 +534,14 @@ example "Clone only owned volumes and recheck disk permissions for copies":
   change(owner, %*{"volumes":volumes})
   let external = %*{"volume":"logs","vm":owner}
   let local = %*{"volume":"root"}
-  let fixture = store / runtimeId(owner) / "volume-logs"
+  let fixture = storage / runtimeId(owner) / "volume-logs"
   let file = open(fixture, fmReadWriteExisting)
   file.write("volume contents")
   file.close()
   let fields = %*{"vm":owner,"source":{"volume":"logs"},"destination":local,
     "source_offset":0,"destination_offset":4096,"length":4096}
   api("clone_range", fields)
-  let disk = open(store / runtimeId(owner) / "disk")
+  let disk = open(storage / runtimeId(owner) / "disk")
   disk.setFilePos(4096)
   var contents = newString(15)
   doAssert disk.readChars(contents) == contents.len
@@ -588,7 +592,7 @@ example "Resize live disk views independently and protect mapped PMEM on both ba
     let request = %*{"kind":"vm","id":owner,"generation":before["generation"],"spec":smaller}
     expectError("update", request)
     doAssert vm(owner) == before
-    let path = store / runtimeId(owner) / "volume-data"
+    let path = storage / runtimeId(owner) / "volume-data"
     doAssert getFileSize(path) == 67108864
     api("pause", %*{"vm":id})
     expectError("update", request)
@@ -887,7 +891,7 @@ if existsEnv("PASIV_IMAGES"):
     example "Boot the installed image with " & mode:
       let p = createVm(%*{"mode": mode, "backend": "cloud-hypervisor", "uplink": "shared"})
       let image = getEnv(if mode == "linux": "SYSTEMD_IMAGE" else: "UEFI_IMAGE")
-      let disk = store / runtimeId(p) / "disk"
+      let disk = storage / runtimeId(p) / "disk"
       # Test fixtures are trusted raw images. Never mount a VM disk here.
       doAssert execCmd("dd if=" & quoteShell(image) & " of=" & disk & " conv=notrunc bs=1M status=none") == 0
       api("start", %*{"vm": p})
@@ -1048,8 +1052,8 @@ if existsEnv("PASIV_SNAPSHOTS"):
     killAndWait(src)
     let dst = api("copy", %*{"vm": src})["vm"].str
     let checkpoint = "checkpoint-" & status(src)["checkpoints"].elems[^1]["id"].str
-    let ram = store / runtimeId(src) / checkpoint / "state/ram"
-    let copied = store / runtimeId(dst) / checkpoint / "state/ram"
+    let ram = storage / runtimeId(src) / checkpoint / "state/ram"
+    let copied = storage / runtimeId(dst) / checkpoint / "state/ram"
     doAssert execCmd("test ! " & ram & " -ef " & copied & " && test $(stat -c %u:%a " & ram & ") = 0:444") == 0
     api("restore", %*{"vm": src})
     # Even root cannot write the backing through the jail mount.

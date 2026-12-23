@@ -594,7 +594,7 @@ impl Vm {
     }
 
     fn dir(&self) -> PathBuf {
-        root().join(self.storage())
+        storage_root().join(self.storage())
     }
 
     fn unit(&self) -> String {
@@ -965,6 +965,10 @@ fn root() -> PathBuf {
     PathBuf::from("/var/lib/pasiv")
 }
 
+fn storage_root() -> PathBuf {
+    root().join("storage")
+}
+
 fn lock_file(name: &str) -> Result<File> {
     let f = File::options()
         .create(true)
@@ -1021,7 +1025,7 @@ fn root() -> PathBuf {
     thread_local! {
         static ROOT: Directory = {
             let path = env::temp_dir().join(random(12).unwrap());
-            fs::create_dir(&path).unwrap();
+            fs::create_dir_all(path.join("storage")).unwrap();
             Directory(path)
         };
     }

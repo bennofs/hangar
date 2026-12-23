@@ -2,7 +2,8 @@
 use crate::{
     Access, Kind, Machine, MetadataSpec, Owner, Runtime, SpecUpdate, State, Vm, VmStatus, broker,
     check_generation, coordination, ignore_not_found, internal_id, network, random,
-    require_extension, root, startup_pool, supervisor, validate_namespace, volumes, watches,
+    require_extension, root, startup_pool, storage_root, supervisor, validate_namespace, volumes,
+    watches,
 };
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, Transaction, TransactionBehavior::Immediate, params};
@@ -24,10 +25,16 @@ const MAX_OBJECT_BYTES: usize = 64 << 20;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub fn init() -> Result<()> {
+    fs::create_dir_all(storage_root())?;
     let mut conn = db()?;
     schema(&conn)?;
     configure_ids(&mut conn, startup_pool()?)?;
     for vm in all_vms(&conn)? {
+        ensure!(
+            vm.dir().is_dir(),
+            "missing VM storage at {} (check the storage mount or migrate the old layout offline)",
+            vm.dir().display()
+        );
         volumes::recover_pending(&conn, &vm)?;
     }
     // Only the broker stages and retires VM storage. Replay before accepting requests.
@@ -35,6 +42,12 @@ pub fn init() -> Result<()> {
         .prepare("SELECT vm FROM storage_journal")?
         .query_map([], |row| row.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    for id in &ids {
+        ensure!(
+            !root().join(id).try_exists()?,
+            "move journaled VM storage {id} into storage/ offline before recovery"
+        );
+    }
     DB.set(Catalog::new(conn))
         .map_err(|_| anyhow::anyhow!("duplicate catalog"))?;
     for id in ids {
@@ -592,7 +605,7 @@ fn remove_journaled_storage(id: &str) -> Result<()> {
         "invalid provisioning VM ID"
     );
     // A crash can precede mkdir or follow an earlier cleanup attempt.
-    ignore_not_found(fs::remove_dir_all(root().join(id)))?;
+    ignore_not_found(fs::remove_dir_all(storage_root().join(id)))?;
     let mut conn = shared().lock();
     let tx = write_tx(&mut conn)?;
     fault_point!("lock.catalog.rollback");
