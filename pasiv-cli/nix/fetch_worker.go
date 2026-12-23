@@ -49,7 +49,9 @@ func prefetch(dir, ref string) prefetched {
 	if ref != "nixpkgs" {
 		config += "\nflake-registry ="
 	}
-	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + dir, "XDG_CACHE_HOME=" + dir + "/cache", "SSL_CERT_FILE=" + os.Getenv("SSL_CERT_FILE"), "NIX_CONFIG=" + config}
+	// The coordinator NixOS registry pins nixpkgs to its own system source.
+	// Resolve the public registry used by guests, including its tarball cache.
+	cmd.Env = []string{"NIX_CONF_DIR=" + dir, "PATH=" + os.Getenv("PATH"), "HOME=" + dir, "XDG_CACHE_HOME=" + dir + "/cache", "SSL_CERT_FILE=" + os.Getenv("SSL_CERT_FILE"), "NIX_CONFIG=" + config}
 	cmd.Stderr = os.Stderr
 	var result prefetched
 	check(json.Unmarshal(must(cmd.Output()), &result))

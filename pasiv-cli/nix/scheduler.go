@@ -192,16 +192,16 @@ func (s *Store) realise(drv string, g *buildGraph) []string {
 
 // Newline-framed control messages with explicitly sized binary source bodies.
 type Request struct {
-	Hints         []fetchHint `json:",omitempty"`
-	DirectFetcher bool        `json:",omitempty"`
-	Boot          string      `json:",omitempty"`
-	Roots         []string    `json:",omitempty"`
-	Private       []Extent    `json:",omitempty"`
-	Round         int         `json:",omitempty"`
-	Pins          []Extent    `json:",omitempty"`
-	Op, Path      string
-	Paths         []string
-	Since         int
+	Hints []fetchHint `json:",omitempty"`
+
+	Boot     string   `json:",omitempty"`
+	Roots    []string `json:",omitempty"`
+	Private  []Extent `json:",omitempty"`
+	Round    int      `json:",omitempty"`
+	Pins     []Extent `json:",omitempty"`
+	Op, Path string
+	Paths    []string
+	Since    int
 }
 type Upload struct {
 	Refs   []string
@@ -212,10 +212,10 @@ type Upload struct {
 	Drv    json.RawMessage
 }
 type Response struct {
-	Release *Release      `json:",omitempty"`
-	Fetcher *fetcherImage `json:",omitempty"`
-	Paths   []string
-	View    View
+	Release     *Release `json:",omitempty"`
+	FetcherPath string   `json:",omitempty"`
+	Paths       []string
+	View        View
 }
 
 func message(r *bufio.Reader, v any) {
@@ -362,7 +362,9 @@ func (s *Store) serve(in io.Reader, out io.Writer) {
 	if req.Op == "online" {
 		reply.View = s.view(0)
 		if s.FetcherCache {
-			reply.Fetcher = s.offerFetcher(req.DirectFetcher)
+			if p := s.fetcher().Image; s.Objects[p] != nil {
+				reply.FetcherPath = p
+			}
 			if db := s.databaseSeed(); db.Generation != 0 && db.Generation == s.Generation {
 				reply.View.Database = &db
 			}

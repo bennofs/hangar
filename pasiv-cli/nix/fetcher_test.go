@@ -11,59 +11,55 @@ import (
 
 func TestFetcherPublication(t *testing.T) {
 	s := fixture(t)
+	isolateNix(t, t.TempDir())
 	s.Clients = []string{"a"}
 	check(os.Mkdir(s.State+"/builders", 0700))
 	check(os.Mkdir(s.State+"/reports", 0700))
-	s.FetcherCache = true
 	s.peer = "a"
-	online := func() *fetcherImage {
+	s.FetcherCache = true
+	online := func() string {
 		var out bytes.Buffer
-		s.serve(strings.NewReader(`{"Op":"online","Boot":"test","Fetcher":{"Data":{"Length":4096}}}`+"\n"), &out)
-		return receive(bufio.NewReader(&out), nil).Result.Fetcher
+		s.serve(strings.NewReader(`{"Op":"online","Boot":"test","FetcherPath":"untrusted"}`+"\n"), &out)
+		return receive(bufio.NewReader(&out), nil).Result.FetcherPath
 	}
-	if online() != nil {
+	if online() != "" {
 		t.Fatal("client supplied a cache")
 	}
-	image := bytes.Repeat([]byte{1}, block)
-	s.publishFetcher(image)
-	first := *online()
-	dst := s.State + "/copy"
-	s.copyFetcher(first, dst)
-	if !bytes.Equal(must(os.ReadFile(dst)), image) {
+	image := s.State + "/" + fetcherName
+	publish := func(data []byte) {
+		check(os.WriteFile(image, data, 0600))
+		s.publishSources(image, sourceList{})
+	}
+	data := bytes.Repeat([]byte{1}, block)
+	publish(data)
+	first := online()
+	if first != run(nil, "nix-store", "--store", s.State+"/nix", "--print-fixed-path", "--recursive", "sha256", s.Objects[first].Hash, fetcherName) {
+		t.Fatal("incorrect Nix source path")
+	}
+	if got := s.Objects[first].Tree; got.Kind != 'f' || !bytes.Equal(readAt(s.f, got.Offset, got.Size), data) {
 		t.Fatal("wrong image")
 	}
-	rejected(t, func() { s.publishFetcher(nil) })
-	if *online() != first {
-		t.Fatal("failed refresh lost current image")
+	rejected(t, func() { publish(nil) })
+	if online() != first {
+		t.Fatal("failed refresh lost image")
 	}
-	image[0]++
-	s.publishFetcher(image)
-	second := *online()
-	if first.Data == second.Data {
-		t.Fatal("overwrote current slot")
+	publish(data)
+	if s.Generation != 1 {
+		t.Fatal("duplicate generation")
 	}
-	s.copyFetcher(first, dst)
-	s.publish(map[string]*Object{prefix + strings.Repeat("a", 32) + "-file": {Tree: &Node{Kind: 'f', Offset: s.reserve(block), Size: 12}}})
+	data[0]++
+	publish(data)
+	second := online()
+	if second == first || len(s.reportedRoots()) != 1 || s.reportedRoots()[0] != second {
+		t.Fatal("incorrect image rotation")
+	}
 	s.collect(nil)
-	slots := s.fetcherSlots()
-	held := []Extent{slots.Active, slots.Spare}
-	if bytesIn(subtract(held, s.Retired)) != bytesIn(held) {
-		t.Fatal("GC retired cache slots")
-	}
-	image[0]++
-	s.publishFetcher(image)
-	third := *online()
-	if third.Data != first.Data {
-		t.Fatal("did not reuse spare slot")
-	}
-	rejected(t, func() { s.copyFetcher(first, dst) })
-	s.copyFetcher(third, dst)
-	if !bytes.Equal(must(os.ReadFile(dst)), image) {
-		t.Fatal("wrong refreshed image")
+	if s.Objects[first] != nil || s.Objects[second] == nil {
+		t.Fatal("wrong image collected")
 	}
 }
 
-func TestDirectFetcherPinsAcrossRotation(t *testing.T) {
+func TestLegacyFetcherPins(t *testing.T) {
 	s := fixture(t)
 	s.EnrollmentAddress = ":9601"
 	vm := strings.Repeat("b", 24)
@@ -79,28 +75,18 @@ func TestDirectFetcherPinsAcrossRotation(t *testing.T) {
 		}
 		return "active"
 	})
-	publish := func(b byte) { s.publishFetcher(bytes.Repeat([]byte{b}, block)) }
-	publish(1)
-	first := s.offerFetcher(true)
-	if first == nil || !first.Direct || s.offerFetcher(false).Direct {
-		t.Fatal("missing or unsolicited lease")
-	}
-	s.offerFetcher(true)
-	if len(s.fetcherSlots().Readers[first.Data.Offset]) != 1 {
-		t.Fatal("duplicate lease")
-	}
-	publish(2)
-	publish(3)
-	if got := readAt(s.f, first.Data.Offset, 1)[0]; got != 1 {
-		t.Fatal("active image overwritten")
-	}
-	if len(s.fetcherSlots().Extra) != 1 {
-		t.Fatal("lost pinned image")
+	e := Extent{2 * block, block}
+	save(s.State+"/fetcher-slots", map[string]any{"Active": e, "Readers": map[int64][]string{e.Offset: {vm}}})
+	save(s.State+"/fetcher", fetcherManifest{Image: "new"})
+	if got := s.legacyFetcherPins(); len(got) != 1 || got[0] != e {
+		t.Fatal("lost pre-upgrade reader")
 	}
 	stopped.Store(true)
-	publish(4)
-	if len(s.fetcherSlots().Extra) != 0 || len(s.fetcherSlots().Readers) != 0 {
-		t.Fatal("stopped reader retained")
+	if len(s.legacyFetcherPins()) != 0 {
+		t.Fatal("retained stopped reader")
+	}
+	if _, err := os.Stat(s.State + "/fetcher-slots"); !os.IsNotExist(err) {
+		t.Fatal("legacy leases remain")
 	}
 }
 

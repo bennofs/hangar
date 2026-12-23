@@ -65,7 +65,7 @@ func (s *Store) writeSource(cache string, item cachedSource) {
 	check(cmd.Wait())
 }
 
-func (s *Store) sourceImage(base string, list sourceList) []byte {
+func (s *Store) sourceImage(base string, list sourceList) bool {
 	dir := must(os.MkdirTemp("", "pasiv-snapshot-"))
 	defer os.RemoveAll(dir)
 	cache := dir + "/cache"
@@ -78,9 +78,10 @@ func (s *Store) sourceImage(base string, list sourceList) []byte {
 	image := dir + "/cache.erofs"
 	run(nil, "mkfs.erofs", "--quiet", "-b4096", image, cache)
 	if must(os.Stat(image)).Size() > maxFetcherImage {
-		return nil
+		return false
 	}
-	return must(os.ReadFile(image))
+	s.publishSources(image, list)
+	return true
 }
 
 func (list *sourceList) trim(objects map[string]*Object) {
@@ -98,8 +99,7 @@ func (list *sourceList) trim(objects map[string]*Object) {
 func (s *Store) snapshot(base string, list sourceList, refresh bool) {
 	list.trim(s.Objects)
 	for {
-		if data := s.sourceImage(base, list); data != nil {
-			s.publishSources(data, list)
+		if s.sourceImage(base, list) {
 			return
 		}
 		require(len(list.LRU) > 0, "nixpkgs cache exceeds image limit")
@@ -138,7 +138,7 @@ func (c Config) refreshLatest() {
 		obj = s.local(dir + "/store" + p)
 	}
 	require(obj.Hash == hex.EncodeToString(hash), "nixpkgs hash mismatch")
-	list := s.fetcherSlots().Sources
+	list := s.fetcher().Sources
 	list.Alias = result.Original.URL
 	list.pin(cachedSource{Key: result.key(), Path: p, LastModified: result.Locked.LastModified})
 	s.publishSource(p, obj)
@@ -154,9 +154,8 @@ func (c Config) refreshLatest() {
 // acquire a build slot for a hit.
 func (c Config) touchSource(h fetchHint) bool {
 	key := h.key()
-	defer lock(c.State + "/fetcher.lock")()
-	slots := c.fetcherSlots()
-	list := &slots.Sources
+	manifest := c.fetcher()
+	list := &manifest.Sources
 	if list.Latest.Key == key || list.Alias == key {
 		return true
 	}
@@ -174,7 +173,7 @@ func (c Config) touchSource(h fetchHint) bool {
 		}
 	}
 	if changed {
-		save(c.State+"/fetcher-slots", slots)
+		save(c.State+"/fetcher", manifest)
 	}
 	return true
 }
@@ -184,7 +183,7 @@ func (c Config) learn(h fetchHint) {
 	defer c.poolSlots.acquire()()
 	s := openStore(c)
 	defer s.f.Close()
-	list := s.fetcherSlots().Sources
+	list := s.fetcher().Sources
 	result := s.launch(Job{Fetch: &h})
 	item := s.importFetch(h, result)
 	list.LRU = slices.DeleteFunc(list.LRU, func(old cachedSource) bool { return old.Key == item.Key })
@@ -201,7 +200,7 @@ func (c Config) refreshFetchers() {
 	peers := map[string]int{}
 	attempted := map[string]bool{}
 	_, seedErr := os.Stat(c.State + "/fetch-seed/nix")
-	ready := seedErr == nil
+	ready := seedErr == nil && c.fetcher().Image != ""
 	for {
 		select {
 		case <-refresh.C:

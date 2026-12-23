@@ -138,12 +138,16 @@ func (c Config) storeImage() *os.File {
 
 // Local images use their own loop devices, with no PMEM extents to pin.
 // The detached mount pins the autoclearing loop for the lifetime of its routes.
-func localEROFS(path string) *os.File {
+func loopEROFS(path string) int {
 	file := must(os.Open(path))
 	defer file.Close()
 	loop := loopDevice(file, os.O_RDONLY, unix.LO_FLAGS_READ_ONLY)
 	defer loop.Close()
-	mount := mountEROFS(loop.Name(), false)
+	return mountEROFS(loop.Name(), false)
+}
+
+func localEROFS(path string) *os.File {
+	mount := loopEROFS(path)
 	defer unix.Close(mount)
 	fd := must(unix.Openat(mount, ".", unix.O_DIRECTORY|unix.O_CLOEXEC, 0))
 	return os.NewFile(uintptr(fd), path)

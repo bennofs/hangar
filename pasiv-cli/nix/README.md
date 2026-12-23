@@ -91,8 +91,9 @@ on its own disk at `/etc/pasiv-nix-bootstrap.erofs`.
 ### Shared flake fetcher cache
 
 New managed coordinators enable `"FetcherCache":true`. At startup and
-45 minutes after each attempt, the coordinator prefetches the registry's
-`nixpkgs` in a fresh private cache and store. It publishes the verified source
+45 minutes after each attempt, the coordinator prefetches the public registry's
+`nixpkgs` in a fresh private cache and store, ignoring the coordinator's
+NixOS registry override. It publishes the verified source
 in the shared store and keeps the registry cache as the seed for an EROFS
 image. A failed refresh leaves the previous image available.
 
@@ -126,12 +127,10 @@ sources are retained in most-recently-used order, subject to a combined
 1 GiB learned NAR budget and the image limit. The current snapshot's sources
 are GC roots. Evicted paths follow normal store GC rules.
 
-Managed clients mount the image directly from read-only PMEM. The coordinator
-records the VM ID before issuing a mount lease and keeps old images until
-Pasiv confirms every reader has stopped without a checkpoint or been deleted.
-A client cannot release another reader’s lease or supply an image.
-Images are limited to 256 MiB each and count toward arena usage. Older
-clients and clients without a direct mount use a verified private copy.
+The coordinator publishes the full EROFS cache image (up to 256 MiB)
+as a regular Nix store file and roots the current path alongside its sources.
+After installing the store view, clients loop-mount that file read-only.
+StoreFS keeps the open backing file pinned across cache rotations and GC.
 If no image is available, Nix fetches as usual. New snapshots become
 available on the next cache mount.
 

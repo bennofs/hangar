@@ -47,7 +47,11 @@ func (s *Store) touch(paths []string) {
 func (s *Store) reportedRoots() []string {
 	var roots []string
 	if s.FetcherCache {
-		sources := s.fetcherSlots().Sources
+		manifest := s.fetcher()
+		if s.Objects[manifest.Image] != nil {
+			roots = append(roots, manifest.Image)
+		}
+		sources := manifest.Sources
 		for _, item := range append(sources.LRU, sources.Latest) {
 			if s.Objects[item.Path] != nil {
 				roots = append(roots, item.Path)
@@ -200,8 +204,7 @@ func (s *Store) autoCollect() {
 	if used*100 < capacity*high {
 		return
 	}
-	slots := s.fetcherSlots()
-	meta := bytesIn(s.Merged.metadata()) + bytesIn(slots.extents()) + s.databaseSeed().Data.Length
+	meta := bytesIn(s.Merged.metadata()) + bytesIn(s.legacyFetcherPins()) + s.databaseSeed().Data.Length
 	budget := capacity*low/100 - 2*block - meta - bytesIn(pool.Retired)
 	keep := s.lru(s.reportedRoots(), budget)
 	if len(keep) == len(s.Objects) {

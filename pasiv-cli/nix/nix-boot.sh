@@ -252,18 +252,14 @@ flake-registry = $XDG_CACHE_HOME/registry.json"
 
 fetcher_cache() {
     base=/run/pasiv-fetcher
-    [ -s /run/pasiv-fetcher.erofs ] || $bb mountpoint -q "$base/lower" || return 0
+    $bb mountpoint -q "$base/lower" || return 0
     if $bb mountpoint -q "$base/cache"; then
         use_fetcher_cache
         return 0
     fi
     scratch=$state/fetcher-cache
     mkdir -p "$base/lower" "$base/cache" "$scratch" || return 1
-    if ! $bb mountpoint -q "$base/lower"; then
-        mount -t erofs -o loop,ro,nodev,nosuid /run/pasiv-fetcher.erofs "$base/lower" || return 1
-    else
-        echo "Pasiv: mounted the coordinator's flake cache from PMEM" >&2
-    fi
+    echo "Pasiv: mounted the coordinator's flake cache from the store" >&2
     # A new lower image may have been published since the last boot.
     rm -rf "$scratch/upper" "$scratch/work"
     mkdir -p "$scratch/upper" "$scratch/work" || return 1

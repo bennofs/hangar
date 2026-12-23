@@ -54,11 +54,11 @@ func TestHintPolicy(t *testing.T) {
 func TestSourceLRU(t *testing.T) {
 	s := fixture(t)
 	list := sourceList{Latest: cachedSource{Key: "latest", Path: "pin"}, LRU: []cachedSource{{Key: "a", Path: "1"}, {Key: "b", Path: "2"}}}
-	save(s.State+"/fetcher-slots", fetcherSlots{Sources: list})
+	save(s.State+"/fetcher", fetcherManifest{Sources: list})
 	if !s.touchSource(fetchHint{Type: "github", Rev: "b"}) || s.touchSource(fetchHint{Type: "github", Rev: "missing"}) || !s.touchSource(fetchHint{Type: "github", Rev: "latest"}) {
 		t.Fatal("incorrect cache lookup")
 	}
-	got := s.fetcherSlots().Sources
+	got := s.fetcher().Sources
 	if got.Latest != list.Latest || got.LRU[0].Key != "b" || got.LRU[1].Key != "a" {
 		t.Fatal("wrong LRU", got)
 	}
