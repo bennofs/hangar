@@ -430,6 +430,7 @@ fn validate_request(r: &Request) -> Result<()> {
 }
 
 fn copy_vm(ns: &str, vm: &str, destination: &str) -> Result<Value> {
+    catalog::admit_creation()?;
     let before = catalog::load(&catalog::shared().lock(), ns, vm)?;
     let lock = File::open(before.dir())?;
     lock.lock_shared()?;
@@ -484,6 +485,7 @@ pub(super) fn create(
     allowed_extensions: &[String],
 ) -> Result<Value> {
     use serde_cbor::value::from_value;
+    catalog::admit_creation()?;
     match kind {
         Kind::Namespace => bail!("cannot create namespace"),
         Kind::Metadata => {

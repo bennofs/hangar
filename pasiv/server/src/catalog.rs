@@ -50,6 +50,15 @@ pub fn db() -> Result<Connection> {
     Ok(conn)
 }
 
+pub fn admit_creation() -> Result<()> {
+    let fs = rustix::fs::statvfs(root()).context("check catalog filesystem space")?;
+    ensure!(
+        fs.f_bavail.saturating_mul(fs.f_frsize) >= 50 * 1024 * 1024,
+        "catalog filesystem has less than 50 MiB available"
+    );
+    Ok(())
+}
+
 pub fn create_vm(
     ns: &str,
     machine: Machine,

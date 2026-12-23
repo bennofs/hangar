@@ -493,6 +493,10 @@ live in the catalog after one second, the broker requests a supervisor
 restart for recovery. Broker startup reconnects in the background. CPU policy
 is reapplied on launch and recovery.
 
+The broker rejects VM creation, VM copies and metadata creation when the
+catalog filesystem has less than 50 MiB available. It checks after any queue
+wait and reserves no space. Updates and deletion remain eligible.
+
 The broker admits one storage request at a time by default. Four more can
 wait in FIFO order. Further requests return `storage busy`. Set
 `PASIV_STORAGE_WORKERS` (positive) and `PASIV_STORAGE_WAITERS` (zero or more)
