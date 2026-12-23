@@ -10,7 +10,7 @@ let
         src = lib.fileset.toSource {
           root = ./.;
           fileset = lib.fileset.unions ([
-            ./Cargo.lock ./Cargo.toml ./server/Cargo.toml ./guest/Cargo.toml ./router/Cargo.toml ./pmem/Cargo.toml
+            ./Cargo.lock ./Cargo.toml ./server/Cargo.toml ./guest/Cargo.toml ./router/Cargo.toml ./gate/Cargo.toml
           ] ++ sources);
         };
         cargoExtraArgs = "--locked --offline " + flags;
@@ -25,7 +25,7 @@ let
     cargoBuildExtraArgs = lib.optionalString faultInjection "--features pasiv-guest/fault-injection";
   };
   guest = import ./guest { inherit pkgs init; };
-  host = build pkgs "pasiv" [ ./server/src ./router/src ./pmem/src ./guest/src/lib.rs ] "-p pasiv-server -p pasiv-router -p pasiv-pmem" {
+  host = build pkgs "pasiv" [ ./server/src ./router/src ./gate/src ./guest/src/lib.rs ] "-p pasiv-server -p pasiv-router -p pasiv-gate" {
     cargoBuildExtraArgs = lib.optionalString faultInjection "--features pasiv-server/fault-injection";
   };
   # Snapshot the host binaries for development builds.
@@ -34,7 +34,7 @@ let
     cp ${builtins.path {
       path = devBin;
       name = "pasiv-dev-bin";
-      filter = path: type: type == "regular" && builtins.elem (baseNameOf path) [ "pasivd" "pasiv-router" "pasiv-pmem" ];
+      filter = path: type: type == "regular" && builtins.elem (baseNameOf path) [ "pasivd" "pasiv-router" "pasiv-gate" ];
     }}/* $out/
     for exe in $out/*; do
       chmod +w "$exe"

@@ -162,11 +162,11 @@ impl Filesystem for Gate {
 
 fn main() -> Result<()> {
     use rustix::thread::{Gid, Uid, set_thread_gid, set_thread_groups, set_thread_uid};
-    let initial = env::args().nth(1).context("pmem state")?;
+    let initial = env::args().nth(1).context("gate state")?;
     let state: [u8; 2] = initial.as_bytes().try_into()?;
     ensure!(
         matches!(&state, b"-E" | [b'0' | b'1', b'A' | b'B' | b'E']),
-        "invalid pmem state"
+        "invalid gate state"
     );
     let gate = Gate(Arc::new(Mutex::new(state)), Arc::default());
     let listener = UnixListener::bind("pmem.sock")?;
@@ -181,7 +181,7 @@ fn main() -> Result<()> {
     let notifier = session.notifier();
     thread::Builder::new().spawn(move || {
         if let Err(e) = gate.control(listener, notifier) {
-            eprintln!("pmem control: {e}");
+            eprintln!("gate control: {e}");
             std::process::exit(1);
         }
     })?;

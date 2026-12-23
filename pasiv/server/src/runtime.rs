@@ -563,7 +563,7 @@ fn release_units(v: &Vm) -> Result<()> {
         v.unit(),
         format!("pasiv-dhcp-{}.service", v.id),
         tpm_unit(v),
-        devices::pmem_unit(v),
+        devices::gate_unit(v),
     ])
 }
 
@@ -631,7 +631,7 @@ pub(super) fn release_transient_units(units: &[String]) -> Result<()> {
 
 pub fn stop(v: &Vm) -> Result<()> {
     release_units(v)?;
-    devices::pmem_cleanup(v)?;
+    devices::gate_cleanup(v)?;
     fault_point!("runtime.units.released");
     network::remove(v)?;
     for name in ["jail", "tpm-jail"] {
@@ -680,9 +680,9 @@ fn launch(v: &mut Vm, state: Option<&Path>, building: bool) -> Result<PathBuf> {
             v.dir().display()
         ));
     }
-    devices::pmem_start(v, state)?;
-    property(&format!("BindsTo={}", devices::pmem_unit(v)));
-    property(&format!("After={}", devices::pmem_unit(v)));
+    devices::gate_start(v, state)?;
+    property(&format!("BindsTo={}", devices::gate_unit(v)));
+    property(&format!("After={}", devices::gate_unit(v)));
     property(&format!("BindPaths={}/pmem/gate:/pmem", v.dir().display()));
     property(&format!("RootDirectory={}", jail.display()));
     property(&format!("NetworkNamespacePath=/run/netns/{}", v.iface()));

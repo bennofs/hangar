@@ -342,6 +342,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "pasiv-gate"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "fuser",
+ "rustix",
+]
+
+[[package]]
 name = "pasiv-guest"
 version = "0.1.0"
 dependencies = [
@@ -354,15 +363,6 @@ dependencies = [
  "serde_json",
  "signal-hook",
  "socket2",
-]
-
-[[package]]
-name = "pasiv-pmem"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "fuser",
- "rustix",
 ]
 
 [[package]]

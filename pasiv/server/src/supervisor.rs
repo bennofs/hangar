@@ -132,7 +132,7 @@ pub fn serve(id: &str) -> Result<()> {
                     });
                 }
                 if vm.runtime.gate.is_none() {
-                    vm.runtime.gate = Some(devices::pmem_watch(&vm)?);
+                    vm.runtime.gate = Some(devices::gate_watch(&vm)?);
                 }
                 gate = Some(fds.len());
                 fds.push(readable(vm.runtime.gate.as_ref().unwrap()));
@@ -666,7 +666,7 @@ impl Vm {
             fs::create_dir(&dir)?;
             let gate = if kind == Capture::Full {
                 let _pins = devices::checkpoint(self)?;
-                let gate = devices::pmem_snapshot(self, guest)?;
+                let gate = devices::gate_snapshot(self, guest)?;
                 runtime::snapshot(self, &dir)?;
                 Some(gate)
             } else {
@@ -676,7 +676,7 @@ impl Vm {
             };
             if guest {
                 fault_point!("pmem.captured");
-                devices::pmem_complete(self, true)?;
+                devices::gate_complete(self, true)?;
                 pending = false;
                 fault_point!("pmem.completed");
             }
@@ -693,7 +693,7 @@ impl Vm {
         if result.is_err() {
             self.prune_checkpoints();
             let mut failure = if pending {
-                devices::pmem_complete(self, false).err()
+                devices::gate_complete(self, false).err()
             } else {
                 None
             };
@@ -828,14 +828,14 @@ impl Vm {
     fn recover(&mut self) -> Result<()> {
         match self.state {
             State::Running | State::Paused => {
-                // After emergency kill the pmem helper may itself be wedged.
+                // After emergency kill the checkpoint gate may itself be wedged.
                 // Tear it down before trying to negotiate another round.
                 if self.live.transition.is_some() || runtime::pid(self)? == 0 {
                     return self.shutdown();
                 }
                 start_serial(self)?;
-                if devices::pmem_pending(self)? {
-                    devices::pmem_complete(self, false)?;
+                if devices::gate_pending(self)? {
+                    devices::gate_complete(self, false)?;
                 }
                 runtime::recover(self)?;
             }
@@ -884,8 +884,8 @@ impl Vm {
                 self.cleanup()?;
                 return self.state(State::Stopped);
             }
-            if devices::pmem_pending(self)? {
-                devices::pmem_complete(self, false)?;
+            if devices::gate_pending(self)? {
+                devices::gate_complete(self, false)?;
             }
             return Ok(());
         }
@@ -921,12 +921,12 @@ impl Vm {
         if devices::poll_balloon(self) || changed || oom {
             save(self)?;
         }
-        if devices::pmem_pending(self)? {
+        if devices::gate_pending(self)? {
             if !load(&db()?, &self.namespace, &self.id)?
                 .machine
                 .guest_checkpoint
             {
-                devices::pmem_complete(self, false)?;
+                devices::gate_complete(self, false)?;
             } else {
                 match self.capture(true, Capture::Full) {
                     Ok(capture) => *pending = Some(capture),

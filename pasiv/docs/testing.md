@@ -2,7 +2,7 @@
 
 Run `./build` for the default flake package or `./build --dev` for a native
 Cargo build of the host binaries with the same Nix guest and runtime closure.
-Keep `pasiv-router` (DHCP and IPv6 advertisements) and `pasiv-pmem`
+Keep `pasiv-router` (DHCP and IPv6 advertisements) and `pasiv-gate`
 (checkpoint gate) beside the real `pasivd` executable. The daemon starts
 them directly as per-VM systemd services. Both builds arrange this automatically.
 The wrapper serializes builds across worktrees. Run

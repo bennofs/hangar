@@ -1,5 +1,5 @@
 [workspace]
-members = ["server", "guest", "router", "pmem"]
+members = ["server", "guest", "router", "gate"]
 resolver = "3"
 
 [workspace.dependencies]

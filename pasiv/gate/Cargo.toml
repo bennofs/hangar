@@ -1,5 +1,5 @@
 [package]
-name = "pasiv-pmem"
+name = "pasiv-gate"
 version = "0.1.0"
 edition = "2024"
 
@@ -9,7 +9,7 @@ fuser = { version = "0.22", default-features = false }
 rustix = { workspace = true, features = ["thread"] }
 
 [[bin]]
-name = "pasiv-pmem"
+name = "pasiv-gate"
 path = "src/main.rs"
 
 [lints]
