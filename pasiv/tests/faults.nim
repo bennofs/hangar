@@ -147,7 +147,7 @@ proc checkIndependent(path, source, target: string, expected: JsonNode) =
 proc flock(fd, operation: cint): cint {.importc, header: "<sys/file.h>".}
 var exclusive {.importc: "LOCK_EX", header: "<sys/file.h>".}: cint
 
-proc storageConcurrency() =
+proc storageConcurrency(point = "") =
   # Competing intent can commit while a file edit is staged. A stale
   # publisher must restore the tail without overwriting the newer spec.
   let id = createVm(%*{"volumes":{"root":{"size_bytes":8192}}})
@@ -162,15 +162,29 @@ proc storageConcurrency() =
   let stream = request("update", %*{"kind":"vm","id":id,
     "generation":current["generation"],"spec":smaller})
   defer: stream.close()
-  try:
-    eventually getFileSize(dir / "disk") == 4096
-    let changed = current["spec"].copy()
-    changed["guest_checkpoint"] = %true
-    updateVm(id, current["generation"].getInt, changed)
-  finally:
-    gate.close()
-    removeFile(dir / "hold-edit")
-  doAssert "expected generation" in stream.receive()["error"].str
+  template stageConflict() =
+    try:
+      eventually getFileSize(dir / "disk") == 4096
+      let changed = current["spec"].copy()
+      changed["guest_checkpoint"] = %true
+      updateVm(id, current["generation"].getInt, changed)
+    finally:
+      gate.close()
+      removeFile(dir / "hold-edit")
+  if point == "":
+    stageConflict()
+    doAssert "expected generation" in stream.receive()["error"].str
+  else:
+    # Interrupt rollback after re-extending the disk, before copying the tail.
+    let previous = restarts(brokerUnit)
+    inject point:
+      stageConflict()
+      eventually not fileExists(store / "fault")
+    if point.startsWith("crash:"):
+      eventually restarts(brokerUnit) > previous and listening(brokerSocket)
+    else:
+      doAssert "rollback.extended" in stream.receive()["error"].str
+      restartBroker()
   let after = vm(id)
   doAssert after["generation"].getInt == current["generation"].getInt + 1
   doAssert after["spec"]["guest_checkpoint"].bval
@@ -533,6 +547,7 @@ proc sweep() =
       doAssert invariants().len == 0
   for prefix in ["crash:", ""]:
     if prefix == "" and existsEnv("PASIV_CRASHES_ONLY"): continue
+    storageConcurrency(prefix & "rollback.extended")
     let running = createVm()
     let stopped = createVm()
     api("start", %*{"vm": running, "initrd": true})

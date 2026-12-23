@@ -577,7 +577,9 @@ pub fn with_edit(
             Ok(committed)
         }
         Err(e) => {
-            recover(&load(c, &before.namespace, &before.id)?)?;
+            load(c, &before.namespace, &before.id)
+                .and_then(|current| recover(&current))
+                .with_context(|| format!("volume edit failed: {e:#}; rollback failed"))?;
             Err(e)
         }
     }
@@ -607,12 +609,14 @@ pub fn rollback_restore(v: &Vm) -> Result<()> {
 // revision retires this undo record.
 #[derive(Serialize, Deserialize)]
 struct Undo {
-    generation: u64,
+    storage_revision: u64,
+    shrink_offsets: BTreeMap<String, u64>,
     restoring: bool,
     lengths: BTreeMap<String, u64>,
 }
 
-fn begin_edit(v: &Vm, restoring: bool) -> Result<()> {
+fn begin_edit(v: &Vm, next: Option<&Machine>) -> Result<()> {
+    let restoring = next.is_none();
     let dir = v.dir();
     let mut lengths = files(&dir)?
         .into_iter()
@@ -621,10 +625,23 @@ fn begin_edit(v: &Vm, restoring: bool) -> Result<()> {
     if restoring && dir.join("tpm-state").try_exists()? {
         lengths.insert("tpm-state".into(), dir.join("tpm-state").metadata()?.len());
     }
+    // A replay can find the original length already restored but the tail
+    // only partially copied. Record where to restart before touching the disk.
+    let mut shrink_offsets = BTreeMap::new();
+    if let Some(machine) = next {
+        for (name, volume) in &machine.volumes {
+            let file = filename(name);
+            let offset = size(volume)?;
+            if lengths.get(&file).is_some_and(|len| offset < *len) {
+                shrink_offsets.insert(file, offset);
+            }
+        }
+    }
     let changes = dir.join("changes");
     fs::create_dir(&changes)?;
     let undo = Undo {
-        generation: v.live.storage_revision,
+        storage_revision: v.live.storage_revision,
+        shrink_offsets,
         restoring,
         lengths,
     };
@@ -649,7 +666,7 @@ fn recover(v: &Vm) -> Result<()> {
     let changes = dir.join("changes");
     if changes.join("undo").try_exists()? {
         let undo: Undo = serde_cbor::from_slice(&fs::read(changes.join("undo"))?)?;
-        if undo.generation == v.live.storage_revision
+        if undo.storage_revision == v.live.storage_revision
             && (!undo.restoring || v.state == State::Restoring)
         {
             let mut names = files(&dir)?
@@ -666,16 +683,25 @@ fn recover(v: &Vm) -> Result<()> {
                 if old.try_exists()? {
                     fs::rename(old, path)?;
                 } else if let Some(len) = undo.lengths.get(&name) {
-                    if path.metadata()?.len() != *len {
-                        let f = File::options().write(true).open(&path)?;
-                        f.lock()?;
-                        let before = changes.join(format!("resize-{name}"));
-                        let current = f.metadata()?.len();
-                        f.set_len(*len)?;
-                        if current < *len && before.try_exists()? {
-                            copy_range(&File::open(before)?, &f, current, current, *len - current)?;
+                    let backup = changes.join(format!("resize-{name}"));
+                    let tail = if backup.try_exists()? {
+                        Some(
+                            *undo
+                                .shrink_offsets
+                                .get(&name)
+                                .context("missing shrink offset")?,
+                        )
+                    } else {
+                        None
+                    };
+                    if tail.is_some() || path.metadata()?.len() != *len {
+                        let file = File::options().write(true).open(&path)?;
+                        file.lock()?;
+                        file.set_len(*len)?;
+                        if let Some(offset) = tail {
+                            fault_point!("rollback.extended");
+                            copy_range(&File::open(backup)?, &file, offset, offset, *len - offset)?;
                         }
-                        f.unlock()?;
                     }
                 } else {
                     ignore_not_found(fs::remove_file(path))?;
@@ -696,7 +722,7 @@ pub fn files_changed(old: &Machine, new: &Machine) -> bool {
 }
 
 fn edit(before: &Vm, v: &Vm) -> Result<()> {
-    begin_edit(before, false)?;
+    begin_edit(before, Some(&v.machine))?;
     let dir = v.dir();
     for (name, old) in &before.machine.volumes {
         let file = filename(name);
@@ -741,7 +767,7 @@ pub fn restore(v: &mut Vm, src: &Path) -> Result<()> {
     unused(v)?;
     let dir = v.dir();
     let saved = files(src)?;
-    begin_edit(v, true)?;
+    begin_edit(v, None)?;
     for name in v
         .machine
         .volumes
