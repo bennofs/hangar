@@ -24,10 +24,13 @@ mod broker;
 mod catalog;
 mod coordination;
 mod devices;
+mod handoff;
 mod network;
 mod runtime;
+mod storage;
 mod supervisor;
 mod volumes;
+mod watches;
 
 fn main() -> Result<()> {
     let mut args = env::args().skip(1).peekable();
@@ -139,6 +142,7 @@ impl Default for BootConfig {
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 struct Machine {
+    cpu_weight: u16,
     #[serde(flatten)]
     boot: BootConfig,
     #[serde(flatten)]
@@ -193,6 +197,7 @@ impl Machine {
 impl Default for Machine {
     fn default() -> Self {
         Self {
+            cpu_weight: 100,
             boot: BootConfig::default(),
             extensions: BTreeMap::new(),
             targets: LiveConfig::default(),
@@ -275,7 +280,6 @@ fn require_extension(identifier: &str, allowed: &[String]) -> Result<()> {
 struct Vm {
     id_width: usize,
     namespace: String,
-    cpu_weight: u16,
     state: State,
     id: String,
     lease: Option<network::Lease>,
@@ -404,7 +408,6 @@ impl Vm {
             id_width,
             id,
             generation: 1,
-            cpu_weight: 100,
             state: State::Stopped,
             lease: None,
             machine,
@@ -420,6 +423,10 @@ impl Vm {
 
     fn validate(&self) -> Result<()> {
         let machine = &self.machine;
+        ensure!(
+            machine.cpu_weight <= 10000,
+            "CPU weight must be in 0..10000"
+        );
         if machine.targets.memory_mib != 0 || machine.targets.balloon_mib != 0 {
             devices::validate_memory(machine, supervisor::host_capacity()?.1)?;
         }
@@ -544,7 +551,7 @@ impl Vm {
                 "applied_generation":self.live.applied_generation,"errors":self.live.errors,
                 "boot_id":(self.state!=State::Stopped).then_some(&self.live.boot_id),
                 "disk":disk,"pmem_links":pmems,
-                "cpu_weight":self.cpu_weight,"state":self.state.public(),"running":self.state.running(),"exit":observed.exit,
+                "state":self.state.public(),"running":self.state.running(),"exit":observed.exit,
                 "memory_mib":observed.plugged_mib.filter(|_|self.state.running()),
                 "balloon_mib":observed.balloon_mib.filter(|_|self.state.running()),
                 "oom":(self.state.running() && !self.mode().firmware()).then_some(observed.oom),
@@ -721,11 +728,6 @@ enum BrokerOp {
         #[serde(deserialize_with = "de_vm_id")]
         vm: String,
     },
-    Cpu {
-        #[serde(deserialize_with = "de_vm_id")]
-        vm: String,
-        weight: u16,
-    },
     Metrics {},
     Vsock {
         #[serde(deserialize_with = "de_vm_id")]
@@ -842,7 +844,9 @@ struct SpecUpdate {
 struct VmRequest {
     namespace: String,
     vm: String,
-    command: SupervisorOp,
+    command: Option<SupervisorOp>,
+    #[serde(default, with = "serde_bytes", skip_serializing_if = "Vec::is_empty")]
+    prefix: Vec<u8>,
 }
 
 fn validate_namespace(ns: &str) -> Result<()> {
@@ -1110,8 +1114,7 @@ mod tests {
             json!({"op":"update","allowed_extensions":["app"],"kind":"metadata","id":"m","generation":1,"spec":{"extension":"app","owner":"global","data":0}}),
             json!({"op":"update","kind":"vm","id":"v","generation":1,"spec":{"tty":true}}),
             json!({"op":"kill","vm":"v"}),
-            json!({"op":"cpu","vm":"v","weight":0}),
-            json!({"op":"cpu","vm":"v","weight":10000}),
+            json!({"op":"update","kind":"vm","id":"v","generation":1,"spec":{"cpu_weight":0}}),
             json!({"op":"pause","vm":"v"}),
             json!({"op":"resume","vm":"v"}),
             json!({"op":"restart","vm":"v"}),
@@ -1158,7 +1161,7 @@ mod tests {
         let request: VmRequest = serde_cbor::from_slice(&serde_cbor::to_vec(&fields)?)?;
         assert_eq!(request.vm, "v");
         assert!(matches!(
-            &request.command,
+            request.command.as_ref().unwrap(),
             SupervisorOp::Start {
                 initrd: true,
                 exec: false
@@ -1212,9 +1215,7 @@ mod tests {
             json!({"op":"metrics","id":"v"}),
             json!({"op":"start","vm":"v","watch":false}),
             json!({"op":"kill","vm":"v","id":"v"}),
-            json!({"op":"cpu","vm":"v","weight":-1}),
-            json!({"op":"cpu","vm":"v","weight":1.5}),
-            json!({"op":"cpu","vm":"v","weight":true}),
+            json!({"op":"cpu","vm":"v","weight":100}),
             json!({"op":"export","id":"v"}),
             json!({"op":"replace","vm":"v","from":"q"}),
             json!({"op":"hash","id":"v"}),

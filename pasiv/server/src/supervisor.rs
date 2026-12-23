@@ -8,7 +8,7 @@ use crate::{
     ignore_not_found, network, poll, random, readable, reply, root, runtime, volumes,
 };
 use anyhow::{Context, Result, bail, ensure};
-use pasiv_guest::{Guest, Uplink, recv_limited, send};
+use pasiv_guest::{Guest, Uplink, send};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, VecDeque};
@@ -198,7 +198,7 @@ impl Supervisor {
 
     fn wait_for_events(&mut self) -> Result<Events> {
         let active = matches!(self.vm.state, State::Running | State::Poweroff)
-            && self.vm.cpu_weight != 0
+            && self.vm.machine.cpu_weight != 0
             && self.pending.is_none();
         let retry = self.config.is_none() || active && !self.vm.live.errors.is_empty();
         let timeout = self.timeout(active, retry);
@@ -295,7 +295,7 @@ impl Supervisor {
         }
         let incoming = if events.command {
             let (s, _) = self.listener.accept()?;
-            receive(&s, &Console::from(&self.vm))?.map(|req| (s, req))
+            receive(&s, &Console::from(&self.vm))?
         } else {
             None
         };
@@ -392,7 +392,10 @@ impl Vm {
         );
         ensure!(self.state != State::Poweroff, "VM is stopping");
         self.desired(catalog::load(&catalog::db()?, &self.namespace, &self.id)?)?;
-        ensure!(!self.state.running() || self.cpu_weight != 0, "CPU frozen");
+        ensure!(
+            !self.state.running() || self.machine.cpu_weight != 0,
+            "CPU frozen"
+        );
         // Another VM may be reading our stopped storage for a replacement.
         // Starting a guest also goes through this lock before publishing starting.
         let _guard = if self.state == State::Stopped {
@@ -769,7 +772,6 @@ impl Vm {
         self.machine = current.machine;
         self.generation = current.generation;
         self.lease = current.lease;
-        self.cpu_weight = current.cpu_weight;
         self.live.errors = current.live.errors;
         self.live.applied_generation = current.live.applied_generation;
         self.live.storage_revision = current.live.storage_revision;
@@ -779,7 +781,7 @@ impl Vm {
     fn reconcile(&mut self, busy: bool, watch: Option<&coordination::Watch>) -> Result<()> {
         let boot = self.booting();
         let before = self.status();
-        let running = boot || (self.cpu_weight != 0 && self.state == State::Running);
+        let running = boot || (self.machine.cpu_weight != 0 && self.state == State::Running);
         if running {
             if self.runtime.deferred_recovery {
                 runtime::recover_settings(self)?;
@@ -993,27 +995,59 @@ impl Vm {
     }
 }
 
-fn receive(s: &UnixStream, v: &Console) -> Result<Option<SupervisorOp>> {
-    s.set_read_timeout(Some(Duration::from_secs(5)))?;
-    s.set_write_timeout(Some(Duration::from_secs(5)))?;
-    let Ok(req) = recv_limited::<VmRequest>(&mut BufReader::new(s), 64 << 20) else {
+fn receive(control: &UnixStream, v: &Console) -> Result<Option<(UnixStream, SupervisorOp)>> {
+    // Readiness probes connect and immediately close the control socket.
+    let Ok((client, req)) = crate::handoff::receive(control) else {
         return Ok(None);
     };
     if req.vm != v.id || req.namespace != v.namespace {
-        let _ = reply(s, Err(anyhow::anyhow!("unknown VM")));
-    } else if matches!(req.command, SupervisorOp::Serial {}) {
+        let _ = reply(&client, Err(anyhow::anyhow!("unknown VM")));
+    } else if let Some(command) = req.command {
+        if !matches!(command, SupervisorOp::Serial {}) {
+            return Ok(Some((client, command)));
+        }
         match read_serial(v) {
             Ok(data) => {
-                let _ = send(s, &SerialData { data });
+                let _ = send(&client, &SerialData { data });
             }
             Err(e) => {
-                let _ = reply(s, Err(e));
+                let _ = reply(&client, Err(e));
             }
         }
-    } else {
-        return Ok(Some(req.command));
+    } else if let Err(e) = guest_session(&client, req) {
+        let _ = reply(&client, Err(e));
     }
     Ok(None)
+}
+
+fn guest_session(client: &UnixStream, req: VmRequest) -> Result<()> {
+    use pasiv_guest::SESSION_PORT;
+    static SESSIONS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(128);
+    let permit = SESSIONS.try_acquire().context("guest sessions busy")?;
+    let client = client.try_clone()?;
+    thread::Builder::new().spawn(move || {
+        let _permit = permit;
+        let connect = || -> Result<_> {
+            let vm = catalog::load(&catalog::db()?, &req.namespace, &req.vm)?;
+            ensure!(
+                vm.state == State::Running && vm.machine.cpu_weight != 0 && !vm.mode().firmware(),
+                "workload unavailable"
+            );
+            runtime::verify(&vm)?;
+            let guest = runtime::connect_guest(&vm, SESSION_PORT)?;
+            guest.get_ref().write_all(&req.prefix)?;
+            Ok(guest)
+        };
+        match connect() {
+            Ok(guest) => {
+                let _ = crate::handoff::relay(BufReader::new(client), guest);
+            }
+            Err(e) => {
+                let _ = reply(&client, Err(e));
+            }
+        }
+    })?;
+    Ok(())
 }
 
 fn drain_pending_commands(
@@ -1028,7 +1062,7 @@ fn drain_pending_commands(
         match listener.accept() {
             Ok((s, _)) => {
                 s.set_nonblocking(false)?;
-                if let Some(req) = receive(&s, &Console::from(&*vm))? {
+                if let Some((s, req)) = receive(&s, &Console::from(&*vm))? {
                     handle_connection(s, req, vm, stopping, pending, exports)?;
                 }
             }
@@ -1139,7 +1173,7 @@ impl Admission {
                         break;
                     }
                     let (s, _) = listener.accept()?;
-                    if receive(&s, &console)?.is_some() {
+                    if let Some((s, _)) = receive(&s, &console)? {
                         let _ = reply(&s, Err(anyhow::anyhow!("VM is busy")));
                     }
                 }
@@ -1437,7 +1471,6 @@ mod tests {
             namespace: "test".into(),
             id: "vm".into(),
             state: State::Stopped,
-            cpu_weight: 100,
             generation: 1,
             machine: Machine::default(),
             live: VmStatus::default(),
@@ -1446,14 +1479,17 @@ mod tests {
             checkpoints: vec![],
         };
         let request = |op| -> Result<_> {
-            let client = UnixStream::connect_addr(&address)?;
+            let control = UnixStream::connect_addr(&address)?;
+            let (client, server) = UnixStream::pair()?;
             client.set_read_timeout(Some(Duration::from_secs(2)))?;
-            send(
-                &client,
+            crate::handoff::send(
+                &control,
+                &server,
                 &VmRequest {
                     namespace: "test".into(),
                     vm: "vm".into(),
-                    command: op,
+                    command: Some(op),
+                    prefix: vec![],
                 },
             )?;
             Ok(BufReader::new(client))

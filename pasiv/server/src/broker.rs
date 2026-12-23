@@ -1,31 +1,35 @@
 //! Public API, supervisor admission, and emergency cgroup control.
 #[cfg(feature = "fault-injection")]
 use crate::faults;
+use crate::storage::Storage;
+use crate::watches::Subscription;
 use crate::{
-    BrokerOp, Kind, Machine, Operation, Request, SpecUpdate, State, SupervisorOp, Vm, VmControl,
-    VmRequest, bind, catalog, coordination, exec_unit, ignore_not_found, internal_id, network,
-    poll, random, readable, reply, root, run, runtime, startup_pool, supervisor,
-    validate_namespace, volumes,
+    BrokerOp, Kind, Machine, Operation, Request, SpecUpdate, State, Vm, VmRequest, bind, catalog,
+    coordination, exec_unit, ignore_not_found, internal_id, network, random, root, run,
+    startup_pool, supervisor, validate_namespace, volumes,
 };
 use anyhow::{Context, Result, bail, ensure};
-use pasiv_guest::{SESSION_PORT, recv, send};
+use pasiv_guest::SESSION_PORT;
 use rusqlite::Connection;
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, VecDeque};
 use std::fs::File;
-use std::io::{BufReader, Write};
+
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use std::{env, fs, io, thread};
 
-const ORDINARY_LIMIT: usize = 128;
-const CONNECTION_LIMIT: usize = ORDINARY_LIMIT + 16;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{UnixListener as Listener, UnixStream as Client};
+use tokio::sync::Semaphore;
+use tokio::task::spawn_blocking;
+use tokio::time::timeout;
+
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -35,9 +39,10 @@ pub(super) fn serve() -> Result<()> {
     let lock = File::create(root().join("lock"))?;
     lock.try_lock()?;
     fault_point!("lock.daemon");
+    let storage = Arc::new(Storage::from_env()?);
     catalog::init()?;
     network::reload_firewall()?;
-    let vms = catalog::all_vms(&catalog::db()?)?;
+    let vms = catalog::all_vms(&catalog::shared().lock())?;
     // Remove stale sockets before accepting creates. Reconnecting to an old
     // supervisor, on the other hand, must never delay opening the API.
     clean_sockets(&vms);
@@ -54,117 +59,324 @@ pub(super) fn serve() -> Result<()> {
     #[cfg(feature = "fault-injection")]
     let socket = faults::socket(socket);
     let public = bind(&socket)?;
-    let mut listeners = [readable(&private), readable(&public)];
+    public.set_nonblocking(true)?;
+    private.set_nonblocking(true)?;
+    // Keep the storage runtime alive outside the async context.
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(48)
+        .build()?
+        .block_on(listen(public, private, storage.clone()))
+}
+
+async fn listen(public: UnixListener, private: UnixListener, storage: Arc<Storage>) -> Result<()> {
+    let public = Listener::from_std(public)?;
+    let private = Listener::from_std(private)?;
+    let clients = Arc::new(Semaphore::new(4096));
+    let supervisors = Arc::new(Semaphore::new(16));
     loop {
-        poll(&mut listeners, None)?;
-        if !listeners[0].revents().is_empty() {
-            // Supervisors must be able to publish while every public slot is busy.
-            accept(&private, coordination::serve)?;
-        }
-        // Public callers can wait on supervisors. Keep their admission independent.
-        if !listeners[1].revents().is_empty() {
-            let Some(slot) = SlotGuard::take(&CONNECTIONS, CONNECTION_LIMIT) else {
-                drop(accept_stream(&public)?);
+        let (stream, internal) = tokio::select! {
+            result = private.accept() => (result,true),
+            result = public.accept() => (result,false),
+        };
+        let (client, _) = match stream {
+            Ok(pair) => pair,
+            Err(e)
+                if matches!(
+                    e.raw_os_error(),
+                    Some(libc::EMFILE | libc::ENFILE | libc::ENOMEM | libc::ENOBUFS)
+                ) =>
+            {
+                eprintln!("accepting broker connection: {e}");
+                tokio::time::sleep(Duration::from_millis(100)).await;
                 continue;
-            };
-            accept(&public, move |s| {
-                let _slot = slot;
-                if let Err(e) = dispatch(&s) {
-                    let _ = reply(&s, Err(e));
-                }
-                let _ = s.shutdown(std::net::Shutdown::Both);
-            })?;
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted
+                ) =>
+            {
+                continue;
+            }
+            Err(e) => return Err(e.into()),
+        };
+        if internal {
+            tokio::spawn(coordination::serve(client));
+            continue;
         }
+        let Ok(slot) = clients.clone().try_acquire_owned() else {
+            continue;
+        };
+        let storage = storage.clone();
+        let supervisors = supervisors.clone();
+        tokio::spawn(async move {
+            let _slot = slot;
+            let _ = serve_client(client, storage, supervisors).await;
+        });
     }
 }
 
-fn dispatch(client: &UnixStream) -> Result<()> {
-    client.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
-    client.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
-    let mut input = BufReader::new(client.try_clone()?);
-    let mut request: Request = recv(&mut input)?;
-    normalize_request(&mut request);
-    validate_request(&request)?;
-    let _slot = admit_request(&request)?;
-    client.set_read_timeout(Some(REQUEST_TIMEOUT))?;
-    let ns = &request.namespace;
-    let op = match request.op {
-        Operation::Supervisor(op) => return stream_output(client, ns, op),
-        Operation::Broker(BrokerOp::Vsock { vm, port }) => {
-            ensure!(port == SESSION_PORT, "unsupported guest port");
-            let v = catalog::load(&catalog::db()?, ns, &vm)?;
+// Scan each definite-length CBOR header once, even for trickled requests.
+// Preserve bytes read past the first item for pipelined guest sessions.
+async fn read_request(client: &mut Client) -> Result<(Vec<u8>, Vec<u8>)> {
+    const LIMIT: usize = 4 << 20;
+    let mut bytes = Vec::with_capacity(1024);
+    let mut cursor = 0;
+    let mut items = 1;
+    while items > 0 || bytes.len() < cursor {
+        if cursor >= bytes.len() || bytes.len() - cursor < header_size(bytes[cursor]) {
+            ensure!(bytes.len() < LIMIT, "request too large");
             ensure!(
-                v.state == State::Running && v.cpu_weight != 0 && !v.mode().firmware(),
-                "workload unavailable"
+                (&mut *client).take(8192).read_buf(&mut bytes).await? > 0,
+                "incomplete request"
             );
-            runtime::verify(&v)?;
-            let guest = runtime::connect_guest(&v, port)?;
-            return relay(input, guest);
+            continue;
         }
-        Operation::Broker(op) => op,
+        let byte = bytes[cursor];
+        let size = header_size(byte);
+        let mut arg = u64::from(byte & 31);
+        ensure!(arg < 28, "expected definite-length CBOR");
+        if size > 1 {
+            arg = 0;
+            for &b in &bytes[cursor + 1..cursor + size] {
+                arg = (arg << 8) | u64::from(b);
+            }
+        }
+        cursor += size;
+        items -= 1;
+        let kind = byte >> 5;
+        if (2..=5).contains(&kind) {
+            ensure!(arg <= LIMIT as u64, "request too large");
+        }
+        match kind {
+            2 | 3 => cursor += arg as usize,
+            4 => items += arg as usize,
+            5 => items += 2 * arg as usize,
+            6 => items += 1,
+            _ => {}
+        }
+        ensure!(cursor + items <= LIMIT, "request too large");
+    }
+    let prefix = bytes.split_off(cursor);
+    Ok((bytes, prefix))
+}
+
+fn header_size(byte: u8) -> usize {
+    match byte & 31 {
+        n @ 24..=27 => 1 + (1 << (n - 24)),
+        _ => 1,
+    }
+}
+
+async fn serve_client(
+    mut client: Client,
+    storage: Arc<Storage>,
+    supervisors: Arc<Semaphore>,
+) -> Result<()> {
+    let result = async {
+        let (bytes, prefix) = timeout(HANDSHAKE_TIMEOUT, read_request(&mut client)).await??;
+        let request = spawn_blocking(move || -> Result<Request> {
+            let mut r = serde_cbor::from_slice(&bytes)?;
+            normalize_request(&mut r);
+            validate_request(&r)?;
+            Ok(r)
+        })
+        .await??;
+        let ns = request.namespace;
+        let (id, command) = match request.op {
+            Operation::Supervisor(control) => (control.vm, Some(control.op)),
+            Operation::Broker(BrokerOp::Vsock { vm, port }) => {
+                ensure!(port == SESSION_PORT, "unsupported guest port");
+                (vm, None)
+            }
+            Operation::Broker(op) => return dispatch(storage, ns, op).await.map(Some),
+        };
+        let permit = supervisors
+            .try_acquire_owned()
+            .context("supervisor admission busy")?;
+        let fd = rustix::io::fcntl_dupfd_cloexec(&client, 0)?;
+        spawn_blocking(move || -> Result<()> {
+            let _permit = permit;
+            let vm = catalog::load(&catalog::shared().lock(), &ns, &id)?;
+            let socket = supervisor_socket(&vm, true)?.context("missing supervisor socket")?;
+            crate::handoff::send(
+                &socket,
+                &fd,
+                &VmRequest {
+                    namespace: ns,
+                    vm: id,
+                    command,
+                    prefix,
+                },
+            )
+        })
+        .await??;
+        Ok(None)
+    }
+    .await;
+    let (value, watch) = match result {
+        Ok(None) => return Ok(()),
+        Ok(Some(pair)) => pair,
+        Err(e) => (json!({"error":format!("{e:#}")}), None),
     };
-    let mut conn = catalog::db()?;
-    let result = match op {
+    let frame = spawn_blocking(move || serde_cbor::to_vec(&value)).await??;
+    timeout(REQUEST_TIMEOUT, client.write_all(&frame)).await??;
+    drop(frame);
+    if let Some(mut watch) = watch {
+        loop {
+            let mut byte = [0];
+            let batch = tokio::select! {
+                _ = client.read(&mut byte) => break,
+                batch = watch.next() => batch,
+            };
+            let Some((frames, done)) = batch else { break };
+            for frame in frames {
+                timeout(REQUEST_TIMEOUT, client.write_all(&frame)).await??;
+            }
+            if done {
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn dispatch(
+    storage: Arc<Storage>,
+    ns: String,
+    op: BrokerOp,
+) -> Result<(Value, Option<Subscription>)> {
+    let value = match op {
         BrokerOp::Copy { vm, to_namespace } => {
-            copy_vm(&mut conn, ns, &vm, to_namespace.as_deref().unwrap_or(ns))
+            storage
+                .run(move || copy_vm(&ns, &vm, to_namespace.as_deref().unwrap_or(&ns)))
+                .await?
         }
         BrokerOp::Replace {
             vm,
             from,
             if_hash,
             allowed_extensions,
-        } => replace_vm(&mut conn, ns, &vm, &from, &if_hash, &allowed_extensions),
-        BrokerOp::Cpu { vm, weight } => {
-            let value = catalog::set_cpu(&mut conn, ns, &vm, weight)?;
-            coordination::wake(&vm);
-            Ok(value)
+        } => {
+            storage
+                .run(move || replace_vm(&ns, &vm, &from, &if_hash, &allowed_extensions))
+                .await?
         }
-        BrokerOp::Kill { vm } => kill(&mut conn, ns, &vm),
-        BrokerOp::Vsock { .. } => unreachable!(),
-        BrokerOp::ListNamespaces { prefix } => {
-            Ok(json!(catalog::list_namespaces(&conn, prefix.as_deref())?))
-        }
-        BrokerOp::Get { kind, id, watch } => {
-            kind.validate_id(&id)?;
-            catalog::observe(&mut conn, client, ns, watch, |t| {
-                catalog::snapshot_by_id(t, ns, kind, &id)
-            })
-        }
-        BrokerOp::GetByName {
-            extension,
-            name,
-            watch,
-        } => catalog::observe(&mut conn, client, ns, watch, |t| {
-            catalog::lookup_metadata(t, "extension=? AND name=?", &[&ns, &extension, &name])
-        }),
         BrokerOp::Create {
-            kind,
+            kind: Kind::Vm,
             spec,
             allowed_extensions,
-        } => create(&mut conn, ns, kind, spec, &allowed_extensions),
+        } => {
+            storage
+                .run(move || create(catalog::shared(), &ns, Kind::Vm, spec, &allowed_extensions))
+                .await?
+        }
+        BrokerOp::Delete {
+            kind: Kind::Vm, id, ..
+        } => {
+            storage
+                .run(move || {
+                    Kind::Vm.validate_id(&id)?;
+                    let (_lock, v) = stopped(&ns, &id)?;
+                    catalog::delete(&v)?;
+                    coordination::peers(&v);
+                    coordination::wake(&id);
+                    Ok(json!({"deleted":true}))
+                })
+                .await?
+        }
         BrokerOp::Update {
             kind,
             id,
             generation,
             spec,
             allowed_extensions,
-        } => update(
-            &mut conn,
-            ns,
-            kind,
-            id,
-            generation,
-            spec,
-            allowed_extensions,
-        ),
-        BrokerOp::Delete {
-            kind,
-            id,
-            allowed_extensions,
-        } => delete_resource(&mut conn, ns, kind, id, &allowed_extensions),
-        BrokerOp::Metrics {} => supervisor::namespace_metrics(&catalog::list(&conn, ns)?),
+        } => {
+            let db = catalog::shared();
+            let edit = spawn_blocking(move || {
+                update(db, &ns, (kind, id), generation, spec, allowed_extensions)
+            })
+            .await??;
+            match edit {
+                Edit::Complete(value) => value,
+                Edit::Storage(edit) => {
+                    storage
+                        .run(move || Ok(coordination::update(db, &edit.0, &edit.1)?.resource()))
+                        .await?
+                }
+            }
+        }
+        BrokerOp::Metrics {} => {
+            storage
+                .run(move || {
+                    let vms = catalog::list(&catalog::shared().lock(), &ns)?;
+                    supervisor::namespace_metrics(&vms)
+                })
+                .await?
+        }
+        other => return spawn_blocking(move || simple(&ns, other)).await?,
     };
-    reply(client, result)
+    Ok((value, None))
+}
+
+fn simple(ns: &str, op: BrokerOp) -> Result<(Value, Option<Subscription>)> {
+    if let BrokerOp::Create {
+        kind,
+        spec,
+        allowed_extensions,
+    } = op
+    {
+        return Ok((
+            create(catalog::shared(), ns, kind, spec, &allowed_extensions)?,
+            None,
+        ));
+    }
+    let mut conn = catalog::shared().lock();
+    let observe = |initial, watch: bool| {
+        fault_point!("lock.catalog.observe");
+        let sub = watch.then(|| Subscription::new(ns, &initial));
+        Ok((initial, sub))
+    };
+    let value = match op {
+        BrokerOp::Get { kind, id, watch } => {
+            kind.validate_id(&id)?;
+            return observe(catalog::snapshot_by_id(&conn, ns, kind, &id)?, watch);
+        }
+        BrokerOp::GetByName {
+            extension,
+            name,
+            watch,
+        } => {
+            return observe(
+                catalog::lookup_metadata(
+                    &conn,
+                    "extension=? AND name=?",
+                    &[&ns, &extension, &name],
+                )?,
+                watch,
+            );
+        }
+        BrokerOp::Kill { vm } => kill(&mut conn, ns, &vm)?,
+        BrokerOp::ListNamespaces { prefix } => {
+            json!(catalog::list_namespaces(&conn, prefix.as_deref())?)
+        }
+
+        BrokerOp::Delete {
+            kind: Kind::Metadata,
+            id,
+            allowed_extensions,
+        } => {
+            Kind::Metadata.validate_id(&id)?;
+            catalog::delete_metadata_resource(&mut conn, ns, &id, &allowed_extensions)?
+        }
+        BrokerOp::Delete {
+            kind: Kind::Namespace,
+            ..
+        } => bail!("cannot delete namespace"),
+        _ => unreachable!(),
+    };
+    Ok((value, None))
 }
 
 fn normalize_request(request: &mut Request) {
@@ -184,29 +396,6 @@ fn normalize_request(request: &mut Request) {
     }
 }
 
-fn admit_request(request: &Request) -> Result<Option<SlotGuard>> {
-    // Keep room for control even if every ordinary slot is held by a long
-    // watch, stream or unresponsive supervisor.
-    if matches!(
-        request.op,
-        Operation::Broker(
-            BrokerOp::Cpu { .. }
-                | BrokerOp::Kill { .. }
-                | BrokerOp::Get {
-                    kind: Kind::Vm,
-                    watch: false,
-                    ..
-                }
-        )
-    ) {
-        Ok(None)
-    } else {
-        SlotGuard::take(&ORDINARY, ORDINARY_LIMIT)
-            .map(Some)
-            .context("broker busy")
-    }
-}
-
 fn validate_request(r: &Request) -> Result<()> {
     ensure!(r.version == 1, "unsupported version");
     if !matches!(r.op, Operation::Broker(BrokerOp::ListNamespaces { .. })) {
@@ -222,12 +411,12 @@ fn validate_request(r: &Request) -> Result<()> {
     Ok(())
 }
 
-fn copy_vm(conn: &mut Connection, ns: &str, vm: &str, destination: &str) -> Result<Value> {
-    let dir = catalog::load(conn, ns, vm)?.dir();
+fn copy_vm(ns: &str, vm: &str, destination: &str) -> Result<Value> {
+    let dir = catalog::load(&catalog::shared().lock(), ns, vm)?.dir();
     let lock = File::open(&dir)?;
     lock.lock_shared()?;
     let guard = volumes::lock()?;
-    let src = catalog::load(conn, ns, vm)?;
+    let src = catalog::load(&catalog::shared().lock(), ns, vm)?;
     ensure!(
         src.dir() == dir
             && matches!(src.state, State::Stopped | State::Running | State::Paused)
@@ -238,16 +427,10 @@ fn copy_vm(conn: &mut Connection, ns: &str, vm: &str, destination: &str) -> Resu
     let files = volumes::pin(&lock, &src)?;
     drop(guard);
     drop(lock);
-    catalog::create_vm(
-        conn,
-        destination,
-        catalog::copy_spec(&src),
-        Some((&src, files)),
-    )
+    catalog::create_vm(destination, catalog::copy_spec(&src), Some((&src, files)))
 }
 
 fn replace_vm(
-    conn: &mut Connection,
     ns: &str,
     vm: &str,
     from: &str,
@@ -255,18 +438,18 @@ fn replace_vm(
     allowed_extensions: &[String],
 ) -> Result<Value> {
     ensure!(vm != from, "cannot replace a VM from itself");
-    let (_target_lock, target) = stopped(conn, ns, vm)?;
+    let (_target_lock, target) = stopped(ns, vm)?;
     ensure!(volumes::vm_hash(&target)? == if_hash, "VM hash mismatch");
-    let dir = catalog::load(conn, ns, from)?.dir();
+    let dir = catalog::load(&catalog::shared().lock(), ns, from)?.dir();
     let lock = File::open(&dir)?;
     lock.try_lock_shared().context("source VM busy")?;
     fault_point!("lock.replace.source");
-    let source = catalog::load(conn, ns, from)?;
+    let source = catalog::load(&catalog::shared().lock(), ns, from)?;
     ensure!(
         source.dir() == dir && source.state == State::Stopped && !volumes::pending(&source)?,
         "source VM busy"
     );
-    let next = catalog::replace_contents(conn, &target, &source, allowed_extensions)?;
+    let next = catalog::replace_contents(&target, &source, allowed_extensions)?;
     coordination::peers(&target);
     coordination::peers(&next);
     coordination::wake(vm);
@@ -274,7 +457,7 @@ fn replace_vm(
 }
 
 pub(super) fn create(
-    c: &mut Connection,
+    db: &catalog::Catalog,
     ns: &str,
     kind: Kind,
     spec: serde_cbor::Value,
@@ -283,38 +466,45 @@ pub(super) fn create(
     use serde_cbor::value::from_value;
     match kind {
         Kind::Namespace => bail!("cannot create namespace"),
-        Kind::Metadata => catalog::create_metadata(c, ns, from_value(spec)?, allowed_extensions),
+        Kind::Metadata => {
+            catalog::create_metadata(&mut db.lock(), ns, from_value(spec)?, allowed_extensions)
+        }
         Kind::Vm => {
             let mut machine: Machine = from_value(spec)?;
             machine.map_ids(internal_id);
             Machine::default().check_extensions(&machine, allowed_extensions)?;
-            catalog::create_vm(c, ns, machine, None)
+            catalog::create_vm(ns, machine, None)
         }
     }
 }
 
+pub(super) enum Edit {
+    Complete(Value),
+    Storage(Box<(Vm, SpecUpdate)>),
+}
+
 pub(super) fn update(
-    c: &mut Connection,
+    db: &catalog::Catalog,
     ns: &str,
-    kind: Kind,
-    id: String,
+    (kind, id): (Kind, String),
     generation: u64,
     spec: serde_cbor::Value,
     allowed_extensions: Vec<String>,
-) -> Result<Value> {
+) -> Result<Edit> {
     use serde_cbor::value::from_value;
     kind.validate_id(&id)?;
     let change = match kind {
         Kind::Namespace => bail!("cannot update namespace"),
         Kind::Metadata => {
             return catalog::update_metadata(
-                c,
+                &mut db.lock(),
                 ns,
                 id,
                 generation,
                 from_value(spec)?,
                 &allowed_extensions,
-            );
+            )
+            .map(Edit::Complete);
         }
         Kind::Vm => SpecUpdate {
             spec: {
@@ -326,75 +516,27 @@ pub(super) fn update(
             allowed_extensions,
         },
     };
-    Ok(coordination::update(c, ns, &id, &change)?.resource())
-}
-
-fn delete_resource(
-    c: &mut Connection,
-    ns: &str,
-    kind: Kind,
-    id: String,
-    allowed_extensions: &[String],
-) -> Result<Value> {
-    kind.validate_id(&id)?;
-    match kind {
-        Kind::Namespace => bail!("cannot delete namespace"),
-        Kind::Metadata => catalog::delete_metadata_resource(c, ns, &id, allowed_extensions),
-        Kind::Vm => {
-            let (_lock, v) = stopped(c, ns, &id)?;
-            catalog::delete(&v)?;
-            coordination::peers(&v);
-            coordination::wake(&id);
-            Ok(json!({"deleted":true}))
-        }
+    // A full spec does not say which fields changed. Classify from a read-only
+    // snapshot, then recheck the generation after waiting, before any file edit.
+    let before = catalog::load(&db.lock(), ns, &id)?;
+    crate::check_generation(change.generation, before.generation)?;
+    if volumes::files_changed(&before.machine, &change.spec) {
+        Ok(Edit::Storage(Box::new((before, change))))
+    } else {
+        Ok(Edit::Complete(
+            coordination::update(db, &before, &change)?.resource(),
+        ))
     }
 }
 
-fn stopped(c: &Connection, ns: &str, id: &str) -> Result<(File, Vm)> {
-    let dir = catalog::load(c, ns, id)?.dir();
+fn stopped(ns: &str, id: &str) -> Result<(File, Vm)> {
+    let dir = catalog::load(&catalog::shared().lock(), ns, id)?.dir();
     let lock = File::open(&dir)?;
     lock.lock()?;
-    let v = catalog::load(c, ns, id)?;
+    let v = catalog::load(&catalog::shared().lock(), ns, id)?;
     ensure!(v.dir() == dir && v.state == State::Stopped, "stop first");
     ensure!(!volumes::pending(&v)?, "storage recovery pending");
     Ok((lock, v))
-}
-
-fn stream_output(client: &UnixStream, ns: &str, control: VmControl) -> Result<()> {
-    let vm = catalog::load(&catalog::db()?, ns, &control.vm)?;
-    if matches!(
-        control.op,
-        SupervisorOp::Export { .. } | SupervisorOp::Serial { .. }
-    ) {
-        client.set_write_timeout(Some(REQUEST_TIMEOUT))?;
-    }
-    forward_reply(client, open_command(&vm, control.op)?)
-}
-
-// The supervisor owns the framing, including intermediate checkpoint replies.
-fn forward_reply(mut client: &UnixStream, source: UnixStream) -> Result<()> {
-    use std::io::BufRead;
-    let mut source = BufReader::new(source);
-    ensure!(
-        !source.fill_buf()?.is_empty(),
-        "supervisor closed without a reply"
-    );
-    // Once a write has been attempted, even an error can leave a partial frame.
-    let _ = std::io::copy(&mut source, &mut client);
-    Ok(())
-}
-
-fn open_command(machine: &Vm, command: SupervisorOp) -> Result<UnixStream> {
-    let supervisor = supervisor_socket(machine, true)?.context("missing supervisor socket")?;
-    send(
-        &supervisor,
-        &VmRequest {
-            namespace: machine.namespace.clone(),
-            vm: machine.id.clone(),
-            command,
-        },
-    )?;
-    Ok(supervisor)
 }
 
 fn supervisor_socket(machine: &Vm, wait: bool) -> Result<Option<UnixStream>> {
@@ -458,9 +600,8 @@ pub fn try_connect(path: &Path) -> Result<Option<UnixStream>> {
 
 pub fn launched(v: &mut Vm) -> Result<()> {
     v.live.observed.cgroup = fs::metadata(slice(v).join(v.unit()))?.ino();
-    v.cpu_weight = catalog::cpu_weight(&catalog::db()?, &v.id)?;
     // The guest must finish its boot handshake before we can freeze it.
-    if v.cpu_weight != 0 {
+    if v.machine.cpu_weight != 0 {
         apply_cpu(v)?;
     }
     Ok(())
@@ -472,12 +613,12 @@ pub fn frozen(v: &Vm) -> Result<bool> {
 
 pub fn apply_cpu(v: &Vm) -> Result<()> {
     let leaf = workload(v)?;
-    if v.cpu_weight != 0 {
-        fs::write(at(&leaf, "../cpu.weight"), v.cpu_weight.to_string())?;
+    if v.machine.cpu_weight != 0 {
+        fs::write(at(&leaf, "../cpu.weight"), v.machine.cpu_weight.to_string())?;
     }
     fs::write(
         at(&leaf, "cgroup.freeze"),
-        if v.cpu_weight == 0 { "1" } else { "0" },
+        if v.machine.cpu_weight == 0 { "1" } else { "0" },
     )?;
     Ok(())
 }
@@ -492,7 +633,6 @@ pub fn reconcile_cpu(conn: &mut Connection, vm: &Vm) -> Result<()> {
 }
 
 fn kill(conn: &mut Connection, ns: &str, id: &str) -> Result<Value> {
-    conn.busy_timeout(Duration::from_millis(100))?;
     let vm = catalog::load(conn, ns, id)?;
     if vm.booting() {
         // A boot can be waiting on a template lock or helper before there
@@ -562,7 +702,7 @@ fn reconnect(machine: &Vm) -> Result<()> {
         || machine.state != State::Stopped
         || volumes::pending(machine)?
     {
-        if let Err(e) = reconcile_cpu(&mut catalog::db()?, machine) {
+        if let Err(e) = reconcile_cpu(&mut catalog::shared().lock(), machine) {
             eprintln!("reconciling CPU for {}: {e:#}", machine.id);
         }
         // Recovery can itself wait on a frozen guest. Launch this supervisor
@@ -631,7 +771,7 @@ fn recovery_worker() {
 }
 
 fn recover_killed(id: &str, cgroup: u64) -> Result<()> {
-    let mut conn = catalog::db()?;
+    let mut conn = catalog::shared().lock();
 
     // Restart a wedged supervisor through Restart=on-failure. Serialize the
     // final identity check with lifecycle publication so a newer boot cannot
@@ -666,159 +806,11 @@ fn clean_sockets(vms: &[Vm]) {
     }
 }
 
-fn accept(listener: &UnixListener, handle: impl FnOnce(UnixStream) + Send + 'static) -> Result<()> {
-    if let Some(stream) = accept_stream(listener)?
-        && let Err(err) = thread::Builder::new().spawn(move || handle(stream))
-    {
-        eprintln!("starting broker connection worker: {err}");
-    }
-    Ok(())
-}
-
-fn accept_stream(listener: &UnixListener) -> Result<Option<UnixStream>> {
-    match listener.accept() {
-        Ok((stream, _)) => Ok(Some(stream)),
-        Err(err)
-            if matches!(
-                err.kind(),
-                io::ErrorKind::Interrupted
-                    | io::ErrorKind::ConnectionAborted
-                    | io::ErrorKind::WouldBlock
-            ) =>
-        {
-            Ok(None)
-        }
-        Err(err)
-            if matches!(
-                err.raw_os_error(),
-                Some(libc::EMFILE | libc::ENFILE | libc::ENOMEM | libc::ENOBUFS)
-            ) =>
-        {
-            eprintln!("accepting broker connection: {err}");
-            thread::sleep(Duration::from_millis(100));
-            Ok(None)
-        }
-        Err(err) => Err(err).context("accepting broker connection"),
-    }
-}
-
-static CONNECTIONS: AtomicUsize = AtomicUsize::new(0);
-
-static ORDINARY: AtomicUsize = AtomicUsize::new(0);
-
-struct SlotGuard(&'static AtomicUsize);
-
-impl SlotGuard {
-    fn take(counter: &'static AtomicUsize, max: usize) -> Option<Self> {
-        (counter.fetch_add(1, Relaxed) < max).then_some(Self(counter))
-    }
-}
-
-impl Drop for SlotGuard {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Relaxed);
-    }
-}
-
-// Duplex Unix socket transport. No knowledge of VM state or message framing.
-// Keep both readers: either handshake can read the first payload bytes.
-// Once connected, EOF and I/O errors must never append a broker frame.
-fn relay(input: BufReader<UnixStream>, guest: BufReader<UnixStream>) -> Result<()> {
-    use rustix::event::{PollFd, PollFlags};
-    use std::io::{BufRead, ErrorKind};
-
-    // Nonblocking writes bypass SO_SNDTIMEO. Keep the client's existing
-    // write limit while output is queued, even if input keeps arriving.
-    let write_limit = input.get_ref().write_timeout()?;
-    let mut blocked = None;
-    let mut streams = [input, guest];
-    for s in &streams {
-        s.get_ref().set_nonblocking(true)?;
-    }
-    let mut eof = [false; 2];
-    while eof != [true, true] {
-        // Each reader is also its direction's bounded write queue. After a
-        // half-close, keep watching for a full disconnect on the idle end.
-        let mut fds = [0, 1].map(|i| {
-            if eof[i] {
-                PollFd::new(streams[i].get_ref(), PollFlags::empty())
-            } else if streams[i].buffer().is_empty() {
-                readable(streams[i].get_ref())
-            } else {
-                PollFd::new(streams[1 - i].get_ref(), PollFlags::OUT)
-            }
-        });
-        let timeout =
-            blocked.map(|deadline: Instant| deadline.saturating_duration_since(Instant::now()));
-        if timeout == Some(Duration::ZERO) || !matches!(poll(&mut fds, timeout), Ok(1..)) {
-            break;
-        }
-        let events = fds.map(|fd| fd.revents());
-        for i in 0..2 {
-            if events[i].is_empty() {
-                continue;
-            }
-            if eof[i] {
-                return Ok(());
-            }
-            let [a, b] = &mut streams;
-            let (src, mut dst) = if i == 0 {
-                (a, b.get_ref())
-            } else {
-                (b, a.get_ref())
-            };
-            match src.fill_buf().and_then(|bytes| dst.write(bytes)) {
-                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => (),
-                // The destination may have closed after sending its final
-                // bytes. Drain those in the other direction before returning.
-                Ok(0) | Err(_) => {
-                    eof[i] = true;
-                    let _ = dst.shutdown(std::net::Shutdown::Write);
-                }
-                Ok(n) => {
-                    src.consume(n);
-                    if i == 1 {
-                        blocked = None;
-                    }
-                }
-            }
-            if i == 1
-                && !src.buffer().is_empty()
-                && let Some(limit) = write_limit
-            {
-                blocked.get_or_insert_with(|| Instant::now() + limit);
-            }
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Read;
-
-    #[test]
-    fn supervisor_replies_stream_before_completion() -> Result<()> {
-        let (client, output) = UnixStream::pair()?;
-        let (supervisor, source) = UnixStream::pair()?;
-        client.set_read_timeout(Some(Duration::from_secs(2)))?;
-        let mut client = BufReader::new(client);
-        let worker = thread::spawn(move || forward_reply(&output, source));
-        for frame in [
-            json!({"type":"captured"}),
-            json!({"type":"done","vm":{"id":"v"}}),
-        ] {
-            send(&supervisor, &frame)?;
-            assert_eq!(recv::<Value>(&mut client)?, frame);
-        }
-        drop(supervisor);
-        worker.join().unwrap()?;
-        let (supervisor, source) = UnixStream::pair()?;
-        drop(supervisor);
-        assert!(forward_reply(client.get_ref(), source).is_err());
-        Ok(())
-    }
+    use crate::handoff::{self, relay};
+    use std::io::{BufReader, Read, Write};
 
     #[test]
     fn list_namespaces_request() -> Result<()> {
@@ -844,7 +836,7 @@ mod tests {
 
     #[test]
     fn broker_checks_update_specs_before_lookup() {
-        let mut c = rusqlite::Connection::open_in_memory().unwrap();
+        let c = catalog::Catalog::new(rusqlite::Connection::open_in_memory().unwrap());
         for fields in [
             json!({"kind":"vm","id":"v","spec":{"links":[],"frozen":false}}),
             json!({"kind":"metadata","id":"m","spec":{}}),
@@ -867,37 +859,56 @@ mod tests {
             else {
                 panic!()
             };
-            let err = update(
-                &mut c,
-                "test",
-                kind,
-                id,
-                generation,
-                spec,
-                allowed_extensions,
-            )
-            .unwrap_err();
+            let err = update(&c, "test", (kind, id), generation, spec, allowed_extensions)
+                .err()
+                .unwrap();
             assert!(err.is::<serde_cbor::Error>(), "{fields}: {err}");
         }
         let err = update(
-            &mut c,
+            &c,
             "test",
-            Kind::Namespace,
-            String::new(),
+            (Kind::Namespace, String::new()),
             1,
             serde_cbor::Value::Null,
             vec![],
         )
-        .unwrap_err();
+        .err()
+        .unwrap();
         assert_eq!(err.to_string(), "cannot update namespace");
     }
 
-    #[test]
-    fn raw_relay_preserves_handshake_read_ahead_and_half_closes() -> Result<()> {
+    #[tokio::test]
+    async fn split_headers_and_oversize_items() -> Result<()> {
+        let (mut client, mut broker) = Client::pair()?;
+        let mut frame = serde_cbor::to_vec(
+            &json!({"text":"x".repeat(66000),"items":[true,null,0.25,1234567]}),
+        )?;
+        let expected = frame.clone();
+        frame.extend_from_slice(&[0x5a, 0xff, 0xff, 0xff, 0xff]);
+        let sender = tokio::spawn(async move {
+            for part in frame.chunks(37) {
+                client.write_all(part).await?;
+                tokio::task::yield_now().await;
+            }
+            io::Result::Ok(())
+        });
+        let (data, mut prefix) = read_request(&mut broker).await?;
+        assert_eq!(data, expected);
+        sender.await??;
+        broker.read_to_end(&mut prefix).await?;
+        let (mut client, mut broker) = Client::pair()?;
+        client.write_all(&prefix).await?;
+        assert!(read_request(&mut broker).await.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn raw_relay_preserves_handshake_read_ahead_and_half_closes() -> Result<()> {
         use std::{io::BufRead, net::Shutdown};
         let (mut client, input) = UnixStream::pair()?;
         let (mut peer, guest) = UnixStream::pair()?;
-        let mut input = BufReader::new(input);
+        input.set_nonblocking(true)?;
+        let mut input = Client::from_std(input)?;
         let mut guest = BufReader::new(guest);
         let mut request = serde_cbor::to_vec(&json!({
             "version":1, "namespace":"test", "op":"vsock", "vm":"v", "port":1025
@@ -905,15 +916,31 @@ mod tests {
         request.extend_from_slice(b"\x00\xffinput");
         client.write_all(&request)?;
         client.shutdown(Shutdown::Write)?;
-        let request: Request = recv(&mut input)?;
+        let (frame, prefix) = read_request(&mut input).await?;
+        let request: Request = serde_cbor::from_slice(&frame)?;
         assert!(matches!(
             request.op,
             Operation::Broker(BrokerOp::Vsock { port: 1025, .. })
         ));
         peer.write_all(b"OK 42\noutput\xff")?;
         guest.read_line(&mut String::new())?;
-        assert!(!input.buffer().is_empty() && !guest.buffer().is_empty());
-        let worker = thread::spawn(move || relay(input, guest));
+        assert!(!prefix.is_empty() && !guest.buffer().is_empty());
+        let (broker, supervisor) = UnixStream::pair()?;
+        handoff::send(
+            &broker,
+            &input,
+            &VmRequest {
+                namespace: "test".into(),
+                vm: "v".into(),
+                command: None,
+                prefix,
+            },
+        )?;
+        drop(input);
+        drop(broker);
+        let (socket, req) = handoff::receive(&supervisor)?;
+        guest.get_ref().write_all(&req.prefix)?;
+        let worker = thread::spawn(move || relay(BufReader::new(socket), guest));
         let mut bytes = vec![];
         peer.read_to_end(&mut bytes)?;
         assert_eq!(bytes, b"\x00\xffinput");

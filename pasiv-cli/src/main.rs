@@ -749,7 +749,11 @@ fn run() -> Result<()> {
         Op::Pause { vm } => c.lifecycle("pause", &vm),
         Op::Resume { vm } => c.lifecycle("resume", &vm),
         Op::Cpu { vm, weight } => {
-            api.mutate("cpu", c.find(&vm)?, json!({"weight":weight}))?;
+            let vm = c.find(&vm)?;
+            let mut spec = vm["spec"].clone();
+            spec["cpu_weight"] = json!(weight);
+            // The broker can thaw a VM even when the supervisor cannot acknowledge updates.
+            api.submit("update", vm, json!({"spec":spec}))?;
             Ok(())
         }
         Op::Hash { vm } => {

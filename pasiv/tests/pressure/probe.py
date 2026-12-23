@@ -208,6 +208,13 @@ def recovery():
         print(group.name, "peak MiB", int((group / "memory.peak").read_text()) >> 20)
 
 
+def set_cpu(vm_id, weight):
+    current = api("get", kind="vm", id=vm_id)
+    current["spec"]["cpu_weight"] = weight
+    return api("update", kind="vm", id=vm_id, generation=current["generation"],
+               spec=current["spec"])
+
+
 def emergency():
     supervisor = guests / f"pasiv-supervisor-{vm}.service"
     pid = int((supervisor / "cgroup.procs").read_text())
@@ -216,9 +223,9 @@ def emergency():
         # A wedged supervisor cannot acknowledge any of these commands.
         for weight in (0, 250, 0):
             start = time.monotonic()
-            result = api("cpu", vm=vm, weight=weight)
-            assert result["status"]["cpu_weight"] == weight
-            assert api("get", kind="vm", id=vm)["status"]["cpu_weight"] == weight
+            result = set_cpu(vm, weight)
+            assert result["spec"]["cpu_weight"] == weight
+            assert api("get", kind="vm", id=vm)["spec"]["cpu_weight"] == weight
             if weight:
                 assert int((workload / "cpu.weight").read_text()) == weight
             frozen = int(weight == 0)
@@ -291,8 +298,8 @@ print("Booting", vm)
 api("start", vm=vm, initrd=True)
 assert (vmm / "cgroup.procs").read_text().strip()
 api("pause", vm=vm)
-api("cpu", vm=vm, weight=0)
-assert api("cpu", vm=vm, weight=100)["status"]["state"] == "paused"
+set_cpu(vm, 0)
+assert set_cpu(vm, 100)["status"]["state"] == "paused"
 api("resume", vm=vm)
 print("Baseline")
 sample(1)
@@ -309,7 +316,7 @@ with run(vm, busy):
     assert delta > 2_000_000
     mutate()
     other = api("create", kind="vm", spec={"backend": "firecracker"})["vm"]
-    api("cpu", vm=other, weight=400)
+    set_cpu(other, 400)
     api("start", vm=other, initrd=True)
     peer = guests / f"pasiv-{other}.slice"
     assert int((peer / "cpu.weight").read_text()) == 400
@@ -323,7 +330,7 @@ with run(vm, busy):
         assert high > low > 0
         emergency()
     api("kill", vm=other)
-api("cpu", vm=vm, weight=100)
+set_cpu(vm, 100)
 api("start", vm=vm, initrd=True)
 with run(vm, busy):
     print("CPU and memory pressure")

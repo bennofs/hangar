@@ -198,7 +198,8 @@ Tools and Linux images use the same raw stream. The tools initrd supplies
 the session server. Linux images supply their own, independently of the
 private infrastructure agent on 1024. Send the usual version and namespace
 with `{"op":"vsock","vm":"…","port":1025}`. Only 1025 is accessible.
-Connection failures return a broker error. Success switches immediately
+The broker transfers the client socket and any buffered input to the VM supervisor.
+The supervisor connects to the guest and relays the session. Connection failures return an error. Success switches immediately
 to a duplex byte stream without a broker acknowledgement or final frame.
 
 Send one CBOR request followed by CBOR frames. For example,
@@ -242,7 +243,7 @@ A VM has two interfaces by default. Change the count while stopped without a che
 - Use sparse [named volumes](#volumes) for the disk and PMEM. Image import is orchestrated by the CLI inside the tools initrd VM. Provide `export` (sparse CBOR block stream), `hash` (content digest) and `replace` (atomic replacement guarded by `if_hash` CAS). Require a reflink-capable filesystem for copy-on-write clones.
 - Each host uplink has a DHCPv4 server and advertises a dedicated IPv6 /64 for SLAAC. The network status reports the assigned IPv4 address, IPv4 gateway, expected EUI-64 address and IPv6 gateway. Guests using privacy addresses may choose a different address in that prefix. Peer links have no host lease.
 - The guest agent runs BusyBox udhcpc on eth0 for a host uplink or a direct peer and lets Linux process router advertisements. It refreshes networking on restore and when the endpoint changes. Wire links before launching image workloads, and start upstream services first when boot depends on them. For a host uplink, wait for DHCP and a usable SLAAC address. For a peer link, wait up to five seconds for DHCP and continue discovery in the background. Firmware guests manage their own networking.
-- Use CBOR sequences on Pasiv streams. With `watch` enabled on `get` or `get_by_name`, send initial state first, then deliver changes without a gap. Status changes preserve the VM generation.
+- Use CBOR sequences on Pasiv streams. With `watch` enabled on `get` or `get_by_name`, send initial state first, then the latest state of changed resources. Intermediate states may be skipped. Status changes preserve the VM generation.
 - Record main workload exit codes and timestamps.
 - Persistent modes are `linux`, `uefi` and `windows`. The mutually exclusive `start` flags apply to one boot. Use `initrd` to prepare a disk with the tools initrd, or `exec` to ask the installed Linux init to skip its default command.
 - Windows requires Cloud Hypervisor on x86-64.
@@ -434,7 +435,7 @@ snapshots created before the device was added because they lack its state.
 ## CBOR v1 API
 
 - **Envelope**: Unix socket `/run/pasiv.sock`, definite-length CBOR sequence items with no length prefix. Requests carry `{"version": 1, "namespace": "<name>", "op": "<op>", ...}`. The namespace can be omitted or empty for `list_namespaces`. Errors return `{"error": "<message>"}`.
-- **Broker ops**: `list_namespaces` (optional `prefix`), `get` (`kind`: `namespace` | `vm` | `metadata`, `id`, optional `watch`), `get_by_name` (`extension`, `name`, optional `watch`), `create` (`kind`: `vm` | `metadata`, `spec`), `update` (`kind`: `vm` | `metadata`, `id`, `generation`, `spec`), `delete` (`kind`: `vm` | `metadata`, `id`), `metrics` (namespace summary), `vsock` (`vm`, `port`), `cpu` (`vm`, `weight`), `kill` (`vm`), `copy` (`vm`, optional `to_namespace`), `replace` (`vm`, `from`, `if_hash`).
+- **Broker ops**: `list_namespaces` (optional `prefix`), `get` (`kind`: `namespace` | `vm` | `metadata`, `id`, optional `watch`), `get_by_name` (`extension`, `name`, optional `watch`), `create` (`kind`: `vm` | `metadata`, `spec`), `update` (`kind`: `vm` | `metadata`, `id`, `generation`, `spec`), `delete` (`kind`: `vm` | `metadata`, `id`), `metrics` (namespace summary), `vsock` (`vm`, `port`), `kill` (`vm`), `copy` (`vm`, optional `to_namespace`), `replace` (`vm`, `from`, `if_hash`).
 - Only VM specs have an `extensions` map. Each key has a nonempty extension name and a nonempty path separated by the first slash, such as `app/theme/v1`. Values may be any JSON value, including null. Copies inherit the entire map.
 - `create`, `update`, `replace` and `delete` accept a top-level `allowed_extensions` array of exact extension names, defaulting to `[]`. For example, `{"op":"create","kind":"vm","allowed_extensions":["app"],"spec":{"extensions":{"app/theme/v1":{"dark":true}}}}` sets an app preference. A request must list every extension whose keys it adds, changes or removes. Full VM updates remove omitted keys. Send unchanged entries back to preserve them without listing their names. Replacement compares the source and target specs. Deleting a VM removes its inline keys with the owner and needs no extension list.
 - Standalone metadata create, update and direct delete also require the extension name. Both `app` and `app/cli/v1` require `"app"`. Deleting an owner still cascades to its metadata. Permission failures leave the entire request unapplied.
@@ -445,15 +446,15 @@ snapshots created before the device was added because they lack its state.
 - `status.checkpoints` lists committed captures oldest first, each with `id`, `kind` and `boot`. The CLI derives the latest checkpoint kind and ID from the last entry. The CLI prints one ID per captured VM in argument order.
 - `checkpoint` captures into a fresh directory. A running VM is paused automatically and resumes before `{"type":"captured"}`. An explicitly paused VM remains paused until `resume`. After capture, resume and live memory or balloon updates can proceed while RAM is sparsified. Conflicting lifecycle commands fail until publication. Storage and device changes can be submitted and apply after publication. The final item is `{"type":"done","checkpoint":"<id>","vm":<resource>}`. An error at either stage returns `{"error":"..."}` and leaves the previous checkpoint selected. Wait for the final item before relying on the new checkpoint.
 - **Binary streams**: `Frame::Data`, `Frame::Error`, `serial` (`{"data": <bytes>}`) and `export` data chunks encode payloads as CBOR major type 2 byte strings (`serde_bytes`). Mid-stream `export` errors close the socket without appending a trailing error map; EOF before `{"type": "done"}` signals an incomplete export.
-- Watches send the initial resource or namespace followed by whole changed objects. Deletion emits `{"vm":"<id>","deleted":true}` or the corresponding metadata identity. An individual watch then ends. Namespace watches continue. Watches use inotify on the SQLite WAL to wake across processes. After registering and after each wake, they wait for the writer to release its transaction before replaying committed events in sequence. A lagging watcher must reconnect if the retained history no longer covers its next event.
+- Watches send the initial resource or namespace followed by whole changed objects. Deletion emits `{"vm":"<id>","deleted":true}` or the corresponding metadata identity. An individual watch then ends. Namespace watches continue. The broker registers watches while reading the initial snapshot under the catalog lock. After commit it publishes one shared CBOR frame per changed object. Individual watches share a channel per resource. Each namespace watcher keeps only the newest pending frame per resource. Updates to different resources can arrive in any order. If a reader falls too far behind or the broker restarts, the connection closes. Reconnect and use the fresh snapshot to replace local state.
 
 ## CPU and emergency control
 
-`{"op":"cpu","vm":"…","weight":250}` returns the VM resource and publishes
-`status.cpu_weight` without changing the spec generation. Integer weights
-1–10000 (default 100) divide CPU time between busy VM slices. Idle CPU
-remains available to any VM. Policy follows the VM ID through stops,
-restores and replacements. A copy starts at 100.
+Set `spec.cpu_weight` with a generation-checked VM update. The broker applies
+changes directly to the cgroup even if the supervisor is unresponsive.
+Copy and replace carry the source weight with the rest of the spec.
+Integer weights 1–10000 (default 100) divide CPU time between busy VM
+slices. Idle CPU remains available to any VM.
 
 Zero freezes the VMM through cgroup v2. It leaves the supervisor and
 storage helper available and preserves the explicit pause state. Set a
@@ -470,18 +471,36 @@ connection alone does not roll back an operation.
 
 During start or restore, `kill` interrupts the supervisor for rollback even
 before a VMM exists. After boot, the broker pins the published cgroup and
-checks its inode for `kill` and `cpu`. The kill reply acknowledges the signal
+checks its inode for `kill` and CPU weight changes. The kill reply acknowledges the signal
 and can still show the previous state. Watch for `stopped` before restarting
 or reusing storage. Cleanup runs asynchronously. If the same boot is still
 live in the catalog after one second, the broker requests a supervisor
 restart for recovery. Broker startup reconnects in the background. CPU policy
 is reapplied on launch and recovery.
 
-Up to 128 ordinary requests can hold broker connections. Another 16
-slots allow new handshakes, single-VM lookups, CPU changes and kills.
-The socket stays root-only. Incomplete requests and control traffic also
-consume slots, so callers still need admission control. Disk stalls,
-kernel hangs and exhaustion of host resources can still delay recovery.
+The broker admits one storage request at a time by default. Four more can
+wait in FIFO order. Further requests return `storage busy`. Set
+`PASIV_STORAGE_WORKERS` (positive) and `PASIV_STORAGE_WAITERS` (zero or more)
+on the broker to tune these limits. Namespace disk usage metrics, VM creation,
+copy, replacement, deletion and spec edits that change backing files hold a
+permit through cleanup.
+A spec update needs a read to classify it and rechecks its generation after
+waiting. Metadata and other spec edits bypass this queue. Supervisors
+continue to schedule their own operations.
+
+The broker accepts public and private sockets asynchronously. A fair mutex
+serializes broker access to one SQLite connection. Blocking work runs off
+the socket loop. Storage workers release the catalog lock during file edits,
+copies and rollback. Supervisors report lifecycle changes over a separate
+private socket. The global volume lock still serializes conflicting file work.
+
+The root-only public listener caps open clients at 4096, including incomplete
+requests and watches. Excess connections close. Up to 16 supervisor handoffs
+can run concurrently. Further handoffs return a busy error. Passing the client
+descriptor transfers responsibility for the reply, freeing the broker slot
+before the command finishes. Each supervisor accepts up to 128 simultaneous
+guest sessions. Disk stalls, kernel hangs and exhaustion of host resources
+can still delay recovery.
 
 ## Implementation details
 

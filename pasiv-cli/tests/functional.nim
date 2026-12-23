@@ -63,9 +63,9 @@ proc firstVm() =
   doAssert "tutorial-ready" in pasiv("serial", vm)
 
   # CPU weight controls relative CPU time under contention. The default is 100.
-  doAssert inspect(vm)["status"]["cpu_weight"] == %100
+  doAssert inspect(vm)["spec"]["cpu_weight"] == %100
   pasiv("cpu", id, "10000")
-  doAssert inspect(vm)["status"]["cpu_weight"] == %10000
+  doAssert inspect(vm)["spec"]["cpu_weight"] == %10000
   fails("cpu", vm, "10001")
   fails("cpu", vm, "-1")
 
@@ -73,10 +73,10 @@ proc firstVm() =
   # pause in effect until you explicitly resume the VM.
   pasiv("pause", vm)
   pasiv("cpu", vm, "0")
-  doAssert inspect(vm)["status"]["cpu_weight"] == %0
+  doAssert inspect(vm)["spec"]["cpu_weight"] == %0
   pasiv("cpu", vm, "100")
   let paused = inspect(vm)
-  doAssert paused["state"] == %"paused" and paused["status"]["cpu_weight"] == %100
+  doAssert paused["state"] == %"paused" and paused["spec"]["cpu_weight"] == %100
   pasiv("resume", vm)
   doAssert pasiv("exec", vm, "printf", "ready") == "ready"
 

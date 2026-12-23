@@ -252,8 +252,7 @@ mod tests {
             json!({"op":"stop","vm":"p"}),
             json!({"op":"pause","vm":"p"}),
             json!({"op":"resume","vm":"p"}),
-            json!({"op":"cpu","vm":"p","weight":0}),
-            json!({"op":"cpu","vm":"p","weight":10000}),
+            json!({"op":"update","kind":"vm","id":"p","generation":1,"spec":{"cpu_weight":0}}),
             json!({"op":"restart","vm":"p"}),
             json!({"op":"kill","vm":"v"}),
             json!({"op":"delete","kind":"vm","id":"p"}),
@@ -300,6 +299,7 @@ mod tests {
         for mut req in [
             json!({"op":"clone_range","vm":"v","source":{"vm":"other","volume":"result"},"destination":{"volume":"store"},"source_offset":0,"destination_offset":4096,"length":4096}),
             json!({"op":"unknown"}),
+            json!({"op":"cpu","vm":"p","weight":100}),
             json!({"op":"delete","kind":"metadata","id":"m","allowed_extensions":"e"}),
             json!({"op":"copy","vm":"p","allowed_extensions":["e"]}),
             json!({"op":"export","id":"p"}),

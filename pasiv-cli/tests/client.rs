@@ -483,16 +483,21 @@ fn lifecycle_commands_omit_generation() {
 }
 
 #[test]
-fn cpu_sends_numeric_weight_for_resolved_vm() {
+fn cpu_updates_the_resolved_spec_without_waiting_for_the_supervisor() {
     for weight in [0, 10000] {
         let output = run(&["cpu", "builder", &weight.to_string()], |listener| {
             state(listener);
             let socket = accept(listener);
             assert_eq!(
                 request(&socket),
-                json!({"op":"cpu","version":1,"vm":"src","weight":weight})
+                json!({"op":"update","version":1,"kind":"vm","id":"src","generation":3,
+                    "spec":{"frozen":false,"links":{},"mode":"linux","init_args":["container"],
+                            "uplink":"none","cpu_weight":weight}})
             );
-            reply(&socket, json!({"vm":"src","status":{"cpu_weight":weight}}));
+            reply(
+                &socket,
+                json!({"vm":"src","generation":4,"status":{"applied_generation":2}}),
+            );
         });
         assert!(output.status.success());
     }

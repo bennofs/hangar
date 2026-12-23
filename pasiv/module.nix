@@ -109,6 +109,8 @@ in {
       environment.PASIV_INCOMING_RULES_FILE = "/etc/pasiv/incoming.nft";
       serviceConfig = {
         Slice = "control.slice";
+        # Leave descriptors for supervisor reports and storage with 4096 public clients.
+        LimitNOFILE = lib.mkDefault 65536;
         ExecStart = "${package}/bin/pasivd --ipv4-subnet ${cfg.ipv4Subnet} --ipv6-subnet ${cfg.ipv6Subnet}"
           + lib.optionalString (cfg.weirwallAddress != null) " --weirwall-address ${cfg.weirwallAddress}";
         ExecReload = "${package}/bin/pasivd reload";

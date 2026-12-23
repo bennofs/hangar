@@ -34,6 +34,7 @@ if existsEnv("PASIV_TEST_IDS"):
         eventually ready()
         body
     var record: JsonNode
+    var oldWatch: Socket
     withPool(63):
       let a = createVm()
       let b = createVm(%*{"uplink":"shared","links":{"1":{"vm":a,"interface":1}}})
@@ -45,7 +46,14 @@ if existsEnv("PASIV_TEST_IDS"):
       expectError("create", %*{"kind":"vm","spec":{}})
       deleteVm(a)
       expectError("create", %*{"kind":"vm","spec":{}})
+      oldWatch = request("get", %*{"kind":"vm","id":b,"watch":true})
+      doAssert oldWatch.receive() == vm(b)
+    doAssert oldWatch.recv(1) == ""
+    oldWatch.close()
     withPool(63):
+      let resynced = request("get", %*{"kind":"vm","id":"1","watch":true})
+      doAssert resynced.receive() == vm("1")
+      resynced.close()
       expectError("create", %*{"kind":"vm","spec":{}})
     let tooSmall = launch(64)
     doAssert tooSmall.waitForExit(5000) > 0
@@ -146,26 +154,81 @@ example "Read host capacity and namespace usage":
   let usage = api("metrics")
   doAssert usage["vms"].getInt == resources["vms"].len
 
-example "Change CPU scheduling without editing the VM spec":
+example "Change CPU scheduling through the VM spec":
   let id = createVm()
   let initial = vm(id)
-  doAssert initial["status"]["cpu_weight"] == %100
-  # The broker publishes CPU changes on the VM watch. A spec writer can
-  # still submit the generation it read before the weight changed.
+  doAssert initial["spec"]["cpu_weight"] == %100
+  doAssert not initial["status"].hasKey("cpu_weight")
   let watch = request("get", %*{"kind":"vm", "id":id, "watch":true})
   defer: watch.close()
   doAssert watch.receive() == initial
+  var current = initial
   for weight in [0, 10000, 100]:
-    let current = api("cpu", %*{"vm":id, "weight":weight})
-    doAssert current["status"]["cpu_weight"] == %weight
-    doAssert current["generation"] == initial["generation"]
+    let spec = current["spec"].copy()
+    spec["cpu_weight"] = %weight
+    let generation = current["generation"].getInt
+    current = updateVm(id, generation, spec)
+    doAssert current["spec"] == spec
+    doAssert current["generation"] == %(generation + 1)
     doAssert watch.receive() == current
-  expectError("cpu", %*{"vm":id, "weight":10001})
-  doAssert vm(id) == initial
-  updateVm(id, initial["generation"].getInt, %*{"interfaces":3})
+  expectError("update", %*{"kind":"vm","id":id,"generation":1,"spec":initial["spec"]})
+  for weight in [ -1, 10001 ]:
+    expectError("update", %*{"kind":"vm","id":id,"generation":current["generation"],
+      "spec":{"cpu_weight":weight}})
+  doAssert vm(id) == current
   deleteVm(id)
 
 # Watches, extension permissions and named records
+example "Follow the same VM from hundreds of independent clients":
+  inNamespace "watch-fanout":
+    let id = createVm()
+    let initial = vm(id)
+    var streams: seq[Socket]
+    for i in 0..<320:
+      let stream = if i < 300:
+          request("get", %*{"kind":"vm","id":id,"watch":true})
+        else:
+          request("get", %*{"kind":"namespace","id":"","watch":true})
+      let snapshot = stream.receive()
+      if i < 300: doAssert snapshot == initial
+      else: doAssert snapshot["vms"] == %*[initial]
+      streams.add stream
+    # Incomplete handshakes must leave the catalog available too.
+    var idle: seq[Socket]
+    for i in 0..<150: idle.add connect()
+    let updated = updateVm(id, 1, %*{"cpu_weight":250})
+    doAssert vm(id) == updated
+    for s in idle: s.close()
+    for s in streams: doAssert s.receive() == updated
+    deleteVm(id)
+    for s in streams:
+      doAssert s.receive() == %*{"vm":id,"deleted":true}
+      s.close()
+
+
+example "Catch up after pausing a namespace watch":
+  inNamespace "paused-watch":
+    let watch = request("get", %*{"kind":"namespace","id":"","watch":true})
+    defer: watch.close()
+    discard watch.receive()
+    # Leave the socket unread while publishing more than its send buffer.
+    let spec = %*{"extension":"app","owner":"global","data":repeat("x", 256 * 1024)}
+    let key = api("create", %*{"kind":"metadata","allowed_extensions":["app"],"spec":spec})["metadata"]
+    var latest: JsonNode
+    for generation in 1..8:
+      spec["data"] = %(repeat("x", 256 * 1024) & $generation)
+      latest = api("update", %*{"kind":"metadata","id":key,"generation":generation,
+        "allowed_extensions":["app"],"spec":spec})
+    doAssert api("get", %*{"kind":"metadata","id":key}) == latest
+    # Intermediate versions can be skipped. The last committed version must arrive.
+    var seen = 0
+    while seen < 9:
+      let next = watch.receive()
+      doAssert next["metadata"] == key and next["generation"].getInt > seen
+      seen = next["generation"].getInt
+      if seen == 9: doAssert next == latest
+    api("delete", %*{"kind":"metadata","id":key,"allowed_extensions":["app"]})
+    doAssert watch.receive() == %*{"metadata":key,"deleted":true}
 
 example "Watch the VM through an update":
   let machine = api("create", %*{"kind": "vm", "spec": {}})
@@ -1110,13 +1173,17 @@ example "Reject stale generations, unknown destinations and frozen starts":
   api("delete", %*{"kind": "vm", "id": resourceId})
   expectError("get", %*{"kind": "vm", "id": machine["vm"]})
 
-example "Reject replacement after a concurrent edit":
-  let target = createVm()
+example "Copy CPU weight and reject replacement after a concurrent edit":
+  let target = createVm(%*{"cpu_weight":250})
   let source = api("copy", %*{"vm": target})["vm"].str
   let baseline = api("hash", %*{"vm": source})["hash"]
-  updateVm(target, 1, %*{"tty": true})
+  doAssert vm(source)["spec"]["cpu_weight"] == %250
+  updateVm(target, 1, %*{"cpu_weight":400})
   expectError("replace", %*{"vm": target, "from": source, "if_hash": baseline})
-  doAssert vm(target)["spec"]["tty"].bval
+  doAssert vm(target)["spec"]["cpu_weight"] == %400
+  let fresh = api("hash", %*{"vm":target})["hash"]
+  api("replace", %*{"vm":target,"from":source,"if_hash":fresh})
+  doAssert vm(target)["spec"]["cpu_weight"] == %250
   deleteVm(source)
   deleteVm(target)
 

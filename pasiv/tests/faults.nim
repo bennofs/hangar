@@ -1,5 +1,6 @@
 import std/[os, osproc, sets, strutils]
 from std/posix import nil
+from std/nativesockets import selectRead, SocketHandle
 import support
 
 # Keep inventory independent of the scenarios. A new hook outside all
@@ -146,6 +147,49 @@ proc checkIndependent(path, source, target: string, expected: JsonNode) =
 
 proc flock(fd, operation: cint): cint {.importc, header: "<sys/file.h>".}
 var exclusive {.importc: "LOCK_EX", header: "<sys/file.h>".}: cint
+
+proc storageAdmission() =
+  # Hold the only worker after materializing a resize. The fifth waiting
+  # request must fail before reserving an ID or publishing any catalog state.
+  let id = createVm(%*{"volumes":{"root":{"size_bytes":4096}}})
+  let dir = store / runtimeId(id)
+  let gate = open(dir / "hold-edit", fmWrite)
+  doAssert flock(gate.getFileHandle(), exclusive) == 0
+  let resize = request("update", %*{"kind":"vm","id":id,"generation":1,
+    "spec":{"volumes":{"root":{"size_bytes":8192}}}})
+  defer: resize.close()
+  var requests: seq[Socket]
+  var ready: seq[SocketHandle]
+  try:
+    eventually getFileSize(dir / "disk") == 8192
+    for i in 0..4:
+      let s = request("create", %*{"kind":"vm","spec":{}})
+      requests.add s
+      ready.add s.getFd()
+    doAssert selectRead(ready, 5000) == 1
+    for s in requests:
+      if s.getFd() == ready[0]:
+        doAssert s.receive()["error"] == %"storage busy"
+    doAssert api("get", %*{"kind":"namespace","id":""})["vms"].len == 1
+    doAssert raw("copy", %*{"vm":id})["error"] == %"storage busy"
+    doAssert raw("metrics")["error"] == %"storage busy"
+    doAssert raw("delete", %*{"kind":"vm","id":id})["error"] == %"storage busy"
+    # A non-storage update can publish while the edit waits. Its generation
+    # wins, so the resize must roll back before releasing its permit.
+    let spec = vm(id)["spec"]
+    spec["cpu_weight"] = %250
+    updateVm(id, 1, spec)
+  finally:
+    gate.close()
+    removeFile(dir / "hold-edit")
+  doAssert "expected generation" in resize.receive()["error"].str
+  for s in requests:
+    if s.getFd() != ready[0]:
+      deleteVm(s.receive().check()["vm"].str)
+    s.close()
+  doAssert vm(id)["spec"]["cpu_weight"] == %250
+  doAssert getFileSize(dir / "disk") == 4096
+  deleteVm(id)
 
 proc storageConcurrency(point = "") =
   # Competing intent can commit while a file edit is staged. A stale
@@ -683,6 +727,7 @@ if existsEnv("PASIV_CRASHES_ONLY"):
   quit(0)
 
 lockTests()
+inNamespace "admission": storageAdmission()
 storageConcurrency()
 checkpointConcurrency()
 

@@ -263,7 +263,7 @@ pub fn restore(vm: &mut Vm, src: &Path) -> Result<()> {
 // The directory lock excludes replacement. The volume lock excludes new mappings
 // until the broker commits the file sizes or rolls them back.
 pub fn with_edit(
-    conn: &mut Connection,
+    db: &catalog::Catalog,
     before: &Vm,
     change: &SpecUpdate,
     publish: impl FnOnce(&mut Connection) -> Result<Vm>,
@@ -274,11 +274,8 @@ pub fn with_edit(
     ensure!(!pending(before)?, "storage recovery pending");
     // File I/O stays outside the SQLite writer. Revalidate at publication
     // because intent, grants and device completions can change meanwhile.
-    let next = {
-        let snapshot = conn.transaction()?;
-        catalog::validate_update(&snapshot, before, change)?
-    };
-    match edit(before, &next).and_then(|_| publish(conn)) {
+    let next = catalog::validate_update(&db.lock(), before, change)?;
+    match edit(before, &next).and_then(|_| publish(&mut db.lock())) {
         Ok(committed) => {
             if let Err(e) = finish_edit(&committed) {
                 eprintln!("retiring storage journal: {e:#}");
@@ -286,7 +283,8 @@ pub fn with_edit(
             Ok(committed)
         }
         Err(e) => {
-            catalog::load(conn, &before.namespace, &before.id)
+            let current = catalog::load(&db.lock(), &before.namespace, &before.id);
+            current
                 .and_then(|current| recover_edit(&current))
                 .with_context(|| format!("volume edit failed: {e:#}; rollback failed"))?;
             Err(e)

@@ -14,6 +14,7 @@ fault-injection = ["pasiv-guest/fault-injection"]
 anyhow.workspace = true
 blake3 = "1"
 hex = "0.4"
+parking_lot = "0.12"
 libc.workspace = true
 pasiv-guest = { path = "../guest" }
 reflink-copy = "0.1.34"
@@ -24,6 +25,7 @@ serde_bytes.workspace = true
 serde_cbor = "0.11"
 serde_json.workspace = true
 socket2.workspace = true
+tokio = { version = "1", features = ["rt", "sync", "net", "time", "io-util", "macros"] }
 zstd = "0.13"
 
 [lints]
