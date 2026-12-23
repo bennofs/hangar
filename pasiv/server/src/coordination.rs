@@ -576,13 +576,14 @@ mod tests {
             [&v.namespace],
         )?;
         c.execute(
-            "INSERT INTO vms VALUES(?,?,?,?,?)",
+            "INSERT INTO vms VALUES(?,?,?,?,?,?)",
             params![
                 v.id,
                 v.namespace,
                 v.generation,
                 serde_blob(&v.machine)?,
-                catalog::vm_status(&v)?
+                catalog::vm_status(&v)?,
+                v.incarnation
             ],
         )?;
         Ok(v)

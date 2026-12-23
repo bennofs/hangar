@@ -204,6 +204,7 @@ async fn serve_client(
                 &socket,
                 &fd,
                 &VmRequest {
+                    incarnation: vm.incarnation,
                     namespace: ns,
                     vm: id,
                     command,
@@ -358,6 +359,23 @@ fn simple(ns: &str, op: BrokerOp) -> Result<(Value, Option<Subscription>)> {
             );
         }
         BrokerOp::Kill { vm } => kill(&mut conn, ns, &vm)?,
+        BrokerOp::Bind {
+            vm,
+            incarnation,
+            client,
+        } => {
+            catalog::bind(&mut conn, ns, &client, &vm, &incarnation)?;
+            json!({})
+        }
+        BrokerOp::Unbind {
+            vm,
+            incarnation,
+            client,
+        } => {
+            catalog::unbind(&conn, ns, &client, &vm, &incarnation)?;
+            json!({})
+        }
+        BrokerOp::ListBindings { client } => catalog::list_bindings(&conn, ns, &client)?,
         BrokerOp::ListNamespaces { prefix } => {
             json!(catalog::list_namespaces(&conn, prefix.as_deref())?)
         }
@@ -412,13 +430,13 @@ fn validate_request(r: &Request) -> Result<()> {
 }
 
 fn copy_vm(ns: &str, vm: &str, destination: &str) -> Result<Value> {
-    let dir = catalog::load(&catalog::shared().lock(), ns, vm)?.dir();
-    let lock = File::open(&dir)?;
+    let before = catalog::load(&catalog::shared().lock(), ns, vm)?;
+    let lock = File::open(before.dir())?;
     lock.lock_shared()?;
     let guard = volumes::lock()?;
     let src = catalog::load(&catalog::shared().lock(), ns, vm)?;
     ensure!(
-        src.dir() == dir
+        src.same_storage(&before)
             && matches!(src.state, State::Stopped | State::Running | State::Paused)
             && !volumes::pending(&src)?,
         "source VM busy"
@@ -440,13 +458,15 @@ fn replace_vm(
     ensure!(vm != from, "cannot replace a VM from itself");
     let (_target_lock, target) = stopped(ns, vm)?;
     ensure!(volumes::vm_hash(&target)? == if_hash, "VM hash mismatch");
-    let dir = catalog::load(&catalog::shared().lock(), ns, from)?.dir();
-    let lock = File::open(&dir)?;
+    let before = catalog::load(&catalog::shared().lock(), ns, from)?;
+    let lock = File::open(before.dir())?;
     lock.try_lock_shared().context("source VM busy")?;
     fault_point!("lock.replace.source");
     let source = catalog::load(&catalog::shared().lock(), ns, from)?;
     ensure!(
-        source.dir() == dir && source.state == State::Stopped && !volumes::pending(&source)?,
+        source.same_storage(&before)
+            && source.state == State::Stopped
+            && !volumes::pending(&source)?,
         "source VM busy"
     );
     let next = catalog::replace_contents(&target, &source, allowed_extensions)?;
@@ -530,11 +550,14 @@ pub(super) fn update(
 }
 
 fn stopped(ns: &str, id: &str) -> Result<(File, Vm)> {
-    let dir = catalog::load(&catalog::shared().lock(), ns, id)?.dir();
-    let lock = File::open(&dir)?;
+    let before = catalog::load(&catalog::shared().lock(), ns, id)?;
+    let lock = File::open(before.dir())?;
     lock.lock()?;
     let v = catalog::load(&catalog::shared().lock(), ns, id)?;
-    ensure!(v.dir() == dir && v.state == State::Stopped, "stop first");
+    ensure!(
+        v.same_storage(&before) && v.state == State::Stopped,
+        "stop first"
+    );
     ensure!(!volumes::pending(&v)?, "storage recovery pending");
     Ok((lock, v))
 }
@@ -930,6 +953,7 @@ mod tests {
             &broker,
             &input,
             &VmRequest {
+                incarnation: "old".into(),
                 namespace: "test".into(),
                 vm: "v".into(),
                 command: None,

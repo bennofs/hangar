@@ -11,69 +11,9 @@ template example(title: string, body: untyped) =
     echo title
     body
 
-# A private catalog with one bit of VM identity lets us exhaust the pool.
+proc testIdPool()
 if existsEnv("PASIV_TEST_IDS"):
-  example "Size VM IDs from the IPv6 subnet and preserve them across restarts":
-    doAssert existsEnv("PASIV_TEST_ROOT") and brokerSocket == store / "api.sock"
-    proc launch(bits: int): Process =
-      removeFile(brokerSocket)
-      startProcess(getEnv("PASIV_TEST_BIN"), args = ["--ipv6-subnet", "fd2a:ba5e::/" & $bits],
-                   options = {poParentStreams})
-    proc ready(): bool =
-      try:
-        discard api("list_namespaces")
-        return true
-      except OSError: discard
-    template withPool(bits: int, body: untyped) =
-      block:
-        let daemon = launch(bits)
-        defer:
-          daemon.terminate()
-          discard daemon.waitForExit()
-          daemon.close()
-        eventually ready()
-        body
-    var record: JsonNode
-    var oldWatch: Socket
-    withPool(63):
-      let a = createVm()
-      let b = createVm(%*{"uplink":"shared","links":{"1":{"vm":a,"interface":1}}})
-      doAssert a == "0" and b == "1"
-      record = api("create", %*{"kind":"metadata","allowed_extensions":["app"],
-        "spec":{"extension":"app","owner":{"vm":b},"data":{"vm":b}}})["metadata"]
-      expectError("copy", %*{"vm":b})
-      doAssert status(b)["network"][2].str == "fd2a:ba5e:0:1:0:ff:fe00:1"
-      expectError("create", %*{"kind":"vm","spec":{}})
-      deleteVm(a)
-      expectError("create", %*{"kind":"vm","spec":{}})
-      oldWatch = request("get", %*{"kind":"vm","id":b,"watch":true})
-      doAssert oldWatch.receive() == vm(b)
-    doAssert oldWatch.recv(1) == ""
-    oldWatch.close()
-    withPool(63):
-      let resynced = request("get", %*{"kind":"vm","id":"1","watch":true})
-      doAssert resynced.receive() == vm("1")
-      resynced.close()
-      expectError("create", %*{"kind":"vm","spec":{}})
-    let tooSmall = launch(64)
-    doAssert tooSmall.waitForExit(5000) > 0
-    tooSmall.close()
-    withPool(59):
-      doAssert vm("01")["vm"] == %"01"
-      doAssert vm("01")["spec"]["links"]["1"]["vm"] == %"00"
-      let metadata = api("get", %*{"kind":"metadata","id":record})["spec"]
-      doAssert metadata["owner"]["vm"] == %"01"
-      doAssert metadata["data"]["vm"] == %"1" # Application data stays opaque.
-      doAssert createVm() == "02"
-      let spec = vm("01")["spec"]
-      spec["volumes"]["root"]["share"] = %*{"02":"ro"}
-      updateVm("01", 1, spec)
-      doAssert vm("01")["spec"] == spec
-      deleteVm("02")
-      doAssert not vm("01")["spec"]["volumes"]["root"].hasKey("share")
-      deleteVm("01")
-    withPool(64):
-      expectError("create", %*{"kind":"vm","spec":{}})
+  testIdPool()
   quit(0)
 
 # First requests
@@ -122,37 +62,55 @@ example "Boot a blank disk into the tools initrd and run a command":
   api("stop", %*{"vm": resourceId})
   api("delete", %*{"kind": "vm", "id": resourceId})
 
-when defined(amd64):
-  example "Control nested KVM per VM on both backends":
-    var available = false
-    for vendor in ["intel", "amd"]:
-      let path = "/sys/module/kvm_" & vendor & "/parameters/nested"
-      if fileExists(path) and readFile(path).strip in ["Y", "1"]:
-        available = true
-    for backend in ["firecracker", "cloud-hypervisor"]:
-      let id = createVm(%*{"backend": backend})
-      api("start", %*{"vm": id, "initrd": true})
-      exec(id, "test ! -e /dev/kvm && ! grep -qwE 'vmx|svm' /proc/cpuinfo")
-      api("stop", %*{"vm": id})
-      let machine = vm(id)
-      let spec = machine["spec"].copy()
-      spec["nested"] = %true
-      let updated = updateVm(id, machine["generation"].getInt, spec)
-      doAssert updated["spec"]["nested"] == %true
-      if available:
-        api("start", %*{"vm": id, "initrd": true})
-        exec(id, "test -c /dev/kvm && grep -qwE 'vmx|svm' /proc/cpuinfo")
-        api("stop", %*{"vm": id})
-      else:
-        expectError("start", %*{"vm": id, "initrd": true})
-      deleteVm(id)
-
 example "Read host capacity and namespace usage":
   let resources = api("get", %*{"kind": "namespace", "id": ""})
   doAssert resources["global"]["cpus"].getInt > 0
   doAssert resources["global"]["memory_mib"].getBiggestInt > 0
   let usage = api("metrics")
   doAssert usage["vms"].getInt == resources["vms"].len
+
+# Watch changes and bind a VM ID
+
+example "Watch the VM through an update":
+  let machine = api("create", %*{"kind": "vm", "spec": {}})
+  let vmId = machine["vm"]
+  let watch = request("get", %*{"kind":"vm", "id":vmId, "watch":true})
+  doAssert watch.receive() == machine
+
+  let spec = machine["spec"].copy()
+  spec["interfaces"] = %4
+  let updated = api("update", %*{
+    "kind": "vm", "id": vmId, "generation": machine["generation"], "spec": spec
+  })
+  doAssert updated["vm"] == vmId
+  doAssert updated["generation"] == %2
+  doAssert updated["spec"]["interfaces"] == %4
+  doAssert watch.receive() == updated
+  watch.close()
+  doAssert vm(vmId.str) == updated
+  deleteVm(vmId.str)
+
+example "Keep a VM ID reserved until cleanup is complete":
+  inNamespace "binding-tutorial":
+    let id = createVm()
+    let watch = request("get", %*{"kind":"vm", "id":id, "watch":true})
+    defer: watch.close()
+    let machine = watch.receive().check()
+    let binding = %*{"client":"routes", "vm":id, "incarnation":machine["incarnation"]}
+    # Install routes only after bind succeeds for the VM we observed.
+    api("bind", binding)
+    deleteVm(id)
+    doAssert watch.receive() == %*{"vm":id, "deleted":true}
+
+    # After a disconnect, list_bindings also finds IDs whose VMs are gone.
+    let client = %*{"client":"routes"}
+    doAssert api("list_bindings", client) ==
+      %*[{"vm":id, "incarnation":machine["incarnation"]}]
+    # Remove the routes before allowing Pasiv to reuse the ID.
+    api("unbind", binding)
+    doAssert api("list_bindings", client).len == 0
+
+# CPU scheduling and nested virtualization
 
 example "Change CPU scheduling through the VM spec":
   let id = createVm()
@@ -178,76 +136,32 @@ example "Change CPU scheduling through the VM spec":
   doAssert vm(id) == current
   deleteVm(id)
 
-# Watches, extension permissions and named records
-example "Follow the same VM from hundreds of independent clients":
-  inNamespace "watch-fanout":
-    let id = createVm()
-    let initial = vm(id)
-    var streams: seq[Socket]
-    for i in 0..<320:
-      let stream = if i < 300:
-          request("get", %*{"kind":"vm","id":id,"watch":true})
-        else:
-          request("get", %*{"kind":"namespace","id":"","watch":true})
-      let snapshot = stream.receive()
-      if i < 300: doAssert snapshot == initial
-      else: doAssert snapshot["vms"] == %*[initial]
-      streams.add stream
-    # Incomplete handshakes must leave the catalog available too.
-    var idle: seq[Socket]
-    for i in 0..<150: idle.add connect()
-    let updated = updateVm(id, 1, %*{"cpu_weight":250})
-    doAssert vm(id) == updated
-    for s in idle: s.close()
-    for s in streams: doAssert s.receive() == updated
-    deleteVm(id)
-    for s in streams:
-      doAssert s.receive() == %*{"vm":id,"deleted":true}
-      s.close()
+when defined(amd64):
+  example "Control nested KVM per VM on both backends":
+    var available = false
+    for vendor in ["intel", "amd"]:
+      let path = "/sys/module/kvm_" & vendor & "/parameters/nested"
+      if fileExists(path) and readFile(path).strip in ["Y", "1"]:
+        available = true
+    for backend in ["firecracker", "cloud-hypervisor"]:
+      let id = createVm(%*{"backend": backend})
+      api("start", %*{"vm": id, "initrd": true})
+      exec(id, "test ! -e /dev/kvm && ! grep -qwE 'vmx|svm' /proc/cpuinfo")
+      api("stop", %*{"vm": id})
+      let machine = vm(id)
+      let spec = machine["spec"].copy()
+      spec["nested"] = %true
+      let updated = updateVm(id, machine["generation"].getInt, spec)
+      doAssert updated["spec"]["nested"] == %true
+      if available:
+        api("start", %*{"vm": id, "initrd": true})
+        exec(id, "test -c /dev/kvm && grep -qwE 'vmx|svm' /proc/cpuinfo")
+        api("stop", %*{"vm": id})
+      else:
+        expectError("start", %*{"vm": id, "initrd": true})
+      deleteVm(id)
 
-
-example "Catch up after pausing a namespace watch":
-  inNamespace "paused-watch":
-    let watch = request("get", %*{"kind":"namespace","id":"","watch":true})
-    defer: watch.close()
-    discard watch.receive()
-    # Leave the socket unread while publishing more than its send buffer.
-    let spec = %*{"extension":"app","owner":"global","data":repeat("x", 256 * 1024)}
-    let key = api("create", %*{"kind":"metadata","allowed_extensions":["app"],"spec":spec})["metadata"]
-    var latest: JsonNode
-    for generation in 1..8:
-      spec["data"] = %(repeat("x", 256 * 1024) & $generation)
-      latest = api("update", %*{"kind":"metadata","id":key,"generation":generation,
-        "allowed_extensions":["app"],"spec":spec})
-    doAssert api("get", %*{"kind":"metadata","id":key}) == latest
-    # Intermediate versions can be skipped. The last committed version must arrive.
-    var seen = 0
-    while seen < 9:
-      let next = watch.receive()
-      doAssert next["metadata"] == key and next["generation"].getInt > seen
-      seen = next["generation"].getInt
-      if seen == 9: doAssert next == latest
-    api("delete", %*{"kind":"metadata","id":key,"allowed_extensions":["app"]})
-    doAssert watch.receive() == %*{"metadata":key,"deleted":true}
-
-example "Watch the VM through an update":
-  let machine = api("create", %*{"kind": "vm", "spec": {}})
-  let vmId = machine["vm"]
-  let watch = request("get", %*{"kind":"vm", "id":vmId, "watch":true})
-  doAssert watch.receive() == machine
-
-  let spec = machine["spec"].copy()
-  spec["interfaces"] = %4
-  let updated = api("update", %*{
-    "kind": "vm", "id": vmId, "generation": machine["generation"], "spec": spec
-  })
-  doAssert updated["vm"] == vmId
-  doAssert updated["generation"] == %2
-  doAssert updated["spec"]["interfaces"] == %4
-  doAssert watch.receive() == updated
-  watch.close()
-  doAssert vm(vmId.str) == updated
-  deleteVm(vmId.str)
+# Extensions and named records
 
 example "Protect VM extension data across updates, copies and replacement":
   let extensions = %*{"app/theme/v1": {"palette": [true, nil, 7]}, "other/tag": "blue"}
@@ -283,6 +197,58 @@ example "Save and look up named metadata":
   expectError("update", %*{"kind": "metadata", "id": record["metadata"], "generation": 1, "spec": record["spec"]})
   doAssert api("get_by_name", %*{"extension": "app/v1", "name": "theme"}) == record
   api("delete", %*{"kind": "metadata", "allowed_extensions": ["app"], "id": record["metadata"]})
+
+# Watch concurrency and catch-up
+
+example "Follow the same VM from hundreds of independent clients":
+  inNamespace "watch-fanout":
+    let id = createVm()
+    let initial = vm(id)
+    var streams: seq[Socket]
+    for i in 0..<320:
+      let stream = if i < 300:
+          request("get", %*{"kind":"vm","id":id,"watch":true})
+        else:
+          request("get", %*{"kind":"namespace","id":"","watch":true})
+      let snapshot = stream.receive()
+      if i < 300: doAssert snapshot == initial
+      else: doAssert snapshot["vms"] == %*[initial]
+      streams.add stream
+    # Incomplete handshakes must leave the catalog available too.
+    var idle: seq[Socket]
+    for i in 0..<150: idle.add connect()
+    let updated = updateVm(id, 1, %*{"cpu_weight":250})
+    doAssert vm(id) == updated
+    for s in idle: s.close()
+    for s in streams: doAssert s.receive() == updated
+    deleteVm(id)
+    for s in streams:
+      doAssert s.receive() == %*{"vm":id,"deleted":true}
+      s.close()
+
+example "Catch up after pausing a namespace watch":
+  inNamespace "paused-watch":
+    let watch = request("get", %*{"kind":"namespace","id":"","watch":true})
+    defer: watch.close()
+    discard watch.receive()
+    # Leave the socket unread while publishing more than its send buffer.
+    let spec = %*{"extension":"app","owner":"global","data":repeat("x", 256 * 1024)}
+    let key = api("create", %*{"kind":"metadata","allowed_extensions":["app"],"spec":spec})["metadata"]
+    var latest: JsonNode
+    for generation in 1..8:
+      spec["data"] = %(repeat("x", 256 * 1024) & $generation)
+      latest = api("update", %*{"kind":"metadata","id":key,"generation":generation,
+        "allowed_extensions":["app"],"spec":spec})
+    doAssert api("get", %*{"kind":"metadata","id":key}) == latest
+    # Intermediate versions can be skipped. The last committed version must arrive.
+    var seen = 0
+    while seen < 9:
+      let next = watch.receive()
+      doAssert next["metadata"] == key and next["generation"].getInt > seen
+      seen = next["generation"].getInt
+      if seen == 9: doAssert next == latest
+    api("delete", %*{"kind":"metadata","id":key,"allowed_extensions":["app"]})
+    doAssert watch.receive() == %*{"metadata":key,"deleted":true}
 
 # Image defaults and process streams
 
@@ -1398,5 +1364,115 @@ example "Pause, resume, explicitly restart and power off":
   killAndWait(id)
   doAssert state(id) == "stopped"
   deleteVm(id)
+
+# VM ID exhaustion and reuse in a private catalog
+
+proc testIdPool() =
+  example "Exhaust the VM ID pool and preserve bindings across restarts and subnet changes":
+    doAssert existsEnv("PASIV_TEST_ROOT") and brokerSocket == store / "api.sock"
+    proc launch(bits: int): Process =
+      removeFile(brokerSocket)
+      startProcess(getEnv("PASIV_TEST_BIN"), args = ["--ipv6-subnet", "fd2a:ba5e::/" & $bits],
+                   options = {poParentStreams})
+    proc ready(): bool =
+      try:
+        discard api("list_namespaces")
+        return true
+      except OSError: discard
+    template withPool(bits: int, body: untyped) =
+      block:
+        let daemon = launch(bits)
+        defer:
+          daemon.terminate()
+          discard daemon.waitForExit()
+          daemon.close()
+        eventually ready()
+        body
+    var first, record: JsonNode
+    var oldWatch: Socket
+    withPool(63):
+      let a = createVm()
+      let b = createVm(%*{"uplink":"shared","links":{"1":{"vm":a,"interface":1}}})
+      doAssert a == "0" and b == "1"
+      record = api("create", %*{"kind":"metadata","allowed_extensions":["app"],
+        "spec":{"extension":"app","owner":{"vm":b},"data":{"vm":b}}})["metadata"]
+      expectError("copy", %*{"vm":b})
+      doAssert status(b)["network"][2].str == "fd2a:ba5e:0:1:0:ff:fe00:1"
+      expectError("create", %*{"kind":"vm","spec":{}})
+      # Bind before installing external state. Each client owns one durable hold.
+      first = vm(a)["incarnation"]
+      for client in ["routes", "policy", "routes"]:
+        api("bind", %*{"vm":a, "incarnation":first, "client":client})
+      inNamespace "other":
+        expectError("bind", %*{"vm":a, "incarnation":first, "client":"routes"})
+        api("unbind", %*{"vm":a, "incarnation":first, "client":"routes"})
+        doAssert api("list_bindings", %*{"client":"routes"}).len == 0
+      deleteVm(a)
+      expectError("bind", %*{"vm":a, "incarnation":first, "client":"late"})
+      expectError("create", %*{"kind":"vm","spec":{}})
+      oldWatch = request("get", %*{"kind":"vm","id":b,"watch":true})
+      doAssert oldWatch.receive() == vm(b)
+    doAssert oldWatch.recv(1) == ""
+    oldWatch.close()
+    withPool(63):
+      let resynced = request("get", %*{"kind":"vm","id":"1","watch":true})
+      doAssert resynced.receive() == vm("1")
+      resynced.close()
+      doAssert api("list_bindings", %*{"client":"routes"}) ==
+        %*[{"vm":"0", "incarnation":first}]
+      # After removing the route, release only our own binding.
+      for retry in 0..1:
+        api("unbind", %*{"vm":"0", "incarnation":first, "client":"routes"})
+      doAssert api("list_bindings", %*{"client":"routes"}).len == 0
+      expectError("create", %*{"kind":"vm","spec":{}})
+    let tooSmall = launch(64)
+    doAssert tooSmall.waitForExit(5000) > 0
+    tooSmall.close()
+    withPool(59):
+      doAssert vm("01")["vm"] == %"01"
+      doAssert vm("01")["spec"]["links"]["1"]["vm"] == %"00"
+      let metadata = api("get", %*{"kind":"metadata","id":record})["spec"]
+      doAssert metadata["owner"]["vm"] == %"01"
+      doAssert metadata["data"]["vm"] == %"1" # Application data stays opaque.
+      doAssert createVm() == "02"
+      let spec = vm("01")["spec"]
+      spec["volumes"]["root"]["share"] = %*{"02":"ro"}
+      updateVm("01", 1, spec)
+      doAssert vm("01")["spec"] == spec
+      deleteVm("02")
+      doAssert not vm("01")["spec"]["volumes"]["root"].hasKey("share")
+      # Holding an ID reserves its IPv6 subnet, never its IPv4 address.
+      let original = vm("01")
+      let hold = %*{"vm":"01", "incarnation":original["incarnation"], "client":"routes"}
+      api("bind", hold)
+      let detached = updateVm("01", original["generation"].getInt, %*{"uplink":"none"})
+      doAssert detached["incarnation"] == original["incarnation"]
+      deleteVm("01")
+      let next = createVm(%*{"uplink":"shared"})
+      doAssert next == "02"
+      doAssert status(next)["network"][0] == original["status"]["network"][0]
+      deleteVm(next)
+      api("unbind", hold)
+      doAssert api("list_bindings", %*{"client":"policy"}) ==
+        %*[{"vm":"00", "incarnation":first}]
+      doAssert %namespace in api("list_namespaces")
+    withPool(64):
+      expectError("create", %*{"kind":"vm","spec":{}})
+      # The last release permits immediate reuse, even with no uplink.
+      let old = %*{"vm":"0", "incarnation":first, "client":"policy"}
+      api("unbind", old)
+      doAssert %namespace notin api("list_namespaces")
+      let replacement = createVm()
+      doAssert replacement == "0"
+      let second = vm(replacement)["incarnation"]
+      doAssert second != first
+      expectError("bind", old)
+      api("bind", %*{"vm":replacement, "incarnation":second, "client":"policy"})
+      api("unbind", old) # A delayed retry cannot release the new binding.
+      deleteVm(replacement)
+      expectError("create", %*{"kind":"vm","spec":{}})
+      api("unbind", %*{"vm":replacement, "incarnation":second, "client":"policy"})
+      deleteVm(createVm())
+      doAssert createVm() == "0"
 
 echo "passed"

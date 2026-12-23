@@ -30,7 +30,7 @@ tests/run.sh root@pasiv pmem
 
 The quick suite (`tests/run.sh <host> quick`) runs directly against `/var/lib/pasiv` and exercises namespace isolation, watches, initrd disk preparation, Linux image
 startup, both VMMs, volume grants and range cloning, live disk and PMEM changes, point-to-point links, TTYs and daemon restart. The full
-suite uses a private /63 to test ID exhaustion, deletion cooldown and
+suite uses a private /63 to test ID exhaustion, persistent VM ID bindings and
 subnet resizing. It uses `172.29.80.0/29` and `fd2a:ba5e::/52` to check
 IPv6 sharing, IPv4 isolation and direct Ethernet links. It adds live copies, persistent checkpoints on both backends, repeated restore, a Linux image with systemd as PID 1 and a
 UEFI test image, and fault injection. It needs space for multiple full

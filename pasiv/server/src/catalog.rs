@@ -58,8 +58,7 @@ pub fn create_vm(
     let pool = startup_pool()?;
     let mut conn = shared().lock();
     let tx = write_tx(&mut conn)?;
-    let now = tx.query_row("SELECT unixepoch('subsec')", [], |row| row.get(0))?;
-    let mut vm = Vm::with_id(ns, machine, free_id(&tx, pool, now)?, pool.width())?;
+    let mut vm = Vm::with_id(ns, machine, free_id(&tx, pool)?, pool.width())?;
     volumes::identify(&mut vm, None)?;
     vm.validate()?;
     stage_storage(tx, &vm)?;
@@ -81,8 +80,8 @@ pub fn create_vm(
         }
         tx.execute("INSERT OR IGNORE INTO namespaces(name) VALUES(?)", [ns])?;
         tx.execute(
-            "INSERT INTO vms (id, namespace, generation, spec, status) VALUES(?,?,?,?,?)",
-            params![vm.id, ns, vm.generation, pack(&vm.machine)?, vm_status(vm)?],
+            "INSERT INTO vms (id, namespace, generation, spec, status, incarnation) VALUES(?,?,?,?,?,?)",
+            params![vm.id, ns, vm.generation, pack(&vm.machine)?, vm_status(vm)?, vm.incarnation],
         )?;
         assign_lease(&tx, vm)?;
         write_status(&tx, vm)?;
@@ -101,13 +100,74 @@ pub fn list(conn: &Connection, ns: &str) -> Result<Vec<Vm>> {
     vms(conn, Some(ns), None)
 }
 
+fn validate_client(client: &str) -> Result<()> {
+    ensure!(
+        !client.trim().is_empty() && client.len() <= 255,
+        "invalid binding client"
+    );
+    Ok(())
+}
+
+pub fn bind(
+    conn: &mut Connection,
+    ns: &str,
+    client: &str,
+    vm: &str,
+    incarnation: &str,
+) -> Result<()> {
+    validate_client(client)?;
+    let tx = write_tx(conn)?;
+    let current: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM vms WHERE namespace=? AND id=? AND incarnation=?)",
+        params![ns, vm, incarnation],
+        |row| row.get(0),
+    )?;
+    ensure!(current, "unknown or replaced VM");
+    tx.execute(
+        "INSERT OR IGNORE INTO bindings(namespace,client,vm,incarnation) VALUES(?,?,?,?)",
+        params![ns, client, vm, incarnation],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub fn unbind(
+    conn: &Connection,
+    ns: &str,
+    client: &str,
+    vm: &str,
+    incarnation: &str,
+) -> Result<()> {
+    validate_client(client)?;
+    conn.execute(
+        "DELETE FROM bindings WHERE namespace=? AND client=? AND vm=? AND incarnation=?",
+        params![ns, client, vm, incarnation],
+    )?;
+    Ok(())
+}
+
+pub fn list_bindings(conn: &Connection, ns: &str, client: &str) -> Result<Value> {
+    validate_client(client)?;
+    let mut stmt = conn.prepare(
+        "SELECT vm, incarnation, (SELECT width FROM id_config) FROM bindings
+         WHERE namespace=? AND client=? ORDER BY vm",
+    )?;
+    let rows = stmt.query_map(params![ns, client], |row| {
+        let id: String = row.get(0)?;
+        let width: usize = row.get(2)?;
+        Ok(json!({"vm":format!("{id:0>width$}"),"incarnation":row.get::<_, String>(1)?}))
+    })?;
+    Ok(Value::Array(rows.collect::<rusqlite::Result<_>>()?))
+}
+
 pub fn list_namespaces(conn: &Connection, prefix: Option<&str>) -> Result<Vec<String>> {
     if let Some(owner) = prefix {
         validate_namespace(owner)?;
     }
     // Namespace rows can outlive the last resource.
     let mut stmt = conn.prepare(
-        "SELECT namespace FROM vms UNION SELECT namespace FROM metadata ORDER BY namespace",
+        "SELECT namespace FROM vms UNION SELECT namespace FROM metadata
+         UNION SELECT namespace FROM bindings ORDER BY namespace",
     )?;
     let mut names = stmt
         .query_map([], |row| row.get(0))?
@@ -148,7 +208,7 @@ pub fn copy_spec(src: &Vm) -> Machine {
 
 pub fn validate_update(conn: &Connection, before: &Vm, change: &SpecUpdate) -> Result<Vm> {
     let current = load(conn, &before.namespace, &before.id)?;
-    ensure!(current.storage() == before.storage(), "storage replaced");
+    ensure!(current.same_storage(before), "storage replaced");
     current.apply_update(conn, change)
 }
 
@@ -211,7 +271,7 @@ pub fn replace_contents(target: &Vm, src: &Vm, allowed: &[String]) -> Result<Vm>
         volumes::can_retire(&tx, target)?;
         let current = load(&tx, &src.namespace, &src.id)?;
         ensure!(
-            current.generation == src.generation && current.storage() == src.storage(),
+            current.generation == src.generation && current.same_storage(src),
             "source changed"
         );
         volumes::validate_imports(&tx, v, None)?;
@@ -278,10 +338,6 @@ pub fn delete(v: &Vm) -> Result<()> {
         &tx,
         &v.namespace,
         &json!({"deleted":true,"vm":v.public_id(&v.id)}),
-    )?;
-    tx.execute(
-        "INSERT INTO retired (id, deleted) VALUES(?,unixepoch('subsec'))",
-        [&v.id],
     )?;
     tx.commit()?;
     drop(conn);
@@ -642,7 +698,7 @@ fn vms(conn: &Connection, ns: Option<&str>, id: Option<&str>) -> Result<Vec<Vm>>
     };
     let mut stmt = conn.prepare(&format!(
         "SELECT id, namespace, generation, spec, status,
-                (SELECT width FROM id_config)
+                (SELECT width FROM id_config), incarnation
          FROM vms {filter}
          ORDER BY id"
     ))?;
@@ -655,6 +711,7 @@ fn vms(conn: &Connection, ns: Option<&str>, id: Option<&str>) -> Result<Vec<Vm>>
                 generation: row.get(2)?,
                 machine: unpack(row.get(3)?)?,
                 id_width: row.get(5)?,
+                incarnation: row.get(6)?,
                 live,
                 runtime: Runtime::default(),
                 checkpoints,
@@ -692,10 +749,9 @@ fn configure_ids(conn: &mut Connection, pool: network::Pool) -> Result<()> {
 
 // The same immediate transaction journals the selected ID before releasing
 // the writer lock. In-flight copies therefore count even before publication.
-fn free_id(tx: &Transaction, pool: network::Pool, now: f64) -> Result<String> {
-    tx.execute("DELETE FROM retired WHERE deleted <= ? - 600", [now])?;
+fn free_id(tx: &Transaction, pool: network::Pool) -> Result<String> {
     let mut stmt = tx.prepare(
-        "SELECT id FROM vms UNION SELECT id FROM retired
+        "SELECT id FROM vms UNION SELECT vm FROM bindings
         UNION SELECT vm FROM storage_journal WHERE length(vm) <= 10",
     )?;
     let used = stmt
@@ -728,6 +784,7 @@ pub(super) fn schema(conn: &Connection) -> Result<()> {
     CREATE TABLE IF NOT EXISTS vms(
         id TEXT PRIMARY KEY NOT NULL, namespace TEXT NOT NULL REFERENCES namespaces(name),
         generation INTEGER NOT NULL, spec BLOB NOT NULL, status BLOB NOT NULL,
+        incarnation TEXT NOT NULL,
         UNIQUE(namespace,id)
     );
     CREATE TABLE IF NOT EXISTS metadata(
@@ -742,9 +799,24 @@ pub(super) fn schema(conn: &Connection) -> Result<()> {
     );
     CREATE TABLE IF NOT EXISTS id_config(singleton INTEGER PRIMARY KEY CHECK(singleton=1), width INTEGER NOT NULL);
     INSERT OR IGNORE INTO id_config (singleton, width) VALUES(1,1);
-    CREATE TABLE IF NOT EXISTS retired(id TEXT PRIMARY KEY, deleted REAL NOT NULL);
+    DROP TABLE IF EXISTS retired;
+    -- Bindings must outlive VM deletion, so vm has no foreign key.
+    CREATE TABLE IF NOT EXISTS bindings(
+        namespace TEXT NOT NULL REFERENCES namespaces(name), client TEXT NOT NULL,
+        vm TEXT NOT NULL, incarnation TEXT NOT NULL,
+        PRIMARY KEY(namespace, client, vm)
+    );
     CREATE TABLE IF NOT EXISTS leases(vm TEXT PRIMARY KEY REFERENCES vms(id) ON DELETE CASCADE, guest TEXT UNIQUE);",
     )?;
+    // Give pre-binding catalogs a stable identity for each existing VM.
+    if !conn.column_exists(None, "vms", "incarnation")? {
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch(
+            "ALTER TABLE vms ADD COLUMN incarnation TEXT NOT NULL DEFAULT '';
+             UPDATE vms SET incarnation=lower(hex(randomblob(16)));",
+        )?;
+        tx.commit()?;
+    }
     Ok(())
 }
 
@@ -752,16 +824,39 @@ pub(super) fn schema(conn: &Connection) -> Result<()> {
 mod tests {
     use super::*;
     #[test]
-    fn id_reservations_and_cooldown() -> Result<()> {
+    fn migrate_existing_ids_once() -> Result<()> {
+        let mut c = Connection::open_in_memory()?;
+        c.execute_batch(
+            "CREATE TABLE vms(id TEXT PRIMARY KEY, namespace TEXT, generation INTEGER, spec BLOB, status BLOB, UNIQUE(namespace,id));
+             CREATE TABLE retired(id TEXT PRIMARY KEY, deleted REAL NOT NULL);
+             INSERT INTO vms VALUES('0','ns',1,X'',X'');
+             INSERT INTO retired VALUES('1',unixepoch());"
+        )?;
+        schema(&c)?;
+        let token: String = c.query_row("SELECT incarnation FROM vms", [], |row| row.get(0))?;
+        assert_eq!(token.len(), 32);
+        schema(&c)?;
+        c.execute("INSERT INTO namespaces(name) VALUES('ns')", [])?;
+        bind(&mut c, "ns", "routes", "0", &token)?;
+        let pool = network::Pool::parse(["--ipv6-subnet=fd00::/63".into()])?;
+        let tx = write_tx(&mut c)?;
+        assert_eq!(free_id(&tx, pool)?, "1");
+        Ok(())
+    }
+
+    #[test]
+    fn id_reservations_and_bindings() -> Result<()> {
         let mut c = Connection::open_in_memory()?;
         schema(&c)?;
         let t = write_tx(&mut c)?;
         let pool = network::Pool::parse(["--ipv6-subnet=fd00::/63".into()])?;
-        t.execute("INSERT INTO retired (id, deleted) VALUES('0',1000)", [])?;
-        assert_eq!(free_id(&t, pool, 1599.999)?, "1");
+        t.execute("INSERT INTO namespaces(name) VALUES('ns')", [])?;
+        t.execute("INSERT INTO bindings VALUES('ns','client','0','old')", [])?;
+        assert_eq!(free_id(&t, pool)?, "1");
         t.execute("INSERT INTO storage_journal (vm) VALUES('1')", [])?;
-        assert!(free_id(&t, pool, 1599.999).is_err());
-        assert_eq!(free_id(&t, pool, 1600.0)?, "0");
+        assert!(free_id(&t, pool).is_err());
+        unbind(&t, "ns", "client", "0", "old")?;
+        assert_eq!(free_id(&t, pool)?, "0");
         Ok(())
     }
 
@@ -773,7 +868,7 @@ mod tests {
             "INSERT INTO namespaces(name) VALUES
             ('alice::z'),('alice::a'),('alice::empty'),('alice::  '),
             ('alice2::a'),('al%_::b'),('plain');
-         INSERT INTO vms (id, namespace, generation, spec, status) VALUES ('vm','alice::z',1,X'',X''),('q','plain',1,X'',X'');
+         INSERT INTO vms (id, namespace, generation, spec, status, incarnation) VALUES ('vm','alice::z',1,X'',X'','a'),('q','plain',1,X'',X'','b');
          INSERT INTO metadata(id,namespace,extension,generation,data)
             SELECT name,name,'app',1,X'' FROM namespaces WHERE name != 'alice::empty';",
         )?;
@@ -863,8 +958,8 @@ mod tests {
         let v = Vm::new("one", Machine::default())?;
         c.execute("INSERT INTO namespaces(name) VALUES('one')", [])?;
         c.execute(
-            "INSERT INTO vms (id, namespace, generation, spec, status) VALUES(?,?,?,?,?)",
-            params![v.id, v.namespace, 1, pack(&v.machine)?, vm_status(&v)?],
+            "INSERT INTO vms (id, namespace, generation, spec, status, incarnation) VALUES(?,?,?,?,?,?)",
+            params![v.id, v.namespace, 1, pack(&v.machine)?, vm_status(&v)?, v.incarnation],
         )?;
         let mut change = SpecUpdate {
             generation: 1,
@@ -890,8 +985,8 @@ mod tests {
         let mut v = Vm::new("one", Machine::default())?;
         c.execute("INSERT INTO namespaces(name) VALUES('one'),('two')", [])?;
         c.execute(
-            "INSERT INTO vms (id, namespace, generation, spec, status) VALUES(?,?,?,?,?)",
-            params![v.id, v.namespace, 1, pack(&v.machine)?, vm_status(&v)?],
+            "INSERT INTO vms (id, namespace, generation, spec, status, incarnation) VALUES(?,?,?,?,?,?)",
+            params![v.id, v.namespace, 1, pack(&v.machine)?, vm_status(&v)?, v.incarnation],
         )?;
         assert!(load(&c, "two", &v.id).is_err());
         let owner = || MetadataSpec {

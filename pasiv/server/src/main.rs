@@ -278,6 +278,7 @@ fn require_extension(identifier: &str, allowed: &[String]) -> Result<()> {
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Vm {
+    incarnation: String,
     id_width: usize,
     namespace: String,
     state: State,
@@ -407,6 +408,7 @@ impl Vm {
             namespace: namespace.into(),
             id_width,
             id,
+            incarnation: random(16)?,
             generation: 1,
             state: State::Stopped,
             lease: None,
@@ -545,7 +547,7 @@ impl Vm {
             }
         }
         json!({
-            "vm":self.public_id(&self.id), "generation":self.generation,
+            "vm":self.public_id(&self.id), "incarnation":self.incarnation, "generation":self.generation,
             "spec":machine,
             "status":{
                 "applied_generation":self.live.applied_generation,"errors":self.live.errors,
@@ -580,6 +582,11 @@ impl Vm {
                 .context("unknown checkpoint"),
             None => self.checkpoints.last().context("no checkpoint"),
         }
+    }
+
+    // A deleted VM's directory name can be reused by its successor.
+    fn same_storage(&self, other: &Self) -> bool {
+        self.incarnation == other.incarnation && self.storage() == other.storage()
     }
 
     fn storage(&self) -> &str {
@@ -670,6 +677,21 @@ impl Kind {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum BrokerOp {
+    Bind {
+        #[serde(deserialize_with = "de_vm_id")]
+        vm: String,
+        incarnation: String,
+        client: String,
+    },
+    Unbind {
+        #[serde(deserialize_with = "de_vm_id")]
+        vm: String,
+        incarnation: String,
+        client: String,
+    },
+    ListBindings {
+        client: String,
+    },
     ListNamespaces {
         prefix: Option<String>,
     },
@@ -842,6 +864,7 @@ struct SpecUpdate {
 
 #[derive(Serialize, Deserialize)]
 struct VmRequest {
+    incarnation: String,
     namespace: String,
     vm: String,
     command: Option<SupervisorOp>,
@@ -1155,7 +1178,7 @@ mod tests {
 
     #[test]
     fn supervisor_command_keeps_flat_vm_target() -> Result<()> {
-        let fields = json!({"namespace":"test","vm":"v","command":{
+        let fields = json!({"namespace":"test","vm":"v","incarnation":"a","command":{
             "op":"start","initrd":true,"exec":false
         }});
         let request: VmRequest = serde_cbor::from_slice(&serde_cbor::to_vec(&fields)?)?;

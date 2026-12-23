@@ -60,10 +60,6 @@ if [[ $4 != quick ]]; then
   export PASIV_TEST_ROOT=$storage PASIV_TEST_BIN=$2/bin/pasivd
   service_env=(--setenv=PASIV_TEST_ROOT --property=Restart=on-failure)
 fi
-if [[ $4 == full ]]; then
-  PASIV_TEST_ROOT=$storage/ids PASIV_TEST_SOCKET=$storage/ids/api.sock PASIV_TEST_IDS=1 unshare --net "$3/bin/functional"
-  rm -rf -- "$storage/ids"
-fi
 if [[ $4 == faults || $4 == crashes || $4 == pmem ]]; then
   # The broker itself is killed during the suite. Keep it independent of
   # any installed Pasiv service and its network configuration.
@@ -104,5 +100,9 @@ elif [[ $4 == pmem ]]; then
 fi
 sleep 1
 if [[ $3 != - ]]; then "$3/bin/functional"; fi
+if [[ $4 == full ]]; then
+  PASIV_TEST_ROOT=$storage/ids PASIV_TEST_SOCKET=$storage/ids/api.sock PASIV_TEST_IDS=1 unshare --net "$3/bin/functional"
+  rm -rf -- "$storage/ids"
+fi
 if [[ $7 != - ]]; then "$7/bin/faults"; fi
 REMOTE

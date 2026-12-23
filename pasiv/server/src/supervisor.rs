@@ -82,6 +82,10 @@ impl Supervisor {
             let lock = File::open(vm.dir())?;
             lock.lock()?;
             fault_point!("lock.vm.startup");
+            let current = catalog::global_vm(&catalog::db()?, id)?;
+            if current.is_none_or(|current| !current.same_storage(&vm)) {
+                return Ok(None);
+            }
             Some(lock)
         } else {
             None
@@ -120,6 +124,9 @@ impl Supervisor {
             let id = &self.vm.id;
             match coordination::watch(id) {
                 Ok(None) => return Ok(false),
+                Ok(Some((_, current))) if current.incarnation != self.vm.incarnation => {
+                    return Ok(false);
+                }
                 Ok(Some((watch, current))) => {
                     self.config = Some(watch);
                     self.vm.desired(current)?;
@@ -757,6 +764,7 @@ impl Vm {
     }
 
     fn desired(&mut self, current: Vm) -> Result<()> {
+        ensure!(self.incarnation == current.incarnation, "stale supervisor");
         if self.state == State::Stopped
             && current.state == State::Stopped
             && self.storage() != current.storage()
@@ -1000,7 +1008,7 @@ fn receive(control: &UnixStream, v: &Console) -> Result<Option<(UnixStream, Supe
     let Ok((client, req)) = crate::handoff::receive(control) else {
         return Ok(None);
     };
-    if req.vm != v.id || req.namespace != v.namespace {
+    if req.vm != v.id || req.namespace != v.namespace || req.incarnation != v.incarnation {
         let _ = reply(&client, Err(anyhow::anyhow!("unknown VM")));
     } else if let Some(command) = req.command {
         if !matches!(command, SupervisorOp::Serial {}) {
@@ -1030,7 +1038,10 @@ fn guest_session(client: &UnixStream, req: VmRequest) -> Result<()> {
         let connect = || -> Result<_> {
             let vm = catalog::load(&catalog::db()?, &req.namespace, &req.vm)?;
             ensure!(
-                vm.state == State::Running && vm.machine.cpu_weight != 0 && !vm.mode().firmware(),
+                vm.incarnation == req.incarnation
+                    && vm.state == State::Running
+                    && vm.machine.cpu_weight != 0
+                    && !vm.mode().firmware(),
                 "workload unavailable"
             );
             runtime::verify(&vm)?;
@@ -1224,6 +1235,7 @@ impl<T: Send + 'static> Worker<T> {
 
 // Admission must not keep the VMM watch or serial FIFO open through a restart.
 struct Console {
+    incarnation: String,
     id: String,
     namespace: String,
     log: Arc<Mutex<VecDeque<u8>>>,
@@ -1235,6 +1247,7 @@ impl From<&Vm> for Console {
         Self {
             id: v.id.clone(),
             namespace: v.namespace.clone(),
+            incarnation: v.incarnation.clone(),
             log: v.runtime.log.clone(),
             saved: (!v.state.running()).then(|| v.dir().join("serial.log")),
         }
@@ -1467,6 +1480,7 @@ mod tests {
         let listener = Arc::new(UnixListener::bind_addr(&address)?);
         let admission = Admission::start()?;
         let mut vm = Vm {
+            incarnation: random(16)?,
             id_width: 1,
             namespace: "test".into(),
             id: "vm".into(),
@@ -1478,6 +1492,7 @@ mod tests {
             lease: None,
             checkpoints: vec![],
         };
+        let incarnation = vm.incarnation.clone();
         let request = |op| -> Result<_> {
             let control = UnixStream::connect_addr(&address)?;
             let (client, server) = UnixStream::pair()?;
@@ -1486,6 +1501,7 @@ mod tests {
                 &control,
                 &server,
                 &VmRequest {
+                    incarnation: incarnation.clone(),
                     namespace: "test".into(),
                     vm: "vm".into(),
                     command: Some(op),
@@ -1494,6 +1510,13 @@ mod tests {
             )?;
             Ok(BufReader::new(client))
         };
+
+        // An older request queued for the same ID cannot enter a new supervisor.
+        let _stale = request(SupervisorOp::Hash {})?;
+        let (next, _) = listener.accept()?;
+        let mut replacement = Console::from(&vm);
+        replacement.incarnation = random(16)?;
+        assert!(receive(&next, &replacement)?.is_none());
 
         let owner = thread::current().id();
         assert!(

@@ -221,12 +221,25 @@ eight MAC bits for the interface index and two for local unicast flags.
 The low 38 MAC bits hold the ID. For example, VM `abcde` gets eth0
 `02:00:00:0a:bc:de` and `fd84:7061:737a:bcde::/64` in the default pool.
 
-Create and copy reserve an ID even without an uplink. A deleted ID stays
-unavailable for ten minutes across restarts. Exhaustion fails the request.
+Create and copy reserve an ID even without an uplink. Each new VM gets a
+random, immutable `incarnation` that survives reboots, spec updates and
+in-place content replacement. A copy gets a new incarnation. After deletion
+the ID can be reused as soon as storage cleanup and all client bindings
+are complete. Exhaustion fails the request.
 Deletion also revokes grants to that ID. A smaller pool must fit every
 existing ID at startup. The API zero-pads hexadecimal IDs to the pool
 width (at least one digit). Catalog keys and disk paths omit leading zeros.
 Stop affected VMs before changing the IPv6 base address.
+
+Clients that depend on a VM ID, its MAC addresses or its IPv6 subnet should
+bind the observed ID and incarnation before installing external state.
+Bindings live in SQLite and survive deletion, disconnection and daemon
+restarts. They never expire and do not reserve IPv4 addresses. Each client
+uses a stable name within the namespace and reconciles its own bindings
+against the namespace snapshot on startup and periodically. After removing
+dependent state, unbind the old incarnation. Watches can prompt earlier
+reconciliation. Serialize reconciliation for each client so cleanup cannot
+race its own installation of new state.
 
 A VM has two interfaces by default. Change the count while stopped without a checkpoint. The guest manages interfaces 1 and above. Interface 0 can carry peer links when `spec.uplink` is `"none"`, the default.
 
@@ -439,9 +452,11 @@ snapshots created before the device was added because they lack its state.
 - Only VM specs have an `extensions` map. Each key has a nonempty extension name and a nonempty path separated by the first slash, such as `app/theme/v1`. Values may be any JSON value, including null. Copies inherit the entire map.
 - `create`, `update`, `replace` and `delete` accept a top-level `allowed_extensions` array of exact extension names, defaulting to `[]`. For example, `{"op":"create","kind":"vm","allowed_extensions":["app"],"spec":{"extensions":{"app/theme/v1":{"dark":true}}}}` sets an app preference. A request must list every extension whose keys it adds, changes or removes. Full VM updates remove omitted keys. Send unchanged entries back to preserve them without listing their names. Replacement compares the source and target specs. Deleting a VM removes its inline keys with the owner and needs no extension list.
 - Standalone metadata create, update and direct delete also require the extension name. Both `app` and `app/cli/v1` require `"app"`. Deleting an owner still cascades to its metadata. Permission failures leave the entire request unapplied.
-- `list_namespaces` returns a sorted array of distinct namespace names containing VMs or metadata. A literal owner prefix such as `alice` selects names beginning with `alice::` followed by a nonblank suffix. The response retains the full names.
+- `list_namespaces` returns a sorted array of distinct namespace names containing VMs, metadata or outstanding bindings. A literal owner prefix such as `alice` selects names beginning with `alice::` followed by a nonblank suffix. The response retains the full names.
 - All supervisor operations require `vm`. They include [`clone_range`](#volumes), `sync`, `metrics`, `serial`, `export`, `start` (optional `initrd` or `exec`), `restore`, `stop`, `restart`, `pause`, `resume`, `hash`, `checkpoint` and `discard`.
-- A namespace lookup returns `{"vms":[...],"metadata":[...],"global":{...}}`. VM create, update, lookup and copy return `{"vm":"<id>","generation":1,"spec":{...},"status":{...}}`. The status includes `state` and a `checkpoint` string of `none`, `disk` or `full`.
+- `bind` and `unbind` take `vm`, `incarnation` and `client` and return `{}`. A client name is a nonblank string up to 255 bytes. It identifies a logical consumer within the namespace and carries no authentication. Bind atomically checks the current incarnation and records one binding per client and VM. Repeating a bind on the live VM is harmless. Unbind removes only the matching binding and succeeds if already absent.
+- `list_bindings` takes `client` and returns `[{"vm":"<id>","incarnation":"<token>"},...]` in the requested namespace, including deleted VMs. Use the current display width for IDs when comparing snapshots.
+- A namespace lookup returns `{"vms":[...],"metadata":[...],"global":{...}}`. VM create, update, lookup and copy return `{"vm":"<id>","incarnation":"<token>","generation":1,"spec":{...},"status":{...}}`. The status includes `state` and a `checkpoint` string of `none`, `disk` or `full`.
 - `checkpoint` accepts `"kind":"full"` (default) or `"kind":"disk"`. The spec has no `checkpoint` field. `discard` accepts `"kind":"all"` (default) or `"kind":"ram"`. Both `restore` and `discard` accept an optional `checkpoint` ID. Restore defaults to the newest checkpoint. Discard defaults to all checkpoints. RAM-only discard keeps the same ID and disk. Unknown IDs fail without changing storage.
 - `status.checkpoints` lists committed captures oldest first, each with `id`, `kind` and `boot`. The CLI derives the latest checkpoint kind and ID from the last entry. The CLI prints one ID per captured VM in argument order.
 - `checkpoint` captures into a fresh directory. A running VM is paused automatically and resumes before `{"type":"captured"}`. An explicitly paused VM remains paused until `resume`. After capture, resume and live memory or balloon updates can proceed while RAM is sparsified. Conflicting lifecycle commands fail until publication. Storage and device changes can be submitted and apply after publication. The final item is `{"type":"done","checkpoint":"<id>","vm":<resource>}`. An error at either stage returns `{"error":"..."}` and leaves the previous checkpoint selected. Wait for the final item before relying on the new checkpoint.
