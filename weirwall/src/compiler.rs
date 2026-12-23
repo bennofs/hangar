@@ -9,7 +9,6 @@ use std::{
     io::{Read, Seek, SeekFrom, Write},
     os::fd::FromRawFd,
     process::{Command, Stdio},
-    sync::Arc,
 };
 use wasmparser::{Parser, Payload};
 
@@ -45,10 +44,18 @@ pub fn compile(wasm: &[u8]) -> Result<Module> {
         bail!("invalid weir: {error}");
     }
     ensure!(status.success(), "weir compiler failed: {status}");
+    // Keep all Wasm parsing inside the restricted worker. The first
+    // byte of a successful response selects the invocation ABI.
+    let mut flag = [0];
+    file.read_exact(&mut flag)?;
+    ensure!(flag[0] <= 1);
     let mut bytes = Vec::new();
     file.take(MAX_AOT as u64 + 1).read_to_end(&mut bytes)?;
     ensure!(!bytes.is_empty() && bytes.len() <= MAX_AOT);
-    Ok(Arc::new(bytes))
+    Ok(Module {
+        bytes,
+        compact: flag[0] == 1,
+    })
 }
 
 pub fn worker() -> ! {
@@ -71,8 +78,9 @@ fn run_worker(file: &mut File) -> Result<i32> {
     let mut wasm = vec![0; len as usize];
     file.read_exact(&mut wasm)?;
     match precompile(&engine, &wasm) {
-        Ok(bytes) => {
-            file.write_all(&bytes)?;
+        Ok(module) => {
+            file.write_all(&[module.compact as u8])?;
+            file.write_all(&module.bytes)?;
             Ok(0)
         }
         Err(error) => {
@@ -86,7 +94,7 @@ fn restrict() -> Result<()> {
     for (resource, max) in [
         (libc::RLIMIT_AS, 1 << 30),
         (libc::RLIMIT_CPU, 10),
-        (libc::RLIMIT_FSIZE, (LIMIT + MAX_AOT) as u64),
+        (libc::RLIMIT_FSIZE, (LIMIT + MAX_AOT + 1) as u64),
         (libc::RLIMIT_CORE, 0),
     ] {
         let mut limit = libc::rlimit {
@@ -156,11 +164,21 @@ fn restrict() -> Result<()> {
     Ok(())
 }
 
-fn precompile(engine: &wasmtime::Engine, wasm: &[u8]) -> Result<Vec<u8>> {
+fn precompile(engine: &wasmtime::Engine, wasm: &[u8]) -> Result<Module> {
     ensure!(wasm.len() <= LIMIT && Parser::is_core_wasm(wasm));
     // No guest code may execute until the interrupt handle is available.
+    let mut compact = false;
     for section in Parser::new(0).parse_all(wasm) {
         match section? {
+            Payload::ExportSection(exports) => {
+                for export in exports {
+                    let export = export?;
+                    if export.name == "weirwall_compact" {
+                        ensure!(export.kind == wasmparser::ExternalKind::Func);
+                        compact = true;
+                    }
+                }
+            }
             Payload::StartSection { .. } => bail!("start functions unsupported"),
             Payload::ImportSection(imports) => ensure!(imports.count() == 0),
             _ => {}
@@ -168,13 +186,14 @@ fn precompile(engine: &wasmtime::Engine, wasm: &[u8]) -> Result<Vec<u8>> {
     }
     let bytes = engine.precompile_module(wasm)?;
     ensure!(bytes.len() <= MAX_AOT);
-    Ok(bytes)
+    Ok(Module { bytes, compact })
 }
 
 #[test]
 fn compiles_module() -> Result<()> {
     let aot = compile(b"\0asm\x01\0\0\0")?;
-    ensure!(aot.starts_with(b"\x7fELF"));
+    ensure!(!aot.compact);
+    ensure!(aot.bytes.starts_with(b"\x7fELF"));
     Ok(())
 }
 

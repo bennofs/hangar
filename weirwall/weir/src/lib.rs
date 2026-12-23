@@ -10,6 +10,8 @@ use std::{
     task::Poll,
 };
 
+// A zero wasm32 heap_end marks a new async connection.
+pub const INITIAL_IMAGE: [u8; 4] = [0; 4];
 pub const MAX_MEMORY: usize = 64 << 20;
 pub const MAX_ENV: usize = 1 << 20;
 // Include CBOR framing for a 4 MiB payload.
@@ -385,7 +387,18 @@ macro_rules! export {
         #[cfg(target_arch = "wasm32")]
         #[unsafe(no_mangle)]
         unsafe extern "C" fn weirwall(ptr: *mut u8, env: *const u8, event: *const u8) -> *const u8 {
-            unsafe { $crate::guest::run(ptr, env, event, $call) }
+            unsafe { $crate::guest::run(ptr, env, event, None, $call) }
+        }
+
+        #[cfg(target_arch = "wasm32")]
+        #[unsafe(no_mangle)]
+        unsafe extern "C" fn weirwall_compact(
+            ptr: *mut u8,
+            env: *const u8,
+            event: *const u8,
+            limit: u32,
+        ) -> *const u8 {
+            unsafe { $crate::guest::run(ptr, env, event, Some(limit as usize), $call) }
         }
     };
 }

@@ -16,10 +16,14 @@ use tokio::{
     sync::{Mutex, oneshot},
     task::spawn_blocking,
 };
-use weirwall_weir::{Action, Event, MAX_ACTIONS, MAX_ENV, MAX_EVENT};
+use weirwall_weir::{Action, Event, INITIAL_IMAGE, MAX_ACTIONS, MAX_ENV, MAX_EVENT};
 
 pub const LIMIT: usize = 4 << 20;
-pub type Module = Arc<Vec<u8>>;
+#[derive(Debug)]
+pub struct Module {
+    pub bytes: Vec<u8>,
+    pub compact: bool,
+}
 
 pub use crate::compiler::compile;
 pub use weirwall_weir::MAX_MEMORY;
@@ -134,6 +138,7 @@ pub enum Runtime {
 }
 
 pub struct WasmRuntime {
+    compact: bool,
     scheduler: Scheduler,
     sandbox: Arc<Mutex<Cache>>,
     size: AtomicUsize,
@@ -152,7 +157,7 @@ pub struct Instance {
 pub struct Connection {
     path: Vec<i64>,
     runtime: Arc<Runtime>,
-    state: Vec<u8>,
+    state: Arc<Vec<u8>>,
 }
 
 fn cpu_time(clock: libc::clockid_t) -> Result<Duration> {
@@ -218,7 +223,7 @@ impl Runtime {
                 .with_guest_scratch_size(384 << 20)
                 .build()?
                 .load_runtime()?
-                .load_module_from_buffer(&module)?;
+                .load_module_from_buffer(&module.bytes)?;
             let ok: i32 = timed(&mut guest, caller, |g| {
                 g.call_guest_function("weirwall_init", (size as u32,))
             })?;
@@ -232,6 +237,7 @@ impl Runtime {
         })
         .await??;
         Ok(Arc::new(Self::Wasm(WasmRuntime {
+            compact: module.compact,
             scheduler: Scheduler::default(),
             sandbox: Arc::new(Mutex::new(sandbox)),
             size: AtomicUsize::new(size),
@@ -353,20 +359,32 @@ impl Instance {
     pub fn connection(&self, callers: &[i64]) -> Connection {
         Connection {
             path: self.branch.path(callers),
-            state: Vec::new(),
+            state: Arc::default(),
             runtime: self.runtime.clone(),
         }
     }
 }
 
 impl Connection {
+    #[cfg(test)]
+    pub fn image_len(&self) -> usize {
+        self.state.len()
+    }
+
     pub async fn invoke(&mut self, env: &Env, event: Event) -> Result<Vec<Action>> {
         let Runtime::Wasm(runtime) = &*self.runtime else {
             anyhow::bail!("builtin has no sandbox")
         };
         let turn = runtime.scheduler.enter(&self.path).await?;
         let mut sandbox = runtime.sandbox.clone().lock_owned().await;
-        let mut input = std::mem::take(&mut self.state);
+        let compact = runtime.compact;
+        // Retain the last good compact image through traps and cancellation.
+        // Copy potentially large buffers only on the blocking worker.
+        let saved = if compact {
+            self.state.clone()
+        } else {
+            std::mem::take(&mut self.state)
+        };
         let size = self.runtime.size();
         let snapshot = env.shared.current.read().unwrap().clone();
         let env = env.encode(&snapshot)?;
@@ -374,7 +392,12 @@ impl Connection {
         let (caller, _guard) = oneshot::channel();
         let (state, actions) = spawn_blocking(move || {
             let _turn = turn;
-            input.resize(size, 0);
+            let mut input = Arc::unwrap_or_clone(saved);
+            if !compact {
+                input.resize(size, 0);
+            } else if input.is_empty() {
+                input.extend(INITIAL_IMAGE);
+            }
             let event = serde_cbor::to_vec(&event)?;
             ensure!(event.len() <= MAX_EVENT);
             let Sandbox {
@@ -382,20 +405,62 @@ impl Connection {
             } = sandbox.get()?;
             // Restore even after a trap or cancellation of the previous caller.
             guest.restore(baseline.clone())?;
-            let mut output: Vec<u8> = timed(guest, caller, |g| {
-                g.call_guest_function("weirwall", (input, env, event))
+            let output: Vec<u8> = timed(guest, caller, |g| {
+                if compact {
+                    g.call_guest_function("weirwall_compact", (input, env, event, size as u32))
+                } else {
+                    g.call_guest_function("weirwall", (input, env, event))
+                }
             })?;
-            ensure!((size..=size + MAX_ACTIONS).contains(&output.len()));
-            let actions: Vec<Action> = serde_cbor::from_slice(&output[size..])?;
-            ensure!(actions.len() <= 128);
-            output.truncate(size);
-            output.shrink_to_fit();
-            anyhow::Ok((output, actions))
+            decode_output(output, size, compact)
         })
         .await??;
-        self.state = state;
+        self.state = Arc::new(state);
         Ok(actions)
     }
+}
+
+fn decode_output(
+    mut output: Vec<u8>,
+    limit: usize,
+    compact: bool,
+) -> Result<(Vec<u8>, Vec<Action>)> {
+    let size = if compact {
+        let (prefix, _) = output
+            .split_first_chunk::<4>()
+            .ok_or_else(|| anyhow::anyhow!("missing image length"))?;
+        let size = u32::from_le_bytes(*prefix) as usize;
+        ensure!(
+            (INITIAL_IMAGE.len()..=limit).contains(&size),
+            "invalid image length"
+        );
+        output.drain(..4);
+        size
+    } else {
+        limit
+    };
+    ensure!((size..=size + MAX_ACTIONS).contains(&output.len()));
+    let actions: Vec<Action> = serde_cbor::from_slice(&output[size..])?;
+    ensure!(actions.len() <= 128);
+    output.truncate(size);
+    output.shrink_to_fit();
+    Ok((output, actions))
+}
+
+#[test]
+fn compact_output_bounds() -> Result<()> {
+    let mut output = 4u32.to_le_bytes().to_vec();
+    output.extend([1, 2, 3, 4, 0x80]);
+    assert_eq!(
+        decode_output(output.clone(), 32, true)?,
+        (vec![1, 2, 3, 4], vec![])
+    );
+    assert!(decode_output(vec![0; 3], 32, true).is_err());
+    for length in [0u32, 3, 5, 6, u32::MAX] {
+        output[..4].copy_from_slice(&length.to_le_bytes());
+        assert!(decode_output(output.clone(), 32, true).is_err());
+    }
+    Ok(())
 }
 
 #[test]
@@ -413,7 +478,7 @@ fn guest_cpu_budget() -> Result<()> {
         .with_guest_scratch_size(384 << 20)
         .build()?
         .load_runtime()?
-        .load_module_from_buffer(&module)?;
+        .load_module_from_buffer(&module.bytes)?;
     let baseline = guest.snapshot()?;
     let (caller, _guard) = oneshot::channel();
     let result: i32 = timed(&mut guest, caller, |g| {

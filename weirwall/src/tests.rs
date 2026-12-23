@@ -1188,6 +1188,7 @@ async fn interleaved_futures() -> Result<()> {
                 .is_empty()
         );
     }
+    assert!((4..32768).contains(&a.image_len()));
     // Exhaust a third session's heap. The next invocation must recover
     // from the trap without losing either pending task.
     assert!(
@@ -1197,6 +1198,21 @@ async fn interleaved_futures() -> Result<()> {
             .await
             .is_err()
     );
+    // A trap during a resume must leave the previous compact image usable.
+    // Reload the baseline and grow the heap before resuming both futures.
+    assert!(
+        a.invoke(
+            &instance.env,
+            Event::Response {
+                id: 0,
+                result: UpstreamResponse::Data(vec![0; 100000]),
+            }
+        )
+        .await
+        .is_err()
+    );
+    assert!(instance.runtime.evict());
+    instance.runtime.grow(4 << 20);
     // The future was created with Alice's environment. Change the
     // environment only on B's final poll without changing either image.
     let anonymous = Env::default();

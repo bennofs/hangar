@@ -533,8 +533,8 @@ Registrations with byte-for-byte identical Wasm share one stored assembly
 and runtime. Each registration still counts toward `max_instances` and
 keeps its own configuration and upstreams. All connections use the largest
 memory size requested for that assembly until its last grant is reclaimed.
-Open connections grow on their next invocation. The host zeroes the extra
-bytes and the SDK extends the async heap in place.
+Open connections grow on their next invocation. Synchronous handlers get
+zero-filled extra bytes. The SDK extends the async heap in place.
 Weirwall recompiles each assembly once on startup. Connections and their
 memory are transient.
 
@@ -732,11 +732,21 @@ The complete child environment must fit within 1 MiB.
 ## Memory and limits
 
 The host calls `weirwall_init` with the initial `memory_size` as a Wasm i32,
-then snapshots the loaded sandbox. Before each `weirwall` invocation it restores
-that snapshot. Hyperlight passes three byte buffers in order, each at a
-fixed address in Wasm memory. They hold the current connection image, the CBOR
-environment and the CBOR event. Only the active lengths cross the sandbox
-boundary. Output is the updated image followed by a CBOR action array.
+then snapshots the loaded sandbox. Before every message it restores that
+snapshot. Hyperlight passes three byte buffers at fixed addresses in Wasm
+memory, in order of connection image, CBOR environment and CBOR event.
+The `weirwall` entry point takes a full-size image and returns the updated
+image followed by a CBOR action array.
+
+Async SDK modules also export `weirwall_compact`. When present, the host
+calls it with the current memory limit as a fourth i32 argument. The first
+image is four zero bytes. Later calls receive the previous image at the same
+address. The SDK extends the heap to the limit before polling and removes
+only the free tail afterward. Allocations stay in place, so gaps below live
+allocations still count toward transfer size. The result starts with a
+little-endian u32 image length, followed by that many image bytes and the
+CBOR action array. The host validates both before replacing the saved image.
+
 Globals and scratch allocations reset. The async context includes its pinned
 future, queues, allocator metadata and heap. Size it for peak live allocations
 including incoming items. Exhaustion traps that connection. Never reuse

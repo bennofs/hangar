@@ -121,10 +121,17 @@ pub unsafe fn run<F: Future<Output = Result<(), Denial>> + 'static>(
     input: *mut u8,
     env: *const u8,
     event: *const u8,
+    limit: Option<usize>,
     handle: impl FnOnce(&'static Context, Bytes) -> F,
 ) -> *const u8 {
     unsafe {
         assert!(input == BASE);
+        if let Some(limit) = limit {
+            // malloc saw only the saved prefix. The restored baseline owns
+            // the rest of the arena, including any newly granted capacity.
+            assert!(INITIAL_IMAGE.len() <= SIZE && SIZE <= limit && limit <= MAX_MEMORY);
+            SIZE = limit;
+        }
         let state = input.cast::<State>();
         if let Some(end) = ptr::addr_of!((*state).heap_end).read() {
             (*state).heap_end = Some((*state).heap.extend(end, input.add(SIZE)));
@@ -187,7 +194,16 @@ pub unsafe fn run<F: Future<Output = Result<(), Denial>> + 'static>(
         let mut actions = ctx.actions.borrow_mut();
         let encoded = to_vec(&*actions).unwrap();
         actions.clear();
-        finish(input, &encoded)
+        drop(actions);
+        if limit.is_some() {
+            // Talc removes only the free tail and updates its free lists.
+            // Live pointers stay fixed, and extend restores capacity next poll.
+            let end = (*state).heap_end.unwrap();
+            let trimmed = (*state).heap.truncate(end, ptr::null_mut()).unwrap();
+            (*state).heap_end = Some(trimmed);
+            SIZE = trimmed.as_ptr().offset_from(input) as usize;
+        }
+        finish(input, &encoded, limit.is_some())
     }
 }
 
@@ -205,17 +221,25 @@ pub unsafe fn run_sync(
         let env = from_slice(slice::from_raw_parts(env, ENV_LEN)).unwrap();
         let event = from_slice(slice::from_raw_parts(event, EVENT_LEN)).unwrap();
         let actions = call(env, state, event);
-        finish(input, &to_vec(&actions).unwrap())
+        finish(input, &to_vec(&actions).unwrap(), false)
     }
 }
 
-unsafe fn finish(input: *mut u8, encoded: &[u8]) -> *const u8 {
+unsafe fn finish(input: *mut u8, encoded: &[u8], compact: bool) -> *const u8 {
     unsafe {
         let scratch = input.add(SIZE);
         assert!(encoded.len() <= MAX_ACTIONS);
         ptr::copy_nonoverlapping(encoded.as_ptr(), scratch, encoded.len());
-        let header = input.sub(4);
-        header.cast::<u32>().write((SIZE + encoded.len()) as u32);
+        // Hyperlight consumes the outer length. Only compact results
+        // need an inner length to locate the CBOR action array.
+        let mut header = input.sub(4);
+        if compact {
+            header.cast::<u32>().write(SIZE as u32);
+            header = header.sub(4);
+        }
+        header
+            .cast::<u32>()
+            .write((SIZE + encoded.len() + 4 * usize::from(compact)) as u32);
         header
     }
 }
