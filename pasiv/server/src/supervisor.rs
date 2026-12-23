@@ -493,7 +493,9 @@ impl Vm {
                 return Ok(Response::Immediate(json!({})));
             }
             Hash {} => return Ok(Response::Immediate(json!({"hash":volumes::vm_hash(self)?}))),
-            Checkpoint { kind } => return self.capture(false, kind).map(Response::Captured),
+            Checkpoint { kind, volumes } => {
+                return self.capture(false, kind, volumes).map(Response::Captured);
+            }
             Discard { kind, checkpoint } => {
                 let _lock = if self.state != State::Stopped {
                     let lock = File::open(self.dir())?;
@@ -517,8 +519,7 @@ impl Vm {
         coordination::report(self, request)?;
         let mut next = self.clone();
         if let Some(c) = &saved {
-            let src = c.dir(&next);
-            volumes::restore(&mut next, &src)?;
+            volumes::restore(&mut next, c)?;
         }
         let mode = saved
             .as_ref()
@@ -662,8 +663,15 @@ impl Vm {
         save(self)
     }
 
-    fn capture(&mut self, guest: bool, kind: Capture) -> Result<Pending> {
-        let saved = Saved {
+    fn capture(
+        &mut self,
+        guest: bool,
+        kind: Capture,
+        volumes: Option<Vec<crate::CheckpointVolumeRef>>,
+    ) -> Result<Pending> {
+        let mut saved = Saved {
+            volumes: None,
+            imports: BTreeMap::new(),
             id: random(12)?,
             mode: (kind == Capture::Full).then(|| self.mode()),
             devices: if kind == Capture::Full {
@@ -674,6 +682,7 @@ impl Vm {
         };
         let running = self.state == State::Running;
         ensure!(running || self.state == State::Paused, "not running");
+        saved.resolve_volumes(self, volumes)?;
         let mut pending = guest;
         let result = (|| {
             runtime::verify(self)?;
@@ -689,11 +698,11 @@ impl Vm {
             let gate = if kind == Capture::Full {
                 let _pins = devices::checkpoint(self)?;
                 let gate = devices::gate_snapshot(self, guest)?;
-                runtime::snapshot(self, &dir)?;
+                runtime::snapshot(self, &dir, &saved)?;
                 Some(gate)
             } else {
                 let _guard = volumes::lock()?;
-                volumes::clone_storage(&self.dir(), &dir)?;
+                saved.capture_storage(self, &dir)?;
                 None
             };
             if guest {
@@ -976,7 +985,7 @@ impl Vm {
             {
                 devices::gate_complete(self, false)?;
             } else {
-                match self.capture(true, Capture::Full) {
+                match self.capture(true, Capture::Full, None) {
                     Ok(capture) => *pending = Some(capture),
                     Err(e) => eprintln!("guest checkpoint: {e:#}"),
                 }

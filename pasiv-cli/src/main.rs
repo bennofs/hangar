@@ -161,6 +161,13 @@ enum Op {
         /// Capture RAM and disk, or disk alone
         #[arg(long, default_value = "full", value_parser = ["full", "disk"])]
         kind: String,
+        /// Snapshot only NAME or OWNER_ID/NAME. Repeat for more. Defaults to all owned volumes.
+        /// Selected imports restore as private copies.
+        #[arg(long = "volume", value_name = "NAME")]
+        volumes: Vec<String>,
+        /// Leave all volumes current on restore. Changes can invalidate guest filesystem caches.
+        #[arg(long, conflicts_with = "volumes")]
+        no_volumes: bool,
         /// Temporarily reduce memory for full Firecracker checkpoints. Interruption can leave targets reduced.
         #[arg(long)]
         compact: bool,
@@ -767,13 +774,16 @@ fn run() -> Result<()> {
         Op::Checkpoint {
             targets,
             kind,
+            volumes,
+            no_volumes,
             compact,
         } => {
             let vms = targets
                 .iter()
                 .map(|name| c.find(name))
                 .collect::<Result<Vec<_>>>()?;
-            api.checkpoint(&vms, &kind, compact)
+            let selected = (no_volumes || !volumes.is_empty()).then_some(volumes.as_slice());
+            api.checkpoint(&vms, &kind, compact, selected)
         }
         Op::Discard {
             vm,

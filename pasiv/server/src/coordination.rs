@@ -353,8 +353,9 @@ fn start_boot(
     check_generation(generation, vm.generation)?;
     ensure!(!vm.machine.frozen, "frozen VM");
     vm.state = if let Some(id) = checkpoint {
-        vm.saved(Some(id))?;
-        volumes::can_retire(tx, vm)?;
+        let saved = vm.saved(Some(id))?;
+        volumes::can_retire_except(tx, vm, &saved.preserved(vm))?;
+        vm.live.restoring_checkpoint = Some(id.to_owned());
         State::Restoring
     } else {
         State::Starting
@@ -389,7 +390,11 @@ fn reserve_boot_devices(
     vm.live.devices = vm
         .desired_devices()
         .map(|(slot, r)| {
-            let device = volumes::reserve(tx, vm, &slot, r, pins)?;
+            let mut reference = r.clone();
+            if let Some(id) = &vm.live.restoring_checkpoint {
+                vm.saved(Some(id))?.localize(&mut reference);
+            }
+            let device = volumes::reserve(tx, vm, &slot, &reference, pins)?;
             Ok((slot, device))
         })
         .collect::<Result<_>>()?;
@@ -457,19 +462,28 @@ fn apply_status(vm: &mut Vm, generation: u64, status: Status) -> Result<()> {
         vm.live.devices.clear();
         vm.live.transition = None;
         vm.live.restored_volumes = None;
+        vm.live.restoring_checkpoint = None;
     }
     Ok(())
 }
 
 fn persist_report(tx: &catalog::WriteTx, vm: &mut Vm, changed_state: bool) -> Result<()> {
+    let mut changed_spec = false;
     if vm.state == State::Running
         && let Some(volumes) = vm.live.restored_volumes.take()
-        && volumes != vm.machine.volumes
     {
+        let mut next = vm.machine.clone();
+        next.volumes = volumes;
+        if let Some(id) = vm.live.restoring_checkpoint.take() {
+            vm.saved(Some(&id))?.localize_devices(&mut next);
+        }
+        changed_spec = next != vm.machine;
+        vm.machine = next;
+    }
+    if changed_spec {
         if vm.live.applied_generation == vm.generation {
             vm.live.applied_generation += 1;
         }
-        vm.machine.volumes = volumes;
         vm.generation += 1;
         vm.validate()?;
         catalog::write_spec(tx, vm)?;
@@ -635,6 +649,8 @@ mod tests {
         let capture = |id: &str| {
             Report::Captured(Saved {
                 id: id.into(),
+                volumes: None,
+                imports: Default::default(),
                 mode: Some(BootMode::Initrd),
                 devices: v.live.devices.clone(),
             })
@@ -750,6 +766,105 @@ mod tests {
     }
 
     #[test]
+    fn imported_pmem_restore_commits_a_private_pin_only_after_boot() -> Result<()> {
+        let c = catalog::Catalog::new(Connection::open_in_memory()?);
+        catalog::schema(&c.lock())?;
+        let vm = fixture(&c.lock())?;
+        let owner = fixture(&c.lock())?;
+        let mut grants = owner.machine.clone();
+        grants
+            .volumes
+            .get_mut("root")
+            .unwrap()
+            .share
+            .insert(vm.id.clone(), Grant::Ro);
+        change(&c, &owner, grants)?;
+        let mut spec = vm.machine.clone();
+        spec.pmems = 1;
+        spec.targets.pmem_links.insert(
+            "0".into(),
+            VolumeRef {
+                size_bytes: None,
+                volume: "root".into(),
+                vm: Some(owner.id.clone()),
+            },
+        );
+        let vm = change(&c, &vm, spec)?;
+        let boot = publish_vm(&c, vm, Report::Start)?;
+        let reserved = publish_vm(&c, boot.clone(), Report::BootBegin(boot.machine.volumes))?;
+        // Exercise catalog publication without requiring a systemd cgroup.
+        let publish_running = |mut vm: Vm| -> Result<Vm> {
+            vm.state = State::Running;
+            let mut conn = c.lock();
+            let tx = catalog::write_tx(&mut conn)?;
+            persist_report(&tx, &mut vm, true)?;
+            tx.commit()?;
+            Ok(vm)
+        };
+        let running = publish_running(reserved)?;
+        let id = random(12)?;
+        let selector = crate::CheckpointVolumeRef {
+            vm: Some(running.public_id(&owner.id)),
+            volume: "root".into(),
+        };
+        let mut saved = Saved {
+            id: id.clone(),
+            mode: Some(BootMode::Initrd),
+            devices: running.live.devices.clone(),
+            volumes: None,
+            imports: BTreeMap::new(),
+        };
+        saved.resolve_volumes(&running, Some(vec![selector.clone()]))?;
+        assert!(saved.volumes.as_ref().unwrap().is_empty());
+        assert_eq!(saved.selection(&running), Some(vec![selector]));
+        let local = saved.imports.keys().next().unwrap().clone();
+        let vm = publish_vm(&c, running, Report::Captured(saved))?;
+        volumes::unpin_all(&vm)?;
+        let mut stopped = vm.status();
+        stopped.state = State::Stopped;
+        let vm = publish_vm(&c, vm, Report::Status(stopped))?;
+        let private = vm.dir().join(volumes::filename(&local));
+        fs::copy(owner.dir().join("disk"), &private)?;
+        let mut staged = vm.machine.volumes.clone();
+        let mut copy = staged["root"].clone();
+        copy.id = random(12)?;
+        staged.insert(local.clone(), copy);
+        let mut current = vm;
+        for commit in [false, true] {
+            let boot = publish_vm(&c, current, Report::Restore(id.clone()))?;
+            let reserved = publish_vm(&c, boot, Report::BootBegin(staged.clone()))?;
+            assert_eq!(
+                reserved.machine.targets.pmem_links["0"].vm.as_ref(),
+                Some(&owner.id)
+            );
+            assert!(runtime::same(
+                &reserved.dir().join("pins/ro/slot0"),
+                &private
+            )?);
+            assert!(!runtime::same(&private, &owner.dir().join("disk"))?);
+            if commit {
+                current = publish_running(reserved)?;
+            } else {
+                let mut status = reserved.status();
+                volumes::unpin_all(&reserved)?;
+                status.state = State::Stopped;
+                current = publish_vm(&c, reserved, Report::Status(status))?;
+                assert!(!current.machine.volumes.contains_key(&local));
+                assert_eq!(
+                    current.machine.targets.pmem_links["0"].vm.as_ref(),
+                    Some(&owner.id)
+                );
+            }
+        }
+        let pmem = &current.machine.targets.pmem_links["0"];
+        assert!(pmem.vm.is_none());
+        assert_eq!(pmem.volume, local);
+        assert!(current.machine.volumes[&local].share.is_empty());
+        assert!(current.live.devices["slot0"].ro);
+        Ok(())
+    }
+
+    #[test]
     fn cancelled_restore_keeps_the_committed_volumes() -> Result<()> {
         let c = catalog::Catalog::new(Connection::open_in_memory()?);
         catalog::schema(&c.lock())?;
@@ -758,6 +873,8 @@ mod tests {
         let id = random(12)?;
         let saved = Saved {
             id: id.clone(),
+            volumes: None,
+            imports: Default::default(),
             mode: None,
             devices: Default::default(),
         };

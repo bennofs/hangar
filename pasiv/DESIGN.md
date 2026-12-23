@@ -329,7 +329,7 @@ references use the same format. Omit `vm` for local storage. Grants work
 across namespaces. Pasiv checks the current grant each time it opens an
 import. Remove desired references, even on stopped VMs, and wait for actual
 detachment before changing a grant. Desired, attached and in-flight imports
-also prevent deletion, replacement or restore of the owner's storage.
+also prevent deletion, replacement or restore of the imported volume.
 A copy keeps external references, needs its own grants and starts with
 private copies of all owned volumes. Remove the copied import before
 granting the new VM access, then reattach it.
@@ -380,13 +380,27 @@ pins. A separate storage journal preserves old files and truncated data
 until the broker confirms the materialized volume revision.
 
 A running or paused attachment prevents removing that volume, deleting or
-replacing the owner, or restoring the owner's storage. Checkpoint, copy,
-hash and export include every owned volume, even an unused one. External
-volumes remain external. Export stores local `root` at `disk` if present,
-other volumes at `volumes/NAME` and checkpoint files under `checkpoint-ID/`.
-Restore recovers the checkpoint's owned names, lengths and contents.
-Surviving names keep current grants and revived names start private.
-Full restore requires matching disk and PMEM references, sizes and access.
+replacing the owner, or restoring that volume. Checkpoints include every owned
+volume by default, even unused ones. Restoring a default checkpoint recovers
+the complete saved volume set. Surviving names keep current grants and
+revived names start private. Copy, hash and export include all current owned
+volumes. Export stores local `root` at `disk` if present, other volumes at
+`volumes/NAME` and checkpoint files under `checkpoint-ID/`.
+
+An explicit list restores only the named volumes. Other volumes keep their
+current contents, sizes and grants, including volumes added later. Resuming
+RAM with a changed mounted filesystem can corrupt data due to stale caches.
+
+Use `{"volume":"data"}` for owned storage or `{"vm":"0000a","volume":"data"}`
+for an attached imported disk or PMEM volume. The CLI accepts `--volume data`
+and `--volume 0000a/data` respectively.
+Pasiv clones its live backing into the checkpoint under a private name
+`import-CHECKPOINT_ID-INDEX`. The owner and other writers can still change
+the shared backing during capture. Quiesce them first for consistency.
+On successful restore, matching attachments switch to the private copies
+and the owner keeps the original data. Full restore preserves the saved
+device layout, sizes and access mode. A later cold boot uses normal local
+volume permissions. Unselected imports still require their original grants.
 Match each disk and PMEM mapping to its backing size before a full checkpoint.
 
 Use `clone_range` to copy between volumes owned by the VM named in the
@@ -458,7 +472,8 @@ snapshots created before the device was added because they lack its state.
 - `list_bindings` takes `client` and returns `[{"vm":"<id>","incarnation":"<token>"},...]` in the requested namespace, including deleted VMs. Use the current display width for IDs when comparing snapshots.
 - A namespace lookup returns `{"vms":[...],"metadata":[...],"global":{...}}`. VM create, update, lookup and copy return `{"vm":"<id>","incarnation":"<token>","generation":1,"spec":{...},"status":{...}}`. The status includes `state` and a `checkpoint` string of `none`, `disk` or `full`.
 - `checkpoint` accepts `"kind":"full"` (default) or `"kind":"disk"`. The spec has no `checkpoint` field. `discard` accepts `"kind":"all"` (default) or `"kind":"ram"`. Both `restore` and `discard` accept an optional `checkpoint` ID. Restore defaults to the newest checkpoint. Discard defaults to all checkpoints. RAM-only discard keeps the same ID and disk. Unknown IDs fail without changing storage.
-- `status.checkpoints` lists committed captures oldest first, each with `id`, `kind` and `boot`. The CLI derives the latest checkpoint kind and ID from the last entry. The CLI prints one ID per captured VM in argument order.
+- Both checkpoint kinds accept `volumes`. Omit the field or send `null` for all owned volumes and no imports. Send `[]` for no volumes. For example, `{"op":"checkpoint","vm":"v","volumes":[{"volume":"root"},{"vm":"0000a","volume":"logs"}]}` saves RAM, the local root disk and the attached logs volume from VM 0000a. Unknown names fail before capture. TPM state is independent of the volume selection.
+- `status.checkpoints` lists committed captures oldest first, each with `id`, `kind`, `boot` and the `volumes` selection (`null` for the default). The CLI derives the latest checkpoint kind and ID from the last entry. The CLI prints one ID per captured VM in argument order.
 - `checkpoint` captures into a fresh directory. A running VM is paused automatically and resumes before `{"type":"captured"}`. An explicitly paused VM remains paused until `resume`. After capture, resume and live memory or balloon updates can proceed while RAM is sparsified. Conflicting lifecycle commands fail until publication. Storage and device changes can be submitted and apply after publication. The final item is `{"type":"done","checkpoint":"<id>","vm":<resource>}`. An error at either stage returns `{"error":"..."}` and leaves the previous checkpoint selected. Wait for the final item before relying on the new checkpoint.
 - **Binary streams**: `Frame::Data`, `Frame::Error`, `serial` (`{"data": <bytes>}`) and `export` data chunks encode payloads as CBOR major type 2 byte strings (`serde_bytes`). Mid-stream `export` errors close the socket without appending a trailing error map; EOF before `{"type": "done"}` signals an incomplete export.
 - Watches send the initial resource or namespace followed by whole changed objects. Deletion emits `{"vm":"<id>","deleted":true}` or the corresponding metadata identity. An individual watch then ends. Namespace watches continue. The broker registers watches while reading the initial snapshot under the catalog lock. After commit it publishes one shared CBOR frame per changed object. Individual watches share a channel per resource. Each namespace watcher keeps only the newest pending frame per resource. Updates to different resources can arrive in any order. If a reader falls too far behind or the broker restarts, the connection closes. Reconnect and use the fresh snapshot to replace local state.

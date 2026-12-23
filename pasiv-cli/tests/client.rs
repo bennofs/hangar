@@ -211,6 +211,53 @@ fn updates_follow_the_accepted_generation() {
 }
 
 #[test]
+fn checkpoint_includes_only_requested_storage() {
+    let output = run(
+        &[
+            "checkpoint",
+            "v",
+            "--volume",
+            "cache",
+            "--volume",
+            "0000a/logs",
+        ],
+        |l| {
+            let lookup = accept(l);
+            assert_eq!(request(&lookup)["kind"], "namespace");
+            reply(
+                &lookup,
+                json!({"metadata":[],"vms":[{"vm":"v","spec":{"volumes":{"root":{},"cache":{}}},"status":{"state":"paused","pmem_links":{"0":{"reference":{"vm":"0000a","volume":"logs"}}}}}]}),
+            );
+            let socket = accept(l);
+            assert_eq!(
+                request(&socket),
+                json!({"version":1,"op":"checkpoint","vm":"v","kind":"full","volumes":[{"volume":"cache"},{"vm":"0000a","volume":"logs"}]})
+            );
+            reply(&socket, json!({"type":"captured"}));
+            reply(
+                &socket,
+                json!({"type":"done","checkpoint":"saved","vm":{"vm":"v"}}),
+            );
+        },
+    );
+    assert!(output.status.success(), "{output:?}");
+    let output = run(&["checkpoint", "builder", "--no-volumes"], |l| {
+        state(l);
+        let socket = accept(l);
+        assert_eq!(request(&socket)["volumes"], json!([]));
+        reply(&socket, json!({"type":"captured"}));
+        reply(
+            &socket,
+            json!({"type":"done","checkpoint":"saved","vm":{"vm":"src"}}),
+        );
+    });
+    assert!(output.status.success(), "{output:?}");
+    let output = run(&["checkpoint", "builder", "--volume", "missing"], state);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("unknown volume missing"));
+}
+
+#[test]
 fn checkpoint_and_discard_choose_their_own_kind() {
     for (args, kind) in [
         (vec!["checkpoint", "builder", "--kind", "disk"], "disk"),

@@ -3,8 +3,8 @@
 #[cfg(feature = "fault-injection")]
 use crate::faults;
 use crate::{
-    Backend, Machine, Saved, SpecUpdate, State, Vm, catalog, ignore_not_found, lock_file, random,
-    storage_root,
+    Backend, CheckpointVolumeRef, Machine, Saved, SpecUpdate, State, Vm, catalog, ignore_not_found,
+    lock_file, random, storage_root,
 };
 use anyhow::{Context, Result, ensure};
 use pasiv_guest::send;
@@ -225,16 +225,147 @@ pub fn clone_range(
     copy_range(&input, &output, from, to, len)
 }
 
-pub fn restore(vm: &mut Vm, src: &Path) -> Result<()> {
+impl Saved {
+    pub fn resolve_volumes(
+        &mut self,
+        vm: &Vm,
+        selection: Option<Vec<CheckpointVolumeRef>>,
+    ) -> Result<()> {
+        let Some(selection) = selection else {
+            return Ok(());
+        };
+        let mut names = BTreeSet::new();
+        for CheckpointVolumeRef { vm: owner, volume } in selection {
+            if let Some(owner) = owner {
+                let owner = crate::internal_id(&owner);
+                let device = vm
+                    .live
+                    .devices
+                    .values()
+                    .find(|a| {
+                        a.reference.vm.as_ref() == Some(&owner) && a.reference.volume == volume
+                    })
+                    .with_context(|| format!("unknown attached import {owner}/{volume}"))?;
+                if !self
+                    .imports
+                    .values()
+                    .any(|r| r.vm == device.reference.vm && r.volume == volume)
+                {
+                    let local = format!("import-{}-{}", self.id, self.imports.len());
+                    ensure!(
+                        !vm.machine.volumes.contains_key(&local),
+                        "private volume name in use"
+                    );
+                    self.imports.insert(local, device.reference.clone());
+                }
+            } else {
+                ensure!(
+                    vm.machine.volumes.contains_key(&volume),
+                    "unknown volume {volume}"
+                );
+                names.insert(volume);
+            }
+        }
+        self.volumes = Some(names);
+        Ok(())
+    }
+
+    pub fn selection(&self, vm: &Vm) -> Option<Vec<CheckpointVolumeRef>> {
+        let owned = self
+            .volumes
+            .as_ref()?
+            .iter()
+            .map(|name| CheckpointVolumeRef {
+                vm: None,
+                volume: name.clone(),
+            });
+        let imports = self.imports.values().map(|r| CheckpointVolumeRef {
+            vm: r.vm.as_ref().map(|owner| vm.public_id(owner)),
+            volume: r.volume.clone(),
+        });
+        Some(owned.chain(imports).collect())
+    }
+
+    pub fn preserved(&self, vm: &Vm) -> BTreeSet<String> {
+        vm.machine
+            .volumes
+            .keys()
+            .filter(|name| {
+                self.volumes
+                    .as_ref()
+                    .is_some_and(|selected| !selected.contains(*name))
+                    && !self.imports.contains_key(*name)
+            })
+            .cloned()
+            .collect()
+    }
+
+    pub fn localize(&self, r: &mut VolumeRef) {
+        if let Some((name, _)) = self
+            .imports
+            .iter()
+            .find(|(_, source)| source.vm == r.vm && source.volume == r.volume)
+        {
+            r.vm = None;
+            r.volume.clone_from(name);
+        }
+    }
+
+    pub fn localize_devices(&self, machine: &mut Machine) {
+        self.localize(&mut machine.targets.disk);
+        for r in machine.targets.pmem_links.values_mut() {
+            self.localize(r);
+        }
+    }
+
+    pub fn capture_storage(&self, vm: &Vm, dest: &Path) -> Result<()> {
+        clone_storage(&vm.dir(), dest, self.volumes.as_ref())?;
+        // Use the authorized live pin, never a caller-supplied path into another VM.
+        for (local, source) in &self.imports {
+            let (slot, device) = vm
+                .live
+                .devices
+                .iter()
+                .find(|(_, a)| a.reference == *source)
+                .context("import no longer attached")?;
+            clone_file(&device.pin(vm, slot), &dest.join(filename(local)), 0o666)?;
+        }
+        Ok(())
+    }
+}
+
+pub fn restore(vm: &mut Vm, checkpoint: &Saved) -> Result<()> {
+    let src = checkpoint.dir(vm);
+    let skip = checkpoint.preserved(vm);
     let _guard = lock()?;
-    unused(vm)?;
+    unused_except(vm, &skip)?;
     let dir = vm.dir();
-    let saved = files(src)?;
+    let saved = files(&src)?;
+    if let Some(names) = &checkpoint.volumes {
+        let expected = names
+            .iter()
+            .chain(checkpoint.imports.keys())
+            .collect::<BTreeSet<_>>();
+        ensure!(saved.keys().eq(expected), "checkpoint volume set changed");
+    }
+    for name in checkpoint.imports.keys() {
+        if let Some(existing) = vm.machine.volumes.get(name) {
+            // Repeated restores may replace a previous private backing, but
+            // never overwrite an unrelated volume or expose it through grants.
+            ensure!(
+                existing.share.is_empty()
+                    && volume_refs(vm).any(|r| r.vm.is_none() && r.volume == *name),
+                "private checkpoint volume {name} is already in use"
+            );
+        }
+    }
+    checkpoint.localize_devices(&mut vm.machine);
     begin_edit(vm, None)?;
     for name in vm
         .machine
         .volumes
         .keys()
+        .filter(|name| !skip.contains(*name))
         .map(|n| filename(n))
         .chain(["tpm-state".into()])
     {
@@ -242,10 +373,10 @@ pub fn restore(vm: &mut Vm, src: &Path) -> Result<()> {
             fs::rename(dir.join(&name), dir.join("changes").join(&name))?;
         }
     }
-    clone_storage(src, &dir)?;
+    clone_storage(&src, &dir, None)?;
     vm.machine
         .volumes
-        .retain(|name, _| saved.contains_key(name));
+        .retain(|name, _| skip.contains(name) || saved.contains_key(name));
     for (name, len) in saved {
         let spec = vm.machine.volumes.entry(name).or_default();
         if spec.id.is_empty() {
@@ -516,7 +647,14 @@ pub fn reserve(
     r: &VolumeRef,
     pins: &mut Vec<(PathBuf, PathBuf)>,
 ) -> Result<Attachment> {
-    let (volume, ro, path) = lookup(conn, vm, r)?;
+    let (volume, mut ro, path) = lookup(conn, vm, r)?;
+    // A resumed read-only device must use the same VMM path and access mode,
+    // even when its backing is now a private copy.
+    if r.vm.is_none()
+        && let Some(id) = &vm.live.restoring_checkpoint
+    {
+        ro = vm.saved(Some(id))?.devices.get(slot).is_some_and(|a| a.ro);
+    }
     let len = path.metadata()?.len();
     ensure!(len == size(&volume)?, "volume size changed");
     let device = Attachment {
@@ -581,7 +719,16 @@ fn clear_pins(vm: &Vm) -> Result<()> {
 }
 
 pub fn unused(vm: &Vm) -> Result<()> {
-    for name in vm.machine.volumes.keys() {
+    unused_except(vm, &BTreeSet::new())
+}
+
+fn unused_except(vm: &Vm, skip: &BTreeSet<String>) -> Result<()> {
+    for name in vm
+        .machine
+        .volumes
+        .keys()
+        .filter(|name| !skip.contains(*name))
+    {
         ensure!(
             vm.dir().join(filename(name)).metadata()?.nlink() == 1,
             "volume {name} is attached"
@@ -615,10 +762,14 @@ pub fn observed(vm: &Vm) -> impl Iterator<Item = (&str, &Attachment)> {
 }
 
 pub fn can_retire(conn: &Connection, vm: &Vm) -> Result<()> {
+    can_retire_except(conn, vm, &BTreeSet::new())
+}
+
+pub fn can_retire_except(conn: &Connection, vm: &Vm, skip: &BTreeSet<String>) -> Result<()> {
     ensure!(
         catalog::all_vms(conn)?
             .iter()
-            .all(|peer| imports(peer, vm).next().is_none()),
+            .all(|peer| imports(peer, vm).all(|name| skip.contains(name))),
         "volume is desired or attached by another VM"
     );
     Ok(())
@@ -924,8 +1075,12 @@ fn create(path: &Path, spec: &Volume) -> Result<()> {
     Ok(())
 }
 
-pub fn clone_storage(src: &Path, dst: &Path) -> Result<()> {
-    for file in files(src)?.into_keys().map(|name| filename(&name)).chain(
+fn clone_storage(src: &Path, dst: &Path, selected: Option<&BTreeSet<String>>) -> Result<()> {
+    let names = match selected {
+        Some(names) => names.clone(),
+        None => files(src)?.into_keys().collect(),
+    };
+    for file in names.into_iter().map(|name| filename(&name)).chain(
         src.join("tpm-state")
             .try_exists()?
             .then(|| "tpm-state".into()),
@@ -1171,6 +1326,38 @@ mod tests {
     use std::os::unix::fs::symlink;
 
     #[test]
+    fn empty_selection_keeps_pinned_and_new_volumes_through_restore_and_rollback() -> Result<()> {
+        let mut vm = Vm::new("test", Machine::default())?;
+        vm.machine.volumes.get_mut("root").unwrap().size_bytes = Some(4096);
+        identify(&mut vm, None)?;
+        fs::create_dir_all(vm.dir())?;
+        provision(&vm)?;
+        let disk = vm.dir().join("disk");
+        let mut checkpoint = saved("empty");
+        checkpoint.volumes = Some(BTreeSet::new());
+        fs::create_dir(checkpoint.dir(&vm))?;
+        checkpoint.capture_storage(&vm, &checkpoint.dir(&vm))?;
+        assert!(!checkpoint.dir(&vm).join("disk").exists());
+        fs::hard_link(&disk, vm.dir().join("pin"))?;
+        let inode = disk.metadata()?.ino();
+        let added = vm.dir().join("volume-added");
+        fs::write(&added, b"later")?;
+        vm.machine.volumes.insert("added".into(), Volume::default());
+        vm.state = State::Restoring;
+        assert!(unused(&vm).is_err());
+        let mut next = vm.clone();
+        restore(&mut next, &checkpoint)?;
+        assert_eq!(next.machine.volumes.len(), 2);
+        assert!(next.machine.volumes["root"] == vm.machine.volumes["root"]);
+        assert_eq!(disk.metadata()?.ino(), inode);
+        assert!(added.exists());
+        rollback_restore(&vm)?;
+        assert_eq!(fs::read(added)?, b"later");
+        assert_eq!(disk.metadata()?.ino(), inode);
+        Ok(())
+    }
+
+    #[test]
     fn defaults_and_slot_validation() -> Result<()> {
         let v = Vm::new("test", Machine::default())?;
         let spec = &v.resource()["spec"];
@@ -1293,6 +1480,8 @@ mod tests {
     fn saved(id: &str) -> Saved {
         Saved {
             id: id.into(),
+            volumes: None,
+            imports: Default::default(),
             mode: Some(BootMode::Initrd),
             devices: Default::default(),
         }

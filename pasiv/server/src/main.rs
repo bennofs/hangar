@@ -5,7 +5,7 @@ use rusqlite::Connection;
 use rustix::event::{PollFd, PollFlags};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::File;
 use std::io::Read;
 use std::os::fd::AsFd;
@@ -335,6 +335,7 @@ struct VmStatus {
     errors: BTreeMap<String, String>,
     // A restore publishes the checkpoint volume set only after boot succeeds.
     restored_volumes: Option<BTreeMap<String, Volume>>,
+    restoring_checkpoint: Option<String>,
     storage_revision: u64,
     transition: Option<volumes::Transition>,
     devices: BTreeMap<String, Attachment>,
@@ -375,6 +376,11 @@ struct Runtime {
 #[derive(Clone, Serialize, Deserialize)]
 struct Saved {
     id: String,
+    #[serde(default)]
+    volumes: Option<BTreeSet<String>>,
+    // Private checkpoint filename -> source attachment.
+    #[serde(default)]
+    imports: BTreeMap<String, VolumeRef>,
     mode: Option<BootMode>,
     devices: BTreeMap<String, Attachment>,
 }
@@ -557,7 +563,7 @@ impl Vm {
                 "memory_mib":observed.plugged_mib.filter(|_|self.state.running()),
                 "balloon_mib":observed.balloon_mib.filter(|_|self.state.running()),
                 "oom":(self.state.running() && !self.mode().firmware()).then_some(observed.oom),
-                "checkpoints":self.checkpoints.iter().map(|c| json!({"id":c.id,"kind":c.kind(),"boot":c.mode})).collect::<Vec<_>>(),
+                "checkpoints":self.checkpoints.iter().map(|c| json!({"id":c.id,"kind":c.kind(),"boot":c.mode,"volumes":c.selection(self)})).collect::<Vec<_>>(),
                 "boot":observed.active.filter(|_|self.state.running()),
                 "weirwall_url":network::weirwall_url(POOL.get().and_then(|p| p.weirwall), self.lease),
                 "network":self.lease.map(|l| l.addresses(self.mac_bytes(0)))
@@ -794,6 +800,8 @@ enum SupervisorOp {
     Checkpoint {
         #[serde(default)]
         kind: Capture,
+        #[serde(default)]
+        volumes: Option<Vec<CheckpointVolumeRef>>,
     },
     Discard {
         #[serde(
@@ -805,6 +813,18 @@ enum SupervisorOp {
         #[serde(default)]
         kind: DiscardKind,
     },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CheckpointVolumeRef {
+    #[serde(
+        default,
+        deserialize_with = "optional_string",
+        skip_serializing_if = "Option::is_none"
+    )]
+    vm: Option<String>,
+    volume: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1153,6 +1173,7 @@ mod tests {
             json!({"op":"get","kind":"vm","id":"v"}),
             json!({"op":"create","allowed_extensions":["app"],"kind":"vm","spec":{}}),
             json!({"op":"checkpoint","vm":"v","kind":"disk"}),
+            json!({"op":"checkpoint","vm":"v","volumes":[{"volume":"logs"},{"vm":"0000a","volume":"logs"}]}),
             json!({"op":"restore","vm":"v","checkpoint":"abc"}),
             json!({"op":"discard","vm":"v","checkpoint":"abc","kind":"ram"}),
             json!({"op":"discard","vm":"v","kind":"ram"}),
@@ -1259,6 +1280,8 @@ mod tests {
             json!({"op":"get","extension":"app"}),
             json!({"op":"get","metadata":"m","name":"n","extension":"app"}),
             json!({"op":"metrics","id":"v"}),
+            json!({"op":"checkpoint","vm":"v","volumes":["logs"]}),
+            json!({"op":"checkpoint","vm":"v","volumes":[{"volume":"data","size_bytes":4096}]}),
             json!({"op":"start","vm":"v","watch":false}),
             json!({"op":"kill","vm":"v","id":"v"}),
             json!({"op":"cpu","vm":"v","weight":100}),

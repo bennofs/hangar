@@ -24,13 +24,20 @@ pub fn prepare(vm: &mut Vm, start: &Start) -> Result<()> {
     coordination::report(vm, Report::BootBegin(vm.machine.volumes.clone()))?;
     if let Start::Restore(_, checkpoint) = start {
         for (id, attachment) in &mut vm.live.devices {
-            let saved = checkpoint
+            let mut saved = checkpoint
                 .devices
                 .get(id)
-                .context("checkpoint device layout changed")?;
+                .context("checkpoint device layout changed")?
+                .clone();
+            checkpoint.localize(&mut saved.reference);
+            if saved.reference.vm.is_none()
+                && checkpoint.imports.contains_key(&saved.reference.volume)
+            {
+                saved.id.clone_from(&attachment.id);
+            }
             attachment.pci.clone_from(&saved.pci);
             ensure!(
-                attachment == saved,
+                *attachment == saved,
                 "checkpoint device {id} changed size, access or volume"
             );
         }

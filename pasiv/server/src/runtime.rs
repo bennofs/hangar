@@ -206,12 +206,12 @@ pub fn stop(vm: &Vm) -> Result<()> {
     Ok(())
 }
 
-pub fn snapshot(vm: &Vm, dest: &Path) -> Result<()> {
+pub fn snapshot(vm: &Vm, dest: &Path, saved: &crate::Saved) -> Result<()> {
     verify(vm)?;
     clear_snapshot_files(vm)?;
     {
         let _guard = volumes::lock()?;
-        volumes::clone_storage(&vm.dir(), dest)?;
+        saved.capture_storage(vm, dest)?;
     }
     fault_point!("snapshot.disk");
     save_memory(vm)?;

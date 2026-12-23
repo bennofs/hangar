@@ -943,6 +943,65 @@ if existsEnv("PASIV_SNAPSHOTS"):
     doAssert not restored["old"].hasKey("share")
     destroy(id)
 
+  example "Roll back only explicitly selected volumes":
+    let id = createVm(%*{"volumes":{"root":{},"cache":{"size_bytes":8388608},"data":{"size_bytes":8388608}}})
+    api("start", %*{"vm":id,"initrd":true})
+    expectError("checkpoint", %*{"vm":id,"volumes":[{"volume":"missing"}]})
+    let dir = storage / runtimeId(id)
+    api("checkpoint", %*{"vm":id,"kind":"disk","volumes":[{"volume":"root"},{"volume":"data"}]})
+    let disk = status(id)["checkpoints"][0]
+    let slot = dir / ("checkpoint-" & disk["id"].str)
+    doAssert fileExists(slot / "disk") and fileExists(slot / "volume-data")
+    doAssert not fileExists(slot / "volume-cache")
+    # Keep the unmounted boot disk and cache, but save RAM and data.
+    exec(id, "touch /tmp/saved")
+    api("checkpoint", %*{"vm":id,"volumes":[{"volume":"data"}]})
+    let saved = status(id)["checkpoints"][1]
+    doAssert saved["volumes"] == %*[{"volume":"data"}]
+    let full = dir / ("checkpoint-" & saved["id"].str)
+    doAssert not fileExists(full / "disk") and not fileExists(full / "volume-cache")
+    doAssert fileExists(full / "volume-data")
+    exec(id, "rm /tmp/saved; printf new | dd of=/dev/vda conv=fsync")
+    killAndWait(id)
+    for name in ["cache", "data"]:
+      let f = open(dir / ("volume-" & name), fmReadWriteExisting)
+      f.write("new")
+      f.close()
+    api("restore", %*{"vm":id})
+    exec(id, "test -e /tmp/saved && test $(head -c3 /dev/vda) = new")
+    doAssert readFile(dir / "volume-cache").startsWith("new")
+    doAssert not readFile(dir / "volume-data").startsWith("new")
+    destroy(id)
+
+  example "Restore selected imports privately and leave the owner untouched":
+    let owner = createVm(%*{"volumes":{"root":{"size_bytes":8388608},"data":{"size_bytes":8388608}}})
+    let id = createVm(%*{"pmems":1})
+    let owned = vm(owner)["spec"]["volumes"]
+    for name in ["root", "data"]:
+      owned[name]["share"] = newJObject()
+      owned[name]["share"][id] = %"rw"
+    change(owner, %*{"volumes":owned})
+    change(id, %*{"disk":{"vm":owner,"volume":"root"},"pmem_links":{"0":{"vm":owner,"volume":"data"}}})
+    api("start", %*{"vm":id,"initrd":true})
+    exec(id, "printf old | dd of=/dev/vda conv=fsync")
+    expectError("checkpoint", %*{"vm":id,"volumes":[{"vm":owner,"volume":"missing"}]})
+    api("checkpoint", %*{"vm":id,"volumes":[]})
+    let empty = status(id)["checkpoints"][0]
+    doAssert empty["volumes"].len == 0
+    doAssert not fileExists(storage / runtimeId(id) / ("checkpoint-" & empty["id"].str) / "disk")
+    api("checkpoint", %*{"vm":id,"volumes":[{"vm":owner,"volume":"root"},{"vm":owner,"volume":"data"}]})
+    exec(id, "printf new | dd of=/dev/vda conv=fsync")
+    killAndWait(id)
+    api("restore", %*{"vm":id})
+    let spec = vm(id)["spec"]
+    for reference in [spec["disk"], spec["pmem_links"]["0"]]:
+      doAssert not reference.hasKey("vm")
+      doAssert spec["volumes"].hasKey(reference["volume"].str)
+    exec(id, "test $(head -c3 /dev/vda) = old")
+    doAssert readFile(storage / runtimeId(owner) / "disk").startsWith("new")
+    destroy(id)
+    deleteVm(owner)
+
   example "Save a running guest and resume it with a new memory target":
     let id = createVm(%*{"memory_mib": 512})
     prepare(id)

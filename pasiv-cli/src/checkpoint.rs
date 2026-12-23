@@ -98,12 +98,64 @@ impl Api {
         Ok(())
     }
 
-    pub fn checkpoint(&self, vms: &[&Value], kind: &str, compact: bool) -> Result<()> {
+    pub fn checkpoint(
+        &self,
+        vms: &[&Value],
+        kind: &str,
+        compact: bool,
+        volumes: Option<&[String]>,
+    ) -> Result<()> {
         ensure!(!compact || kind == "full", "--compact requires --kind full");
+        #[derive(Serialize)]
+        struct Reference<'a> {
+            #[serde(skip_serializing_if = "Option::is_none")]
+            vm: Option<&'a str>,
+            volume: &'a str,
+        }
+        let selected = volumes.map(|names| {
+            names
+                .iter()
+                .map(|name| {
+                    let (vm, volume) = name
+                        .split_once('/')
+                        .map_or((None, name.as_str()), |(id, volume)| (Some(id), volume));
+                    Reference { vm, volume }
+                })
+                .collect::<Vec<_>>()
+        });
         let mut ids = std::collections::HashSet::new();
         for vm in vms {
             let id = vm["vm"].as_str().context("Missing VM ID")?;
             ensure!(ids.insert(id), "Duplicate checkpoint target {id}");
+            for reference in selected.as_deref().unwrap_or_default() {
+                let volume = reference.volume;
+                if let Some(owner) = reference.vm {
+                    let status = &vm["status"];
+                    let devices = std::iter::once(&status["disk"]).chain(
+                        status["pmem_links"]
+                            .as_object()
+                            .into_iter()
+                            .flat_map(|slots| slots.values()),
+                    );
+                    ensure!(
+                        devices.into_iter().any(|device| {
+                            let r = &device["reference"];
+                            r["volume"] == volume
+                                && !owner.is_empty()
+                                && r["vm"].as_str().is_some_and(|id| {
+                                    id.trim_start_matches('0')
+                                        .eq_ignore_ascii_case(owner.trim_start_matches('0'))
+                                })
+                        }),
+                        "{id}: unknown attached import {owner}/{volume}"
+                    );
+                } else {
+                    ensure!(
+                        vm["spec"]["volumes"][volume].is_object(),
+                        "{id}: unknown volume {volume}"
+                    );
+                }
+            }
             if vms.len() > 1 {
                 ensure!(
                     matches!(vm["status"]["state"].as_str(), Some("running" | "paused")),
@@ -137,7 +189,11 @@ impl Api {
             }
             // Open every stream before waiting for any capture.
             for vm in vms {
-                let stream = self.open("checkpoint", json!({"vm":vm["vm"],"kind":kind}))?;
+                let mut request = json!({"vm":vm["vm"],"kind":kind});
+                if let Some(refs) = &selected {
+                    request["volumes"] = json!(refs);
+                }
+                let stream = self.open("checkpoint", request)?;
                 streams.push((&vm["vm"], BufReader::new(stream)));
             }
             Ok(())

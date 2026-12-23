@@ -101,6 +101,18 @@ pub(crate) enum BrokerOp {
     },
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CheckpointVolumeRef {
+    #[serde(
+        default,
+        deserialize_with = "destination",
+        skip_serializing_if = "Option::is_none"
+    )]
+    vm: Option<String>,
+    volume: String,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct LocalVolumeRef {
@@ -168,6 +180,8 @@ pub(crate) enum SupervisorOp {
         vm: String,
         #[serde(default)]
         kind: CheckpointKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        volumes: Option<Vec<CheckpointVolumeRef>>,
     },
     Discard {
         vm: String,

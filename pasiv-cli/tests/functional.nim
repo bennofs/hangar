@@ -291,6 +291,16 @@ proc checkpoints() =
     doAssert inspect(vm)["checkpoint_id"] == %disk
     doAssert inspect(vm)["checkpoint"] == %"disk"
     fails("checkpoint", vm, "--kind", "disk", "--compact")
+    # Name just the volumes to capture. Repeat --volume to select more.
+    # Omit the option for all owned volumes, or use --no-volumes for none.
+    pasiv("volume", vm, "cache", "8388608")
+    let partial = pasiv("checkpoint", vm, "--kind", "disk", "--volume", "cache")
+    doAssert inspect(vm)["checkpoints"].elems[^1]["volumes"] == %*[{"volume":"cache"}]
+    pasiv("discard", vm, "--checkpoint", partial)
+    let memory = pasiv("checkpoint", vm, "--no-volumes")
+    doAssert inspect(vm)["checkpoints"].elems[^1]["volumes"] == newJArray()
+    pasiv("discard", vm, "--checkpoint", memory)
+    pasiv("remove-volume", vm, "cache")
     let full = pasiv("checkpoint", vm)
     doAssert full != disk
     # Optionally shrink full Firecracker guests for the duration of capture.
