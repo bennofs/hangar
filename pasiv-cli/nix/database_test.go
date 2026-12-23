@@ -18,6 +18,12 @@ func TestPrivateDatabaseSeed(t *testing.T) {
 	}
 	state := t.TempDir()
 	db := state + "/nix-state/db"
+	broken := *seed
+	broken.Digest[0] ^= 1
+	rejected(t, func() { broken.install(s.f, state, bootstrap) })
+	if _, err := os.Stat(db); !os.IsNotExist(err) {
+		t.Fatal("damaged snapshot left a database behind")
+	}
 	check(os.MkdirAll(db, 0755))
 	check(os.WriteFile(db+"/schema", []byte(seed.Schema), 0644))
 	check(os.WriteFile(db+"/db.sqlite-wal", []byte("stale"), 0600))
@@ -53,10 +59,11 @@ func TestDatabasePublication(t *testing.T) {
 			t.Fatal("missing or mismatched database", s.Generation)
 		}
 		dir := t.TempDir()
-		db := dir + "/nix/var/nix/db/"
-		check(os.MkdirAll(db, 0755))
-		writeFile(db+"schema", []byte(v.Database.Schema))
-		writeFile(db+"db.sqlite", v.Database.read(s.f))
+		// Start with no local state. Open the installed snapshot with real
+		// Nix, moving it to the state path of this isolated local store.
+		v.Database.install(s.f, dir, nil)
+		check(os.MkdirAll(dir+"/nix/var", 0755))
+		check(os.Rename(dir+"/nix-state", dir+"/nix/var/nix"))
 		got := strings.Fields(run(nil, "nix", "path-info", "--store", dir, "--all"))
 		if strings.Join(got, " ") != strings.Join(paths, " ") {
 			t.Fatalf("generation %d: %v, want %v", s.Generation, got, paths)

@@ -144,15 +144,28 @@ func (seed databaseSeed) read(volume *os.File) []byte {
 
 func (seed databaseSeed) install(volume *os.File, state string, bootstrap []byte) {
 	require(sha256.Sum256(bootstrap) == seed.Bootstrap, "different bootstrap")
-	db := state + "/nix-state/db"
-	require(string(must(os.ReadFile(db+"/schema"))) == seed.Schema, "different database schema")
+	require(seed.Schema != "", "missing database schema")
+	parent := state + "/nix-state"
+	db := parent + "/db"
+	flags := uint(unix.RENAME_NOREPLACE)
+	if _, err := os.Stat(db); !os.IsNotExist(err) {
+		check(err)
+		require(string(must(os.ReadFile(db+"/schema"))) == seed.Schema, "different database schema")
+		// Swap the entire directory so no old WAL or shared memory survives.
+		flags = unix.RENAME_EXCHANGE
+	}
 	data := seed.read(volume)
-	// Swap as a directory so no old WAL or shared memory file is visible.
-	tmp := must(os.MkdirTemp(state+"/nix-state", ".db-"))
+	// A fresh builder may not even have a state directory. Install the
+	// coordinator's schema and database together before Nix first opens it.
+	check(os.MkdirAll(parent, 0755))
+	tmp := must(os.MkdirTemp(parent, ".db-"))
 	defer os.RemoveAll(tmp)
 	check(os.Chmod(tmp, 0755))
 	writeFile(tmp+"/schema", []byte(seed.Schema))
 	writeFile(tmp+"/db.sqlite", data)
-	check(unix.Renameat2(unix.AT_FDCWD, tmp, unix.AT_FDCWD, db, unix.RENAME_EXCHANGE))
+	check(unix.Renameat2(unix.AT_FDCWD, tmp, unix.AT_FDCWD, db, flags))
+	dir := must(os.Open(parent))
+	defer dir.Close()
+	check(dir.Sync())
 	fmt.Fprintln(os.Stderr, "Pasiv: installed Nix database snapshot", seed.Generation)
 }

@@ -154,9 +154,11 @@ copy of the previous snapshot and rebuilds from the live catalog after
 removals. Startup repairs missing or damaged snapshots before serving
 clients. GC reclaims obsolete copies after readers release them.
 
-Fresh clients and disposable builders verify the generation, schema,
-bootstrap and checksum before installing a private copy. Builders then
-register any additional staged inputs. Missing or incompatible snapshots
+Fresh clients and disposable builders verify the generation, bootstrap
+and checksum, then install the published schema and SQLite database
+together without running `nix-store --init`. If a bootstrap database
+already exists, its schema must match. Builders then register any
+additional staged inputs. Missing or incompatible snapshots
 fall back to normal registration. Returning clients always keep their
 private database and unpublished paths.
 
