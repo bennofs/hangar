@@ -23,11 +23,18 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use std::{env, fs, io, thread};
 
-const GUEST_POLL_INTERVAL: Duration = Duration::from_millis(25);
-const SOCKET_POLL_INTERVAL: Duration = Duration::from_millis(10);
+const GUEST_POLL_INTERVAL: Duration = Duration::from_millis(5);
+const SOCKET_POLL_INTERVAL: Duration = Duration::from_millis(1);
+
+fn has_leftover_runtime(vm: &Vm) -> Result<bool> {
+    Ok(vm.dir().join("jail").try_exists()?
+        || vm.dir().join("tpm-jail").try_exists()?
+        || vm.dir().join("pmem").try_exists()?
+        || Path::new("/run/netns").join(vm.iface()).try_exists()?
+        || network::veth_exists(vm)?)
+}
 
 pub fn boot(vm: &mut Vm, start: &Start) -> Result<()> {
-    ensure!(pid(vm)? == 0, "already running");
     let kvm = if vm.machine.boot.nested {
         Some(
             ["intel", "amd"]
@@ -41,9 +48,12 @@ pub fn boot(vm: &mut Vm, start: &Start) -> Result<()> {
     } else {
         None
     };
-    // An interrupted boot may have created the namespace, veth or firewall
-    // before ever starting a VMM.
-    stop(vm).context("clearing previous VM runtime before boot")?;
+    if has_leftover_runtime(vm)? {
+        ensure!(pid(vm)? == 0, "already running");
+        // An interrupted boot may have created the namespace, veth or firewall
+        // before ever starting a VMM.
+        stop(vm).context("clearing previous VM runtime before boot")?;
+    }
     devices::prepare(vm, start)?;
     let template = if matches!(start, Start::Cold) && !vm.mode().firmware() {
         Some(acquire_template(vm, kvm)?)
@@ -897,6 +907,7 @@ fn tpm_unit(vm: &Vm) -> String {
 }
 
 pub struct Watch {
+    pub pid: u32,
     pub pidfd: File,
     pub exit: Option<UnixListener>,
     reboot: Option<std::os::unix::net::UnixListener>,
@@ -991,6 +1002,7 @@ pub(super) fn watch(vm: &mut Vm, pid: u32) -> Result<()> {
     };
     vm.runtime.watch = Some(
         Watch {
+            pid,
             pidfd,
             exit: listen("exit", EXIT_PORT)?,
             reboot: listen("reboot", 1025)?,
@@ -1002,7 +1014,11 @@ pub(super) fn watch(vm: &mut Vm, pid: u32) -> Result<()> {
 }
 
 pub fn verify(vm: &Vm) -> Result<PathBuf> {
-    let p = PathBuf::from(format!("/proc/{}", pid(vm)?));
+    let main_pid = match &vm.runtime.watch {
+        Some(w) => w.pid,
+        None => pid(vm)?,
+    };
+    let p = PathBuf::from(format!("/proc/{main_pid}"));
     verify_process(
         &p,
         vm.live.observed.uid,
@@ -1394,19 +1410,35 @@ pub(super) fn release_transient_units(units: &[String]) -> Result<()> {
 }
 
 fn wait_socket(path: &Path, pidfd: &File, on_exit: impl FnOnce() -> String) -> Result<()> {
-    wait_until(
-        pidfd,
-        SOCKET_POLL_INTERVAL,
-        || bail!("{}", on_exit()),
-        || match path.symlink_metadata() {
+    use rustix::fs::inotify::{CreateFlags, WatchFlags, add_watch, init};
+    let parent = path.parent().context("missing socket directory")?;
+    let inotify = init(CreateFlags::NONBLOCK | CreateFlags::CLOEXEC)
+        .context("initializing inotify")?;
+    add_watch(&inotify, parent, WatchFlags::CREATE | WatchFlags::MOVED_TO)
+        .context("watching socket directory")?;
+    let mut buf = [0u8; 4096];
+    loop {
+        match path.symlink_metadata() {
             Ok(meta) => {
                 ensure!(meta.file_type().is_socket(), "invalid socket");
-                Ok(Some(()))
+                return Ok(());
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e.into()),
-        },
-    )
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e.into()),
+        }
+        let mut fds = [readable(&inotify), readable(pidfd)];
+        poll(&mut fds, None)?;
+        if !fds[1].revents().is_empty() {
+            if let Ok(meta) = path.symlink_metadata() {
+                ensure!(meta.file_type().is_socket(), "invalid socket");
+                return Ok(());
+            }
+            bail!("{}", on_exit());
+        }
+        if !fds[0].revents().is_empty() {
+            while rustix::io::read(&inotify, &mut buf).is_ok_and(|n| n > 0) {}
+        }
+    }
 }
 
 // A frozen VM can be suspended indefinitely. Poll for readiness or process
@@ -1453,6 +1485,7 @@ mod tests {
         let listener = UnixListener::bind_addr(&address)?;
         listener.set_nonblocking(true)?;
         let watch = Watch {
+            pid: 0,
             pidfd: File::open("/dev/null")?,
             exit: Some(listener),
             reboot: None,
@@ -1484,6 +1517,7 @@ mod tests {
         let listener = UnixListener::bind_addr(&addr)?;
         listener.set_nonblocking(true)?;
         let watch = Watch {
+            pid: 0,
             pidfd: File::open("/dev/null")?,
             exit: None,
             reboot: None,

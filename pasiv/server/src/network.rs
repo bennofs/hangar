@@ -22,7 +22,10 @@ pub fn prepare(vm: &Vm) -> Result<()> {
 
     ip(&["netns", "add", &iface])?;
     fault_point!("network.namespace");
-    apply_firewall(Some(&iface), &namespace_rules(""))?;
+    let will_apply_router_rules = vm.lease.is_some() && startup_pool()?.weirwall.is_some();
+    if !will_apply_router_rules {
+        apply_firewall(Some(&iface), &namespace_rules(""))?;
+    }
     attach(vm)
 }
 
@@ -37,32 +40,26 @@ pub fn attach(vm: &Vm) -> Result<()> {
     fault_point!("network.veth");
     // Link-local next hops work for both families (RFC 5549). The host
     // routes the same guest addresses regardless of which side owns them.
-    ip(&["-6", "addr", "add", "fe80::1/64", "dev", &iface, "nodad"])?;
     let target = startup_pool()?.weirwall;
     if let Some(target) = target {
         apply_firewall(Some(&iface), &namespace_rules(&router_rules(target, lease)))?;
         if target.ip().is_loopback() {
-            sysctl(None, &[&format!("net.ipv4.conf.{iface}.route_localnet=1")])?;
+            fs::write(
+                format!("/proc/sys/net/ipv4/conf/{iface}/route_localnet"),
+                b"1",
+            )
+            .with_context(|| format!("enabling route_localnet on {iface}"))?;
         }
     }
     policy(vm)?;
     fault_point!("network.firewall");
-    ip(&["link", "set", &iface, "up"])?;
-    setup(&iface)?;
-    ip(&[
-        "-4",
-        "route",
-        "add",
-        &format!("{guest}/32"),
-        "via",
-        "inet6",
-        "fe80::2",
-        "dev",
-        &iface,
-    ])?;
-    ip(&[
-        "-6", "route", "add", &prefix, "via", "fe80::2", "dev", &iface,
-    ])
+    host_ip_batch(&format!(
+        "addr add fe80::1/64 dev {iface} nodad\n\
+         link set {iface} up\n\
+         route add {guest}/32 via inet6 fe80::2 dev {iface}\n\
+         route add {prefix} via fe80::2 dev {iface}\n"
+    ))?;
+    setup(&iface)
 }
 
 pub fn configure_tap(vm: &Vm, lease: Lease) -> Result<()> {
@@ -365,45 +362,91 @@ fn advertise(vm: &Vm, lease: Lease) -> Result<()> {
     start_unit(&mut cmd, "starting DHCP router")
 }
 
-fn unlink(vm: &Vm) -> Result<()> {
+pub fn veth_exists(vm: &Vm) -> Result<bool> {
     let iface = vm.iface();
     // sysfs can be mounted for a different network namespace than the
     // broker's. Query the namespace where ip created the veth instead.
     let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, None)?;
     match rustix::net::netdevice::name_to_index(&socket, iface.as_str()) {
-        Ok(_) => {
-            ip(&["link", "del", &iface])?;
-            fault_point!("network.unlinked");
-        }
-        Err(rustix::io::Errno::NODEV) => (),
-        Err(e) => return Err(e).context("looking up VM network interface"),
+        Ok(_) => Ok(true),
+        Err(rustix::io::Errno::NODEV) => Ok(false),
+        Err(e) => Err(e).context("looking up VM network interface"),
+    }
+}
+
+fn unlink(vm: &Vm) -> Result<()> {
+    if veth_exists(vm)? {
+        ip(&["link", "del", &vm.iface()])?;
+        fault_point!("network.unlinked");
     }
     Ok(())
 }
 
 pub fn tap(vm: &Vm) -> Result<()> {
     let ns = vm.iface();
-    sysctl(Some(&ns), &["net.ipv6.conf.default.disable_ipv6=1"])?;
-    let mut taps = String::new();
+    let lease = (vm.machine.boot.interfaces > 0)
+        .then_some(vm.lease)
+        .flatten();
+    let mut create = String::new();
+    let mut up = String::new();
     let mut filters = String::new();
     for i in 0..vm.machine.boot.interfaces {
         writeln!(
-            taps,
+            create,
             "tuntap add dev tap{i} mode tap user {}",
             vm.live.observed.uid
         )?;
-        writeln!(taps, "link set tap{i} up")?;
+        let action = if i == 0 && lease.is_some() {
+            "pass"
+        } else {
+            "drop"
+        };
+        if i == 0
+            && let Some(lease) = lease
+        {
+            let [guest, gateway, _, gateway6] = lease.addresses(vm.mac_bytes(0));
+            let router6 = lease.router6();
+            writeln!(up, "link set tap0 alias uplink")?;
+            writeln!(up, "link set tap0 address fe:ff:ff:ff:ff:ff up")?;
+            writeln!(up, "addr replace {gateway} peer {guest}/32 dev tap0")?;
+            writeln!(up, "addr replace {router6}/64 dev tap0 nodad")?;
+            writeln!(up, "addr replace {gateway6}/64 dev tap0 nodad")?;
+        } else {
+            writeln!(up, "link set tap{i} up")?;
+        }
         writeln!(filters, "qdisc add dev tap{i} clsact")?;
         writeln!(
             filters,
             "filter add dev tap{i} ingress chain 1 pref 2 matchall skip_hw action drop"
         )?;
-        filters.push_str(&selector(&format!("tap{i}"), "drop"));
+        filters.push_str(&selector(&format!("tap{i}"), action));
     }
-    net_batch("ip", &ns, &taps)?;
-    net_batch("tc", &ns, &filters)?;
-    if let Some(lease) = vm.lease {
-        configure_tap(vm, lease)?;
+    if let Some(lease) = lease {
+        net_batch("ip", &ns, &create)?;
+        let mut settings: Vec<String> = vec![
+            "net.ipv6.conf.default.disable_ipv6=1".into(),
+            "net.ipv4.ip_forward=1".into(),
+            "net.ipv4.conf.tap0.proxy_arp=1".into(),
+            "net.ipv6.conf.all.forwarding=1".into(),
+            // Send router advertisements from fe80::1, never a MAC-derived address.
+            "net.ipv6.conf.tap0.addr_gen_mode=1".into(),
+            "net.ipv6.conf.tap0.disable_ipv6=0".into(),
+        ];
+        for i in 1..vm.machine.boot.interfaces {
+            settings.push(format!("net.ipv6.conf.tap{i}.disable_ipv6=1"));
+        }
+        let refs: Vec<&str> = settings.iter().map(String::as_str).collect();
+        sysctl(Some(&ns), &refs)?;
+        net_batch("ip", &ns, &up)?;
+        net_batch("tc", &ns, &filters)?;
+        advertise(vm, lease)?;
+    } else {
+        sysctl(Some(&ns), &["net.ipv6.conf.default.disable_ipv6=1"])?;
+        create.push_str(&up);
+        if !create.is_empty() {
+            net_batch("ip", &ns, &create)?;
+            net_batch("tc", &ns, &filters)?;
+        }
     }
     Ok(())
 }
@@ -753,6 +796,12 @@ fn apply_firewall(ns: Option<&str>, rules: &str) -> Result<()> {
     let rules = faults::network_rules(ns.is_none(), rules)?;
     let mut cmd = network_command(ns, "nft");
     run_batch(cmd.args(["-f", "-"]), "nft", rules.as_bytes()).context("applying network policy")
+}
+
+fn host_ip_batch(batch: &str) -> Result<()> {
+    let mut cmd = Command::new("ip");
+    run_batch(cmd.args(["-batch", "-"]), "ip", batch.as_bytes())
+        .context("configuring host VM network")
 }
 
 // Batch mode stops at the first error. Only generated device names and

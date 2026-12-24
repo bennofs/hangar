@@ -9,7 +9,7 @@ use std::{
     env,
     ffi::OsStr,
     io::{self, Read, Write},
-    os::unix::net::{UnixListener, UnixStream},
+    os::unix::net::{UnixDatagram, UnixListener, UnixStream},
     sync::{Arc, Mutex},
     thread,
     time::{Duration, UNIX_EPOCH},
@@ -185,6 +185,9 @@ fn main() -> Result<()> {
             std::process::exit(1);
         }
     })?;
+    if let Some(path) = env::var_os("NOTIFY_SOCKET") {
+        UnixDatagram::unbound()?.send_to(b"READY=1", path)?;
+    }
     session.run()?;
     Ok(())
 }

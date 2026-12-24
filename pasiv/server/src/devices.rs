@@ -1,11 +1,11 @@
 //! Live disk, persistent memory, balloon, and memory hotplug operations.
 use crate::coordination::{DeviceOutcome, Report};
 use crate::runtime::{
-    api, call_backend, guest, process_fd, stream, unit_pid, verify, vmm_request, wait_until,
+    api, call_backend, guest, stream, verify, vmm_request, wait_until,
 };
 use crate::volumes::Attachment;
 use crate::{
-    Backend, BootMode, Machine, Start, Vm, coordination, exec_unit, ignore_not_found, start_unit,
+    Backend, BootMode, Machine, Start, Vm, coordination, ignore_not_found, start_unit, unit_cmd,
     volumes,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -462,7 +462,7 @@ pub(super) fn gate_start(vm: &Vm, state: Option<&Path>) -> Result<()> {
         None => "-E".into(),
     };
     fs::create_dir(vm.dir().join("pmem"))?;
-    let mut cmd = exec_unit(&gate_unit(vm));
+    let mut cmd = unit_cmd(&gate_unit(vm), "notify");
     cmd.arg(format!("--slice=pasiv-{}.slice", vm.id));
     cmd.arg(format!("--working-directory={}", vm.dir().display()))
         .arg("--property=UMask=0077")
@@ -470,20 +470,6 @@ pub(super) fn gate_start(vm: &Vm, state: Option<&Path>) -> Result<()> {
         .arg(env::current_exe()?.with_file_name("pasiv-gate"))
         .arg(initial);
     start_unit(&mut cmd, "starting checkpoint gate")?;
-    let pidfd = process_fd(unit_pid(&gate_unit(vm))?)?;
-    wait_until(
-        &pidfd,
-        Duration::from_millis(10),
-        || {
-            gate_pending(vm).with_context(|| {
-                format!(
-                    "gate service exited. See journalctl -b -u {}",
-                    gate_unit(vm)
-                )
-            })
-        },
-        || Ok(gate_pending(vm).ok()),
-    )?;
     fault_point!("pmem.ready");
     Ok(())
 }
