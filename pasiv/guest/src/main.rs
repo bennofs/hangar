@@ -305,8 +305,8 @@ fn uplink(link: Uplink) -> Result<()> {
     // installing the lease, preserving the guest policy for later addresses.
     with_ipv6_setting_zero("accept_dad", || {
         ip_command("link set eth0 up")?;
-        ip_command(&format!("addr add {guest_v4}/{bits} dev eth0"))?;
-        ip_command(&format!("-6 addr add {guest_v6}/64 dev eth0"))?;
+        ip_command(&format!("addr replace {guest_v4}/{bits} dev eth0"))?;
+        ip_command(&format!("-6 addr replace {guest_v6}/64 dev eth0"))?;
         ip_command(&format!(
             "-4 route replace default via {gateway_v4} dev eth0"
         ))?;
