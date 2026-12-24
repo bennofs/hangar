@@ -397,6 +397,46 @@ func TestEnrollmentBinding(t *testing.T) {
 	}
 }
 
+func TestEnrollmentPrebootFastPath(t *testing.T) {
+	s := fixture(t)
+	check(os.Mkdir(s.State+"/reports", 0700))
+	s.EnrollmentAddress = "[fd42::1]:9601"
+	s.refresh()
+	var binds, grants atomic.Int32
+	testClientWeir(t, s, func(req map[string]string) string {
+		switch req["action"] {
+		case "identity":
+			return "active"
+		case "bind":
+			binds.Add(1)
+			return "bind"
+		case "grant":
+			grants.Add(1)
+			return "active"
+		}
+		t.Error(req)
+		return "unknown"
+	})
+	// Simulate coordinator preboot before enrollment.
+	s.bindBoot("b", "second")
+	require(s.clientVM("grant", "b").State == "active", "grant failed")
+	s.markBootGranted("b", "second")
+	if binds.Load() != 1 || grants.Load() != 1 {
+		t.Fatalf("unexpected preboot calls: binds=%d grants=%d", binds.Load(), grants.Load())
+	}
+	w := s.enrollMemberWithBoot("b", "second", "fd42::3", "boot-123")
+	if binds.Load() != 1 || grants.Load() != 1 {
+		t.Fatalf("enrollment repeated preboot weir calls: binds=%d grants=%d", binds.Load(), grants.Load())
+	}
+	if w.View == nil {
+		t.Fatal("expected inline initial view from enrollment")
+	}
+	var rep clientReport
+	if !s.catalog.load(s.reportPath("second"), &rep) || rep.Boot != "boot-123" || rep.Shutdown {
+		t.Fatalf("enrollment did not record online boot session: %+v", rep)
+	}
+}
+
 func TestImmediateBuildPublication(t *testing.T) {
 	for _, fail := range []bool{false, true} {
 		s := fixture(t)

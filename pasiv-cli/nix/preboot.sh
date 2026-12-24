@@ -16,6 +16,12 @@ if [ ! -f /run/pasiv-boot ]; then
         $bb touch /mnt/etc/pasiv-nix-template
         root=/mnt
     else
+        if [ "$1" = enroll ] && [ "$#" -ge 5 ]; then
+            $bb mkdir -p "$state"
+            $bb chmod 700 "$state"
+            printf '%s\n' "$5" > "$state/initial"
+            set -- "$1" "$2" "$3" "$4"
+        fi
         if [ -f "$state/boot" ]; then
             desc=$($bb cat "$state/boot")
         else

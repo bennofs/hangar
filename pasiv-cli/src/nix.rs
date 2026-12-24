@@ -339,7 +339,7 @@ fn provision(
     let api = c.api;
     let installed = store.is_some();
     progress.stage("Preparing the client disk");
-    store::prepare_disk(api, vm, store, options, tty)?;
+    let desc = store::prepare_disk(api, vm, store, options, tty)?;
     let target = if let Some(store) = store {
         *vm = api.start(vm, false, true)?;
         format!("[{}]:9601", store::ipv6(store)?)
@@ -352,11 +352,12 @@ fn provision(
         .context("Missing client incarnation")?;
     let builder = Builder { api, vm };
     progress.stage("Enrolling the VM with the Nix coordinator");
+    let mut args = vec![boot(installed), "enroll", &target, id, incarnation];
+    if let Some(desc) = desc.as_deref() {
+        args.push(desc);
+    }
     let output = builder
-        .exec(
-            &[boot(installed), "enroll", &target, id, incarnation],
-            io::empty(),
-        )
+        .exec(&args, io::empty())
         .context("Nix enrollment failed")?;
     let owner = std::str::from_utf8(&output)?.trim();
     ensure!(
@@ -464,6 +465,7 @@ impl Nix {
                 vm.clone()
             }
             None if claimed => warm.unwrap(),
+            None if installed => store::client_from_seed(c, &progress)?,
             None => store::client(api)?,
         };
         let tty = self.tty.unwrap_or(true);

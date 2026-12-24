@@ -127,7 +127,7 @@ func (c Config) storeImage() *os.File {
 		size = 64 << 20
 	}
 	check(tmp.Truncate(size))
-	run(nil, "mkfs.ext4", "-q", "-F", "-b", "4096", "-E", "discard,lazy_itable_init=1,lazy_journal_init=1", tmp.Name())
+	run(nil, "mkfs.ext4", "-q", "-F", "-b", "4096", "-E", "nodiscard,assume_storage_prezeroed=1,lazy_itable_init=1,lazy_journal_init=1", tmp.Name())
 	check(tmp.Sync())
 	check(os.Link(tmp.Name(), path))
 	dir := must(os.Open(c.State))
@@ -165,12 +165,12 @@ func (c Config) lower(l Layer, source string) int {
 		// Disposable workers have separate state, including in the VM tests.
 		name = "worker-" + name
 	}
-	sectors := l.Meta.Length / 512
-	table := fmt.Sprintf("0 %d linear %s %d\n%d %d linear %s 0", sectors, source, l.Meta.Offset/512, sectors, l.Data/512, c.Volume)
-	run(nil, "dmsetup", "create", name, "--readonly", "--table", table)
-	defer run(nil, "dmsetup", "remove", "--deferred", name)
-	minor := run(nil, "dmsetup", "info", "--columns", "--noheadings", "-o", "minor", name)
-	return mountEROFS("/dev/dm-"+minor, source == c.Volume)
+	sectors := uint64(l.Meta.Length / 512)
+	dev := dmCreateLinear(name, source, uint64(l.Meta.Offset/512), sectors, c.Volume, uint64(l.Data/512))
+	defer dmRemoveDeferred(name)
+	path, cleanup := dmDevicePath(dev)
+	defer cleanup()
+	return mountEROFS(path, source == c.Volume)
 }
 
 func mountEROFS(device string, dax bool) int {

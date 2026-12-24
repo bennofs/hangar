@@ -105,18 +105,52 @@ fn mount_disk(l: &TcpListener, id: &str) {
 }
 
 fn provision_packages(l: &TcpListener, store: Option<Value>, wrong_owner: bool) {
+    let mut vm;
+    let spec;
     if store.is_some() {
-        missing(l, "nix/standby")
-    }
-    let s = accept(l);
-    let req = request(&s);
-    assert_eq!(req["op"], "create");
-    let spec = req["spec"].clone();
-    assert_eq!(spec["pmems"], 1);
-    assert_eq!(spec["uplink"], "outbound");
-    let mut vm = json!({"vm":"new","generation":1,"incarnation":"token","spec":spec});
-    reply(&s, vm.clone());
-    if store.is_some() {
+        missing(l, "nix/standby");
+        missing(l, "nix/seed");
+        // First managed launch builds and freezes the client seed VM once.
+        let s = accept(l);
+        let req = request(&s);
+        assert_eq!(req["op"], "create");
+        let seed_spec = req["spec"].clone();
+        assert_eq!(seed_spec["pmems"], 1);
+        assert_eq!(seed_spec["interfaces"], 1);
+        assert_eq!(seed_spec["uplink"], "none");
+        let mut seed = json!({"vm":"seed","generation":1,"incarnation":"seed-inc","spec":seed_spec,"status":{"state":"stopped"}});
+        reply(&s, seed.clone());
+        let slot = json!({"id":"seed-slot","generation":1,"spec":{"extension":"pasiv/cli/v1","name":"nix/seed","owner":"global","data":{"state":"building","vm":"seed","incarnation":"seed-inc"}}});
+        assert_eq!(infra(l, "create", slot.clone())["spec"]["name"], "nix/seed");
+        assert_eq!(call(l, "start", "seed", &seed)["initrd"], true);
+        exec(l, "seed", json!(["uname", "-m"]), "x86_64", 0);
+        let f = accept(l);
+        assert!(
+            helper(&f, "seed")["args"][2]
+                .as_str()
+                .unwrap()
+                .contains("mkfs.ext4")
+        );
+        assert!(receive_exec(&f, "", 0).starts_with(b"\x7fELF"));
+        let f = accept(l);
+        assert!(
+            helper(&f, "seed")["args"][2]
+                .as_str()
+                .unwrap()
+                .contains("store.img")
+        );
+        assert!(receive_exec(&f, "", 0).starts_with(b"#!/run/busybox"));
+        call(l, "stop", "seed", &seed);
+        seed["spec"]["frozen"] = json!(true);
+        assert_eq!(call(l, "update", "seed", &seed)["spec"]["frozen"], true);
+        assert_eq!(
+            infra(l, "update", slot)["spec"]["data"]["state"],
+            "ready"
+        );
+        // Client VM is cloned from the frozen seed without a tools boot.
+        spec = seed_spec;
+        vm = json!({"vm":"new","generation":1,"incarnation":"token","spec":spec});
+        call(l, "copy", "seed", &vm);
         exec(
             l,
             "store-id",
@@ -124,34 +158,45 @@ fn provision_packages(l: &TcpListener, store: Option<Value>, wrong_owner: bool) 
             "descriptor",
             0,
         );
+        vm["spec"]["uplink"] = json!("outbound");
         vm["spec"]["tty"] = json!(true);
         vm["spec"]["pmem_links"] = json!({"0":{"vm":"store-id","volume":"store"}});
         assert_eq!(call(l, "update", "new", &vm)["spec"], vm["spec"]);
-    }
-    assert_eq!(call(l, "start", "new", &vm)["initrd"], true);
-    exec(l, "new", json!(["uname", "-m"]), "x86_64", 0);
-    let f = accept(l);
-    assert!(
-        helper(&f, "new")["args"][2]
-            .as_str()
-            .unwrap()
-            .contains("mkfs.ext4")
-    );
-    assert!(receive_exec(&f, "", 0).starts_with(b"\x7fELF"));
-    let f = accept(l);
-    let args = helper(&f, "new");
-    if store.is_some() {
-        assert_eq!(args["args"][4], "descriptor");
-        assert!(receive_exec(&f, "", 0).starts_with(b"#!/run/busybox"));
-        call(l, "stop", "new", &vm);
     } else {
+        let s = accept(l);
+        let req = request(&s);
+        assert_eq!(req["op"], "create");
+        spec = req["spec"].clone();
+        assert_eq!(spec["pmems"], 1);
+        assert_eq!(spec["uplink"], "outbound");
+        vm = json!({"vm":"new","generation":1,"incarnation":"token","spec":spec});
+        reply(&s, vm.clone());
+        assert_eq!(call(l, "start", "new", &vm)["initrd"], true);
+        exec(l, "new", json!(["uname", "-m"]), "x86_64", 0);
+        let f = accept(l);
+        assert!(
+            helper(&f, "new")["args"][2]
+                .as_str()
+                .unwrap()
+                .contains("mkfs.ext4")
+        );
+        assert!(receive_exec(&f, "", 0).starts_with(b"\x7fELF"));
+        let f = accept(l);
+        let args = helper(&f, "new");
         assert!(args["args"][2].as_str().unwrap().contains("#standalone"));
         assert!(!receive_exec(&f, "", 0).is_empty());
     }
     assert_eq!(spec["interfaces"], 1);
     let enroll = if store.is_some() {
         assert_eq!(call(l, "start", "new", &vm)["exec"], true);
-        json!([INSTALLED, "enroll", "[fd42::1]:9601", "new", "token"])
+        json!([
+            INSTALLED,
+            "enroll",
+            "[fd42::1]:9601",
+            "new",
+            "token",
+            "descriptor"
+        ])
     } else {
         json!([BOOT, "enroll", "[fd42::9]:9601", "new", "token"])
     };

@@ -158,7 +158,7 @@ impl GuestPlatform {
         }
     }
 
-    fn init_hash(&self) -> String {
+    pub(crate) fn init_hash(&self) -> String {
         format!("{:x}", Sha256::digest(self.init))
     }
 }

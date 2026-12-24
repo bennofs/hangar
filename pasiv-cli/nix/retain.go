@@ -68,11 +68,13 @@ func (c Config) privateLower(t Trees) (int, int64) {
 // Private loop metadata lives off-volume, but still counts as busy at boot.
 const imageName = "pn-%d-%d-%d-%d"
 
+var listDMDevices = dmListDeviceNames
+
 func (c Config) activeImages() (busy bool, metadata []Extent) {
 	if c.Role == "builder" {
 		return false, nil
 	}
-	for _, name := range strings.Fields(run(nil, "dmsetup", "info", "-c", "--noheadings", "-o", "name")) {
+	for _, name := range listDMDevices() {
 		if !strings.HasPrefix(name, "pn-") {
 			continue
 		}

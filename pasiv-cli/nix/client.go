@@ -149,10 +149,19 @@ func (c Config) advance() {
 	var online *View
 	var fetcher string
 	if c.VM != "" && !c.mounted().active() {
-		reply := c.rpc(Request{Op: "online", Boot: bootID()}, nil)
-		online = &reply.View
-		if reply.FetcherPath != "" && os.Getenv("PASIV_NIX_FETCHER_CACHE") == "1" {
-			fetcher = reply.FetcherPath
+		var seed onlineSeed
+		if load(c.State+"/online-seed", &seed) && seed.Boot == bootID() {
+			_ = os.Remove(c.State + "/online-seed")
+			online = &seed.View
+			if seed.FetcherPath != "" && os.Getenv("PASIV_NIX_FETCHER_CACHE") == "1" {
+				fetcher = seed.FetcherPath
+			}
+		} else {
+			reply := c.rpc(Request{Op: "online", Boot: bootID()}, nil)
+			online = &reply.View
+			if reply.FetcherPath != "" && os.Getenv("PASIV_NIX_FETCHER_CACHE") == "1" {
+				fetcher = reply.FetcherPath
+			}
 		}
 	}
 	c.replay()

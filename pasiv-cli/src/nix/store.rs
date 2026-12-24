@@ -127,57 +127,11 @@ fn ready(api: &Api, vm: &Value) -> Result<()> {
     bail!("Nix coordinator failed its readiness check")
 }
 
-pub(super) fn client(api: &Api) -> Result<Value> {
-    api.create(&json!({"mode":"linux","init_args":["container"],"uplink":"outbound","interfaces":1,"pmems":1,"volumes":{"root":{}},"disk":{"volume":"root"}}))
-}
-
-fn format_disk(guest: &Builder) -> Result<()> {
-    guest.exec(&["sh", "-ec", FORMAT], guest.platform()?.init)?;
-    Ok(())
-}
-
-pub(super) fn prepare_disk(
-    api: &Api,
-    vm: &mut Value,
-    store: Option<&Value>,
-    o: &StoreOptions,
-    tty: bool,
-) -> Result<()> {
-    let id = vm["vm"].as_str().context("Missing client ID")?;
-    let desc = if let Some(store) = store {
-        let infra = internal(api)?;
-        let bytes = Builder {
-            api: &infra,
-            vm: store,
-        }
-        .exec(
-            &[
-                "/bin/pasiv-nix-coordinator",
-                "preboot",
-                id,
-                vm["incarnation"]
-                    .as_str()
-                    .context("Missing client incarnation")?,
-            ],
-            io::empty(),
-        )?;
-        let mut spec = vm["spec"].clone();
-        spec["tty"] = json!(tty);
-        spec["pmem_links"]["0"] = json!({"vm":store["vm"],"volume":"store"});
-        *vm = api.mutate("update", vm, json!({"spec":spec}))?;
-        Some(String::from_utf8(bytes)?)
-    } else {
-        None
-    };
-    *vm = api.start(vm, true, false)?;
-    let guest = Builder { api, vm };
-    format_disk(&guest)?;
-    if let Some(desc) = desc {
-        guest.exec(&["sh","-ec",r#"
+const SEED_NAME: &str = "nix/seed";
+const SEED_SCRIPT: &str = r#"
 mkdir -p /mnt/bin /mnt/etc /mnt/root /mnt/usr/bin /mnt/nix/store /mnt/nix/var/nix /mnt/sbin /mnt/tmp /mnt/var/lib/pasiv-nix
 chmod 1777 /mnt/tmp
 chmod 700 /mnt/var/lib/pasiv-nix
-printf '%s\n' "$1" > /mnt/var/lib/pasiv-nix/initial
 cp -a /etc/nix /etc/ssl /etc/group /etc/passwd /etc/mke2fs.conf /mnt/etc/
 cp /bin/busybox /mnt/bin/
 ln -s busybox /mnt/bin/sh
@@ -197,11 +151,183 @@ exec /bin/bash -c 'declare -ar pasiv_args=("$@"); source /etc/pasiv-nix-env && e
 ENTRY
 chmod 755 /mnt/bin/pasiv-nix-entry
 echo '{"args":["/bin/bash"],"env":["HOME=/root","USER=root","PATH=/bin:/usr/bin","NIX_REMOTE=daemon"],"dir":"/","entrypoint":["/bin/pasiv-nix-entry"]}' > /mnt/.pasiv.json
+truncate -s 274877906944 /mnt/var/lib/pasiv-nix/store.img
+mkfs.ext4 -q -F -b 4096 -E nodiscard,assume_storage_prezeroed=1,lazy_itable_init=1,lazy_journal_init=1 /mnt/var/lib/pasiv-nix/store.img >&2
 sync
-"#,"sh",desc.trim()],include_bytes!("../../nix/preboot.sh").as_slice())?;
-        *vm = api.mutate("stop", vm, json!({}))?;
-    } else {
-        guest.exec(&["sh","-ec",r#"
+"#;
+
+fn seed_digest(platform: &import::GuestPlatform) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(FORMAT);
+    hash.update(SEED_SCRIPT);
+    hash.update(include_bytes!("../../nix/preboot.sh"));
+    hash.update(platform.init_hash());
+    format!("{:x}", hash.finalize())
+}
+
+fn seed_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn seed_expired(data: &Value) -> bool {
+    seed_now().saturating_sub(data["started"].as_u64().unwrap_or_default()) > 300
+}
+
+fn seed_usable(vm: &Value, data: &Value) -> bool {
+    let Some(arch) = data["init_arch"].as_str() else {
+        return false;
+    };
+    let Ok(platform) = import::GuestPlatform::for_arch(arch) else {
+        return false;
+    };
+    data["state"] == "ready"
+        && data["digest"] == seed_digest(&platform)
+        && vm["spec"]["frozen"] == true
+        && vm["status"]["state"] == "stopped"
+}
+
+fn take_seed(api: &Api, slot: &Value) -> Result<bool> {
+    match api.mutate("delete", slot, json!({})) {
+        Ok(_) => Ok(true),
+        Err(e) if e.to_string().contains("unknown metadata") => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+fn ensure_seed(c: &Catalog, progress: &Progress) -> Result<Value> {
+    let infra = internal(c.api)?;
+    while let Some(slot) = global(&infra, SEED_NAME)? {
+        let data = &slot["spec"]["data"];
+        let current = Catalog::load(c.api)?;
+        let vm = current
+            .lookup(data["vm"].as_str().context("Missing seed VM ID")?)?
+            .filter(|v| v["incarnation"] == data["incarnation"]);
+        if let Some(vm) = vm
+            && seed_usable(vm, data)
+        {
+            return Ok(vm.clone());
+        }
+        if data["state"] == "building" && !seed_expired(data) && vm.is_some() {
+            ensure!(
+                !INTERRUPTED.load(Ordering::Relaxed),
+                "Nix seed setup interrupted"
+            );
+            thread::sleep(Duration::from_millis(250));
+            continue;
+        }
+        if take_seed(&infra, &slot)?
+            && let Some(vm) = vm
+        {
+            import::discard_vm(c.api, vm);
+        }
+    }
+    progress.stage("Preparing the frozen Nix client seed");
+    let mut vm = c.api.create(&json!({
+        "mode":"linux","init_args":["container"],"uplink":"none",
+        "interfaces":1,"pmems":1,"volumes":{"root":{}},"disk":{"volume":"root"}
+    }))?;
+    let slot = match save_global(
+        &infra,
+        SEED_NAME,
+        None,
+        json!({"state":"building","vm":vm["vm"],"incarnation":vm["incarnation"],"started":seed_now()}),
+    ) {
+        Ok(slot) => slot,
+        Err(e) => {
+            import::discard_vm(c.api, &vm);
+            if e.to_string().contains("metadata name already exists") {
+                return ensure_seed(c, progress);
+            }
+            return Err(e);
+        }
+    };
+    let ready = (|| -> Result<(Value, String, String)> {
+        vm = c.api.start(&vm, true, false)?;
+        let guest = Builder {
+            api: c.api,
+            vm: &vm,
+        };
+        let platform = guest.platform()?;
+        guest.exec(&["sh", "-ec", FORMAT], platform.init)?;
+        guest.exec(
+            &["sh", "-ec", SEED_SCRIPT],
+            include_bytes!("../../nix/preboot.sh").as_slice(),
+        )?;
+        vm = c.api.mutate("stop", &vm, json!({}))?;
+        vm = c.freeze_vm(&vm)?;
+        Ok((vm.clone(), platform.oci_arch.to_owned(), seed_digest(&platform)))
+    })()
+    .inspect_err(|_| {
+        let _ = take_seed(&infra, &slot);
+        import::discard_vm(c.api, &vm);
+    })?;
+    save_global(
+        &infra,
+        SEED_NAME,
+        Some(&slot),
+        json!({"state":"ready","vm":ready.0["vm"],"incarnation":ready.0["incarnation"],"init_arch":ready.1,"digest":ready.2}),
+    )?;
+    Ok(ready.0)
+}
+
+pub(super) fn client_from_seed(c: &Catalog, progress: &Progress) -> Result<Value> {
+    let seed = ensure_seed(c, progress)?;
+    c.api.mutate("copy", &seed, json!({}))
+}
+
+pub(super) fn client(api: &Api) -> Result<Value> {
+    api.create(&json!({"mode":"linux","init_args":["container"],"uplink":"outbound","interfaces":1,"pmems":1,"volumes":{"root":{}},"disk":{"volume":"root"}}))
+}
+
+fn format_disk(guest: &Builder) -> Result<()> {
+    guest.exec(&["sh", "-ec", FORMAT], guest.platform()?.init)?;
+    Ok(())
+}
+
+pub(super) fn prepare_disk(
+    api: &Api,
+    vm: &mut Value,
+    store: Option<&Value>,
+    o: &StoreOptions,
+    tty: bool,
+) -> Result<Option<String>> {
+    let id = vm["vm"].as_str().context("Missing client ID")?;
+    if let Some(store) = store {
+        let infra = internal(api)?;
+        let bytes = Builder {
+            api: &infra,
+            vm: store,
+        }
+        .exec(
+            &[
+                "/bin/pasiv-nix-coordinator",
+                "preboot",
+                id,
+                vm["incarnation"]
+                    .as_str()
+                    .context("Missing client incarnation")?,
+            ],
+            io::empty(),
+        )?;
+        let mut spec = vm["spec"].clone();
+        spec["uplink"] = json!("outbound");
+        spec["tty"] = json!(tty);
+        spec["pmem_links"]["0"] = json!({"vm":store["vm"],"volume":"store"});
+        *vm = api.mutate("update", vm, json!({"spec":spec}))?;
+        return Ok(Some(String::from_utf8(bytes)?.trim().to_owned()));
+    }
+    *vm = api.start(vm, true, false)?;
+    let guest = Builder { api, vm };
+    format_disk(&guest)?;
+    guest.exec(
+        &[
+            "sh",
+            "-ec",
+            r#"
 mkdir -p /mnt/bin /mnt/etc /mnt/nix /mnt/tmp
 mount --bind /mnt/nix /nix
 mount --bind /mnt/tmp /tmp
@@ -215,9 +341,11 @@ umount /tmp
 umount /nix
 rm -rf /mnt/nix /mnt/tmp
 touch /mnt/etc/pasiv-nix-template
-"#],source(o)?)?;
-    }
-    Ok(())
+"#,
+        ],
+        source(o)?,
+    )?;
+    Ok(None)
 }
 
 fn validate_guest_url(url: &str) -> Result<()> {

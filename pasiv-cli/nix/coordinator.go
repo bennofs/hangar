@@ -63,6 +63,7 @@ func (c Config) Coordinator(args []string) {
 		s.bindBoot(vm, args[2])
 		grant := s.clientVM("grant", vm)
 		require(grant.State == "active" || grant.State == "stopped", "unknown boot VM")
+		s.markBootGranted(vm, args[2])
 		fmt.Println(s.offerBoot(vm, "", "").descriptor())
 		return
 	}

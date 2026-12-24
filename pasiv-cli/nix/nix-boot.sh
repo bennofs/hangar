@@ -137,7 +137,7 @@ start_client() {
             cat /run/pasiv-nix.log >&2
             fail "daemon did not start"
         fi
-        sleep 0.05
+        sleep 0.01
     done
     if [ -f /etc/pasiv-nix-nixos ]; then
         mount --make-rprivate /nix/store

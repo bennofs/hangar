@@ -1,6 +1,7 @@
 package pasivnix
 
 import (
+	"fmt"
 	"os"
 	"slices"
 	"strings"
@@ -49,26 +50,57 @@ func TestManagedRoute(t *testing.T) {
 }
 
 func TestActiveImages(t *testing.T) {
-	dir := t.TempDir()
-	c := Config{State: dir, Role: "client"}
-	t.Setenv("PATH", dir)
-	devices := func(names string) {
-		check(os.WriteFile(dir+"/dmsetup", []byte("#!/bin/sh\necho worker-pn-builder\n"+names), 0755))
+	c := Config{State: t.TempDir(), Role: "client"}
+	orig := listDMDevices
+	t.Cleanup(func() { listDMDevices = orig })
+	devices := func(names ...string) {
+		listDMDevices = func() []string { return append([]string{"worker-pn-builder"}, names...) }
 	}
-	devices("")
+	devices()
 	if busy, _ := c.activeImages(); busy {
 		t.Fatal("builder counted as managed")
 	}
-	devices("echo pn-42-123-0-0")
+	devices("pn-42-123-0-0")
 	if busy, pins := c.activeImages(); !busy || len(pins) != 0 {
 		t.Fatal("private loop must count as busy with no PMEM metadata")
 	}
-	devices("echo pn-42-124-8192-4096")
+	devices("pn-42-124-8192-4096")
 	if busy, pins := c.activeImages(); !busy || !slices.Equal(pins, []Extent{{8192, 4096}}) {
 		t.Fatal("lost active EROFS metadata")
 	}
-	devices("echo pn-orphan")
+	devices("pn-orphan")
 	rejected(t, func() { c.activeImages() })
+}
+
+func TestDMLinearIoctl(t *testing.T) {
+	if os.Getenv("PN_TEST_DM") != "1" {
+		t.Skip("set PN_TEST_DM=1 as root to test /dev/mapper/control ioctls")
+	}
+	dir := t.TempDir()
+	f := must(os.Create(dir + "/backing"))
+	defer f.Close()
+	check(f.Truncate(64 * 1024))
+	loop := loopDevice(f, os.O_RDONLY, unix.LO_FLAGS_READ_ONLY)
+	defer loop.Close()
+
+	name := fmt.Sprintf("pn-%d-1-8192-4096", os.Getpid())
+	dev := dmCreateLinear(name, loop.Name(), 16, 8, loop.Name(), 8)
+	defer dmRemoveDeferred(name)
+
+	path, cleanup := dmDevicePath(dev)
+	defer cleanup()
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("dmDevicePath %s: %v", path, err)
+	}
+	names := dmListDeviceNames()
+	if !slices.Contains(names, name) {
+		t.Fatalf("dmListDeviceNames missing %s: %v", name, names)
+	}
+	c := Config{State: dir, Role: "client"}
+	busy, pins := c.activeImages()
+	if !busy || !slices.Contains(pins, Extent{8192, 4096}) {
+		t.Fatalf("activeImages = (%v, %v), want busy with {8192 4096}", busy, pins)
+	}
 }
 
 func TestPinSnapshotSkipsInterruptedPrune(t *testing.T) {

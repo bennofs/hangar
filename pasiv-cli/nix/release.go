@@ -104,6 +104,7 @@ func (s *Store) activate(path string) {
 
 type bootLease struct {
 	Incarnation            string
+	Granted                bool
 	Running, Disk, Pending Release
 }
 
@@ -117,6 +118,16 @@ func (s *Store) bindBoot(vm, incarnation string) {
 	b.Incarnation = incarnation
 	save(path, b)
 	require(s.clientRequest("bind", vm, incarnation).State == "bind", "cannot bind client")
+}
+
+func (s *Store) markBootGranted(vm, incarnation string) {
+	defer lock(s.State + "/boots.lock")()
+	path := s.leasePath(vm)
+	var b bootLease
+	load(path, &b)
+	require(b.Incarnation == incarnation, "client incarnation changed")
+	b.Granted = true
+	save(path, b)
 }
 
 func (s *Store) leasePath(vm string) string {
