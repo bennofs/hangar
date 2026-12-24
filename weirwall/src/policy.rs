@@ -138,7 +138,6 @@ pub enum Runtime {
 }
 
 pub struct WasmRuntime {
-    compact: bool,
     scheduler: Scheduler,
     sandbox: Arc<Mutex<Cache>>,
     size: AtomicUsize,
@@ -206,40 +205,56 @@ fn timed<T>(
     })
 }
 
+fn boot_sandbox(module: &Module, size: usize) -> Result<Sandbox> {
+    let (caller, _guard) = oneshot::channel();
+    // Allow a full session plus framed CBOR and transport overhead in either direction.
+    let pages = (MAX_MEMORY + (6 << 20)) / 4096;
+    let mut guest = SandboxBuilder::new()
+        .with_h2g_buffer_size(256 << 10)
+        .with_h2g_queue_size(512)
+        .with_g2h_buffer_size(256 << 10)
+        .with_g2h_queue_size(512)
+        .with_h2g_pool_pages(pages)
+        .with_g2h_pool_pages(pages)
+        .with_guest_scratch_size(384 << 20)
+        .build()?
+        .load_runtime()?
+        .load_module_from_buffer(&module.bytes)?;
+    let ok: i32 = timed(&mut guest, caller, |g| {
+        g.call_guest_function("weirwall_init", (size as u32,))
+    })?;
+    ensure!(ok == 1, "invalid weir configuration");
+    let baseline = guest.snapshot()?;
+    Ok(Sandbox {
+        guest,
+        baseline,
+        _layout: None,
+    })
+}
+
 impl Runtime {
     pub async fn new(module: Module, size: usize) -> Result<Arc<Self>> {
         ensure!(size <= MAX_MEMORY);
-        let (caller, _guard) = oneshot::channel();
         let sandbox = spawn_blocking(move || {
-            // Allow a full session plus framed CBOR and transport overhead in either direction.
-            let pages = (MAX_MEMORY + (6 << 20)) / 4096;
-            let mut guest = SandboxBuilder::new()
-                .with_h2g_buffer_size(256 << 10)
-                .with_h2g_queue_size(512)
-                .with_g2h_buffer_size(256 << 10)
-                .with_g2h_queue_size(512)
-                .with_h2g_pool_pages(pages)
-                .with_g2h_pool_pages(pages)
-                .with_guest_scratch_size(384 << 20)
-                .build()?
-                .load_runtime()?
-                .load_module_from_buffer(&module.bytes)?;
-            let ok: i32 = timed(&mut guest, caller, |g| {
-                g.call_guest_function("weirwall_init", (size as u32,))
-            })?;
-            ensure!(ok == 1, "invalid weir configuration");
-            let baseline = guest.snapshot()?;
-            Cache::new(Sandbox {
-                guest,
-                baseline,
-                _layout: None,
-            })
+            let sandbox = boot_sandbox(&module, size)?;
+            Cache::new(sandbox, module.compact)
         })
         .await??;
         Ok(Arc::new(Self::Wasm(WasmRuntime {
-            compact: module.compact,
             scheduler: Scheduler::default(),
             sandbox: Arc::new(Mutex::new(sandbox)),
+            size: AtomicUsize::new(size),
+        })))
+    }
+
+    pub fn lazy(
+        size: usize,
+        load: impl Fn() -> Result<Vec<u8>> + Send + 'static,
+    ) -> Result<Arc<Self>> {
+        ensure!(size <= MAX_MEMORY);
+        Ok(Arc::new(Self::Wasm(WasmRuntime {
+            scheduler: Scheduler::default(),
+            sandbox: Arc::new(Mutex::new(Cache::lazy(Box::new(load)))),
             size: AtomicUsize::new(size),
         })))
     }
@@ -377,13 +392,12 @@ impl Connection {
         };
         let turn = runtime.scheduler.enter(&self.path).await?;
         let mut sandbox = runtime.sandbox.clone().lock_owned().await;
-        let compact = runtime.compact;
         // Retain the last good compact image through traps and cancellation.
         // Copy potentially large buffers only on the blocking worker.
-        let saved = if compact {
-            self.state.clone()
-        } else {
+        let saved = if sandbox.compact() == Some(false) {
             std::mem::take(&mut self.state)
+        } else {
+            self.state.clone()
         };
         let size = self.runtime.size();
         let snapshot = env.shared.current.read().unwrap().clone();
@@ -392,6 +406,12 @@ impl Connection {
         let (caller, _guard) = oneshot::channel();
         let (state, actions) = spawn_blocking(move || {
             let _turn = turn;
+            let (
+                Sandbox {
+                    guest, baseline, ..
+                },
+                compact,
+            ) = sandbox.get(size)?;
             let mut input = Arc::unwrap_or_clone(saved);
             if !compact {
                 input.resize(size, 0);
@@ -400,9 +420,6 @@ impl Connection {
             }
             let event = serde_cbor::to_vec(&events)?;
             ensure!(event.len() <= MAX_EVENT);
-            let Sandbox {
-                guest, baseline, ..
-            } = sandbox.get()?;
             // Restore even after a trap or cancellation of the previous caller.
             guest.restore(baseline.clone())?;
             let output: Vec<u8> = timed(guest, caller, |g| {

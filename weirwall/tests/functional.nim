@@ -29,7 +29,7 @@ proc tutorial(binary: string) =
   let credential = "static_tutorial"
   var settings = %*{
     "listen":address, "database":root / "grants.sqlite", "key_file":key,
-    "max_instances":4, "access_ttl_seconds":300,
+    "access_ttl_seconds":300,
     "weirs":{"internal":{"wasm":"builtin:unixsocket", "configuration":socket}},
     "static_tokens":{"reader":{
       "token_sha256":"HpZBw2rjfd5SHOfPPSleiwxr/HmNpkoVsyk2T66z8rY=",

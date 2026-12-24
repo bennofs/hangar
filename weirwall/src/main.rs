@@ -91,7 +91,6 @@ struct Config {
     access_ttl_seconds: u32,
     #[serde(default)]
     refresh_ttl_seconds: u32,
-    max_instances: usize,
 }
 
 impl Config {
@@ -259,8 +258,17 @@ async fn load_roots(config: &mut Config, store: &Store) -> Result<BTreeMap<Strin
             std::collections::btree_map::Entry::Occupied(entry) => entry.get().clone(),
             std::collections::btree_map::Entry::Vacant(entry) => {
                 let (path, size) = entry.key();
-                let wasm = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-                let runtime = policy::Runtime::new(policy::compile(&wasm)?, *size).await?;
+                ensure!(
+                    fs::metadata(path)
+                        .with_context(|| format!("reading {}", path.display()))?
+                        .is_file(),
+                    "{} is not a file",
+                    path.display()
+                );
+                let path = path.clone();
+                let runtime = policy::Runtime::lazy(*size, move || {
+                    fs::read(&path).with_context(|| format!("reading {}", path.display()))
+                })?;
                 entry.insert(runtime.clone());
                 runtime
             }
@@ -272,7 +280,6 @@ async fn load_roots(config: &mut Config, store: &Store) -> Result<BTreeMap<Strin
 
 impl Server {
     async fn open(mut config: Config) -> Result<App> {
-        ensure!(config.max_instances > 0);
         let client = client()?;
         ensure!(
             config.access_ttl_seconds > 0,
@@ -543,7 +550,12 @@ async fn delegate(State(app): State<App>, body: Bytes) -> Http<impl IntoResponse
         building.entry(key).or_default().clone()
     };
     let _guard = build.lock_owned().await;
-    let cached = app.store.lock().await.runtime(&registration.spec.wasm);
+    let cached = app
+        .store
+        .lock()
+        .await
+        .runtime(&registration.spec.wasm)
+        .map_err(|_| Status::INTERNAL_SERVER_ERROR)?;
     let (runtime, registration, _permit) = match cached {
         Some(runtime) => (runtime, registration, permit),
         None => {
@@ -567,9 +579,8 @@ async fn delegate(State(app): State<App>, body: Bytes) -> Http<impl IntoResponse
     let hash = digest(&token);
     let log_token = secret("log_");
     let log_hash = digest(&log_token);
-    let limit = app.config.max_instances;
     let status = app
-        .database(move |store| store.insert(hash, log_hash, registration, runtime, parents, limit))
+        .database(move |store| store.insert(hash, log_hash, registration, runtime, parents))
         .await?;
     if status != Status::OK {
         return Err(status);

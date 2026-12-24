@@ -31,7 +31,7 @@ cp tests/pressure/probe.py "$root/"
 cat > "$root/lab.json" <<JSON
 {
   "listen":"127.0.0.1:8080", "database":"/run/lab.sqlite", "key_file":"/lab.key",
-  "max_instances":4, "access_ttl_seconds":240,
+  "access_ttl_seconds":240,
   "weirs":{"backend":{"wasm":"builtin:unixsocket","configuration":"/run/pasiv.sock"}},
   "static_tokens":{"lab":{"token_sha256":"$(printf static_lab | openssl dgst -sha256 -binary | openssl base64 -A)","weirs":["backend"]}}
 }

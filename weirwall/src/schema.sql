@@ -35,6 +35,7 @@ CREATE TABLE IF NOT EXISTS spent (
 );
 CREATE TABLE IF NOT EXISTS modules (
     id INTEGER PRIMARY KEY,
+    sha256 BLOB NOT NULL,
     wasm BLOB NOT NULL,
     memory_size INTEGER NOT NULL
 );

@@ -5,7 +5,8 @@ use crate::policy::{StateSnapshot, WeirState};
 use anyhow::{Context, Result, ensure};
 use base64::Engine;
 use ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashMap},
     fs::{self, File, OpenOptions},
@@ -86,7 +87,7 @@ pub struct Store {
     identity_scope: Option<Hash>,
     active: HashMap<Hash, Entry>,
     next_expiry: watch::Sender<Option<u64>>,
-    modules: HashMap<Vec<u8>, (i64, Arc<policy::Runtime>)>,
+    modules: HashMap<i64, Arc<policy::Runtime>>,
     sessions: HashMap<i64, watch::Sender<()>>,
     scope_deadlines: HashMap<Hash, watch::Sender<u64>>,
     scope_requests: u8,
@@ -213,6 +214,18 @@ impl Store {
         if tx.column_exists(None, "modules", "session_size")? {
             tx.execute_batch("ALTER TABLE modules RENAME COLUMN session_size TO memory_size")?;
         }
+        if !tx.column_exists(None, "modules", "sha256")? {
+            tx.execute_batch("ALTER TABLE modules ADD COLUMN sha256 BLOB")?;
+            let rows = tx
+                .prepare("SELECT id,wasm FROM modules")?
+                .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for (id, wasm) in rows {
+                let hash: Hash = Sha256::digest(&wasm).into();
+                tx.execute("UPDATE modules SET sha256=? WHERE id=?", params![hash, id])?;
+            }
+        }
+        tx.execute_batch("CREATE INDEX IF NOT EXISTS modules_sha256 ON modules(sha256)")?;
         if index_logs {
             // Old batches also contain a single host-authenticated subject.
             // Read only the envelope, never a guest field inside record.
@@ -865,10 +878,6 @@ impl Store {
         }
         let pruned = Self::prune(tx, None, None)?;
         self.apply(pruned);
-        ensure!(
-            self.count()? <= config.max_instances,
-            "stored weirs exceed max_instances"
-        );
         let scopes = self
             .db
             .prepare("SELECT DISTINCT scope FROM forks WHERE scope IS NOT NULL")?
@@ -880,17 +889,18 @@ impl Store {
                 callers.insert(hash, access.instance);
             }
         }
-        let mut modules = HashMap::new();
-        let mut query = self.db.prepare("SELECT id,wasm,memory_size FROM modules")?;
+        let mut query = self.db.prepare("SELECT id,memory_size FROM modules")?;
         let mut rows = query.query([])?;
         while let Some(row) = rows.next()? {
             let id: i64 = row.get(0)?;
-            let wasm: Vec<u8> = row.get(1)?;
-            let runtime =
-                policy::Runtime::new(policy::compile(&wasm)?, row.get::<_, u32>(2)? as usize)
-                    .await?;
-            modules.insert(id, runtime.clone());
-            self.modules.insert(wasm, (id, runtime));
+            let size = row.get::<_, u32>(1)? as usize;
+            let db_path = config.database.clone();
+            let runtime = policy::Runtime::lazy(size, move || {
+                let db = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+                db.busy_timeout(Duration::from_secs(5))?;
+                Ok(db.query_row("SELECT wasm FROM modules WHERE id=?", [id], |r| r.get(0))?)
+            })?;
+            self.modules.insert(id, runtime);
         }
         let mut instances = HashMap::<i64, Option<Arc<Instance>>>::new();
         // IDs are topological: a grant can reference only earlier grants.
@@ -967,7 +977,8 @@ impl Store {
                 if let Some(blob) = row.get(4)? {
                     env.secrets = Some(self.unseal(&weir_aad(id), blob)?);
                 }
-                let runtime = modules
+                let runtime = self
+                    .modules
                     .get(&row.get::<_, i64>(2)?)
                     .context("missing module")?;
                 Instance::bind(runtime.clone(), parents, env)
@@ -1017,9 +1028,6 @@ impl Store {
                 .is_none_or(|node| node.env.shared.id != source.env.shared.id)
         {
             return Ok(Err(Denial::new(401, "caller expired")));
-        }
-        if self.count()? >= config.max_instances {
-            return Ok(Err(Denial::new(503, "weir limit reached")));
         }
         let snapshot = StateSnapshot { revision: 0, value };
         if source.env.encode(&snapshot).is_err() {
@@ -1074,11 +1082,14 @@ impl Store {
         Ok(Ok(token))
     }
 
-    fn count(&self) -> Result<usize> {
-        Ok(self
-            .db
-            .query_row("SELECT count(*) FROM weirs", [], |row| row.get::<_, u32>(0))?
-            as usize)
+    fn find_module(db: &Connection, sha256: &Hash, wasm: &[u8]) -> Result<Option<i64>> {
+        Ok(db
+            .query_row(
+                "SELECT id FROM modules WHERE sha256=? AND wasm=?",
+                params![sha256, wasm],
+                |row| row.get(0),
+            )
+            .optional()?)
     }
 
     pub fn lookup(&self, hash: Hash) -> Http<Access> {
@@ -1098,12 +1109,14 @@ impl Store {
         self.roots
             .values()
             .map(|node| node.runtime.clone())
-            .chain(self.modules.values().map(|(_, runtime)| runtime.clone()))
+            .chain(self.modules.values().cloned())
             .collect()
     }
 
-    pub fn runtime(&self, wasm: &[u8]) -> Option<Arc<policy::Runtime>> {
-        self.modules.get(wasm).map(|(_, runtime)| runtime.clone())
+    pub fn runtime(&self, wasm: &[u8]) -> Result<Option<Arc<policy::Runtime>>> {
+        let sha256: Hash = Sha256::digest(wasm).into();
+        Ok(Self::find_module(&self.db, &sha256, wasm)?
+            .and_then(|id| self.modules.get(&id).cloned()))
     }
 
     pub fn insert(
@@ -1113,7 +1126,6 @@ impl Store {
         registration: weirwall_weir::RegisterWeir,
         runtime: Arc<policy::Runtime>,
         parents: BTreeMap<String, Access>,
-        limit: usize,
     ) -> Result<Status> {
         if self.expiry_due() {
             self.expire()?;
@@ -1121,9 +1133,6 @@ impl Store {
         // Recheck inside the same critical section as revocation, after compilation.
         if !parents.values().all(|p| p.lifetime.valid()) {
             return Ok(Status::UNAUTHORIZED);
-        }
-        if self.count()? >= limit {
-            return Ok(Status::SERVICE_UNAVAILABLE);
         }
         // Scoped login tokens authorize issuance only. Delegated parents bound
         // the grant's lifetime even when it has no explicit TTL.
@@ -1150,17 +1159,18 @@ impl Store {
             ..
         } = registration.spec;
         let wasm = wasm.into_vec();
+        let sha256: Hash = Sha256::digest(&wasm).into();
         let size = memory_size.max(runtime.size() as u32);
-        let module = if let Some((id, _)) = self.modules.get(&wasm) {
+        let module = if let Some(id) = Self::find_module(&tx, &sha256, &wasm)? {
             tx.execute(
                 "UPDATE modules SET memory_size=max(memory_size,?) WHERE id=?",
                 params![size, id],
             )?;
-            *id
+            id
         } else {
             tx.execute(
-                "INSERT INTO modules(wasm,memory_size) VALUES (?,?)",
-                params![wasm, size],
+                "INSERT INTO modules(sha256,wasm,memory_size) VALUES (?,?,?)",
+                params![sha256, wasm, size],
             )?;
             tx.last_insert_rowid()
         };
@@ -1206,7 +1216,7 @@ impl Store {
         tx.commit()?;
         self.schedule(next);
         let state = self.load_state(state_id, None)?;
-        let (_, shared) = self.modules.entry(wasm).or_insert((module, runtime));
+        let shared = self.modules.entry(module).or_insert(runtime);
         shared.grow(size as usize);
         let mut env = Env::delegated(parents.values().map(|p| &p.instance.env));
         env.shared = state;
@@ -1416,8 +1426,8 @@ impl Store {
         }: Pruned,
     ) {
         self.schedule(next);
-        if !removed.is_empty() {
-            self.modules.retain(|_, (id, _)| !removed.contains(id));
+        for id in removed {
+            self.modules.remove(&id);
         }
         for hash in revoked {
             self.active.remove(&hash);

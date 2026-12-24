@@ -18,7 +18,7 @@ async fn start(listener: TcpListener, routes: Router) -> String {
 
 #[test]
 fn listen_config() -> Result<()> {
-    let mut config = json!({"database": "db", "key_file": "key", "max_instances": 1});
+    let mut config = json!({"database": "db", "key_file": "key"});
     assert_eq!(
         serde_json::from_value::<Config>(config.clone())?.listen,
         None
@@ -257,7 +257,7 @@ async fn fixture() -> Result<(Config, Arc<Provider>, tempfile::TempDir)> {
         "weirs":{
             "socket":{"wasm":"builtin:unixsocket","configuration":dir.path().join("pasiv.sock")},
             "pasiv":{"wasm":dir.path().join("namespace.wasm"),"memory_size":65536,"upstreams":{"pasiv":"socket"}}
-        },"max_instances":8,
+        },
         "oidc":{"issuer":url,"weirs":["pasiv"],"client_id":"test","client_secret":"secret","scopes":["openid","offline_access"]}
     }))?;
     Ok((config, provider, dir))
@@ -1349,7 +1349,7 @@ async fn persisted_delegation() -> Result<()> {
     .await?;
     let first = app.authenticate(&count).await.unwrap().instance;
     assert_eq!(first.env.secrets, Some(Text("first-secret".into())));
-    let original = app.store.lock().await.runtime(&example("count")?).unwrap();
+    let original = app.store.lock().await.runtime(&example("count")?)?.unwrap();
     let mut pending = first.connect();
     let actions = pending
         .invoke(&first.env, vec![Event::Request(vec![0xf6])])
@@ -1366,13 +1366,13 @@ async fn persisted_delegation() -> Result<()> {
         262144,
     )
     .await?;
-    let larger = app.store.lock().await.runtime(&example("count")?).unwrap();
+    let larger = app.store.lock().await.runtime(&example("count")?)?.unwrap();
     assert_eq!(larger.size(), 262144);
     assert!(Arc::ptr_eq(&original, &larger));
     let smaller = issue(&app, "count", pasiv_upstream(&root), Null, Null, 1).await?;
     assert!(Arc::ptr_eq(
         &larger,
-        &app.store.lock().await.runtime(&example("count")?).unwrap()
+        &app.store.lock().await.runtime(&example("count")?)?.unwrap()
     ));
     assert_eq!(
         pending
@@ -1404,11 +1404,14 @@ async fn persisted_delegation() -> Result<()> {
     )
     .await?;
     drop(app);
-    // Simulate an upgrade from the subject/grant-only upstream schema.
+    // Simulate an upgrade from the subject/grant-only upstream schema and
+    // pre-sha256 modules table.
     rusqlite::Connection::open(&config.database)?.execute_batch(
         "CREATE TABLE previous AS SELECT child,name,parent,subject FROM upstreams;
          DROP TABLE upstreams;
          ALTER TABLE previous RENAME TO upstreams;
+         DROP INDEX modules_sha256;
+         ALTER TABLE modules DROP COLUMN sha256;
          DROP VIEW session_access;
          DROP TABLE scoped_tokens;
          UPDATE sessions SET access_exp=0;",
@@ -1435,10 +1438,12 @@ async fn persisted_delegation() -> Result<()> {
     drop(db);
     let other = app.authenticate(&second).await.unwrap().instance;
     assert_eq!(other.env.secrets, Some(Text("second-secret".into())));
+    assert!(other.runtime.idle_since().is_none());
     let actions = other
         .connect()
         .invoke(&other.env, vec![Event::Request(vec![0xf6])])
         .await?;
+    assert!(other.runtime.idle_since().is_some());
     assert!(
         matches!(&actions[..], [Action::Request {data,..}] if data == &request("second","metrics"))
     );
@@ -1769,7 +1774,7 @@ async fn static_tokens() -> Result<()> {
     fs::set_permissions(&key, fs::Permissions::from_mode(0o600))?;
     let mut config: Config = serde_json::from_value(json!({
         "listen":"127.0.0.1:0","key_file":key,
-        "database":dir.path().join("grants.sqlite"),"max_instances":8,
+        "database":dir.path().join("grants.sqlite"),
         "access_ttl_seconds":300,
         "weirs":{"crimson":entry("red"),"blue":entry("blue"),"socket":{"wasm":"builtin:unixsocket","configuration":pasiv}},
         "static_tokens":{
@@ -2657,7 +2662,6 @@ async fn fork_registrations() -> Result<()> {
 async fn fork_scope_expiry_and_limits() -> Result<()> {
     use weirwall_weir::Value::{Bytes, Null};
     let (mut config, _dir) = expiry_fixture().await?;
-    config.max_instances = 1;
     // Reopen a database with the pre-fork module constraint.
     drop(Store::open(&config)?);
     let db = rusqlite::Connection::open(&config.database)?;
@@ -2675,7 +2679,8 @@ async fn fork_scope_expiry_and_limits() -> Result<()> {
     );
     let token = fork(&mut store, Null)?.unwrap();
     let access = store.lookup(digest(&token)).unwrap();
-    assert_eq!(fork(&mut store, Null)?.unwrap_err().code, 503);
+    let second = fork(&mut store, Null)?.unwrap();
+    assert!(store.lookup(digest(&second)).is_ok());
     assert!(db.query_row(
         "SELECT expires_ms = expires * 1000 FROM weirs JOIN static_scopes
         WHERE token_hash=? AND hash=?",

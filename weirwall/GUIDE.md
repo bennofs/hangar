@@ -64,7 +64,6 @@ Weirwall authenticates with HTTP Basic at the token endpoint.
   "claims_ttl_seconds": 60,
   "access_ttl_seconds": 300,
   "refresh_ttl_seconds": 2592000,
-  "max_instances": 16,
   "oidc": {
     "weirs": ["pasiv"],
     "issuer": "https://id.example",
@@ -338,7 +337,6 @@ printf '%s' "$LOGIN_ACCESS" | openssl dgst -sha256 -binary | openssl base64 -A
   "listen": "127.0.0.1:8080",
   "database": "/var/lib/weirwall/grants.sqlite",
   "key_file": "/etc/weirwall/identity.key",
-  "max_instances": 16,
   "access_ttl_seconds": 300,
   "weirs": {
     "backend": {"wasm": "builtin:unixsocket", "configuration": "/run/pasiv.sock"},
@@ -367,8 +365,8 @@ the commands below. Request a new token
 after `access_ttl_seconds`. Removing the credential or changing its digest
 invalidates its scoped weir tokens and disables dependent grants on restart.
 Restoring the same digest and assignment reconnects unrevoked grants.
-Disabled grants count toward `max_instances` and can still be revoked
-with `DELETE /weir`. Old static grants without a weir name must be reissued.
+Disabled grants can still be revoked with `DELETE /weir`. Old static grants
+without a weir name must be reissued.
 
 ## Authenticate and renew
 
@@ -488,8 +486,8 @@ Two optional fields control expiry. Each accepts a positive integer in seconds
   a fresh interval for that grant alone. Calls, streams and keepalives for
   descendants do not reset it.
 
-The first deadline reached deletes the grant and all descendants, closes
-their active operations and frees their slots under `max_instances`.
+The first deadline reached deletes the grant and all descendants and closes
+their active operations.
 Deadlines persist across restarts. Weirwall removes grants that expired
 while it was offline at startup. A late keepalive returns 401 and cannot
 restore the grant. A live grant without `keepalive_seconds` returns 400.
@@ -528,15 +526,13 @@ all revoked tokens and reclaims their policies. If a grant has multiple
 upstreams, revoking any one of them revokes the entire grant. Unrelated
 grants remain valid.
 
-At `max_instances` stored policies, issuance returns 503.
 Registrations with byte-for-byte identical Wasm share one stored assembly
-and runtime. Each registration still counts toward `max_instances` and
-keeps its own configuration and upstreams. All connections use the largest
-memory size requested for that assembly until its last grant is reclaimed.
-Open connections grow on their next invocation. Synchronous handlers get
-zero-filled extra bytes. The SDK extends the async heap in place.
-Weirwall recompiles each assembly once on startup. Connections and their
-memory are transient.
+and runtime while keeping their own configuration and upstreams. All
+connections use the largest memory size requested for that assembly until
+its last grant is reclaimed. Open connections grow on their next invocation.
+Synchronous handlers get zero-filled extra bytes. The SDK extends the async
+heap in place. Weirwall compiles and boots each stored assembly lazily on
+first use. Connections and their memory are transient.
 
 ## Write a policy
 
@@ -723,7 +719,7 @@ an upstream performs the fork. A scoped token's expiry, logout or rotation
 invalidates its forks. A delegated token's deadlines, keepalive and
 revocation govern its forks. A fork has no independent keepalive.
 Use `DELETE /weir` with the fork token to revoke just that branch.
-Forks persist across restarts and count toward `max_instances`.
+Forks persist across restarts.
 
 Synchronous handlers emit `Action::Fork { state }` and receive
 `Event::Forked(result)`. Only one fork may be outstanding per connection.
