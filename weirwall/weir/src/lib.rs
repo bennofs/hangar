@@ -271,23 +271,26 @@ impl Context {
     }
 
     #[cfg(any(target_arch = "wasm32", test))]
-    fn dispatch(&self, event: Event) {
-        match event {
-            Event::Forked(result) => {
-                if let Some(reply) = self.fork_reply.take().and_then(|w| w.upgrade()) {
-                    reply.push(result);
+    fn dispatch(&self, events: impl IntoIterator<Item = Event>) {
+        for event in events {
+            match event {
+                Event::Forked(result) => {
+                    if let Some(reply) = self.fork_reply.take().and_then(|w| w.upgrade()) {
+                        reply.push(result);
+                    }
                 }
-            }
-            Event::Updated(result) => {
-                if let Some(reply) = self.update_reply.take().and_then(|w| w.upgrade()) {
-                    reply.push(result);
+                Event::Updated(result) => {
+                    if let Some(reply) = self.update_reply.take().and_then(|w| w.upgrade()) {
+                        reply.push(result);
+                    }
                 }
-            }
-            Event::Request(bytes) => self.requests.push(bytes),
-            Event::Response { id, result } => {
-                // A reply may still be in flight after its connection is dropped.
-                if let Some(inbox) = self.connections.borrow().get(&id).and_then(Weak::upgrade) {
-                    inbox.push(result);
+                Event::Request(bytes) => self.requests.push(bytes),
+                Event::Response { id, result } => {
+                    // A reply may still be in flight after its connection is dropped.
+                    if let Some(inbox) = self.connections.borrow().get(&id).and_then(Weak::upgrade)
+                    {
+                        inbox.push(result);
+                    }
                 }
             }
         }
@@ -428,22 +431,24 @@ mod tests {
             );
         }
 
-        ctx.dispatch(Event::Response {
-            id: b.id,
-            result: UpstreamResponse::Data(vec![4]),
-        });
-        ctx.dispatch(Event::Request(vec![5]));
-        ctx.dispatch(Event::Response {
-            id: b.id,
-            result: UpstreamResponse::End,
-        });
+        ctx.dispatch([
+            Event::Response {
+                id: b.id,
+                result: UpstreamResponse::Data(vec![4]),
+            },
+            Event::Request(vec![5]),
+            Event::Response {
+                id: b.id,
+                result: UpstreamResponse::End,
+            },
+        ]);
         let mut cx = std::task::Context::from_waker(Waker::noop());
         let mut reply = std::pin::pin!(a.recv());
         assert!(reply.as_mut().poll(&mut cx).is_pending());
-        ctx.dispatch(Event::Response {
+        ctx.dispatch([Event::Response {
             id: a.id,
             result: UpstreamResponse::End,
-        });
+        }]);
         assert_eq!(reply.as_mut().poll(&mut cx), Poll::Ready(Ok(None)));
         assert_eq!(
             std::pin::pin!(b.recv()).poll(&mut cx),
@@ -473,10 +478,10 @@ mod tests {
             (UpstreamResponse::Error, Denial::new(502, "upstream error")),
         ] {
             let stream = ctx.open("service");
-            ctx.dispatch(Event::Response {
+            ctx.dispatch([Event::Response {
                 id: stream.id,
                 result,
-            });
+            }]);
             let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
             let Poll::Ready(Err(error)) = std::pin::pin!(stream.recv()).poll(&mut cx) else {
                 panic!("expected terminal error")
@@ -499,7 +504,7 @@ mod tests {
                 value: Value::Null
             }]
         );
-        ctx.dispatch(Event::Updated(UpdateResult::Conflict));
+        ctx.dispatch([Event::Updated(UpdateResult::Conflict)]);
         assert_eq!(update.poll(&mut cx), Poll::Ready(UpdateResult::Conflict));
     }
 
@@ -509,16 +514,16 @@ mod tests {
         let connection = ctx.open("service");
         let id = connection.id;
         let inbox = Rc::downgrade(&connection.responses);
-        ctx.dispatch(Event::Response {
+        ctx.dispatch([Event::Response {
             id,
             result: UpstreamResponse::Data(vec![1]),
-        });
+        }]);
         drop(connection);
         assert!(inbox.upgrade().is_none());
-        ctx.dispatch(Event::Response {
+        ctx.dispatch([Event::Response {
             id,
             result: UpstreamResponse::End,
-        });
+        }]);
         assert!(ctx.connections.borrow().is_empty());
     }
 
@@ -542,18 +547,18 @@ mod tests {
 
     #[test]
     fn events_borrow_payloads_from_one_invocation() {
-        let wire = to_vec(&Event::Response {
+        let wire = to_vec(&vec![Event::Response {
             id: 17,
             result: UpstreamResponse::Data(vec![1u8, 2]),
-        })
+        }])
         .unwrap();
-        let event: Event<&[u8]> = from_slice(&wire).unwrap();
+        let event: Vec<Event<&[u8]>> = from_slice(&wire).unwrap();
         assert_eq!(
             event,
-            Event::Response {
+            [Event::Response {
                 id: 17,
                 result: UpstreamResponse::Data(&[1, 2][..]),
-            }
+            }]
         );
     }
 }

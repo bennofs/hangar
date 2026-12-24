@@ -371,7 +371,7 @@ impl Connection {
         self.state.len()
     }
 
-    pub async fn invoke(&mut self, env: &Env, event: Event) -> Result<Vec<Action>> {
+    pub async fn invoke(&mut self, env: &Env, events: Vec<Event>) -> Result<Vec<Action>> {
         let Runtime::Wasm(runtime) = &*self.runtime else {
             anyhow::bail!("builtin has no sandbox")
         };
@@ -398,7 +398,7 @@ impl Connection {
             } else if input.is_empty() {
                 input.extend(INITIAL_IMAGE);
             }
-            let event = serde_cbor::to_vec(&event)?;
+            let event = serde_cbor::to_vec(&events)?;
             ensure!(event.len() <= MAX_EVENT);
             let Sandbox {
                 guest, baseline, ..

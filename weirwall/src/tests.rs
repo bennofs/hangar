@@ -939,7 +939,7 @@ async fn delegation() -> Result<()> {
     assert_eq!(claims(&proxy.env)?, profile());
     let actions = proxy
         .connect()
-        .invoke(&proxy.env, Event::Request(large.clone()))
+        .invoke(&proxy.env, vec![Event::Request(large.clone())])
         .await?;
     ensure!(
         matches!(&actions[..], [Action::Request { upstream, id: 0, data }] if upstream == "pasiv" && *data == large)
@@ -957,7 +957,7 @@ async fn delegation() -> Result<()> {
     let policy = app.authenticate(&root).await.unwrap().instance;
     let actions = policy
         .connect()
-        .invoke(&Env::default(), Event::Request(vec![1]))
+        .invoke(&Env::default(), vec![Event::Request(vec![1])])
         .await?;
     assert_eq!(
         actions.first(),
@@ -1166,7 +1166,7 @@ async fn interleaved_futures() -> Result<()> {
     for (session, n) in [(&mut a, 1), (&mut b, 2)] {
         assert_eq!(
             session
-                .invoke(&instance.env, Event::Request(vec![n]))
+                .invoke(&instance.env, vec![Event::Request(vec![n])])
                 .await?,
             [
                 Action::Request {
@@ -1183,7 +1183,7 @@ async fn interleaved_futures() -> Result<()> {
         );
         assert!(
             session
-                .invoke(&instance.env, reply(1, n + 2))
+                .invoke(&instance.env, vec![reply(1, n + 2)])
                 .await?
                 .is_empty()
         );
@@ -1194,7 +1194,7 @@ async fn interleaved_futures() -> Result<()> {
     assert!(
         instance
             .connect()
-            .invoke(&instance.env, Event::Request(vec![0; 100000]))
+            .invoke(&instance.env, vec![Event::Request(vec![0; 100000])])
             .await
             .is_err()
     );
@@ -1203,10 +1203,10 @@ async fn interleaved_futures() -> Result<()> {
     assert!(
         a.invoke(
             &instance.env,
-            Event::Response {
+            vec![Event::Response {
                 id: 0,
                 result: UpstreamResponse::Data(vec![0; 100000]),
-            }
+            }]
         )
         .await
         .is_err()
@@ -1221,7 +1221,7 @@ async fn interleaved_futures() -> Result<()> {
         (&mut a, 1, &instance.env, Some("alice")),
     ] {
         assert_eq!(
-            session.invoke(env, reply(0, n + 4)).await?,
+            session.invoke(env, vec![reply(0, n + 4)]).await?,
             [
                 Action::Respond(serde_cbor::to_vec(&(
                     subject,
@@ -1251,18 +1251,19 @@ async fn grow_one_byte_session_to_maximum() -> Result<()> {
     for (session, n) in [(&mut a, 1), (&mut b, 1)] {
         assert_eq!(
             session
-                .invoke(&instance.env, Event::Request(vec![42]))
+                .invoke(&instance.env, vec![Event::Request(vec![42])])
                 .await?,
             [Action::Respond(vec![0x82, n, 0x41, 42])]
         );
     }
     assert_eq!(
-        a.invoke(&instance.env, Event::Request(vec![43])).await?,
+        a.invoke(&instance.env, vec![Event::Request(vec![43])])
+            .await?,
         [Action::Respond(vec![0x82, 2, 0x41, 43])]
     );
     instance.runtime.grow(64 << 20);
     let actions = a
-        .invoke(&instance.env, Event::Request(vec![44; LIMIT]))
+        .invoke(&instance.env, vec![Event::Request(vec![44; LIMIT])])
         .await?;
     let [Action::Respond(data)] = &actions[..] else {
         panic!("missing response")
@@ -1288,7 +1289,7 @@ async fn restore_idle_sandbox() -> Result<()> {
     for n in 1..=3 {
         assert_eq!(
             session
-                .invoke(&instance.env, Event::Request(vec![42]))
+                .invoke(&instance.env, vec![Event::Request(vec![42])])
                 .await?,
             [Action::Respond(vec![0x82, n, 0x41, 42])]
         );
@@ -1312,7 +1313,7 @@ async fn persisted_delegation() -> Result<()> {
         let cpu = serde_cbor::to_vec(&json!({"op":"cpu","vm":"dev","weight":250}))?;
         let actions = policy
             .connect()
-            .invoke(&policy.env, Event::Request(cpu))
+            .invoke(&policy.env, vec![Event::Request(cpu)])
             .await?;
         let [Action::Request { data, .. }] = &actions[..] else {
             anyhow::bail!("expected an upstream CPU request");
@@ -1326,7 +1327,7 @@ async fn persisted_delegation() -> Result<()> {
         }))?;
         let actions = policy
             .connect()
-            .invoke(&policy.env, Event::Request(copy))
+            .invoke(&policy.env, vec![Event::Request(copy)])
             .await?;
         let [Action::Request { data, .. }] = &actions[..] else {
             anyhow::bail!("expected a single upstream copy request");
@@ -1351,7 +1352,7 @@ async fn persisted_delegation() -> Result<()> {
     let original = app.store.lock().await.runtime(&example("count")?).unwrap();
     let mut pending = first.connect();
     let actions = pending
-        .invoke(&first.env, Event::Request(vec![0xf6]))
+        .invoke(&first.env, vec![Event::Request(vec![0xf6])])
         .await?;
     assert!(
         matches!(&actions[..], [Action::Request {data,..}] if data == &request("first","metrics"))
@@ -1377,12 +1378,12 @@ async fn persisted_delegation() -> Result<()> {
         pending
             .invoke(
                 &first.env,
-                Event::Response {
+                vec![Event::Response {
                     id: 0,
                     result: UpstreamResponse::Data(serde_cbor::to_vec(
                         &json!({"vms": 3, "padding": "x".repeat(80000)})
                     )?)
-                }
+                }]
             )
             .await?,
         [Action::Respond(vec![3]), Action::End]
@@ -1436,7 +1437,7 @@ async fn persisted_delegation() -> Result<()> {
     assert_eq!(other.env.secrets, Some(Text("second-secret".into())));
     let actions = other
         .connect()
-        .invoke(&other.env, Event::Request(vec![0xf6]))
+        .invoke(&other.env, vec![Event::Request(vec![0xf6])])
         .await?;
     assert!(
         matches!(&actions[..], [Action::Request {data,..}] if data == &request("second","metrics"))
@@ -1469,7 +1470,7 @@ async fn persisted_delegation() -> Result<()> {
     assert_eq!(parent.env.secrets, Some(Text("first-secret".into())));
     let actions = parent
         .connect()
-        .invoke(&parent.env, Event::Request(vec![0xf6]))
+        .invoke(&parent.env, vec![Event::Request(vec![0xf6])])
         .await?;
     assert!(
         matches!(&actions[..], [Action::Request { data, .. }] if data == &request("first", "metrics"))

@@ -19,7 +19,23 @@ use tokio::{
     task::JoinSet,
     time::timeout,
 };
-use weirwall_weir::{Action, Event, RequestId, UpstreamResponse as Response};
+use weirwall_weir::{Action, Event, MAX_EVENT, RequestId, UpstreamResponse as Response};
+
+fn event_array_header(len: usize) -> usize {
+    match len {
+        0..=23 => 1,
+        24..=0xff => 2,
+        0x100..=0xffff => 3,
+        0x1_0000..=0xffff_ffff => 5,
+        _ => 9,
+    }
+}
+
+fn event_fits(events: &[Event], bytes: usize, event: &Event) -> Result<Option<usize>> {
+    let event_bytes = serde_cbor::to_vec(event)?.len();
+    let total = bytes + event_bytes + event_array_header(events.len() + 1);
+    Ok((total <= MAX_EVENT).then_some(bytes + event_bytes))
+}
 
 pub(crate) const IDLE: Duration = Duration::from_secs(30);
 
@@ -309,11 +325,39 @@ impl Operation {
                         else => return Ok(Response::End),
                     }
                 };
+                let mut events = vec![event];
+                let mut event_bytes = serde_cbor::to_vec(&events[0])?.len();
+                ensure!(event_bytes + event_array_header(1) <= MAX_EVENT);
+                loop {
+                    let next = if let Some((id, result)) = pending.pop_front() {
+                        Some(Event::Response { id, result })
+                    } else {
+                        match rx.try_recv() {
+                            Ok((id, result)) => Some(Event::Response { id, result }),
+                            Err(_) => None,
+                        }
+                    };
+                    let Some(next) = next else { break };
+                    if let Some(bytes) = event_fits(&events, event_bytes, &next)? {
+                        event_bytes = bytes;
+                        if let Event::Response { id, result } = &next
+                            && !matches!(result, Response::Data(_))
+                        {
+                            streams.remove(id);
+                        }
+                        events.push(next);
+                    } else {
+                        if let Event::Response { id, result } = next {
+                            pending.push_front((id, result));
+                        }
+                        break;
+                    }
+                }
                 self.app
                     .ensure_current(&node)
                     .await
                     .map_err(|_| anyhow::anyhow!("identity unavailable"))?;
-                let mut actions = connection.invoke(&node.env, event).await?;
+                let mut actions = connection.invoke(&node.env, events).await?;
                 if actions
                     .iter()
                     .take_while(|a| !matches!(a, Action::End | Action::Deny { .. }))
@@ -543,5 +587,26 @@ mod tests {
         assert_eq!(items.next(&mut reader).await.unwrap().unwrap(), &data[3..]);
         assert!(items.next(&mut reader).await.unwrap().is_none());
         assert!(items.next(&mut &data[..2]).await.is_err());
+    }
+
+    #[test]
+    fn event_batches_respect_the_serialized_limit() {
+        let first = Event::Request(vec![1]);
+        let mut events = vec![first];
+        let first_bytes = serde_cbor::to_vec(&events[0]).unwrap().len();
+        let second = Event::Response {
+            id: 1,
+            result: Response::Data(vec![2]),
+        };
+        let bytes = event_fits(&events, first_bytes, &second).unwrap().unwrap();
+        events.push(second);
+        assert!(bytes + event_array_header(events.len()) <= MAX_EVENT);
+        assert_eq!(
+            serde_cbor::to_vec(&events).unwrap().len(),
+            bytes + event_array_header(2)
+        );
+
+        let oversized = Event::Request(vec![0; MAX_EVENT]);
+        assert!(event_fits(&events, bytes, &oversized).unwrap().is_none());
     }
 }

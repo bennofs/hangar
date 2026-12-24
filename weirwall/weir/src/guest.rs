@@ -158,17 +158,19 @@ pub unsafe fn run<F: Future<Output = Result<(), Denial>> + 'static>(
         ACTIVE = &raw const (*state).heap;
         // Decode into owned connection allocations. No borrow of the transient
         // event buffer can reach the suspended future.
-        let event = from_slice(slice::from_raw_parts(event, EVENT_LEN)).unwrap();
+        let mut events: Vec<Event> = from_slice(slice::from_raw_parts(event, EVENT_LEN)).unwrap();
         let task = match &mut (*state).task {
             Some(task) => {
-                ctx.dispatch(event);
+                ctx.dispatch(events.drain(..));
                 task
             }
             slot @ None => {
-                let Event::Request(first) = event else {
+                let Some(Event::Request(first)) = events.first() else {
                     unreachable!("a connection starts with a client request")
                 };
-                slot.insert(Box::pin(handle(ctx, first)))
+                let task = slot.insert(Box::pin(handle(ctx, first.clone())));
+                ctx.dispatch(events.drain(1..));
+                task
             }
         };
         let signal = (*state)
@@ -213,14 +215,14 @@ pub unsafe fn run_sync(
     input: *mut u8,
     env: *const u8,
     event: *const u8,
-    call: fn(Env, &mut [u8], Event<&[u8]>) -> Vec<Action>,
+    call: fn(Env, &mut [u8], Vec<Event<&[u8]>>) -> Vec<Action>,
 ) -> *const u8 {
     unsafe {
         assert!(input == BASE);
         let state = slice::from_raw_parts_mut(input, SIZE);
         let env = from_slice(slice::from_raw_parts(env, ENV_LEN)).unwrap();
-        let event = from_slice(slice::from_raw_parts(event, EVENT_LEN)).unwrap();
-        let actions = call(env, state, event);
+        let events = from_slice(slice::from_raw_parts(event, EVENT_LEN)).unwrap();
+        let actions = call(env, state, events);
         finish(input, &to_vec(&actions).unwrap(), false)
     }
 }
