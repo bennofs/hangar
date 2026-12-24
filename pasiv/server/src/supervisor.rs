@@ -1131,7 +1131,13 @@ fn guest_link(v: &Vm, links: &BTreeMap<String, Link>) -> Result<()> {
         return Ok(());
     }
     let link = if v.machine.targets.uplink != Access::None {
-        Uplink::Host
+        let lease = v.lease.context("missing uplink lease")?;
+        Uplink::Host {
+            guest_v4: lease.guest,
+            gateway_v4: lease.gateway,
+            bits: lease.bits,
+            guest_v6: lease.guest6(v.mac_bytes(0)),
+        }
     } else if links.contains_key("0") {
         Uplink::Peer
     } else if links.keys().any(|key| key.starts_with("0.")) {

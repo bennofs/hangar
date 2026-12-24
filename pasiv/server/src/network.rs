@@ -308,14 +308,18 @@ impl Lease {
     }
 
     pub fn addresses(self, [a, b, c, d, e, f]: [u8; 6]) -> [String; 4] {
-        // Linux SLAAC uses the modified EUI-64 of the restored guest NIC.
-        let iid = u64::from_be_bytes([a ^ 2, b, c, 0xff, 0xfe, d, e, f]);
         [
             self.guest.to_string(),
             self.gateway.to_string(),
-            Ipv6Addr::from(u128::from(self.subnet) | u128::from(iid)).to_string(),
+            self.guest6([a, b, c, d, e, f]).to_string(),
             "fe80::1".into(),
         ]
+    }
+
+    pub fn guest6(self, [a, b, c, d, e, f]: [u8; 6]) -> Ipv6Addr {
+        // Linux SLAAC uses the modified EUI-64 of the restored guest NIC.
+        let iid = u64::from_be_bytes([a ^ 2, b, c, 0xff, 0xfe, d, e, f]);
+        Ipv6Addr::from(u128::from(self.subnet) | u128::from(iid))
     }
 
     pub fn prefix(self) -> String {

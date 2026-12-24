@@ -256,6 +256,14 @@ fn slaac_ready() -> Result<bool> {
     Ok(false)
 }
 
+fn managed_dns() -> bool {
+    let path = std::path::Path::new("/etc/resolv.conf");
+    !path.is_symlink()
+        && fs::read_to_string(path)
+            .map(|s| s.is_empty() || s.starts_with("# Pasiv DHCP\n"))
+            .unwrap_or(true)
+}
+
 fn uplink(link: Uplink) -> Result<()> {
     let mut client = DHCP.lock().unwrap();
     if let Some(mut old) = client.take() {
@@ -271,7 +279,9 @@ fn uplink(link: Uplink) -> Result<()> {
     ip_command("link set eth0 down")?;
     ip_command("addr flush dev eth0")?;
     let _ = fs::remove_file("/run/pasiv-bound");
-    if fs::read_to_string("/etc/resolv.conf").is_ok_and(|s| s.starts_with("# Pasiv DHCP\n")) {
+    if managed_dns()
+        && fs::read_to_string("/etc/resolv.conf").is_ok_and(|s| s.starts_with("# Pasiv DHCP\n"))
+    {
         let _ = fs::remove_file("/etc/resolv.conf");
     }
     if matches!(link, Uplink::Offline) {
@@ -281,19 +291,36 @@ fn uplink(link: Uplink) -> Result<()> {
         ip_command("link set eth0 up")?;
         return Ok(());
     }
-    if !matches!(link, Uplink::Host) {
+    let Uplink::Host {
+        guest_v4,
+        gateway_v4,
+        bits,
+        guest_v6,
+    } = link
+    else {
         return start_dhcp(&mut client, false);
-    }
+    };
 
-    // Only this NIC and the router share the tap. The guest's EUI-64
-    // addresses cannot collide with the router's ::1. Skip DAD only while
-    // configuring them, preserving the guest policy for later addresses.
-    // There are no other guests whose router solicitations need staggering.
+    // The host already allocated these addresses. Skip DAD only while
+    // installing the lease, preserving the guest policy for later addresses.
     with_ipv6_setting_zero("accept_dad", || {
-        with_ipv6_setting_zero("router_solicitation_delay", || {
-            start_dhcp(&mut client, true)
-        })
-    })
+        ip_command("link set eth0 up")?;
+        ip_command(&format!("addr add {guest_v4}/{bits} dev eth0"))?;
+        ip_command(&format!("-6 addr add {guest_v6}/64 dev eth0"))?;
+        ip_command(&format!(
+            "-4 route replace default via {gateway_v4} dev eth0"
+        ))?;
+        ip_command("-6 route replace default via fe80::1 dev eth0")?;
+        Ok(())
+    })?;
+    if managed_dns() {
+        fs::create_dir_all("/etc")?;
+        fs::write(
+            "/etc/resolv.conf",
+            "# Pasiv DHCP\nnameserver 1.1.1.1\nnameserver 2606:4700:4700::1111\n",
+        )?;
+    }
+    Ok(())
 }
 
 fn with_ipv6_setting_zero(setting: &str, run: impl FnOnce() -> Result<()>) -> Result<()> {

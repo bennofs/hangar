@@ -2,6 +2,7 @@
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, Read, Write};
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 pub const EXIT_PORT: u16 = 1028;
 pub const SESSION_PORT: u32 = 1025;
@@ -25,7 +26,12 @@ pub struct ImageInit {
 #[derive(Serialize, Deserialize)]
 pub enum Uplink {
     Offline,
-    Host,
+    Host {
+        guest_v4: Ipv4Addr,
+        gateway_v4: Ipv4Addr,
+        bits: u8,
+        guest_v6: Ipv6Addr,
+    },
     Peer,
     Trunk,
 }
