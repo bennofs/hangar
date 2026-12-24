@@ -51,7 +51,7 @@ pub(super) fn fill(c: &Catalog, options: &StoreOptions, progress: &Progress) -> 
             import::discard_vm(c.api, vm)
         }
     }
-    let mut vm = store::client_from_seed(c, progress)?;
+    let mut vm = store::client_from_seed(c, &store.vm, progress)?;
     let slot = match store::save_global(
         &infra,
         NAME,

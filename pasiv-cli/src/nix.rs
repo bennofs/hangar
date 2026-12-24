@@ -338,27 +338,64 @@ fn provision(
 ) -> Result<()> {
     let api = c.api;
     let installed = store.is_some();
-    progress.stage("Preparing the client disk");
-    let desc = store::prepare_disk(api, vm, store, options, tty)?;
-    let target = if let Some(store) = store {
-        *vm = api.start(vm, false, true)?;
-        format!("[{}]:9601", store::ipv6(store)?)
-    } else {
-        coordinator.context("Missing coordinator")?.to_owned()
-    };
-    let id = vm["vm"].as_str().context("Missing VM ID")?;
+    let id = vm["vm"].as_str().context("Missing VM ID")?.to_owned();
     let incarnation = vm["incarnation"]
         .as_str()
-        .context("Missing client incarnation")?;
-    let builder = Builder { api, vm };
+        .context("Missing client incarnation")?
+        .to_owned();
+    progress.stage("Preparing the client disk");
+    let (desc, target) = if let Some(store) = store {
+        // Run coordinator preboot in parallel with update + restore; the clone
+        // already inherited the ro PMEM grant from the frozen seed on copy.
+        let desc = std::thread::scope(|s| -> Result<String> {
+            let preboot = s.spawn(|| store::preboot(api, store, &id, &incarnation));
+            let restored = (|| -> Result<()> {
+                store::prepare_disk(api, vm, Some(store), options, tty)?;
+                *vm = api.mutate("restore", vm, json!({"reseed":true}))?;
+                Ok(())
+            })();
+            let preboot = preboot
+                .join()
+                .map_err(|_| anyhow::anyhow!("Nix preboot thread panicked"))?;
+            restored?;
+            preboot
+        })?;
+        (Some(desc), format!("[{}]:9601", store::ipv6(store)?))
+    } else {
+        store::prepare_disk(api, vm, None, options, tty)?;
+        (
+            None,
+            coordinator.context("Missing coordinator")?.to_owned(),
+        )
+    };
     progress.stage("Enrolling the VM with the Nix coordinator");
-    let mut args = vec![boot(installed), "enroll", &target, id, incarnation];
+    let mut args = vec![boot(installed), "enroll", &target, &id, &incarnation];
     if let Some(desc) = desc.as_deref() {
         args.push(desc);
     }
-    let output = builder
-        .exec(&args, io::empty())
-        .context("Nix enrollment failed")?;
+    let output = if installed {
+        // Discard the seed checkpoint on the clone in parallel with enrollment.
+        let snapshot = vm.clone();
+        let (enrolled, discarded) = std::thread::scope(|s| {
+            let discard = s.spawn(|| api.mutate("discard", &snapshot, json!({})));
+            let enrolled = Builder { api, vm }
+                .exec(&args, io::empty())
+                .context("Nix enrollment failed");
+            let discarded = discard
+                .join()
+                .map_err(|_| anyhow::anyhow!("Checkpoint discard thread panicked"))
+                .and_then(|r| r);
+            (enrolled, discarded)
+        });
+        if let Ok(updated) = discarded {
+            *vm = updated;
+        }
+        enrolled?
+    } else {
+        Builder { api, vm }
+            .exec(&args, io::empty())
+            .context("Nix enrollment failed")?
+    };
     let owner = std::str::from_utf8(&output)?.trim();
     ensure!(
         !owner.is_empty()
@@ -465,7 +502,7 @@ impl Nix {
                 vm.clone()
             }
             None if claimed => warm.unwrap(),
-            None if installed => store::client_from_seed(c, &progress)?,
+            None if installed => store::client_from_seed(c, store.unwrap(), &progress)?,
             None => store::client(api)?,
         };
         let tty = self.tty.unwrap_or(true);

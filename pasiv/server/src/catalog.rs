@@ -662,7 +662,7 @@ fn copy_files(v: &mut Vm, from: &Vm, files: BTreeMap<String, File>) -> Result<()
         }
     }
     for (path, file) in files {
-        volumes::clone_open(&file, &dir.join(&path), volumes::storage_mode(&path))?;
+        volumes::link_or_clone_open(&file, &dir.join(&path), volumes::storage_mode(&path))?;
     }
     for checkpoint in &v.checkpoints {
         if checkpoint.mode.is_some() {

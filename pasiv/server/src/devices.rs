@@ -22,13 +22,14 @@ use std::{env, fs};
 
 pub fn prepare(vm: &mut Vm, start: &Start) -> Result<()> {
     coordination::report(vm, Report::BootBegin(vm.machine.volumes.clone()))?;
-    if let Start::Restore(_, checkpoint) = start {
-        for (id, attachment) in &mut vm.live.devices {
-            let mut saved = checkpoint
+    if let Start::Restore(_, checkpoint, _) = start {
+        for (id, saved_entry) in &checkpoint.devices {
+            let attachment = vm
+                .live
                 .devices
-                .get(id)
-                .context("checkpoint device layout changed")?
-                .clone();
+                .get_mut(id)
+                .context("checkpoint device removed")?;
+            let mut saved = saved_entry.clone();
             checkpoint.localize(&mut saved.reference);
             if saved.reference.vm.is_none()
                 && checkpoint.imports.contains_key(&saved.reference.volume)
@@ -41,20 +42,29 @@ pub fn prepare(vm: &mut Vm, start: &Start) -> Result<()> {
                 "checkpoint device {id} changed size, access or volume"
             );
         }
-        ensure!(
-            vm.live.devices.len() == checkpoint.devices.len(),
-            "checkpoint device removed"
-        );
+        // Extra PMEM slots added after the checkpoint are hotplugged on restore.
+        for id in vm.live.devices.keys() {
+            ensure!(
+                checkpoint.devices.contains_key(id) || id.starts_with("slot"),
+                "checkpoint device layout changed"
+            );
+        }
     }
     Ok(())
 }
 
-pub fn attach_all(vm: &mut Vm) -> Result<()> {
+pub fn attach_all(vm: &mut Vm, start: &Start) -> Result<()> {
     for (id, attachment) in vm.live.devices.clone() {
-        if id != "disk" {
-            let pci = attach(vm, &id, &attachment)?;
-            vm.live.devices.get_mut(&id).unwrap().pci = pci;
+        if id == "disk" {
+            continue;
         }
+        if let Start::Restore(_, checkpoint, _) = start
+            && checkpoint.devices.contains_key(&id)
+        {
+            continue;
+        }
+        let pci = attach(vm, &id, &attachment)?;
+        vm.live.devices.get_mut(&id).unwrap().pci = pci;
     }
     Ok(())
 }

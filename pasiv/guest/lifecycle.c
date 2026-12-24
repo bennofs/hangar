@@ -65,18 +65,12 @@ static int reset_on_poweroff(struct sys_off_data *data)
 #endif
 
 // Not all VMMs and architectures provide VMGenID. Force a synchronous
-// reseed with fresh host randomness before PID 1 opens the guest disk.
+// reseed with fresh host randomness on template resume and checkpoint restore.
 static int reseed(const char *seed, const struct kernel_param *kp)
 {
-	// The module parameter lock serializes writes. Each clone gets one seed.
-	static bool seeded;
-
-	if (seeded)
-		return -EPERM;
 	if (strlen(seed) != 64 || strspn(seed, "0123456789abcdefABCDEF") != 64)
 		return -EINVAL;
 	add_vmfork_randomness(seed, 64);
-	seeded = true;
 	return 0;
 }
 

@@ -38,7 +38,7 @@ pub enum Uplink {
 
 #[derive(Serialize, Deserialize)]
 pub enum Guest {
-    Identity(String, Vec<String>),
+    Identity(String, Vec<String>, Option<(String, std::time::Duration)>),
     Uplink(Uplink),
     Sync,
     PmemScan(bool),

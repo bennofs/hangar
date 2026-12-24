@@ -44,12 +44,17 @@ pub fn preload(cmdline: &str) -> Result<OsString> {
     anyhow::bail!("missing virtio boot disk")
 }
 
-pub fn resume(seed: &str, disk: &OsStr) -> Result<()> {
+pub fn reseed(seed: &str) -> Result<()> {
     ensure!(
         seed.len() == 64 && seed.bytes().all(|b| b.is_ascii_hexdigit()),
         "invalid boot seed"
     );
     fs::write("/sys/module/lifecycle/parameters/fork_seed", seed)?;
+    Ok(())
+}
+
+pub fn resume(seed: &str, disk: &OsStr) -> Result<()> {
+    reseed(seed)?;
     fs::write("/sys/bus/virtio/drivers_probe", disk.as_encoded_bytes())?;
     Ok(())
 }

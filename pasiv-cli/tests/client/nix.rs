@@ -3,6 +3,10 @@ use serde_cbor::Value as Cbor;
 
 const BOOT: &str = "/mnt/bin/pasiv-nix-boot";
 
+fn recv_json(s: &std::net::TcpStream) -> Value {
+    serde::Deserialize::deserialize(&mut serde_cbor::Deserializer::from_reader(s)).unwrap()
+}
+
 fn call(l: &TcpListener, op: &str, vm: &str, result: &Value) -> Value {
     let s = accept(l);
     let req = if vm == "store-id" {
@@ -118,7 +122,8 @@ fn provision_packages(l: &TcpListener, store: Option<Value>, wrong_owner: bool) 
         assert_eq!(seed_spec["pmems"], 1);
         assert_eq!(seed_spec["interfaces"], 1);
         assert_eq!(seed_spec["uplink"], "none");
-        let mut seed = json!({"vm":"seed","generation":1,"incarnation":"seed-inc","spec":seed_spec,"status":{"state":"stopped"}});
+        assert_eq!(seed_spec["memory_mib"], 256);
+        let mut seed = json!({"vm":"seed","generation":1,"incarnation":"seed-inc","spec":seed_spec,"status":{"state":"stopped","checkpoints":[]}});
         reply(&s, seed.clone());
         let slot = json!({"id":"seed-slot","generation":1,"spec":{"extension":"pasiv/cli/v1","name":"nix/seed","owner":"global","data":{"state":"building","vm":"seed","incarnation":"seed-inc"}}});
         assert_eq!(infra(l, "create", slot.clone())["spec"]["name"], "nix/seed");
@@ -141,27 +146,68 @@ fn provision_packages(l: &TcpListener, store: Option<Value>, wrong_owner: bool) 
         );
         assert!(receive_exec(&f, "", 0).starts_with(b"#!/run/busybox"));
         call(l, "stop", "seed", &seed);
+        let mut store_shared = store.clone().unwrap();
+        store_shared["spec"]["volumes"]["store"]["share"]["seed"] = json!("ro");
+        assert_eq!(
+            call(l, "update", "store-id", &store_shared)["spec"]["volumes"]["store"]["share"]
+                ["seed"],
+            "ro"
+        );
+        seed["spec"]["pmem_links"] = json!({"0":{"vm":"store-id","volume":"store"}});
+        assert_eq!(
+            call(l, "update", "seed", &seed)["spec"]["pmem_links"],
+            seed["spec"]["pmem_links"]
+        );
+        assert_eq!(call(l, "start", "seed", &seed)["exec"], true);
+        seed["status"]["checkpoints"] = json!([{"id":"cp-1","kind":"full"}]);
+        assert_eq!(call(l, "checkpoint", "seed", &seed)["kind"], "full");
+        call(l, "stop", "seed", &seed);
         seed["spec"]["frozen"] = json!(true);
         assert_eq!(call(l, "update", "seed", &seed)["spec"]["frozen"], true);
         assert_eq!(
             infra(l, "update", slot)["spec"]["data"]["state"],
             "ready"
         );
-        // Client VM is cloned from the frozen seed without a tools boot.
-        spec = seed_spec;
+        // Client VM is cloned from the frozen seed and restored from its checkpoint.
+        spec = seed["spec"].clone();
         vm = json!({"vm":"new","generation":1,"incarnation":"token","spec":spec});
         call(l, "copy", "seed", &vm);
-        exec(
-            l,
-            "store-id",
-            json!(["/bin/pasiv-nix-coordinator", "preboot", "new", "token"]),
-            "descriptor",
-            0,
-        );
+        vm["spec"]["memory_mib"] = json!(0);
         vm["spec"]["uplink"] = json!("outbound");
         vm["spec"]["tty"] = json!(true);
         vm["spec"]["pmem_links"] = json!({"0":{"vm":"store-id","volume":"store"}});
-        assert_eq!(call(l, "update", "new", &vm)["spec"], vm["spec"]);
+        // preboot runs in parallel with update + restore.
+        let (mut saw_preboot, mut saw_update, mut saw_restore) = (false, false, false);
+        while !(saw_preboot && saw_update && saw_restore) {
+            let s = accept(l);
+            let req = recv_json(&s);
+            match req["op"].as_str().unwrap() {
+                "vsock" => {
+                    assert_eq!(req["namespace"], INFRA);
+                    assert_eq!(req["vm"], "store-id");
+                    let job = recv_json(&s);
+                    assert_eq!(
+                        job["Run"]["args"],
+                        json!(["/bin/pasiv-nix-coordinator", "preboot", "new", "token"])
+                    );
+                    receive_exec(&s, "descriptor", 0);
+                    saw_preboot = true;
+                }
+                "update" => {
+                    assert_eq!(req["id"], "new");
+                    assert_eq!(req["spec"], vm["spec"]);
+                    reply(&s, vm.clone());
+                    saw_update = true;
+                }
+                "restore" => {
+                    assert_eq!(req["vm"], "new");
+                    assert_eq!(req["reseed"], true);
+                    reply(&s, vm.clone());
+                    saw_restore = true;
+                }
+                other => panic!("unexpected op {other}"),
+            }
+        }
     } else {
         let s = accept(l);
         let req = request(&s);
@@ -188,7 +234,6 @@ fn provision_packages(l: &TcpListener, store: Option<Value>, wrong_owner: bool) 
     }
     assert_eq!(spec["interfaces"], 1);
     let enroll = if store.is_some() {
-        assert_eq!(call(l, "start", "new", &vm)["exec"], true);
         json!([
             INSTALLED,
             "enroll",
@@ -201,7 +246,48 @@ fn provision_packages(l: &TcpListener, store: Option<Value>, wrong_owner: bool) 
         json!([BOOT, "enroll", "[fd42::9]:9601", "new", "token"])
     };
 
-    if wrong_owner {
+    let enroll_reply = if wrong_owner {
+        "other-store\n"
+    } else if store.is_some() {
+        "store-id\n"
+    } else {
+        "owner\n"
+    };
+    if store.is_some() {
+        // discard runs in parallel with enroll.
+        let (mut saw_discard, mut saw_enroll) = (false, false);
+        while !(saw_discard && saw_enroll) {
+            let s = accept(l);
+            let req = recv_json(&s);
+            match req["op"].as_str().unwrap() {
+                "discard" => {
+                    assert_eq!(req["vm"], "new");
+                    reply(&s, vm.clone());
+                    saw_discard = true;
+                }
+                "vsock" => {
+                    assert_eq!(req["vm"], "new");
+                    let job = recv_json(&s);
+                    assert_eq!(job["Run"]["args"], enroll);
+                    receive_exec(&s, enroll_reply, 0);
+                    saw_enroll = true;
+                }
+                other => panic!("unexpected op {other}"),
+            }
+        }
+        if wrong_owner {
+            call(l, "kill", "new", &json!({"status":{"state":"running"}}));
+            let watch = accept(l);
+            assert_eq!(
+                request(&watch),
+                json!({"op":"get","version":1,"kind":"vm","id":"new","watch":true})
+            );
+            reply(&watch, json!({"status":{"state":"stopping"}}));
+            reply(&watch, json!({"status":{"state":"stopped"}}));
+            call(l, "delete", "new", &json!({}));
+            return;
+        }
+    } else if wrong_owner {
         exec(l, "new", enroll, "other-store\n", 0);
         call(l, "kill", "new", &json!({"status":{"state":"running"}}));
         let watch = accept(l);
@@ -213,8 +299,9 @@ fn provision_packages(l: &TcpListener, store: Option<Value>, wrong_owner: bool) 
         reply(&watch, json!({"status":{"state":"stopped"}}));
         call(l, "delete", "new", &json!({}));
         return;
+    } else {
+        assert!(exec(l, "new", enroll, "store-id\n", 0).is_empty());
     }
-    assert!(exec(l, "new", enroll, "store-id\n", 0).is_empty());
     if store.is_some() {
         exec(
             l,

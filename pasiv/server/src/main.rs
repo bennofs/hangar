@@ -111,7 +111,7 @@ fn persistent_mode<'de, D: serde::Deserializer<'de>>(d: D) -> Result<BootMode, D
 
 enum Start {
     Cold,
-    Restore(PathBuf, Saved),
+    Restore(PathBuf, Saved, bool),
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
@@ -784,6 +784,8 @@ enum SupervisorOp {
             skip_serializing_if = "Option::is_none"
         )]
         checkpoint: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        reseed: bool,
     },
     Stop {},
     Restart {},
@@ -1175,6 +1177,7 @@ mod tests {
             json!({"op":"checkpoint","vm":"v","kind":"disk"}),
             json!({"op":"checkpoint","vm":"v","volumes":[{"volume":"logs"},{"vm":"0000a","volume":"logs"}]}),
             json!({"op":"restore","vm":"v","checkpoint":"abc"}),
+            json!({"op":"restore","vm":"v","checkpoint":"abc","reseed":true}),
             json!({"op":"discard","vm":"v","checkpoint":"abc","kind":"ram"}),
             json!({"op":"discard","vm":"v","kind":"ram"}),
             json!({"op":"create","kind":"metadata","spec":{"extension":"app","owner":{"vm":"v"},"data":null}}),

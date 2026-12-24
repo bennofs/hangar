@@ -18,6 +18,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::Write;
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -319,7 +320,7 @@ impl Saved {
     }
 
     pub fn capture_storage(&self, vm: &Vm, dest: &Path) -> Result<()> {
-        clone_storage(&vm.dir(), dest, self.volumes.as_ref())?;
+        clone_storage(&vm.dir(), dest, self.volumes.as_ref(), true, true)?;
         // Use the authorized live pin, never a caller-supplied path into another VM.
         for (local, source) in &self.imports {
             let (slot, device) = vm
@@ -328,7 +329,7 @@ impl Saved {
                 .iter()
                 .find(|(_, a)| a.reference == *source)
                 .context("import no longer attached")?;
-            clone_file(&device.pin(vm, slot), &dest.join(filename(local)), 0o666)?;
+            clone_file(&device.pin(vm, slot), &dest.join(filename(local)), 0o444)?;
         }
         Ok(())
     }
@@ -373,7 +374,7 @@ pub fn restore(vm: &mut Vm, checkpoint: &Saved) -> Result<()> {
             fs::rename(dir.join(&name), dir.join("changes").join(&name))?;
         }
     }
-    clone_storage(&src, &dir, None)?;
+    clone_storage(&src, &dir, None, false, false)?;
     vm.machine
         .volumes
         .retain(|name, _| skip.contains(name) || saved.contains_key(name));
@@ -1075,7 +1076,13 @@ fn create(path: &Path, spec: &Volume) -> Result<()> {
     Ok(())
 }
 
-fn clone_storage(src: &Path, dst: &Path, selected: Option<&BTreeSet<String>>) -> Result<()> {
+fn clone_storage(
+    src: &Path,
+    dst: &Path,
+    selected: Option<&BTreeSet<String>>,
+    readonly: bool,
+    sync: bool,
+) -> Result<()> {
     let names = match selected {
         Some(names) => names.clone(),
         None => files(src)?.into_keys().collect(),
@@ -1085,7 +1092,17 @@ fn clone_storage(src: &Path, dst: &Path, selected: Option<&BTreeSet<String>>) ->
             .try_exists()?
             .then(|| "tpm-state".into()),
     ) {
-        clone_file(&src.join(&file), &dst.join(&file), storage_mode(&file))?;
+        let mode = if readonly {
+            if file == "tpm-state" { 0o400 } else { 0o444 }
+        } else {
+            storage_mode(&file)
+        };
+        let input = File::options()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(src.join(&file))?;
+        ensure!(input.metadata()?.is_file(), "expected regular file");
+        clone_open_inner(&input, &dst.join(&file), mode, sync)?;
     }
     Ok(())
 }
@@ -1099,13 +1116,44 @@ pub fn clone_file(src: &Path, dst: &Path, mode: u32) -> Result<()> {
     clone_open(&input, dst, mode)
 }
 
+pub(super) fn link_or_clone_open(input: &File, dst: &Path, mode: u32) -> Result<()> {
+    // Share immutable read-only checkpoint inodes across copies so clones skip
+    // redundant reflinks/fsyncs and hit the warm Linux page cache.
+    if mode & 0o222 == 0 && input.metadata()?.permissions().mode() & 0o222 == 0 {
+        let fd_path = format!("/proc/self/fd/{}", input.as_raw_fd());
+        match rustix::fs::linkat(
+            rustix::fs::CWD,
+            &fd_path,
+            rustix::fs::CWD,
+            dst,
+            rustix::fs::AtFlags::SYMLINK_FOLLOW,
+        ) {
+            Ok(()) => return Ok(()),
+            Err(
+                rustix::io::Errno::PERM
+                | rustix::io::Errno::ACCESS
+                | rustix::io::Errno::XDEV
+                | rustix::io::Errno::MLINK,
+            ) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    clone_open(input, dst, mode)
+}
+
 pub(super) fn clone_open(input: &File, dst: &Path, mode: u32) -> Result<()> {
+    clone_open_inner(input, dst, mode, true)
+}
+
+fn clone_open_inner(input: &File, dst: &Path, mode: u32, sync: bool) -> Result<()> {
     let output = File::create_new(dst)?;
     fault_point!("clone.created");
     ioctl_ficlone(&output, input)
         .context("cloning disk or snapshot (store requires reflink support)")?;
     output.set_permissions(fs::Permissions::from_mode(mode))?;
-    output.sync_all()?;
+    if sync {
+        output.sync_all()?;
+    }
     fault_point!("disk.cloned");
     Ok(())
 }
@@ -1153,7 +1201,13 @@ pub fn storage_mode(path: &str) -> u32 {
     if path.contains("/state/") {
         0o444
     } else if Path::new(path).ends_with("tpm-state") {
-        0o600
+        if path.starts_with("checkpoint-") {
+            0o400
+        } else {
+            0o600
+        }
+    } else if path.starts_with("checkpoint-") {
+        0o444
     } else {
         0o666
     }

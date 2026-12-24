@@ -456,10 +456,10 @@ impl Vm {
                     }
                     _ => None,
                 };
-                self.start(None, mode)?
+                self.start(None, mode, false)?
             }
-            Restore { checkpoint } => {
-                self.start(Some(self.saved(checkpoint.as_deref())?.clone()), None)?
+            Restore { checkpoint, reseed } => {
+                self.start(Some(self.saved(checkpoint.as_deref())?.clone()), None, reseed)?
             }
             Pause {} => self.set_paused(true)?,
             Resume {} => self.set_paused(false)?,
@@ -513,7 +513,12 @@ impl Vm {
         Ok(Response::Immediate(self.resource()))
     }
 
-    fn start(&mut self, saved: Option<Saved>, temporary: Option<BootMode>) -> Result<()> {
+    fn start(
+        &mut self,
+        saved: Option<Saved>,
+        temporary: Option<BootMode>,
+        reseed: bool,
+    ) -> Result<()> {
         let restore = saved.is_some();
         let request = saved
             .as_ref()
@@ -528,7 +533,7 @@ impl Vm {
             .and_then(|c| c.mode)
             .or(temporary)
             .unwrap_or(next.machine.boot.mode);
-        boot(&mut next, mode, saved)?;
+        boot(&mut next, mode, saved, reseed)?;
         next.reconcile(false, None)?;
         launch(&next)?;
         next.state = State::Running;
@@ -551,7 +556,7 @@ impl Vm {
         // Never advertise stopped storage while another boot is imminent.
         self.state(State::Restarting)?;
         self.cleanup()?;
-        self.start(None, None)
+        self.start(None, None, false)
     }
 
     pub fn shutdown(&mut self) -> Result<()> {
@@ -805,8 +810,10 @@ impl Vm {
             if self.runtime.deferred_recovery {
                 runtime::recover_settings(self)?;
             }
-            self.subsystem("memory", Self::settings);
+            // Configure guest networking before requesting virtio-mem growth so
+            // guest_link does not contend with memory hotplug on boot/restore.
             self.subsystem("network", |v| v.network(watch));
+            self.subsystem("memory", Self::settings);
         }
         if !busy && !boot && running {
             self.subsystem("disk", devices::reconcile_disk);
@@ -1103,13 +1110,15 @@ fn drain_pending_commands(
     Ok(())
 }
 
-fn boot(v: &mut Vm, mode: BootMode, restore: Option<Saved>) -> Result<()> {
+fn boot(v: &mut Vm, mode: BootMode, restore: Option<Saved>, reseed: bool) -> Result<()> {
     v.live.observed.active = Some(mode);
     // A temporary tools boot and the next disk boot can have different RAM.
     capacity(v)?;
 
     let start = match restore {
-        Some(saved) if saved.mode.is_some() => Start::Restore(saved.dir(v).join("state"), saved),
+        Some(saved) if saved.mode.is_some() => {
+            Start::Restore(saved.dir(v).join("state"), saved, reseed)
+        }
         _ => Start::Cold,
     };
     v.live.observed.exit = None;

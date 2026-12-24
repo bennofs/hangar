@@ -379,7 +379,14 @@ fn serve(s: UnixStream, tools: bool) -> Result<()> {
     let mut r = BufReader::new(s.try_clone()?);
     let request = recv(&mut r)?;
     let response = match request {
-        Guest::Identity(h, macs) => {
+        Guest::Identity(h, macs, reseed) => {
+            if let Some((seed, realtime)) = reseed {
+                rustix::time::clock_settime(
+                    rustix::time::ClockId::Realtime,
+                    realtime.try_into()?,
+                )?;
+                modules::reseed(&seed)?;
+            }
             refresh_macs(&macs)?;
             system::sethostname(h.as_bytes())?;
             ip_command("link set lo up")?;

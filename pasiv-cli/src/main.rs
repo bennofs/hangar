@@ -178,6 +178,9 @@ enum Op {
         /// Restore this ID instead of the newest checkpoint
         #[arg(long)]
         checkpoint: Option<String>,
+        /// Update the guest clock and reseed the kernel RNG on restore
+        #[arg(long)]
+        reseed: bool,
     },
     #[command(about = "Discard all checkpoints or just the specified ID\n")]
     Discard {
@@ -797,10 +800,17 @@ fn run() -> Result<()> {
             api.mutate("discard", c.find(&vm)?, fields)?;
             Ok(())
         }
-        Op::Restore { vm, checkpoint } => {
+        Op::Restore {
+            vm,
+            checkpoint,
+            reseed,
+        } => {
             let mut fields = json!({});
             if let Some(id) = checkpoint {
                 fields["checkpoint"] = json!(id);
+            }
+            if reseed {
+                fields["reseed"] = json!(true);
             }
             api.mutate("restore", c.find(&vm)?, fields)?;
             Ok(())

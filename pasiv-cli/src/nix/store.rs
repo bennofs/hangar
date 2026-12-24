@@ -156,9 +156,14 @@ mkfs.ext4 -q -F -b 4096 -E nodiscard,assume_storage_prezeroed=1,lazy_itable_init
 sync
 "#;
 
-fn seed_digest(platform: &import::GuestPlatform) -> String {
+fn seed_digest(platform: &import::GuestPlatform, store: &Value) -> String {
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
+    hash.update(b"seed-checkpoint-v2");
+    hash.update(store["vm"].as_str().unwrap_or_default());
+    hash.update(b"\0");
+    hash.update(store["incarnation"].as_str().unwrap_or_default());
+    hash.update(b"\0");
     hash.update(FORMAT);
     hash.update(SEED_SCRIPT);
     hash.update(include_bytes!("../../nix/preboot.sh"));
@@ -177,7 +182,7 @@ fn seed_expired(data: &Value) -> bool {
     seed_now().saturating_sub(data["started"].as_u64().unwrap_or_default()) > 300
 }
 
-fn seed_usable(vm: &Value, data: &Value) -> bool {
+fn seed_usable(vm: &Value, data: &Value, store: &Value) -> bool {
     let Some(arch) = data["init_arch"].as_str() else {
         return false;
     };
@@ -185,9 +190,36 @@ fn seed_usable(vm: &Value, data: &Value) -> bool {
         return false;
     };
     data["state"] == "ready"
-        && data["digest"] == seed_digest(&platform)
+        && data["digest"] == seed_digest(&platform, store)
         && vm["spec"]["frozen"] == true
         && vm["status"]["state"] == "stopped"
+        && vm["status"]["checkpoints"]
+            .as_array()
+            .is_some_and(|c| !c.is_empty())
+}
+
+fn grant_store_ro(infra: &Api, store: &Value, peer: &str) -> Result<()> {
+    let mut current = store.clone();
+    let id = store["vm"].as_str().context("Missing Nix store ID")?;
+    for attempt in 0..8 {
+        if current["spec"]["volumes"]["store"]["share"][peer] == "ro" {
+            return Ok(());
+        }
+        let mut spec = current["spec"].clone();
+        spec["volumes"]["store"]["share"][peer] = json!("ro");
+        match infra.mutate("update", &current, json!({"spec": spec})) {
+            Ok(_) => return Ok(()),
+            Err(e) if attempt < 7 && e.to_string().contains("generation") => {
+                thread::sleep(Duration::from_millis(50));
+                current = Catalog::load(infra)?
+                    .lookup(id)?
+                    .cloned()
+                    .context("Missing Nix store VM")?;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    bail!("Could not grant read-only Nix store access to seed VM")
 }
 
 fn take_seed(api: &Api, slot: &Value) -> Result<bool> {
@@ -198,7 +230,7 @@ fn take_seed(api: &Api, slot: &Value) -> Result<bool> {
     }
 }
 
-fn ensure_seed(c: &Catalog, progress: &Progress) -> Result<Value> {
+fn ensure_seed(c: &Catalog, store: &Value, progress: &Progress) -> Result<Value> {
     let infra = internal(c.api)?;
     while let Some(slot) = global(&infra, SEED_NAME)? {
         let data = &slot["spec"]["data"];
@@ -207,7 +239,7 @@ fn ensure_seed(c: &Catalog, progress: &Progress) -> Result<Value> {
             .lookup(data["vm"].as_str().context("Missing seed VM ID")?)?
             .filter(|v| v["incarnation"] == data["incarnation"]);
         if let Some(vm) = vm
-            && seed_usable(vm, data)
+            && seed_usable(vm, data, store)
         {
             return Ok(vm.clone());
         }
@@ -227,7 +259,7 @@ fn ensure_seed(c: &Catalog, progress: &Progress) -> Result<Value> {
     }
     progress.stage("Preparing the frozen Nix client seed");
     let mut vm = c.api.create(&json!({
-        "mode":"linux","init_args":["container"],"uplink":"none",
+        "mode":"linux","init_args":["container"],"uplink":"none","memory_mib":256,
         "interfaces":1,"pmems":1,"volumes":{"root":{}},"disk":{"volume":"root"}
     }))?;
     let slot = match save_global(
@@ -240,7 +272,7 @@ fn ensure_seed(c: &Catalog, progress: &Progress) -> Result<Value> {
         Err(e) => {
             import::discard_vm(c.api, &vm);
             if e.to_string().contains("metadata name already exists") {
-                return ensure_seed(c, progress);
+                return ensure_seed(c, store, progress);
             }
             return Err(e);
         }
@@ -258,8 +290,28 @@ fn ensure_seed(c: &Catalog, progress: &Progress) -> Result<Value> {
             include_bytes!("../../nix/preboot.sh").as_slice(),
         )?;
         vm = c.api.mutate("stop", &vm, json!({}))?;
+        // Pre-attach the read-only Nix store PMEM before taking the seed
+        // checkpoint so /dev/pmem0 is already probed and mapped in restored
+        // clones (nothing mounts EROFS or reads db.sqlite during seed boot,
+        // preserving PMEM GC safety, and copy_volume_grants copies the ro
+        // grant to each clone on copy).
+        let seed_id = vm["vm"].as_str().context("Missing seed VM ID")?;
+        grant_store_ro(&infra, store, seed_id)?;
+        let mut spec = vm["spec"].clone();
+        spec["pmem_links"]["0"] = json!({"vm":store["vm"],"volume":"store"});
+        vm = c.api.mutate("update", &vm, json!({"spec":spec}))?;
+        // Boot once at 256 MiB with uplink=none and capture a full checkpoint
+        // after /.pasiv-init and pasiv-agent are up, before any network routes
+        // or Nix enrollment, so clones skip ext4 mount and init startup.
+        vm = c.api.start(&vm, false, true)?;
+        vm = c.api.mutate("checkpoint", &vm, json!({"kind":"full"}))?;
+        vm = c.api.mutate("stop", &vm, json!({}))?;
         vm = c.freeze_vm(&vm)?;
-        Ok((vm.clone(), platform.oci_arch.to_owned(), seed_digest(&platform)))
+        Ok((
+            vm.clone(),
+            platform.oci_arch.to_owned(),
+            seed_digest(&platform, store),
+        ))
     })()
     .inspect_err(|_| {
         let _ = take_seed(&infra, &slot);
@@ -274,8 +326,12 @@ fn ensure_seed(c: &Catalog, progress: &Progress) -> Result<Value> {
     Ok(ready.0)
 }
 
-pub(super) fn client_from_seed(c: &Catalog, progress: &Progress) -> Result<Value> {
-    let seed = ensure_seed(c, progress)?;
+pub(super) fn client_from_seed(
+    c: &Catalog,
+    store: &Value,
+    progress: &Progress,
+) -> Result<Value> {
+    let seed = ensure_seed(c, store, progress)?;
     c.api.mutate("copy", &seed, json!({}))
 }
 
@@ -288,37 +344,34 @@ fn format_disk(guest: &Builder) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn preboot(api: &Api, store: &Value, id: &str, incarnation: &str) -> Result<String> {
+    let infra = internal(api)?;
+    let bytes = Builder {
+        api: &infra,
+        vm: store,
+    }
+    .exec(
+        &["/bin/pasiv-nix-coordinator", "preboot", id, incarnation],
+        io::empty(),
+    )?;
+    Ok(String::from_utf8(bytes)?.trim().to_owned())
+}
+
 pub(super) fn prepare_disk(
     api: &Api,
     vm: &mut Value,
     store: Option<&Value>,
     o: &StoreOptions,
     tty: bool,
-) -> Result<Option<String>> {
-    let id = vm["vm"].as_str().context("Missing client ID")?;
+) -> Result<()> {
     if let Some(store) = store {
-        let infra = internal(api)?;
-        let bytes = Builder {
-            api: &infra,
-            vm: store,
-        }
-        .exec(
-            &[
-                "/bin/pasiv-nix-coordinator",
-                "preboot",
-                id,
-                vm["incarnation"]
-                    .as_str()
-                    .context("Missing client incarnation")?,
-            ],
-            io::empty(),
-        )?;
         let mut spec = vm["spec"].clone();
+        spec["memory_mib"] = json!(0);
         spec["uplink"] = json!("outbound");
         spec["tty"] = json!(tty);
         spec["pmem_links"]["0"] = json!({"vm":store["vm"],"volume":"store"});
         *vm = api.mutate("update", vm, json!({"spec":spec}))?;
-        return Ok(Some(String::from_utf8(bytes)?.trim().to_owned()));
+        return Ok(());
     }
     *vm = api.start(vm, true, false)?;
     let guest = Builder { api, vm };
@@ -345,7 +398,7 @@ touch /mnt/etc/pasiv-nix-template
         ],
         source(o)?,
     )?;
-    Ok(None)
+    Ok(())
 }
 
 fn validate_guest_url(url: &str) -> Result<()> {
