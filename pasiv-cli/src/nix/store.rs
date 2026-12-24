@@ -289,7 +289,7 @@ pub(super) fn ensure_running(
         let spec = &vm["spec"];
         ensure!(
             catalog.record(vm)["nix"] == "store"
-                && spec["uplink"] == "shared"
+                && matches!(spec["uplink"].as_str(), Some("shared" | "outbound"))
                 && spec["pmem_links"]["0"] == json!({"volume":"store"})
                 && spec["volumes"]["store"]["size_bytes"] == STORE_BYTES
                 && spec["init_args"][0] == "systemd",
