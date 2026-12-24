@@ -17,16 +17,24 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::{env, fs};
 
-pub fn prepare(vm: &Vm) -> Result<()> {
-    let iface = vm.iface();
-
-    ip(&["netns", "add", &iface])?;
+pub fn create_namespace(vm: &Vm) -> Result<()> {
+    ip(&["netns", "add", &vm.iface()])?;
     fault_point!("network.namespace");
+    Ok(())
+}
+
+pub fn finish_prepare(vm: &Vm) -> Result<()> {
+    let iface = vm.iface();
     let will_apply_router_rules = vm.lease.is_some() && startup_pool()?.weirwall.is_some();
     if !will_apply_router_rules {
         apply_firewall(Some(&iface), &namespace_rules(""))?;
     }
     attach(vm)
+}
+
+pub fn prepare(vm: &Vm) -> Result<()> {
+    create_namespace(vm)?;
+    finish_prepare(vm)
 }
 
 pub fn attach(vm: &Vm) -> Result<()> {
@@ -386,20 +394,30 @@ fn unlink(vm: &Vm) -> Result<()> {
     Ok(())
 }
 
-pub fn tap(vm: &Vm) -> Result<()> {
+pub fn create_taps(vm: &Vm) -> Result<()> {
+    if vm.machine.boot.interfaces == 0 {
+        return Ok(());
+    }
     let ns = vm.iface();
-    let lease = (vm.machine.boot.interfaces > 0)
-        .then_some(vm.lease)
-        .flatten();
     let mut create = String::new();
-    let mut up = String::new();
-    let mut filters = String::new();
     for i in 0..vm.machine.boot.interfaces {
         writeln!(
             create,
             "tuntap add dev tap{i} mode tap user {}",
             vm.live.observed.uid
         )?;
+    }
+    net_batch("ip", &ns, &create)
+}
+
+pub fn finish_tap(vm: &Vm) -> Result<()> {
+    let ns = vm.iface();
+    let lease = (vm.machine.boot.interfaces > 0)
+        .then_some(vm.lease)
+        .flatten();
+    let mut up = String::new();
+    let mut filters = String::new();
+    for i in 0..vm.machine.boot.interfaces {
         let action = if i == 0 && lease.is_some() {
             "pass"
         } else {
@@ -426,7 +444,6 @@ pub fn tap(vm: &Vm) -> Result<()> {
         filters.push_str(&selector(&format!("tap{i}"), action));
     }
     if let Some(lease) = lease {
-        net_batch("ip", &ns, &create)?;
         let mut settings: Vec<String> = vec![
             "net.ipv6.conf.default.disable_ipv6=1".into(),
             "net.ipv4.ip_forward=1".into(),
@@ -445,14 +462,23 @@ pub fn tap(vm: &Vm) -> Result<()> {
         net_batch("tc", &ns, &filters)?;
         advertise(vm, lease)?;
     } else {
-        sysctl(Some(&ns), &["net.ipv6.conf.default.disable_ipv6=1"])?;
-        create.push_str(&up);
-        if !create.is_empty() {
-            net_batch("ip", &ns, &create)?;
+        let mut settings: Vec<String> = vec!["net.ipv6.conf.default.disable_ipv6=1".into()];
+        for i in 0..vm.machine.boot.interfaces {
+            settings.push(format!("net.ipv6.conf.tap{i}.disable_ipv6=1"));
+        }
+        let refs: Vec<&str> = settings.iter().map(String::as_str).collect();
+        sysctl(Some(&ns), &refs)?;
+        if !up.is_empty() {
+            net_batch("ip", &ns, &up)?;
             net_batch("tc", &ns, &filters)?;
         }
     }
     Ok(())
+}
+
+pub fn tap(vm: &Vm) -> Result<()> {
+    create_taps(vm)?;
+    finish_tap(vm)
 }
 
 pub fn reciprocal(vm: &Vm, i: &str, link: &Link, other: &Vm) -> bool {

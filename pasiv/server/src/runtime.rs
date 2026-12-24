@@ -61,66 +61,80 @@ pub fn boot(vm: &mut Vm, start: &Start) -> Result<()> {
         None
     };
     let state = match start {
-        Start::Cold => template.as_ref().map(|t| t.state.as_path()),
-        Start::Restore(path, _) => Some(path.as_path()),
+        Start::Cold => template.as_ref().map(|t| t.state.clone()),
+        Start::Restore(path, _) => Some(path.clone()),
     };
-    let process = launch(vm, state, false)?;
-    if let Some(state) = state {
-        let mounts = fs::read_to_string(process.join("mountinfo"))?;
-        ensure!(
-            mounts.lines().any(|line| {
-                let mut fields = line.split_whitespace();
-                fields.nth(4) == Some("/state")
-                    && fields
-                        .next()
-                        .is_some_and(|flags| flags.split(',').any(|f| f == "ro"))
-            }),
-            "snapshot backing is writable"
-        );
-        let ram = ram_file(vm.machine.boot.backend);
-        let backing = process.join("root/state").join(ram);
-        verify_ram(&backing)?;
-        ensure!(same(&backing, &state.join(ram))?, "unexpected RAM backing");
-        call_backend(
-            vm,
-            (
-                "PUT",
-                "/snapshot/load",
-                json!({"snapshot_path":"/state/vm","mem_backend":{"backend_type":"File","backend_path":"/state/ram"},"huge_pages":"Transparent","resume_vm":true}),
-            ),
-            (
-                "PUT",
-                "/api/v1/vm.restore",
-                json!({"source_url":"file:///state","memory_restore_mode":"CopyOnWrite","resume":true}),
-            ),
-        )?;
-    } else {
-        configure(vm, kvm)?;
-    }
-    if let Some(loaded) = template {
-        drop(loaded);
-        resume_template(vm)?;
-    }
-    if !vm.mode().firmware() {
-        let identity = Guest::Identity(
-            format!("p-{}", vm.id),
-            (0..vm.machine.boot.interfaces).map(|i| vm.mac(i)).collect(),
-        );
-        let stream = wait_guest(vm, 1024)
-            .with_context(|| {
-                format!(
-                    "guest boot with {} MiB RAM (see journalctl -b -u {})",
-                    vm.runtime.memory,
-                    vm.unit()
-                )
-            })?
-            .into_inner();
-        send(&stream, &identity)?;
-        guest_reply(vm, stream)?;
-    }
-    if matches!(start, Start::Cold) && !vm.mode().firmware() {
-        devices::attach_all(vm)?;
-    }
+    let (process, bg_net) = launch(vm, state.as_deref(), false)?;
+    let boot_result = (|| -> Result<()> {
+        if let Some(state) = state.as_deref() {
+            let mounts = fs::read_to_string(process.join("mountinfo"))?;
+            ensure!(
+                mounts.lines().any(|line| {
+                    let mut fields = line.split_whitespace();
+                    fields.nth(4) == Some("/state")
+                        && fields
+                            .next()
+                            .is_some_and(|flags| flags.split(',').any(|f| f == "ro"))
+                }),
+                "snapshot backing is writable"
+            );
+            let ram = ram_file(vm.machine.boot.backend);
+            let backing = process.join("root/state").join(ram);
+            verify_ram(&backing)?;
+            ensure!(same(&backing, &state.join(ram))?, "unexpected RAM backing");
+            call_backend(
+                vm,
+                (
+                    "PUT",
+                    "/snapshot/load",
+                    json!({"snapshot_path":"/state/vm","mem_backend":{"backend_type":"File","backend_path":"/state/ram"},"huge_pages":"Transparent","resume_vm":true}),
+                ),
+                (
+                    "PUT",
+                    "/api/v1/vm.restore",
+                    json!({"source_url":"file:///state","memory_restore_mode":"CopyOnWrite","resume":true}),
+                ),
+            )?;
+        } else {
+            configure(vm, kvm)?;
+        }
+        if let Some(loaded) = template {
+            drop(loaded);
+            resume_template(vm)?;
+        }
+        if !vm.mode().firmware() {
+            let stream = wait_guest(vm, 1024)
+                .with_context(|| {
+                    format!(
+                        "guest boot with {} MiB RAM (see journalctl -b -u {})",
+                        vm.runtime.memory,
+                        vm.unit()
+                    )
+                })?
+                .into_inner();
+            // Hotplug PMEM before Identity so the guest kernel's nd_pmem probe
+            // overlaps with hostname/MAC setup, memory hotplug, and guest_link.
+            if matches!(start, Start::Cold) {
+                devices::attach_all(vm)?;
+            }
+            let identity = Guest::Identity(
+                format!("p-{}", vm.id),
+                (0..vm.machine.boot.interfaces).map(|i| vm.mac(i)).collect(),
+            );
+            send(&stream, &identity)?;
+            guest_reply(vm, stream)?;
+        }
+        Ok(())
+    })();
+    // Always join background network setup before returning or rolling back.
+    let net_result = match bg_net {
+        Some(handle) => handle
+            .join()
+            .map_err(|_| anyhow::anyhow!("background network setup panicked"))?,
+        None => Ok(()),
+    };
+    boot_result?;
+    net_result?;
     fault_point!("guest.sent");
     // Firecracker accepts resize requests only after driver activation.
     vm.live.observed.oom = false;
@@ -337,7 +351,11 @@ fn ram_file(backend: Backend) -> &'static str {
 }
 
 // Template generation uses the same isolated systemd unit as normal boots.
-fn launch(vm: &mut Vm, state: Option<&Path>, building: bool) -> Result<PathBuf> {
+fn launch(
+    vm: &mut Vm,
+    state: Option<&Path>,
+    building: bool,
+) -> Result<(PathBuf, Option<std::thread::JoinHandle<Result<()>>>)> {
     let jail = vm.dir().join("jail");
     let io = prepare_jail(&jail)?;
     fs::create_dir(jail.join("save"))?;
@@ -377,7 +395,39 @@ fn launch(vm: &mut Vm, state: Option<&Path>, building: bool) -> Result<PathBuf> 
             vm.dir().display()
         ));
     }
-    devices::gate_start(vm, state)?;
+    let bg_prepare = if building {
+        devices::gate_start(vm, state)?;
+        None
+    } else {
+        // Overlap checkpoint gate startup with netns creation, and start
+        // veth/firewall/route setup in the background as soon as the netns exists.
+        let (gate_res, prep_res) = std::thread::scope(|s| {
+            let gate = s.spawn(|| devices::gate_start(vm, state));
+            let prep = s.spawn(|| -> Result<std::thread::JoinHandle<Result<()>>> {
+                network::create_namespace(vm).context("preparing VM network namespace")?;
+                let vm_net = vm.clone();
+                Ok(std::thread::spawn(move || {
+                    network::finish_prepare(&vm_net).context("preparing VM network namespace")
+                }))
+            });
+            (
+                gate.join()
+                    .map_err(|_| anyhow::anyhow!("gate startup panicked"))
+                    .and_then(|r| r),
+                prep.join()
+                    .map_err(|_| anyhow::anyhow!("network namespace setup panicked"))
+                    .and_then(|r| r),
+            )
+        });
+        match (gate_res, prep_res) {
+            (Ok(()), Ok(handle)) => Some(handle),
+            (Err(e), Ok(handle)) => {
+                let _ = handle.join();
+                return Err(e);
+            }
+            (Ok(()), Err(e)) | (Err(_), Err(e)) => return Err(e),
+        }
+    };
     property(&format!("BindsTo={}", devices::gate_unit(vm)));
     property(&format!("After={}", devices::gate_unit(vm)));
     property(&format!("BindPaths={}/pmem/gate:/pmem", vm.dir().display()));
@@ -454,33 +504,63 @@ fn launch(vm: &mut Vm, state: Option<&Path>, building: bool) -> Result<PathBuf> 
             cmd.args(["--guest-reset-action", "exit-vmm"]);
         }
     }
-    network::prepare(vm).context("preparing VM network namespace")?;
-    start_unit(&mut cmd, "starting VMM")?;
-    let main_pid = pid(vm)?;
-    watch(vm, main_pid)
-        .with_context(|| format!("watching VMM. See journalctl -b -u {}", vm.unit()))?;
-    let watch = vm.runtime.watch.as_ref().context("missing VMM watch")?;
-    wait_socket(&io.join("api"), &watch.pidfd, || {
-        format!(
-            "VMM exited before API startup. See journalctl -b -u {}",
-            vm.unit()
-        )
-    })?;
-    fault_point!("vm.vmm.ready");
-    broker::launched(vm)?;
-    vm.live.observed.uid = fs::metadata(format!("/proc/{main_pid}"))?.uid();
-    let process = verify(vm)?;
-    std::os::unix::fs::chown(
-        jail.join("save"),
-        Some(vm.live.observed.uid),
-        Some(vm.live.observed.uid),
-    )?;
-    if vm.mode() == BootMode::Windows {
-        verify_tpm(vm)?;
+    if building {
+        network::prepare(vm).context("preparing VM network namespace")?;
     }
-    network::tap(vm)?;
-    fault_point!("vm.network.ready");
-    Ok(process)
+    let started = (|| -> Result<PathBuf> {
+        start_unit(&mut cmd, "starting VMM")?;
+        let main_pid = pid(vm)?;
+        watch(vm, main_pid)
+            .with_context(|| format!("watching VMM. See journalctl -b -u {}", vm.unit()))?;
+        let watch = vm.runtime.watch.as_ref().context("missing VMM watch")?;
+        wait_socket(&io.join("api"), &watch.pidfd, || {
+            format!(
+                "VMM exited before API startup. See journalctl -b -u {}",
+                vm.unit()
+            )
+        })?;
+        fault_point!("vm.vmm.ready");
+        broker::launched(vm)?;
+        vm.live.observed.uid = fs::metadata(format!("/proc/{main_pid}"))?.uid();
+        let process = verify(vm)?;
+        std::os::unix::fs::chown(
+            jail.join("save"),
+            Some(vm.live.observed.uid),
+            Some(vm.live.observed.uid),
+        )?;
+        if vm.mode() == BootMode::Windows {
+            verify_tpm(vm)?;
+        }
+        if building {
+            network::tap(vm)?;
+            fault_point!("vm.network.ready");
+        } else {
+            // Create tap devices (down, no veth yet) so /snapshot/load can open
+            // them immediately while firewall/tc/router setup finishes in parallel.
+            network::create_taps(vm)?;
+        }
+        Ok(process)
+    })();
+    let process = match started {
+        Ok(ok) => ok,
+        Err(e) => {
+            if let Some(handle) = bg_prepare {
+                let _ = handle.join();
+            }
+            return Err(e);
+        }
+    };
+    let bg_net = bg_prepare.map(|prep| {
+        let vm_net = vm.clone();
+        std::thread::spawn(move || -> Result<()> {
+            prep.join()
+                .map_err(|_| anyhow::anyhow!("background network prepare panicked"))??;
+            network::finish_tap(&vm_net)?;
+            fault_point!("vm.network.ready");
+            Ok(())
+        })
+    });
+    Ok((process, bg_net))
 }
 
 fn configure(vm: &Vm, kvm: Option<&str>) -> Result<()> {
