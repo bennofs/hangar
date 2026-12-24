@@ -44,10 +44,15 @@ func (c Config) resizeWorkers(n int) {
 	}
 	// Drain before changing volume files. A worker holds the read side
 	// across borrowed cache/verification lanes and the final clone.
+	// A queued VM holds a volume but no execution token. Let its graph
+	// finish dispatching before closing the gate to new execution.
+	w.graphs.Lock()
+	defer w.graphs.Unlock()
 	w.gate.Lock()
 	defer w.gate.Unlock()
 	pool := c.configureResults(n)
 	w.slots = make(chan struct{}, n)
+	w.warming = make(chan struct{}, n)
 	w.pool = pool
 }
 
@@ -81,7 +86,9 @@ func (c Config) configureResults(n int) string {
 	// A lost acknowledgement can mean the host has already resized.
 	// Reconcile before issuing any new grant in that case.
 	c.poolSlots.pool = ""
-	check(cbor.NewEncoder(conn).Encode(map[string]any{"pool": pool, "workers": n}))
+	// Older policies reject "slots" before any VM can be leased to a
+	// policy that does not understand deferred assignments.
+	check(cbor.NewEncoder(conn).Encode(map[string]any{"pool": pool, "slots": 2 * n}))
 	var reply buildEvent
 	check(cbor.NewDecoder(conn).Decode(&reply))
 	require(reply.Done && reply.Error == "", "configuring result pool: "+reply.Error)
@@ -92,7 +99,7 @@ func (c Config) configureResults(n int) string {
 // leave a VM or clone running, so only a weir acknowledgement frees the slot.
 func (s *Store) leaseResult(view View) (int, string) {
 	w := s.poolSlots
-	for i := range cap(w.slots) {
+	for i := range 2 * cap(w.slots) {
 		path := fmt.Sprintf("%s/builders/slot-%d", s.State, i)
 		f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 		if os.IsExist(err) {

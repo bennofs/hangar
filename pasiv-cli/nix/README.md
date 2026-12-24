@@ -411,14 +411,26 @@ graph, and output locks coalesce work across requests. Dependency waits
 do not hold worker slots. Cache transfers and verification share the same
 limit. Publication remains serialized.
 
-The store VM keeps one sparse result volume per worker and one private
-sparse zero source. The coordinator checks its JSON configuration every
-two seconds for changes to `Workers` (1–1024, zero or omitted selects
-eight). On a managed store edit `/var/lib/pasiv-nix/coordinator.json`
-atomically. Active workers finish before the coordinator adds or removes
-volumes and updates the shared concurrency limit. Retained slots keep
-their volume IDs across resizing and restarts. Other settings still need
-a restart.
+Once cache checks identify builds, the managed coordinator boots up to
+`Workers` fresh standby VMs across all graphs. They prepare their disks
+and runtime while cache imports and dependencies finish. The next runnable
+derivation receives the first ready VM only after acquiring its output locks
+and execution slot. The coordinator sends the current store view at that
+point. Each VM serves one assignment. Unused standbys are destroyed when
+their graph finishes or fails. Cache-only requests start no standby VMs.
+
+The store VM keeps two sparse result volumes per worker and one private
+sparse zero source. The default configuration allows eight executing jobs
+and up to eight standbys. When refilling the queue, the coordinator leaves
+room for two client and management streams under Weirwall's 16-stream
+limit. With eight occupied execution slots it refills to six standbys.
+
+The coordinator checks its JSON configuration every two seconds for changes
+to `Workers` (1–1024, zero or omitted selects eight). On a managed store
+edit `/var/lib/pasiv-nix/coordinator.json` atomically. Active graphs and
+workers finish before the coordinator adds or removes volumes and updates
+both limits. Retained slots keep their volume IDs across resizing and
+restarts. Other settings still need a restart.
 
 Each verified derivation publishes its outputs together before releasing
 the output locks. Other requests can reuse them while the original graph

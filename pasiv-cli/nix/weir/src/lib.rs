@@ -24,7 +24,7 @@ struct Config {
 #[serde(deny_unknown_fields)]
 struct Pool {
     pool: String,
-    workers: u32,
+    slots: u32,
 }
 
 #[derive(Deserialize)]
@@ -33,7 +33,7 @@ struct Start {
     pool: String,
     slot: u32,
     preboot: Option<String>,
-    job: String,
+    job: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -326,7 +326,7 @@ impl Pasiv<'_> {
         &self,
         vm: &str,
         volume: &str,
-        job: String,
+        job: Option<String>,
         preboot: Option<String>,
     ) -> Result<u64> {
         let link = |name| {
@@ -359,6 +359,7 @@ impl Pasiv<'_> {
             ]),
         )
         .await?;
+        let mut waiting = job.is_none();
         let args = Value::Array(if let Some(descriptor) = preboot {
             vec![
                 text("/bin/sh"),
@@ -367,7 +368,7 @@ impl Pasiv<'_> {
                 text("preboot"),
                 text("worker"),
                 Value::Text(descriptor),
-                Value::Text(job),
+                Value::Text(job.unwrap_or_default()),
             ]
         } else if self.cfg.initrd_builder {
             vec![
@@ -375,10 +376,13 @@ impl Pasiv<'_> {
                 text("-ec"),
                 text(r#"mount -t ext4 /dev/vda /mnt; exec /mnt/bin/pasiv-nix-boot builder "$1""#),
                 text("sh"),
-                Value::Text(job),
+                Value::Text(job.unwrap_or_default()),
             ]
         } else {
-            vec![text("/usr/local/bin/pasiv-nix-builder"), Value::Text(job)]
+            vec![
+                text("/usr/local/bin/pasiv-nix-builder"),
+                Value::Text(job.ok_or_else(malformed)?),
+            ]
         });
         let conn = self.request(
             "vsock",
@@ -386,7 +390,9 @@ impl Pasiv<'_> {
         );
         let run = fields([("args", args), ("tty", Value::Bool(false))]);
         conn.send(to_vec(&fields([("Run", Value::Map(run))])).unwrap());
-        conn.send(to_vec(&"Eof").unwrap());
+        if !waiting {
+            conn.send(to_vec(&"Eof").unwrap());
+        }
         let mut output = Vec::new();
         loop {
             let mut frame = reply(&conn).await?;
@@ -397,14 +403,36 @@ impl Pasiv<'_> {
                         format!("Pasiv worker exited with status {code}"),
                     ));
                 }
+                if waiting {
+                    return Err(malformed());
+                }
                 return length(&output, self.cfg.result_bytes);
             } else if let Some(Value::Bytes(log)) = frame.remove(&text("Error")) {
                 self.ctx
                     .respond(to_vec(&fields([("log", Value::Bytes(log))])).unwrap());
-            } else if let Some(Value::Bytes(chunk)) = frame.remove(&text("Data"))
-                && output.len() + chunk.len() <= 128
-            {
-                output.extend(chunk);
+            } else if let Some(Value::Bytes(chunk)) = frame.remove(&text("Data")) {
+                if waiting {
+                    if chunk != b"!" {
+                        return Err(malformed());
+                    }
+                    waiting = false;
+                    self.ctx
+                        .respond(to_vec(&fields([("ready", Value::Bool(true))])).unwrap());
+                    let job: Option<String> =
+                        from_slice(&self.ctx.recv().await).map_err(|_| malformed())?;
+                    let Some(job) = job else {
+                        return Err(Denial::new(409, "unused standby builder"));
+                    };
+                    validate_job(&job)?;
+                    let mut data = job.into_bytes();
+                    data.push(b'\n');
+                    conn.send(to_vec(&fields([("Data", Value::Bytes(data))])).unwrap());
+                    conn.send(to_vec(&"Eof").unwrap());
+                } else if output.len() + chunk.len() <= 128 {
+                    output.extend(chunk);
+                } else {
+                    return Err(malformed());
+                }
             } else {
                 return Err(malformed());
             }
@@ -522,10 +550,10 @@ impl Pasiv<'_> {
     }
 }
 
-fn pool_prefix(pool: &str, workers: u32) -> Result<String> {
+fn pool_prefix(pool: &str, slots: u32) -> Result<String> {
     if pool.len() != 26
         || !pool.bytes().all(|b| b.is_ascii_alphanumeric())
-        || !(1..=1024).contains(&workers)
+        || !(1..=2048).contains(&slots)
     {
         return Err(Denial::new(400, "invalid result pool"));
     }
@@ -541,7 +569,7 @@ fn idle_volume(volume: &mut Fields, size: u64) -> Result<()> {
     Ok(())
 }
 
-fn resize_pool(spec: &mut Fields, prefix: &str, workers: u32, size: u64) -> Result<()> {
+fn resize_pool(spec: &mut Fields, prefix: &str, slots: u32, size: u64) -> Result<()> {
     let volumes = child(spec, "volumes")?;
     let mut retire = Vec::new();
     for (name, volume) in volumes.iter_mut() {
@@ -552,17 +580,14 @@ fn resize_pool(spec: &mut Fields, prefix: &str, workers: u32, size: u64) -> Resu
             continue;
         };
         idle_volume(map(volume)?, size)?;
-        if suffix != "zero" && suffix.parse::<u32>().map_err(|_| malformed())? >= workers {
+        if suffix != "zero" && suffix.parse::<u32>().map_err(|_| malformed())? >= slots {
             retire.push(name.clone());
         }
     }
     for key in retire {
         volumes.remove(&key);
     }
-    for suffix in (0..workers)
-        .map(|i| i.to_string())
-        .chain(["zero".to_owned()])
-    {
+    for suffix in (0..slots).map(|i| i.to_string()).chain(["zero".to_owned()]) {
         volumes
             .entry(text(&format!("{prefix}{suffix}")))
             .or_insert_with(|| Value::Map(fields([("size_bytes", Value::Integer(size.into()))])));
@@ -634,12 +659,12 @@ pub async fn handle(ctx: &Context, input: Bytes) -> Result<()> {
     if let Ok(client) = from_slice::<Client>(&input) {
         return Pasiv { ctx, cfg }.client(client).await;
     }
-    if let Ok(Pool { pool, workers }) = from_slice::<Pool>(&input) {
-        let prefix = pool_prefix(&pool, workers)?;
+    if let Ok(Pool { pool, slots }) = from_slice::<Pool>(&input) {
+        let prefix = pool_prefix(&pool, slots)?;
         let pasiv = Pasiv { ctx, cfg };
         pasiv
             .edit(&pasiv.cfg.owner, |spec| {
-                resize_pool(spec, &prefix, workers, pasiv.cfg.result_bytes)
+                resize_pool(spec, &prefix, slots, pasiv.cfg.result_bytes)
             })
             .await?;
         ctx.respond(to_vec(&fields([("done", Value::Bool(true))])).unwrap());
@@ -647,16 +672,24 @@ pub async fn handle(ctx: &Context, input: Bytes) -> Result<()> {
     }
     let err = || Denial::new(400, "expected a base64 job");
     let start: Start = from_slice(&input).map_err(|_| err())?;
-    let job = &start.job;
+    if let Some(job) = &start.job {
+        validate_job(job)?;
+    } else if start.preboot.is_none() || !cfg.initrd_builder {
+        return Err(err());
+    }
+    Pasiv { ctx, cfg }.build(start).await
+}
+
+fn validate_job(job: &str) -> Result<()> {
     if job.is_empty()
         || job.len() > 128 * 1024
         || !job
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/'))
     {
-        return Err(err());
+        return Err(Denial::new(400, "expected a base64 job"));
     }
-    Pasiv { ctx, cfg }.build(start).await
+    Ok(())
 }
 
 weirwall_weir::export!(handle);

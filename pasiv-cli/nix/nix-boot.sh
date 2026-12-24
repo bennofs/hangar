@@ -435,6 +435,13 @@ case "$1" in
         ;;
     builder)
         echo '{"Role":"builder","State":"/var/lib/pasiv-nix","VolumeBytes":1099511627776,"ResultBytes":17179869184}' > /etc/pasiv-nix.json
+        if [ -z "$2" ]; then
+            # The runtime and blank disk are ready. Only the coordinator can
+            # supply an assignment, after its dependencies have published.
+            printf '!'
+            IFS= read -r job
+            set -- builder "$job"
+        fi
         exec pasiv-nix-builder "$2"
         ;;
     *) fail "unknown operation" ;;

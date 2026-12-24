@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/fxamacker/cbor/v2"
@@ -31,9 +32,14 @@ func testWeir(t *testing.T, c *Config, run func(Job, *cbor.Encoder, *cbor.Decode
 		}
 		fmt.Fprint(w, `{"token":"access_test"}`)
 	})
+	var calls atomic.Int32
 	mux.HandleFunc("GET /stream", func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer access_test" || r.Header.Get("Upgrade") != "weirwall/1" {
 			http.Error(w, "invalid stream", 403)
+			return
+		}
+		if calls.Add(1) == 1 {
+			w.WriteHeader(http.StatusTooManyRequests)
 			return
 		}
 		conn, buf, err := w.(http.Hijacker).Hijack()
@@ -43,12 +49,23 @@ func testWeir(t *testing.T, c *Config, run func(Job, *cbor.Encoder, *cbor.Decode
 		dec := cbor.NewDecoder(buf)
 		var request map[string]any
 		check(dec.Decode(&request))
-		if request["workers"] != nil {
+		if request["slots"] != nil {
 			check(cbor.NewEncoder(conn).Encode(buildEvent{Done: true}))
 			return
 		}
+		encoded, assigned := request["job"].(string)
+		if !assigned {
+			check(cbor.NewEncoder(conn).Encode(buildEvent{Ready: true}))
+			var next *string
+			check(dec.Decode(&next))
+			if next == nil {
+				check(cbor.NewEncoder(conn).Encode(buildEvent{Released: true, Error: "unused standby builder"}))
+				return
+			}
+			encoded = *next
+		}
 		var job Job
-		check(json.Unmarshal(must(base64.RawStdEncoding.DecodeString(request["job"].(string))), &job))
+		check(json.Unmarshal(must(base64.RawStdEncoding.DecodeString(encoded)), &job))
 		run(job, cbor.NewEncoder(conn), dec)
 	})
 	server := httptest.NewServer(mux)
@@ -170,6 +187,8 @@ func TestResultPool(t *testing.T) {
 	if first == second {
 		t.Fatal("duplicate lease")
 	}
+	_, c := s.leaseResult(View{})
+	_, d := s.leaseResult(View{})
 	rejected(t, func() { s.leaseResult(View{}) })
 	var view View
 	if !load(a, &view) || view.Round != 3 {
@@ -182,6 +201,8 @@ func TestResultPool(t *testing.T) {
 	}
 	check(os.Remove(a))
 	check(os.Remove(b))
+	check(os.Remove(c))
+	check(os.Remove(d))
 
 	// Changing the volume set waits for old workers, including the
 	// verification lanes they can still borrow during a pending resize.
@@ -204,5 +225,55 @@ func TestResultPool(t *testing.T) {
 	s.resizeWorkers(3)
 	if s.poolSlots.pool != pool || cap(s.poolSlots.slots) != 3 {
 		t.Fatal("failed to grow after restart")
+	}
+}
+
+func TestStandbyDispatch(t *testing.T) {
+	s := fixture(t)
+	check(os.Mkdir(s.State+"/builders", 0700))
+	s.ResultBytes = 4 * block
+	s.Current.ID = "runtime"
+	testWeir(t, &s.Config, func(j Job, enc *cbor.Encoder, dec *cbor.Decoder) {
+		// Preboot has no job view. Dispatch must use the newly published one.
+		require(j.View.Generation == 17, "stale standby assignment")
+		if j.Drv == "failure" {
+			check(enc.Encode(buildEvent{Released: true, Error: "worker failed"}))
+			return
+		}
+		check(enc.Encode(buildEvent{Length: 2 * block}))
+		var reply map[string]int64
+		check(dec.Decode(&reply))
+		check(enc.Encode(buildEvent{Done: true}))
+	})
+	s.resizeWorkers(2)
+	w := s.poolSlots
+	q := newStandbys(*s, 5)
+	other := newStandbys(*s, 3)
+	if other.pending != 0 || q.pending != 2 || len(w.slots) != 0 {
+		t.Fatal("standby limit is not shared or consumes execution slots")
+	}
+	other.close()
+	// Reserve all execution slots. Dispatch one VM, replace it while the
+	// slot is still held, and fail the next job with unused boots queued.
+	release := w.acquire()
+	second := w.acquire()
+	job := Job{Drv: "first", View: View{Generation: 17}}
+	if q.launch(job).Length != 2*block || q.pending != 2 || q.remaining != 2 {
+		t.Fatal("did not refill standby pool")
+	}
+	job.Drv = "failure"
+	rejected(t, func() { q.launch(job) })
+	release()
+	second()
+	if w.graphs.TryLock() {
+		t.Fatal("resize could remove a standby volume")
+	}
+	q.close()
+	if len(w.warming) != 0 || len(must(os.ReadDir(s.State+"/builders"))) != 0 {
+		t.Fatal("leaked standby lease")
+	}
+	s.resizeWorkers(1)
+	if cap(w.warming) != 1 {
+		t.Fatal("standby budget failed to shrink")
 	}
 }

@@ -568,7 +568,7 @@ proc nixEnvironments() =
         ! /run/busybox mountpoint -q /run/preboot
       """)
 
-      # Each worker gets one reusable result volume. The private sparse
+      # Each worker gets an active and a standby result volume. The private sparse
       # source used to reset slots is never granted to a builder.
       proc resultSlots(): JsonNode =
         result = newJObject()
@@ -579,7 +579,7 @@ proc nixEnvironments() =
             else:
               result[name] = volume["id"]
       let slots = resultSlots()
-      doAssert slots.len == 8
+      doAssert slots.len == 16
 
       # Queue more derivations than worker slots. A new builder can reuse
       # a VM ID while the previous result is still being published. Each
@@ -617,8 +617,8 @@ EXPR
           if result.len == count: return
           sleep(250)
         doAssert false, "timed out resizing result volumes"
-      let small = resize("""1s/^{/{"Workers":2,/""", 2)
-      let restored = resize("""1s/^{"Workers":2,/{/""", 8)
+      let small = resize("""1s/^{/{"Workers":2,/""", 4)
+      let restored = resize("""1s/^{"Workers":2,/{/""", 16)
       for name, id in small:
         doAssert slots[name] == id and restored[name] == id
 

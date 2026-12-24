@@ -11,10 +11,12 @@ import (
 // All sessions share slots. Never hold one across dependency waits.
 // A cache batch may borrow idle slots without blocking.
 type workers struct {
-	gate   sync.RWMutex
-	slots  chan struct{}
-	poolMu sync.Mutex
-	pool   string
+	graphs  sync.RWMutex
+	warming chan struct{}
+	gate    sync.RWMutex
+	slots   chan struct{}
+	poolMu  sync.Mutex
+	pool    string
 }
 
 func (c Config) parallelism() int {
@@ -27,7 +29,8 @@ func (c Config) parallelism() int {
 }
 
 func (c Config) workerPool() *workers {
-	return &workers{slots: make(chan struct{}, c.parallelism())}
+	n := c.parallelism()
+	return &workers{slots: make(chan struct{}, n), warming: make(chan struct{}, n)}
 }
 
 func (w *workers) acquire() func() {
@@ -108,11 +111,8 @@ func (g *buildGraph) plan(drv string, r *buildResult) {
 	g.dependencies(plan)
 }
 
-func (s *Store) prepare(drv string) {
+func (s *Store) prepare(drv string, warm func(int)) {
 	g := buildGraph{base: *s, planning: true}
-	if s.events != nil {
-		g.base.events = &eventWriter{out: s.events}
-	}
 	if len(s.TrustedCaches) > 0 {
 		status(s.events, "Pasiv: checking trusted caches for "+drv+" and its dependencies")
 	}
@@ -141,6 +141,9 @@ func (s *Store) prepare(drv string) {
 	if builds > 0 && s.events != nil {
 		send(s.events, frame{ExpectedBuilds: builds, Status: fmt.Sprintf("Pasiv: planning %d builds", builds)})
 	}
+	if builds > 0 && warm != nil {
+		warm(builds)
+	}
 	// A single signed closure per cache deduplicates shared references
 	// and lets libnix announce path and byte totals before streaming.
 	for cache, b := range batches {
@@ -151,12 +154,26 @@ func (s *Store) prepare(drv string) {
 }
 
 func (s *Store) build(drv string, launch func(Job) Extent) []string {
-	s.prepare(drv)
 	g := buildGraph{launch: launch}
-	g.base = *s
+	base := *s
 	if s.events != nil {
-		g.base.events = &eventWriter{out: s.events}
+		base.events = &eventWriter{out: s.events}
 	}
+	var warm func(int)
+	if launch == nil && s.Current.ID != "" {
+		var queue *standbys
+		defer func() {
+			if queue != nil {
+				queue.close()
+			}
+		}()
+		warm = func(n int) {
+			queue = newStandbys(base, n)
+			g.launch = queue.launch
+		}
+	}
+	base.prepare(drv, warm)
+	g.base = base
 	paths := g.run(drv)
 	s.refresh()
 	return paths

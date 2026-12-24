@@ -88,6 +88,14 @@ func (c Config) weirStream() io.ReadWriteCloser {
 	req.Header.Set("Connection", "Upgrade")
 	req.Header.Set("Upgrade", "weirwall/1")
 	res := must(client.Do(req))
+	// Other sessions can race a refill, and the previous stream can
+	// still be closing. Retry admission only, never a submitted request.
+	deadline := time.Now().Add(15 * time.Second)
+	for delay := 50 * time.Millisecond; res.StatusCode == http.StatusTooManyRequests && time.Now().Before(deadline); delay = min(2*delay, time.Second) {
+		res.Body.Close()
+		time.Sleep(delay)
+		res = must(client.Do(req))
+	}
 	stream, ok := res.Body.(io.ReadWriteCloser)
 	if res.StatusCode != http.StatusSwitchingProtocols || !ok || !strings.EqualFold(res.Header.Get("Upgrade"), "weirwall/1") {
 		res.Body.Close()
@@ -97,6 +105,7 @@ func (c Config) weirStream() io.ReadWriteCloser {
 }
 
 type buildEvent struct {
+	Ready    bool   `cbor:"ready,omitempty"`
 	Released bool   `cbor:"released,omitempty"`
 	Lock     bool   `cbor:"lock,omitempty"`
 	Unlock   bool   `cbor:"unlock,omitempty"`
@@ -107,7 +116,13 @@ type buildEvent struct {
 }
 
 func (s *Store) launch(job Job) Extent {
-	status(s.events, "Pasiv: starting a disposable builder for "+job.Drv)
+	return s.runBuilder(job, nil)
+}
+
+func (s *Store) runBuilder(job Job, ready func() (Job, bool)) Extent {
+	if ready == nil {
+		status(s.events, "Pasiv: starting a disposable builder for "+job.Drv)
+	}
 	pool := s.ensureResults()
 	conn := s.weirStream()
 	defer conn.Close()
@@ -117,7 +132,11 @@ func (s *Store) launch(job Job) Extent {
 	}
 	dec, enc := cbor.NewDecoder(conn), cbor.NewEncoder(conn)
 	slot, lease := s.leaseResult(job.View)
-	request := map[string]any{"job": base64.RawStdEncoding.EncodeToString(jsonBytes(job)), "pool": pool, "slot": slot}
+	request := map[string]any{"pool": pool, "slot": slot}
+	if ready == nil {
+		request["job"] = base64.RawStdEncoding.EncodeToString(jsonBytes(job))
+	}
+	cancelled := false
 	if s.Current.ID != "" {
 		request["preboot"] = s.Current.descriptor()
 	}
@@ -139,10 +158,26 @@ func (s *Store) launch(job Job) Extent {
 		if event.Error != "" {
 			if event.Released && result.Length == 0 {
 				check(os.Remove(lease))
+				if cancelled {
+					return Extent{}
+				}
 			}
 			panic(fmt.Errorf("build weir failed for %s: %s", job.Drv, cleanLog([]byte(event.Error))))
 		}
 		switch {
+		case event.Ready:
+			require(ready != nil && unlock == nil, "unexpected builder readiness")
+			var ok bool
+			job, ok = ready()
+			ready = nil
+			if !ok {
+				cancelled = true
+				check(enc.Encode(nil))
+				continue
+			}
+			save(lease, job.View)
+			status(s.events, "Pasiv: assigned a prebooted builder to "+job.Drv)
+			check(enc.Encode(base64.RawStdEncoding.EncodeToString(jsonBytes(job))))
 		case event.Lock:
 			require(unlock == nil, "nested builder grant lock")
 			unlock = lock(s.State + "/builder-grants.lock")
@@ -159,6 +194,7 @@ func (s *Store) launch(job Job) Extent {
 			check(os.Remove(lease))
 			return result
 		default:
+			require(ready == nil && !cancelled, "unassigned builder returned output")
 			n := event.Length
 			if job.Fetch != nil {
 				require(n <= block+maxSourceNAR, "oversized fetch result")
