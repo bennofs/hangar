@@ -78,6 +78,7 @@ pub fn create_vm(
     source: Option<(&Vm, BTreeMap<String, File>)>,
 ) -> Result<Value> {
     let pool = startup_pool()?;
+    let grant_source = source.as_ref().map(|(src, _)| src.id.clone());
     let mut conn = shared().lock();
     let tx = write_tx(&mut conn)?;
     let mut vm = Vm::with_id(ns, machine, free_id(&tx, pool)?, pool.width())?;
@@ -107,6 +108,9 @@ pub fn create_vm(
         )?;
         assign_lease(&tx, vm)?;
         write_status(&tx, vm)?;
+        if let Some(src) = &grant_source {
+            copy_volume_grants(&tx, src, &vm.id)?;
+        }
         tx.execute("DELETE FROM storage_journal WHERE vm=?", [vm.storage()])?;
         tx.commit()?;
         Ok(())
@@ -226,6 +230,23 @@ pub fn copy_spec(src: &Vm) -> Machine {
         }
     }
     m
+}
+
+fn copy_volume_grants(tx: &WriteTx<'_>, src: &str, dst: &str) -> Result<()> {
+    for mut owner in all_vms(tx)? {
+        let mut changed = false;
+        for volume in owner.machine.volumes.values_mut() {
+            if let Some(grant) = volume.share.get(src).copied() {
+                volume.share.insert(dst.to_owned(), grant);
+                changed = true;
+            }
+        }
+        if changed {
+            owner.generation += 1;
+            write_spec(tx, &mut owner)?;
+        }
+    }
+    Ok(())
 }
 
 pub fn validate_update(conn: &Connection, before: &Vm, change: &SpecUpdate) -> Result<Vm> {

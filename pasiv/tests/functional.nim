@@ -560,6 +560,9 @@ example "Clone only owned volumes and recheck disk permissions for copies":
   expectError("update", %*{"kind":"vm","id":owner,"generation":revoke["generation"],"spec":revoke["spec"]})
   expectError("delete", %*{"kind":"vm","id":owner})
   let clone = api("copy", %*{"vm":reader})["vm"].str
+  doAssert vm(owner)["spec"]["volumes"]["logs"]["share"][clone] == %"ro"
+  doAssert vm(owner)["spec"]["volumes"]["root"]["share"][clone] == %"rw"
+  doAssert vm(clone)["spec"]["disk"] == vm(reader)["spec"]["disk"]
   expectError("start", %*{"vm":clone,"initrd":true})
   deleteVm(clone)
   deleteVm(reader)
