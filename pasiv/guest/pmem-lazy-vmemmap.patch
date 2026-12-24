@@ -87,15 +87,16 @@ index e5951ba..583a9b3 100644
   * @ops: method table
   * @owner: an opaque pointer identifying the entity that manages this
   *	instance.  Used by various helpers to make sure that no
-@@ -131,6 +134,7 @@ struct dev_pagemap {
+@@ -131,6 +134,8 @@ struct dev_pagemap {
  	enum memory_type type;
  	unsigned int flags;
  	unsigned long vmemmap_shift;
 +	struct page *vmemmap_shared_page;
++	struct page *vmemmap_shared_pmd;
  	const struct dev_pagemap_ops *ops;
  	void *owner;
  	int nr_range;
-@@ -213,6 +217,7 @@ void *devm_memremap_pages(struct device *dev, struct dev_pagemap *pgmap);
+@@ -213,6 +218,7 @@ void *devm_memremap_pages(struct device *dev, struct dev_pagemap *pgmap);
  void devm_memunmap_pages(struct device *dev, struct dev_pagemap *pgmap);
  struct dev_pagemap *get_dev_pagemap(unsigned long pfn);
  bool pgmap_pfn_valid(struct dev_pagemap *pgmap, unsigned long pfn);
@@ -103,7 +104,7 @@ index e5951ba..583a9b3 100644
  
  unsigned long memremap_compat_align(void);
  #else
-@@ -256,4 +261,8 @@ static inline void put_dev_pagemap(struct dev_pagemap *pgmap)
+@@ -256,4 +262,8 @@ static inline void put_dev_pagemap(struct dev_pagemap *pgmap)
  		percpu_ref_put(&pgmap->ref);
  }
  
@@ -124,7 +125,7 @@ index 46cb1b0..f85e92d 100644
  #include <linux/memory_hotplug.h>
  #include <linux/memremap.h>
  #include <linux/swap.h>
-@@ -83,6 +84,40 @@ static unsigned long pfn_len(struct dev_pagemap *pgmap, unsigned long range_id)
+@@ -83,6 +84,56 @@ static unsigned long pfn_len(struct dev_pagemap *pgmap, unsigned long range_id)
  		pfn_first(pgmap, range_id)) >> pgmap->vmemmap_shift;
  }
  
@@ -150,12 +151,28 @@ index 46cb1b0..f85e92d 100644
 +		return 0;
 +
 +	pgmap->vmemmap_shared_page = alloc_pages_node(nid, GFP_KERNEL, 0);
++	if (!pgmap->vmemmap_shared_page)
++		return -ENOMEM;
 +
-+	return pgmap->vmemmap_shared_page ? 0 : -ENOMEM;
++#ifdef CONFIG_X86_64
++	if (boot_cpu_has(X86_FEATURE_PSE) &&
++	    IS_ALIGNED(PHYS_PFN(range->start | range_len(range)),
++		       PMD_SIZE / sizeof(struct page)))
++		pgmap->vmemmap_shared_pmd =
++			alloc_pages_node(nid,
++					 GFP_KERNEL | __GFP_COMP | __GFP_NOWARN,
++					 PMD_ORDER);
++#endif
++
++	return 0;
 +}
 +
 +static inline void pgmap_vmemmap_shared_page_free(struct dev_pagemap *pgmap)
 +{
++	if (pgmap->vmemmap_shared_pmd) {
++		__free_pages(pgmap->vmemmap_shared_pmd, PMD_ORDER);
++		pgmap->vmemmap_shared_pmd = NULL;
++	}
 +	if (pgmap->vmemmap_shared_page) {
 +		put_page(pgmap->vmemmap_shared_page);
 +		pgmap->vmemmap_shared_page = NULL;
@@ -165,7 +182,7 @@ index 46cb1b0..f85e92d 100644
  static void pageunmap_range(struct dev_pagemap *pgmap, int range_id)
  {
  	struct range *range = &pgmap->ranges[range_id];
-@@ -93,8 +128,9 @@ static void pageunmap_range(struct dev_pagemap *pgmap, int range_id)
+@@ -93,8 +144,9 @@ static void pageunmap_range(struct dev_pagemap *pgmap, int range_id)
  
  	/* pages are dead and unused, undo the arch mapping */
  	mem_hotplug_begin();
@@ -177,7 +194,7 @@ index 46cb1b0..f85e92d 100644
  	if (pgmap->type == MEMORY_DEVICE_PRIVATE) {
  		__remove_pages(PHYS_PFN(range->start),
  			       PHYS_PFN(range_len(range)), NULL);
-@@ -123,6 +159,7 @@ void memunmap_pages(struct dev_pagemap *pgmap)
+@@ -123,6 +175,7 @@ void memunmap_pages(struct dev_pagemap *pgmap)
  
  	for (i = 0; i < pgmap->nr_range; i++)
  		pageunmap_range(pgmap, i);
@@ -185,7 +202,7 @@ index 46cb1b0..f85e92d 100644
  	percpu_ref_exit(&pgmap->ref);
  
  	WARN_ONCE(pgmap->altmap.alloc, "failed to free all reserved pages\n");
-@@ -310,6 +347,9 @@ void *memremap_pages(struct dev_pagemap *pgmap, int nid)
+@@ -310,6 +363,9 @@ void *memremap_pages(struct dev_pagemap *pgmap, int nid)
  		break;
  	case MEMORY_DEVICE_FS_DAX:
  		params.pgprot = pgprot_decrypted(params.pgprot);
@@ -195,7 +212,7 @@ index 46cb1b0..f85e92d 100644
  		break;
  	case MEMORY_DEVICE_GENERIC:
  		break;
-@@ -324,8 +364,10 @@ void *memremap_pages(struct dev_pagemap *pgmap, int nid)
+@@ -324,8 +380,10 @@ void *memremap_pages(struct dev_pagemap *pgmap, int nid)
  	init_completion(&pgmap->done);
  	error = percpu_ref_init(&pgmap->ref, dev_pagemap_percpu_release, 0,
  				GFP_KERNEL);
@@ -251,7 +268,7 @@ index 4e00624..a288c92 100644
  void __ref memmap_init_zone_device(struct zone *zone,
  				   unsigned long start_pfn,
  				   unsigned long nr_pages,
-@@ -1140,6 +1166,15 @@ void __ref memmap_init_zone_device(struct zone *zone,
+@@ -1140,6 +1166,21 @@ void __ref memmap_init_zone_device(struct zone *zone,
  		nr_pages = end_pfn - start_pfn;
  	}
  
@@ -261,13 +278,19 @@ index 4e00624..a288c92 100644
 +		for (int i = 0; i < PAGE_SIZE / sizeof(struct page); i++)
 +			init_fsdax_page_template(page + i, start_pfn + i,
 +						 nid, pgmap);
++		if (pgmap->vmemmap_shared_pmd) {
++			char *dst = page_address(pgmap->vmemmap_shared_pmd);
++
++			for (unsigned int i = 0; i < (1U << PMD_ORDER); i++)
++				copy_page(dst + (i << PAGE_SHIFT), page);
++		}
 +		goto pageblock_init;
 +	}
 +
  	for (pfn = start_pfn; pfn < end_pfn; pfn += pfns_per_compound) {
  		struct page *page = pfn_to_page(pfn);
  
-@@ -1155,6 +1190,7 @@ void __ref memmap_init_zone_device(struct zone *zone,
+@@ -1155,6 +1196,7 @@ void __ref memmap_init_zone_device(struct zone *zone,
  				     compound_nr_pages(pfn, altmap, pgmap));
  	}
  
@@ -288,7 +311,7 @@ index 032a814..a48f98d 100644
  
  #include "internal.h"
  
-@@ -178,7 +179,8 @@ pte_t * __meminit vmemmap_pte_populate(pmd_t *pmd, unsigned long addr, int node,
+@@ -178,7 +180,8 @@ pte_t * __meminit vmemmap_pte_populate(pmd_t *pmd, unsigned long addr, int node,
  			if (flags & VMEMMAP_POPULATE_PAGEREF)
  				get_page(pfn_to_page(ptpfn));
  		}
@@ -298,11 +321,103 @@ index 032a814..a48f98d 100644
  		set_pte_at(&init_mm, addr, pte, entry);
  	}
  	return pte;
-@@ -302,6 +305,58 @@ int __meminit vmemmap_populate_basepages(unsigned long start, unsigned long end,
+@@ -302,6 +305,161 @@ int __meminit vmemmap_populate_basepages(unsigned long start, unsigned long end,
  	return vmemmap_populate_range(start, end, node, altmap, -1, 0);
  }
  
 +#ifdef CONFIG_ZONE_DEVICE
++#ifdef CONFIG_X86_64
++static int __meminit vmemmap_populate_fsdax_pmd(unsigned long start,
++						unsigned long end, int node,
++						struct page *shared_pmd)
++{
++	pmd_t entry = pmd_mkhuge(pfn_pmd(page_to_pfn(shared_pmd),
++					 PAGE_KERNEL_RO));
++	unsigned long addr;
++
++	for (addr = start; addr < end; addr += PMD_SIZE) {
++		pgd_t *pgd = vmemmap_pgd_populate(addr, node);
++		p4d_t *p4d;
++		pud_t *pud;
++		pmd_t *pmd;
++
++		if (!pgd)
++			return -ENOMEM;
++		p4d = vmemmap_p4d_populate(pgd, addr, node);
++		if (!p4d)
++			return -ENOMEM;
++		pud = vmemmap_pud_populate(p4d, addr, node);
++		if (!pud)
++			return -ENOMEM;
++		pmd = pmd_offset(pud, addr);
++		if (pmd_none(pmdp_get(pmd))) {
++			get_page(shared_pmd);
++			set_pmd(pmd, entry);
++		}
++	}
++	return 0;
++}
++
++/*
++ * Split a shared 2 MiB read-only vmemmap PMD into 4 KiB PTEs on demand,
++ * materializing the target 4 KiB page directly. Returns 0 if materialized,
++ * 1 if the PMD was already split (caller should proceed with PTE replacement),
++ * or -ENOMEM on allocation failure.
++ */
++static int __vmemmap_materialize_pmd(struct dev_pagemap *pgmap,
++				     unsigned long addr)
++{
++	struct page *template = pgmap->vmemmap_shared_page;
++	struct page *shared_pmd = pgmap->vmemmap_shared_pmd;
++	struct page *candidate, *pte_page;
++	unsigned long pmd_addr = addr & PMD_MASK;
++	unsigned int idx = pte_index(addr);
++	int nid = page_to_nid(shared_pmd);
++	pgd_t *pgd = pgd_offset_k(addr);
++	p4d_t *p4d = p4d_offset(pgd, addr);
++	pud_t *pud = pud_offset(p4d, addr);
++	pmd_t *pmd = pmd_offset(pud, addr);
++	pte_t *pte_table;
++
++	if (!pmd_leaf(pmdp_get(pmd)))
++		return 1;
++
++	candidate = alloc_pages_node(nid, GFP_KERNEL, 0);
++	if (!candidate)
++		return -ENOMEM;
++	pte_page = alloc_pages_node(nid, GFP_KERNEL | __GFP_ZERO, 0);
++	if (!pte_page) {
++		__free_pages(candidate, 0);
++		return -ENOMEM;
++	}
++	copy_page(page_address(candidate), page_address(template));
++	pte_table = page_address(pte_page);
++	kernel_pte_init(pte_table);
++	for (unsigned int i = 0; i < PTRS_PER_PTE; i++) {
++		if (i == idx)
++			pte_table[i] = mk_pte(candidate, PAGE_KERNEL);
++		else
++			pte_table[i] = mk_pte(template, PAGE_KERNEL_RO);
++	}
++
++	spin_lock(&init_mm.page_table_lock);
++	if (!pmd_leaf(pmdp_get(pmd)) || pmd_page(pmdp_get(pmd)) != shared_pmd) {
++		spin_unlock(&init_mm.page_table_lock);
++		__free_pages(pte_page, 0);
++		__free_pages(candidate, 0);
++		return 1;
++	}
++	page_ref_add(template, PTRS_PER_PTE - 1);
++	smp_wmb();
++	pmd_populate_kernel(&init_mm, pmd, pte_table);
++	flush_tlb_kernel_range(pmd_addr, pmd_addr + PMD_SIZE);
++	__free_pages(shared_pmd, PMD_ORDER);
++	spin_unlock(&init_mm.page_table_lock);
++
++	return 0;
++}
++#endif
++
 +static int __vmemmap_materialize_page(struct page *page)
 +{
 +	unsigned long addr = PAGE_ALIGN_DOWN((unsigned long)page);
@@ -345,9 +460,20 @@ index 032a814..a48f98d 100644
 +	if (!pgmap_vmemmap_optimizable(pgmap))
 +		return 0;
 +
-+	for (unsigned long addr = (unsigned long)page; addr < end; addr += PAGE_SIZE)
++	for (unsigned long addr = (unsigned long)page; addr < end; addr += PAGE_SIZE) {
++#ifdef CONFIG_X86_64
++		if (pgmap->vmemmap_shared_pmd) {
++			int err = __vmemmap_materialize_pmd(pgmap, addr);
++			if (err <= 0) {
++				if (err)
++					return err;
++				continue;
++			}
++		}
++#endif
 +		if (__vmemmap_materialize_page((struct page *)addr))
 +			return -ENOMEM;
++	}
 +
 +	return 0;
 +}
@@ -357,17 +483,23 @@ index 032a814..a48f98d 100644
  /*
   * Write protect the mirrored tail page structs for HVO. This will be
   * called from the hugetlb code when gathering and initializing the
-@@ -517,7 +570,12 @@ struct page * __meminit __populate_section_memmap(unsigned long pfn,
+@@ -517,7 +675,18 @@ struct page * __meminit __populate_section_memmap(unsigned long pfn,
  		!IS_ALIGNED(nr_pages, PAGES_PER_SUBSECTION)))
  		return NULL;
  
 -	if (vmemmap_can_optimize(altmap, pgmap))
-+	if (pgmap_vmemmap_optimizable(pgmap))
-+		r = vmemmap_populate_range(start, end, nid, NULL,
-+					   page_to_pfn(pgmap->vmemmap_shared_page),
-+					   VMEMMAP_POPULATE_FSDAX_SHARED |
-+					   VMEMMAP_POPULATE_PAGEREF);
-+	else if (vmemmap_can_optimize(altmap, pgmap))
++	if (pgmap_vmemmap_optimizable(pgmap)) {
++#ifdef CONFIG_X86_64
++		if (pgmap->vmemmap_shared_pmd && IS_ALIGNED(start | end, PMD_SIZE))
++			r = vmemmap_populate_fsdax_pmd(start, end, nid,
++						       pgmap->vmemmap_shared_pmd);
++		else
++#endif
++			r = vmemmap_populate_range(start, end, nid, NULL,
++						   page_to_pfn(pgmap->vmemmap_shared_page),
++						   VMEMMAP_POPULATE_FSDAX_SHARED |
++						   VMEMMAP_POPULATE_PAGEREF);
++	} else if (vmemmap_can_optimize(altmap, pgmap))
  		r = vmemmap_populate_compound_pages(pfn, start, end, nid, pgmap);
  	else
  		r = vmemmap_populate(start, end, nid, altmap);
