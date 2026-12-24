@@ -910,9 +910,10 @@ fn slot(vm: &Vm) -> String {
         },
         machine.boot.interfaces,
     );
-    // Cloud Hypervisor's copy-on-write restore requires fixed RAM.
-    if machine.boot.backend == Backend::CloudHypervisor {
-        name.push_str(&format!("-{}mib", vm.runtime.memory));
+    // Cloud Hypervisor's copy-on-write restore requires fixed RAM. Firecracker
+    // tools checkpoints also have a fixed initial RAM layout.
+    if machine.boot.backend == Backend::CloudHypervisor || vm.mode() == BootMode::Initrd {
+        name.push_str(&format!("-{}mib", devices::boot_mib(vm)));
     }
     name
 }

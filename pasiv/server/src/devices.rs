@@ -331,7 +331,11 @@ pub fn boot_mib(vm: &Vm) -> u64 {
     }
     memory.min(match vm.mode() {
         BootMode::Linux | BootMode::Exec => 256,
-        BootMode::Initrd | BootMode::Uefi | BootMode::Windows => memory,
+        BootMode::Initrd => match vm.machine.targets.memory_mib {
+            0 => memory,
+            mib => mib.max(512),
+        },
+        BootMode::Uefi | BootMode::Windows => memory,
     })
 }
 
@@ -635,19 +639,18 @@ mod tests {
     }
 
     #[test]
-    fn tools_ignore_disk_memory_targets() -> Result<()> {
+    fn tools_use_configured_memory_targets() -> Result<()> {
         for backend in [Backend::Firecracker, Backend::CloudHypervisor] {
             let mut v = Vm::new("tools", Machine::default())?;
             v.machine.boot.backend = backend;
             v.live.observed.active = Some(BootMode::Initrd);
-            for requested in [0, 256, 1536] {
+            for (requested, expected) in [(0, None), (256, Some(512)), (1536, Some(1536))] {
                 v.machine.targets.memory_mib = requested;
                 supervisor::capacity(&mut v)?;
                 let host = supervisor::host_capacity()?.1;
-                // No VMM socket exists here. Tools must never request hotplug.
-                apply_memory(&mut v)?;
-                assert_eq!(v.live.observed.plugged_mib, Some(host));
-                assert_eq!(target_mib(&v), host);
+                let expected = expected.unwrap_or(host);
+                assert_eq!(boot_mib(&v), expected);
+                assert_eq!(target_mib(&v), expected);
             }
             v.live.observed.active = Some(BootMode::Linux);
             supervisor::capacity(&mut v)?;
@@ -665,7 +668,7 @@ mod tests {
         v.machine.targets.memory_mib = 256;
         assert_eq!(target_mib(v), 256);
         v.live.observed.active = Some(BootMode::Initrd);
-        assert_eq!(target_mib(v), 4098);
+        assert_eq!(target_mib(v), 512);
         for mib in [1, 254, 513, 4100] {
             v.machine.targets.memory_mib = mib;
             assert!(validate_memory(&v.machine, v.runtime.memory).is_err());

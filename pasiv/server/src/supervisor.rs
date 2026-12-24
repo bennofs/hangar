@@ -1402,11 +1402,14 @@ pub fn host_capacity() -> Result<(u16, u64)> {
 
 pub(super) fn capacity(v: &mut Vm) -> Result<()> {
     (v.runtime.cpus, v.runtime.memory) = host_capacity()?;
-    if v.mode() != BootMode::Initrd
-        && v.machine.boot.backend == Backend::CloudHypervisor
+    if v.machine.boot.backend == Backend::CloudHypervisor
         && v.machine.targets.memory_mib != 0
     {
-        v.runtime.memory = v.machine.targets.memory_mib;
+        v.runtime.memory = if v.mode() == BootMode::Initrd {
+            v.machine.targets.memory_mib.max(512)
+        } else {
+            v.machine.targets.memory_mib
+        };
     }
     Ok(())
 }

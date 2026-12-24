@@ -283,20 +283,20 @@ example "Tools use host RAM and disk boots honor the configured target":
         expectError("update", %*{"kind": "vm", "id": id, "generation": 2, "spec": spec})
       destroy(id)
 
-example "Reuse tools templates across disk RAM targets with the same NIC count":
+example "Use configured RAM and distinct tools templates with the same NIC count":
   if hostMiB() >= 1024:
     let templates = storage / "templates"
-    let marker = templates / "firecracker-plain-tools-2nic" / "hash"
+    let defaultMarker = templates / ("firecracker-plain-tools-2nic-" & $hostMiB() & "mib") / "hash"
     let id = createVm()
     api("start", %*{"vm": id, "initrd": true})
-    let built = getLastModificationTime(marker)
+    let built = getLastModificationTime(defaultMarker)
     api("stop", %*{"vm": id})
     for count in [10, 2, 10]:
       updateVm(id, vm(id)["generation"].getInt, %*{"interfaces": count, "memory_mib": 768})
       api("start", %*{"vm": id, "initrd": true})
-      doAssert status(id)["memory_mib"] == %hostMiB()
-      doAssert getLastModificationTime(marker) == built
-      doAssert fileExists(templates / ("firecracker-plain-tools-" & $count & "nic") / "hash")
+      doAssert status(id)["memory_mib"] == %768
+      doAssert getLastModificationTime(defaultMarker) == built
+      doAssert fileExists(templates / ("firecracker-plain-tools-" & $count & "nic-768mib") / "hash")
       api("stop", %*{"vm": id})
     deleteVm(id)
 
