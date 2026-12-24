@@ -239,10 +239,12 @@ impl Supervisor {
                     });
                 }
                 if vm.runtime.gate.is_none() {
-                    vm.runtime.gate = Some(devices::gate_watch(vm)?);
+                    vm.runtime.gate = devices::gate_watch(vm)?;
                 }
-                gate = Some(fds.len());
-                fds.push(readable(vm.runtime.gate.as_ref().unwrap()));
+                if let Some(s) = vm.runtime.gate.as_ref() {
+                    gate = Some(fds.len());
+                    fds.push(readable(s));
+                }
             }
         }
 

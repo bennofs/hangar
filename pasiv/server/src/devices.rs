@@ -456,6 +456,17 @@ const GATE_SUCCESS: u8 = b'A';
 const GATE_RESTORED: u8 = b'B';
 const GATE_FAILED: u8 = b'E';
 
+pub(super) fn has_gate(vm: &Vm, state: Option<&Path>) -> bool {
+    match state {
+        Some(dir) => dir.join("pmem").is_file(),
+        None => vm.machine.guest_checkpoint,
+    }
+}
+
+pub fn gate_active(vm: &Vm) -> bool {
+    vm.dir().join("pmem.sock").exists()
+}
+
 pub(super) fn gate_start(vm: &Vm, state: Option<&Path>) -> Result<()> {
     let initial = match state {
         Some(dir) => fs::read_to_string(dir.join("pmem"))?,
@@ -485,17 +496,26 @@ pub(super) fn gate_cleanup(vm: &Vm) -> Result<()> {
     ignore_not_found(fs::remove_file(vm.dir().join("pmem.sock")))
 }
 
-pub fn gate_watch(vm: &Vm) -> Result<Arc<UnixStream>> {
+pub fn gate_watch(vm: &Vm) -> Result<Option<Arc<UnixStream>>> {
+    if !gate_active(vm) {
+        return Ok(None);
+    }
     let mut s = UnixStream::connect(vm.dir().join("pmem.sock"))?;
     s.write_all(b"W")?;
-    Ok(Arc::new(s))
+    Ok(Some(Arc::new(s)))
 }
 
 pub fn gate_pending(vm: &Vm) -> Result<bool> {
+    if !gate_active(vm) {
+        return Ok(false);
+    }
     Ok(gate_command(vm, GATE_PENDING)?[1] == GATE_PENDING)
 }
 
 pub fn gate_complete(vm: &Vm, success: bool) -> Result<()> {
+    if !gate_active(vm) {
+        return Ok(());
+    }
     let result = if success { GATE_SUCCESS } else { GATE_FAILED };
     ensure!(
         gate_command(vm, result)?[1] == result,
@@ -506,7 +526,11 @@ pub fn gate_complete(vm: &Vm, success: bool) -> Result<()> {
 
 // Save the last page even for API snapshots. A restored VM may still be
 // reading its result. Only the triggering round gets the restored byte.
-pub fn gate_snapshot(vm: &Vm, requested: bool) -> Result<[u8; 2]> {
+pub fn gate_snapshot(vm: &Vm, requested: bool) -> Result<Option<[u8; 2]>> {
+    if !gate_active(vm) {
+        ensure!(!requested, "guest checkpoints are disabled for this VM");
+        return Ok(None);
+    }
     let mut state = gate_command(vm, GATE_PENDING)?;
     if requested {
         ensure!(state[1] == GATE_PENDING, "missing guest request");
@@ -514,7 +538,7 @@ pub fn gate_snapshot(vm: &Vm, requested: bool) -> Result<[u8; 2]> {
     } else if state[1] == GATE_PENDING {
         state[1] = GATE_FAILED;
     }
-    Ok(state)
+    Ok(Some(state))
 }
 
 fn gate_command(vm: &Vm, cmd: u8) -> Result<[u8; 2]> {

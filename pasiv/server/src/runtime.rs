@@ -244,15 +244,17 @@ pub fn snapshot(vm: &Vm, dest: &Path, saved: &crate::Saved) -> Result<()> {
 }
 
 // The VMM has finished writing. Guests can resume before this step.
-pub fn finish_snapshot(vm: &Vm, dest: &Path, gate: [u8; 2]) -> Result<()> {
+pub fn finish_snapshot(vm: &Vm, dest: &Path, gate: Option<[u8; 2]>) -> Result<()> {
     let save = vm.dir().join("jail/save");
     let state = dest.join("state");
     ignore_not_found(fs::remove_dir_all(&state))?;
     fs::create_dir(&state)?;
-    let mut marker = File::create_new(state.join("pmem"))?;
-    marker.write_all(&gate)?;
-    marker.set_permissions(fs::Permissions::from_mode(0o444))?;
-    marker.sync_all()?;
+    if let Some(gate) = gate {
+        let mut marker = File::create_new(state.join("pmem"))?;
+        marker.write_all(&gate)?;
+        marker.set_permissions(fs::Permissions::from_mode(0o444))?;
+        marker.sync_all()?;
+    }
     let ram = ram_file(vm.machine.boot.backend);
     for entry in fs::read_dir(&save)? {
         let entry = entry?;
@@ -395,10 +397,13 @@ fn launch(
             vm.dir().display()
         ));
     }
+    let use_gate = devices::has_gate(vm, state);
     let bg_prepare = if building {
-        devices::gate_start(vm, state)?;
+        if use_gate {
+            devices::gate_start(vm, state)?;
+        }
         None
-    } else {
+    } else if use_gate {
         // Overlap checkpoint gate startup with netns creation, and start
         // veth/firewall/route setup in the background as soon as the netns exists.
         let (gate_res, prep_res) = std::thread::scope(|s| {
@@ -427,10 +432,18 @@ fn launch(
             }
             (Ok(()), Err(e)) | (Err(_), Err(e)) => return Err(e),
         }
+    } else {
+        network::create_namespace(vm).context("preparing VM network namespace")?;
+        let vm_net = vm.clone();
+        Some(std::thread::spawn(move || {
+            network::finish_prepare(&vm_net).context("preparing VM network namespace")
+        }))
     };
-    property(&format!("BindsTo={}", devices::gate_unit(vm)));
-    property(&format!("After={}", devices::gate_unit(vm)));
-    property(&format!("BindPaths={}/pmem/gate:/pmem", vm.dir().display()));
+    if use_gate {
+        property(&format!("BindsTo={}", devices::gate_unit(vm)));
+        property(&format!("After={}", devices::gate_unit(vm)));
+        property(&format!("BindPaths={}/pmem/gate:/pmem", vm.dir().display()));
+    }
     property(&format!("RootDirectory={}", jail.display()));
     property(&format!("NetworkNamespacePath=/run/netns/{}", vm.iface()));
     bind_closure(&mut cmd, "PASIV_CLOSURE")?;
@@ -624,7 +637,9 @@ fn configure(vm: &Vm, kvm: Option<&str>) -> Result<()> {
                 json!({"iface_id":name,"host_dev_name":format!("tap{i}"),"guest_mac":vm.mac(i)}),
             )?;
         }
-        put("/pmem/gate", json!({"id":"gate","path_on_host":"/pmem"}))?;
+        if machine.guest_checkpoint {
+            put("/pmem/gate", json!({"id":"gate","path_on_host":"/pmem"}))?;
+        }
         put("/vsock", json!({"guest_cid":3,"uds_path":"/io/vsock"}))?;
         put(
             "/balloon",
@@ -632,10 +647,13 @@ fn configure(vm: &Vm, kvm: Option<&str>) -> Result<()> {
         )?;
         put("/actions", json!({"action_type":"InstanceStart"}))?;
     } else {
+        let mut pmem = Vec::new();
+        if machine.guest_checkpoint {
+            pmem.push(json!({"file":"/pmem"}));
+        }
         let mut config = json!({
             "cpus":{"boot_vcpus":vm.runtime.cpus,"max_vcpus":vm.runtime.cpus,"nested":machine.boot.nested},
             "memory":{"size":base<<20},
-            "pmem":[{"file":"/pmem"}],
             "disks":[{"id":"d0","path":"/disk0","image_type":"Raw","readonly":vm.live.devices["disk"].ro}],
             "serial":{"mode":"Tty"}, "console":{"mode":"Off"},
             "net":(0..machine.boot.interfaces).map(|i|json!({"tap":format!("tap{i}"),"mac":vm.mac(i)})).collect::<Vec<_>>()
@@ -643,10 +661,7 @@ fn configure(vm: &Vm, kvm: Option<&str>) -> Result<()> {
         if vm.mode().firmware() {
             for (id, a) in &vm.live.devices {
                 if id != "disk" {
-                    config["pmem"]
-                        .as_array_mut()
-                        .unwrap()
-                        .push(devices::ch_config(id, a));
+                    pmem.push(devices::ch_config(id, a));
                 }
             }
             config["payload"] = json!({"firmware":"/firmware"});
@@ -657,6 +672,9 @@ fn configure(vm: &Vm, kvm: Option<&str>) -> Result<()> {
         } else {
             config["payload"] = json!({"kernel":"/kernel","initramfs":"/initrd","cmdline":cmdline});
             config["vsock"] = json!({"cid":3,"socket":"/io/vsock"});
+        }
+        if !pmem.is_empty() {
+            config["pmem"] = Value::Array(pmem);
         }
         config["balloon"] = json!({"size":0,"deflate_on_oom":true,"free_page_reporting":true});
         put("/api/v1/vm.create", config)?;
@@ -803,7 +821,7 @@ fn generate(vm: &mut Vm, kvm: Option<&str>, dir: &Path) -> Result<()> {
     save_memory(vm)?;
     // Close all staging writers before publishing shared, root-owned files.
     release_units(vm)?;
-    finish_snapshot(vm, dir, *b"-E")
+    finish_snapshot(vm, dir, vm.machine.guest_checkpoint.then_some(*b"-E"))
 }
 
 fn valid(dir: &Path, hash: &str, backend: Backend) -> bool {
@@ -849,7 +867,7 @@ fn fingerprint(vm: &Vm, kvm: Option<&str>) -> Result<String> {
         })
         .collect();
     let inputs = (
-        "pasiv-boot-v6",
+        "pasiv-boot-v7",
         env::var("PASIV_GUEST")?,
         binary(vm)?.canonicalize()?,
         fs::read_to_string("/proc/version")?,
@@ -858,6 +876,7 @@ fn fingerprint(vm: &Vm, kvm: Option<&str>) -> Result<String> {
         vm.runtime.cpus,
         vm.runtime.memory,
         devices::boot_mib(vm),
+        vm.machine.guest_checkpoint,
         vm.machine.boot.interfaces,
         vm.live.devices["disk"].size,
         vm.live.devices["disk"].ro,

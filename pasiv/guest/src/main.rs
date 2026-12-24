@@ -68,7 +68,7 @@ fn init() -> Result<()> {
         send(&mut socket, &None::<String>)?;
     }
     while !std::path::Path::new("/dev/vda").try_exists()? {
-        thread::sleep(Duration::from_millis(10));
+        thread::sleep(Duration::from_millis(1));
     }
     mount("devpts", "/dev/pts", "devpts", MountFlags::empty())?;
     let initrd = cmdline
@@ -304,13 +304,22 @@ fn uplink(link: Uplink) -> Result<()> {
     // The host already allocated these addresses. Skip DAD only while
     // installing the lease, preserving the guest policy for later addresses.
     with_ipv6_setting_zero("accept_dad", || {
-        ip_command("link set eth0 up")?;
-        ip_command(&format!("addr replace {guest_v4}/{bits} dev eth0"))?;
-        ip_command(&format!("-6 addr replace {guest_v6}/64 dev eth0"))?;
-        ip_command(&format!(
-            "-4 route replace default via {gateway_v4} dev eth0"
-        ))?;
-        ip_command("-6 route replace default via fe80::1 dev eth0")?;
+        let script = format!(
+            "/run/busybox ip link set eth0 up\n\
+             /run/busybox ip addr replace {guest_v4}/{bits} dev eth0\n\
+             /run/busybox ip -6 addr replace {guest_v6}/64 dev eth0\n\
+             /run/busybox ip -4 route replace default via {gateway_v4} dev eth0\n\
+             /run/busybox ip -6 route replace default via fe80::1 dev eth0\n"
+        );
+        let output = Command::new("/run/busybox")
+            .args(["sh", "-ec", &script])
+            .output()?;
+        ensure!(
+            output.status.success(),
+            "guest uplink setup failed ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
         Ok(())
     })?;
     if managed_dns() {
