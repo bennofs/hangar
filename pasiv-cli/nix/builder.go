@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
+	"time"
 )
 
 func (c Config) Builder(argv []string) {
@@ -18,6 +20,14 @@ func (c Config) Builder(argv []string) {
 		c.fetchWorker(*job.Fetch)
 		return
 	}
+	// /proc/uptime gives a monotonic measurement from the guest kernel boot,
+	// which includes the VM boot and assignment wait before store installation.
+	uptime := strings.Fields(string(must(os.ReadFile("/proc/uptime"))))
+	require(len(uptime) > 0, "missing guest uptime")
+	seconds, err := strconv.ParseFloat(uptime[0], 64)
+	check(err)
+	fmt.Fprintf(os.Stderr, "Pasiv timing: builder_kernel_boot_to_view_install=%s generation=%d\n",
+		time.Duration(seconds*float64(time.Second)).Round(time.Millisecond), job.View.Generation)
 	c.install(job.View)
 	// Only the assigned output paths may be packed for the coordinator.
 	built := strings.Fields(run(nil, "nix", "build", "--store", "local",
