@@ -859,6 +859,19 @@ impl Vm {
         let boot = self.booting();
         let uplink = self.machine.targets.uplink;
         let old = self.runtime.network.clone();
+        let unchanged = |links: &BTreeMap<String, Link>| {
+            !boot
+                && !(uplink == Access::None && self.lease.is_some())
+                && old
+                    .as_ref()
+                    .is_some_and(|(a, l)| *a == uplink && l == links)
+        };
+        if let Some(watch) = watch
+            && let Some(links) = watch.current_links()?
+            && unchanged(links)
+        {
+            return Ok(());
+        }
         let links;
         {
             let _guard = network::lock()?;
@@ -872,12 +885,7 @@ impl Vm {
                 check_generation(self.generation, current.generation)?;
                 snapshot.links
             };
-            if !boot
-                && !(uplink == Access::None && self.lease.is_some())
-                && old
-                    .as_ref()
-                    .is_some_and(|(a, l)| *a == uplink && *l == links)
-            {
+            if unchanged(&links) {
                 return Ok(());
             }
             // A partial host or guest update invalidates the cached topology,
