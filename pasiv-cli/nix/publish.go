@@ -99,12 +99,7 @@ func (s *Store) commitBatch(batch []*publishRequest) {
 			}
 		}
 	}()
-	last := time.Now()
-	lap := func() time.Duration {
-		d := time.Since(last)
-		last = last.Add(d)
-		return d.Round(10 * time.Microsecond)
-	}
+	lap := stopwatch()
 	defer lock(s.State + "/publish.lock")()
 	locked := lap()
 	s.refresh()

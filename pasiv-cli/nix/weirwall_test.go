@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/fxamacker/cbor/v2"
 	"golang.org/x/sys/unix"
@@ -470,5 +471,46 @@ func TestTaskHeaderRingBufferAndGenericTask(t *testing.T) {
 	})
 	if gotOut != "OUT:hello-task" {
 		t.Fatalf("unexpected generic task output: %q", gotOut)
+	}
+}
+
+// The supervisor reports its view installation before the builder starts.
+// Guest start excludes that time, so the reported phases still add up.
+func TestViewTiming(t *testing.T) {
+	want := viewTiming{Prepare: time.Millisecond, Mount: 2 * time.Millisecond, Database: 7 * time.Millisecond, Layers: 3, Paths: 40}
+	var timing jobTiming
+	var exec, done time.Time
+	restored := time.Now().Add(-time.Second)
+	handleTimingEvent("view "+want.String(), &timing, restored, &exec, &done)
+	handleTimingEvent("execute", &timing, restored, &exec, &done)
+	handleTimingEvent("done preboot_to_execute=1s nix_build=2s pack=3ms generation=5", &timing, restored, &exec, &done)
+	if timing.ViewInstall != 10*time.Millisecond || timing.NixBuild != 2*time.Second || timing.Generation != 5 {
+		t.Fatalf("unexpected timing: %+v", timing)
+	}
+	if got := timing.GuestStart + timing.ViewInstall; got != exec.Sub(restored) {
+		t.Fatalf("phases add up to %s, want %s", got, exec.Sub(restored))
+	}
+	if !strings.HasPrefix(timing.ViewSteps, " view_prepare=1ms ") || !strings.Contains(timing.ViewSteps, "view_paths=40") {
+		t.Fatalf("missing steps: %q", timing.ViewSteps)
+	}
+}
+
+// A failed write must leave the previous state intact in either mode.
+func TestStateReplacement(t *testing.T) {
+	for _, role := range []string{"builder", "client"} {
+		c := Config{State: t.TempDir(), Role: role}
+		path := c.State + "/mounted"
+		c.save(path, Mounted{Generation: 1})
+		rejected(t, func() { c.save(path, func() {}) })
+		var m Mounted
+		if !load(path, &m) || m.Generation != 1 {
+			t.Fatalf("%s: lost state after a failed save", role)
+		}
+		if entries := must(os.ReadDir(c.State)); len(entries) != 1 {
+			t.Fatalf("%s: left temporary files: %v", role, entries)
+		}
+	}
+	if (Config{Role: "builder"}).durable() || !(Config{Role: "client"}).durable() || !(Config{}).durable() {
+		t.Fatal("only disposable builders may skip syncs")
 	}
 }

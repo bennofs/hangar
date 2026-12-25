@@ -2,10 +2,12 @@ package pasivnix
 
 import (
 	"bytes"
+	"fmt"
 	"maps"
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -37,7 +39,32 @@ func bootID() string {
 
 func (m Mounted) active() bool { return m.Boot == bootID() }
 
-func (c Config) install(v View) { c.rotate(v, false) }
+func (c Config) install(v View) viewTiming { return c.apply(v, false, false) }
+
+// Each call returns the time since the previous one.
+func stopwatch() func() time.Duration {
+	last := time.Now()
+	return func() time.Duration {
+		d := time.Since(last)
+		last = last.Add(d)
+		return d.Round(10 * time.Microsecond)
+	}
+}
+
+// Where one view installation spent its time.
+type viewTiming struct {
+	Prepare, Metadata, Mount, Routes, Database, State time.Duration
+	Layers, Paths, DatabaseBytes                      int
+}
+
+func (t viewTiming) total() time.Duration {
+	return t.Prepare + t.Metadata + t.Mount + t.Routes + t.Database + t.State
+}
+
+func (t viewTiming) String() string {
+	return fmt.Sprintf("view_install=%s view_prepare=%s view_metadata=%s view_mount=%s view_routes=%s view_database=%s view_state=%s view_layers=%d view_paths=%d view_database_bytes=%d",
+		t.total(), t.Prepare, t.Metadata, t.Mount, t.Routes, t.Database, t.State, t.Layers, t.Paths, t.DatabaseBytes)
+}
 
 // Finish the exact interrupted increment before asking for a newer one.
 // In particular, a catch-up may have different image boundaries.
@@ -53,14 +80,15 @@ func (c Config) rotate(v View, prune bool) { c.apply(v, prune, false) }
 // Order matters for recovery. Journal before changing routes, publish all
 // names before registering them with Nix, then checkpoint before clearing
 // the journal. A replay can start after any one of these steps.
-func (c Config) apply(v View, prune, replay bool) {
+func (c Config) apply(v View, prune, replay bool) (timing viewTiming) {
+	lap := stopwatch()
 	m := c.mounted()
 	active := m.active()
 	if !prune && active && m.Generation == v.Generation {
 		if replay {
 			check(os.Remove(c.State + "/pending-view"))
 		}
-		return
+		return timing
 	}
 	require(v.Generation >= m.Generation, "publication rollback")
 
@@ -73,11 +101,14 @@ func (c Config) apply(v View, prune, replay bool) {
 	root := c.openRoot(active, bootBusy)
 	defer unix.Close(root)
 	if !replay {
-		save(c.State+"/pending-view", pendingView{Boot: bootID(), View: v, Prune: prune})
+		c.save(c.State+"/pending-view", pendingView{Boot: bootID(), View: v, Prune: prune})
 	}
 
+	timing.Prepare = lap()
 	newRound := v.Round > m.Round
 	pub := readPublication(volume, v, active, newRound)
+	timing.Metadata = lap()
+	timing.Layers = len(pub.layers)
 	collect := newRound && c.Role != "builder"
 	require(!collect || v.Reset, "collection requires a full catalog")
 	candidates := c.bootCandidates(m, volume, collect)
@@ -131,15 +162,20 @@ func (c Config) apply(v View, prune, replay bool) {
 			}
 		}
 	}
+	timing.Mount = lap()
+	timing.Paths = len(routes)
 	check(updateRoutes(root, routes))
+	timing.Routes = lap()
 	if !active && !replay && m.Boot == "" && v.Database != nil &&
 		v.Reset && v.Database.Generation == v.Generation && (c.Role == "builder" || c.Role == "client" && os.Getenv("PASIV_NIX_FRESH") == "1") {
 		safe(func() {
-			v.Database.install(volume, c.State, must(os.ReadFile("/etc/pasiv-nix-registration")))
+			v.Database.install(volume, c.State, must(os.ReadFile("/etc/pasiv-nix-registration")), c.durable())
+			timing.DatabaseBytes = int(v.Database.Data.Length)
 			pub.db = nil
 		})
 	}
 	register("local", pub.db)
+	timing.Database = lap()
 
 	if c.Role == "client" {
 		for _, e := range must(os.ReadDir(c.State + "/queue")) {
@@ -156,8 +192,10 @@ func (c Config) apply(v View, prune, replay bool) {
 	m.Round = v.Round
 	m.Boot = bootID()
 	m.Generation = v.Generation
-	save(c.State+"/mounted", m)
+	c.save(c.State+"/mounted", m)
 	check(os.Remove(c.State + "/pending-view"))
+	timing.State = lap()
+	return timing
 }
 
 // During a live collection known includes the full catalog for GC. Only

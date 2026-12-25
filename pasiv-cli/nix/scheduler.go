@@ -20,6 +20,7 @@ type jobTiming struct {
 	GuestStart    time.Duration
 	PrebootToExec time.Duration
 	ViewInstall   time.Duration
+	ViewSteps     string
 	NixBuild      time.Duration
 	Pack          time.Duration
 	Stop          time.Duration
@@ -271,7 +272,7 @@ func (s *Store) realiseScheduled(drv string, g *buildGraph, prio buildPriority, 
 	if s.timings && timing != nil {
 		totalJob := time.Since(tJobStart)
 		status(s.events, fmt.Sprintf(
-			"Pasiv timing: drv=%s total_job=%s prep=%s restore=%s guest_start=%s preboot_to_execute=%s view_install=%s nix_build=%s pack=%s stop=%s copy_or_clone=%s transfer_mode=%s transfer_bytes=%d verify=%s publish=%s publish_wait=%s generation=%d",
+			"Pasiv timing: drv=%s total_job=%s prep=%s restore=%s guest_start=%s preboot_to_execute=%s view_install=%s%s nix_build=%s pack=%s stop=%s copy_or_clone=%s transfer_mode=%s transfer_bytes=%d verify=%s publish=%s publish_wait=%s generation=%d",
 			drv,
 			totalJob.Round(10*time.Microsecond),
 			timing.Prep.Round(10*time.Microsecond),
@@ -279,6 +280,7 @@ func (s *Store) realiseScheduled(drv string, g *buildGraph, prio buildPriority, 
 			timing.GuestStart.Round(10*time.Microsecond),
 			timing.PrebootToExec.Round(10*time.Microsecond),
 			timing.ViewInstall.Round(10*time.Microsecond),
+			timing.ViewSteps,
 			timing.NixBuild.Round(10*time.Microsecond),
 			timing.Pack.Round(10*time.Microsecond),
 			timing.Stop.Round(10*time.Microsecond),

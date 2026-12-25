@@ -45,7 +45,7 @@ func (c Config) openRoot(active, busy bool) int {
 	if !active && !busy {
 		if _, err := os.Stat(premountedStore); err == nil && isStoreFS(fd) {
 			ensureTrash(fd)
-			save(c.State+"/store-root", storeMount{Boot: bootID(), ID: mountID(fd)})
+			c.save(c.State+"/store-root", storeMount{Boot: bootID(), ID: mountID(fd)})
 			return fd
 		}
 	}
@@ -80,7 +80,7 @@ func (c Config) storeRoot() int {
 	publishBootstrap(root, boot)
 
 	// Record the mount ID first so openRoot can recognize an interrupted attach.
-	save(c.State+"/store-root", storeMount{Boot: bootID(), ID: mountID(root)})
+	c.save(c.State+"/store-root", storeMount{Boot: bootID(), ID: mountID(root)})
 	check(unix.MoveMount(mount, "", unix.AT_FDCWD, target, unix.MOVE_MOUNT_F_EMPTY_PATH))
 	return must(unix.Open(target, unix.O_DIRECTORY|unix.O_CLOEXEC, 0))
 }

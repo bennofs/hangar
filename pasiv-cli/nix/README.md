@@ -81,6 +81,11 @@ each remaining derivation once. Download totals cover the missing paths
 in each cache's signed closure. Another client can finish some of this work
 while the request is running. The command's stdout stays separate for scripts and system paths.
 Set `PASIV_NIX_TIMINGS=1` to print elapsed time at each setup step.
+Each build then also reports where its builder spent installing the store
+view: reading layer metadata, mounting images, publishing routes and
+installing the Nix database. `guest_start` excludes that installation.
+Builders replace their state files atomically but never sync them, because
+their disk is discarded with the VM.
 
 For tools boots, the CLI mounts the disk at `/mnt` and runs
 `/mnt/bin/pasiv-nix-boot` to prepare the VM. On a normal boot, the client

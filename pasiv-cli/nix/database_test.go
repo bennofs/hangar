@@ -20,15 +20,15 @@ func TestPrivateDatabaseSeed(t *testing.T) {
 	db := state + "/nix-state/db"
 	broken := *seed
 	broken.Digest[0] ^= 1
-	rejected(t, func() { broken.install(s.f, state, bootstrap) })
+	rejected(t, func() { broken.install(s.f, state, bootstrap, true) })
 	if _, err := os.Stat(db); !os.IsNotExist(err) {
 		t.Fatal("damaged snapshot left a database behind")
 	}
 	check(os.MkdirAll(db, 0755))
 	check(os.WriteFile(db+"/schema", []byte(seed.Schema), 0644))
 	check(os.WriteFile(db+"/db.sqlite-wal", []byte("stale"), 0600))
-	rejected(t, func() { seed.install(s.f, state, []byte("incompatible")) })
-	seed.install(s.f, state, bootstrap)
+	rejected(t, func() { seed.install(s.f, state, []byte("incompatible"), true) })
+	seed.install(s.f, state, bootstrap, true)
 	if _, err := os.Stat(db + "/db.sqlite-wal"); !os.IsNotExist(err) {
 		t.Fatal("old WAL survived")
 	}
@@ -37,9 +37,9 @@ func TestPrivateDatabaseSeed(t *testing.T) {
 	}
 	bad := *seed
 	bad.Schema += "x"
-	rejected(t, func() { bad.install(s.f, state, bootstrap) })
+	rejected(t, func() { bad.install(s.f, state, bootstrap, true) })
 	put(s.f, seed.Data.Offset, []byte("torn"))
-	rejected(t, func() { seed.install(s.f, state, bootstrap) })
+	rejected(t, func() { seed.install(s.f, state, bootstrap, true) })
 	if !bytes.HasPrefix(must(os.ReadFile(db+"/db.sqlite")), []byte("SQLite format 3")) {
 		t.Fatal("invalid seed replaced private database")
 	}
@@ -66,7 +66,7 @@ func TestDatabasePublication(t *testing.T) {
 		dir := t.TempDir()
 		// Start with no local state. Open the installed snapshot with real
 		// Nix, moving it to the state path of this isolated local store.
-		v.Database.install(s.f, dir, nil)
+		v.Database.install(s.f, dir, nil, true)
 		check(os.MkdirAll(dir+"/nix/var", 0755))
 		check(os.Rename(dir+"/nix-state", dir+"/nix/var/nix"))
 		got := strings.Fields(run(nil, "nix", "path-info", "--store", dir, "--all"))

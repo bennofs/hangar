@@ -198,7 +198,7 @@ func (seed databaseSeed) read(volume *os.File) []byte {
 	return data
 }
 
-func (seed databaseSeed) install(volume *os.File, state string, bootstrap []byte) {
+func (seed databaseSeed) install(volume *os.File, state string, bootstrap []byte, sync bool) {
 	require(sha256.Sum256(bootstrap) == seed.Bootstrap, "different bootstrap")
 	require(seed.Schema != "", "missing database schema")
 	parent := state + "/nix-state"
@@ -217,12 +217,12 @@ func (seed databaseSeed) install(volume *os.File, state string, bootstrap []byte
 	tmp := must(os.MkdirTemp(parent, ".db-"))
 	defer os.RemoveAll(tmp)
 	check(os.Chmod(tmp, 0755))
-	writeFile(tmp+"/schema", []byte(seed.Schema))
-	writeFile(tmp+"/db.sqlite", data)
+	replaceFile(tmp+"/schema", []byte(seed.Schema), sync)
+	replaceFile(tmp+"/db.sqlite", data, sync)
 	check(unix.Renameat2(unix.AT_FDCWD, tmp, unix.AT_FDCWD, db, flags))
-	dir := must(os.Open(parent))
-	defer dir.Close()
-	check(dir.Sync())
+	if sync {
+		syncDir(parent)
+	}
 	fmt.Fprintln(os.Stderr, "Pasiv: installed Nix database snapshot", seed.Generation)
 }
 

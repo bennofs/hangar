@@ -114,7 +114,16 @@ func handleTimingEvent(body string, timing *jobTiming, tRestored time.Time, tGue
 	if body == "execute" {
 		if tGuestExec.IsZero() {
 			*tGuestExec = time.Now()
-			timing.GuestStart = tGuestExec.Sub(tRestored)
+			// The supervisor installs the view before it starts the builder.
+			timing.GuestStart = max(0, tGuestExec.Sub(tRestored)-timing.ViewInstall)
+		}
+		return
+	}
+	if fields, ok := strings.CutPrefix(body, "view "); ok {
+		total, steps, _ := strings.Cut(fields, " ")
+		if d, err := time.ParseDuration(strings.TrimPrefix(total, "view_install=")); err == nil {
+			timing.ViewInstall = d
+			timing.ViewSteps = " " + steps
 		}
 		return
 	}
@@ -132,10 +141,6 @@ func handleTimingEvent(body string, timing *jobTiming, tRestored time.Time, tGue
 		case "preboot_to_execute":
 			if d, err := time.ParseDuration(v); err == nil {
 				timing.PrebootToExec = d
-			}
-		case "view_install":
-			if d, err := time.ParseDuration(v); err == nil {
-				timing.ViewInstall = d
 			}
 		case "nix_build":
 			if d, err := time.ParseDuration(v); err == nil {
@@ -168,6 +173,7 @@ func (s *Store) launch(job Job) Extent {
 		Input:   jsonBytes(job),
 		View:    job.View,
 		Network: job.Network || job.Fetch != nil,
+		Timings: job.Timing != nil,
 		Timeout: timeout,
 		Label:   label,
 	}

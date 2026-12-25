@@ -22,6 +22,7 @@ const (
 	slotTagPrefix      = "PNSLOT01:"
 	taskStatusOffset   = int64(block)
 	taskFlagNetwork    = uint64(1 << 0)
+	taskFlagTimings    = uint64(1 << 1)
 	taskStatePending   = uint64(0)
 	taskStateRunning   = uint64(1)
 	taskStateDone      = uint64(2)
@@ -39,6 +40,7 @@ type Task struct {
 	Input   []byte
 	View    View
 	Network bool
+	Timings bool
 	Timeout time.Duration
 	Label   string
 	// Optional observers. OnLog returns true to consume a log line.
@@ -120,6 +122,9 @@ func buildTaskHeader(resultBytes int64, task Task, nonce []byte) taskHeader {
 	var flags uint64
 	if task.Network {
 		flags |= taskFlagNetwork
+	}
+	if task.Timings {
+		flags |= taskFlagTimings
 	}
 	inputLen := int64(len(task.Input))
 	inputOffset := int64(0)
@@ -747,7 +752,10 @@ func (c Config) TaskSupervisor() {
 	if len(hdr.View) > 0 {
 		var view View
 		check(cbor.Unmarshal(hdr.View, &view))
-		c.install(view)
+		timing := c.install(view)
+		if hdr.Flags&taskFlagTimings != 0 {
+			_, _ = fmt.Fprintf(ring, "PASIV_TIMING_EVENT view %s\n", timing)
+		}
 	}
 	require(strings.HasPrefix(hdr.TaskPath, prefix), "task path must be in /nix/store")
 

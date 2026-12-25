@@ -51,9 +51,8 @@ func (c Config) Builder(argv []string) {
 		}
 		fmt.Fprintln(os.Stderr, "PASIV_TIMING_EVENT execute")
 	}
-	tView := time.Now()
+	// Usually a no-op: the task supervisor already installed this view.
 	c.install(job.View)
-	viewInstall := time.Since(tView)
 	// Only the assigned output paths may be packed for the coordinator.
 	tBuild := time.Now()
 	built := strings.Fields(run(nil, "nix", "build", "--store", "local",
@@ -73,7 +72,7 @@ func (c Config) Builder(argv []string) {
 	check(f.Close())
 	packDur := time.Since(tPack)
 	if job.Timings {
-		fmt.Fprintf(os.Stderr, "PASIV_TIMING_EVENT done preboot_to_execute=%s view_install=%s nix_build=%s pack=%s generation=%d\n",
-			prebootToExec, viewInstall.Round(10*time.Microsecond), nixBuild.Round(10*time.Microsecond), packDur.Round(10*time.Microsecond), job.View.Generation)
+		fmt.Fprintf(os.Stderr, "PASIV_TIMING_EVENT done preboot_to_execute=%s nix_build=%s pack=%s generation=%d\n",
+			prebootToExec, nixBuild.Round(10*time.Microsecond), packDur.Round(10*time.Microsecond), job.View.Generation)
 	}
 }

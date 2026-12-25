@@ -121,16 +121,32 @@ func (s *Store) lockOutputNotify(p string, onWait func()) func() {
 	status(s.events, "Pasiv: waiting for another build or download of "+p)
 	return lock(path)
 }
-func save(path string, v any) {
+func save(path string, v any) { writeState(path, v, true) }
+
+// Disposable builders never recover from a crash. Their disk is discarded
+// with the VM, so they need atomic replacement but no durability.
+func (c Config) durable() bool { return c.Role != "builder" }
+
+func (c Config) save(path string, v any) { writeState(path, v, c.durable()) }
+
+func writeState(path string, v any, sync bool) {
 	dir := filepath.Dir(path)
 	tmp := must(os.CreateTemp(dir, ".pending-"))
 	defer os.Remove(tmp.Name())
 	defer tmp.Close()
 	check(cbor.NewEncoder(tmp).Encode(v))
-	check(tmp.Sync())
+	if sync {
+		check(tmp.Sync())
+	}
 	check(tmp.Close())
 	check(os.Rename(tmp.Name(), path))
-	d := must(os.Open(dir))
+	if sync {
+		syncDir(dir)
+	}
+}
+
+func syncDir(path string) {
+	d := must(os.Open(path))
 	defer d.Close()
 	check(d.Sync())
 }

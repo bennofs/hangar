@@ -207,17 +207,21 @@ func (c Config) enrollments(l net.Listener) {
 	}
 }
 
-func writeFile(path string, data []byte) {
+func writeFile(path string, data []byte) { replaceFile(path, data, true) }
+
+func replaceFile(path string, data []byte, sync bool) {
 	tmp := must(os.CreateTemp(filepath.Dir(path), ".enroll-"))
 	defer os.Remove(tmp.Name())
 	defer tmp.Close()
 	must(tmp.Write(data))
-	check(tmp.Sync())
+	if sync {
+		check(tmp.Sync())
+	}
 	check(tmp.Close())
 	check(os.Rename(tmp.Name(), path))
-	dir := must(os.Open(filepath.Dir(path)))
-	defer dir.Close()
-	check(dir.Sync())
+	if sync {
+		syncDir(filepath.Dir(path))
+	}
 }
 
 func enroll(args []string) {
