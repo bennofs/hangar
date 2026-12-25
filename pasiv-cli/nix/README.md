@@ -434,8 +434,11 @@ Once cache checks identify builds, the managed coordinator boots up to
 and runtime while cache imports and dependencies finish. The next runnable
 derivation receives the first ready VM only after acquiring its output locks
 and execution slot. The coordinator sends the current store view at that
-point. Each VM serves one assignment. Unused standbys are destroyed when
-their graph finishes or fails. Cache-only requests start no standby VMs.
+point. Each VM serves one assignment. The seed is checkpointed with one CPU
+online. A task still running after two seconds gets the others, and builds
+are told the full core count from the start. Clients get every CPU on restore.
+Unused standbys are destroyed when their graph finishes or fails. Cache-only
+requests start no standby VMs.
 
 The store VM keeps two sparse result volumes per worker and one private
 sparse zero source. The default configuration allows eight executing jobs

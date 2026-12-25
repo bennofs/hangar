@@ -697,7 +697,10 @@ func (c Config) TaskSupervisor() {
 	cmd := exec.Command(hdr.TaskPath)
 	cmd.Stdout = ring
 	cmd.Stderr = ring
+	// The seed is checkpointed with one CPU online, which is enough for most tasks.
+	online := time.AfterFunc(cpuOnlineDelay, func() { onlineCPUs(cpuSysfs) })
 	err := cmd.Run()
+	online.Stop()
 	if err == nil {
 		exitCode = 0
 	} else if exitErr, ok := err.(*exec.ExitError); ok {

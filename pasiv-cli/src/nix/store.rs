@@ -159,7 +159,13 @@ exec 3</run/pasiv-restore
 data=$($bb cat <&3)
 exec 3<&-
 $bb rm -f /run/pasiv-restore
-[ -n "$data" ] || exit 0
+if [ -z "$data" ]; then
+    # Clients use every CPU. Tasks leave theirs offline until they need them.
+    for cpu in /sys/devices/system/cpu/cpu[0-9]*/online; do
+        echo 1 > "$cpu" || :
+    done
+    exit 0
+fi
 # Disposable task restore: always power off on exit.
 trap '$bb poweroff -f' EXIT
 set -- $data
@@ -198,6 +204,11 @@ while [ "$tries" -lt 200 ]; do
     case "$wchan" in *partner*|*fifo*|*pipe*) break ;; esac
     tries=$((tries+1))
     /run/busybox sleep 0.01
+done
+# Most restored tasks are tiny, and idle CPUs of many VMs still compete for the
+# host. Checkpoint with one CPU online.
+for cpu in /sys/devices/system/cpu/cpu[0-9]*/online; do
+    echo 0 > "$cpu" || :
 done
 /run/busybox sync
 "#;

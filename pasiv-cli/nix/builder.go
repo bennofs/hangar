@@ -57,6 +57,8 @@ func (c Config) Builder(argv []string) {
 	tBuild := time.Now()
 	built := strings.Fields(run(nil, "nix", "build", "--store", "local",
 		"--option", "builders", "", "--option", "substitute", "false", "--option", "max-jobs", "1",
+		// Nix would only count the CPUs that are online by now.
+		"--cores", strconv.Itoa(presentCPUs()),
 		"--no-link", "--print-out-paths", "--print-build-logs", job.Drv+"^*"))
 	nixBuild := time.Since(tBuild)
 	require(len(built) == len(job.Outputs), "unexpected number of outputs")
