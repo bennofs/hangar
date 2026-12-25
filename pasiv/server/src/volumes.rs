@@ -301,6 +301,19 @@ impl Saved {
             .collect()
     }
 
+    pub fn captures(&self, reference: &VolumeRef) -> bool {
+        if reference.vm.is_none() {
+            self.volumes
+                .as_ref()
+                .is_none_or(|selected| selected.contains(&reference.volume))
+                || self.imports.contains_key(&reference.volume)
+        } else {
+            self.imports
+                .values()
+                .any(|source| source.vm == reference.vm && source.volume == reference.volume)
+        }
+    }
+
     pub fn localize(&self, r: &mut VolumeRef) {
         if let Some((name, _)) = self
             .imports
@@ -654,7 +667,14 @@ pub fn reserve(
     if r.vm.is_none()
         && let Some(id) = &vm.live.restoring_checkpoint
     {
-        ro = vm.saved(Some(id))?.devices.get(slot).is_some_and(|a| a.ro);
+        let checkpoint = vm.saved(Some(id))?;
+        if let Some(saved) = checkpoint.devices.get(slot) {
+            let mut saved_ref = saved.reference.clone();
+            checkpoint.localize(&mut saved_ref);
+            if saved_ref.vm.is_none() && saved_ref.volume == r.volume {
+                ro = saved.ro;
+            }
+        }
     }
     let len = path.metadata()?.len();
     ensure!(len == size(&volume)?, "volume size changed");

@@ -1081,6 +1081,131 @@ mod tests {
     }
 
     #[test]
+    fn uncheckpointed_pmem_rebind_pins_new_volume_and_enforces_access() -> Result<()> {
+        let c = catalog::Catalog::new(Connection::open_in_memory()?);
+        catalog::schema(&c.lock())?;
+        let vm = fixture(&c.lock())?;
+        let owner1 = fixture(&c.lock())?;
+        let owner2 = fixture(&c.lock())?;
+        let mut owner3 = fixture(&c.lock())?;
+        let mut g1 = owner1.machine.clone();
+        g1.volumes
+            .get_mut("root")
+            .unwrap()
+            .share
+            .insert(vm.id.clone(), Grant::Ro);
+        change(&c, &owner1, g1)?;
+        let mut g2 = owner2.machine.clone();
+        g2.volumes
+            .get_mut("root")
+            .unwrap()
+            .share
+            .insert(vm.id.clone(), Grant::Ro);
+        change(&c, &owner2, g2)?;
+        let mut g3 = owner3.machine.clone();
+        g3.volumes
+            .get_mut("root")
+            .unwrap()
+            .share
+            .insert(vm.id.clone(), Grant::Rw);
+        owner3 = change(&c, &owner3, g3)?;
+
+        let mut spec = vm.machine.clone();
+        spec.pmems = 1;
+        spec.targets.pmem_links.insert(
+            "0".into(),
+            VolumeRef {
+                size_bytes: None,
+                volume: "root".into(),
+                vm: Some(owner1.id.clone()),
+            },
+        );
+        let vm = change(&c, &vm, spec)?;
+        let boot = publish_vm(&c, vm, Report::Start)?;
+        let mut reserved = publish_vm(&c, boot.clone(), Report::BootBegin(boot.machine.volumes))?;
+        reserved.live.devices.get_mut("slot0").unwrap().pci = Some("0000:00:04.0".into());
+        reserved.state = State::Running;
+        {
+            let mut conn = c.lock();
+            let tx = catalog::write_tx(&mut conn)?;
+            persist_report(&tx, &mut reserved, true)?;
+            tx.commit()?;
+        }
+        let id = random(12)?;
+        let checkpoint = Saved {
+            id: id.clone(),
+            volumes: None,
+            imports: BTreeMap::new(),
+            mode: Some(BootMode::Initrd),
+            devices: reserved.live.devices.clone(),
+        };
+        let vm = publish_vm(&c, reserved, Report::Captured(checkpoint.clone()))?;
+        volumes::unpin_all(&vm)?;
+        let mut stopped = vm.status();
+        stopped.state = State::Stopped;
+        let vm = publish_vm(&c, vm, Report::Status(stopped))?;
+
+        // Rebind uncheckpointed RO PMEM to another RO volume of the same size: succeeds and pins owner2.
+        let mut rebound = vm.machine.clone();
+        rebound.targets.pmem_links.insert(
+            "0".into(),
+            VolumeRef {
+                size_bytes: None,
+                volume: "root".into(),
+                vm: Some(owner2.id.clone()),
+            },
+        );
+        let vm = change(&c, &vm, rebound)?;
+        let boot = publish_vm(&c, vm, Report::Restore(id.clone()))?;
+        let mut reserved = publish_vm(&c, boot.clone(), Report::BootBegin(boot.machine.volumes))?;
+        assert!(reserved.live.devices["slot0"].ro);
+        assert!(runtime::same(
+            &reserved.dir().join("pins/ro/slot0"),
+            &owner2.dir().join("disk")
+        )?);
+        crate::devices::validate_restore_devices(&mut reserved.live.devices, &checkpoint)?;
+        assert_eq!(
+            reserved.live.devices["slot0"].pci.as_deref(),
+            Some("0000:00:04.0")
+        );
+        volumes::unpin_all(&reserved)?;
+        let mut stopped = reserved.status();
+        stopped.state = State::Stopped;
+        let mut vm = publish_vm(&c, reserved, Report::Status(stopped))?;
+
+        // Rebinding an RO slot to an RW external volume or a local volume must not coerce `ro` and must fail.
+        for bad_ref in [
+            VolumeRef {
+                size_bytes: None,
+                volume: "root".into(),
+                vm: Some(owner3.id.clone()),
+            },
+            VolumeRef {
+                size_bytes: None,
+                volume: "root".into(),
+                vm: None,
+            },
+        ] {
+            let mut bad = vm.machine.clone();
+            bad.targets.pmem_links.insert("0".into(), bad_ref);
+            let vm_bad = change(&c, &vm, bad)?;
+            let boot = publish_vm(&c, vm_bad, Report::Restore(id.clone()))?;
+            let mut reserved =
+                publish_vm(&c, boot.clone(), Report::BootBegin(boot.machine.volumes))?;
+            assert!(!reserved.live.devices["slot0"].ro);
+            assert!(
+                crate::devices::validate_restore_devices(&mut reserved.live.devices, &checkpoint)
+                    .is_err()
+            );
+            volumes::unpin_all(&reserved)?;
+            let mut stopped = reserved.status();
+            stopped.state = State::Stopped;
+            vm = publish_vm(&c, reserved, Report::Status(stopped))?;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn report_round_trip_preserves_boot_and_status() -> Result<()> {
         let mut v = Vm::new("one", Machine::default())?;
         volumes::identify(&mut v, None)?;

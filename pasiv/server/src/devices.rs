@@ -5,13 +5,13 @@ use crate::runtime::{
 };
 use crate::volumes::Attachment;
 use crate::{
-    Backend, BootMode, Machine, Start, Vm, coordination, ignore_not_found, start_unit, unit_cmd,
-    volumes,
+    Backend, BootMode, Machine, Saved, Start, Vm, coordination, ignore_not_found, start_unit,
+    unit_cmd, volumes,
 };
 use anyhow::{Context, Result, bail, ensure};
 use pasiv_guest::{Frame, Guest, recv, send};
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
@@ -23,32 +23,43 @@ use std::{env, fs};
 pub fn prepare(vm: &mut Vm, start: &Start) -> Result<()> {
     coordination::report(vm, Report::BootBegin(vm.machine.volumes.clone()))?;
     if let Start::Restore(_, checkpoint, _) = start {
-        for (id, saved_entry) in &checkpoint.devices {
-            let attachment = vm
-                .live
-                .devices
-                .get_mut(id)
-                .context("checkpoint device removed")?;
-            let mut saved = saved_entry.clone();
-            checkpoint.localize(&mut saved.reference);
+        validate_restore_devices(&mut vm.live.devices, checkpoint)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_restore_devices(
+    devices: &mut BTreeMap<String, Attachment>,
+    checkpoint: &Saved,
+) -> Result<()> {
+    for (id, saved_entry) in &checkpoint.devices {
+        let attachment = devices.get_mut(id).context("checkpoint device removed")?;
+        let mut saved = saved_entry.clone();
+        checkpoint.localize(&mut saved.reference);
+        attachment.pci.clone_from(&saved.pci);
+        if checkpoint.captures(&saved.reference) {
             if saved.reference.vm.is_none()
                 && checkpoint.imports.contains_key(&saved.reference.volume)
             {
                 saved.id.clone_from(&attachment.id);
             }
-            attachment.pci.clone_from(&saved.pci);
             ensure!(
                 *attachment == saved,
                 "checkpoint device {id} changed size, access or volume"
             );
-        }
-        // Extra PMEM slots added after the checkpoint are hotplugged on restore.
-        for id in vm.live.devices.keys() {
+        } else {
             ensure!(
-                checkpoint.devices.contains_key(id) || id.starts_with("slot"),
-                "checkpoint device layout changed"
+                attachment.size == saved.size && attachment.ro == saved.ro,
+                "checkpoint device {id} changed size or access"
             );
         }
+    }
+    // Extra PMEM slots added after the checkpoint are hotplugged on restore.
+    for id in devices.keys() {
+        ensure!(
+            checkpoint.devices.contains_key(id) || id.starts_with("slot"),
+            "checkpoint device layout changed"
+        );
     }
     Ok(())
 }
@@ -680,5 +691,155 @@ mod tests {
         assert!(validate_memory(&v.machine, v.runtime.memory).is_err());
         v.machine.targets.balloon_mib = 511;
         assert!(validate_memory(&v.machine, v.runtime.memory).is_ok());
+    }
+
+    #[test]
+    fn restore_rebind_allows_uncheckpointed_volumes_with_matching_size_and_access() -> Result<()> {
+        use crate::volumes::VolumeRef;
+
+        let att = |id: &str, vm: Option<&str>, volume: &str, ro: bool, size: u64, pci: Option<&str>| {
+            Attachment {
+                id: id.into(),
+                reference: VolumeRef {
+                    size_bytes: None,
+                    volume: volume.into(),
+                    vm: vm.map(str::to_owned),
+                },
+                ro,
+                size,
+                pci: pci.map(str::to_owned),
+            }
+        };
+
+        let disk = att("vol-root", None, "root", false, 8 << 20, None);
+        let ext_ro = att(
+            "vol-ext-1",
+            Some("owner1"),
+            "store",
+            true,
+            16 << 20,
+            Some("0000:00:04.0"),
+        );
+        let ext_rw = att("vol-ext-2", Some("owner1"), "scratch", false, 8 << 20, None);
+        let local_cache = att(
+            "vol-cache",
+            None,
+            "cache",
+            false,
+            4 << 20,
+            Some("0000:00:05.0"),
+        );
+
+        // Default checkpoint (`volumes: None`) captures all local volumes, not external imports.
+        let default_cp = Saved {
+            id: "0123456789abcdef01234567".into(),
+            volumes: None,
+            imports: BTreeMap::new(),
+            mode: Some(BootMode::Linux),
+            devices: BTreeMap::from([
+                ("disk".into(), disk.clone()),
+                ("slot0".into(), ext_ro.clone()),
+                ("slot1".into(), ext_rw.clone()),
+            ]),
+        };
+
+        // Rebinding uncheckpointed external PMEM slots (both RO with PCI BDF and RW without PCI BDF) succeeds.
+        let mut live = BTreeMap::from([
+            ("disk".into(), disk.clone()),
+            (
+                "slot0".into(),
+                att("vol-ext-new-1", Some("owner2"), "store2", true, 16 << 20, None),
+            ),
+            (
+                "slot1".into(),
+                att("vol-local-rw", None, "local_rw", false, 8 << 20, None),
+            ),
+        ]);
+        validate_restore_devices(&mut live, &default_cp)?;
+        assert_eq!(live["slot0"].pci.as_deref(), Some("0000:00:04.0"));
+        assert_eq!(live["slot1"].pci, None);
+
+        // Reject rebind when size differs.
+        let mut wrong_size = live.clone();
+        wrong_size.get_mut("slot0").unwrap().size = 32 << 20;
+        assert!(validate_restore_devices(&mut wrong_size, &default_cp).is_err());
+
+        // Reject rebind when access mode differs (ro -> rw and rw -> ro).
+        let mut wrong_ro = live.clone();
+        wrong_ro.get_mut("slot0").unwrap().ro = false;
+        assert!(validate_restore_devices(&mut wrong_ro, &default_cp).is_err());
+        let mut wrong_rw = live.clone();
+        wrong_rw.get_mut("slot1").unwrap().ro = true;
+        assert!(validate_restore_devices(&mut wrong_rw, &default_cp).is_err());
+
+        // Reject rebinding a checkpointed local volume (`volumes: None` captured `root`).
+        let mut rebound_disk = live.clone();
+        rebound_disk.insert(
+            "disk".into(),
+            att("vol-other", None, "other", false, 8 << 20, None),
+        );
+        assert!(validate_restore_devices(&mut rebound_disk, &default_cp).is_err());
+
+        // Explicit volume selection: only `root` and imported `owner1/store` are captured;
+        // local `cache` and `owner1/scratch` are uncheckpointed.
+        let import_name = "import-0123456789abcdef01234567-0";
+        let selective_cp = Saved {
+            id: "0123456789abcdef01234567".into(),
+            volumes: Some(BTreeSet::from(["root".into()])),
+            imports: BTreeMap::from([(import_name.into(), ext_ro.reference.clone())]),
+            mode: Some(BootMode::Linux),
+            devices: BTreeMap::from([
+                ("disk".into(), disk.clone()),
+                ("slot0".into(), ext_ro.clone()),
+                ("slot1".into(), local_cache.clone()),
+            ]),
+        };
+
+        // Restoring the captured import via its private copy and rebinding uncheckpointed local `cache` succeeds.
+        let mut selective_live = BTreeMap::from([
+            ("disk".into(), disk.clone()),
+            (
+                "slot0".into(),
+                att("vol-private-copy", None, import_name, true, 16 << 20, None),
+            ),
+            (
+                "slot1".into(),
+                att("vol-cache-2", None, "cache2", false, 4 << 20, None),
+            ),
+        ]);
+        validate_restore_devices(&mut selective_live, &selective_cp)?;
+        assert_eq!(selective_live["slot0"].pci.as_deref(), Some("0000:00:04.0"));
+        assert_eq!(selective_live["slot1"].pci.as_deref(), Some("0000:00:05.0"));
+
+        // Reject rebinding a captured import (`checkpoint.imports`).
+        let mut rebound_import = selective_live.clone();
+        rebound_import.insert(
+            "slot0".into(),
+            att("vol-ext-new-1", Some("owner2"), "store2", true, 16 << 20, None),
+        );
+        assert!(validate_restore_devices(&mut rebound_import, &selective_cp).is_err());
+
+        // Reject rebinding a local volume explicitly listed in `checkpoint.volumes`.
+        let mut rebound_selected = selective_live.clone();
+        rebound_selected.insert(
+            "disk".into(),
+            att("vol-root-2", None, "root2", false, 8 << 20, None),
+        );
+        assert!(validate_restore_devices(&mut rebound_selected, &selective_cp).is_err());
+
+        // Empty selection (`volumes: Some({})`): even `disk` is uncheckpointed and may be rebound.
+        let empty_cp = Saved {
+            id: "0123456789abcdef01234567".into(),
+            volumes: Some(BTreeSet::new()),
+            imports: BTreeMap::new(),
+            mode: Some(BootMode::Linux),
+            devices: BTreeMap::from([("disk".into(), disk)]),
+        };
+        let mut rebound_uncheckpointed_disk = BTreeMap::from([(
+            "disk".into(),
+            att("vol-disk-2", Some("owner2"), "disk2", false, 8 << 20, None),
+        )]);
+        validate_restore_devices(&mut rebound_uncheckpointed_disk, &empty_cp)?;
+        Ok(())
     }
 }
