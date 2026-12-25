@@ -106,4 +106,12 @@ func TestDatabasePublication(t *testing.T) {
 	check(s.f.Sync())
 	s.recoverPublication()
 	verify(a)
+	// A same-sized change behind the publisher's back must not be extended.
+	s.publish(map[string]*Object{b: s.local("/etc/group")})
+	verify(a, b)
+	db := s.State + "/publication-nix/nix/var/nix/db/db.sqlite"
+	check(os.WriteFile(db, make([]byte, len(must(os.ReadFile(db)))), 0644))
+	c := prefix + strings.Repeat("c", 32) + "-c"
+	s.publish(map[string]*Object{c: s.local("/etc/passwd")})
+	verify(a, b, c)
 }

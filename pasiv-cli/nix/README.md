@@ -151,7 +151,8 @@ Explicit local evaluation skips the guest fetcher cache.
 The coordinator uses a private SQLite database at `State/catalog.sqlite`.
 It commits the publication head and new path records together after flushing
 the arena. Allocation reservations, pin reports, client roots and access
-times have independent transaction lifetimes. Parsed build plans live in
+times have independent transaction lifetimes. The database uses a
+write-ahead log with full synchronization. Parsed build plans live in
 memory and are reconstructed from validated derivations on demand.
 
 The first upgrade from the CBOR catalog drains the previous coordinator
@@ -159,8 +160,12 @@ and imports its state. This conversion is one-way. Retry an interrupted
 conversion with the same CLI. Keep the validation store under `State/nix`
 and upgrade clients, builders and coordinator together.
 
+Publications that arrive while another is committing are combined into one
+generation. A request that fails validation is rejected alone.
+
 The coordinator registers new paths in a private working copy of the Nix
 database. A matching checkpointed copy can be reused across publications.
+The copy is not synced and is rehashed only if it changed since last use.
 Each generation advertises a full immutable SQLite snapshot when available.
 Fresh clients and builders verify the generation, bootstrap and checksum
 and install the schema and database before Nix opens the store. A valid
@@ -413,7 +418,7 @@ are still running. Ready derivations are scheduled by critical path
 (longest remaining local-build chain to the root, breaking ties by
 transitive dependents and fixed-output derivations). Shared dependencies
 run once per graph, and output locks coalesce work across requests.
-Dependency waits do not hold worker slots. Publication remains serialized.
+Dependency waits do not hold worker slots. Publication commits are serialized.
 
 Once cache checks identify builds, the managed coordinator boots up to
 `Workers` fresh standby VMs across all graphs. They prepare their disks

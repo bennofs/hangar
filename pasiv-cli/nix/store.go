@@ -20,6 +20,7 @@ type Config struct {
 	registrar                         *registrar
 	compact                           chan struct{}
 	catalog                           *catalogDB
+	publisher                         *publisher
 	arena                             *cloneArena
 	claims                            *cacheClaims
 	hints                             chan fetchBatch
@@ -160,6 +161,9 @@ func openStore(c Config) *Store {
 	if c.poolSlots == nil {
 		c.poolSlots = c.workerPool()
 	}
+	if c.publisher == nil {
+		c.publisher = &publisher{}
+	}
 	if c.fetchSlots == nil {
 		c.fetchSlots = c.fetchPool()
 	}
@@ -207,11 +211,25 @@ func (s *Store) reserve(size int64) int64 {
 	s.catalog.save("tail", tail+size)
 	return tail
 }
-func (s *Store) append(b []byte) Extent {
-	n := int64(len(b))
-	pos := s.reserve(align(n))
-	put(s.f, pos, b)
-	return Extent{pos, n}
+func (s *Store) append(b []byte) Extent { return s.appendAll(b)[0] }
+
+// Blobs written together share one allocation and its journal transaction.
+// Empty blobs get a zero extent.
+func (s *Store) appendAll(blobs ...[]byte) []Extent {
+	var size int64
+	for _, b := range blobs {
+		size += align(int64(len(b)))
+	}
+	pos := s.reserve(size)
+	extents := make([]Extent, len(blobs))
+	for i, b := range blobs {
+		if n := int64(len(b)); n > 0 {
+			put(s.f, pos, b)
+			extents[i] = Extent{pos, n}
+			pos += align(n)
+		}
+	}
+	return extents
 }
 func registration(objects map[string]*Object) []byte {
 	var buf bytes.Buffer
@@ -222,64 +240,6 @@ func registration(objects map[string]*Object) []byte {
 		}
 	}
 	return buf.Bytes()
-}
-func (s *Store) publish(records map[string]*Object) {
-	_, _ = s.publishTimed(records)
-}
-
-func (s *Store) publishTimed(records map[string]*Object) (wait, total time.Duration) {
-	start := time.Now()
-	unlock := lock(s.State + "/publish.lock")
-	wait = time.Since(start)
-	defer func() {
-		unlock()
-		total = time.Since(start)
-	}()
-	s.refresh()
-	fresh := map[string]*Object{}
-	for p, obj := range records {
-		pathName(p)
-		if old := s.Objects[p]; old != nil {
-			require(old.Hash == obj.Hash, "conflicting store object")
-			continue
-		}
-		if old, ok := s.Evicted[p]; ok {
-			require(old.Hash == obj.Hash, "conflicting retained store object")
-			delete(s.Evicted, p)
-		}
-		obj.Published = s.Generation + 1
-		obj.Created = time.Now().UnixNano()
-		fresh[p] = obj
-		s.Objects[p] = obj
-	}
-	if len(fresh) == 0 {
-		return
-	}
-	for _, obj := range fresh {
-		for _, ref := range obj.Refs {
-			require(s.Objects[ref] != nil, "missing reference")
-		}
-	}
-	var end int64
-	require(s.catalog.load("tail", &end), "missing allocation journal")
-	// A full ring is the backstop for an offline or lagging compactor.
-	if s.Generation == 0 || len(s.pendingLayers()) == maxDeltas {
-		s.mergeBase(end)
-	}
-	delta := s.Merged
-	if s.Generation != 0 {
-		delta = s.layer(fresh, end)
-	}
-	s.nextGeneration(fresh)
-	s.Deltas = append(s.Deltas, delta)
-	if len(s.Deltas) > maxDeltas {
-		s.Deltas = s.Deltas[1:]
-	}
-	check(s.f.Sync())
-	s.commitCatalog(fresh, false)
-	s.announce()
-	s.requestCompaction()
-	return
 }
 func (s *Catalog) view(since int) View {
 	if since != 0 {

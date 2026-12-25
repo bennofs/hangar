@@ -85,17 +85,13 @@ func (l Layer) metadata() []Extent {
 }
 
 func (s *Store) layer(objects map[string]*Object, end int64) Layer {
-	l := Layer{Meta: s.append(image(objects, end)), Data: end}
-	if len(objects) > 0 {
-		l.DB = s.append(registration(objects))
-	}
 	// Clients use the index to reconstruct retained paths at collection.
 	trees := Trees{}
 	for p, o := range objects {
 		trees[p] = o.Tree
 	}
-	l.Index = s.append(must(cbor.Marshal(trees)))
-	return l
+	e := s.appendAll(image(objects, end), registration(objects), must(cbor.Marshal(trees)))
+	return Layer{Meta: e[0], DB: e[1], Index: e[2], Data: end}
 }
 
 // After the first report of a round, the allocator and retirement

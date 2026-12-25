@@ -113,10 +113,26 @@ func (s *Store) loadRegistrations(dir string, bootstrap []byte, objects map[stri
 	run(data, "nix-store", "--store", dir, "--load-db")
 }
 
+// The working copy as this process last read it. Any later write changes its
+// identity, including one by an administrative command in another process.
+type workingCopy struct {
+	digest       [sha256.Size]byte
+	inode        uint64
+	size         int64
+	mtime, ctime unix.Timespec
+}
+
+func identify(path string, digest [sha256.Size]byte) workingCopy {
+	var st unix.Stat_t
+	check(unix.Stat(path, &st))
+	return workingCopy{digest, st.Ino, st.Size, st.Mtim, st.Ctim}
+}
+
 // This writable copy is a cache, serialized by the publication lock. A
 // crash can leave it ahead of SQLite's committed head. Reuse it only when
 // the checkpointed bytes and schema match the previous immutable seed.
-func (seed databaseSeed) matches(db string) bool {
+// Hashing is skipped while the file is untouched since it was last hashed.
+func (seed databaseSeed) matches(db string, last workingCopy) bool {
 	for _, suffix := range []string{"-journal", "-wal"} {
 		if fi, err := os.Stat(db + "db.sqlite" + suffix); !os.IsNotExist(err) && (err != nil || fi.Size() != 0) {
 			return false
@@ -130,6 +146,9 @@ func (seed databaseSeed) matches(db string) bool {
 	if err != nil || fi.Size() != seed.Data.Length || fi.Size() > maxMetadata {
 		return false
 	}
+	if last == identify(db+"db.sqlite", seed.Digest) {
+		return true
+	}
 	data, err := os.ReadFile(db + "db.sqlite")
 	return err == nil && sha256.Sum256(data) == seed.Digest
 }
@@ -137,7 +156,7 @@ func (seed databaseSeed) matches(db string) bool {
 func (s *Store) buildDatabase(bootstrap []byte, objects map[string]*Object, base *databaseSeed) *databaseSeed {
 	dir := s.State + "/publication-nix"
 	db := dir + "/nix/var/nix/db/"
-	if base == nil || !base.matches(db) {
+	if base == nil || !base.matches(db, s.publisher.database) {
 		check(os.RemoveAll(dir))
 		if base != nil {
 			volume := s.openMetadata()
@@ -167,6 +186,7 @@ func (s *Store) buildDatabase(bootstrap []byte, objects map[string]*Object, base
 	// Keep published extents immutable until GC. An in-flight builder
 	// graph can use its original view through its existing shared lease.
 	seed.Data = s.append(data)
+	s.publisher.database = identify(db+"db.sqlite", seed.Digest)
 	return &seed
 }
 
@@ -232,6 +252,9 @@ func (r *registrar) register(adapter, dir string, data []byte) {
 	if r.cmd == nil {
 		cmd := exec.Command(adapter, "--register", dir)
 		cmd.Stderr = os.Stderr
+		// The working copy is disposable and checked against the published
+		// digest before reuse, so syncing its transactions buys nothing.
+		cmd.Env = append(os.Environ(), "NIX_CONFIG="+os.Getenv("NIX_CONFIG")+"\nfsync-metadata = false")
 		r.input = must(cmd.StdinPipe())
 		r.output = bufio.NewReader(must(cmd.StdoutPipe()))
 		check(cmd.Start())

@@ -100,6 +100,8 @@ func (c Config) Coordinator(args []string) {
 	}
 	require(len(args) == 1 && args[0] == "serve", "usage: pasiv-nix-coordinator serve|gc [keep-path ...]|store-size [BYTES]|list|add VM_ID INCARNATION|delete VM_ID")
 	c.arena = &cloneArena{}
+	c.publisher = &publisher{}
+	s.publisher = c.publisher
 	c.registrar = &registrar{}
 	defer c.registrar.close()
 	s.registrar = c.registrar

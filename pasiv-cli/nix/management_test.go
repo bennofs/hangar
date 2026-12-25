@@ -463,19 +463,21 @@ func TestImmediateBuildPublication(t *testing.T) {
 		file := s.State + "/out"
 		check(os.WriteFile(file, []byte("leaf"), 0600))
 		var calls atomic.Int32
+		var rootView int
 		build := func() {
 			s.build(root, func(j Job) Extent {
 				calls.Add(1)
 				require(len(j.Outputs) == 1, "unexpected assignment")
 				if j.Drv == root {
-					require(j.View.Generation == 9, "dependencies not published")
+					// Leaves finishing together can share a generation.
+					rootView = j.View.Generation
 					// A different session must see every dependency before this root finishes.
 					other := openStore(s.Config)
 					defer other.f.Close()
 					for _, p := range outputs {
 						require(other.Objects[p] != nil, "missing dependency")
 					}
-					require(other.manifest().Generation == 9, "dependencies not announced")
+					require(other.manifest().Generation == rootView, "dependencies not announced")
 					check(os.WriteFile(file, []byte(outputs[0]), 0600))
 				}
 				return result(t, s, file)
@@ -487,9 +489,9 @@ func TestImmediateBuildPublication(t *testing.T) {
 			build()
 		}
 		s.refresh()
-		want := 10
+		want := rootView + 1
 		if fail {
-			want = 9
+			want = rootView
 		}
 		if calls.Load() != 9 || s.Generation != want || (s.Objects[out] != nil) == fail {
 			t.Fatal("wrong publication", calls.Load(), s.Generation)

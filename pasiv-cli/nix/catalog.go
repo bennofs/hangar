@@ -31,7 +31,7 @@ type catalogDB struct {
 func openCatalog(state string) *catalogDB {
 	path := must(filepath.Abs(state + "/catalog.sqlite"))
 	uri := url.URL{Scheme: "file", Path: path}
-	db := must(sql.Open("sqlite3", uri.String()+"?_pragma=busy_timeout(60000)&_pragma=synchronous(FULL)&_txlock=immediate"))
+	db := must(sql.Open("sqlite3", uri.String()+"?_pragma=busy_timeout(60000)&_pragma=journal_mode(WAL)&_pragma=synchronous(FULL)&_txlock=immediate"))
 	db.SetMaxOpenConns(1)
 	c := &catalogDB{db: db}
 	c.init(state)
