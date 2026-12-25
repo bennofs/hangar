@@ -577,6 +577,15 @@ impl Nix {
                 spec["mode"] = json!("linux");
                 spec["init_args"] = json!([if nixos { "systemd" } else { "container" }]);
                 spec["tty"] = json!(!nixos && tty);
+                if installed {
+                    spec["pmems"] = json!(1);
+                    if let Some(links) = spec["pmem_links"].as_object_mut() {
+                        links.remove("1");
+                    }
+                    if let Some(volumes) = spec["volumes"].as_object_mut() {
+                        volumes.remove("result");
+                    }
+                }
                 vm = api.mutate("update", &vm, json!({"spec":spec}))?;
                 c.bind_name(&vm, name, json!({"nix":kind}))?;
             }

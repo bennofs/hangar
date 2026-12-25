@@ -54,7 +54,7 @@ if [ "$1" = init ]; then
     export PATH
     umask 077
     cat > "$state/coordinator.json" <<JSON
-{"Role":"coordinator","State":"$state","VolumeBytes":1099511627776,"ResultBytes":17179869184,"FetcherCache":true,
+{"Role":"coordinator","State":"$state","VolumeBytes":1099511627776,"ResultBytes":274877906944,"FetcherCache":true,
  "TrustedCaches":["https://cache.nixos.org"],"Address":"[$4]:9600",
  "EnrollmentAddress":"[$4]:9601","WeirwallURL":"$2","WeirTokenFile":"$state/token"}
 JSON
@@ -85,6 +85,11 @@ activate() {
 }
 if [ "$old" != "$release" ]; then
     ln -sfn "$old" /nix/var/nix/gcroots/pasiv-previous
+fi
+if /run/busybox grep -q '"ResultBytes":17179869184' "$state/coordinator.json"; then
+    /run/busybox sed 's/"ResultBytes":17179869184/"ResultBytes":274877906944/' "$state/coordinator.json" > "$state/coordinator.json.next"
+    chmod 600 "$state/coordinator.json.next"
+    mv -Tf "$state/coordinator.json.next" "$state/coordinator.json"
 fi
 # Drain the legacy writer before importing its catalog and allocation journal.
 # Once SQLite owns the arena, an older coordinator cannot safely roll it back.

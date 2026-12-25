@@ -4,6 +4,7 @@ use super::*;
 pub(super) const STORE: &str = "_nix_store";
 
 const STORE_BYTES: u64 = 1 << 40;
+const RESULT_BYTES: u64 = 256 << 30;
 
 pub(super) fn parse_size(input: &str) -> Result<u64> {
     let (number, unit) = input.split_at(
@@ -169,7 +170,7 @@ loop=$(/run/busybox losetup -f)
 fn seed_digest(platform: &import::GuestPlatform, store: &Value) -> String {
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
-    hash.update(b"seed-checkpoint-v3");
+    hash.update(b"seed-checkpoint-v4");
     hash.update(store["vm"].as_str().unwrap_or_default());
     hash.update(b"\0");
     hash.update(store["incarnation"].as_str().unwrap_or_default());
@@ -271,7 +272,9 @@ fn ensure_seed(c: &Catalog, store: &Value, progress: &Progress) -> Result<Value>
     progress.stage("Preparing the frozen Nix client seed");
     let mut vm = c.api.create(&json!({
         "mode":"linux","init_args":["container"],"uplink":"none","memory_mib":256,
-        "interfaces":1,"pmems":1,"volumes":{"root":{}},"disk":{"volume":"root"}
+        "interfaces":1,"pmems":2,
+        "volumes":{"root":{},"result":{"size_bytes":RESULT_BYTES}},
+        "disk":{"volume":"root"}
     }))?;
     let slot = match save_global(
         &infra,
@@ -301,29 +304,33 @@ fn ensure_seed(c: &Catalog, store: &Value, progress: &Progress) -> Result<Value>
             include_bytes!("../../nix/preboot.sh").as_slice(),
         )?;
         vm = c.api.mutate("stop", &vm, json!({}))?;
-        // Pre-attach the read-only Nix store PMEM before taking the seed
-        // checkpoint so /dev/pmem0 is already probed and mapped in restored
-        // clones (nothing mounts EROFS or reads db.sqlite during seed boot,
-        // preserving PMEM GC safety, and copy_volume_grants copies the ro
-        // grant to each clone on copy).
+        // Pre-attach the read-only Nix store PMEM (slot 0) and an uncheckpointed
+        // 256 GiB result PMEM (slot 1) before taking the seed checkpoint so both
+        // devices are already probed and mapped in restored clones (nothing
+        // mounts EROFS or reads db.sqlite or result during seed boot, preserving
+        // PMEM GC safety, and builders can rebind slot 1 to their per-slot
+        // result volume on restore without hotplugging).
         let seed_id = vm["vm"].as_str().context("Missing seed VM ID")?;
         grant_store_ro(&infra, store, seed_id)?;
         let mut spec = vm["spec"].clone();
         spec["pmem_links"]["0"] = json!({"vm":store["vm"],"volume":"store"});
+        spec["pmem_links"]["1"] = json!({"volume":"result"});
         vm = c.api.mutate("update", &vm, json!({"spec":spec}))?;
         // Boot once at 256 MiB with uplink=none, pre-mount StoreFS on store.img
         // with empty routes (zero PMEM references), and capture a full checkpoint
-        // after /.pasiv-init and pasiv-agent are up, before any network routes
-        // or Nix enrollment, so clones skip ext4/StoreFS mount and init startup.
+        // of only `root` after /.pasiv-init and pasiv-agent are up, before any
+        // network routes or Nix enrollment, so clones skip ext4/StoreFS mount
+        // and init startup while keeping slot 1 uncheckpointed and rebindable.
         vm = c.api.start(&vm, false, true)?;
         Builder {
             api: c.api,
             vm: &vm,
         }
         .exec(&["/run/busybox", "sh", "-ec", SEED_MOUNT], io::empty())?;
-        let mut stream = std::io::BufReader::new(
-            c.api.open("checkpoint", json!({"vm":vm["vm"],"kind":"full"}))?,
-        );
+        let mut stream = std::io::BufReader::new(c.api.open(
+            "checkpoint",
+            json!({"vm":vm["vm"],"kind":"full","volumes":[{"volume":"root"}]}),
+        )?);
         loop {
             let frame: Value = crate::recv(&mut stream)?;
             match frame["type"].as_str() {
@@ -485,7 +492,7 @@ pub(super) fn ensure_running(
             wasm.as_deref().context("Missing Nix Weirwall policy")?,
             json!({
                 "namespace":api.namespace, "client_namespace":c.api.namespace,
-                "owner":vm["vm"], "result_bytes":16u64<<30
+                "owner":vm["vm"], "result_bytes":RESULT_BYTES
             }),
         )
     };

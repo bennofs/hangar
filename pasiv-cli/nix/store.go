@@ -3,6 +3,7 @@ package pasivnix
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"github.com/fxamacker/cbor/v2"
 	"golang.org/x/sys/unix"
@@ -311,8 +312,7 @@ func config() Config {
 		c.Volume = device(c.VolumeBytes)
 	}
 	if c.Role == "builder" && c.ResultBytes != 0 {
-		// Result PMEM is hotplugged while the worker is already executing its
-		// build. Resolve it only when completed outputs are ready to pack.
+		// Resolve the builder result PMEM when packing completed outputs.
 		c.Result = ""
 	} else if c.Result != "" {
 		require(c.Result != c.Volume, "overlapping PMEM devices")
@@ -320,21 +320,100 @@ func config() Config {
 	return c
 }
 
-func (c Config) resultDevice(slot int) string {
-	if slot < len(c.ResultFiles) && c.ResultFiles[slot] != "" {
-		return c.ResultFiles[slot]
+func tryReadResultHeader(path string) (*os.File, []byte) {
+	f, err := os.OpenFile(path, os.O_RDONLY|unix.O_DIRECT, 0)
+	if errors.Is(err, unix.EINVAL) {
+		f, err = os.OpenFile(path, os.O_RDONLY, 0)
 	}
-	return device(slotSize(c.ResultBytes, slot))
+	if err != nil {
+		return nil, nil
+	}
+	buf, free := alignedBuf(block)
+	defer free()
+	for pos := 0; pos < block; {
+		k, err := f.ReadAt(buf[pos:block], int64(pos))
+		if err != nil {
+			f.Close()
+			return nil, nil
+		}
+		pos += k
+	}
+	header := make([]byte, block)
+	copy(header, buf[:block])
+	return f, header
+}
+
+func openResultFrom(candidates []string, nonce []byte) (*os.File, []byte, string) {
+	require(len(nonce) == resultNonceSize, "invalid result nonce")
+	var match *os.File
+	var matchHeader []byte
+	var matchPath string
+	for _, path := range candidates {
+		f, header := tryReadResultHeader(path)
+		if f == nil {
+			continue
+		}
+		if bytes.Equal(header[resultNonceOffset:resultNonceOffset+resultNonceSize], nonce) {
+			if match != nil {
+				f.Close()
+				match.Close()
+				panic("ambiguous builder result PMEM")
+			}
+			match, matchHeader, matchPath = f, header, path
+		} else {
+			f.Close()
+		}
+	}
+	require(match != nil, "missing builder result PMEM")
+	return match, matchHeader, matchPath
+}
+
+func (c Config) resultCandidates() []string {
+	require(c.ResultBytes >= 2<<20 && c.ResultBytes%(2<<20) == 0, "invalid PMEM size")
+	var paths []string
+	for _, p := range must(filepath.Glob("/sys/block/pmem*/size")) {
+		sectors := must(strconv.ParseInt(strings.TrimSpace(string(must(os.ReadFile(p)))), 10, 64))
+		if sectors*512 != c.ResultBytes {
+			continue
+		}
+		dev := "/dev/" + filepath.Base(filepath.Dir(p))
+		if dev == c.Volume {
+			continue
+		}
+		paths = append(paths, dev)
+	}
+	return paths
+}
+
+func (c Config) openResult(slot int, nonce []byte) (*os.File, []byte) {
+	if slot < len(c.ResultFiles) && c.ResultFiles[slot] != "" {
+		f, _ := openDirect(c.ResultFiles[slot], os.O_RDONLY)
+		return f, directReadAt(f, 0, block)
+	}
+	if c.poolSlots != nil {
+		if cached := c.poolSlots.cachedDevice(slot); cached != "" {
+			if f, header := tryReadResultHeader(cached); f != nil {
+				if bytes.Equal(header[resultNonceOffset:resultNonceOffset+resultNonceSize], nonce) {
+					return f, header
+				}
+				f.Close()
+			}
+		}
+	}
+	f, header, path := openResultFrom(c.resultCandidates(), nonce)
+	if c.poolSlots != nil {
+		c.poolSlots.cacheDevice(slot, path)
+	}
+	return f, header
 }
 
 func builderResultDevice(base, volumeBytes int64) string {
-	max := base + int64(maxResultSlots)*slotStep
 	for range 3000 {
 		match := ""
 		for _, p := range must(filepath.Glob("/sys/block/pmem*/size")) {
 			sectors := must(strconv.ParseInt(strings.TrimSpace(string(must(os.ReadFile(p)))), 10, 64))
 			size := sectors * 512
-			if size >= base && size < max && size != volumeBytes {
+			if size == base && size != volumeBytes {
 				require(match == "", "ambiguous builder result PMEM")
 				match = "/dev/" + filepath.Base(filepath.Dir(p))
 			}

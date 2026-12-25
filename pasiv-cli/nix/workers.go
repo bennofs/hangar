@@ -11,11 +11,34 @@ import (
 // All sessions share slots. Never hold one across dependency waits.
 // A cache batch may borrow idle slots without blocking.
 type workers struct {
-	gate   sync.RWMutex
-	slots  chan struct{}
-	poolMu sync.Mutex
-	pool   string
-	vms    []string
+	gate    sync.RWMutex
+	slots   chan struct{}
+	poolMu  sync.Mutex
+	pool    string
+	vms     []string
+	devMu   sync.Mutex
+	devices map[int]string
+}
+
+func (w *workers) cachedDevice(slot int) string {
+	w.devMu.Lock()
+	defer w.devMu.Unlock()
+	return w.devices[slot]
+}
+
+func (w *workers) cacheDevice(slot int, path string) {
+	w.devMu.Lock()
+	defer w.devMu.Unlock()
+	if w.devices == nil {
+		w.devices = map[int]string{}
+	}
+	w.devices[slot] = path
+}
+
+func (w *workers) clearDevices() {
+	w.devMu.Lock()
+	defer w.devMu.Unlock()
+	w.devices = nil
 }
 
 func (c Config) parallelism() int {

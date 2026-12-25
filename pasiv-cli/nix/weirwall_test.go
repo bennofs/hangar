@@ -27,7 +27,7 @@ func testWeir(t *testing.T, c *Config, run func(slot int, resultPath, job string
 	for i := range maxResultSlots {
 		path := fmt.Sprintf("%s/result-%d", slotsDir, i)
 		f := must(os.Create(path))
-		check(f.Truncate(slotSize(c.ResultBytes, i)))
+		check(f.Truncate(c.ResultBytes))
 		check(f.Close())
 		c.ResultFiles[i] = path
 	}
@@ -334,7 +334,7 @@ func TestPlanFixedAndLaunchNetwork(t *testing.T) {
 			s.WeirTokenFile = s.State + "/token"
 			check(os.WriteFile(s.WeirTokenFile, []byte("tok\n"), 0600))
 			s.ResultFiles = []string{s.State + "/result-0"}
-			check(os.WriteFile(s.ResultFiles[0], make([]byte, slotSize(s.ResultBytes, 0)), 0600))
+			check(os.WriteFile(s.ResultFiles[0], make([]byte, s.ResultBytes), 0600))
 			s.resizeWorkers(1)
 			rejected(t, func() { s.launch(tc.job) })
 			if !sawStart.Load() || gotNet.Load() != tc.wantNet {
@@ -342,4 +342,52 @@ func TestPlanFixedAndLaunchNetwork(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestOpenResultFromEqualSizedDevices(t *testing.T) {
+	dir := t.TempDir()
+	const size = 4 << 20
+	paths := make([]string, 3)
+	for i := range paths {
+		paths[i] = fmt.Sprintf("%s/pmem%d", dir, i)
+		f := must(os.Create(paths[i]))
+		check(f.Truncate(size))
+		check(f.Close())
+	}
+
+	// Write packed outputs with distinct nonces to two equal-sized devices.
+	outDir := t.TempDir()
+	check(os.WriteFile(outDir+"/a", []byte("alpha"), 0644))
+	check(os.WriteFile(outDir+"/b", []byte("beta"), 0644))
+	nonce0 := []byte("0123456789abcdef")
+	nonce2 := []byte("fedcba9876543210")
+
+	f0 := must(os.OpenFile(paths[0], os.O_RDWR, 0))
+	pack(f0, []string{outDir + "/a"})
+	stampResultNonce(f0, nonce0)
+	check(f0.Close())
+
+	f2 := must(os.OpenFile(paths[2], os.O_RDWR, 0))
+	pack(f2, []string{outDir + "/b"})
+	stampResultNonce(f2, nonce2)
+	check(f2.Close())
+
+	gotFile, gotHeader, gotPath := openResultFrom(paths, nonce2)
+	gotFile.Close()
+	if gotPath != paths[2] || !bytes.Equal(gotHeader[resultNonceOffset:resultNonceOffset+resultNonceSize], nonce2) {
+		t.Fatalf("matched wrong device: %s", gotPath)
+	}
+	if packedLength(gotHeader, false, size) != 3*block {
+		t.Fatalf("unexpected packed length: %d", packedLength(gotHeader, false, size))
+	}
+
+	// Missing nonce is rejected.
+	rejected(t, func() { openResultFrom(paths, []byte("aaaaaaaaaaaaaaaa")) })
+
+	// Duplicate nonce across two devices is rejected as ambiguous.
+	f1 := must(os.OpenFile(paths[1], os.O_RDWR, 0))
+	pack(f1, []string{outDir + "/a"})
+	stampResultNonce(f1, nonce2)
+	check(f1.Close())
+	rejected(t, func() { openResultFrom(paths, nonce2) })
 }

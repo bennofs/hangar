@@ -84,13 +84,20 @@ install_disk() {
 
 store_device() {
     # The checkpoint gate is also a virtio-pmem device. PCI probe order
-    # isn't stable. A client has one store slot plus the 2 MiB gate.
+    # isn't stable. Managed clients restored from nix/seed also inherit
+    # the 256 GiB uncheckpointed result PMEM; match the 1 TiB store size
+    # (same as preboot.sh) when running under a managed runtime.
     # On a normal boot the agent may be ready before the PMEM probe.
     tries=0
     while :; do
         device=
         for size in /sys/block/pmem*/size; do
-            [ -f "$size" ] && read -r sectors < "$size" && [ "$sectors" -gt 4096 ] || continue
+            [ -f "$size" ] && read -r sectors < "$size" || continue
+            if [ -n "${PASIV_RUNTIME:-}" ]; then
+                [ "$sectors" = 2147483648 ] || continue
+            else
+                [ "$sectors" -gt 4096 ] || continue
+            fi
             [ -z "$device" ] || fail "ambiguous store PMEM"
             devdir=${size%/size}
             device=/dev/${devdir##*/}
@@ -441,7 +448,7 @@ case "$1" in
         if [ -f /etc/pasiv-nix-nixos ]; then prepare_nixos_root; fi
         ;;
     builder)
-        echo '{"Role":"builder","State":"/var/lib/pasiv-nix","VolumeBytes":1099511627776,"ResultBytes":17179869184}' > /etc/pasiv-nix.json
+        echo '{"Role":"builder","State":"/var/lib/pasiv-nix","VolumeBytes":1099511627776,"ResultBytes":274877906944}' > /etc/pasiv-nix.json
         exec pasiv-nix-builder "$2"
         ;;
     *) fail "unknown operation" ;;

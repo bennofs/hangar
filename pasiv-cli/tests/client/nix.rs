@@ -119,7 +119,8 @@ fn provision_packages(l: &TcpListener, store: Option<Value>, wrong_owner: bool) 
         let req = request(&s);
         assert_eq!(req["op"], "create");
         let seed_spec = req["spec"].clone();
-        assert_eq!(seed_spec["pmems"], 1);
+        assert_eq!(seed_spec["pmems"], 2);
+        assert_eq!(seed_spec["volumes"]["result"]["size_bytes"], 256u64 << 30);
         assert_eq!(seed_spec["interfaces"], 1);
         assert_eq!(seed_spec["uplink"], "none");
         assert_eq!(seed_spec["memory_mib"], 256);
@@ -153,7 +154,7 @@ fn provision_packages(l: &TcpListener, store: Option<Value>, wrong_owner: bool) 
                 ["seed"],
             "ro"
         );
-        seed["spec"]["pmem_links"] = json!({"0":{"vm":"store-id","volume":"store"}});
+        seed["spec"]["pmem_links"] = json!({"0":{"vm":"store-id","volume":"store"},"1":{"volume":"result"}});
         assert_eq!(
             call(l, "update", "seed", &seed)["spec"]["pmem_links"],
             seed["spec"]["pmem_links"]
@@ -171,7 +172,7 @@ fn provision_packages(l: &TcpListener, store: Option<Value>, wrong_owner: bool) 
         let s = accept(l);
         assert_eq!(
             recv_json(&s),
-            json!({"version":1,"namespace":"alice::test","op":"checkpoint","vm":"seed","kind":"full"})
+            json!({"version":1,"namespace":"alice::test","op":"checkpoint","vm":"seed","kind":"full","volumes":[{"volume":"root"}]})
         );
         reply(&s, json!({"type":"captured","checkpoint":"cp-1"}));
         reply(&s, json!({"type":"done","checkpoint":"cp-1","vm":seed}));
@@ -189,7 +190,7 @@ fn provision_packages(l: &TcpListener, store: Option<Value>, wrong_owner: bool) 
         vm["spec"]["memory_mib"] = json!(0);
         vm["spec"]["uplink"] = json!("outbound");
         vm["spec"]["tty"] = json!(true);
-        vm["spec"]["pmem_links"] = json!({"0":{"vm":"store-id","volume":"store"}});
+        vm["spec"]["pmem_links"] = json!({"0":{"vm":"store-id","volume":"store"},"1":{"volume":"result"}});
         // preboot runs in parallel with update + restore.
         let (mut saw_preboot, mut saw_update, mut saw_restore) = (false, false, false);
         while !(saw_preboot && saw_update && saw_restore) {
@@ -520,7 +521,7 @@ fn automatic_store_delegates_only_to_the_scoped_weir_and_revokes_on_failure() {
                 ("memory_size", json!(4194304)),
                 (
                     "configuration",
-                    json!({"namespace":INFRA,"client_namespace":"alice::test","owner":"store-id","result_bytes":17179869184u64}),
+                    json!({"namespace":INFRA,"client_namespace":"alice::test","owner":"store-id","result_bytes":274877906944u64}),
                 ),
             ] {
                 assert_eq!(

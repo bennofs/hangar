@@ -8,15 +8,20 @@ import (
 )
 
 const (
-	slotStep       = int64(2 << 20)
-	maxResultSlots = 16
+	resultNonceSize   = 16
+	resultNonceOffset = block - resultNonceSize
+	maxResultSlots    = 16
 	// Measured crossover: O_DIRECT PMEM-to-PMEM copy beats Weirwall + Pasiv
 	// clone_range for outputs up to 2 MiB (~0.01-0.88 ms vs ~0.55 ms + weir RPC).
 	copyThreshold = int64(2 << 20)
 )
 
-func slotSize(base int64, slot int) int64 {
-	return base + int64(slot)*slotStep
+func stampResultNonce(f *os.File, nonce []byte) {
+	if len(nonce) == 0 {
+		return
+	}
+	require(len(nonce) == resultNonceSize, "invalid result nonce")
+	put(f, resultNonceOffset, nonce)
 }
 
 func alignedBuf(n int) ([]byte, func()) {

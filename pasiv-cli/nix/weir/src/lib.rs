@@ -2,12 +2,9 @@
 //! destination offset. The builder never receives a Weirwall credential.
 use serde::Deserialize;
 use std::collections::BTreeMap;
-use std::future::{Future, poll_fn};
-use std::task::Poll;
 use weirwall_weir::{Bytes, Connection, Context, Denial, Value, from_slice, to_vec};
 
 const PAGE: u64 = 4096;
-const SLOT_STEP: u64 = 2 << 20;
 const MAX_SLOTS: u32 = 16;
 const MAX_PROVISIONS_PER_CALL: usize = 4;
 const MAX_DESTROYS_PER_CALL: usize = 6;
@@ -120,11 +117,6 @@ fn valid_vm_id(vm: &str) -> bool {
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 
-fn slot_size(base: u64, slot: u32) -> Result<u64> {
-    base.checked_add(u64::from(slot).checked_mul(SLOT_STEP).ok_or_else(malformed)?)
-        .ok_or_else(malformed)
-}
-
 struct Pasiv<'a> {
     ctx: &'a Context,
     cfg: Config,
@@ -178,11 +170,35 @@ impl Pasiv<'_> {
         if !matches!(checkpoints, Some(Value::Array(list)) if list.iter().any(|c| matches!(c, Value::Map(m) if m.get(&text("kind")) == Some(&text("full"))))) {
             return Err(Denial::new(409, "shared Nix seed has no full checkpoint"));
         }
-        let link = child(child(&mut source, "spec")?, "pmem_links")?;
-        if child(link, "0")?.get(&text("vm")) != Some(&text(&self.cfg.owner))
-            || child(link, "0")?.get(&text("volume")) != Some(&text("store"))
-        {
-            return Err(Denial::new(409, "shared Nix seed store link changed"));
+        let spec = child(&mut source, "spec")?;
+        if spec.get(&text("pmems")) != Some(&Value::Integer(2)) {
+            return Err(Denial::new(409, "shared Nix seed PMEM layout changed"));
+        }
+        let result_vol = {
+            let links = child(spec, "pmem_links")?;
+            if child(links, "0")?.get(&text("vm")) != Some(&text(&self.cfg.owner))
+                || child(links, "0")?.get(&text("volume")) != Some(&text("store"))
+            {
+                return Err(Denial::new(409, "shared Nix seed store link changed"));
+            }
+            let slot1 = links
+                .get_mut(&text("1"))
+                .and_then(|v| map(v).ok())
+                .ok_or_else(|| Denial::new(409, "shared Nix seed missing result PMEM"))?;
+            if slot1.contains_key(&text("vm")) {
+                return Err(Denial::new(409, "shared Nix seed result PMEM must be local"));
+            }
+            let Some(Value::Text(name)) = slot1.get(&text("volume")) else {
+                return Err(Denial::new(409, "shared Nix seed result link changed"));
+            };
+            name.clone()
+        };
+        let volumes = child(spec, "volumes")?;
+        let Some(Value::Map(vol)) = volumes.get(&text(&result_vol)) else {
+            return Err(Denial::new(409, "shared Nix seed missing result volume"));
+        };
+        if vol.get(&text("size_bytes")) != Some(&Value::Integer(self.cfg.result_bytes.into())) {
+            return Err(Denial::new(409, "shared Nix seed result size changed"));
         }
         Ok(seed.clone())
     }
@@ -396,6 +412,7 @@ impl Pasiv<'_> {
     async fn is_checkpointed_builder(
         &self,
         vm: &str,
+        volume: &str,
         granted: bool,
         desired_uplink: &str,
     ) -> Result<bool> {
@@ -418,16 +435,29 @@ impl Pasiv<'_> {
         );
         let spec = child(&mut info, "spec")?;
         let uplink = spec.get(&text("uplink"));
+        let expected_store = Value::Map(fields([
+            ("vm", text(&self.cfg.owner)),
+            ("volume", text("store")),
+        ]));
+        let expected_result = Value::Map(fields([
+            ("vm", text(&self.cfg.owner)),
+            ("volume", text(volume)),
+        ]));
+        let links_ok = matches!(
+            spec.get(&text("pmem_links")),
+            Some(Value::Map(links))
+                if links.get(&text("0")) == Some(&expected_store)
+                    && links.get(&text("1")) == Some(&expected_result)
+        );
         let configured = (uplink == Some(&text("none")) || uplink == Some(&text("outbound")))
-            && spec.get(&text("memory_mib")) == Some(&Value::Integer(0));
+            && spec.get(&text("memory_mib")) == Some(&Value::Integer(0))
+            && spec.get(&text("pmems")) == Some(&Value::Integer(2))
+            && links_ok;
         if !(has_full && configured) {
             return Ok(false);
         }
-        let dirty = spec.get(&text("pmems")) != Some(&Value::Integer(1))
-            || matches!(spec.get(&text("pmem_links")), Some(Value::Map(links)) if links.contains_key(&text("1")))
-            || uplink != Some(&text(desired_uplink));
-        if dirty {
-            self.reset_builder(vm, desired_uplink).await?;
+        if uplink != Some(&text(desired_uplink)) {
+            self.set_uplink(vm, desired_uplink).await?;
         }
         Ok(true)
     }
@@ -453,12 +483,39 @@ impl Pasiv<'_> {
             })
             .await?;
             self.edit(&vm, |spec| {
-                // Keep only the seed's shared store PMEM attached. Restore at
-                // the seed's 256 MiB layout and hotplug full host RAM on demand
-                // (matching clients); result PMEM is hotplugged concurrently.
+                // Rebind the seed's pre-attached uncheckpointed PMEM slot 1 to
+                // this builder's per-slot result volume and remove the seed's
+                // placeholder local volume. Restore at the seed's 256 MiB
+                // layout and hotplug full host RAM on demand.
                 spec.insert(text("memory_mib"), Value::Integer(0));
-                spec.insert(text("pmems"), Value::Integer(1));
+                spec.insert(text("pmems"), Value::Integer(2));
                 spec.insert(text("uplink"), text("none"));
+                let old_local = {
+                    let links = map(spec
+                        .entry(text("pmem_links"))
+                        .or_insert_with(|| Value::Map(Fields::new())))?;
+                    let previous = links.get(&text("1")).and_then(|v| match v {
+                        Value::Map(m) if !m.contains_key(&text("vm")) => match m.get(&text("volume")) {
+                            Some(Value::Text(name)) => Some(name.clone()),
+                            _ => None,
+                        },
+                        _ => None,
+                    });
+                    links.insert(
+                        text("1"),
+                        Value::Map(fields([
+                            ("vm", text(&self.cfg.owner)),
+                            ("volume", text(volume)),
+                        ])),
+                    );
+                    previous
+                };
+                if let Some(old_name) = old_local
+                    && old_name != "root"
+                    && let Some(Value::Map(volumes)) = spec.get_mut(&text("volumes"))
+                {
+                    volumes.remove(&text(&old_name));
+                }
                 Ok(())
             })
             .await?;
@@ -480,7 +537,7 @@ impl Pasiv<'_> {
             )
             .await?;
         let spec = child(&mut owner, "spec")?;
-        let (holders, retired) = slot_holders(spec, &prefix, slots)?;
+        let (holders, retired) = slot_holders(spec, &prefix, slots, self.cfg.result_bytes)?;
         let mut actions = 0usize;
         if !retired.is_empty() {
             for vm in retired {
@@ -503,10 +560,10 @@ impl Pasiv<'_> {
         if (0..slots).any(|i| !holders.contains_key(&i)) {
             seed = Some(self.shared_seed().await?);
         }
-        let needs_detach = !retired_link_keys(spec, &prefix, slots).is_empty();
+        let needs_detach = !retired_link_keys(spec, &prefix, slots, self.cfg.result_bytes).is_empty();
         if needs_detach {
             self.edit(&self.cfg.owner, |spec| {
-                detach_retired_links(spec, &prefix, slots)
+                detach_retired_links(spec, &prefix, slots, self.cfg.result_bytes)
             })
             .await?;
         }
@@ -521,9 +578,12 @@ impl Pasiv<'_> {
         let mut provisioned = 0usize;
         for i in 0..slots {
             let volume = format!("{prefix}{i}");
-            let size = slot_size(self.cfg.result_bytes, i)?;
             let existing = holders.get(&i).map(String::as_str).unwrap_or("");
-            if !existing.is_empty() && self.is_checkpointed_builder(existing, true, "none").await? {
+            if !existing.is_empty()
+                && self
+                    .is_checkpointed_builder(existing, &volume, true, "none")
+                    .await?
+            {
                 active.push(Value::Text(existing.to_owned()));
             } else {
                 if provisioned >= MAX_PROVISIONS_PER_CALL {
@@ -538,7 +598,9 @@ impl Pasiv<'_> {
                     Some(s) => s,
                     None => seed.insert(self.shared_seed().await?),
                 };
-                let vm = self.provision_builder(seed_id, &volume, size).await?;
+                let vm = self
+                    .provision_builder(seed_id, &volume, self.cfg.result_bytes)
+                    .await?;
                 provisioned += 1;
                 active.push(Value::Text(vm));
             }
@@ -615,15 +677,8 @@ impl Pasiv<'_> {
         }
     }
 
-    async fn reset_builder(&self, vm: &str, uplink: &str) -> Result<()> {
+    async fn set_uplink(&self, vm: &str, uplink: &str) -> Result<()> {
         self.edit(vm, |spec| {
-            spec.insert(text("pmems"), Value::Integer(1));
-            let mut links = match spec.get(&text("pmem_links")) {
-                Some(Value::Map(links)) => links.clone(),
-                _ => Fields::new(),
-            };
-            links.remove(&text("1"));
-            spec.insert(text("pmem_links"), Value::Map(links));
             spec.insert(text("uplink"), text(uplink));
             Ok(())
         })
@@ -654,7 +709,10 @@ impl Pasiv<'_> {
             .and_then(|v| child(v, "share"))
             .is_ok_and(|share| share.get(&text(&vm)) == Some(&text("rw")));
         let uplink = if network { "outbound" } else { "none" };
-        if !self.is_checkpointed_builder(&vm, granted, uplink).await? {
+        if !self
+            .is_checkpointed_builder(&vm, &volume, granted, uplink)
+            .await?
+        {
             self.ctx.respond(
                 to_vec(&fields([
                     ("released", Value::Bool(true)),
@@ -703,50 +761,11 @@ impl Pasiv<'_> {
         self.ctx
             .respond(to_vec(&fields([("restored", Value::Bool(true))])).unwrap());
 
-        let link = Value::Map(fields([
-            ("vm", text(&self.cfg.owner)),
-            ("volume", text(&volume)),
-        ]));
-        let mut attach = std::pin::pin!(self.edit(&vm, |spec| {
-            let mut links = match spec.get(&text("pmem_links")) {
-                Some(Value::Map(links)) => links.clone(),
-                _ => Fields::new(),
-            };
-            links.insert(text("1"), link.clone());
-            spec.insert(text("pmems"), Value::Integer(2));
-            spec.insert(text("pmem_links"), Value::Map(links));
-            Ok(())
-        }));
-        let mut execute = std::pin::pin!(self.exec_worker(&vm, &preboot, &job));
-        let mut attached = None;
-        let mut executed = None;
-        let result = poll_fn(|cx| {
-            if attached.is_none()
-                && let Poll::Ready(res) = attach.as_mut().poll(cx)
-            {
-                if let Err(e) = res {
-                    return Poll::Ready(Err(e));
-                }
-                attached = Some(());
-            }
-            if executed.is_none()
-                && let Poll::Ready(res) = execute.as_mut().poll(cx)
-            {
-                if let Err(e) = res {
-                    return Poll::Ready(Err(e));
-                }
-                executed = Some(());
-            }
-            if attached.is_some() && executed.is_some() {
-                Poll::Ready(Ok(()))
-            } else {
-                Poll::Pending
-            }
-        })
-        .await;
-        if let Err(e) = result {
+        if let Err(e) = self.exec_worker(&vm, &preboot, &job).await {
             self.stop_vm(&vm).await?;
-            self.reset_builder(&vm, "none").await?;
+            if network {
+                self.set_uplink(&vm, "none").await?;
+            }
             self.ctx.respond(
                 to_vec(&fields([
                     ("released", Value::Bool(true)),
@@ -757,7 +776,9 @@ impl Pasiv<'_> {
             return Ok(());
         }
         self.stop_vm(&vm).await?;
-        self.reset_builder(&vm, "none").await?;
+        if network {
+            self.set_uplink(&vm, "none").await?;
+        }
         self.ctx
             .respond(to_vec(&fields([("stopped", Value::Bool(true))])).unwrap());
 
@@ -796,6 +817,7 @@ fn slot_holders(
     spec: &Fields,
     prefix: &str,
     slots: u32,
+    base_size: u64,
 ) -> Result<(BTreeMap<u32, String>, Vec<String>)> {
     let mut holders = BTreeMap::new();
     let mut retired = Vec::new();
@@ -816,6 +838,7 @@ fn slot_holders(
         let Value::Map(volume) = value else {
             return Err(malformed());
         };
+        let wrong_size = volume.get(&text("size_bytes")) != Some(&Value::Integer(base_size.into()));
         let Some(Value::Map(share)) = volume.get(&text("share")) else {
             continue;
         };
@@ -826,7 +849,7 @@ fn slot_holders(
             if access != "rw" {
                 continue;
             }
-            if slot >= slots {
+            if slot >= slots || wrong_size {
                 retired.push(vm.clone());
             } else if holders.insert(slot, vm.clone()).is_some() {
                 return Err(Denial::new(409, "multiple workers hold one result slot"));
@@ -836,9 +859,13 @@ fn slot_holders(
     Ok((holders, retired))
 }
 
-fn retired_link_keys(spec: &Fields, prefix: &str, slots: u32) -> Vec<Value> {
+fn retired_link_keys(spec: &Fields, prefix: &str, slots: u32, base_size: u64) -> Vec<Value> {
     let Some(Value::Map(links)) = spec.get(&text("pmem_links")) else {
         return Vec::new();
+    };
+    let volumes = match spec.get(&text("volumes")) {
+        Some(Value::Map(m)) => Some(m),
+        _ => None,
     };
     let mut drop_keys = Vec::new();
     for (slot_key, target) in links {
@@ -850,16 +877,24 @@ fn retired_link_keys(spec: &Fields, prefix: &str, slots: u32) -> Vec<Value> {
         let Value::Map(m) = target else { continue };
         if let Some(Value::Text(vol)) = m.get(&text("volume"))
             && let Some(suffix) = vol.strip_prefix(prefix)
-            && (suffix == "zero" || suffix.parse::<u32>().is_ok_and(|n| n >= slots))
         {
-            drop_keys.push(slot_key.clone());
+            let wrong_size = volumes
+                .and_then(|vols| vols.get(&text(vol)))
+                .and_then(|v| match v {
+                    Value::Map(m) => Some(m.get(&text("size_bytes")) != Some(&Value::Integer(base_size.into()))),
+                    _ => None,
+                })
+                .unwrap_or(false);
+            if suffix == "zero" || suffix.parse::<u32>().is_ok_and(|n| n >= slots) || wrong_size {
+                drop_keys.push(slot_key.clone());
+            }
         }
     }
     drop_keys
 }
 
-fn detach_retired_links(spec: &mut Fields, prefix: &str, slots: u32) -> Result<()> {
-    let drop_keys = retired_link_keys(spec, prefix, slots);
+fn detach_retired_links(spec: &mut Fields, prefix: &str, slots: u32, base_size: u64) -> Result<()> {
+    let drop_keys = retired_link_keys(spec, prefix, slots, base_size);
     if drop_keys.is_empty() {
         return Ok(());
     }
@@ -872,13 +907,18 @@ fn detach_retired_links(spec: &mut Fields, prefix: &str, slots: u32) -> Result<(
     Ok(())
 }
 
-fn idle_volume(volume: &mut Fields, size: u64) -> Result<()> {
-    if volume.get(&text("size_bytes")) != Some(&Value::Integer(size.into()))
-        || (volume.contains_key(&text("share")) && !child(volume, "share")?.is_empty())
-    {
-        return Err(Denial::new(409, "builder result volume busy or wrong size"));
+fn volume_is_idle(volume: &mut Fields) -> Result<()> {
+    if volume.contains_key(&text("share")) && !child(volume, "share")?.is_empty() {
+        return Err(Denial::new(409, "builder result volume busy"));
     }
     Ok(())
+}
+
+fn idle_volume(volume: &mut Fields, size: u64) -> Result<()> {
+    if volume.get(&text("size_bytes")) != Some(&Value::Integer(size.into())) {
+        return Err(Denial::new(409, "builder result volume busy or wrong size"));
+    }
+    volume_is_idle(volume)
 }
 
 fn needs_resize(spec: &Fields, prefix: &str, slots: u32, base_size: u64) -> Result<bool> {
@@ -912,12 +952,11 @@ fn needs_resize(spec: &Fields, prefix: &str, slots: u32, base_size: u64) -> Resu
         _ => None,
     };
     for i in 0..slots {
-        let size = slot_size(base_size, i)?;
         let vol_name = format!("{prefix}{i}");
         let Some(Value::Map(vol)) = volumes.get(&text(&vol_name)) else {
             return Ok(true);
         };
-        if vol.get(&text("size_bytes")) != Some(&Value::Integer(size.into())) {
+        if vol.get(&text("size_bytes")) != Some(&Value::Integer(base_size.into())) {
             return Ok(true);
         }
         let expected_link = Value::Map(fields([("volume", text(&vol_name))]));
@@ -950,8 +989,10 @@ fn resize_pool(spec: &mut Fields, prefix: &str, slots: u32, base_size: u64) -> R
             continue;
         }
         let idx = suffix.parse::<u32>().map_err(|_| malformed())?;
-        if idx >= slots {
-            idle_volume(map(volume)?, slot_size(base_size, idx)?)?;
+        let vol = map(volume)?;
+        let wrong_size = vol.get(&text("size_bytes")) != Some(&Value::Integer(base_size.into()));
+        if idx >= slots || wrong_size {
+            volume_is_idle(vol)?;
             retire.push(name.clone());
         }
     }
@@ -959,11 +1000,10 @@ fn resize_pool(spec: &mut Fields, prefix: &str, slots: u32, base_size: u64) -> R
         volumes.remove(&key);
     }
     for i in 0..slots {
-        let size = slot_size(base_size, i)?;
         let name = format!("{prefix}{i}");
-        volumes
-            .entry(text(&name))
-            .or_insert_with(|| Value::Map(fields([("size_bytes", Value::Integer(size.into()))])));
+        volumes.entry(text(&name)).or_insert_with(|| {
+            Value::Map(fields([("size_bytes", Value::Integer(base_size.into()))]))
+        });
     }
     let links = map(spec
         .entry(text("pmem_links"))
@@ -1113,7 +1153,7 @@ mod tests {
     }
 
     #[test]
-    fn resize_attaches_unique_sized_result_pmems_and_retires_cleanly() {
+    fn resize_attaches_uniform_sized_result_pmems_and_retires_cleanly() {
         let clients = fields([("client", text("ro"))]);
         let store = fields([("id", text("store-id")), ("share", Value::Map(clients))]);
         let volumes = fields([("store", Value::Map(store.clone()))]);
@@ -1135,7 +1175,7 @@ mod tests {
         );
         assert_eq!(
             child(vols, "result-1").unwrap().get(&text("size_bytes")),
-            Some(&Value::Integer((base + SLOT_STEP).into()))
+            Some(&Value::Integer(base.into()))
         );
         let links = child(&mut spec, "pmem_links").unwrap();
         assert_eq!(
@@ -1147,15 +1187,15 @@ mod tests {
             Some(&Value::Map(fields([("volume", text("result-1"))])))
         );
 
-        grant_builder(&mut spec, "a", "result-1", base + SLOT_STEP).unwrap();
-        assert!(grant_builder(&mut spec, "b", "result-1", base + SLOT_STEP).is_err());
+        grant_builder(&mut spec, "a", "result-1", base).unwrap();
+        assert!(grant_builder(&mut spec, "b", "result-1", base).is_err());
         assert!(resize_pool(&mut spec, "result-", 1, base).is_err());
 
         // Copying a shared seed already carries an "ro" store grant for the VM.
         child(child(&mut spec, "volumes").unwrap(), "result-1")
             .unwrap()
             .remove(&text("share"));
-        grant_builder(&mut spec, "a", "result-1", base + SLOT_STEP).unwrap();
+        grant_builder(&mut spec, "a", "result-1", base).unwrap();
         child(child(&mut spec, "volumes").unwrap(), "result-1")
             .unwrap()
             .remove(&text("share"));
@@ -1163,7 +1203,7 @@ mod tests {
             .and_then(|v| child(v, "share"))
             .unwrap()
             .insert(text("a"), text("rw"));
-        assert!(grant_builder(&mut spec, "a", "result-1", base + SLOT_STEP).is_err());
+        assert!(grant_builder(&mut spec, "a", "result-1", base).is_err());
 
         // Simulate VM deletion clearing grants, then detach & retire slot 1.
         for volume in child(&mut spec, "volumes").unwrap().values_mut() {
@@ -1171,15 +1211,29 @@ mod tests {
                 share.remove(&text("a"));
             }
         }
-        assert!(!retired_link_keys(&spec, "result-", 1).is_empty());
-        detach_retired_links(&mut spec, "result-", 1).unwrap();
-        assert!(retired_link_keys(&spec, "result-", 1).is_empty());
+        assert!(!retired_link_keys(&spec, "result-", 1, base).is_empty());
+        detach_retired_links(&mut spec, "result-", 1, base).unwrap();
+        assert!(retired_link_keys(&spec, "result-", 1, base).is_empty());
         resize_pool(&mut spec, "result-", 1, base).unwrap();
         assert!(!needs_resize(&spec, "result-", 1, base).unwrap());
         let vols = child(&mut spec, "volumes").unwrap();
         assert_eq!(vols.len(), 2);
         assert!(vols.contains_key(&text("result-0")));
         assert!(!vols.contains_key(&text("result-1")));
+
+        // Upgrading to a larger uniform result size detaches and replaces old volumes.
+        let bigger = 256 << 20;
+        assert!(!retired_link_keys(&spec, "result-", 1, bigger).is_empty());
+        detach_retired_links(&mut spec, "result-", 1, bigger).unwrap();
+        assert!(needs_resize(&spec, "result-", 1, bigger).unwrap());
+        resize_pool(&mut spec, "result-", 1, bigger).unwrap();
+        assert!(!needs_resize(&spec, "result-", 1, bigger).unwrap());
+        assert_eq!(
+            child(child(&mut spec, "volumes").unwrap(), "result-0")
+                .unwrap()
+                .get(&text("size_bytes")),
+            Some(&Value::Integer(bigger.into()))
+        );
 
         // Upgrading an owner VM with pmems <= slots raises pmems and links slots.
         let mut small_owner = fields([
@@ -1201,32 +1255,45 @@ mod tests {
 
     #[test]
     fn slot_holders_tracks_active_and_retired_and_rejects_duplicate_rw() {
+        let base = 256 << 20;
         let volumes = fields([
             (
                 "result-0",
-                Value::Map(fields([(
-                    "share",
-                    Value::Map(fields([("vm0", text("rw")), ("reader", text("ro"))])),
-                )])),
+                Value::Map(fields([
+                    ("size_bytes", Value::Integer(base.into())),
+                    (
+                        "share",
+                        Value::Map(fields([("vm0", text("rw")), ("reader", text("ro"))])),
+                    ),
+                ])),
+            ),
+            (
+                "result-1",
+                Value::Map(fields([
+                    ("size_bytes", Value::Integer((16 << 20).into())),
+                    ("share", Value::Map(fields([("stalevm", text("rw"))]))),
+                ])),
             ),
             (
                 "result-2",
-                Value::Map(fields([(
-                    "share",
-                    Value::Map(fields([("oldvm", text("rw"))])),
-                )])),
+                Value::Map(fields([
+                    ("size_bytes", Value::Integer(base.into())),
+                    ("share", Value::Map(fields([("oldvm", text("rw"))]))),
+                ])),
             ),
         ]);
         let mut spec = fields([("volumes", Value::Map(volumes))]);
-        let (active, retired) = slot_holders(&spec, "result-", 2).unwrap();
+        let (active, mut retired) = slot_holders(&spec, "result-", 2, base).unwrap();
+        retired.sort();
         assert_eq!(active.get(&0).map(String::as_str), Some("vm0"));
-        assert_eq!(retired, vec!["oldvm"]);
+        assert!(!active.contains_key(&1));
+        assert_eq!(retired, vec!["oldvm", "stalevm"]);
 
         child(child(&mut spec, "volumes").unwrap(), "result-0")
             .and_then(|v| child(v, "share"))
             .unwrap()
             .insert(text("vm1"), text("rw"));
-        assert!(slot_holders(&spec, "result-", 2).is_err());
+        assert!(slot_holders(&spec, "result-", 2, base).is_err());
     }
 
     #[test]

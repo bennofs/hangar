@@ -61,7 +61,7 @@ func prefetch(dir, ref string) prefetched {
 
 // The disposable VM writes a fixed header followed by one NAR. No VM
 // filesystem, SQLite database or Git object is imported by the coordinator.
-func (c Config) fetchWorker(h fetchHint) {
+func (c Config) fetchWorker(h fetchHint, nonce []byte) {
 	dir := must(os.MkdirTemp("", "source-"))
 	defer removeFetch(dir)
 	result := prefetch(dir, h.ref())
@@ -90,6 +90,10 @@ func (c Config) fetchWorker(h fetchHint) {
 	le.PutUint64(header[8:], result.Locked.LastModified)
 	copy(header[16:], must(base64.StdEncoding.DecodeString(result.Hash[7:])))
 	le.PutUint64(header[48:], uint64(total))
+	if len(nonce) > 0 {
+		require(len(nonce) == resultNonceSize, "invalid result nonce")
+		copy(header[resultNonceOffset:], nonce)
+	}
 	put(f, 0, header)
 	put(f, block+size, make([]byte, align(size)-size))
 	check(f.Sync())

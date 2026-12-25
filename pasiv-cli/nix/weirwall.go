@@ -2,6 +2,7 @@ package pasivnix
 
 import (
 	"bytes"
+	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -131,9 +132,10 @@ func (s *Store) launch(job Job) Extent {
 		}
 	}()
 	vm := vms[slot]
+	nonce := make([]byte, resultNonceSize)
+	must(rand.Read(nonce))
+	job.Nonce = nonce
 
-	resultFile, _ := openDirect(s.resultDevice(slot), os.O_RDWR)
-	defer resultFile.Close()
 	conn := s.weirStream()
 	defer conn.Close()
 	if job.Fetch != nil {
@@ -183,7 +185,8 @@ func (s *Store) launch(job Job) Extent {
 	if job.Fetch != nil {
 		maxData = min(maxData, block+maxSourceNAR)
 	}
-	header := directReadAt(resultFile, 0, block)
+	resultFile, header := s.openResult(slot, job.Nonce)
+	defer resultFile.Close()
 	length := packedLength(header, job.Fetch != nil, maxData)
 	offset := s.reserve(length)
 	if length <= copyThreshold {

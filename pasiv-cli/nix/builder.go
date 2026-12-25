@@ -16,7 +16,7 @@ func (c Config) Builder(argv []string) {
 	var job Job
 	check(json.Unmarshal(must(base64.RawStdEncoding.DecodeString(argv[0])), &job))
 	if job.Fetch != nil {
-		c.fetchWorker(*job.Fetch)
+		c.fetchWorker(*job.Fetch, job.Nonce)
 		return
 	}
 	// /proc/uptime gives a monotonic measurement from the guest kernel boot.
@@ -40,6 +40,7 @@ func (c Config) Builder(argv []string) {
 	f := must(os.OpenFile(c.builderResultDevice(), os.O_RDWR, 0))
 	defer f.Close()
 	pack(f, job.Outputs)
+	stampResultNonce(f, job.Nonce)
 	// Flush the shared result device before handing it to the coordinator.
 	check(f.Sync())
 }

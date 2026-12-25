@@ -14,6 +14,7 @@ import (
 type Job struct {
 	Fetch   *fetchHint `json:",omitempty"`
 	Network bool       `json:"-"`
+	Nonce   []byte     `json:",omitempty"`
 	Drv     string
 	Outputs []string
 	View    View

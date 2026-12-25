@@ -177,7 +177,7 @@ configured on it. Use a dedicated IPv4 /24. For example:
 {"Role":"coordinator","State":"/var/lib/pasiv-nix","VolumeBytes":1099511627776,
  "WireGuard":"wg0","Address":"10.77.0.1:9600","WireGuardPort":51820,
  "EnrollmentAddress":"0.0.0.0:9601","Workers":8,"GCHigh":85,"GCLow":70,
- "ResultBytes":17179869184,"WeirwallURL":"https://weirwall.example",
+ "ResultBytes":274877906944,"WeirwallURL":"https://weirwall.example",
  "WeirTokenFile":"/var/lib/pasiv-nix/weir-token",
  "TrustedCaches":["https://cache.nixos.org"]}
 ```
@@ -260,7 +260,7 @@ an image in place while it is in use.
 
 Each role reads `/etc/pasiv-nix.json` or the file named by
 `PASIV_NIX_CONFIG`. State directories must be private and persistent.
-The examples use a 1 TiB sparse arena and a 16 GiB scratch volume. Choose
+The examples use a 1 TiB sparse arena and a 256 GiB scratch volume. Choose
 distinct capacities, multiples of 2 MiB. The guest finds devices by size
 because Linux PMEM numbering can change. Explicit `Volume` and `Result`
 device paths can replace the corresponding byte counts in guests.
@@ -300,7 +300,7 @@ Example named weirs in Weirwall's private configuration
     "wasm":"result/share/pasiv-nix/pasiv_nix.wasm",
     "memory_size":4194304,
     "configuration":{"namespace":"cache","owner":"COORDINATOR_ID",
-                     "template":"BUILDER_TEMPLATE_ID","result_bytes":17179869184},
+                     "template":"BUILDER_TEMPLATE_ID","result_bytes":274877906944},
     "upstreams":{"pasiv":"backend"}
   }
 }
@@ -312,7 +312,7 @@ Coordinator configuration
 {"Role":"coordinator","State":"/var/lib/pasiv-nix","VolumeBytes":1099511627776,
  "WireGuard":"wg0","Address":"10.77.0.1:9600",
  "AppendOnlyClients":["CLIENT_WIREGUARD_PUBLIC_KEY"],
- "ResultBytes":17179869184,"WeirwallURL":"https://weirwall.example",
+ "ResultBytes":274877906944,"WeirwallURL":"https://weirwall.example",
  "Weir":"build","CredentialFile":"/etc/pasiv-nix/build-credential",
  "TrustedCaches":["https://cache.nixos.org"]}
 ```
@@ -346,7 +346,7 @@ Builder template configuration:
 
 ```json
 {"Role":"builder","State":"/var/lib/pasiv-nix","VolumeBytes":1099511627776,
- "ResultBytes":17179869184}
+ "ResultBytes":274877906944}
 ```
 
 Client configuration:

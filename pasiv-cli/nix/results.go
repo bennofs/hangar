@@ -55,6 +55,7 @@ func (c Config) resizeWorkers(n int) {
 	w.slots = make(chan struct{}, n)
 	w.pool = state.Pool
 	w.vms = state.VMs
+	w.clearDevices()
 }
 
 // Called with the worker gate held. A first job can arrive before the
