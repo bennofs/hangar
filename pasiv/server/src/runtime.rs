@@ -62,7 +62,7 @@ pub fn boot(vm: &mut Vm, start: &Start) -> Result<()> {
     };
     let state = match start {
         Start::Cold => template.as_ref().map(|t| t.state.clone()),
-        Start::Restore(path, _, _) => Some(path.clone()),
+        Start::Restore(path, _, _, _) => Some(path.clone()),
     };
     let (process, bg_net) = launch(vm, state.as_deref(), false)?;
     let boot_result = (|| -> Result<()> {
@@ -115,18 +115,26 @@ pub fn boot(vm: &mut Vm, start: &Start) -> Result<()> {
             // Hotplug PMEM before Identity so the guest kernel's nd_pmem probe
             // overlaps with hostname/MAC setup, memory hotplug, and guest_link.
             devices::attach_all(vm, start)?;
-            let reseed = matches!(start, Start::Restore(.., true))
-                .then(|| -> Result<_> {
-                    Ok((
-                        random(32)?,
-                        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?,
-                    ))
-                })
-                .transpose()?;
+            let (reseed, restore_data) = match start {
+                Start::Restore(_, _, reseed, data) => (
+                    reseed
+                        .then(|| -> Result<_> {
+                            Ok((
+                                random(32)?,
+                                std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)?,
+                            ))
+                        })
+                        .transpose()?,
+                    Some(serde_bytes::ByteBuf::from(data.clone().unwrap_or_default())),
+                ),
+                Start::Cold => (None, None),
+            };
             let identity = Guest::Identity(
                 format!("p-{}", vm.id),
                 (0..vm.machine.boot.interfaces).map(|i| vm.mac(i)).collect(),
                 reseed,
+                restore_data,
             );
             send(&stream, &identity)?;
             guest_reply(vm, stream)?;

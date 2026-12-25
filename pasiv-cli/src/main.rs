@@ -181,6 +181,9 @@ enum Op {
         /// Update the guest clock and reseed the kernel RNG on restore
         #[arg(long)]
         reseed: bool,
+        /// Optional user data (up to 4096 bytes) delivered to /run/pasiv-restore
+        #[arg(long)]
+        data: Option<String>,
     },
     #[command(about = "Discard all checkpoints or just the specified ID\n")]
     Discard {
@@ -804,6 +807,7 @@ fn run() -> Result<()> {
             vm,
             checkpoint,
             reseed,
+            data,
         } => {
             let mut fields = json!({});
             if let Some(id) = checkpoint {
@@ -811,6 +815,9 @@ fn run() -> Result<()> {
             }
             if reseed {
                 fields["reseed"] = json!(true);
+            }
+            if let Some(data) = data {
+                fields["data"] = json!(data);
             }
             api.mutate("restore", c.find(&vm)?, fields)?;
             Ok(())

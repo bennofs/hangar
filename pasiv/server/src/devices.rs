@@ -22,7 +22,7 @@ use std::{env, fs};
 
 pub fn prepare(vm: &mut Vm, start: &Start) -> Result<()> {
     coordination::report(vm, Report::BootBegin(vm.machine.volumes.clone()))?;
-    if let Start::Restore(_, checkpoint, _) = start {
+    if let Start::Restore(_, checkpoint, _, _) = start {
         validate_restore_devices(&mut vm.live.devices, checkpoint)?;
     }
     Ok(())
@@ -69,7 +69,7 @@ pub fn attach_all(vm: &mut Vm, start: &Start) -> Result<()> {
         if id == "disk" {
             continue;
         }
-        if let Start::Restore(_, checkpoint, _) = start
+        if let Start::Restore(_, checkpoint, _, _) = start
             && checkpoint.devices.contains_key(&id)
         {
             continue;

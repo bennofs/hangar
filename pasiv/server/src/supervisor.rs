@@ -456,10 +456,26 @@ impl Vm {
                     }
                     _ => None,
                 };
-                self.start(None, mode, false)?
+                self.start(None, mode, false, None)?
             }
-            Restore { checkpoint, reseed } => {
-                self.start(Some(self.saved(checkpoint.as_deref())?.clone()), None, reseed)?
+            Restore {
+                checkpoint,
+                reseed,
+                data,
+            } => {
+                let saved = self.saved(checkpoint.as_deref())?.clone();
+                if let Some(bytes) = &data {
+                    ensure!(
+                        bytes.len() <= pasiv_guest::RESTORE_DATA_LIMIT,
+                        "restore data exceeds {} bytes",
+                        pasiv_guest::RESTORE_DATA_LIMIT
+                    );
+                    ensure!(
+                        saved.mode.is_some(),
+                        "restore data requires a full checkpoint"
+                    );
+                }
+                self.start(Some(saved), None, reseed, data)?
             }
             Pause {} => self.set_paused(true)?,
             Resume {} => self.set_paused(false)?,
@@ -518,6 +534,7 @@ impl Vm {
         saved: Option<Saved>,
         temporary: Option<BootMode>,
         reseed: bool,
+        data: Option<Vec<u8>>,
     ) -> Result<()> {
         let restore = saved.is_some();
         let request = saved
@@ -533,7 +550,7 @@ impl Vm {
             .and_then(|c| c.mode)
             .or(temporary)
             .unwrap_or(next.machine.boot.mode);
-        boot(&mut next, mode, saved, reseed)?;
+        boot(&mut next, mode, saved, reseed, data)?;
         next.reconcile(false, None)?;
         launch(&next)?;
         next.state = State::Running;
@@ -556,7 +573,7 @@ impl Vm {
         // Never advertise stopped storage while another boot is imminent.
         self.state(State::Restarting)?;
         self.cleanup()?;
-        self.start(None, None, false)
+        self.start(None, None, false, None)
     }
 
     pub fn shutdown(&mut self) -> Result<()> {
@@ -1110,14 +1127,20 @@ fn drain_pending_commands(
     Ok(())
 }
 
-fn boot(v: &mut Vm, mode: BootMode, restore: Option<Saved>, reseed: bool) -> Result<()> {
+fn boot(
+    v: &mut Vm,
+    mode: BootMode,
+    restore: Option<Saved>,
+    reseed: bool,
+    data: Option<Vec<u8>>,
+) -> Result<()> {
     v.live.observed.active = Some(mode);
     // A temporary tools boot and the next disk boot can have different RAM.
     capacity(v)?;
 
     let start = match restore {
         Some(saved) if saved.mode.is_some() => {
-            Start::Restore(saved.dir(v).join("state"), saved, reseed)
+            Start::Restore(saved.dir(v).join("state"), saved, reseed, data)
         }
         _ => Start::Cold,
     };

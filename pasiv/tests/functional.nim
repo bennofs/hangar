@@ -1030,6 +1030,23 @@ if existsEnv("PASIV_SNAPSHOTS"):
     api("discard", %*{"vm": id})
     destroy(id)
 
+  example "Notify a guest FIFO with optional user data on full restore":
+    let id = createVm()
+    api("start", %*{"vm": id, "initrd": true})
+    exec(id, "mkfifo /run/pasiv-restore; sh -c 'cat /run/pasiv-restore > /tmp/restored' >/dev/null 2>&1 &")
+    eventually exec(id, "test -p /run/pasiv-restore && echo ok").strip == "ok"
+    api("checkpoint", %*{"vm": id})
+    killAndWait(id)
+    expectError("restore", %*{"vm": id, "data": repeat("x", 4097)})
+    api("restore", %*{"vm": id, "data": "task-payload"})
+    eventually exec(id, "cat /tmp/restored 2>/dev/null || true") == "task-payload"
+    killAndWait(id)
+    api("restore", %*{"vm": id})
+    eventually exec(id, "test -f /tmp/restored && wc -c < /tmp/restored").strip == "0"
+    api("discard", %*{"vm": id, "kind": "ram"})
+    expectError("restore", %*{"vm": id, "data": "disk-only"})
+    destroy(id)
+
   example "Branch from either of two committed checkpoints by ID":
     let src = createVm()
     expectError("restore", %*{"vm": src})

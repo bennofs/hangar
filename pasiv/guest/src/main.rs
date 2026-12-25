@@ -375,11 +375,29 @@ fn start_dhcp(client: &mut Option<std::process::Child>, host: bool) -> Result<()
     Ok(())
 }
 
+fn notify_restore(path: &std::path::Path, data: &[u8]) {
+    use rustix::fs::{FileType, Mode, OFlags, fstat, open};
+    let Ok(fd) = open(
+        path,
+        OFlags::WRONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) else {
+        return;
+    };
+    if !matches!(fstat(&fd), Ok(st) if FileType::from_raw_mode(st.st_mode) == FileType::Fifo) {
+        return;
+    }
+    if !data.is_empty() {
+        // Server limits restore data to PIPE_BUF so a single non-blocking write suffices.
+        let _ = rustix::io::write(&fd, data);
+    }
+}
+
 fn serve(s: UnixStream, tools: bool) -> Result<()> {
     let mut r = BufReader::new(s.try_clone()?);
     let request = recv(&mut r)?;
     let response = match request {
-        Guest::Identity(h, macs, reseed) => {
+        Guest::Identity(h, macs, reseed, restore) => {
             if let Some((seed, realtime)) = reseed {
                 rustix::time::clock_settime(
                     rustix::time::ClockId::Realtime,
@@ -390,6 +408,9 @@ fn serve(s: UnixStream, tools: bool) -> Result<()> {
             refresh_macs(&macs)?;
             system::sethostname(h.as_bytes())?;
             ip_command("link set lo up")?;
+            if let Some(data) = restore {
+                notify_restore(std::path::Path::new(RESTORE_PIPE), &data);
+            }
             Frame::Exit(0)
         }
         Guest::Uplink(link) => {
@@ -617,5 +638,53 @@ mod tests {
         assert!(!is_orphan_zombie(
             "Name:\tsh\nState:\tZ (zombie)\nPPid:\t42\n"
         ));
+    }
+
+    #[test]
+    fn restore_pipe_notifies_and_delivers_data() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("pasiv-restore-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir)?;
+
+        // Missing path is a no-op.
+        let missing = dir.join("missing");
+        notify_restore(&missing, b"ignored");
+
+        // Regular files are never modified.
+        let regular = dir.join("regular");
+        fs::write(&regular, b"keep")?;
+        notify_restore(&regular, b"overwrite");
+        assert_eq!(fs::read(&regular)?, b"keep");
+
+        // FIFO with no reader does not block.
+        let fifo = dir.join("restore");
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            &fifo,
+            rustix::fs::FileType::Fifo,
+            rustix::fs::Mode::from_raw_mode(0o600),
+            0,
+        )?;
+        notify_restore(&fifo, b"no-reader");
+
+        // FIFO with a reader receives empty EOF notification and full-size binary data.
+        let payload: Vec<u8> = (0..RESTORE_DATA_LIMIT).map(|i| (i % 251) as u8).collect();
+        for expected in [Vec::new(), b"hello\0world".to_vec(), payload] {
+            let rd = rustix::fs::open(
+                &fifo,
+                rustix::fs::OFlags::RDONLY
+                    | rustix::fs::OFlags::NONBLOCK
+                    | rustix::fs::OFlags::CLOEXEC,
+                rustix::fs::Mode::empty(),
+            )?;
+            notify_restore(&fifo, &expected);
+            let mut f = File::from(rd);
+            let mut got = Vec::new();
+            f.read_to_end(&mut got)?;
+            assert_eq!(got, expected);
+        }
+
+        fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 }

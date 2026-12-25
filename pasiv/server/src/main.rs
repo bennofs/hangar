@@ -111,7 +111,7 @@ fn persistent_mode<'de, D: serde::Deserializer<'de>>(d: D) -> Result<BootMode, D
 
 enum Start {
     Cold,
-    Restore(PathBuf, Saved, bool),
+    Restore(PathBuf, Saved, bool, Option<Vec<u8>>),
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
@@ -786,6 +786,12 @@ enum SupervisorOp {
         checkpoint: Option<String>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         reseed: bool,
+        #[serde(
+            default,
+            with = "serde_bytes",
+            skip_serializing_if = "Option::is_none"
+        )]
+        data: Option<Vec<u8>>,
     },
     Stop {},
     Restart {},
@@ -1239,6 +1245,52 @@ mod tests {
         ));
         let encoded: Value = serde_cbor::from_slice(&serde_cbor::to_vec(&request)?)?;
         assert_eq!(encoded, fields);
+        Ok(())
+    }
+
+    #[test]
+    fn restore_data_round_trips_as_cbor_bytes() -> Result<()> {
+        // Accepts both CBOR byte strings and text strings, and serializes as CBOR bytes.
+        let mut raw = BTreeMap::new();
+        raw.insert(
+            serde_cbor::Value::Text("namespace".into()),
+            serde_cbor::Value::Text("default".into()),
+        );
+        raw.insert(
+            serde_cbor::Value::Text("version".into()),
+            serde_cbor::Value::Integer(1),
+        );
+        raw.insert(
+            serde_cbor::Value::Text("op".into()),
+            serde_cbor::Value::Text("restore".into()),
+        );
+        raw.insert(
+            serde_cbor::Value::Text("vm".into()),
+            serde_cbor::Value::Text("v".into()),
+        );
+        raw.insert(
+            serde_cbor::Value::Text("data".into()),
+            serde_cbor::Value::Bytes(vec![0, 1, 255]),
+        );
+        let req: Request = serde_cbor::from_slice(&serde_cbor::to_vec(&raw)?)?;
+        let reencoded: serde_cbor::Value = serde_cbor::from_slice(&serde_cbor::to_vec(&req)?)?;
+        let serde_cbor::Value::Map(map) = reencoded else {
+            anyhow::bail!("expected map");
+        };
+        assert_eq!(
+            map.get(&serde_cbor::Value::Text("data".into())),
+            Some(&serde_cbor::Value::Bytes(vec![0, 1, 255]))
+        );
+
+        let from_text: Request =
+            serde_cbor::from_slice(&wire(json!({"op":"restore","vm":"v","data":"hello"})))?;
+        let Operation::Supervisor(req) = from_text.op else {
+            anyhow::bail!("expected supervisor request");
+        };
+        assert!(matches!(
+            req.op,
+            SupervisorOp::Restore { data: Some(ref d), .. } if d == b"hello"
+        ));
         Ok(())
     }
 
