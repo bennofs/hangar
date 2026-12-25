@@ -15,7 +15,6 @@ pub struct Catalog<'a> {
 
 pub(super) fn configure_vm(
     spec: &mut Value,
-    enabled: Option<bool>,
     memory_mib: Option<u64>,
     pmems: Option<u8>,
     interfaces: Option<u8>,
@@ -28,9 +27,6 @@ pub(super) fn configure_vm(
     }
     if let Some(mib) = memory_mib {
         spec["memory_mib"] = json!(mib);
-    }
-    if let Some(enabled) = enabled {
-        spec["guest_checkpoint"] = json!(enabled);
     }
 }
 
@@ -379,7 +375,6 @@ impl<'a> Catalog<'a> {
                         && !r.windows
                         && r.backend.is_none()
                         && r.nested.is_none()
-                        && r.guest_checkpoint.is_none()
                         && r.memory_mib.is_none()
                         && r.pmems.is_none()
                         && r.interfaces.is_none()
@@ -429,7 +424,7 @@ impl<'a> Catalog<'a> {
                 json!({
                     "mode":"linux","init_args":["container"],"backend":"firecracker","nested":false,"tty":false,
                     "volumes":{"root":{}},"disk":{"volume":"root"},"pmems":0,"pmem_links":{},
-                    "interfaces":2,"uplink":"none","links":{},"frozen":false,"guest_checkpoint":false,"exportable":true
+                    "interfaces":2,"uplink":"none","links":{},"frozen":false,"exportable":true
                 })
             },
             |vm| vm["spec"].clone(),
@@ -471,13 +466,7 @@ impl<'a> Catalog<'a> {
         if let Some(exportable) = r.exportable {
             cfg["exportable"] = json!(exportable);
         }
-        configure_vm(
-            &mut cfg,
-            r.guest_checkpoint,
-            r.memory_mib,
-            r.pmems,
-            r.interfaces,
-        );
+        configure_vm(&mut cfg, r.memory_mib, r.pmems, r.interfaces);
         if let Some(backend) = r.backend {
             cfg["backend"] = json!(backend);
         } else if firmware {

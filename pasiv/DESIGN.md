@@ -34,7 +34,7 @@ The broker and supervisors divide responsibility as follows.
 - The broker derives effective links from both endpoints and notifies both supervisors through their configuration watches.
 - The broker records device transitions before execution and confirms completion by operation ID. Transitional status reserves the resource until the outcome is known.
 - Volumes keep immutable IDs in the VM spec. Desired or observed attachments block grant revocation. PMEM replacement or remapping requires confirmed detachment.
-- Capture selects disk or full state. Discard drops RAM only or the entire checkpoint. Guest capture permission stays in the spec.
+- Capture selects disk or full state. Discard drops RAM only or the entire checkpoint.
 - Supervisors sleep until an event or a pending retry. One thread mutates each VM. During blocking work an admission thread serves serial reads and rejects conflicting commands.
 - Report failures per subsystem and retain desired state. Roll back only to protect safety or data integrity.
 
@@ -57,15 +57,10 @@ contains only `begin` with the complete VM resource (including the flag
 and unchanged checkpoint status) followed by `done`. It omits the disk,
 TPM state and all checkpoint files. Copies and hashes still include storage.
 
-A VM may opt in to guest requests for full captures through the
-live `guest_checkpoint` boolean (default false). See the
-[raw memory protocol](#guest-checkpoint-protocol).
-Full API and guest checkpoints capture the current plugged RAM without syncing
+Full checkpoints capture the current plugged RAM without syncing
 filesystems or resizing memory. To flush a running managed Linux guest,
 send `{"op":"sync","vm":"…"}` before capture. It returns `{}` on success.
-Live copies still sync managed guests. Guest requests acknowledge capture
-before checkpoint publication. The device remains attached when
-permission is off so the host can enable or revoke it while running.
+Live copies still sync managed guests.
 
 On x86-64, set `"nested": true` in the VM spec to expose hardware virtualization.
 It defaults to false. Both backends require nested KVM enabled on the host for
@@ -367,7 +362,7 @@ mappings unchanged, even if they omitted the field.
 The VMM opens a pinned disk directly through a per-VM bind mount. Read-only
 grants use a read-only mount and a read-only virtio device. PMEM uses
 per-slot hard links in separate writable and read-only mounts. A template
-builder receives only a blank disk and the checkpoint gate.
+builder receives only a blank disk.
 
 `status.disk` is null without a disk attachment. `status.pmem_links` is
 keyed by slot. Each entry contains `reference`, the resolved volume `id`,
@@ -417,48 +412,6 @@ two offsets have different block alignment. Coordinate concurrent writers.
 {"op":"clone_range","vm":"owner-id","source":{"volume":"logs"},
  "destination":{"volume":"root"},"source_offset":0,"destination_offset":4096,"length":8192}
 ```
-
-## Guest checkpoint protocol
-
-Each VM has a 2 MiB virtio-pmem device backed by a private FUSE mount.
-The supervisor checks `guest_checkpoint` when handling a request.
-Revocation leaves any capture in progress alone. An authorized guest can
-repeatedly pause the VM and accumulate checkpoints. Clients manage retention.
-
-Map the device as shared memory and only read from it. Start at offset
-`0x1fe000` and alternate with `0x1ff000` after every result, including
-errors. All callers must consume the current result before anyone starts
-the next round. Keep storage drivers away from these pages.
-
-On x86-64, set `rdi` to the current request byte. For an 8 KiB-aligned
-mapping, this loop returns the result in `al` and selects the next page.
-
-```asm
-.retry:
-    mov al, [rdi]
-    test al, al
-    jnz .done
-    pause
-    jmp .retry
-.done:
-    xor rdi, 0x1000
-```
-
-| Byte | Meaning |
-| --- | --- |
-| 0 | Retry the same load |
-| 0x41 | Capture succeeded in the original VM |
-| 0x42 | Execution resumed from the requested checkpoint |
-| 0x45 | Request denied, interrupted or failed before acknowledgement |
-
-The helper returns zero on the initial fault and invalidates both pages
-on completion. Publication can still fail after acknowledgement, leaving
-the previous checkpoint in place. API checkpoints preserve the last result.
-
-The helper survives supervisor restarts. Recovery fails pending requests,
-preserves completed results and resumes paused VMs. If the helper exits,
-systemd stops its VMM. Runtime cleanup detaches the mount. Discard full
-snapshots created before the device was added because they lack its state.
 
 ## CBOR v1 API
 

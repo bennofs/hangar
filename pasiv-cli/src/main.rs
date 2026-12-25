@@ -138,11 +138,8 @@ enum Op {
     /// Change a VM's settings
     Update {
         vm: String,
-        /// Allow this VM to request full checkpoints
-        #[arg(long, action=clap::ArgAction::Set, num_args=0..=1, require_equals=true, default_missing_value="true", required_unless_present_any=["memory_mib","pmems","interfaces"])]
-        guest_checkpoint: Option<bool>,
         /// Memory in MiB (0 = host capacity). Live on Firecracker, cold boot only on Cloud Hypervisor
-        #[arg(long)]
+        #[arg(long, required_unless_present_any = ["pmems", "interfaces"])]
         memory_mib: Option<u64>,
         /// Number of persistent memory slots
         #[arg(long)]
@@ -366,10 +363,6 @@ struct Run {
     /// Set the uplink on interface 0 (default none, inherited on copy)
     #[arg(help_heading = "VM settings", long)]
     uplink: Option<Uplink>,
-
-    /// Allow this VM to request full checkpoints (off by default)
-    #[arg(help_heading = "Checkpoints", long,num_args=0..=1,require_equals=true,default_missing_value="true")]
-    guest_checkpoint: Option<bool>,
 
     /// Run in the background and print the VM ID
     #[arg(help_heading = "Session", short, long)]
@@ -842,12 +835,11 @@ fn run() -> Result<()> {
         }
         Op::Update {
             vm,
-            guest_checkpoint,
             memory_mib,
             pmems,
             interfaces,
         } => c.edit(&vm, |spec| {
-            catalog::configure_vm(spec, guest_checkpoint, memory_mib, pmems, interfaces);
+            catalog::configure_vm(spec, memory_mib, pmems, interfaces);
             Ok(())
         }),
         Op::Volume {

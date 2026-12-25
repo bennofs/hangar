@@ -83,10 +83,9 @@ install_disk() {
 }
 
 store_device() {
-    # The checkpoint gate is also a virtio-pmem device. PCI probe order
-    # isn't stable. Managed clients restored from nix/seed also inherit
-    # the 256 GiB uncheckpointed result PMEM; match the 1 TiB store size
-    # (same as preboot.sh) when running under a managed runtime.
+    # PCI probe order isn't stable across virtio-pmem devices. Managed clients
+    # restored from nix/seed also inherit the 256 GiB uncheckpointed result PMEM;
+    # match the 1 TiB store size (same as preboot.sh) when running under a managed runtime.
     # On a normal boot the agent may be ready before the PMEM probe.
     tries=0
     while :; do

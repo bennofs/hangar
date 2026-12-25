@@ -2,15 +2,15 @@
 
 Run `./build` for the default flake package or `./build --dev` for a native
 Cargo build of the host binaries with the same Nix guest and runtime closure.
-Keep `pasiv-router` (DHCP and IPv6 advertisements) and `pasiv-gate`
-(checkpoint gate) beside the real `pasivd` executable. The daemon starts
-them directly as per-VM systemd services. Both builds arrange this automatically.
+Keep `pasiv-router` (DHCP and IPv6 advertisements) beside the real `pasivd`
+executable. The daemon starts it directly as a per-VM systemd service. Both
+builds arrange this automatically.
 The wrapper serializes builds across worktrees. Run
 `cargo test --workspace --all-features` for local tests.
 
 Use a dedicated NixOS test machine with root SSH access, KVM, systemd,
 IP forwarding, nftables and reflink storage. The test runner copies the Nix
-closure. Standalone `faults`, `crashes` and `pmem` runs use a transient
+closure. Standalone `faults` and `crashes` runs use a transient
 `pasiv-faults.service`, a private broker socket and catalog, and the
 `pasiv_faults` nftables table. Reserve `172.29.80.0/24` and `fd2a:ba5e::/56`
 for these runs. They cap reported capacity at 2048 MiB to bound snapshot
@@ -25,7 +25,6 @@ tests/run.sh root@pasiv
 tests/run.sh root@pasiv full
 tests/run.sh root@pasiv faults
 tests/run.sh root@pasiv crashes
-tests/run.sh root@pasiv pmem
 ```
 
 The quick suite (`tests/run.sh <host> quick`) runs directly against `/var/lib/pasiv` and exercises namespace isolation, watches, initrd disk preparation, Linux image
@@ -48,8 +47,6 @@ deployment or optional cases, run `"$(./build .#functional)/bin/functional"`
 as root on that host.
 
 The full suite also runs the separate [fault tests](../tests/faults.nim).
-Use `pmem` for the guest request protocol on both VMMs and supervisor
-error and crash recovery on Firecracker. The host needs KVM and FUSE.
 Use `faults` for injected errors and crashes or `crashes` for crashes alone.
 The runner gives fault tests a temporary data directory on the test host
 under `/var/lib`. The fault-injection daemon consumes one matching entry
@@ -73,8 +70,8 @@ VM is absent. The host stays up throughout these tests.
 The fault binary inventories server and guest hook names at compile time.
 For each request scenario it traces a successful operation, then rebuilds
 the fixture for each distinct name and injection mode. Repeated calls with
-the same name exercise the first match. Startup, background threads, guest
-locks and the guest checkpoint protocol have separate drivers.
+the same name exercise the first match. Startup, background threads and
+guest locks have separate drivers.
 
 For live configuration faults, the test distinguishes a rejected catalog
 transaction from a later worker failure. The latter preserves the requested

@@ -29,7 +29,6 @@ const SOCKET_POLL_INTERVAL: Duration = Duration::from_millis(1);
 fn has_leftover_runtime(vm: &Vm) -> Result<bool> {
     Ok(vm.dir().join("jail").try_exists()?
         || vm.dir().join("tpm-jail").try_exists()?
-        || vm.dir().join("pmem").try_exists()?
         || Path::new("/run/netns").join(vm.iface()).try_exists()?
         || network::veth_exists(vm)?)
 }
@@ -236,7 +235,6 @@ pub fn request_poweroff(vm: &Vm) -> Result<Option<UnixStream>> {
 
 pub fn stop(vm: &Vm) -> Result<()> {
     release_units(vm)?;
-    devices::gate_cleanup(vm)?;
     fault_point!("runtime.units.released");
     network::remove(vm)?;
     for name in ["jail", "tpm-jail"] {
@@ -259,17 +257,11 @@ pub fn snapshot(vm: &Vm, dest: &Path, saved: &crate::Saved) -> Result<()> {
 }
 
 // The VMM has finished writing. Guests can resume before this step.
-pub fn finish_snapshot(vm: &Vm, dest: &Path, gate: Option<[u8; 2]>) -> Result<()> {
+pub fn finish_snapshot(vm: &Vm, dest: &Path) -> Result<()> {
     let save = vm.dir().join("jail/save");
     let state = dest.join("state");
     ignore_not_found(fs::remove_dir_all(&state))?;
     fs::create_dir(&state)?;
-    if let Some(gate) = gate {
-        let mut marker = File::create_new(state.join("pmem"))?;
-        marker.write_all(&gate)?;
-        marker.set_permissions(fs::Permissions::from_mode(0o444))?;
-        marker.sync_all()?;
-    }
     let ram = ram_file(vm.machine.boot.backend);
     for entry in fs::read_dir(&save)? {
         let entry = entry?;
@@ -412,41 +404,8 @@ fn launch(
             vm.dir().display()
         ));
     }
-    let use_gate = devices::has_gate(vm, state);
     let bg_prepare = if building {
-        if use_gate {
-            devices::gate_start(vm, state)?;
-        }
         None
-    } else if use_gate {
-        // Overlap checkpoint gate startup with netns creation, and start
-        // veth/firewall/route setup in the background as soon as the netns exists.
-        let (gate_res, prep_res) = std::thread::scope(|s| {
-            let gate = s.spawn(|| devices::gate_start(vm, state));
-            let prep = s.spawn(|| -> Result<std::thread::JoinHandle<Result<()>>> {
-                network::create_namespace(vm).context("preparing VM network namespace")?;
-                let vm_net = vm.clone();
-                Ok(std::thread::spawn(move || {
-                    network::finish_prepare(&vm_net).context("preparing VM network namespace")
-                }))
-            });
-            (
-                gate.join()
-                    .map_err(|_| anyhow::anyhow!("gate startup panicked"))
-                    .and_then(|r| r),
-                prep.join()
-                    .map_err(|_| anyhow::anyhow!("network namespace setup panicked"))
-                    .and_then(|r| r),
-            )
-        });
-        match (gate_res, prep_res) {
-            (Ok(()), Ok(handle)) => Some(handle),
-            (Err(e), Ok(handle)) => {
-                let _ = handle.join();
-                return Err(e);
-            }
-            (Ok(()), Err(e)) | (Err(_), Err(e)) => return Err(e),
-        }
     } else {
         network::create_namespace(vm).context("preparing VM network namespace")?;
         let vm_net = vm.clone();
@@ -454,11 +413,6 @@ fn launch(
             network::finish_prepare(&vm_net).context("preparing VM network namespace")
         }))
     };
-    if use_gate {
-        property(&format!("BindsTo={}", devices::gate_unit(vm)));
-        property(&format!("After={}", devices::gate_unit(vm)));
-        property(&format!("BindPaths={}/pmem/gate:/pmem", vm.dir().display()));
-    }
     property(&format!("RootDirectory={}", jail.display()));
     property(&format!("NetworkNamespacePath=/run/netns/{}", vm.iface()));
     bind_closure(&mut cmd, "PASIV_CLOSURE")?;
@@ -652,9 +606,6 @@ fn configure(vm: &Vm, kvm: Option<&str>) -> Result<()> {
                 json!({"iface_id":name,"host_dev_name":format!("tap{i}"),"guest_mac":vm.mac(i)}),
             )?;
         }
-        if machine.guest_checkpoint {
-            put("/pmem/gate", json!({"id":"gate","path_on_host":"/pmem"}))?;
-        }
         put("/vsock", json!({"guest_cid":3,"uds_path":"/io/vsock"}))?;
         put(
             "/balloon",
@@ -663,9 +614,6 @@ fn configure(vm: &Vm, kvm: Option<&str>) -> Result<()> {
         put("/actions", json!({"action_type":"InstanceStart"}))?;
     } else {
         let mut pmem = Vec::new();
-        if machine.guest_checkpoint {
-            pmem.push(json!({"file":"/pmem"}));
-        }
         let mut config = json!({
             "cpus":{"boot_vcpus":vm.runtime.cpus,"max_vcpus":vm.runtime.cpus,"nested":machine.boot.nested},
             "memory":{"size":base<<20},
@@ -836,7 +784,7 @@ fn generate(vm: &mut Vm, kvm: Option<&str>, dir: &Path) -> Result<()> {
     save_memory(vm)?;
     // Close all staging writers before publishing shared, root-owned files.
     release_units(vm)?;
-    finish_snapshot(vm, dir, vm.machine.guest_checkpoint.then_some(*b"-E"))
+    finish_snapshot(vm, dir)
 }
 
 fn valid(dir: &Path, hash: &str, backend: Backend) -> bool {
@@ -891,7 +839,6 @@ fn fingerprint(vm: &Vm, kvm: Option<&str>) -> Result<String> {
         vm.runtime.cpus,
         vm.runtime.memory,
         devices::boot_mib(vm),
-        vm.machine.guest_checkpoint,
         vm.machine.boot.interfaces,
         vm.live.devices["disk"].size,
         vm.live.devices["disk"].ro,
@@ -1447,7 +1394,6 @@ fn release_units(vm: &Vm) -> Result<()> {
         vm.unit(),
         format!("pasiv-dhcp-{}.service", vm.id),
         tpm_unit(vm),
-        devices::gate_unit(vm),
     ])
 }
 

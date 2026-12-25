@@ -148,7 +148,6 @@ struct Machine {
     #[serde(flatten)]
     targets: LiveConfig,
     extensions: BTreeMap<String, Value>,
-    guest_checkpoint: bool,
     exportable: bool,
     frozen: bool,
     volumes: BTreeMap<String, Volume>,
@@ -201,7 +200,6 @@ impl Default for Machine {
             boot: BootConfig::default(),
             extensions: BTreeMap::new(),
             targets: LiveConfig::default(),
-            guest_checkpoint: false,
             exportable: true,
             frozen: false,
             volumes: BTreeMap::from([("root".into(), Volume::default())]),
@@ -358,7 +356,6 @@ struct Observed {
 struct Runtime {
     settings: Option<(u64, u32)>,
     network: Option<(Access, BTreeMap<String, Link>)>,
-    gate: Option<Arc<UnixStream>>,
     cpus: u16,
     memory: u64,
     memory_poll: Option<Instant>,
@@ -1091,7 +1088,6 @@ mod tests {
         );
         assert!(spec.boot.tty);
         assert!(!spec.boot.nested);
-        assert!(!spec.guest_checkpoint);
         assert!(spec.exportable);
         assert_eq!(spec.targets.memory_mib, 0);
         assert_eq!(spec.targets.balloon_mib, 0);
@@ -1109,6 +1105,7 @@ mod tests {
             json!({"args":[]}),
             json!({"stop_on_exit":false}),
             json!({"checkpoint":false}),
+            json!({"guest_checkpoint":true}),
             json!({"nested":"true"}),
             json!({"balloon_mib":-1}),
             json!({"uplink":true}),

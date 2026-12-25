@@ -210,7 +210,7 @@ proc storageConcurrency(point = "") =
     try:
       eventually getFileSize(dir / "disk") == 4096
       let changed = current["spec"].copy()
-      changed["guest_checkpoint"] = %true
+      changed["exportable"] = %false
       updateVm(id, current["generation"].getInt, changed)
     finally:
       gate.close()
@@ -231,7 +231,7 @@ proc storageConcurrency(point = "") =
       restartBroker()
   let after = vm(id)
   doAssert after["generation"].getInt == current["generation"].getInt + 1
-  doAssert after["spec"]["guest_checkpoint"].bval
+  doAssert not after["spec"]["exportable"].bval
   doAssert after["spec"]["volumes"] == current["spec"]["volumes"]
   doAssert readFile(dir / "disk") == data
   doAssert not dirExists(dir / "changes")
@@ -323,7 +323,7 @@ proc atomicReplace() =
   doAssert replaced["status"]["checkpoints"] == saved
   doAssert vmHash(target) == after and vmHash(source) == after
   expectError("replace", replace)
-  for name in ["disk", "tpm-state", checkpoint / "disk", checkpoint / "state/pmem"]:
+  for name in ["disk", "tpm-state", checkpoint / "disk"]:
     checkIndependent(storage / runtimeId(source) / name, source, target, after)
   setVm(source, false)
   doAssert vmHash(source) != after
@@ -331,7 +331,7 @@ proc atomicReplace() =
   doAssert vmHash(source) == after
   let machine = vm(source)
   let spec = machine["spec"].copy()
-  spec["guest_checkpoint"] = %true
+  spec["exportable"] = %false
   updateVm(source, machine["generation"].getInt(), spec)
   doAssert vmHash(source) != after and vmHash(target) == after
 
@@ -638,89 +638,9 @@ proc sweep() =
          " server and ", guestPoints.len, " guest points"
   echo "replayed ", count, " cases across ", points.len, " distinct request fault points"
 
-proc guestCheckpoints(backend: string) =
-  echo "guest checkpoints on ", backend
-  let id = createVm(%*{"backend": backend})
-  defer:
-    if state(id) == "running": destroy(id)
-    else: deleteVm(id)
-  proc enable(value: bool) =
-    let current = vm(id)
-    let spec = current["spec"].copy()
-    spec["guest_checkpoint"] = %value
-    updateVm(id, current["generation"].getInt, spec)
-
-  var round = 0
-  proc resultByte(): string =
-    try: result = exec(id, "cat /tmp/gate 2>/dev/null || true").strip
-    except IOError: discard
-  proc trigger(expected: string) =
-    # Keep the result in guest RAM so we can inspect the restored branch
-    # without relying on the original exec stream surviving a restore.
-    let script = """
-      set -e
-      base=$(cat /sys/bus/nd/devices/region0/resource)
-      addr=$((base + 2097152 - 8192 + PAGE * 4096))
-      for i in $(seq 1 3000); do
-        value=$(busybox devmem "$addr" 8)
-        if [ "$value" != 0x00 ]; then
-          echo "$value" >/tmp/gate
-          exit 0
-        fi
-        sleep 0.02
-      done
-      exit 1
-    """.replace("PAGE", $(round mod 2))
-    # A snapshot can disconnect vsock. Make relaunch idempotent.
-    let launch = "mkdir /tmp/request-" & $round & " 2>/dev/null || exit 0; " &
-      "rm -f /tmp/gate; setsid sh -c " & quoteShell("sleep 0.3; " & script) &
-      " </dev/null >/tmp/gate.log 2>&1 &"
-    for attempt in 0 .. 10:
-      try:
-        exec(id, launch)
-        break
-      except IOError:
-        if attempt == 10: raise
-        sleep(200)
-    inc round
-    eventually resultByte() == expected
-
-  api("start", %*{"vm": id, "initrd": true})
-  trigger("0x45")
-  doAssert status(id)["checkpoints"].len == 0
-  enable(true)
-  trigger("0x41")
-  eventually status(id)["checkpoints"].len == 1
-  doAssert status(id)["checkpoints"].elems[^1]["kind"] == %"full"
-  enable(false)
-  trigger("0x45")
-  enable(true)
-  if backend == "firecracker":
-    for prefix in ["", "crash:"]:
-      if prefix == "" and existsEnv("PASIV_CRASHES_ONLY"): continue
-      for point in ["pmem.request", "snapshot.paused", "pmem.captured", "pmem.completed"]:
-        inject prefix & point:
-          trigger(if point == "pmem.completed": "0x41" else: "0x45")
-        doAssert state(id) == "running"
-        if prefix == "crash:":
-          exerciseRecovered(invariants())
-          api("start", %*{"vm": id, "initrd": true})
-          round = 0
-  killAndWait(id)
-  api("restore", %*{"vm": id})
-  eventually resultByte() == "0x42"
-  round = 2
-  let slot = status(id)["checkpoints"].elems[^1]["id"]
-  trigger("0x41")
-  eventually status(id)["checkpoints"].elems[^1]["id"] != slot
-
 doAssert existsEnv("PASIV_TEST_ROOT") and existsEnv("PASIV_TEST_BIN"), "use the fault test runner"
 namespace = "faults"
 doAssert api("get", %*{"kind": "namespace", "id": ""})["vms"].len == 0
-expectError("create", %*{"kind": "vm", "spec": {"checkpoint": "disk", "guest_checkpoint": true}})
-for backend in ["firecracker", "cloud-hypervisor"]:
-  guestCheckpoints(backend)
-if existsEnv("PASIV_PMEM_ONLY"): quit(0)
 
 if existsEnv("PASIV_CRASHES_ONLY"):
   sweep()

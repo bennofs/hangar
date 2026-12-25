@@ -4,21 +4,14 @@ use crate::runtime::{
     api, call_backend, guest, stream, verify, vmm_request, wait_until,
 };
 use crate::volumes::Attachment;
-use crate::{
-    Backend, BootMode, Machine, Saved, Start, Vm, coordination, ignore_not_found, start_unit,
-    unit_cmd, volumes,
-};
+use crate::{Backend, BootMode, Machine, Saved, Start, Vm, coordination, volumes};
 use anyhow::{Context, Result, bail, ensure};
 use pasiv_guest::{Frame, Guest, recv, send};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::File;
-use std::io::{BufReader, Read, Write};
-use std::os::unix::net::UnixStream;
-use std::path::Path;
-use std::sync::Arc;
+use std::fs::{self, File};
+use std::io::BufReader;
 use std::time::{Duration, Instant};
-use std::{env, fs};
 
 pub fn prepare(vm: &mut Vm, start: &Start) -> Result<()> {
     coordination::report(vm, Report::BootBegin(vm.machine.volumes.clone()))?;
@@ -472,113 +465,12 @@ fn balloon_mib(vm: &Vm) -> Option<u32> {
     mib.try_into().ok()
 }
 
-// One gate per boot, independent of the lifetime of the VM supervisor.
-const GATE_PENDING: u8 = b'?';
-const GATE_SUCCESS: u8 = b'A';
-const GATE_RESTORED: u8 = b'B';
-const GATE_FAILED: u8 = b'E';
-
-pub(super) fn has_gate(vm: &Vm, state: Option<&Path>) -> bool {
-    match state {
-        Some(dir) => dir.join("pmem").is_file(),
-        None => vm.machine.guest_checkpoint,
-    }
-}
-
-pub fn gate_active(vm: &Vm) -> bool {
-    vm.dir().join("pmem.sock").exists()
-}
-
-pub(super) fn gate_start(vm: &Vm, state: Option<&Path>) -> Result<()> {
-    let initial = match state {
-        Some(dir) => fs::read_to_string(dir.join("pmem"))?,
-        None => "-E".into(),
-    };
-    fs::create_dir(vm.dir().join("pmem"))?;
-    let mut cmd = unit_cmd(&gate_unit(vm), "notify");
-    cmd.arg(format!("--slice=pasiv-{}.slice", vm.id));
-    cmd.arg(format!("--working-directory={}", vm.dir().display()))
-        .arg("--property=UMask=0077")
-        .arg("--property=TimeoutStopSec=2s")
-        .arg(env::current_exe()?.with_file_name("pasiv-gate"))
-        .arg(initial);
-    start_unit(&mut cmd, "starting checkpoint gate")?;
-    fault_point!("pmem.ready");
-    Ok(())
-}
-
-pub(super) fn gate_cleanup(vm: &Vm) -> Result<()> {
-    use rustix::mount::{UnmountFlags, unmount};
-    let path = vm.dir().join("pmem");
-    match unmount(&path, UnmountFlags::DETACH) {
-        Ok(()) | Err(rustix::io::Errno::INVAL | rustix::io::Errno::NOENT) => (),
-        Err(e) => return Err(e.into()),
-    }
-    ignore_not_found(fs::remove_dir(path))?;
-    ignore_not_found(fs::remove_file(vm.dir().join("pmem.sock")))
-}
-
-pub fn gate_watch(vm: &Vm) -> Result<Option<Arc<UnixStream>>> {
-    if !gate_active(vm) {
-        return Ok(None);
-    }
-    let mut s = UnixStream::connect(vm.dir().join("pmem.sock"))?;
-    s.write_all(b"W")?;
-    Ok(Some(Arc::new(s)))
-}
-
-pub fn gate_pending(vm: &Vm) -> Result<bool> {
-    if !gate_active(vm) {
-        return Ok(false);
-    }
-    Ok(gate_command(vm, GATE_PENDING)?[1] == GATE_PENDING)
-}
-
-pub fn gate_complete(vm: &Vm, success: bool) -> Result<()> {
-    if !gate_active(vm) {
-        return Ok(());
-    }
-    let result = if success { GATE_SUCCESS } else { GATE_FAILED };
-    ensure!(
-        gate_command(vm, result)?[1] == result,
-        "unexpected gate round"
-    );
-    Ok(())
-}
-
-// Save the last page even for API snapshots. A restored VM may still be
-// reading its result. Only the triggering round gets the restored byte.
-pub fn gate_snapshot(vm: &Vm, requested: bool) -> Result<Option<[u8; 2]>> {
-    if !gate_active(vm) {
-        ensure!(!requested, "guest checkpoints are disabled for this VM");
-        return Ok(None);
-    }
-    let mut state = gate_command(vm, GATE_PENDING)?;
-    if requested {
-        ensure!(state[1] == GATE_PENDING, "missing guest request");
-        state[1] = GATE_RESTORED;
-    } else if state[1] == GATE_PENDING {
-        state[1] = GATE_FAILED;
-    }
-    Ok(Some(state))
-}
-
-fn gate_command(vm: &Vm, cmd: u8) -> Result<[u8; 2]> {
-    let mut socket = UnixStream::connect(vm.dir().join("pmem.sock"))?;
-    socket.write_all(&[cmd])?;
-    let mut state = [0; 2];
-    socket.read_exact(&mut state)?;
-    Ok(state)
-}
-
-pub(super) fn gate_unit(vm: &Vm) -> String {
-    format!("pasiv-gate-{}.service", vm.id)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::supervisor;
+    use std::env;
+    use std::io::{Read, Write};
     use std::os::unix::net::UnixListener;
     use std::thread;
 

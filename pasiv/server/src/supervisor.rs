@@ -49,7 +49,6 @@ struct Events {
     command: bool,
     refresh: bool,
     exit_report: bool,
-    gate: bool,
     captured: bool,
     finished_exports: Vec<usize>,
 }
@@ -216,7 +215,6 @@ impl Supervisor {
             fds.len() - 1
         });
         let mut exit = None;
-        let mut gate = None;
         if self.pending.is_none()
             && let Some(w) = &vm.runtime.watch
         {
@@ -237,13 +235,6 @@ impl Supervisor {
                     } else {
                         readable(s)
                     });
-                }
-                if vm.runtime.gate.is_none() {
-                    vm.runtime.gate = devices::gate_watch(vm)?;
-                }
-                if let Some(s) = vm.runtime.gate.as_ref() {
-                    gate = Some(fds.len());
-                    fds.push(readable(s));
                 }
             }
         }
@@ -267,7 +258,6 @@ impl Supervisor {
             command: ready(0),
             refresh: config_fd.is_some_and(ready) || (timed_out && retry),
             exit_report: exit.is_some_and(ready),
-            gate: gate.is_some_and(ready),
             captured: self.pending.is_some() && snapshot.is_none_or(ready),
             finished_exports: (0..self.exports.len())
                 .filter(|i| ready(first_export + i))
@@ -287,9 +277,6 @@ impl Supervisor {
         }
         if events.refresh {
             self.config = None;
-        }
-        if events.gate {
-            self.vm.runtime.gate = None;
         }
         if events.exit_report {
             self.vm.receive_exit()?;
@@ -325,7 +312,7 @@ impl Supervisor {
                     )?;
                 }
                 if self.pending.is_none()
-                    && let Err(e) = vm.tick(&mut self.pending)
+                    && let Err(e) = vm.tick()
                 {
                     eprintln!("monitor: {e:#}");
                     if vm.state != State::Poweroff {
@@ -512,7 +499,7 @@ impl Vm {
             }
             Hash {} => return Ok(Response::Immediate(json!({"hash":volumes::vm_hash(self)?}))),
             Checkpoint { kind, volumes } => {
-                return self.capture(false, kind, volumes).map(Response::Captured);
+                return self.capture(kind, volumes).map(Response::Captured);
             }
             Discard { kind, checkpoint } => {
                 let _lock = if self.state != State::Stopped {
@@ -621,15 +608,10 @@ impl Vm {
     fn recover(&mut self) -> Result<()> {
         match self.state {
             State::Running | State::Paused => {
-                // After emergency kill the checkpoint gate may itself be wedged.
-                // Tear it down before trying to negotiate another round.
                 if self.live.transition.is_some() || runtime::pid(self)? == 0 {
                     return self.shutdown();
                 }
                 start_serial(self)?;
-                if devices::gate_pending(self)? {
-                    devices::gate_complete(self, false)?;
-                }
                 runtime::recover(self)?;
             }
             State::Poweroff => {
@@ -689,7 +671,6 @@ impl Vm {
 
     fn capture(
         &mut self,
-        guest: bool,
         kind: Capture,
         volumes: Option<Vec<crate::CheckpointVolumeRef>>,
     ) -> Result<Pending> {
@@ -707,55 +688,36 @@ impl Vm {
         let running = self.state == State::Running;
         ensure!(running || self.state == State::Paused, "not running");
         saved.resolve_volumes(self, volumes)?;
-        let mut pending = guest;
         let result = (|| {
             runtime::verify(self)?;
-            if guest {
-                fault_point!("pmem.request");
-            }
             if running {
                 runtime::pause(self, true)?;
             }
             fault_point!("snapshot.paused");
             let dir = saved.dir(self);
             fs::create_dir(&dir)?;
-            let gate = if kind == Capture::Full {
+            if kind == Capture::Full {
                 let _pins = devices::checkpoint(self)?;
-                let gate = devices::gate_snapshot(self, guest)?;
                 runtime::snapshot(self, &dir, &saved)?;
-                Some(gate)
             } else {
                 let _guard = volumes::lock()?;
                 saved.capture_storage(self, &dir)?;
-                None
-            };
-            if guest {
-                fault_point!("pmem.captured");
-                devices::gate_complete(self, true)?;
-                pending = false;
-                fault_point!("pmem.completed");
             }
             if running {
                 runtime::ensure_running(self)?;
             }
             // Disk capture is complete. Only memory snapshots need a worker.
-            let Some(gate) = gate else { return Ok(None) };
+            if kind != Capture::Full {
+                return Ok(None);
+            }
             let v = self.clone();
             Ok(Some(Worker::spawn(move || {
-                runtime::finish_snapshot(&v, &dir, gate)
+                runtime::finish_snapshot(&v, &dir)
             })?))
         })();
         if result.is_err() {
             self.prune_checkpoints();
-            let mut failure = if pending {
-                devices::gate_complete(self, false).err()
-            } else {
-                None
-            };
             if running && let Err(e) = runtime::ensure_running(self) {
-                failure = Some(e);
-            }
-            if let Some(e) = failure {
                 self.shutdown()?;
                 return Err(e.context("recovering after capture"));
             }
@@ -961,7 +923,7 @@ impl Vm {
         }
     }
 
-    fn tick(&mut self, pending: &mut Option<Pending>) -> Result<()> {
+    fn tick(&mut self) -> Result<()> {
         if self.state == State::Poweroff {
             let exited = match &self.runtime.watch {
                 Some(w) => w.wait_exit(Duration::ZERO)?,
@@ -970,9 +932,6 @@ impl Vm {
             if exited {
                 self.cleanup()?;
                 return self.state(State::Stopped);
-            }
-            if devices::gate_pending(self)? {
-                devices::gate_complete(self, false)?;
             }
             return Ok(());
         }
@@ -1011,19 +970,6 @@ impl Vm {
         });
         if devices::poll_balloon(self) || changed || oom {
             save(self)?;
-        }
-        if devices::gate_pending(self)? {
-            if !catalog::load(&catalog::db()?, &self.namespace, &self.id)?
-                .machine
-                .guest_checkpoint
-            {
-                devices::gate_complete(self, false)?;
-            } else {
-                match self.capture(true, Capture::Full, None) {
-                    Ok(capture) => *pending = Some(capture),
-                    Err(e) => eprintln!("guest checkpoint: {e:#}"),
-                }
-            }
         }
         Ok(())
     }
@@ -1203,8 +1149,6 @@ impl Pending {
         }
         if let Some(client) = self.client {
             let _ = reply(&client, result);
-        } else if let Err(e) = result {
-            eprintln!("guest checkpoint: {e:#}");
         }
     }
 }

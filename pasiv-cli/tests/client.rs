@@ -44,7 +44,7 @@ fn boot_a_blank_vm_in_the_tools_initrd() {
             assert_eq!(request_vm["spec"]["disk"], json!({"volume":"root"}));
             assert_eq!(request_vm["spec"]["volumes"], json!({"root":{}}));
             assert!(request_vm["spec"].get("checkpoint").is_none());
-            assert_eq!(request_vm["spec"]["guest_checkpoint"], false);
+            assert!(request_vm["spec"].get("guest_checkpoint").is_none());
             assert_eq!(request_vm["spec"]["exportable"], true);
             assert_eq!(request_vm["spec"]["uplink"], "none");
             let vm = json!({"vm":"new","generation":1,"spec":request_vm["spec"]});
@@ -85,36 +85,6 @@ fn create_a_vm_with_settings_only_exports() {
 }
 
 #[test]
-fn toggle_guest_checkpoints_on_a_running_vm() {
-    for (flag, enabled) in [
-        ("--guest-checkpoint", true),
-        ("--guest-checkpoint=false", false),
-    ] {
-        let output = run(&["update", "v", flag], |listener| {
-            let catalog = accept(listener);
-            assert_eq!(request(&catalog)["kind"], "namespace");
-            let mut spec = json!({"guest_checkpoint":!enabled,"uplink":"outbound"});
-            reply(
-                &catalog,
-                json!({
-                    "metadata":[], "vms":[{"vm":"v","status":{"state":"running"},"generation":7,"spec":spec}]
-                }),
-            );
-            let update = accept(listener);
-            spec["guest_checkpoint"] = json!(enabled);
-            assert_eq!(
-                request(&update),
-                json!({
-                    "version":1,"op":"update","kind":"vm","id":"v","generation":7,"spec":spec
-                })
-            );
-            reply(&update, json!({}));
-        });
-        assert!(output.status.success(), "{:?}", output.stderr);
-    }
-}
-
-#[test]
 fn report_plugged_memory_or_cold_boot_target() {
     let output = run(&["ls", "--json"], |listener| {
         let catalog = accept(listener);
@@ -139,38 +109,23 @@ fn report_plugged_memory_or_cold_boot_target() {
 
 #[test]
 fn memory_update_preserves_other_settings() {
-    for (args, enabled) in [
-        (vec!["update", "v", "--memory-mib", "0"], true),
-        (
-            vec![
-                "update",
-                "v",
-                "--memory-mib",
-                "0",
-                "--guest-checkpoint=false",
-            ],
-            false,
-        ),
-    ] {
-        let output = run(&args, |listener| {
-            let catalog = accept(listener);
-            request(&catalog);
-            let mut spec = json!({"guest_checkpoint":true,"memory_mib":768,"extensions":{"other/settings":[1,null,{"a":false}]}});
-            reply(
-                &catalog,
-                json!({"metadata":[],"vms":[{"vm":"v","generation":7,"spec":spec}]}),
-            );
-            let update = accept(listener);
-            spec["memory_mib"] = json!(0);
-            spec["guest_checkpoint"] = json!(enabled);
-            assert_eq!(
-                request(&update),
-                json!({"version":1,"op":"update","kind":"vm","id":"v","generation":7,"spec":spec})
-            );
-            reply(&update, json!({}));
-        });
-        assert!(output.status.success());
-    }
+    let output = run(&["update", "v", "--memory-mib", "0"], |listener| {
+        let catalog = accept(listener);
+        request(&catalog);
+        let mut spec = json!({"memory_mib":768,"extensions":{"other/settings":[1,null,{"a":false}]}});
+        reply(
+            &catalog,
+            json!({"metadata":[],"vms":[{"vm":"v","generation":7,"spec":spec}]}),
+        );
+        let update = accept(listener);
+        spec["memory_mib"] = json!(0);
+        assert_eq!(
+            request(&update),
+            json!({"version":1,"op":"update","kind":"vm","id":"v","generation":7,"spec":spec})
+        );
+        reply(&update, json!({}));
+    });
+    assert!(output.status.success());
 }
 
 #[test]

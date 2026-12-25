@@ -2,11 +2,11 @@
 # Run from a checkout against a dedicated NixOS test machine.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-host=${1:?usage: tests/run.sh root@host [quick|full|faults|crashes|pmem]}
+host=${1:?usage: tests/run.sh root@host [quick|full|faults|crashes]}
 mode=${2:-quick}
 case $mode in
   quick) pkg=$(./build --dev);;
-  full|faults|crashes|pmem) pkg=$(./build .#fault-injection);;
+  full|faults|crashes) pkg=$(./build .#fault-injection);;
   *) exit 2;;
 esac
 paths=("$pkg")
@@ -60,7 +60,7 @@ if [[ $4 != quick ]]; then
   export PASIV_TEST_ROOT=$storage PASIV_TEST_BIN=$2/bin/pasivd
   service_env=(--setenv=PASIV_TEST_ROOT --property=Restart=on-failure)
 fi
-if [[ $4 == faults || $4 == crashes || $4 == pmem ]]; then
+if [[ $4 == faults || $4 == crashes ]]; then
   # The broker itself is killed during the suite. Keep it independent of
   # any installed Pasiv service and its network configuration.
   export PASIV_TEST_UNIT=pasiv-faults.service PASIV_TEST_SOCKET=$storage/broker.sock
@@ -95,8 +95,6 @@ if [[ $4 == full ]]; then
 fi
 if [[ $4 == crashes ]]; then
   export PASIV_CRASHES_ONLY=1
-elif [[ $4 == pmem ]]; then
-  export PASIV_PMEM_ONLY=1
 fi
 sleep 1
 if [[ $3 != - ]]; then "$3/bin/functional"; fi

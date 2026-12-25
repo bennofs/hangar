@@ -80,9 +80,6 @@ proc firstVm() =
   pasiv("resume", vm)
   doAssert pasiv("exec", vm, "printf", "ready") == "ready"
 
-  # Guests cannot request checkpoints by default. Grant this permission only
-  # to trusted VMs. Guest requests always capture full state.
-  doAssert inspect(vm)["spec"]["guest_checkpoint"] == %false
   let boot = pasiv("exec", "--tty=false", vm, "cat", "/proc/sys/kernel/random/boot_id")
   # Outbound permits Internet access and IPv6 connections to shared VMs.
   # Shared also accepts IPv6 connections from uplinked VMs across namespaces.
@@ -100,16 +97,13 @@ proc firstVm() =
   # which can differ when the guest cannot release all requested pages.
   let memory = inspect(vm)
   doAssert memory["spec"]["memory_mib"] == %512 and memory["status"]["memory_mib"].getInt >= 512
-  pasiv("update", vm, "--memory-mib", "0", "--guest-checkpoint")
+  pasiv("update", vm, "--memory-mib", "0")
   # The CLI waits for Pasiv to submit the memory target. If a subsystem
   # fails, inspect .status.errors and the requested settings in .spec.
   let applied = inspect(vm)
   doAssert applied["spec"]["memory_mib"] == %0
   doAssert applied["status"]["applied_generation"] == applied["generation"]
   doAssert applied["status"]["errors"] == newJObject()
-  doAssert inspect(vm)["spec"]["guest_checkpoint"] == %true
-  pasiv("update", vm, "--guest-checkpoint=false")
-  doAssert inspect(vm)["spec"]["guest_checkpoint"] == %false
   doAssert pasiv("exec", "--tty=false", vm, "cat", "/proc/sys/kernel/random/boot_id") == boot
 
   # Save a binary from the guest for the offline image example below.
@@ -229,11 +223,10 @@ proc terminalsAndLinks() =
   doAssert rebooted.len > 0
   doAssert rebooted != boot
 
-  # Grant guest capture permission independently of host checkpoint choices.
   # Exports normally include VM files. Restrict this VM and its copies to settings.json.
-  let peer = pasiv("run", cloneName, "--initrd", "--blank", "-d", "--guest-checkpoint", "--exportable", "false")
+  let peer = pasiv("run", cloneName, "--initrd", "--blank", "-d", "--exportable", "false")
   let restricted = inspect(cloneName)["spec"]
-  doAssert restricted["guest_checkpoint"].bval and not restricted["exportable"].bval
+  doAssert not restricted["exportable"].bval
 
   # Each end declares its local interface, the peer's global VM ID and the
   # peer's interface. Only the exact reverse declaration connects the pair.

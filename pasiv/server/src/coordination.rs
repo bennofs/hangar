@@ -710,13 +710,13 @@ mod tests {
         let boot = publish_vm(&c, next, Report::Start)?;
         assert!(publish_vm(&c, v.clone(), Report::Status(v.status())).is_err());
         let mut intended = boot.machine.clone();
-        intended.guest_checkpoint = true;
+        intended.exportable = false;
         let new = change(&c, &boot, intended)?;
         v = boot;
         v.live.errors.insert("memory".into(), "obsolete".into());
         let status = publish_vm(&c, v.clone(), Report::Status(v.status()))?;
         assert_eq!(status.generation, new.generation);
-        assert!(status.machine.guest_checkpoint && status.live.errors.is_empty());
+        assert!(!status.machine.exportable && status.live.errors.is_empty());
         assert_ne!(status.live.applied_generation, status.generation);
         Ok(())
     }
