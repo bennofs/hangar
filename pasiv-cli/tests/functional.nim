@@ -338,7 +338,9 @@ proc checkpoints() =
     doAssert inspect(cloneName)["running"].bval and inspect(cloneName)["checkpoint"] == %"full"
     pasiv("kill", cloneName)
     waitForStop(cloneName)
-    pasiv("restore", cloneName)
+    # --data reaches a guest process reading the /run/pasiv-restore FIFO.
+    # Without a reader, restore ignores it.
+    pasiv("restore", cloneName, "--data", "task-payload")
     doAssert inspect(cloneName)["running"].bval and inspect(cloneName)["checkpoint"] == %"full"
     pasiv("kill", cloneName)
     waitForStop(cloneName)

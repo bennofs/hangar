@@ -151,6 +151,8 @@ pub(crate) enum SupervisorOp {
         checkpoint: Option<String>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         reseed: bool,
+        #[serde(default, with = "serde_bytes", skip_serializing_if = "Option::is_none")]
+        data: Option<Vec<u8>>,
     },
     Stop {
         vm: String,

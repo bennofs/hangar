@@ -274,6 +274,8 @@ mod tests {
             json!({"op":"restore","vm":"p","reseed":true}),
             json!({"op":"restore","vm":"p","checkpoint":"id"}),
             json!({"op":"restore","vm":"p","checkpoint":"id","reseed":true}),
+            json!({"op":"restore","vm":"p","data":"task"}),
+            json!({"op":"restore","vm":"p","checkpoint":"id","reseed":true,"data":"task"}),
             json!({"op":"discard","vm":"p","checkpoint":"id","kind":"ram"}),
             json!({"op":"checkpoint","vm":"p"}),
             json!({"op":"checkpoint","vm":"p","kind":"full"}),
@@ -305,6 +307,23 @@ mod tests {
             req["extra"] = json!(false);
             assert!(!allowed("alice", &to_vec(&req).unwrap()), "{req}");
         }
+    }
+
+    #[test]
+    fn restore_accepts_binary_data() {
+        let mut req =
+            config(json!({"version":1,"namespace":"alice::default","op":"restore","vm":"p"}));
+        let Value::Map(fields) = &mut req else {
+            unreachable!()
+        };
+        fields.insert(Value::Text("data".into()), Value::Bytes(vec![0, 1, 255]));
+        let bytes = to_vec(&req).unwrap();
+        // The original request reaches Pasiv unchanged.
+        assert_eq!(
+            authorize(&Value::Null, Some("alice"), bytes.clone()),
+            Some(bytes.clone())
+        );
+        assert!(!allowed("bob", &bytes));
     }
 
     #[test]
@@ -347,6 +366,8 @@ mod tests {
             json!({"op":"discard","vm":"p","kind":"disk"}),
             json!({"op":"restore","vm":"p","reseed":"yes"}),
             json!({"op":"restore","vm":"p","reseed":null}),
+            json!({"op":"restore","vm":"p","data":{"a":1}}),
+            json!({"op":"restore","vm":"p","data":true}),
             json!({"op":"update","kind":"vm","id":"v","spec":{}}),
             json!({"op":"suspend","id":"p"}),
             json!({"op":"resume","id":"p"}),
