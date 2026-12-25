@@ -184,7 +184,7 @@ func (c Config) learn(h fetchHint) {
 	s := openStore(c)
 	defer s.f.Close()
 	list := s.fetcher().Sources
-	result := s.launch(Job{Fetch: &h})
+	result := s.launch(Job{Fetch: &h, Network: true})
 	item := s.importFetch(h, result)
 	list.LRU = slices.DeleteFunc(list.LRU, func(old cachedSource) bool { return old.Key == item.Key })
 	list.LRU = append([]cachedSource{item}, list.LRU...)

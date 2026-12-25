@@ -13,6 +13,7 @@ import (
 
 type Job struct {
 	Fetch   *fetchHint `json:",omitempty"`
+	Network bool       `json:"-"`
 	Drv     string
 	Outputs []string
 	View    View
@@ -104,6 +105,15 @@ func (p *Plan) allowSubstitutes() bool {
 	return !ok || v == "1"
 }
 
+func (p *Plan) fixed() bool {
+	for _, o := range p.Outputs {
+		if o.Hash != "" {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Store) derivation(drv string) (*Plan, []string) {
 	pathName(drv)
 	plan := s.plan(drv)
@@ -171,7 +181,7 @@ func (s *Store) realise(drv string, g *buildGraph) []string {
 	if launch == nil {
 		launch = s.launch
 	}
-	extent := launch(Job{Drv: drv, Outputs: outputs, View: s.view(0)})
+	extent := launch(Job{Drv: drv, Outputs: outputs, View: s.view(0), Network: plan.fixed()})
 	reader, release := s.readClone(extent)
 	defer release()
 	trees := unpack(reader, extent.Offset, extent.Length, len(outputs))

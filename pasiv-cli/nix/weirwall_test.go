@@ -283,3 +283,63 @@ func TestResultPool(t *testing.T) {
 		t.Fatal("unexpectedly replaced builder VMs")
 	}
 }
+
+func TestPlanFixedAndLaunchNetwork(t *testing.T) {
+	regular := Plan{Outputs: map[string]Output{"out": {Path: "/nix/store/a"}}}
+	if regular.fixed() {
+		t.Fatal("regular derivation should not request network")
+	}
+	fixed := Plan{Outputs: map[string]Output{"out": {Path: "/nix/store/b", Method: "flat", Hash: "sha256-abc"}}}
+	if !fixed.fixed() {
+		t.Fatal("fixed-output derivation should request network")
+	}
+
+	for _, tc := range []struct {
+		name    string
+		job     Job
+		wantNet bool
+	}{
+		{"regular", Job{Drv: "hello"}, false},
+		{"fixed", Job{Drv: "fixed", Network: true}, true},
+		{"fetch", Job{Fetch: &fetchHint{Type: "tarball", URL: "https://example.invalid/a.tar.gz"}}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := fixture(t)
+			s.ResultBytes = 8 << 20
+			check(os.MkdirAll(s.State+"/builders", 0700))
+			var gotNet atomic.Bool
+			var sawStart atomic.Bool
+			mux := http.NewServeMux()
+			mux.HandleFunc("GET /stream", func(w http.ResponseWriter, r *http.Request) {
+				conn, buf, err := w.(http.Hijacker).Hijack()
+				check(err)
+				defer conn.Close()
+				fmt.Fprint(conn, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: weirwall/1\r\n\r\n")
+				dec := cbor.NewDecoder(buf)
+				enc := cbor.NewEncoder(conn)
+				var req map[string]any
+				check(dec.Decode(&req))
+				if _, ok := req["slots"]; ok {
+					check(enc.Encode(buildEvent{Done: true, VMs: []string{"00001"}}))
+					return
+				}
+				sawStart.Store(true)
+				netFlag, _ := req["network"].(bool)
+				gotNet.Store(netFlag)
+				check(enc.Encode(buildEvent{Error: "stop-after-check", Released: true}))
+			})
+			server := httptest.NewServer(mux)
+			defer server.Close()
+			s.WeirwallURL = server.URL
+			s.WeirTokenFile = s.State + "/token"
+			check(os.WriteFile(s.WeirTokenFile, []byte("tok\n"), 0600))
+			s.ResultFiles = []string{s.State + "/result-0"}
+			check(os.WriteFile(s.ResultFiles[0], make([]byte, slotSize(s.ResultBytes, 0)), 0600))
+			s.resizeWorkers(1)
+			rejected(t, func() { s.launch(tc.job) })
+			if !sawStart.Load() || gotNet.Load() != tc.wantNet {
+				t.Fatalf("network flag mismatch: sawStart=%v got=%v want=%v", sawStart.Load(), gotNet.Load(), tc.wantNet)
+			}
+		})
+	}
+}

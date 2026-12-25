@@ -38,6 +38,8 @@ struct Start {
     vm: String,
     preboot: String,
     job: String,
+    #[serde(default)]
+    network: bool,
 }
 
 #[derive(Deserialize)]
@@ -391,7 +393,12 @@ impl Pasiv<'_> {
         Ok(())
     }
 
-    async fn is_checkpointed_builder(&self, vm: &str, granted: bool) -> Result<bool> {
+    async fn is_checkpointed_builder(
+        &self,
+        vm: &str,
+        granted: bool,
+        desired_uplink: &str,
+    ) -> Result<bool> {
         if !granted || !valid_vm_id(vm) || vm == self.cfg.owner {
             return Ok(false);
         }
@@ -410,15 +417,17 @@ impl Pasiv<'_> {
             Some(Value::Array(list)) if list.iter().any(|c| matches!(c, Value::Map(m) if m.get(&text("kind")) == Some(&text("full"))))
         );
         let spec = child(&mut info, "spec")?;
-        let configured = spec.get(&text("uplink")) == Some(&text("outbound"))
+        let uplink = spec.get(&text("uplink"));
+        let configured = (uplink == Some(&text("none")) || uplink == Some(&text("outbound")))
             && spec.get(&text("memory_mib")) == Some(&Value::Integer(0));
         if !(has_full && configured) {
             return Ok(false);
         }
-        let dirty_result_pmem = spec.get(&text("pmems")) != Some(&Value::Integer(1))
-            || matches!(spec.get(&text("pmem_links")), Some(Value::Map(links)) if links.contains_key(&text("1")));
-        if dirty_result_pmem {
-            self.detach_result_pmem(vm).await?;
+        let dirty = spec.get(&text("pmems")) != Some(&Value::Integer(1))
+            || matches!(spec.get(&text("pmem_links")), Some(Value::Map(links)) if links.contains_key(&text("1")))
+            || uplink != Some(&text(desired_uplink));
+        if dirty {
+            self.reset_builder(vm, desired_uplink).await?;
         }
         Ok(true)
     }
@@ -449,7 +458,7 @@ impl Pasiv<'_> {
                 // (matching clients); result PMEM is hotplugged concurrently.
                 spec.insert(text("memory_mib"), Value::Integer(0));
                 spec.insert(text("pmems"), Value::Integer(1));
-                spec.insert(text("uplink"), text("outbound"));
+                spec.insert(text("uplink"), text("none"));
                 Ok(())
             })
             .await?;
@@ -514,7 +523,7 @@ impl Pasiv<'_> {
             let volume = format!("{prefix}{i}");
             let size = slot_size(self.cfg.result_bytes, i)?;
             let existing = holders.get(&i).map(String::as_str).unwrap_or("");
-            if !existing.is_empty() && self.is_checkpointed_builder(existing, true).await? {
+            if !existing.is_empty() && self.is_checkpointed_builder(existing, true, "none").await? {
                 active.push(Value::Text(existing.to_owned()));
             } else {
                 if provisioned >= MAX_PROVISIONS_PER_CALL {
@@ -606,7 +615,7 @@ impl Pasiv<'_> {
         }
     }
 
-    async fn detach_result_pmem(&self, vm: &str) -> Result<()> {
+    async fn reset_builder(&self, vm: &str, uplink: &str) -> Result<()> {
         self.edit(vm, |spec| {
             spec.insert(text("pmems"), Value::Integer(1));
             let mut links = match spec.get(&text("pmem_links")) {
@@ -615,12 +624,23 @@ impl Pasiv<'_> {
             };
             links.remove(&text("1"));
             spec.insert(text("pmem_links"), Value::Map(links));
+            spec.insert(text("uplink"), text(uplink));
             Ok(())
         })
         .await
     }
 
-    async fn run_builder(&self, Start { pool, slot, vm, preboot, job }: Start) -> Result<()> {
+    async fn run_builder(
+        &self,
+        Start {
+            pool,
+            slot,
+            vm,
+            preboot,
+            job,
+            network,
+        }: Start,
+    ) -> Result<()> {
         let prefix = pool_prefix(&pool, slot.checked_add(1).ok_or_else(malformed)?)?;
         let volume = format!("{prefix}{slot}");
         let mut owner = self
@@ -633,7 +653,8 @@ impl Pasiv<'_> {
             .and_then(|v| child(v, &volume))
             .and_then(|v| child(v, "share"))
             .is_ok_and(|share| share.get(&text(&vm)) == Some(&text("rw")));
-        if !self.is_checkpointed_builder(&vm, granted).await? {
+        let uplink = if network { "outbound" } else { "none" };
+        if !self.is_checkpointed_builder(&vm, granted, uplink).await? {
             self.ctx.respond(
                 to_vec(&fields([
                     ("released", Value::Bool(true)),
@@ -725,7 +746,7 @@ impl Pasiv<'_> {
         .await;
         if let Err(e) = result {
             self.stop_vm(&vm).await?;
-            self.detach_result_pmem(&vm).await?;
+            self.reset_builder(&vm, "none").await?;
             self.ctx.respond(
                 to_vec(&fields([
                     ("released", Value::Bool(true)),
@@ -736,7 +757,7 @@ impl Pasiv<'_> {
             return Ok(());
         }
         self.stop_vm(&vm).await?;
-        self.detach_result_pmem(&vm).await?;
+        self.reset_builder(&vm, "none").await?;
         self.ctx
             .respond(to_vec(&fields([("stopped", Value::Bool(true))])).unwrap());
 
@@ -1230,5 +1251,29 @@ mod tests {
         assert!(validate_job("").is_err());
         assert!(validate_job("bad job").is_err());
         assert!(validate_job(&"a".repeat(128 * 1024 + 1)).is_err());
+    }
+
+    #[test]
+    fn start_request_network_defaults_false() {
+        let base = to_vec(&fields([
+            ("pool", text("pool")),
+            ("slot", Value::Integer(0)),
+            ("vm", text("00001")),
+            ("preboot", text("desc")),
+            ("job", text("YWJj")),
+        ]))
+        .unwrap();
+        assert!(!from_slice::<Start>(&base).unwrap().network);
+
+        let with_net = to_vec(&fields([
+            ("pool", text("pool")),
+            ("slot", Value::Integer(0)),
+            ("vm", text("00001")),
+            ("preboot", text("desc")),
+            ("job", text("YWJj")),
+            ("network", Value::Bool(true)),
+        ]))
+        .unwrap();
+        assert!(from_slice::<Start>(&with_net).unwrap().network);
     }
 }

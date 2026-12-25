@@ -145,6 +145,7 @@ func (s *Store) launch(job Job) Extent {
 	check(enc.Encode(map[string]any{
 		"pool": pool, "slot": slot, "vm": vm,
 		"preboot": preboot, "job": assignment,
+		"network": job.Network || job.Fetch != nil,
 	}))
 
 	var restored buildEvent
