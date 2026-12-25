@@ -431,11 +431,15 @@ impl Pasiv<'_> {
             status.get(&text("checkpoints")),
             Some(Value::Array(list)) if list.iter().any(|c| matches!(c, Value::Map(m) if m.get(&text("kind")) == Some(&text("full"))))
         );
-        Ok(has_full)
+        let spec = child(&mut info, "spec")?;
+        let configured = spec.get(&text("uplink")) == Some(&text("outbound"))
+            && spec.get(&text("memory_mib")) == Some(&Value::Integer(0));
+        Ok(has_full && configured)
     }
 
     async fn provision_builder(
         &self,
+        seed: &str,
         volume: &str,
         size: u64,
         preboot: Option<&str>,
@@ -443,14 +447,13 @@ impl Pasiv<'_> {
         if preboot.is_none() || !self.cfg.initrd_builder {
             return Err(malformed());
         }
-        let seed = self.shared_seed().await?;
         let ns = self.cfg.client_namespace.as_deref().ok_or_else(malformed)?;
         let mut created = self
             .call_in(
                 ns,
                 "copy",
                 fields([
-                    ("vm", text(&seed)),
+                    ("vm", text(seed)),
                     ("to_namespace", text(&self.cfg.namespace)),
                 ]),
             )
@@ -464,22 +467,15 @@ impl Pasiv<'_> {
             })
             .await?;
             self.edit(&vm, |spec| {
-                // Keep only the seed's shared store PMEM attached. The result
-                // PMEM is hotplugged concurrently with the restored build.
-                spec.insert(text("memory_mib"), Value::Integer(256));
+                // Keep only the seed's shared store PMEM attached. Restore at
+                // the seed's 256 MiB layout and hotplug full host RAM on demand
+                // (matching clients); result PMEM is hotplugged concurrently.
+                spec.insert(text("memory_mib"), Value::Integer(0));
                 spec.insert(text("pmems"), Value::Integer(1));
                 spec.insert(text("uplink"), text("outbound"));
                 Ok(())
             })
             .await?;
-            let mut info = self
-                .call("get", fields([("kind", text("vm")), ("id", text(&vm))]))
-                .await?;
-            if child(&mut info, "status")?.get(&text("state")) != Some(&text("stopped"))
-                || !matches!(child(&mut info, "status")?.get(&text("checkpoints")), Some(Value::Array(list)) if list.iter().any(|c| matches!(c, Value::Map(m) if m.get(&text("kind")) == Some(&text("full")))))
-            {
-                return Err(Denial::new(502, "shared seed checkpoint was not copied"));
-            }
             Ok(())
         };
         if let Err(e) = setup.await {
@@ -510,13 +506,27 @@ impl Pasiv<'_> {
                 self.destroy(vm).await?;
             }
         }
-        // Detach any retired PMEM links from the owner before removing volumes.
+        // Check seed readiness before mutating owner so pre-seed retries do
+        // not churn owner's generation every 2s.
+        let mut seed = None;
         let mut owner = self
             .call(
                 "get",
                 fields([("kind", text("vm")), ("id", text(&self.cfg.owner))]),
             )
             .await?;
+        let holders = slot_holders(child(&mut owner, "spec")?, &prefix, slots)?;
+        let needs_provision = (0..slots).any(|i| {
+            let existing = holders
+                .get(&i)
+                .map(String::as_str)
+                .or_else(|| vms.get(i as usize).map(String::as_str))
+                .unwrap_or("");
+            existing.is_empty()
+        });
+        if needs_provision {
+            seed = Some(self.shared_seed().await?);
+        }
         let needs_detach = has_retired_links(child(&mut owner, "spec")?, &prefix, slots)?;
         if needs_detach {
             self.edit(&self.cfg.owner, |spec| {
@@ -530,13 +540,6 @@ impl Pasiv<'_> {
         .await?;
 
         let mut active = Vec::with_capacity(slots as usize);
-        let mut owner = self
-            .call(
-                "get",
-                fields([("kind", text("vm")), ("id", text(&self.cfg.owner))]),
-            )
-            .await?;
-        let holders = slot_holders(child(&mut owner, "spec")?, &prefix, slots)?;
         for i in 0..slots {
             let volume = format!("{prefix}{i}");
             let size = slot_size(self.cfg.result_bytes, i)?;
@@ -551,8 +554,12 @@ impl Pasiv<'_> {
                 if !existing.is_empty() {
                     self.destroy(existing).await?;
                 }
+                let seed_id = match seed.as_deref() {
+                    Some(s) => s,
+                    None => seed.insert(self.shared_seed().await?),
+                };
                 let vm = self
-                    .provision_builder(&volume, size, preboot.as_deref())
+                    .provision_builder(seed_id, &volume, size, preboot.as_deref())
                     .await?;
                 active.push(Value::Text(vm));
             }
@@ -653,8 +660,22 @@ impl Pasiv<'_> {
             return Err(Denial::new(400, "invalid builder assignment"));
         }
         validate_job(&job)?;
-        self.call("restore", fields([("vm", text(&vm)), ("reseed", Value::Bool(true))]))
-            .await?;
+        if let Err(err) = self
+            .call(
+                "restore",
+                fields([("vm", text(&vm)), ("reseed", Value::Bool(true))]),
+            )
+            .await
+        {
+            if err.message == "authorization denied" {
+                // Match client fallback when the outer Weirwall gate predates
+                // the optional `reseed` field on `restore`.
+                self.call("restore", fields([("vm", text(&vm))]))
+                    .await?;
+            } else {
+                return Err(err);
+            }
+        }
         self.ctx
             .respond(to_vec(&fields([("restored", Value::Bool(true))])).unwrap());
 
@@ -868,10 +889,15 @@ fn grant_builder(spec: &mut Fields, vm: &str, volume: &str, size: u64) -> Result
     let share = map(store
         .entry(text("share"))
         .or_insert_with(|| Value::Map(Fields::new())))?;
-    if share.contains_key(&text(vm)) {
-        return Err(Denial::new(409, "duplicate builder grant"));
+    match share.get(&text(vm)) {
+        None => {
+            share.insert(text(vm), text("ro"));
+        }
+        Some(existing) if *existing == text("ro") => {}
+        Some(_) => {
+            return Err(Denial::new(409, "duplicate builder grant"));
+        }
     }
-    share.insert(text(vm), text("ro"));
     Ok(())
 }
 
@@ -1029,6 +1055,20 @@ mod tests {
         grant_builder(&mut spec, "a", "result-1", base + SLOT_STEP).unwrap();
         assert!(grant_builder(&mut spec, "b", "result-1", base + SLOT_STEP).is_err());
         assert!(resize_pool(&mut spec, "result-", 1, base).is_err());
+
+        // Copying a shared seed already carries an "ro" store grant for the VM.
+        child(child(&mut spec, "volumes").unwrap(), "result-1")
+            .unwrap()
+            .remove(&text("share"));
+        grant_builder(&mut spec, "a", "result-1", base + SLOT_STEP).unwrap();
+        child(child(&mut spec, "volumes").unwrap(), "result-1")
+            .unwrap()
+            .remove(&text("share"));
+        child(child(&mut spec, "volumes").unwrap(), "store")
+            .and_then(|v| child(v, "share"))
+            .unwrap()
+            .insert(text("a"), text("rw"));
+        assert!(grant_builder(&mut spec, "a", "result-1", base + SLOT_STEP).is_err());
 
         // Simulate VM deletion clearing grants, then detach & retire slot 1.
         for volume in child(&mut spec, "volumes").unwrap().values_mut() {

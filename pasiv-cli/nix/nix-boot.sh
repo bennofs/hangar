@@ -364,7 +364,19 @@ case "${1:-}" in
             "$bb" touch /run/pasiv-nix-disk /etc/pasiv-nix-client
         fi
         ;;
-    builder) disk new ;;
+    builder)
+        if [ -n "$root" ]; then
+            disk new
+        else
+            [ -f /etc/pasiv-nix-seed ] || fail "expected a fresh Nix seed"
+            "$bb" rm /etc/pasiv-nix-seed
+            "$bb" mkdir -p /var/lib /nix/var/nix /tmp
+            "$bb" chmod 1777 /tmp
+            "$bb" mkdir -p "$state"
+            "$bb" chmod 700 "$state"
+            "$bb" touch /run/pasiv-nix-disk
+        fi
+        ;;
     resume) disk resume "$2" ;;
     coordinator-ready) coordinator_ready; exit ;;
     shutdown)
