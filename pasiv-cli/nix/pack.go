@@ -101,8 +101,25 @@ func pack(f *os.File, paths []string) int64 {
 	copy(header, magic)
 	le.PutUint64(header[8:], uint64(pos))
 	le.PutUint64(header[16:], uint64(size))
+	total := pos + align(size)
+	le.PutUint64(header[24:], uint64(total))
 	put(f, 0, header)
-	return pos + align(size)
+	return total
+}
+
+func packedLength(h []byte, isFetch bool, max int64) int64 {
+	require(len(h) >= 56, "short packed header")
+	if isFetch {
+		size := int64(le.Uint64(h[0:8]))
+		total := int64(le.Uint64(h[48:56]))
+		require(size > 0 && size <= maxSourceNAR && total == block+align(size) && total >= 2*block && total <= max, "invalid fetch header")
+		return total
+	}
+	end := int64(le.Uint64(h[8:16]))
+	size := int64(le.Uint64(h[16:24]))
+	total := int64(le.Uint64(h[24:32]))
+	require(string(h[:8]) == magic && size > 0 && size <= maxMetadata && end >= block && end%block == 0 && total == end+align(size) && total >= 2*block && total <= max, "invalid packed header")
+	return total
 }
 
 var decoder = must(cbor.DecOptions{
@@ -113,10 +130,11 @@ var decoder = must(cbor.DecOptions{
 
 func unpack(f io.ReaderAt, base, length int64, count int) []*Node {
 	require(base >= 0 && base%block == 0 && length >= 2*block && length <= 1<<44 && base <= 1<<44-length, "invalid extent")
-	h := readAt(f, base, 24)
+	h := readAt(f, base, 32)
 	end := int64(le.Uint64(h[8:]))
 	size := int64(le.Uint64(h[16:]))
-	require(string(h[:8]) == magic && size > 0 && size <= maxMetadata && end >= block && end%block == 0 && end == length-align(size), "invalid header")
+	total := int64(le.Uint64(h[24:]))
+	require(string(h[:8]) == magic && size > 0 && size <= maxMetadata && end >= block && end%block == 0 && end == length-align(size) && total == length, "invalid header")
 	var roots []*Node
 	check(decoder.Unmarshal(readAt(f, base+end, size), &roots))
 	require(len(roots) == count, "wrong output count")

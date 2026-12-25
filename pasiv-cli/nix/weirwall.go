@@ -88,8 +88,8 @@ func (c Config) weirStream() io.ReadWriteCloser {
 	req.Header.Set("Connection", "Upgrade")
 	req.Header.Set("Upgrade", "weirwall/1")
 	res := must(client.Do(req))
-	// Other sessions can race a refill, and the previous stream can
-	// still be closing. Retry admission only, never a submitted request.
+	// Other sessions can race, and a previous stream can still be closing.
+	// Retry admission only, never a submitted request.
 	deadline := time.Now().Add(15 * time.Second)
 	for delay := 50 * time.Millisecond; res.StatusCode == http.StatusTooManyRequests && time.Now().Before(deadline); delay = min(2*delay, time.Second) {
 		res.Body.Close()
@@ -105,25 +105,32 @@ func (c Config) weirStream() io.ReadWriteCloser {
 }
 
 type buildEvent struct {
-	Ready    bool   `cbor:"ready,omitempty"`
-	Released bool   `cbor:"released,omitempty"`
-	Lock     bool   `cbor:"lock,omitempty"`
-	Unlock   bool   `cbor:"unlock,omitempty"`
-	Log      []byte `cbor:"log,omitempty"`
-	Length   int64  `cbor:"length,omitempty"`
-	Done     bool   `cbor:"done,omitempty"`
-	Error    string `cbor:"error,omitempty"`
+	Restored bool     `cbor:"restored,omitempty"`
+	Stopped  bool     `cbor:"stopped,omitempty"`
+	VMs      []string `cbor:"vms,omitempty"`
+	Log      []byte   `cbor:"log,omitempty"`
+	Done     bool     `cbor:"done,omitempty"`
+	Error    string   `cbor:"error,omitempty"`
 }
 
 func (s *Store) launch(job Job) Extent {
-	return s.runBuilder(job, nil)
-}
-
-func (s *Store) runBuilder(job Job, ready func() (Job, bool)) Extent {
-	if ready == nil {
-		status(s.events, "Pasiv: starting a disposable builder for "+job.Drv)
+	status(s.events, "Pasiv: restoring shared-seed builder for "+job.Drv)
+	preboot := ""
+	if s.Current.ID != "" {
+		preboot = s.Current.descriptor()
 	}
-	pool := s.ensureResults()
+	pool, vms := s.ensureResults(preboot)
+	slot, lease := s.leaseResult(job.View)
+	leaseOpen := true
+	defer func() {
+		if leaseOpen {
+			_ = os.Remove(lease)
+		}
+	}()
+	vm := vms[slot]
+
+	resultFile, _ := openDirect(s.resultDevice(slot), os.O_RDWR)
+	defer resultFile.Close()
 	conn := s.weirStream()
 	defer conn.Close()
 	if job.Fetch != nil {
@@ -131,77 +138,63 @@ func (s *Store) runBuilder(job Job, ready func() (Job, bool)) Extent {
 		defer timer.Stop()
 	}
 	dec, enc := cbor.NewDecoder(conn), cbor.NewEncoder(conn)
-	slot, lease := s.leaseResult(job.View)
-	request := map[string]any{"pool": pool, "slot": slot}
-	if ready == nil {
-		request["job"] = base64.RawStdEncoding.EncodeToString(jsonBytes(job))
+	assignment := base64.RawStdEncoding.EncodeToString(jsonBytes(job))
+	check(enc.Encode(map[string]any{
+		"pool": pool, "slot": slot, "vm": vm,
+		"preboot": preboot, "job": assignment,
+	}))
+
+	var restored buildEvent
+	if err := dec.Decode(&restored); err != nil {
+		panic(fmt.Errorf("build weir disconnected for %s: %w", job.Drv, err))
 	}
-	cancelled := false
-	if s.Current.ID != "" {
-		request["preboot"] = s.Current.descriptor()
+	if restored.Error != "" {
+		panic(fmt.Errorf("build weir failed for %s: %s", job.Drv, cleanLog([]byte(restored.Error))))
 	}
-	check(enc.Encode(request))
-	// Grants and cleanup both mutate the same owner generation. Release
-	// on every exit, including a failed grant or a disconnected weir.
-	var unlock func()
-	defer func() {
-		if unlock != nil {
-			unlock()
-		}
-	}()
-	var result Extent
+	require(restored.Restored, "expected builder restore acknowledgement")
 	for {
 		var event buildEvent
 		if err := dec.Decode(&event); err != nil {
 			panic(fmt.Errorf("build weir disconnected for %s: %w", job.Drv, err))
 		}
-		if event.Error != "" {
-			if event.Released && result.Length == 0 {
-				check(os.Remove(lease))
-				if cancelled {
-					return Extent{}
+		if len(event.Log) > 0 {
+			for _, line := range bytes.Split(event.Log, []byte("\n")) {
+				if cleaned := cleanLog(line); cleaned != "" {
+					status(s.events, cleaned)
 				}
 			}
+		}
+		if event.Error != "" {
 			panic(fmt.Errorf("build weir failed for %s: %s", job.Drv, cleanLog([]byte(event.Error))))
 		}
-		switch {
-		case event.Ready:
-			require(ready != nil && unlock == nil, "unexpected builder readiness")
-			var ok bool
-			job, ok = ready()
-			ready = nil
-			if !ok {
-				cancelled = true
-				check(enc.Encode(nil))
-				continue
-			}
-			save(lease, job.View)
-			status(s.events, "Pasiv: assigned a prebooted builder to "+job.Drv)
-			check(enc.Encode(base64.RawStdEncoding.EncodeToString(jsonBytes(job))))
-		case event.Lock:
-			require(unlock == nil, "nested builder grant lock")
-			unlock = lock(s.State + "/builder-grants.lock")
-			check(enc.Encode(true))
-		case event.Unlock:
-			require(unlock != nil, "unexpected builder grant unlock")
-			unlock()
-			unlock = nil
-		case event.Log != nil:
-			status(s.events, strings.TrimRight(cleanLog(event.Log), "\n"))
-		case event.Done:
-			require(result.Length != 0, "unexpected clone acknowledgement")
-			check(unix.Fadvise(int(s.f.Fd()), result.Offset, result.Length, unix.FADV_DONTNEED))
-			check(os.Remove(lease))
-			return result
-		default:
-			require(ready == nil && !cancelled, "unassigned builder returned output")
-			n := event.Length
-			if job.Fetch != nil {
-				require(n <= block+maxSourceNAR, "oversized fetch result")
-			}
-			require(result.Length == 0 && n >= 2*block && n%block == 0 && n <= s.ResultBytes, "invalid result length")
-			result = Extent{s.reserve(n), n}
-			check(enc.Encode(map[string]int64{"offset": result.Offset}))
+		if event.Stopped {
+			break
 		}
 	}
+
+	maxData := s.ResultBytes - controlBytes
+	if job.Fetch != nil {
+		maxData = min(maxData, block+maxSourceNAR)
+	}
+	header := directReadAt(resultFile, 0, block)
+	length := packedLength(header, job.Fetch != nil, maxData)
+	offset := s.reserve(length)
+	if length <= copyThreshold {
+		copyResultDirect(resultFile, s.Volume, offset, length)
+		check(enc.Encode(map[string]bool{"done": true}))
+	} else {
+		check(enc.Encode(map[string]int64{"offset": offset, "length": length}))
+		var done buildEvent
+		if err := dec.Decode(&done); err != nil {
+			panic(fmt.Errorf("build weir disconnected during clone for %s: %w", job.Drv, err))
+		}
+		if done.Error != "" {
+			panic(fmt.Errorf("build weir clone failed for %s: %s", job.Drv, cleanLog([]byte(done.Error))))
+		}
+		require(done.Done, "unexpected clone acknowledgement")
+		check(unix.Fadvise(int(s.f.Fd()), offset, length, unix.FADV_DONTNEED))
+	}
+	check(os.Remove(lease))
+	leaseOpen = false
+	return Extent{offset, length}
 }

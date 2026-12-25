@@ -351,7 +351,9 @@ fn provision(
             let preboot = s.spawn(|| store::preboot(api, store, &id, &incarnation));
             let restored = (|| -> Result<()> {
                 store::prepare_disk(api, vm, Some(store), options, tty)?;
-                *vm = api.mutate("restore", vm, json!({"reseed":true}))?;
+                *vm = api
+                    .mutate("restore", vm, json!({"reseed":true}))
+                    .or_else(|_| api.mutate("restore", vm, json!({})))?;
                 Ok(())
             })();
             let preboot = preboot

@@ -2,6 +2,7 @@ package pasivnix
 
 import (
 	"encoding/base64"
+	"encoding/json"
 	"io"
 	"net"
 	"os"
@@ -266,14 +267,19 @@ func (tree heldTree) checkRemoved(t *testing.T) {
 // barrier together. Only the remote weir is replaced for this assignment.
 func testGuestDaemon(t *testing.T, coordinator Config) {
 	coordinator.Role = "coordinator"
-	coordinator.ResultBytes = 1 << 20
-	testWeir(t, &coordinator, func(job Job, enc *cbor.Encoder, dec *cbor.Decoder) {
+	coordinator.ResultBytes = 4 << 20
+	testWeir(t, &coordinator, func(slot int, resultPath, encoded string, enc *cbor.Encoder, dec *cbor.Decoder) {
+		check(enc.Encode(buildEvent{Restored: true}))
+		var job Job
+		check(json.Unmarshal(must(base64.RawStdEncoding.DecodeString(encoded)), &job))
 		require(strings.HasSuffix(job.Drv, "-proxied.drv"), "unexpected assignment")
 		check(os.WriteFile("/tmp/fixture", []byte("from-weir"), 0444))
-		f := must(os.Create("/tmp/fixture.pack"))
-		defer f.Close()
-		length := pack(f, []string{"/tmp/fixture"})
-		deliverResult(coordinator, f, length, enc, dec)
+		f := must(os.OpenFile(resultPath, os.O_RDWR, 0))
+		pack(f, []string{"/tmp/fixture"})
+		check(f.Sync())
+		check(f.Close())
+		check(enc.Encode(buildEvent{Stopped: true}))
+		finishTestWeir(coordinator, resultPath, enc, dec)
 	})
 	client := startGuestDaemon(t, coordinator)
 	expr := `derivation { name="proxied";system=builtins.currentSystem;builder="/bin/false";preferLocalBuild=true;src=builtins.toFile "input" "text"; }`
@@ -370,18 +376,6 @@ func testGuestDaemon(t *testing.T, coordinator Config) {
 	t.Fatal("client failed to acknowledge collection")
 }
 
-func deliverResult(coordinator Config, f *os.File, length int64, enc *cbor.Encoder, dec *cbor.Decoder) {
-	_, err := f.Seek(0, 0)
-	check(err)
-	check(enc.Encode(buildEvent{Length: length}))
-	var reply map[string]int64
-	check(dec.Decode(&reply))
-	volume := must(os.OpenFile(coordinator.Volume, os.O_RDWR, 0))
-	defer volume.Close()
-	must(io.CopyN(io.NewOffsetWriter(volume, reply["offset"]), f, length))
-	check(volume.Sync())
-	check(enc.Encode(buildEvent{Done: true}))
-}
 func startGuestDaemon(t *testing.T, coordinator Config) Config {
 	coordinator.Address = "[fd42::1]:9600"
 	check(os.WriteFile("/tmp/coordinator.json", jsonBytes(coordinator), 0600))

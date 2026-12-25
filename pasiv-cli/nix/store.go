@@ -35,6 +35,7 @@ type Config struct {
 	peer                              string
 	Socket                            string
 	State, Volume, Result             string
+	ResultFiles                       []string `json:",omitempty"`
 	Address                           string
 	AppendOnlyClients                 []string
 	ResultBytes, VolumeBytes          int64
@@ -310,16 +311,53 @@ func config() Config {
 		c.Volume = device(c.VolumeBytes)
 	}
 	if c.Role == "builder" && c.ResultBytes != 0 {
-		c.Result = device(c.ResultBytes)
+		// Result PMEM is hotplugged while the worker is already executing its
+		// build. Resolve it only when completed outputs are ready to pack.
+		c.Result = ""
+	} else if c.Result != "" {
 		require(c.Result != c.Volume, "overlapping PMEM devices")
 	}
 	return c
 }
 
+func (c Config) resultDevice(slot int) string {
+	if slot < len(c.ResultFiles) && c.ResultFiles[slot] != "" {
+		return c.ResultFiles[slot]
+	}
+	return device(slotSize(c.ResultBytes, slot))
+}
+
+func builderResultDevice(base, volumeBytes int64) string {
+	max := base + int64(maxResultSlots)*slotStep
+	for range 600 {
+		match := ""
+		for _, p := range must(filepath.Glob("/sys/block/pmem*/size")) {
+			sectors := must(strconv.ParseInt(strings.TrimSpace(string(must(os.ReadFile(p)))), 10, 64))
+			size := sectors * 512
+			if size >= base && size < max && size != volumeBytes {
+				require(match == "", "ambiguous builder result PMEM")
+				match = "/dev/" + filepath.Base(filepath.Dir(p))
+			}
+		}
+		if match != "" {
+			return match
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	panic("missing builder result PMEM")
+}
+
+func (c Config) builderResultDevice() string {
+	if c.Result != "" {
+		return c.Result
+	}
+	return builderResultDevice(c.ResultBytes, c.VolumeBytes)
+}
+
 // Linux assigns PMEM device names dynamically, including a private Pasiv
 // checkpoint device. Match the configured capacity and reject ambiguity.
 func device(size int64) string {
-	require(size > 2<<20 && size%(2<<20) == 0, "invalid PMEM size")
+	require(size >= 2<<20 && size%(2<<20) == 0, "invalid PMEM size")
 	for i := 0; i < 50; i++ {
 		match := ""
 		for _, p := range must(filepath.Glob("/sys/block/pmem*/size")) {

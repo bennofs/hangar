@@ -2,8 +2,6 @@ package pasivnix
 
 import (
 	"bytes"
-	"encoding/base64"
-	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -17,10 +15,22 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// Test the real HTTP upgrade, authorization headers and CBOR transaction.
-// This fixture also exercises the daemon in the guest test.
-func testWeir(t *testing.T, c *Config, run func(Job, *cbor.Encoder, *cbor.Decoder)) {
+// Test the real HTTP upgrade, authorization headers, PMEM slot protocol and
+// CBOR transaction. This fixture also exercises the daemon in the guest test.
+func testWeir(t *testing.T, c *Config, run func(slot int, resultPath, job string, enc *cbor.Encoder, dec *cbor.Decoder)) {
 	t.Helper()
+	if c.ResultBytes == 0 {
+		c.ResultBytes = 4 << 20
+	}
+	slotsDir := t.TempDir()
+	c.ResultFiles = make([]string, maxResultSlots)
+	for i := range maxResultSlots {
+		path := fmt.Sprintf("%s/result-%d", slotsDir, i)
+		f := must(os.Create(path))
+		check(f.Truncate(slotSize(c.ResultBytes, i)))
+		check(f.Close())
+		c.ResultFiles[i] = path
+	}
 	c.Weir = "builder"
 	c.CredentialFile = c.State + "/test-credential"
 	check(os.WriteFile(c.CredentialFile, []byte("static_test\n"), 0600))
@@ -33,6 +43,7 @@ func testWeir(t *testing.T, c *Config, run func(Job, *cbor.Encoder, *cbor.Decode
 		fmt.Fprint(w, `{"token":"access_test"}`)
 	})
 	var calls atomic.Int32
+	var nextVM atomic.Int32
 	mux.HandleFunc("GET /stream", func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer access_test" || r.Header.Get("Upgrade") != "weirwall/1" {
 			http.Error(w, "invalid stream", 403)
@@ -47,30 +58,55 @@ func testWeir(t *testing.T, c *Config, run func(Job, *cbor.Encoder, *cbor.Decode
 		defer conn.Close()
 		fmt.Fprint(conn, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: weirwall/1\r\n\r\n")
 		dec := cbor.NewDecoder(buf)
+		enc := cbor.NewEncoder(conn)
 		var request map[string]any
 		check(dec.Decode(&request))
-		if request["slots"] != nil {
-			check(cbor.NewEncoder(conn).Encode(buildEvent{Done: true}))
+		if rawSlots, ok := request["slots"]; ok && rawSlots != nil {
+			n := int(rawSlots.(uint64))
+			var existing []string
+			if list, ok := request["vms"].([]any); ok {
+				for _, v := range list {
+					existing = append(existing, v.(string))
+				}
+			}
+			vms := make([]string, n)
+			for i := range n {
+				if i < len(existing) && existing[i] != "" {
+					vms[i] = existing[i]
+				} else {
+					vms[i] = fmt.Sprintf("%08x", nextVM.Add(1))
+				}
+			}
+			check(enc.Encode(buildEvent{Done: true, VMs: vms}))
 			return
 		}
-		encoded, assigned := request["job"].(string)
-		if !assigned {
-			check(cbor.NewEncoder(conn).Encode(buildEvent{Ready: true}))
-			var next *string
-			check(dec.Decode(&next))
-			if next == nil {
-				check(cbor.NewEncoder(conn).Encode(buildEvent{Released: true, Error: "unused standby builder"}))
-				return
-			}
-			encoded = *next
-		}
-		var job Job
-		check(json.Unmarshal(must(base64.RawStdEncoding.DecodeString(encoded)), &job))
-		run(job, cbor.NewEncoder(conn), dec)
+		slot := int(request["slot"].(uint64))
+		job, _ := request["job"].(string)
+		run(slot, c.ResultFiles[slot], job, enc, dec)
 	})
 	server := httptest.NewServer(mux)
 	c.WeirwallURL = server.URL
 	t.Cleanup(server.Close)
+}
+
+func finishTestWeir(c Config, resultPath string, enc *cbor.Encoder, dec *cbor.Decoder) (cloned bool) {
+	var finish map[string]any
+	if err := dec.Decode(&finish); err != nil {
+		return false
+	}
+	if done, ok := finish["done"].(bool); ok && done {
+		return false
+	}
+	offset := int64(finish["offset"].(uint64))
+	length := int64(finish["length"].(uint64))
+	src := must(os.Open(resultPath))
+	defer src.Close()
+	dst := must(os.OpenFile(c.Volume, os.O_RDWR, 0))
+	defer dst.Close()
+	must(io.CopyN(io.NewOffsetWriter(dst, offset), src, length))
+	check(dst.Sync())
+	check(enc.Encode(buildEvent{Done: true}))
+	return true
 }
 
 func TestInstallPolicy(t *testing.T) {
@@ -101,70 +137,85 @@ func TestInstallPolicy(t *testing.T) {
 }
 
 func TestWeir(t *testing.T) {
-	for _, mode := range []string{"ok", "failed", "denied", "oversize", "no-ack", "early-ack"} {
+	for _, mode := range []string{"copy-small", "reflink-large", "failed", "denied", "crashed", "bad-header"} {
 		t.Run(mode, func(t *testing.T) {
 			s := fixture(t)
-			s.ResultBytes = 4 * block
+			s.ResultBytes = 8 << 20
 			var events bytes.Buffer
 			s.events = &events
-			testWeir(t, &s.Config, func(job Job, enc *cbor.Encoder, dec *cbor.Decoder) {
-				require(job.Drv == "hello", "wrong assignment")
-				// The owner is locked for the initial grant, unlocked
-				// during execution, then locked again for cleanup.
-				acquire := func() {
-					check(enc.Encode(buildEvent{Lock: true}))
-					var ok bool
-					check(dec.Decode(&ok))
-					require(ok, "missing owner lock")
-				}
-				acquire()
-				check(enc.Encode(buildEvent{Unlock: true}))
-				check(enc.Encode(map[string][]byte{"log": []byte("build log\x1b\n")}))
-				acquire()
-				switch mode {
-				case "failed":
-					check(enc.Encode(buildEvent{Unlock: true}))
-					check(enc.Encode(buildEvent{Released: true, Error: "worker failed"}))
-					return
-				case "denied":
-					check(enc.Encode(map[string]any{"error": "builder failed", "code": 403}))
-					return
-				case "oversize":
-					check(enc.Encode(buildEvent{Length: 5 * block}))
-					return
-				case "early-ack":
-					check(enc.Encode(buildEvent{Done: true}))
+			var didClone atomic.Bool
+			finished := make(chan struct{})
+			testWeir(t, &s.Config, func(slot int, resultPath, _ string, enc *cbor.Encoder, dec *cbor.Decoder) {
+				defer close(finished)
+				if mode == "denied" {
+					check(enc.Encode(map[string]any{"error": "builder denied", "code": 403}))
 					return
 				}
-				check(enc.Encode(buildEvent{Length: 2 * block}))
-				var reply map[string]int64
-				check(dec.Decode(&reply))
-				require(reply["offset"] == 2*block, "incorrect offset")
-				if mode == "ok" {
-					check(enc.Encode(buildEvent{Done: true}))
+				check(enc.Encode(buildEvent{Restored: true}))
+				check(enc.Encode(buildEvent{Log: []byte("build log\x1b\n")}))
+				if mode == "failed" {
+					check(enc.Encode(buildEvent{Error: "worker failed", Stopped: true}))
+					return
 				}
+				if mode == "crashed" {
+					return
+				}
+				dir := t.TempDir()
+				payload := make([]byte, 128)
+				if mode == "reflink-large" {
+					payload = make([]byte, copyThreshold+block)
+				}
+				check(os.WriteFile(dir+"/out", payload, 0644))
+				f := must(os.OpenFile(resultPath, os.O_RDWR, 0))
+				pack(f, []string{dir + "/out"})
+				check(f.Sync())
+				if mode == "bad-header" {
+					check(f.Truncate(0))
+				}
+				check(f.Close())
+				check(enc.Encode(buildEvent{Stopped: true}))
+				didClone.Store(finishTestWeir(s.Config, resultPath, enc, dec))
 			})
 			check(os.MkdirAll(s.State+"/builders", 0700))
-			s.resizeWorkers(8)
-			launch := func() {
-				e := s.launch(Job{Drv: "hello"})
-				if e != (Extent{2 * block, 2 * block}) {
-					t.Fatal(e)
-				}
+			s.resizeWorkers(4)
+			launch := func() Extent {
+				return s.launch(Job{Drv: "hello"})
 			}
-			if mode == "ok" {
-				launch()
-			} else {
-				rejected(t, launch)
+			switch mode {
+			case "copy-small":
+				e := launch()
+				<-finished
+				if didClone.Load() {
+					t.Fatal("small output should copy directly, not reflink through weir")
+				}
+				if e.Length != 3*block {
+					t.Fatalf("unexpected length: %+v", e)
+				}
+				trees := unpack(s.f, e.Offset, e.Length, 1)
+				if trees[0].Size != 128 {
+					t.Fatalf("unexpected unpacked size: %d", trees[0].Size)
+				}
+			case "reflink-large":
+				e := launch()
+				<-finished
+				if !didClone.Load() {
+					t.Fatal("large output should reflink through weir")
+				}
+				trees := unpack(s.f, e.Offset, e.Length, 1)
+				if trees[0].Size != copyThreshold+block {
+					t.Fatalf("unexpected unpacked size: %d", trees[0].Size)
+				}
+			default:
+				rejected(t, func() { launch() })
 			}
 			free := len(must(os.ReadDir(s.State+"/builders"))) == 0
-			if free != (mode == "ok" || mode == "failed") {
-				t.Fatal("incorrect lease cleanup")
+			if !free {
+				t.Fatalf("unexpected lease state for %s: free=%v", mode, free)
 			}
 			f := must(os.Open(s.State + "/builder-grants.lock"))
 			defer f.Close()
 			check(unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB))
-			if !strings.Contains(events.String(), "build log") || strings.Contains(events.String(), "001b") {
+			if mode != "denied" && mode != "bad-header" && (!strings.Contains(events.String(), "build log") || strings.Contains(events.String(), "001b")) {
 				t.Fatal(events.String())
 			}
 		})
@@ -178,7 +229,7 @@ func TestResultPool(t *testing.T) {
 	s.resizeWorkers(2)
 	w := s.poolSlots
 	pool := w.pool
-	if len(pool) != 26 || cap(w.slots) != 2 {
+	if len(pool) != 26 || cap(w.slots) != 2 || len(w.vms) != 2 {
 		t.Fatal("pool not initialized")
 	}
 	release := w.acquire()
@@ -187,8 +238,6 @@ func TestResultPool(t *testing.T) {
 	if first == second {
 		t.Fatal("duplicate lease")
 	}
-	_, c := s.leaseResult(View{})
-	_, d := s.leaseResult(View{})
 	rejected(t, func() { s.leaseResult(View{}) })
 	var view View
 	if !load(a, &view) || view.Round != 3 {
@@ -201,8 +250,6 @@ func TestResultPool(t *testing.T) {
 	}
 	check(os.Remove(a))
 	check(os.Remove(b))
-	check(os.Remove(c))
-	check(os.Remove(d))
 
 	// Changing the volume set waits for old workers, including the
 	// verification lanes they can still borrow during a pending resize.
@@ -215,7 +262,7 @@ func TestResultPool(t *testing.T) {
 	unborrow()
 	release()
 	<-done
-	if cap(w.slots) != 1 || w.pool != pool {
+	if cap(w.slots) != 1 || w.pool != pool || len(w.vms) != 1 {
 		t.Fatal("wrong size or pool replaced")
 	}
 	_, lease := s.leaseResult(View{})
@@ -223,57 +270,14 @@ func TestResultPool(t *testing.T) {
 	rejected(t, func() { s.resizeWorkers(1) })
 	check(os.Remove(lease))
 	s.resizeWorkers(3)
-	if s.poolSlots.pool != pool || cap(s.poolSlots.slots) != 3 {
+	if s.poolSlots.pool != pool || cap(s.poolSlots.slots) != 3 || len(s.poolSlots.vms) != 3 {
 		t.Fatal("failed to grow after restart")
 	}
-}
 
-func TestStandbyDispatch(t *testing.T) {
-	s := fixture(t)
-	check(os.Mkdir(s.State+"/builders", 0700))
-	s.ResultBytes = 4 * block
-	s.Current.ID = "runtime"
-	testWeir(t, &s.Config, func(j Job, enc *cbor.Encoder, dec *cbor.Decoder) {
-		// Preboot has no job view. Dispatch must use the newly published one.
-		require(j.View.Generation == 17, "stale standby assignment")
-		if j.Drv == "failure" {
-			check(enc.Encode(buildEvent{Released: true, Error: "worker failed"}))
-			return
-		}
-		check(enc.Encode(buildEvent{Length: 2 * block}))
-		var reply map[string]int64
-		check(dec.Decode(&reply))
-		check(enc.Encode(buildEvent{Done: true}))
-	})
-	s.resizeWorkers(2)
-	w := s.poolSlots
-	q := newStandbys(*s, 5)
-	other := newStandbys(*s, 3)
-	if other.pending != 0 || q.pending != 2 || len(w.slots) != 0 {
-		t.Fatal("standby limit is not shared or consumes execution slots")
-	}
-	other.close()
-	// Reserve all execution slots. Dispatch one VM, replace it while the
-	// slot is still held, and fail the next job with unused boots queued.
-	release := w.acquire()
-	second := w.acquire()
-	job := Job{Drv: "first", View: View{Generation: 17}}
-	if q.launch(job).Length != 2*block || q.pending != 2 || q.remaining != 2 {
-		t.Fatal("did not refill standby pool")
-	}
-	job.Drv = "failure"
-	rejected(t, func() { q.launch(job) })
-	release()
-	second()
-	if w.graphs.TryLock() {
-		t.Fatal("resize could remove a standby volume")
-	}
-	q.close()
-	if len(w.warming) != 0 || len(must(os.ReadDir(s.State+"/builders"))) != 0 {
-		t.Fatal("leaked standby lease")
-	}
-	s.resizeWorkers(1)
-	if cap(w.warming) != 1 {
-		t.Fatal("standby budget failed to shrink")
+	// Release upgrade retires existing builder VMs and checkpoints fresh ones.
+	oldVM0 := s.poolSlots.vms[0]
+	_, nextVMs := s.ensureResults("new-release-descriptor")
+	if nextVMs[0] == oldVM0 {
+		t.Fatal("did not replace builder VMs on release change")
 	}
 }

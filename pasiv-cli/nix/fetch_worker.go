@@ -6,7 +6,6 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
-	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -62,13 +61,13 @@ func prefetch(dir, ref string) prefetched {
 
 // The disposable VM writes a fixed header followed by one NAR. No VM
 // filesystem, SQLite database or Git object is imported by the coordinator.
-func (c Config) fetchWorker(h fetchHint) {
+func (c Config) fetchWorker(h fetchHint) int64 {
 	dir := must(os.MkdirTemp("", "source-"))
 	defer removeFetch(dir)
 	result := prefetch(dir, h.ref())
 	require(result.Locked.Type == h.Type && (h.Rev == "" || result.Locked.Rev == h.Rev), "unexpected resolved input")
 	require(h.NarHash == "" || h.NarHash == result.Hash, "source hash mismatch")
-	f := must(os.OpenFile(c.Result, os.O_RDWR, 0))
+	f := must(os.OpenFile(c.builderResultDevice(), os.O_RDWR, 0))
 	defer f.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
@@ -85,14 +84,16 @@ func (c Config) fetchWorker(h fetchHint) {
 	size := must(io.Copy(io.NewOffsetWriter(f, block), io.LimitReader(pipe, maxSourceNAR+1)))
 	require(size > 0 && size <= maxSourceNAR, "oversized source")
 	check(cmd.Wait())
+	total := block + align(size)
 	header := make([]byte, block)
 	le.PutUint64(header, uint64(size))
 	le.PutUint64(header[8:], result.Locked.LastModified)
 	copy(header[16:], must(base64.StdEncoding.DecodeString(result.Hash[7:])))
+	le.PutUint64(header[48:], uint64(total))
 	put(f, 0, header)
 	put(f, block+size, make([]byte, align(size)-size))
 	check(f.Sync())
-	fmt.Println(block + align(size))
+	return total
 }
 
 type cachedSource struct {

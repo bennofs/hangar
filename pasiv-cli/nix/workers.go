@@ -6,17 +6,23 @@ import (
 	"slices"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 // All sessions share slots. Never hold one across dependency waits.
 // A cache batch may borrow idle slots without blocking.
 type workers struct {
-	graphs  sync.RWMutex
-	warming chan struct{}
 	gate    sync.RWMutex
 	slots   chan struct{}
 	poolMu  sync.Mutex
 	pool    string
+	preboot string
+	vms     []string
+	seq     atomic.Uint64
+}
+
+func (w *workers) nextSeq() uint64 {
+	return uint64(time.Now().UnixNano()) ^ (w.seq.Add(1) << 40)
 }
 
 func (c Config) parallelism() int {
@@ -24,13 +30,13 @@ func (c Config) parallelism() int {
 	if n == 0 {
 		n = 8
 	}
-	require(n > 0 && n <= 1024, "invalid worker count")
+	require(n > 0 && n <= maxResultSlots, "invalid worker count")
 	return n
 }
 
 func (c Config) workerPool() *workers {
 	n := c.parallelism()
-	return &workers{slots: make(chan struct{}, n), warming: make(chan struct{}, n)}
+	return &workers{slots: make(chan struct{}, n)}
 }
 
 func (w *workers) acquire() func() {
@@ -159,20 +165,7 @@ func (s *Store) build(drv string, launch func(Job) Extent) []string {
 	if s.events != nil {
 		base.events = &eventWriter{out: s.events}
 	}
-	var warm func(int)
-	if launch == nil && s.Current.ID != "" {
-		var queue *standbys
-		defer func() {
-			if queue != nil {
-				queue.close()
-			}
-		}()
-		warm = func(n int) {
-			queue = newStandbys(base, n)
-			g.launch = queue.launch
-		}
-	}
-	base.prepare(drv, warm)
+	base.prepare(drv, nil)
 	g.base = base
 	paths := g.run(drv)
 	s.refresh()

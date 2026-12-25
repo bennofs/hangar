@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
-	"encoding/base64"
 	"fmt"
 	"math/rand"
 	"os"
@@ -26,27 +25,28 @@ func guestWorkers(t *testing.T) *atomic.Int32 {
 	c := Config{State: "/state/coordinator", Role: "coordinator", Volume: "/dev/pmem0", Clients: []string{os.Getenv("PN_WRITER")}, ResultBytes: 8 << 20}
 	check(os.Mkdir(c.State, 0700))
 	var jobs atomic.Int32
-	testWeir(t, &c, func(job Job, enc *cbor.Encoder, dec *cbor.Decoder) {
+	testWeir(t, &c, func(slot int, resultPath, encoded string, enc *cbor.Encoder, dec *cbor.Decoder) {
 		jobs.Add(1)
-
+		check(enc.Encode(buildEvent{Restored: true}))
 		d := must(os.MkdirTemp("/state", "worker"))
 		defer os.RemoveAll(d)
-		worker := Config{State: d, Role: "builder", Volume: c.Volume, Result: d + "/result"}
+		worker := Config{State: d, Role: "builder", Volume: c.Volume, Result: resultPath}
 		check(os.WriteFile(d+"/config", jsonBytes(worker), 0600))
-		f := must(os.Create(worker.Result))
-		defer f.Close()
-		cmd := exec.Command("pasiv-nix-builder", base64.RawStdEncoding.EncodeToString(jsonBytes(job)))
+		var stderr bytes.Buffer
+		cmd := exec.Command("pasiv-nix-builder", encoded)
 		cmd.Env = append(os.Environ(), "PASIV_NIX_CONFIG="+d+"/config", "NIX_REMOTE=local", "NIX_LOG_DIR="+d+"/log")
 		cmd.SysProcAttr = &syscall.SysProcAttr{Cloneflags: unix.CLONE_NEWNS}
-		log, err := cmd.CombinedOutput()
-		if len(log) > 0 {
-			check(enc.Encode(buildEvent{Log: log}))
+		cmd.Stderr = &stderr
+		err := cmd.Run()
+		if stderr.Len() > 0 {
+			check(enc.Encode(buildEvent{Log: stderr.Bytes()}))
 		}
 		if err != nil {
-			check(enc.Encode(buildEvent{Error: err.Error()}))
+			check(enc.Encode(buildEvent{Error: err.Error(), Stopped: true}))
 			return
 		}
-		deliverResult(c, f, must(f.Stat()).Size(), enc, dec)
+		check(enc.Encode(buildEvent{Stopped: true}))
+		finishTestWeir(c, resultPath, enc, dec)
 	})
 	startGuestDaemon(t, c)
 	return &jobs

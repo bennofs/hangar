@@ -435,12 +435,11 @@ case "$1" in
         ;;
     builder)
         echo '{"Role":"builder","State":"/var/lib/pasiv-nix","VolumeBytes":1099511627776,"ResultBytes":17179869184}' > /etc/pasiv-nix.json
-        if [ -z "$2" ]; then
-            # The runtime and blank disk are ready. Only the coordinator can
-            # supply an assignment, after its dependencies have published.
-            printf '!'
-            IFS= read -r job
-            set -- builder "$job"
+        if [ "${2:---checkpoint}" = "--checkpoint" ]; then
+            # Detach from the provisioning vsock session so restoring the
+            # checkpoint does not signal or kill pasiv-nix-builder.
+            setsid pasiv-nix-builder --checkpoint </dev/null >/dev/null 2>&1 &
+            exit 0
         fi
         exec pasiv-nix-builder "$2"
         ;;

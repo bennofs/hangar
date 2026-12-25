@@ -304,7 +304,20 @@ fn ensure_seed(c: &Catalog, store: &Value, progress: &Progress) -> Result<Value>
         // after /.pasiv-init and pasiv-agent are up, before any network routes
         // or Nix enrollment, so clones skip ext4 mount and init startup.
         vm = c.api.start(&vm, false, true)?;
-        vm = c.api.mutate("checkpoint", &vm, json!({"kind":"full"}))?;
+        let mut stream = std::io::BufReader::new(
+            c.api.open("checkpoint", json!({"vm":vm["vm"],"kind":"full"}))?,
+        );
+        loop {
+            let frame: Value = crate::recv(&mut stream)?;
+            if frame.get("type").is_none() {
+                vm = frame;
+                break;
+            }
+            if frame["type"] == "done" {
+                vm = frame["vm"].clone();
+                break;
+            }
+        }
         vm = c.api.mutate("stop", &vm, json!({}))?;
         vm = c.freeze_vm(&vm)?;
         Ok((
@@ -543,7 +556,7 @@ pub(super) fn ensure_running(
         progress.stage("Installing the shared Nix store in the tools initrd");
         let vm = api.create(&json!({
             "mode":"linux","init_args":["systemd"],"interfaces":1,
-            "uplink":"shared","pmems":1,
+            "uplink":"shared","pmems":17,
             "volumes":{"root":{},"store":{"size_bytes":STORE_BYTES}},
             "disk":{"volume":"root"},"pmem_links":{"0":{"volume":"store"}}
         }))?;

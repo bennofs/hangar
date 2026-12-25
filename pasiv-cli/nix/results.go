@@ -5,11 +5,29 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/fxamacker/cbor/v2"
 )
+
+type builderPoolState struct {
+	Pool    string
+	Preboot string
+	VMs     []string
+}
+
+func (c Config) currentPreboot() string {
+	if c.catalog == nil {
+		return ""
+	}
+	cat := c.catalog.snapshot()
+	if cat.Current.ID == "" {
+		return ""
+	}
+	return cat.Current.descriptor()
+}
 
 // Only Workers is live. Keep the existing credentials, devices and paths
 // until restart. A policy upgrade can land after the coordinator starts.
@@ -35,71 +53,102 @@ func (c Config) watchWorkers() {
 func (c Config) resizeWorkers(n int) {
 	w := c.poolSlots
 	defer shared(c.State + "/gc.lock")()
+	preboot := c.currentPreboot()
 	if cap(w.slots) == n {
 		// Initial provisioning can overlap cache hits and client startup.
 		w.gate.RLock()
 		defer w.gate.RUnlock()
-		c.ensureResults()
+		c.ensureResults(preboot)
 		return
 	}
-	// Drain before changing volume files. A worker holds the read side
-	// across borrowed cache/verification lanes and the final clone.
-	// A queued VM holds a volume but no execution token. Let its graph
-	// finish dispatching before closing the gate to new execution.
-	w.graphs.Lock()
-	defer w.graphs.Unlock()
+	// Drain before changing volume files or builder checkpoints.
 	w.gate.Lock()
 	defer w.gate.Unlock()
-	pool := c.configureResults(n)
+	state := c.configureResults(n, preboot)
 	w.slots = make(chan struct{}, n)
-	w.warming = make(chan struct{}, n)
-	w.pool = pool
+	w.pool = state.Pool
+	w.preboot = state.Preboot
+	w.vms = state.VMs
 }
 
 // Called with the worker gate held. A first job can arrive before the
-// background reconciliation or immediately after a policy rotation.
-func (c Config) ensureResults() string {
+// background reconciliation or immediately after a release upgrade.
+func (c Config) ensureResults(preboot string) (string, []string) {
 	w := c.poolSlots
 	w.poolMu.Lock()
 	defer w.poolMu.Unlock()
-	if w.pool == "" {
-		w.pool = c.configureResults(cap(w.slots))
+	if w.pool == "" || (preboot != "" && w.preboot != preboot) || len(w.vms) != cap(w.slots) {
+		state := c.configureResults(cap(w.slots), preboot)
+		w.pool = state.Pool
+		w.preboot = state.Preboot
+		w.vms = state.VMs
 	}
-	return w.pool
+	return w.pool, slices.Clone(w.vms)
 }
 
-func (c Config) configureResults(n int) string {
+func (c Config) configureResults(n int, preboot string) builderPoolState {
 	defer lock(c.State + "/builder-grants.lock")()
 	for _, entry := range must(os.ReadDir(c.State + "/builders")) {
 		require(!strings.HasPrefix(entry.Name(), "slot-"), "unresolved result lease: "+entry.Name())
 	}
-	var pool string
-	path := c.State + "/result-pool"
-	if !load(path, &pool) {
-		pool = rand.Text()
-		save(path, pool)
+	var state builderPoolState
+	statePath := c.State + "/builder-pool"
+	if !load(statePath, &state) {
+		var legacy string
+		if load(c.State+"/result-pool", &legacy) && legacy != "" {
+			state.Pool = legacy
+		} else {
+			state.Pool = rand.Text()
+		}
+		save(statePath, state)
+	}
+	var vms, retire []string
+	if preboot != state.Preboot {
+		retire = state.VMs
+	} else {
+		vms = state.VMs
 	}
 	conn := c.weirStream()
 	defer conn.Close()
-	timer := time.AfterFunc(time.Minute, func() { conn.Close() })
+	timer := time.AfterFunc(10*time.Minute, func() { conn.Close() })
 	defer timer.Stop()
 	// A lost acknowledgement can mean the host has already resized.
 	// Reconcile before issuing any new grant in that case.
 	c.poolSlots.pool = ""
-	// Older policies reject "slots" before any VM can be leased to a
-	// policy that does not understand deferred assignments.
-	check(cbor.NewEncoder(conn).Encode(map[string]any{"pool": pool, "slots": 2 * n}))
-	var reply buildEvent
-	check(cbor.NewDecoder(conn).Decode(&reply))
-	require(reply.Done && reply.Error == "", "configuring result pool: "+reply.Error)
-	return pool
+	req := map[string]any{
+		"pool":  state.Pool,
+		"slots": n,
+	}
+	if len(vms) > 0 {
+		req["vms"] = vms
+	}
+	if len(retire) > 0 {
+		req["retire"] = retire
+	}
+	if preboot != "" {
+		req["preboot"] = preboot
+	}
+	check(cbor.NewEncoder(conn).Encode(req))
+	dec := cbor.NewDecoder(conn)
+	for {
+		var reply buildEvent
+		check(dec.Decode(&reply))
+		if reply.Log != nil {
+			continue
+		}
+		require(reply.Done && reply.Error == "", "configuring builder pool: "+reply.Error)
+		require(len(reply.VMs) == n, "unexpected builder VM count")
+		state.Preboot = preboot
+		state.VMs = reply.VMs
+		save(statePath, state)
+		return state
+	}
 }
 
-// Persist exclusivity before sending any request. A lost connection can
-// leave a VM or clone running, so only a weir acknowledgement frees the slot.
+// Persist exclusivity before restoring any builder VM.
 func (s *Store) leaseResult(view View) (int, string) {
 	w := s.poolSlots
-	for i := range 2 * cap(w.slots) {
+	for i := range cap(w.slots) {
 		path := fmt.Sprintf("%s/builders/slot-%d", s.State, i)
 		f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 		if os.IsExist(err) {
