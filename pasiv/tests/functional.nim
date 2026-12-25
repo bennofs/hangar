@@ -256,7 +256,7 @@ example "Catch up after pausing a namespace watch":
 
 # Image defaults and process streams
 
-example "Tools use host RAM and disk boots honor the configured target":
+example "Tools and disk boots honor the configured memory target":
   expectError("create", %*{"kind": "vm", "spec": {"memory_mib": 512, "balloon_mib": 512}})
   if hostMiB() >= 1024:
     for backend in ["firecracker", "cloud-hypervisor"]:
@@ -265,7 +265,7 @@ example "Tools use host RAM and disk boots honor the configured target":
       updateVm(id, 1, spec)
       api("start", %*{"vm": id, "initrd": true})
       doAssert api("sync", %*{"vm": id}) == newJObject()
-      doAssert status(id)["memory_mib"] == %hostMiB()
+      eventually status(id)["memory_mib"] == %768
       api("stop", %*{"vm": id})
       prepare(id)
       api("start", %*{"vm": id, "exec": true})
@@ -283,20 +283,20 @@ example "Tools use host RAM and disk boots honor the configured target":
         expectError("update", %*{"kind": "vm", "id": id, "generation": 2, "spec": spec})
       destroy(id)
 
-example "Use configured RAM and distinct tools templates with the same NIC count":
+example "Reuse tools templates across RAM targets with the same NIC count":
   if hostMiB() >= 1024:
     let templates = storage / "templates"
-    let defaultMarker = templates / ("firecracker-plain-tools-2nic-" & $hostMiB() & "mib") / "hash"
+    let marker = templates / "firecracker-plain-tools-2nic" / "hash"
     let id = createVm()
     api("start", %*{"vm": id, "initrd": true})
-    let built = getLastModificationTime(defaultMarker)
+    let built = getLastModificationTime(marker)
     api("stop", %*{"vm": id})
     for count in [10, 2, 10]:
       updateVm(id, vm(id)["generation"].getInt, %*{"interfaces": count, "memory_mib": 768})
       api("start", %*{"vm": id, "initrd": true})
-      doAssert status(id)["memory_mib"] == %768
-      doAssert getLastModificationTime(defaultMarker) == built
-      doAssert fileExists(templates / ("firecracker-plain-tools-" & $count & "nic-768mib") / "hash")
+      eventually status(id)["memory_mib"] == %768
+      doAssert getLastModificationTime(marker) == built
+      doAssert fileExists(templates / ("firecracker-plain-tools-" & $count & "nic") / "hash")
       api("stop", %*{"vm": id})
     deleteVm(id)
 

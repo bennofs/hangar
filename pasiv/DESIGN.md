@@ -122,12 +122,12 @@ the slot covers the guest and VMM store paths, host kernel and CPU features,
 and virtual hardware including interface count and disk capacity. Supervisors share
 a read lock during restore. On a mismatch one supervisor rebuilds the same
 slot under an exclusive lock and writes the hash last. Allow temporary disk
-space for a full guest RAM image during generation. Firecracker installed
-Linux guests share one template across RAM targets.
-Tools boots use the configured memory target immediately, with a 512 MiB
-minimum; zero (the default) uses full host RAM. The host allocates physical
-pages on demand. Cloud Hypervisor uses fixed RAM and applies the same tools
-minimum when a target is configured.
+space for a full guest RAM image during generation. Firecracker guests share
+one template across RAM targets for each boot mode.
+Tools boots honor the configured memory target with a 512 MiB minimum; zero
+(the default) uses full host RAM. Firecracker boots tools guests with 512 MiB
+and hotplugs the remaining target RAM. Cloud Hypervisor uses fixed RAM and
+applies the same tools minimum when a target is configured.
 Both enable balloon free-page reporting and deflation on OOM.
 
 Set `spec.memory_mib` to the desired disk boot RAM in MiB. Zero (the default)

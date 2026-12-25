@@ -331,10 +331,7 @@ pub fn boot_mib(vm: &Vm) -> u64 {
     }
     memory.min(match vm.mode() {
         BootMode::Linux | BootMode::Exec => 256,
-        BootMode::Initrd => match vm.machine.targets.memory_mib {
-            0 => memory,
-            mib => mib.max(512),
-        },
+        BootMode::Initrd => 512,
         BootMode::Uefi | BootMode::Windows => memory,
     })
 }
@@ -649,7 +646,12 @@ mod tests {
                 supervisor::capacity(&mut v)?;
                 let host = supervisor::host_capacity()?.1;
                 let expected = expected.unwrap_or(host);
-                assert_eq!(boot_mib(&v), expected);
+                let expected_boot = if backend == Backend::Firecracker {
+                    host.min(512)
+                } else {
+                    expected
+                };
+                assert_eq!(boot_mib(&v), expected_boot);
                 assert_eq!(target_mib(&v), expected);
             }
             v.live.observed.active = Some(BootMode::Linux);
