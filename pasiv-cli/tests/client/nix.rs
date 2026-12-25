@@ -159,6 +159,14 @@ fn provision_packages(l: &TcpListener, store: Option<Value>, wrong_owner: bool) 
             seed["spec"]["pmem_links"]
         );
         assert_eq!(call(l, "start", "seed", &seed)["exec"], true);
+        let m = accept(l);
+        assert!(
+            helper(&m, "seed")["args"][3]
+                .as_str()
+                .unwrap()
+                .contains("mount -t storefs")
+        );
+        receive_exec(&m, "", 0);
         seed["status"]["checkpoints"] = json!([{"id":"cp-1","kind":"full"}]);
         let s = accept(l);
         assert_eq!(

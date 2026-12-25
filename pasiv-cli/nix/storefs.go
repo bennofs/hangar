@@ -4,13 +4,15 @@ import (
 	"fmt"
 	"os"
 	"time"
+	"unsafe"
 
 	"golang.org/x/sys/unix"
 )
 
 const (
-	target         = "/nix/store"
-	bootstrapImage = "/etc/pasiv-nix-bootstrap.erofs"
+	target          = "/nix/store"
+	bootstrapImage  = "/etc/pasiv-nix-bootstrap.erofs"
+	premountedStore = "/run/pasiv-store-premounted"
 )
 
 type storeMount struct {
@@ -25,12 +27,27 @@ func mountID(fd int) uint64 {
 	return st.Mnt_id
 }
 
+func isStoreFS(fd int) bool {
+	var batch routeBatch
+	_, _, errno := unix.Syscall(unix.SYS_IOCTL, uintptr(fd), routeUpdate, uintptr(unsafe.Pointer(&batch)))
+	return errno == 0
+}
+
 func (c Config) openRoot(active, busy bool) int {
 	fd := must(unix.Open(target, unix.O_DIRECTORY|unix.O_CLOEXEC, 0))
 	// A crash can leave the boot mount attached before registration.
 	var root storeMount
 	if load(c.State+"/store-root", &root) && root.Boot == bootID() && root.ID == mountID(fd) {
 		return fd
+	}
+	// Shared nix/seed clones already have StoreFS mounted at /nix/store, and
+	// preboot routed the runtime EROFS directly into it.
+	if !active && !busy {
+		if _, err := os.Stat(premountedStore); err == nil && isStoreFS(fd) {
+			ensureTrash(fd)
+			save(c.State+"/store-root", storeMount{Boot: bootID(), ID: mountID(fd)})
+			return fd
+		}
 	}
 	unix.Close(fd)
 	require(!active, "store root mount changed")

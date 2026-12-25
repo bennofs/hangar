@@ -156,16 +156,27 @@ mkfs.ext4 -q -F -b 4096 -E nodiscard,assume_storage_prezeroed=1,lazy_itable_init
 sync
 "#;
 
+const SEED_MOUNT: &str = r#"
+loop=$(/run/busybox losetup -f)
+/run/busybox losetup "$loop" /var/lib/pasiv-nix/store.img
+/run/busybox mount -t storefs -o nosuid,nodev "$loop" /nix/store
+/run/busybox losetup -d "$loop"
+/run/busybox chmod 0755 /nix/store
+/run/busybox mkdir -m 0700 /nix/store/.storefs-trash
+/run/busybox sync
+"#;
+
 fn seed_digest(platform: &import::GuestPlatform, store: &Value) -> String {
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
-    hash.update(b"seed-checkpoint-v2");
+    hash.update(b"seed-checkpoint-v3");
     hash.update(store["vm"].as_str().unwrap_or_default());
     hash.update(b"\0");
     hash.update(store["incarnation"].as_str().unwrap_or_default());
     hash.update(b"\0");
     hash.update(FORMAT);
     hash.update(SEED_SCRIPT);
+    hash.update(SEED_MOUNT);
     hash.update(include_bytes!("../../nix/preboot.sh"));
     hash.update(platform.init_hash());
     format!("{:x}", hash.finalize())
@@ -300,10 +311,16 @@ fn ensure_seed(c: &Catalog, store: &Value, progress: &Progress) -> Result<Value>
         let mut spec = vm["spec"].clone();
         spec["pmem_links"]["0"] = json!({"vm":store["vm"],"volume":"store"});
         vm = c.api.mutate("update", &vm, json!({"spec":spec}))?;
-        // Boot once at 256 MiB with uplink=none and capture a full checkpoint
+        // Boot once at 256 MiB with uplink=none, pre-mount StoreFS on store.img
+        // with empty routes (zero PMEM references), and capture a full checkpoint
         // after /.pasiv-init and pasiv-agent are up, before any network routes
-        // or Nix enrollment, so clones skip ext4 mount and init startup.
+        // or Nix enrollment, so clones skip ext4/StoreFS mount and init startup.
         vm = c.api.start(&vm, false, true)?;
+        Builder {
+            api: c.api,
+            vm: &vm,
+        }
+        .exec(&["/run/busybox", "sh", "-ec", SEED_MOUNT], io::empty())?;
         let mut stream = std::io::BufReader::new(
             c.api.open("checkpoint", json!({"vm":vm["vm"],"kind":"full"}))?,
         );
