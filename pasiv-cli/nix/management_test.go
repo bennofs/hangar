@@ -687,15 +687,15 @@ func TestConcurrentFetchAndBuildAndSeparateLimits(t *testing.T) {
 		remaining: map[string]int{
 			localLeaf:  0,
 			localMid:   1,
-			afterCache: 1, // waiting on cachedDep fetch batch
+			afterCache: 1, // waiting on cachedOut
 			root:       2,
 		},
 		batches: []*fetchBatchJob{
 			{
-				cache:      "https://cache.example",
-				drvs:       []string{cachedDep},
-				paths:      []string{cachedOut},
-				dependents: []string{afterCache},
+				cache:   "https://cache.example",
+				drvs:    []string{cachedDep},
+				paths:   []string{cachedOut},
+				waiting: map[string][]string{cachedOut: {afterCache}},
 			},
 		},
 	}
@@ -707,8 +707,8 @@ func TestConcurrentFetchAndBuildAndSeparateLimits(t *testing.T) {
 	var afterCacheStartedEarly atomic.Bool
 	var fetchFinished atomic.Bool
 
-	plan.substitute = func(bs *Store, cache string, paths, drvs []string, prio buildPriority) {
-		defer bs.fetchers().acquirePriority(prio, nil)()
+	plan.substitute = func(bs *Store, batch *fetchBatchJob, published func([]string)) {
+		defer bs.fetchers().acquirePriority(batch.prio, nil)()
 		close(fetchStarted)
 		<-releaseFetch
 		bs.refresh()

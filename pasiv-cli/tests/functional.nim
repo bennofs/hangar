@@ -652,6 +652,8 @@ EXPR
     # cache mount and a private store database snapshot can speed up setup.
     # A verified dependency becomes available to other requests as soon as
     # its generation is published, even if its parent is still building.
+    # Downloads are published in batches as they arrive. Builds start once
+    # their own inputs are available, even while other downloads continue.
     pasiv("nix", vm, "--tty=false", "--packages", "hello", "--", "hello")
     pasiv("rm", vm)
 

@@ -5,10 +5,18 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
+	"maps"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 func TestVerifiedClosure(t *testing.T) {
@@ -26,8 +34,8 @@ func TestVerifiedClosure(t *testing.T) {
 		return cachePath{NarHash: "sha256-" + base64.StdEncoding.EncodeToString(hash[:]), NarSize: int64(len(nar)), References: refs}
 	}
 	infos := map[string]cachePath{p: write(p, dep, p, dep), dep: write(dep, "data")}
-	rejected(t, func() { s.missingCachePaths([]string{dep}, infos) })
-	rejected(t, func() { s.missingCachePaths([]string{p}, map[string]cachePath{p: infos[p]}) })
+	rejected(t, func() { s.missingCachePaths([]string{dep}, infos, nil) })
+	rejected(t, func() { s.missingCachePaths([]string{p}, map[string]cachePath{p: infos[p]}, nil) })
 	original := infos[dep]
 	bad := original
 	bad.NarHash = "sha256-mismatch"
@@ -39,14 +47,14 @@ func TestVerifiedClosure(t *testing.T) {
 	}
 	infos[dep] = original
 	records := map[string]*Object{}
-	for _, name := range s.missingCachePaths([]string{p}, infos) {
+	for _, name := range s.missingCachePaths([]string{p}, infos, nil) {
 		records[name] = arena.read(bytes.NewReader(archives[name]), infos[name])
 	}
 	s.publish(records)
 	if len(s.Objects) != 2 || s.Generation != 1 || len(s.Objects[p].Refs) != 2 {
 		t.Fatal("incomplete closure")
 	}
-	if len(s.missingCachePaths([]string{p}, infos)) != 0 {
+	if len(s.missingCachePaths([]string{p}, infos, nil)) != 0 {
 		t.Fatal("reimported existing closure")
 	}
 }
@@ -103,7 +111,9 @@ func TestStreamCache(t *testing.T) {
 	check(os.Symlink("large", src+"/link"))
 	p := run(nil, "nix", "store", "add", "--store", cache+"?secret-key="+dir+"/key", src)
 	paths := []string{p}
-	rejected(t, func() { s.streamCache(adapter, cache, paths) })
+	announced := func([]string) {}
+	unexpected := func(map[string]*Object) { t.Error("imported unexpected object") }
+	rejected(t, func() { s.streamCache(adapter, cache, paths, nil, unexpected, announced) })
 	if !strings.Contains(events.String(), "missing trusted cache signature") {
 		t.Fatal(events.String())
 	}
@@ -133,8 +143,128 @@ func TestStreamCache(t *testing.T) {
 	if !strings.Contains(events.String(), "into PMEM") {
 		t.Fatal("incorrect streamed tree or missing progress")
 	}
-	if len(s.streamCache(adapter, cache, paths)) != 0 {
-		t.Fatal("downloaded existing object")
+	s.streamCache(adapter, cache, paths, nil, unexpected, announced)
+}
+
+func TestCacheImportOrder(t *testing.T) {
+	s := fixture(t)
+	a, b, c, d := testPath("a", "a"), testPath("b", "b"), testPath("c", "c"), testPath("d", "d")
+	infos := map[string]cachePath{
+		a: {NarSize: 1, References: []string{a, b, c}},
+		b: {NarSize: 2, References: []string{c}},
+		c: {NarSize: 3},
+		d: {NarSize: 4},
+	}
+	// The urgent closure precedes a larger transfer nobody waits for.
+	order := s.missingCachePaths([]string{a, d}, infos, map[string]buildPriority{a: {height: 1}})
+	if !slices.Equal(order, []string{c, b, a, d}) {
+		t.Fatal(order)
+	}
+	var published [][]string
+	stream := newCacheImport(order, infos, func(records map[string]*Object) {
+		published = append(published, slices.Sorted(maps.Keys(records)))
+	})
+	for _, p := range []string{a, d, b, c} {
+		stream.add(p, &Object{})
+		stream.flush()
+	}
+	stream.finish()
+	if !slices.EqualFunc(published, [][]string{{d}, {a, b, c}}, slices.Equal[[]string]) {
+		t.Fatal("published incomplete closure or nothing early", published)
+	}
+}
+
+// A slow download holds up neither the publication of its siblings nor the
+// builds and other sessions that need only those.
+func TestStreamedPublication(t *testing.T) {
+	adapter := os.Getenv("PN_ADAPTER")
+	if adapter == "" {
+		t.Skip("requires native adapter")
+	}
+	dir := t.TempDir()
+	t.Setenv("HOME", dir)
+	t.Setenv("XDG_CACHE_HOME", dir)
+	cfg := "experimental-features = nix-command\nsubstituters =\nbuild-users-group =\n"
+	t.Setenv("NIX_CONFIG", cfg)
+	secret := run(nil, "nix", "key", "generate-secret", "--key-name", "test") + "\n"
+	check(os.WriteFile(dir+"/key", []byte(secret), 0600))
+	add := func(expr string) string {
+		p := run(nil, "nix", "eval", "--store", dir+"/root", "--raw", "--expr", expr)
+		run(nil, "nix", "copy", "--store", dir+"/root", "--to", "file://"+dir+"/cache?secret-key="+dir+"/key", p)
+		return p
+	}
+	fast := add(`builtins.toFile "fast" (builtins.toFile "library" "library")`)
+	// The largest of equally urgent transfers starts first.
+	slow := add(`builtins.toFile "slow" "` + strings.Repeat("slow", 1000) + `"`)
+	info := string(must(os.ReadFile(dir + "/cache/" + slow[len(prefix):len(prefix)+32] + ".narinfo")))
+	_, rest, _ := strings.Cut(info, "\nURL: ")
+	slowNAR, _, _ := strings.Cut(rest, "\n")
+
+	started := make(chan struct{})
+	files := http.FileServer(http.Dir(dir + "/cache"))
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/"+slowNAR {
+			select {
+			case <-started:
+			case <-time.After(20 * time.Second):
+				t.Error("dependent build waited for an unrelated download")
+			}
+		}
+		files.ServeHTTP(w, r)
+	}))
+	defer server.Close()
+	check(os.WriteFile(dir+"/ca.pem", pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw}), 0600))
+	t.Setenv("NIX_SSL_CERT_FILE", dir+"/ca.pem")
+	t.Setenv("NIX_CONFIG", cfg+"trusted-public-keys = "+run([]byte(secret), "nix", "key", "convert-secret-to-public"))
+	transport := http.DefaultTransport
+	http.DefaultTransport = server.Client().Transport
+	defer func() { http.DefaultTransport = transport }()
+
+	s := fixture(t)
+	s.adapter = adapter
+	s.claims = &cacheClaims{}
+	// With two streams the free one must carry both other paths.
+	s.fetchSlots = Config{Fetchers: 2}.fetchPool()
+	s.TrustedCaches = []string{server.URL}
+	objects := map[string]*Object{}
+	drv := func(letter, out string, cached bool, deps ...string) string {
+		p := testPath(letter, "stream.drv")
+		plan := &Plan{Outputs: map[string]Output{"out": {Path: out}}}
+		if !cached {
+			plan.Env = map[string]string{"allowSubstitutes": ""}
+		}
+		plan.Inputs.Drvs = map[string]Input{}
+		for _, dep := range deps {
+			plan.Inputs.Drvs[filepath.Base(dep)] = Input{Outputs: []string{"out"}}
+		}
+		objects[p] = &Object{Tree: &Node{Kind: 'd'}, Plan: plan, Refs: deps}
+		return p
+	}
+	early := drv("c", testPath("c", "early"), false, drv("a", fast, true))
+	late := drv("f", testPath("f", "late"), false, drv("b", slow, true))
+	root := drv("d", testPath("d", "root"), false, early, late)
+	s.reserve(block)
+	s.publish(objects)
+	file := s.State + "/result"
+	check(os.WriteFile(file, []byte("ok"), 0600))
+	var mu sync.Mutex
+	var launched []string
+	s.build(root, func(j Job) Extent {
+		mu.Lock()
+		launched = append(launched, j.Drv)
+		mu.Unlock()
+		other := openStore(s.Config)
+		defer other.f.Close()
+		if j.Drv == early {
+			require(other.Objects[slow] == nil, "slow path finished early")
+			// Output locks of published paths are free before the batch ends.
+			require(other.substitute("", []string{fast}, nil), "lost published path")
+			close(started)
+		}
+		return result(t, s, file)
+	})
+	if !slices.Equal(launched, []string{early, late, root}) || s.Objects[slow] == nil || s.Objects[fast].Drv == "" || len(s.Objects[fast].Refs) != 1 {
+		t.Fatal("incomplete graph", launched)
 	}
 }
 

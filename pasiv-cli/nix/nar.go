@@ -8,25 +8,32 @@ import (
 	"io"
 )
 
-// Small files share a journalled reservation across the closure. Large files
-// get their own contiguous extent. No reservation spans another writer's data.
+// Each path fills its share of the reservation for the whole closure. Block
+// padding can exceed it. Then large files get their own contiguous extent and
+// small ones share a spill extent across paths. No extent has two writers.
 type narArena struct {
-	s         *Store
-	next, end int64
-	buf       []byte
+	s               *Store
+	next, end       int64
+	spill, spillEnd int64
+	buf             []byte
 }
 
 func (a *narArena) allocate(size int64) int64 {
 	n := align(size)
-	if n > a.end-a.next {
-		if n >= 128<<10 {
-			return a.s.reserve(n)
-		}
-		a.next = a.s.reserve(1 << 20)
-		a.end = a.next + 1<<20
+	if n <= a.end-a.next {
+		pos := a.next
+		a.next += n
+		return pos
 	}
-	pos := a.next
-	a.next += n
+	if n >= 128<<10 {
+		return a.s.reserve(n)
+	}
+	if n > a.spillEnd-a.spill {
+		a.spill = a.s.reserve(1 << 20)
+		a.spillEnd = a.spill + 1<<20
+	}
+	pos := a.spill
+	a.spill += n
 	return pos
 }
 

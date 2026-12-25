@@ -83,7 +83,6 @@ type Catalog struct {
 	Deltas            []Layer
 }
 type Store struct {
-	releaseCache func()
 	Config
 	*Catalog
 	f        *os.File

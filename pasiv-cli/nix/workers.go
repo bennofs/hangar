@@ -324,11 +324,12 @@ func (g *buildGraph) plan(drv string, r *buildResult) {
 }
 
 type fetchBatchJob struct {
-	cache      string
-	drvs       []string
-	paths      []string
-	prio       buildPriority
-	dependents []string
+	cache   string
+	drvs    []string
+	paths   []string
+	prio    buildPriority
+	waiting map[string][]string      // local builds that need each path
+	urgency map[string]buildPriority // the best of those builds
 }
 
 type buildPlan struct {
@@ -336,10 +337,10 @@ type buildPlan struct {
 	root         string
 	localBuilds  map[string]bool
 	localParents map[string][]string
-	remaining    map[string]int
+	remaining    map[string]int // unpublished cache paths and local builds
 	priorities   map[string]buildPriority
 	batches      []*fetchBatchJob
-	substitute   func(s *Store, cache string, paths, drvs []string, prio buildPriority)
+	substitute   func(s *Store, batch *fetchBatchJob, published func([]string))
 }
 
 func (s *Store) planBuild(drv string) *buildPlan {
@@ -382,22 +383,20 @@ func (s *Store) planBuild(drv string) *buildPlan {
 	}
 	localParents := map[string][]string{}
 	remaining := map[string]int{}
-	cacheDepBuilders := map[string][]string{}
+	cachePathBuilders := map[string]map[string][]string{} // by derivation and path
 	for u := range localBuilds {
 		p := s.plan(u)
 		seenLocal := map[string]bool{}
-		seenCache := map[string]bool{}
 		for input, spec := range p.Inputs.Drvs {
 			dep := prefix + input
 			outputs := s.plan(dep).Outputs
-			missing := false
+			var missing []string
 			for _, name := range spec.Outputs {
-				if s.Objects[outputs[name].Path] == nil {
-					missing = true
-					break
+				if p := outputs[name].Path; s.Objects[p] == nil {
+					missing = append(missing, p)
 				}
 			}
-			if !missing {
+			if len(missing) == 0 {
 				continue
 			}
 			if localBuilds[dep] {
@@ -406,9 +405,14 @@ func (s *Store) planBuild(drv string) *buildPlan {
 					localParents[dep] = append(localParents[dep], u)
 					remaining[u]++
 				}
-			} else if cacheHits[dep] != "" && !seenCache[dep] {
-				seenCache[dep] = true
-				cacheDepBuilders[dep] = append(cacheDepBuilders[dep], u)
+			} else if cacheHits[dep] != "" {
+				if cachePathBuilders[dep] == nil {
+					cachePathBuilders[dep] = map[string][]string{}
+				}
+				for _, p := range missing {
+					cachePathBuilders[dep][p] = append(cachePathBuilders[dep][p], u)
+					remaining[u]++
+				}
 			}
 		}
 	}
@@ -421,26 +425,26 @@ func (s *Store) planBuild(drv string) *buildPlan {
 		blocking bool
 	}
 	batchMap := map[cacheKey]*fetchBatchJob{}
-	batchWaiters := map[cacheKey]map[string]bool{}
 	for d, cache := range cacheHits {
-		blocking := len(cacheDepBuilders[d]) > 0
+		blocking := len(cachePathBuilders[d]) > 0
 		k := cacheKey{cache: cache, blocking: blocking}
 		b := batchMap[k]
 		if b == nil {
-			b = &fetchBatchJob{cache: cache}
+			b = &fetchBatchJob{cache: cache, waiting: map[string][]string{}, urgency: map[string]buildPriority{}}
 			batchMap[k] = b
-			batchWaiters[k] = map[string]bool{}
 		}
 		b.drvs = append(b.drvs, d)
 		b.paths = append(b.paths, cachePaths[d]...)
-		for _, u := range cacheDepBuilders[d] {
-			if !batchWaiters[k][u] {
-				batchWaiters[k][u] = true
-				b.dependents = append(b.dependents, u)
-				remaining[u]++
+		for p, builds := range cachePathBuilders[d] {
+			// Distinct fixed-output derivations can share an output path.
+			b.waiting[p] = append(b.waiting[p], builds...)
+			for _, u := range builds {
+				if betterPriority(priorities[u], b.urgency[p]) {
+					b.urgency[p] = priorities[u]
+				}
 			}
-			if betterPriority(priorities[u], b.prio) {
-				b.prio = priorities[u]
+			if betterPriority(b.urgency[p], b.prio) {
+				b.prio = b.urgency[p]
 			}
 		}
 	}
@@ -617,11 +621,20 @@ func (p *buildPlan) execute(launch func(Job) Extent) []string {
 		}
 	}
 
+	// Immediately schedule all local builds whose dependencies are already
+	// present. Select them before a fetch can make others ready.
+	var initial []string
+	for u := range p.localBuilds {
+		if p.remaining[u] == 0 {
+			initial = append(initial, u)
+		}
+	}
+
 	// Start cache substitutions concurrently on the fetcher pool.
 	subFn := p.substitute
 	if subFn == nil {
-		subFn = func(s *Store, cache string, paths, drvs []string, prio buildPriority) {
-			s.substitutePriority(cache, paths, drvs, prio)
+		subFn = func(s *Store, batch *fetchBatchJob, published func([]string)) {
+			s.substituteBatch(batch, published)
 		}
 	}
 	// Fetching and building overlap. Each phase ends with its last member.
@@ -637,38 +650,34 @@ func (p *buildPlan) execute(launch func(Job) Extent) []string {
 					recordFailure(err)
 				}
 			}()
-			bs := p.base
-			subFn(&bs, batch.cache, batch.paths, batch.drvs, batch.prio)
-			if fetching.Add(-1) == 0 && p.base.timings {
-				status(p.base.events, fmt.Sprintf("Pasiv timing: outer phase=binary_cache_fetch duration=%s", time.Since(started).Round(10*time.Microsecond)))
-			}
-			if failed.Load() {
-				return
-			}
-			mu.Lock()
-			var ready []string
-			for _, u := range batch.dependents {
-				p.remaining[u]--
-				if p.remaining[u] == 0 {
-					ready = append(ready, u)
+			// Start builds as their last input is published, while the rest
+			// of the batch is still downloading.
+			published := func(paths []string) {
+				mu.Lock()
+				var ready []string
+				for _, path := range paths {
+					for _, u := range batch.waiting[path] {
+						p.remaining[u]--
+						if p.remaining[u] == 0 {
+							ready = append(ready, u)
+						}
+					}
+					delete(batch.waiting, path)
+				}
+				mu.Unlock()
+				if len(ready) > 0 && !failed.Load() {
+					enqueueReady(ready)
 				}
 			}
-			mu.Unlock()
-			if len(ready) > 0 {
-				enqueueReady(ready)
+			bs := p.base
+			subFn(&bs, batch, published)
+			published(batch.paths)
+			if fetching.Add(-1) == 0 && p.base.timings {
+				status(p.base.events, fmt.Sprintf("Pasiv timing: outer phase=binary_cache_fetch duration=%s", time.Since(started).Round(10*time.Microsecond)))
 			}
 		}(b)
 	}
 
-	// Immediately schedule all local builds whose dependencies are already present.
-	mu.Lock()
-	var initial []string
-	for u := range p.localBuilds {
-		if p.remaining[u] == 0 {
-			initial = append(initial, u)
-		}
-	}
-	mu.Unlock()
 	if len(initial) > 0 {
 		enqueueReady(initial)
 	}
@@ -754,13 +763,14 @@ func (g *buildGraph) dependencies(plan *Plan) {
 
 // Distinct requested outputs can share signed cache dependencies. Claim
 // each batch atomically, so overlapping batches never wait on each other
-// while holding a partial set of claims. Release only after publication.
+// while holding a partial set of claims. The returned function releases the
+// given members, each once it is published, and ignores released ones.
 type cacheClaims struct {
 	mu    sync.Mutex
 	paths map[string]chan struct{}
 }
 
-func (c *cacheClaims) claim(paths []string) func() {
+func (c *cacheClaims) claim(paths []string) func([]string) {
 	for {
 		c.mu.Lock()
 		var wait chan struct{}
@@ -773,18 +783,22 @@ func (c *cacheClaims) claim(paths []string) func() {
 			if c.paths == nil {
 				c.paths = map[string]chan struct{}{}
 			}
-			done := make(chan struct{})
+			held := map[string]chan struct{}{}
 			for _, p := range paths {
-				c.paths[p] = done
+				held[p] = make(chan struct{})
+				c.paths[p] = held[p]
 			}
 			c.mu.Unlock()
-			return func() {
+			return func(released []string) {
 				c.mu.Lock()
-				for _, p := range paths {
-					delete(c.paths, p)
+				defer c.mu.Unlock()
+				for _, p := range released {
+					if done := held[p]; done != nil {
+						delete(held, p)
+						delete(c.paths, p)
+						close(done)
+					}
 				}
-				close(done)
-				c.mu.Unlock()
 			}
 		}
 		c.mu.Unlock()

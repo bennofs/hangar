@@ -413,8 +413,9 @@ environment derivation goes through the coordinator.
 `Workers` defaults to eight across all connections for builder VMs and
 output verification; `Fetchers` defaults to four for cache probes and
 NAR transfers. Independent inputs of one derivation can run concurrently,
-and ready local builds start immediately while unrelated cache transfers
-are still running. Ready derivations are scheduled by critical path
+and local builds start as soon as their own inputs are published, while other
+cache transfers are still running. Closures that the most urgent builds wait
+for are downloaded first. Ready derivations are scheduled by critical path
 (longest remaining local-build chain to the root, breaking ties by
 transitive dependents and fixed-output derivations). Shared dependencies
 run once per graph, and output locks coalesce work across requests.
@@ -466,8 +467,11 @@ their build commands run independently.
   canonical trees, hashes the stream and writes aligned file extents into
   PMEM in one pass.
   The client receives download, import and verification progress. The
-  coordinator publishes the closure together only after all checks pass.
-  Failed imports leave unpublished reservations in the arena.
+  coordinator publishes verified paths about every half second while the rest
+  are downloading, each no earlier than its references. A free socket takes
+  the next path, so a large transfer does not hold up the paths after it. Published paths are
+  released to other requests immediately and remain available if a later
+  transfer fails. Failed imports leave unpublished reservations in the arena.
 * The coordinator leases a result slot through the end of the output clone.
   The build weir replaces the entire slot with a clone of the private zero
   source before granting access, including bytes beyond any prior output.

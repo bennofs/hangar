@@ -86,14 +86,17 @@ void streamCache(const std::string & uri, char ** roots)
         verified.progress(done, paths.size());
     };
     // Each inherited socket has its own NAR parser and bounded buffering.
+    // The parser names the next path when it is ready, or sends an empty line.
     // Disconnect on exceptions so the reader can abort the other streams.
     std::vector<std::future<void>> workers;
     for (size_t i = 0; i < lanes; ++i)
         workers.push_back(std::async(std::launch::async, [&, i] {
             int fd = 3 + i;
             try {
-                for (size_t j = i; j < paths.size(); j += lanes)
-                    transfer(fd, paths[j]);
+                for (std::string name; !(name = readLine(fd)).empty();) {
+                    if (!infos.contains(name)) throw Error("unexpected cache path");
+                    transfer(fd, name);
+                }
             } catch (const std::exception & e) {
                 logger->log(lvlError, e.what());
                 shutdown(fd, SHUT_RDWR);
