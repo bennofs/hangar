@@ -223,7 +223,7 @@ done
 fn seed_digest(platform: &import::GuestPlatform, store: &Value) -> String {
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
-    hash.update(b"seed-checkpoint-v5");
+    hash.update(b"seed-checkpoint-v6");
     hash.update(store["vm"].as_str().unwrap_or_default());
     hash.update(b"\0");
     hash.update(store["incarnation"].as_str().unwrap_or_default());
@@ -324,7 +324,7 @@ fn ensure_seed(c: &Catalog, store: &Value, progress: &Progress) -> Result<Value>
     }
     progress.stage("Preparing the frozen Nix client seed");
     let mut vm = c.api.create(&json!({
-        "mode":"linux","init_args":["container"],"uplink":"none","memory_mib":256,
+        "mode":"linux","init_args":["container"],"tty":true,"uplink":"none","memory_mib":256,
         "interfaces":1,"pmems":2,
         "volumes":{"root":{},"result":{"size_bytes":RESULT_BYTES}},
         "disk":{"volume":"root"}
@@ -454,13 +454,13 @@ pub(super) fn prepare_disk(
     vm: &mut Value,
     store: Option<&Value>,
     o: &StoreOptions,
-    tty: bool,
 ) -> Result<()> {
     if let Some(store) = store {
+        // The clone still has the seed's full checkpoint, so boot settings
+        // such as tty are fixed. Change only live targets here.
         let mut spec = vm["spec"].clone();
         spec["memory_mib"] = json!(0);
         spec["uplink"] = json!("outbound");
-        spec["tty"] = json!(tty);
         spec["pmem_links"]["0"] = json!({"vm":store["vm"],"volume":"store"});
         *vm = api.mutate("update", vm, json!({"spec":spec}))?;
         return Ok(());

@@ -341,7 +341,6 @@ fn provision(
     store: Option<&Value>,
     coordinator: Option<&str>,
     options: &StoreOptions,
-    tty: bool,
     progress: &Progress,
 ) -> Result<()> {
     let api = c.api;
@@ -358,7 +357,7 @@ fn provision(
         let desc = std::thread::scope(|s| -> Result<String> {
             let preboot = s.spawn(|| store::preboot(api, store, &id, &incarnation));
             let restored = (|| -> Result<()> {
-                store::prepare_disk(api, vm, Some(store), options, tty)?;
+                store::prepare_disk(api, vm, Some(store), options)?;
                 *vm = api.mutate("restore", vm, json!({"reseed":true}))?;
                 Ok(())
             })();
@@ -370,7 +369,7 @@ fn provision(
         })?;
         (Some(desc), format!("[{}]:9601", store::ipv6(store)?))
     } else {
-        store::prepare_disk(api, vm, None, options, tty)?;
+        store::prepare_disk(api, vm, None, options)?;
         (
             None,
             coordinator.context("Missing coordinator")?.to_owned(),
@@ -532,7 +531,6 @@ impl Nix {
                     store,
                     self.coordinator.as_deref(),
                     &self.store,
-                    !nixos && tty,
                     &progress,
                 )?;
             }
@@ -619,6 +617,8 @@ impl Nix {
             return Err(e);
         }
         drop(progress);
+        // Like `pasiv exec --main`: the restored VM has no main workload yet.
+        // The session picks its own TTY mode.
         if !self.command.is_empty() || (installed && !nixos) {
             api.process(
                 &vm,

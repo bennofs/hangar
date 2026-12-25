@@ -68,7 +68,7 @@ pub(super) fn fill(c: &Catalog, options: &StoreOptions, progress: &Progress) -> 
         }
     };
     (|| -> Result<()> {
-        provision(c, &mut vm, Some(&store.vm), None, options, true, progress)?;
+        provision(c, &mut vm, Some(&store.vm), None, options, progress)?;
         progress.stage("Starting the standby Nix daemon");
         Builder {
             api: c.api,

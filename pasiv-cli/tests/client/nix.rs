@@ -124,6 +124,7 @@ fn provision_packages(l: &TcpListener, store: Option<Value>, wrong_owner: bool) 
         assert_eq!(seed_spec["interfaces"], 1);
         assert_eq!(seed_spec["uplink"], "none");
         assert_eq!(seed_spec["memory_mib"], 256);
+        assert_eq!(seed_spec["tty"], true);
         let mut seed = json!({"vm":"seed","generation":1,"incarnation":"seed-inc","spec":seed_spec,"status":{"state":"stopped","checkpoints":[]}});
         reply(&s, seed.clone());
         let slot = json!({"id":"seed-slot","generation":1,"spec":{"extension":"pasiv/cli/v1","name":"nix/seed","owner":"global","data":{"state":"building","vm":"seed","incarnation":"seed-inc"}}});
@@ -189,7 +190,7 @@ fn provision_packages(l: &TcpListener, store: Option<Value>, wrong_owner: bool) 
         call(l, "copy", "seed", &vm);
         vm["spec"]["memory_mib"] = json!(0);
         vm["spec"]["uplink"] = json!("outbound");
-        vm["spec"]["tty"] = json!(true);
+        // Boot settings can't change while the clone has a checkpoint.
         vm["spec"]["pmem_links"] = json!({"0":{"vm":"store-id","volume":"store"},"1":{"volume":"result"}});
         // preboot runs in parallel with update + restore.
         let (mut saw_preboot, mut saw_update, mut saw_restore) = (false, false, false);
