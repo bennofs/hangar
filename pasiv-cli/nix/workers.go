@@ -65,29 +65,7 @@ type workers struct {
 	poolMu   sync.Mutex
 	pool     string
 	vms      []string
-	devMu    sync.Mutex
-	devices  map[int]string
-}
-
-func (w *workers) cachedDevice(slot int) string {
-	w.devMu.Lock()
-	defer w.devMu.Unlock()
-	return w.devices[slot]
-}
-
-func (w *workers) cacheDevice(slot int, path string) {
-	w.devMu.Lock()
-	defer w.devMu.Unlock()
-	if w.devices == nil {
-		w.devices = map[int]string{}
-	}
-	w.devices[slot] = path
-}
-
-func (w *workers) clearDevices() {
-	w.devMu.Lock()
-	defer w.devMu.Unlock()
-	w.devices = nil
+	devices  []string // PCI addresses in slot order
 }
 
 func (c Config) parallelism() int {
@@ -189,7 +167,7 @@ func (w *workers) resize(n int, configure func() builderPoolState) {
 	w.slots = make(chan struct{}, n)
 	w.pool = state.Pool
 	w.vms = state.VMs
-	w.clearDevices()
+	w.devices = state.devices
 	w.resizing = false
 	done = true
 	w.wakeLocked()

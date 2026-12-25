@@ -541,11 +541,12 @@ impl Vm {
             };
             let mut reference = a.reference.clone();
             reference.vm = reference.vm.map(|id| self.public_id(&id));
-            let value = json!({"state":state,"reference":reference,"size_bytes":a.size,
+            let mut value = json!({"state":state,"reference":reference,"size_bytes":a.size,
                 "access":if a.ro {"ro"} else {"rw"},"id":a.id});
             if slot == "disk" {
-                disk = value
+                disk = value;
             } else if let Some(key) = slot.strip_prefix("slot") {
+                value["pci"] = json!(a.pci);
                 pmems.insert(key, value);
             }
         }

@@ -156,8 +156,9 @@ fn attach(vm: &Vm, id: &str, attachment: &Attachment) -> Result<Option<String>> 
         ensure!(added.next().is_none(), "ambiguous PCI rescan");
         Ok(Some(bdf))
     } else {
-        api(vm, "PUT", "/api/v1/vm.add-pmem", ch_config(id, attachment))?;
-        Ok(None)
+        let added = api(vm, "PUT", "/api/v1/vm.add-pmem", ch_config(id, attachment))?;
+        let bdf = added["bdf"].as_str().context("missing pmem PCI address")?;
+        Ok(Some(bdf.to_owned()))
     }
 }
 

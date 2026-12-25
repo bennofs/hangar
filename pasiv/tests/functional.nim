@@ -661,6 +661,33 @@ example "Resize live disk views independently and protect mapped PMEM on both ba
     deleteVm(owner)
     destroy(id)
 
+example "Find a PMEM device by its PCI address":
+  # Kernel names such as pmem0 follow probe order. Equal volumes are told apart
+  # by the address in the VM status.
+  for backend in ["firecracker", "cloud-hypervisor"]:
+    let id = createVm(%*{"backend":backend,"interfaces":0,"pmems":3,"volumes":{
+      "root":{"size_bytes":8388608},"a":{"size_bytes":16777216},
+      "b":{"size_bytes":16777216},"c":{"size_bytes":16777216}},
+      "pmem_links":{"0":{"volume":"b"},"1":{"volume":"a"}}})
+    api("start", %*{"vm":id,"initrd":true})
+    proc check(slot, volume: string) =
+      let link = status(id)["pmem_links"][slot]
+      doAssert link["state"] == %"attached"
+      let pci = link["pci"].getStr
+      doAssert pci.len > 0
+      eventually exec(id, "ls -l /sys/block").contains("/" & pci & "/")
+      exec(id, "dev=$(ls -l /sys/block | sed -n 's|.*/" & pci & "/.*/||p'); printf " &
+        volume & slot & " | dd of=/dev/$dev conv=fsync")
+      doAssert readFile(storage / runtimeId(id) / ("volume-" & volume)).startsWith(volume & slot)
+    check("0", "b")
+    check("1", "a")
+    # A device attached while the VM runs reports its address too.
+    change(id, %*{"pmem_links":{"1":{"volume":"a"},"2":{"volume":"c"}}})
+    check("2", "c")
+    check("1", "a")
+    api("stop", %*{"vm":id})
+    deleteVm(id)
+
 example "Freeze a template and start a writable copy":
   let id = createVm()
   prepare(id, "echo 'exit 13' >/mnt/default")

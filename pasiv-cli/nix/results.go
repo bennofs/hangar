@@ -15,6 +15,8 @@ import (
 type builderPoolState struct {
 	Pool string
 	VMs  []string
+	// Not saved, since a cold boot can assign new PCI addresses.
+	devices []string
 }
 
 // Only Workers is live. Keep the existing credentials, devices and paths
@@ -55,7 +57,7 @@ func (c Config) resizeWorkers(n int) {
 
 // Called with the worker gate held. A first job can arrive before the
 // background reconciliation completes.
-func (c Config) ensureResults() (string, []string) {
+func (c Config) ensureResults() (string, []string, []string) {
 	w := c.poolSlots
 	w.poolMu.Lock()
 	defer w.poolMu.Unlock()
@@ -63,8 +65,9 @@ func (c Config) ensureResults() (string, []string) {
 		state := c.configureResults(cap(w.slots))
 		w.pool = state.Pool
 		w.vms = state.VMs
+		w.devices = state.devices
 	}
-	return w.pool, slices.Clone(w.vms)
+	return w.pool, slices.Clone(w.vms), slices.Clone(w.devices)
 }
 
 func (c Config) configureResults(n int) builderPoolState {
@@ -88,7 +91,9 @@ func (c Config) configureResults(n int) builderPoolState {
 			continue
 		}
 		require(len(reply.VMs) == n, "unexpected builder VM count")
+		require(len(reply.Devices) == n, "unexpected result PMEM count")
 		state.VMs = reply.VMs
+		state.devices = reply.Devices
 		save(statePath, state)
 		return state
 	}

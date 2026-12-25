@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -76,7 +77,7 @@ func testWeir(t *testing.T, c *Config, run func(slot int, resultPath string, enc
 				}
 			}
 			poolVMs[pool] = vms
-			check(enc.Encode(buildEvent{Done: true, VMs: vms}))
+			check(enc.Encode(buildEvent{Done: true, VMs: vms, Devices: make([]string, len(vms))}))
 			return
 		}
 		slot := int(request["slot"].(uint64))
@@ -312,9 +313,39 @@ func TestResultPool(t *testing.T) {
 
 	// Re-checking the pool keeps existing shared-seed builder VMs intact.
 	oldVM0 := s.poolSlots.vms[0]
-	_, nextVMs := s.ensureResults()
+	_, nextVMs, _ := s.ensureResults()
 	if nextVMs[0] != oldVM0 {
 		t.Fatal("unexpectedly replaced builder VMs")
+	}
+}
+
+func TestPmemAtFollowsPCIAddress(t *testing.T) {
+	dir := t.TempDir()
+	for name, pci := range map[string]string{"pmem0": "0000:00:07.0", "pmem1": "0000:00:06.0", "pmem2": ""} {
+		device := filepath.Join(dir, "devices/pci0000:00", pci, "virtio1/ndbus0", name)
+		check(os.MkdirAll(device, 0700))
+		check(os.WriteFile(device+"/size", []byte("16\n"), 0600))
+		check(os.MkdirAll(dir+"/block", 0700))
+		check(os.Symlink(device, dir+"/block/"+name))
+	}
+	for pci, want := range map[string]string{"0000:00:06.0": "pmem1", "0000:00:07.0": "pmem0", "0000:00:08.0": ""} {
+		if got := pmemAt(dir+"/block", pci, 8192); got != want {
+			t.Errorf("%s: got %q, want %q", pci, got, want)
+		}
+	}
+	rejected(t, func() { pmemAt(dir+"/block", "0000:00:06.0", 4096) })
+}
+
+func TestFailedSlotSetupReleasesLease(t *testing.T) {
+	s := fixture(t)
+	s.ResultBytes = 8 << 20
+	check(os.MkdirAll(s.State+"/builders", 0700))
+	testWeir(t, &s.Config, nil)
+	s.resizeWorkers(1)
+	s.ResultFiles = nil // The mock reports no PCI address either.
+	rejected(t, func() { s.launch(Job{Drv: "hello"}) })
+	if n := len(must(os.ReadDir(s.State + "/builders"))); n != 0 {
+		t.Fatalf("%d leases left without starting a worker", n)
 	}
 }
 
@@ -354,7 +385,7 @@ func TestPlanFixedAndLaunchNetwork(t *testing.T) {
 				var req map[string]any
 				check(dec.Decode(&req))
 				if _, ok := req["slots"]; ok {
-					check(enc.Encode(buildEvent{Done: true, VMs: []string{"00001"}}))
+					check(enc.Encode(buildEvent{Done: true, VMs: []string{"00001"}, Devices: []string{""}}))
 					return
 				}
 				sawStart.Store(true)
@@ -379,17 +410,6 @@ func TestPlanFixedAndLaunchNetwork(t *testing.T) {
 }
 
 func TestTaskHeaderRingBufferAndGenericTask(t *testing.T) {
-	// Slot tag round-trip.
-	pool := "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
-	tag := make([]byte, block)
-	copy(tag, slotTag(pool, 7))
-	if slot, ok := parseSlotTag(tag, pool); !ok || slot != 7 {
-		t.Fatalf("unexpected slot tag parse: %d %v", slot, ok)
-	}
-	if _, ok := parseSlotTag(tag, "WRONGPOOL00000000000000000"); ok {
-		t.Fatal("accepted slot tag from different pool")
-	}
-
 	// Ring buffer streaming + wrap-around.
 	path := t.TempDir() + "/pmem1"
 	f := must(os.Create(path))

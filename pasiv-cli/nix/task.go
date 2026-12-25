@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -19,7 +20,6 @@ import (
 const (
 	taskHeaderMagic    = "PNTASK01"
 	taskStatusMagic    = "PNSTAT01"
-	slotTagPrefix      = "PNSLOT01:"
 	taskStatusOffset   = int64(block)
 	taskFlagNetwork    = uint64(1 << 0)
 	taskFlagTimings    = uint64(1 << 1)
@@ -263,18 +263,18 @@ func readTaskHeaderAndInput(path string) (taskHeader, []byte) {
 // Guest supervisor ring-buffer writer: writes stdout/stderr into pmem1 with
 // O_DIRECT page flushes and updates TaskStatus.LogWritePos on Page 1.
 type taskRingWriter struct {
-	f               *os.File
-	direct          bool
-	logOffset       int64
-	logSize         int64
-	nonce           []byte
-	writePos        int64
-	pageIdx         int64
-	page            []byte
-	freePage        func()
-	statusBuf       []byte
-	freeStatus      func()
-	dirty           bool
+	f          *os.File
+	direct     bool
+	logOffset  int64
+	logSize    int64
+	nonce      []byte
+	writePos   int64
+	pageIdx    int64
+	page       []byte
+	freePage   func()
+	statusBuf  []byte
+	freeStatus func()
+	dirty      bool
 }
 
 func newTaskRingWriter(f *os.File, direct bool, hdr taskHeader) *taskRingWriter {
@@ -419,111 +419,44 @@ func (r *taskRingReader) consume(chunk []byte) {
 	}
 }
 
-func slotTag(pool string, slot int) string {
-	return fmt.Sprintf("%s%s:%d", slotTagPrefix, pool, slot)
-}
-
-func parseSlotTag(buf []byte, pool string) (int, bool) {
-	wantPrefix := slotTagPrefix + pool + ":"
-	if len(buf) < len(wantPrefix)+1 || string(buf[:len(wantPrefix)]) != wantPrefix {
-		return 0, false
-	}
-	end := bytes.IndexByte(buf[len(wantPrefix):], 0)
-	if end < 0 {
-		end = len(buf) - len(wantPrefix)
-	}
-	slot, err := strconv.Atoi(string(buf[len(wantPrefix) : len(wantPrefix)+end]))
-	if err != nil || slot < 0 || slot >= maxResultSlots {
-		return 0, false
-	}
-	return slot, true
-}
-
-func (c Config) tryMatchSlotTag(path, pool string, wantSlot int) bool {
-	f, _ := openDirect(path, os.O_RDONLY)
-	defer f.Close()
-	buf, free := alignedBuf(block)
-	defer free()
-	off := c.ResultBytes - block
-	for pos := 0; pos < block; {
-		k, err := f.ReadAt(buf[pos:block], off+int64(pos))
-		if err != nil {
-			return false
-		}
-		pos += k
-	}
-	slot, ok := parseSlotTag(buf, pool)
-	return ok && slot == wantSlot
-}
-
-func (c Config) scanSlotDevices(pool string) {
-	if c.poolSlots == nil {
-		return
-	}
-	off := c.ResultBytes - block
-	buf, free := alignedBuf(block)
-	defer free()
-	for _, path := range c.resultCandidates() {
-		f, _ := openDirect(path, os.O_RDONLY)
-		ok := true
-		for pos := 0; pos < block; {
-			k, err := f.ReadAt(buf[pos:block], off+int64(pos))
-			if err != nil {
-				ok = false
-				break
-			}
-			pos += k
-		}
-		f.Close()
-		if !ok {
-			continue
-		}
-		if slot, matched := parseSlotTag(buf, pool); matched {
-			c.poolSlots.cacheDevice(slot, path)
-		}
-	}
-}
-
-func (c Config) probeSlot(pool string, slot int, vm string) {
-	conn := c.weirStream()
-	defer conn.Close()
-	timer := time.AfterFunc(2*time.Minute, func() { conn.Close() })
-	defer timer.Stop()
-	dec, enc := cbor.NewDecoder(conn), cbor.NewEncoder(conn)
-	check(enc.Encode(map[string]any{
-		"pool":  pool,
-		"slot":  slot,
-		"vm":    vm,
-		"probe": slotTag(pool, slot),
-	}))
-	var event buildEvent
-	check(dec.Decode(&event))
-	require(event.Error == "", "slot probe failed: "+event.Error)
-	require(event.Stopped, "expected probe stop acknowledgement")
-}
-
-// Open the coordinator's pmem device for the given result slot (O_RDWR, O_DIRECT).
-func (c Config) openSlot(slot int, pool, vm string) (*os.File, bool) {
+// Open the coordinator's PMEM device for the given result slot (O_RDWR, O_DIRECT).
+// Kernel names follow probe order, so go by the PCI address Pasiv reported.
+func (c Config) openSlot(slot int, pci string) (*os.File, bool) {
 	if slot < len(c.ResultFiles) && c.ResultFiles[slot] != "" {
 		return openDirect(c.ResultFiles[slot], os.O_RDWR)
 	}
-	if c.poolSlots != nil {
-		if cached := c.poolSlots.cachedDevice(slot); cached != "" && c.tryMatchSlotTag(cached, pool, slot) {
-			return openDirect(cached, os.O_RDWR)
+	require(pci != "", fmt.Sprintf("missing PCI address for result slot %d", slot))
+	// The driver may still be probing a PMEM attached moments ago.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if name := pmemAt("/sys/block", pci, c.ResultBytes); name != "" {
+			return openDirect("/dev/"+name, os.O_RDWR)
 		}
+		require(time.Now().Before(deadline), fmt.Sprintf("missing result PMEM for slot %d at %s", slot, pci))
+		time.Sleep(5 * time.Millisecond)
 	}
-	c.scanSlotDevices(pool)
-	if c.poolSlots != nil {
-		if cached := c.poolSlots.cachedDevice(slot); cached != "" {
-			return openDirect(cached, os.O_RDWR)
+}
+
+// Find the PMEM block device of the given size behind a PCI address.
+func pmemAt(sysBlock, pci string, size int64) string {
+	for _, link := range must(filepath.Glob(sysBlock + "/pmem*")) {
+		target, err := filepath.EvalSymlinks(link)
+		if err != nil || !slices.Contains(strings.Split(target, "/"), pci) {
+			continue
 		}
+		sectors, err := os.ReadFile(target + "/size")
+		if err != nil {
+			continue
+		}
+		got := must(strconv.ParseInt(strings.TrimSpace(string(sectors)), 10, 64)) * 512
+		// The size appears just after the device itself.
+		if got == 0 {
+			continue
+		}
+		require(got == size, fmt.Sprintf("result PMEM at %s has %d bytes, expected %d", pci, got, size))
+		return filepath.Base(link)
 	}
-	c.probeSlot(pool, slot, vm)
-	c.scanSlotDevices(pool)
-	require(c.poolSlots != nil, "missing worker pool")
-	cached := c.poolSlots.cachedDevice(slot)
-	require(cached != "", fmt.Sprintf("missing result PMEM for slot %d after probe", slot))
-	return openDirect(cached, os.O_RDWR)
+	return ""
 }
 
 func (s *Store) builderTaskPath() string {
@@ -547,11 +480,12 @@ func (s *Store) runTask(task Task, consume func(*TaskOutput)) {
 	if s.Current.ID != "" {
 		preboot = s.Current.descriptor()
 	}
-	pool, vms := s.ensureResults()
+	pool, vms, devices := s.ensureResults()
 	slot, lease := s.leaseResult(task.View)
-	// Keep the lease on disk across disconnects or in-flight clone_range so
-	// GC and slot reuse remain fenced until the host confirms release.
-	canRelease := false
+	// Once the weir may have acted on our request, keep the lease on disk
+	// across disconnects or in-flight clone_range so GC and slot reuse remain
+	// fenced until the host confirms release.
+	canRelease := true
 	defer func() {
 		if canRelease {
 			_ = os.Remove(lease)
@@ -561,7 +495,7 @@ func (s *Store) runTask(task Task, consume func(*TaskOutput)) {
 	nonce := make([]byte, resultNonceSize)
 	must(rand.Read(nonce))
 
-	slotFile, direct := s.openSlot(slot, pool, vm)
+	slotFile, direct := s.openSlot(slot, devices[slot])
 	defer slotFile.Close()
 	hdr := buildTaskHeader(s.ResultBytes, task, nonce)
 	writeTaskSetup(slotFile, direct, hdr, task.Input)
@@ -576,6 +510,7 @@ func (s *Store) runTask(task Task, consume func(*TaskOutput)) {
 	if task.OnRestore != nil {
 		task.OnRestore()
 	}
+	canRelease = false
 	check(enc.Encode(map[string]any{
 		"pool":    pool,
 		"slot":    slot,

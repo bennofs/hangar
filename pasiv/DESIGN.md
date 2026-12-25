@@ -367,7 +367,11 @@ builder receives only a blank disk.
 `status.disk` is null without a disk attachment. `status.pmem_links` is
 keyed by slot. Each entry contains `reference`, the resolved volume `id`,
 `size_bytes`, `access` (`ro` or `rw`) and `state` (`attaching`, `attached` or
-`detaching`). The supervisor requests a slot. The broker resolves the current grant,
+`detaching`). `pci` is the device's PCI address in the guest, such as
+`0000:00:06.0`. Find its block device through `/sys/block/pmem*`, since the
+kernel numbers PMEM devices in probe order. The address can change on a cold boot
+or reattachment. It is null until the device is attached and for UEFI and Windows
+boots. The supervisor requests a slot. The broker resolves the current grant,
 reserves the mapping and pins the file before replying. It checks boot and
 operation IDs on completion. During disk resize both capacities
 remain reserved. Cancelling intent leaves reservations in force until

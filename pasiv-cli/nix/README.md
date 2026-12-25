@@ -482,6 +482,8 @@ their build commands run independently.
   released to other requests immediately and remain available if a later
   transfer fails. Failed imports leave unpublished reservations in the arena.
 * The coordinator leases a result slot through the end of the output clone.
+  It finds the slot's PMEM device by the PCI address Pasiv reports, because
+  kernel device names follow probe order.
   The build weir replaces the entire slot with a clone of the private zero
   source before granting access, including bytes beyond any prior output.
   It provisions a fresh worker, grants read-only store access and exclusive
@@ -579,6 +581,7 @@ GC takes the exclusive coordinator lease. It waits for active requests and
 blocks new ones during publication. A disconnected weir leaves a durable
 lease in `State/builders` that blocks GC until the operator verifies that the
 worker is destroyed and no clone remains in flight before clearing the lease.
+A slot that fails before its worker is requested releases the lease itself.
 An unresolved `slot-*` lease also prevents reuse of that slot and blocks
 pool resizing and startup reconciliation. The coordinator retries automatically
 once the lease is cleared.

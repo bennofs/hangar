@@ -160,30 +160,12 @@ data=$($bb cat <&3)
 exec 3<&-
 $bb rm -f /run/pasiv-restore
 [ -n "$data" ] || exit 0
-# Disposable task or probe restore: always power off on exit.
+# Disposable task restore: always power off on exit.
 trap '$bb poweroff -f' EXIT
 set -- $data
 op=$1
 shift
 case "$op" in
-    probe)
-        tag=$1
-        dev=
-        tries=0
-        while :; do
-            for f in /sys/block/pmem*/size; do
-                [ -f "$f" ] && read -r sectors < "$f" && [ "$sectors" = 536870912 ] || continue
-                dir=${f%/size}
-                dev=/dev/${dir##*/}
-            done
-            [ -b "$dev" ] && break
-            tries=$((tries+1))
-            [ "$tries" -lt 250 ] || exit 1
-            $bb sleep 0.02
-        done
-        printf '%s' "$tag" | $bb dd of="$dev" bs=4096 seek=67108863 conv=sync,notrunc 2>/dev/null
-        $bb sync
-        ;;
     run)
         /bin/pasiv-nix-boot task "$*"
         ;;

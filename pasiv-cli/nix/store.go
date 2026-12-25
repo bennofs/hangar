@@ -316,23 +316,6 @@ func config() Config {
 	return c
 }
 
-func (c Config) resultCandidates() []string {
-	require(c.ResultBytes >= 2<<20 && c.ResultBytes%(2<<20) == 0, "invalid PMEM size")
-	var paths []string
-	for _, p := range must(filepath.Glob("/sys/block/pmem*/size")) {
-		sectors := must(strconv.ParseInt(strings.TrimSpace(string(must(os.ReadFile(p)))), 10, 64))
-		if sectors*512 != c.ResultBytes {
-			continue
-		}
-		dev := "/dev/" + filepath.Base(filepath.Dir(p))
-		if dev == c.Volume {
-			continue
-		}
-		paths = append(paths, dev)
-	}
-	return paths
-}
-
 func builderResultDevice(base, volumeBytes int64) string {
 	for range 3000 {
 		match := ""

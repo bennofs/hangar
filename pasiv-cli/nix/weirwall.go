@@ -106,6 +106,7 @@ type buildEvent struct {
 	Stopped  bool     `cbor:"stopped,omitempty"`
 	Released bool     `cbor:"released,omitempty"`
 	VMs      []string `cbor:"vms,omitempty"`
+	Devices  []string `cbor:"devices,omitempty"`
 	Done     bool     `cbor:"done,omitempty"`
 	Error    string   `cbor:"error,omitempty"`
 }

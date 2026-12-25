@@ -36,8 +36,6 @@ struct Start {
     #[serde(default)]
     preboot: String,
     #[serde(default)]
-    probe: String,
-    #[serde(default)]
     network: bool,
 }
 
@@ -609,14 +607,33 @@ impl Pasiv<'_> {
                 active.push(Value::Text(vm));
             }
         }
+        let devices = self.result_devices(slots).await?;
         self.ctx.respond(
             to_vec(&fields([
                 ("done", Value::Bool(true)),
                 ("vms", Value::Array(active)),
+                ("devices", Value::Array(devices)),
             ]))
             .unwrap(),
         );
         Ok(())
+    }
+
+    // The coordinator can ask while Pasiv is still recording the owner's boot.
+    async fn result_devices(&self, slots: u32) -> Result<Vec<Value>> {
+        let watch = self.request(
+            "get",
+            fields([
+                ("kind", text("vm")),
+                ("id", text(&self.cfg.owner)),
+                ("watch", Value::Bool(true)),
+            ]),
+        );
+        loop {
+            if let Some(devices) = attached_devices(&mut reply(&watch).await?, slots)? {
+                return Ok(devices);
+            }
+        }
     }
 
     async fn clone_range(
@@ -678,7 +695,6 @@ impl Pasiv<'_> {
             slot,
             vm,
             preboot,
-            probe,
             network,
         }: Start,
     ) -> Result<()> {
@@ -694,7 +710,7 @@ impl Pasiv<'_> {
             .and_then(|v| child(v, &volume))
             .and_then(|v| child(v, "share"))
             .is_ok_and(|share| share.get(&text(&vm)) == Some(&text("rw")));
-        let uplink = if network && probe.is_empty() {
+        let uplink = if network {
             "outbound"
         } else {
             "none"
@@ -710,41 +726,6 @@ impl Pasiv<'_> {
                 ]))
                 .unwrap(),
             );
-            return Ok(());
-        }
-        if !probe.is_empty() {
-            if let Err(e) = validate_probe(&probe) {
-                self.ctx.respond(
-                    to_vec(&fields([
-                        ("released", Value::Bool(true)),
-                        ("error", text(&e.message)),
-                    ]))
-                    .unwrap(),
-                );
-                return Ok(());
-            }
-            if let Err(e) = self
-                .call(
-                    "restore",
-                    fields([
-                        ("vm", text(&vm)),
-                        ("data", text(&format!("probe {probe}"))),
-                    ]),
-                )
-                .await
-            {
-                self.ctx.respond(
-                    to_vec(&fields([
-                        ("released", Value::Bool(true)),
-                        ("error", text(&e.message)),
-                    ]))
-                    .unwrap(),
-                );
-                return Ok(());
-            }
-            self.wait_stopped(&vm).await?;
-            self.ctx
-                .respond(to_vec(&fields([("stopped", Value::Bool(true))])).unwrap());
             return Ok(());
         }
         if let Err(e) = validate_preboot(&preboot) {
@@ -820,6 +801,30 @@ impl Pasiv<'_> {
         Ok(())
     }
 
+}
+
+// PCI addresses of the owner's result PMEMs in slot order, or None while any
+// of them is still attaching.
+fn attached_devices(owner: &mut Fields, slots: u32) -> Result<Option<Vec<Value>>> {
+    if owner.get(&text("deleted")) == Some(&Value::Bool(true)) {
+        return Err(Denial::new(409, "Nix store VM was deleted"));
+    }
+    let links = child(child(owner, "status")?, "pmem_links")?;
+    let mut devices = Vec::with_capacity(slots as usize);
+    for slot in 1..=slots {
+        let Some(link) = links.get_mut(&text(&slot.to_string())) else {
+            return Ok(None);
+        };
+        let link = map(link)?;
+        if link.get(&text("state")) != Some(&text("attached")) {
+            return Ok(None);
+        }
+        let Some(pci @ Value::Text(_)) = link.get(&text("pci")) else {
+            return Err(Denial::new(502, "result PMEM has no PCI address"));
+        };
+        devices.push(pci.clone());
+    }
+    Ok(Some(devices))
 }
 
 fn pool_prefix(pool: &str, slots: u32) -> Result<String> {
@@ -1081,18 +1086,6 @@ fn validate_preboot(preboot: &str) -> Result<()> {
     Ok(())
 }
 
-fn validate_probe(probe: &str) -> Result<()> {
-    if probe.is_empty()
-        || probe.len() > 64
-        || !probe
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b':')
-    {
-        return Err(Denial::new(400, "invalid slot probe tag"));
-    }
-    Ok(())
-}
-
 fn client_state(info: &mut Fields, vm: &str) -> Result<String> {
     if let Some(error) = info.get(&text("error")) {
         if *error == text("unknown VM") && info.len() == 1 {
@@ -1328,6 +1321,33 @@ mod tests {
     }
 
     #[test]
+    fn result_devices_follow_slot_order_once_attached() {
+        let link = |state, pci| {
+            Value::Map(fields([("state", text(state)), ("pci", pci)]))
+        };
+        let owner = |second| {
+            let links = fields([
+                ("0", link("attached", text("0000:00:09.0"))),
+                ("1", link("attached", text("0000:00:07.0"))),
+                ("2", second),
+            ]);
+            fields([("status", Value::Map(fields([("pmem_links", Value::Map(links))])))])
+        };
+        assert_eq!(
+            attached_devices(&mut owner(link("attached", text("0000:00:06.0"))), 2).unwrap(),
+            Some(vec![text("0000:00:07.0"), text("0000:00:06.0")])
+        );
+        assert_eq!(attached_devices(&mut owner(link("attaching", Value::Null)), 2).unwrap(), None);
+        assert_eq!(
+            attached_devices(&mut owner(link("attached", text("0000:00:06.0"))), 3).unwrap(),
+            None
+        );
+        // An attached device never gains an address later.
+        assert!(attached_devices(&mut owner(link("attached", Value::Null)), 2).is_err());
+        assert!(attached_devices(&mut fields([("deleted", Value::Bool(true))]), 1).is_err());
+    }
+
+    #[test]
     fn reject_invalid_clone_ranges() {
         let max = 16 << 20;
         assert!(validate_clone(0, 8192, 8192, max).is_ok());
@@ -1347,14 +1367,11 @@ mod tests {
     }
 
     #[test]
-    fn reject_invalid_preboot_and_probe() {
+    fn reject_invalid_preboot() {
         assert!(validate_preboot("0 4096 4096 8192 16384 /nix/store/abc 0123").is_ok());
         assert!(validate_preboot("").is_err());
         assert!(validate_preboot("bad\nline").is_err());
         assert!(validate_preboot(&"a".repeat(513)).is_err());
-        assert!(validate_probe("PNSLOT01:ABCDEFGHIJKLMNOPQRSTUVWXYZ:0").is_ok());
-        assert!(validate_probe("").is_err());
-        assert!(validate_probe("bad tag").is_err());
     }
 
     #[test]
