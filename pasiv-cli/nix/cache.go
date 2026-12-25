@@ -57,8 +57,9 @@ func (s *Store) streamCache(adapter, cache string, paths []string) map[string]*O
 	stderr := must(cmd.StderrPipe())
 	// One full-duplex socket per independent NAR stream. The control
 	// pipes carry only metadata, selection and live Nix activity events.
+	fetch := s.fetchers()
 	var sockets []*os.File
-	for range min(16, cap(s.poolSlots.slots)) {
+	for range min(16, cap(fetch.slots)) {
 		pair := must(unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0))
 		local, peer := os.NewFile(uintptr(pair[0]), "parser"), os.NewFile(uintptr(pair[1]), "cache")
 		defer local.Close()
@@ -91,7 +92,7 @@ func (s *Store) streamCache(adapter, cache string, paths []string) map[string]*O
 			s.refresh()
 			selected = s.missingCachePaths(paths, infos)
 		}
-		lanes, release := s.poolSlots.borrow(min(len(sockets), len(selected)))
+		lanes, release := fetch.borrow(min(len(sockets), len(selected)))
 		defer release()
 		check(json.NewEncoder(stdin).Encode(struct {
 			Paths []string
@@ -241,10 +242,14 @@ func (s *Store) missingCachePaths(outputs []string, infos map[string]cachePath) 
 }
 
 func (s *Store) substitute(cache string, outputs []string, drvs []string) bool {
+	return s.substitutePriority(cache, outputs, drvs, buildPriority{})
+}
+
+func (s *Store) substitutePriority(cache string, outputs []string, drvs []string, prio buildPriority) bool {
 	for _, p := range outputs {
 		defer s.lockOutput(p)()
 	}
-	defer s.poolSlots.acquire()()
+	defer s.fetchers().acquirePriority(prio, nil)()
 	s.refresh()
 	var missing []string
 	for _, p := range outputs {

@@ -122,6 +122,7 @@ func (c Config) Coordinator(args []string) {
 		go c.enrollments(l)
 	}
 	c.poolSlots = c.workerPool()
+	c.fetchSlots = c.fetchPool()
 	if c.WeirwallURL != "" {
 		go c.watchWorkers()
 	}
@@ -150,6 +151,9 @@ func (c Config) Coordinator(args []string) {
 func (c Config) acceptClients(l net.Listener, addresses []string) {
 	if c.poolSlots == nil {
 		c.poolSlots = c.workerPool()
+	}
+	if c.fetchSlots == nil {
+		c.fetchSlots = c.fetchPool()
 	}
 	c.claims = &cacheClaims{}
 	for {

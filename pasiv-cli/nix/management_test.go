@@ -529,3 +529,231 @@ func TestSelectedDependencyOutputs(t *testing.T) {
 	execute.dependencies(parent("bin"))
 	execute.dependencies(parent("dev"))
 }
+
+func TestCriticalPathScheduling(t *testing.T) {
+	s := fixture(t)
+	if cap(s.fetchSlots.slots) != 4 {
+		t.Fatalf("expected default Fetchers=4, got %d", cap(s.fetchSlots.slots))
+	}
+	s.poolSlots = Config{Workers: 1}.workerPool()
+	objects := map[string]*Object{}
+	makeDrv := func(letter string, fixed bool, deps ...string) string {
+		drv := testPath(letter, "cp.drv")
+		out := Output{Path: testPath(letter, "cp")}
+		if fixed {
+			out.Hash = "sha256-0000000000000000000000000000000000000000000="
+			out.Method = "flat"
+		}
+		plan := &Plan{Outputs: map[string]Output{"out": out}}
+		plan.Inputs.Drvs = map[string]Input{}
+		for _, dep := range deps {
+			plan.Inputs.Drvs[filepath.Base(dep)] = Input{Outputs: []string{"out"}}
+		}
+		objects[drv] = &Object{Tree: &Node{Kind: 'd'}, Plan: plan, Refs: deps}
+		return drv
+	}
+	// Long critical chain: c1 -> c2 -> c3 -> root (heights 4, 3, 2, 1)
+	c1 := makeDrv("a", false)
+	c2 := makeDrv("b", false, c1)
+	c3 := makeDrv("c", false, c2)
+	// Medium chain: m1 -> m2 -> root (heights 3, 2, 1)
+	m1 := makeDrv("d", false)
+	m2 := makeDrv("h", false, m1)
+	// Short leaf: s1 -> root (height 2)
+	s1 := makeDrv("f", false)
+	root := makeDrv("g", false, c3, m2, s1)
+	s.reserve(block)
+	s.publish(objects)
+
+	file := s.State + "/cp-result"
+	check(os.WriteFile(file, []byte("ok"), 0600))
+	var order []string
+	s.build(root, func(j Job) Extent {
+		order = append(order, j.Drv)
+		return result(t, s, file)
+	})
+	if len(order) != 7 {
+		t.Fatalf("expected 7 builds, got %d", len(order))
+	}
+	pos := map[string]int{}
+	for i, d := range order {
+		pos[d] = i
+	}
+	if order[0] != c1 {
+		t.Fatalf("expected deepest critical-path leaf %s first, got %s", c1, order[0])
+	}
+	// Height-3 nodes (c2, m1) must both run before height-2 leaf (s1).
+	if pos[c2] > pos[s1] || pos[m1] > pos[s1] {
+		t.Fatalf("expected height-3 builds before height-2 leaf s1: order=%v", order)
+	}
+	if order[len(order)-1] != root {
+		t.Fatalf("expected root last, got %s", order[len(order)-1])
+	}
+}
+
+func TestCriticalPathTieBreaking(t *testing.T) {
+	s := fixture(t)
+	s.poolSlots = Config{Workers: 1}.workerPool()
+	objects := map[string]*Object{}
+	makeDrv := func(letter string, deps ...string) string {
+		drv := testPath(letter, "tie.drv")
+		plan := &Plan{Outputs: map[string]Output{"out": {Path: testPath(letter, "tie")}}}
+		plan.Inputs.Drvs = map[string]Input{}
+		for _, dep := range deps {
+			plan.Inputs.Drvs[filepath.Base(dep)] = Input{Outputs: []string{"out"}}
+		}
+		objects[drv] = &Object{Tree: &Node{Kind: 'd'}, Plan: plan, Refs: deps}
+		return drv
+	}
+	// Both wide and narrow have height 3, but wide unblocks 3 children (4 transitive dependents)
+	// while narrow unblocks 1 child (2 transitive dependents).
+	wide := makeDrv("a")
+	w1, w2, w3 := makeDrv("b", wide), makeDrv("c", wide), makeDrv("d", wide)
+	narrow := makeDrv("h")
+	n1 := makeDrv("f", narrow)
+	root := makeDrv("g", w1, w2, w3, n1)
+	s.reserve(block)
+	s.publish(objects)
+
+	file := s.State + "/tie-result"
+	check(os.WriteFile(file, []byte("ok"), 0600))
+	var order []string
+	s.build(root, func(j Job) Extent {
+		order = append(order, j.Drv)
+		return result(t, s, file)
+	})
+	if order[0] != wide {
+		t.Fatalf("expected higher fan-out node %s before %s, got %v", wide, narrow, order)
+	}
+}
+
+func TestConcurrentFetchAndBuildAndSeparateLimits(t *testing.T) {
+	s := fixture(t)
+	s.poolSlots = Config{Workers: 2}.workerPool()
+	s.fetchSlots = Config{Fetchers: 1}.fetchPool()
+	objects := map[string]*Object{}
+	makeDrv := func(letter string, deps ...string) (string, string) {
+		drv := testPath(letter, "cfb.drv")
+		out := testPath(letter, "cfb")
+		plan := &Plan{Outputs: map[string]Output{"out": {Path: out}}}
+		plan.Inputs.Drvs = map[string]Input{}
+		for _, dep := range deps {
+			plan.Inputs.Drvs[filepath.Base(dep)] = Input{Outputs: []string{"out"}}
+		}
+		objects[drv] = &Object{Tree: &Node{Kind: 'd'}, Plan: plan, Refs: deps}
+		return drv, out
+	}
+	localLeaf, _ := makeDrv("a")
+	localMid, _ := makeDrv("b", localLeaf)
+	cachedDep, cachedOut := makeDrv("c")
+	afterCache, _ := makeDrv("d", cachedDep)
+	root, _ := makeDrv("f", localMid, afterCache)
+	s.reserve(block)
+	s.publish(objects)
+
+	// Verify fetcher and builder limits are independent: occupying all fetcher
+	// slots must not block a builder slot.
+	releaseFetchSlot := s.fetchSlots.acquire()
+	builderAcquired := make(chan struct{})
+	go func() {
+		defer s.poolSlots.acquire()()
+		close(builderAcquired)
+	}()
+	select {
+	case <-builderAcquired:
+	case <-time.After(2 * time.Second):
+		t.Fatal("builder slot blocked by occupied fetcher pool")
+	}
+	releaseFetchSlot()
+
+	// Construct a buildPlan where cachedDep is fetched from cache while
+	// localLeaf -> localMid have no cache dependencies.
+	plan := &buildPlan{
+		base: *s,
+		root: root,
+		localBuilds: map[string]bool{
+			localLeaf:  true,
+			localMid:   true,
+			afterCache: true,
+			root:       true,
+		},
+		localParents: map[string][]string{
+			localLeaf:  {localMid},
+			localMid:   {root},
+			afterCache: {root},
+		},
+		remaining: map[string]int{
+			localLeaf:  0,
+			localMid:   1,
+			afterCache: 1, // waiting on cachedDep fetch batch
+			root:       2,
+		},
+		batches: []*fetchBatchJob{
+			{
+				cache:      "https://cache.example",
+				drvs:       []string{cachedDep},
+				paths:      []string{cachedOut},
+				dependents: []string{afterCache},
+			},
+		},
+	}
+	plan.priorities = computePriorities(s, plan.localBuilds, plan.localParents)
+
+	fetchStarted := make(chan struct{})
+	releaseFetch := make(chan struct{})
+	localMidDone := make(chan struct{})
+	var afterCacheStartedEarly atomic.Bool
+	var fetchFinished atomic.Bool
+
+	plan.substitute = func(bs *Store, cache string, paths, drvs []string, prio buildPriority) {
+		defer bs.fetchers().acquirePriority(prio, nil)()
+		close(fetchStarted)
+		<-releaseFetch
+		bs.refresh()
+		bs.publish(map[string]*Object{
+			cachedOut: {Tree: &Node{Kind: 'd'}, Hash: strings.Repeat("0", 64), Drv: cachedDep},
+		})
+		fetchFinished.Store(true)
+	}
+
+	file := s.State + "/cfb-result"
+	check(os.WriteFile(file, []byte("ok"), 0600))
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		plan.execute(func(j Job) Extent {
+			if j.Drv == afterCache && !fetchFinished.Load() {
+				afterCacheStartedEarly.Store(true)
+			}
+			ext := result(t, s, file)
+			if j.Drv == localMid {
+				close(localMidDone)
+			}
+			return ext
+		})
+	}()
+
+	// Wait for fetch to be in-flight and verify localLeaf -> localMid finish
+	// while the fetch is still blocked!
+	<-fetchStarted
+	select {
+	case <-localMidDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("independent local builds did not run concurrently with active fetch")
+	}
+	close(releaseFetch)
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("build did not complete after fetch finished")
+	}
+	if afterCacheStartedEarly.Load() {
+		t.Fatal("dependent build started before its cached dependency finished fetching")
+	}
+	s.refresh()
+	for _, p := range []string{testPath("a", "cfb"), testPath("b", "cfb"), cachedOut, testPath("d", "cfb"), testPath("f", "cfb")} {
+		if s.Objects[p] == nil {
+			t.Fatalf("missing output %s", p)
+		}
+	}
+}

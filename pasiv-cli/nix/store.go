@@ -24,8 +24,8 @@ type Config struct {
 	claims                            *cacheClaims
 	hints                             chan fetchBatch
 	FetcherCache                      bool
-	Workers, GCHigh, GCLow            int
-	poolSlots                         *workers
+	Workers, Fetchers, GCHigh, GCLow  int
+	poolSlots, fetchSlots             *workers
 	configPath                        string
 	EnrollmentAddress, WeirTokenFile  string
 	ClientIP, Incarnation, VM         string
@@ -101,6 +101,10 @@ func lock(path string) func() {
 // Cache imports and disposable builders share the same output locks.
 // A waiter may never start any download or build activities of its own.
 func (s *Store) lockOutput(p string) func() {
+	return s.lockOutputNotify(p, nil)
+}
+
+func (s *Store) lockOutputNotify(p string, onWait func()) func() {
 	path := s.State + "/" + p[len(prefix):] + ".lock"
 	f := must(os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600))
 	err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB)
@@ -110,6 +114,9 @@ func (s *Store) lockOutput(p string) func() {
 	f.Close()
 	if err != unix.EWOULDBLOCK {
 		check(err)
+	}
+	if onWait != nil {
+		onWait()
 	}
 	status(s.events, "Pasiv: waiting for another build or download of "+p)
 	return lock(path)
@@ -151,6 +158,9 @@ func openStore(c Config) *Store {
 	}
 	if c.poolSlots == nil {
 		c.poolSlots = c.workerPool()
+	}
+	if c.fetchSlots == nil {
+		c.fetchSlots = c.fetchPool()
 	}
 	f := must(os.OpenFile(c.Volume, os.O_RDWR, 0))
 	s := &Store{Config: c, f: f, adapter: filepath.Join(filepath.Dir(must(os.Executable())), "../libexec/pasiv-nix-adapter"), capacity: must(f.Seek(0, io.SeekEnd))}

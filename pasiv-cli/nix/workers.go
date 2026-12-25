@@ -1,23 +1,71 @@
 package pasivnix
 
 import (
+	"container/heap"
 	"fmt"
 	"io"
+	"math/bits"
 	"slices"
 	"sync"
 	"sync/atomic"
 )
 
+type buildPriority struct {
+	height     int
+	dependents int
+	fixed      bool
+	seq        uint64
+}
+
+func betterPriority(a, b buildPriority) bool {
+	if a.height != b.height {
+		return a.height > b.height
+	}
+	if a.dependents != b.dependents {
+		return a.dependents > b.dependents
+	}
+	if a.fixed != b.fixed {
+		return a.fixed
+	}
+	return a.seq < b.seq
+}
+
+type slotWaiter struct {
+	prio  buildPriority
+	ready chan struct{}
+}
+
+type waiterHeap []*slotWaiter
+
+func (h waiterHeap) Len() int           { return len(h) }
+func (h waiterHeap) Less(i, j int) bool { return betterPriority(h[i].prio, h[j].prio) }
+func (h waiterHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
+func (h *waiterHeap) Push(x any)        { *h = append(*h, x.(*slotWaiter)) }
+func (h *waiterHeap) Pop() any {
+	old := *h
+	n := len(old)
+	item := old[n-1]
+	old[n-1] = nil
+	*h = old[:n-1]
+	return item
+}
+
 // All sessions share slots. Never hold one across dependency waits.
-// A cache batch may borrow idle slots without blocking.
+// A cache batch or verifier may borrow idle slots without blocking.
 type workers struct {
-	gate    sync.RWMutex
-	slots   chan struct{}
-	poolMu  sync.Mutex
-	pool    string
-	vms     []string
-	devMu   sync.Mutex
-	devices map[int]string
+	mu       sync.Mutex
+	drained  *sync.Cond
+	resizing bool
+	active   int
+	holders  int
+	seq      uint64
+	waiters  waiterHeap
+	slots    chan struct{}
+	poolMu   sync.Mutex
+	pool     string
+	vms      []string
+	devMu    sync.Mutex
+	devices  map[int]string
 }
 
 func (w *workers) cachedDevice(slot int) string {
@@ -50,33 +98,173 @@ func (c Config) parallelism() int {
 	return n
 }
 
+func (c Config) fetchParallelism() int {
+	n := c.Fetchers
+	if n == 0 {
+		n = 4
+	}
+	require(n > 0 && n <= maxResultSlots, "invalid fetcher count")
+	return n
+}
+
 func (c Config) workerPool() *workers {
 	n := c.parallelism()
-	return &workers{slots: make(chan struct{}, n)}
+	w := &workers{slots: make(chan struct{}, n)}
+	w.drained = sync.NewCond(&w.mu)
+	return w
+}
+
+func (c Config) fetchPool() *workers {
+	n := c.fetchParallelism()
+	w := &workers{slots: make(chan struct{}, n)}
+	w.drained = sync.NewCond(&w.mu)
+	return w
+}
+
+func (s *Store) fetchers() *workers {
+	if s.fetchSlots != nil {
+		return s.fetchSlots
+	}
+	return s.poolSlots
+}
+
+func (w *workers) condLocked() *sync.Cond {
+	if w.drained == nil {
+		w.drained = sync.NewCond(&w.mu)
+	}
+	return w.drained
+}
+
+func (w *workers) wakeLocked() {
+	limit := cap(w.slots)
+	for !w.resizing && w.active < limit && len(w.waiters) > 0 {
+		w.active++
+		next := heap.Pop(&w.waiters).(*slotWaiter)
+		close(next.ready)
+	}
+}
+
+func (w *workers) hold() func() {
+	w.mu.Lock()
+	cond := w.condLocked()
+	for w.resizing {
+		cond.Wait()
+	}
+	w.holders++
+	w.mu.Unlock()
+	return func() {
+		w.mu.Lock()
+		w.holders--
+		if w.resizing && w.active == 0 && w.holders == 0 && w.drained != nil {
+			w.drained.Broadcast()
+		}
+		w.mu.Unlock()
+	}
+}
+
+func (w *workers) resize(n int, configure func() builderPoolState) {
+	w.mu.Lock()
+	cond := w.condLocked()
+	for w.resizing {
+		cond.Wait()
+	}
+	w.resizing = true
+	for w.active > 0 || w.holders > 0 {
+		cond.Wait()
+	}
+	w.mu.Unlock()
+	done := false
+	defer func() {
+		if !done {
+			w.mu.Lock()
+			w.resizing = false
+			w.wakeLocked()
+			w.condLocked().Broadcast()
+			w.mu.Unlock()
+		}
+	}()
+	state := configure()
+	w.mu.Lock()
+	w.slots = make(chan struct{}, n)
+	w.pool = state.Pool
+	w.vms = state.VMs
+	w.clearDevices()
+	w.resizing = false
+	done = true
+	w.wakeLocked()
+	w.condLocked().Broadcast()
+	w.mu.Unlock()
 }
 
 func (w *workers) acquire() func() {
-	w.gate.RLock()
-	w.slots <- struct{}{}
-	return func() { <-w.slots; w.gate.RUnlock() }
+	return w.acquirePriority(buildPriority{}, nil)
+}
+
+func (w *workers) acquirePriority(prio buildPriority, onEnqueued func()) func() {
+	w.mu.Lock()
+	limit := cap(w.slots)
+	if !w.resizing && w.active < limit && len(w.waiters) == 0 {
+		w.active++
+		w.mu.Unlock()
+		if onEnqueued != nil {
+			onEnqueued()
+		}
+		return w.release
+	}
+	w.seq++
+	prio.seq = w.seq
+	waiter := &slotWaiter{prio: prio, ready: make(chan struct{})}
+	heap.Push(&w.waiters, waiter)
+	w.mu.Unlock()
+	if onEnqueued != nil {
+		onEnqueued()
+	}
+	<-waiter.ready
+	return w.release
+}
+
+func (w *workers) release() {
+	w.mu.Lock()
+	if !w.resizing && len(w.waiters) > 0 && w.active <= cap(w.slots) {
+		next := heap.Pop(&w.waiters).(*slotWaiter)
+		close(next.ready)
+	} else {
+		w.active--
+		if w.resizing && w.active == 0 && w.holders == 0 && w.drained != nil {
+			w.drained.Broadcast()
+		}
+	}
+	w.mu.Unlock()
 }
 
 func (w *workers) borrow(limit int) (int, func()) {
-	n := min(1, limit)
-	release := func() {
-		for range n - 1 {
-			<-w.slots
+	w.mu.Lock()
+	extra := 0
+	if limit > 1 && len(w.waiters) == 0 {
+		if avail := cap(w.slots) - w.active; avail > 0 {
+			extra = min(limit-1, avail)
+			w.active += extra
 		}
 	}
-	for n < limit {
-		select {
-		case w.slots <- struct{}{}:
-			n++
-		default:
-			return n, release
+	w.mu.Unlock()
+	return min(1, limit) + extra, func() {
+		if extra == 0 {
+			return
 		}
+		w.mu.Lock()
+		for range extra {
+			if !w.resizing && len(w.waiters) > 0 && w.active <= cap(w.slots) {
+				next := heap.Pop(&w.waiters).(*slotWaiter)
+				close(next.ready)
+			} else {
+				w.active--
+			}
+		}
+		if w.resizing && w.active == 0 && w.holders == 0 && w.drained != nil {
+			w.drained.Broadcast()
+		}
+		w.mu.Unlock()
 	}
-	return n, release
 }
 
 type eventWriter struct {
@@ -97,12 +285,13 @@ type buildResult struct {
 	failure any
 }
 type buildGraph struct {
-	planning bool
-	checked  atomic.Int64
-	base     Store
-	launch   func(Job) Extent
-	jobs     sync.Map
-	wanted   sync.Map // union of selected dependency outputs across all parents
+	planning  bool
+	scheduled bool
+	checked   atomic.Int64
+	base      Store
+	launch    func(Job) Extent
+	jobs      sync.Map
+	wanted    sync.Map // union of selected dependency outputs across all parents
 }
 
 // Walk the same DAG as execution, stopping at present outputs and cache
@@ -120,7 +309,7 @@ func (g *buildGraph) plan(drv string, r *buildResult) {
 	}
 	if len(s.TrustedCaches) > 0 && plan.allowSubstitutes() {
 		func() {
-			defer s.poolSlots.acquire()()
+			defer s.fetchers().acquire()()
 			r.cache = s.findCache(r.paths)
 		}()
 		if n := g.checked.Add(1); n%100 == 0 {
@@ -133,54 +322,355 @@ func (g *buildGraph) plan(drv string, r *buildResult) {
 	g.dependencies(plan)
 }
 
-func (s *Store) prepare(drv string) {
+type fetchBatchJob struct {
+	cache      string
+	drvs       []string
+	paths      []string
+	prio       buildPriority
+	dependents []string
+}
+
+type buildPlan struct {
+	base         Store
+	root         string
+	localBuilds  map[string]bool
+	localParents map[string][]string
+	remaining    map[string]int
+	priorities   map[string]buildPriority
+	batches      []*fetchBatchJob
+	substitute   func(s *Store, cache string, paths, drvs []string, prio buildPriority)
+}
+
+func (s *Store) planBuild(drv string) *buildPlan {
 	g := buildGraph{base: *s, planning: true}
 	if len(s.TrustedCaches) > 0 {
 		status(s.events, "Pasiv: checking trusted caches for "+drv+" and its dependencies")
 	}
 	g.run(drv)
-	var builds int
-	type batch struct{ drvs, paths []string }
-	batches := map[string]batch{}
+	localBuilds := map[string]bool{}
+	cacheHits := map[string]string{}
+	cachePaths := map[string][]string{}
 	g.jobs.Range(func(key, value any) bool {
+		d := key.(string)
 		r := value.(*buildResult)
 		if r.cache != "" {
-			b := batches[r.cache]
-			b.drvs = append(b.drvs, key.(string))
+			cacheHits[d] = r.cache
 			// Parent edges select outputs independently. Only the root
 			// requests every output. A cache miss still builds all of them.
 			for _, p := range r.paths {
-				if _, wanted := g.wanted.Load(p); wanted || key == drv {
-					b.paths = append(b.paths, p)
+				if _, wanted := g.wanted.Load(p); wanted || d == drv {
+					cachePaths[d] = append(cachePaths[d], p)
 				}
 			}
-			batches[r.cache] = b
 		} else if len(r.paths) > 0 {
-			builds++
+			localBuilds[d] = true
 		}
 		return true
 	})
-	if builds > 0 && s.events != nil {
-		send(s.events, frame{ExpectedBuilds: builds, Status: fmt.Sprintf("Pasiv: planning %d builds", builds)})
+	if len(localBuilds) > 0 && s.events != nil {
+		send(s.events, frame{ExpectedBuilds: len(localBuilds), Status: fmt.Sprintf("Pasiv: planning %d builds", len(localBuilds))})
 	}
-	// A single signed closure per cache deduplicates shared references
-	// and lets libnix announce path and byte totals before streaming.
-	for cache, b := range batches {
+	localParents := map[string][]string{}
+	remaining := map[string]int{}
+	cacheDepBuilders := map[string][]string{}
+	for u := range localBuilds {
+		p := s.plan(u)
+		seenLocal := map[string]bool{}
+		seenCache := map[string]bool{}
+		for input, spec := range p.Inputs.Drvs {
+			dep := prefix + input
+			outputs := s.plan(dep).Outputs
+			missing := false
+			for _, name := range spec.Outputs {
+				if s.Objects[outputs[name].Path] == nil {
+					missing = true
+					break
+				}
+			}
+			if !missing {
+				continue
+			}
+			if localBuilds[dep] {
+				if !seenLocal[dep] {
+					seenLocal[dep] = true
+					localParents[dep] = append(localParents[dep], u)
+					remaining[u]++
+				}
+			} else if cacheHits[dep] != "" && !seenCache[dep] {
+				seenCache[dep] = true
+				cacheDepBuilders[dep] = append(cacheDepBuilders[dep], u)
+			}
+		}
+	}
+	priorities := computePriorities(s, localBuilds, localParents)
+
+	// Group cache hits per cache URL, splitting build-blocking dependencies
+	// ahead of trailing hits so local builds unblock sooner.
+	type cacheKey struct {
+		cache    string
+		blocking bool
+	}
+	batchMap := map[cacheKey]*fetchBatchJob{}
+	batchWaiters := map[cacheKey]map[string]bool{}
+	for d, cache := range cacheHits {
+		blocking := len(cacheDepBuilders[d]) > 0
+		k := cacheKey{cache: cache, blocking: blocking}
+		b := batchMap[k]
+		if b == nil {
+			b = &fetchBatchJob{cache: cache}
+			batchMap[k] = b
+			batchWaiters[k] = map[string]bool{}
+		}
+		b.drvs = append(b.drvs, d)
+		b.paths = append(b.paths, cachePaths[d]...)
+		for _, u := range cacheDepBuilders[d] {
+			if !batchWaiters[k][u] {
+				batchWaiters[k][u] = true
+				b.dependents = append(b.dependents, u)
+				remaining[u]++
+			}
+			if betterPriority(priorities[u], b.prio) {
+				b.prio = priorities[u]
+			}
+		}
+	}
+	var batches []*fetchBatchJob
+	for _, b := range batchMap {
 		slices.Sort(b.drvs)
 		slices.Sort(b.paths)
-		s.substitute(cache, slices.Compact(b.paths), b.drvs)
+		b.paths = slices.Compact(b.paths)
+		if len(b.paths) == 0 {
+			continue
+		}
+		batches = append(batches, b)
+	}
+	slices.SortFunc(batches, func(a, b *fetchBatchJob) int {
+		if betterPriority(a.prio, b.prio) {
+			return -1
+		}
+		if betterPriority(b.prio, a.prio) {
+			return 1
+		}
+		if a.cache < b.cache {
+			return -1
+		}
+		if a.cache > b.cache {
+			return 1
+		}
+		return 0
+	})
+	return &buildPlan{
+		base:         *s,
+		root:         drv,
+		localBuilds:  localBuilds,
+		localParents: localParents,
+		remaining:    remaining,
+		priorities:   priorities,
+		batches:      batches,
 	}
 }
 
+func computePriorities(s *Store, localBuilds map[string]bool, localParents map[string][]string) map[string]buildPriority {
+	n := len(localBuilds)
+	priorities := make(map[string]buildPriority, n)
+	if n == 0 {
+		return priorities
+	}
+	index := make(map[string]int, n)
+	order := make([]string, 0, n)
+	for u := range localBuilds {
+		order = append(order, u)
+	}
+	slices.Sort(order)
+	for i, u := range order {
+		index[u] = i
+	}
+	words := (n + 63) / 64
+	heights := make(map[string]int, n)
+	reach := make(map[string][]uint64, n)
+	var visit func(string) (int, []uint64)
+	visit = func(u string) (int, []uint64) {
+		if h, ok := heights[u]; ok {
+			return h, reach[u]
+		}
+		maxParent := 0
+		bitsVec := make([]uint64, words)
+		for _, p := range localParents[u] {
+			ph, pr := visit(p)
+			if ph > maxParent {
+				maxParent = ph
+			}
+			pi := index[p]
+			bitsVec[pi/64] |= 1 << (pi % 64)
+			for w := range words {
+				bitsVec[w] |= pr[w]
+			}
+		}
+		h := 1 + maxParent
+		heights[u] = h
+		reach[u] = bitsVec
+		return h, bitsVec
+	}
+	for _, u := range order {
+		h, bitsVec := visit(u)
+		deps := 0
+		for _, w := range bitsVec {
+			deps += bits.OnesCount64(w)
+		}
+		priorities[u] = buildPriority{
+			height:     h,
+			dependents: deps,
+			fixed:      s.plan(u).fixed(),
+		}
+	}
+	return priorities
+}
+
+func (p *buildPlan) execute(launch func(Job) Extent) []string {
+	_, rootOutputs := p.base.derivation(p.root)
+	if len(p.localBuilds) == 0 && len(p.batches) == 0 {
+		return rootOutputs
+	}
+	g := &buildGraph{base: p.base, launch: launch, scheduled: true}
+	var (
+		mu       sync.Mutex
+		inFlight sync.WaitGroup
+		failed   atomic.Bool
+		failMu   sync.Mutex
+		failure  any
+	)
+	recordFailure := func(err any) {
+		failed.Store(true)
+		failMu.Lock()
+		if failure == nil {
+			failure = err
+		}
+		failMu.Unlock()
+	}
+	var enqueueReady func(ready []string)
+	onBuildDone := func(u string) {
+		if failed.Load() {
+			return
+		}
+		mu.Lock()
+		var ready []string
+		for _, parent := range p.localParents[u] {
+			p.remaining[parent]--
+			if p.remaining[parent] == 0 {
+				ready = append(ready, parent)
+			}
+		}
+		mu.Unlock()
+		if len(ready) > 0 {
+			enqueueReady(ready)
+		}
+	}
+	enqueueReady = func(ready []string) {
+		slices.SortFunc(ready, func(a, b string) int {
+			pa, pb := p.priorities[a], p.priorities[b]
+			if betterPriority(pa, pb) {
+				return -1
+			}
+			if betterPriority(pb, pa) {
+				return 1
+			}
+			if a < b {
+				return -1
+			}
+			if a > b {
+				return 1
+			}
+			return 0
+		})
+		for _, u := range ready {
+			if failed.Load() {
+				return
+			}
+			entered := make(chan struct{})
+			inFlight.Add(1)
+			go func(drv string, prio buildPriority) {
+				defer inFlight.Done()
+				var once sync.Once
+				markEntered := func() { once.Do(func() { close(entered) }) }
+				defer markEntered()
+				defer func() {
+					if err := recover(); err != nil {
+						recordFailure(err)
+					}
+				}()
+				s := p.base
+				s.realiseScheduled(drv, g, prio, markEntered, func() {
+					onBuildDone(drv)
+				})
+			}(u, p.priorities[u])
+			<-entered
+		}
+	}
+
+	// Start cache substitutions concurrently on the fetcher pool.
+	subFn := p.substitute
+	if subFn == nil {
+		subFn = func(s *Store, cache string, paths, drvs []string, prio buildPriority) {
+			s.substitutePriority(cache, paths, drvs, prio)
+		}
+	}
+	inFlight.Add(len(p.batches))
+	for _, b := range p.batches {
+		go func(batch *fetchBatchJob) {
+			defer inFlight.Done()
+			defer func() {
+				if err := recover(); err != nil {
+					recordFailure(err)
+				}
+			}()
+			bs := p.base
+			subFn(&bs, batch.cache, batch.paths, batch.drvs, batch.prio)
+			if failed.Load() {
+				return
+			}
+			mu.Lock()
+			var ready []string
+			for _, u := range batch.dependents {
+				p.remaining[u]--
+				if p.remaining[u] == 0 {
+					ready = append(ready, u)
+				}
+			}
+			mu.Unlock()
+			if len(ready) > 0 {
+				enqueueReady(ready)
+			}
+		}(b)
+	}
+
+	// Immediately schedule all local builds whose dependencies are already present.
+	mu.Lock()
+	var initial []string
+	for u := range p.localBuilds {
+		if p.remaining[u] == 0 {
+			initial = append(initial, u)
+		}
+	}
+	mu.Unlock()
+	if len(initial) > 0 {
+		enqueueReady(initial)
+	}
+
+	// Drain every active build and fetch before returning or dropping GC leases.
+	inFlight.Wait()
+	if failure != nil {
+		panic(failure)
+	}
+	return rootOutputs
+}
+
 func (s *Store) build(drv string, launch func(Job) Extent) []string {
-	g := buildGraph{launch: launch}
 	base := *s
 	if s.events != nil {
 		base.events = &eventWriter{out: s.events}
 	}
-	base.prepare(drv)
-	g.base = base
-	paths := g.run(drv)
+	plan := base.planBuild(drv)
+	paths := plan.execute(launch)
 	s.refresh()
 	return paths
 }

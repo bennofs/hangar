@@ -405,11 +405,15 @@ environment derivation goes through the coordinator.
 
 ## Publication and trust
 
-`Workers` defaults to eight across all connections. Independent inputs of
-one derivation can run concurrently. Shared dependencies run once per
-graph, and output locks coalesce work across requests. Dependency waits
-do not hold worker slots. Cache transfers and verification share the same
-limit. Publication remains serialized.
+`Workers` defaults to eight across all connections for builder VMs and
+output verification; `Fetchers` defaults to four for cache probes and
+NAR transfers. Independent inputs of one derivation can run concurrently,
+and ready local builds start immediately while unrelated cache transfers
+are still running. Ready derivations are scheduled by critical path
+(longest remaining local-build chain to the root, breaking ties by
+transitive dependents and fixed-output derivations). Shared dependencies
+run once per graph, and output locks coalesce work across requests.
+Dependency waits do not hold worker slots. Publication remains serialized.
 
 Once cache checks identify builds, the managed coordinator boots up to
 `Workers` fresh standby VMs across all graphs. They prepare their disks

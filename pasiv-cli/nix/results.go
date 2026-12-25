@@ -43,19 +43,14 @@ func (c Config) resizeWorkers(n int) {
 	defer shared(c.State + "/gc.lock")()
 	if cap(w.slots) == n {
 		// Initial provisioning can overlap cache hits and client startup.
-		w.gate.RLock()
-		defer w.gate.RUnlock()
+		defer w.hold()()
 		c.ensureResults()
 		return
 	}
 	// Drain before changing volume files or builder checkpoints.
-	w.gate.Lock()
-	defer w.gate.Unlock()
-	state := c.configureResults(n)
-	w.slots = make(chan struct{}, n)
-	w.pool = state.Pool
-	w.vms = state.VMs
-	w.clearDevices()
+	w.resize(n, func() builderPoolState {
+		return c.configureResults(n)
+	})
 }
 
 // Called with the worker gate held. A first job can arrive before the

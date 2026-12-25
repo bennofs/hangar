@@ -127,6 +127,10 @@ func (s *Store) derivation(drv string) (*Plan, []string) {
 }
 
 func (s *Store) realise(drv string, g *buildGraph) []string {
+	return s.realiseScheduled(drv, g, buildPriority{}, nil, nil)
+}
+
+func (s *Store) realiseScheduled(drv string, g *buildGraph, prio buildPriority, onEnqueued, onDone func()) []string {
 	plan, outputs := s.derivation(drv)
 	var inputs []string
 	complete := func() bool {
@@ -138,9 +142,17 @@ func (s *Store) realise(drv string, g *buildGraph) []string {
 		return true
 	}
 	if complete() {
+		if onEnqueued != nil {
+			onEnqueued()
+		}
+		if onDone != nil {
+			onDone()
+		}
 		return outputs
 	}
-	g.dependencies(plan)
+	if !g.scheduled {
+		g.dependencies(plan)
+	}
 	for input, spec := range plan.Inputs.Drvs {
 		dep := prefix + input
 		for _, name := range spec.Outputs {
@@ -151,12 +163,25 @@ func (s *Store) realise(drv string, g *buildGraph) []string {
 		inputs = append(inputs, prefix+file)
 	}
 	// Lock after dependencies, in a stable order across multi-output builds.
-	for _, p := range outputs {
-		defer s.lockOutput(p)()
+	unlocks := make([]func(), 0, len(outputs))
+	unlockAll := func() {
+		for i := len(unlocks) - 1; i >= 0; i-- {
+			unlocks[i]()
+		}
+		unlocks = nil
 	}
-	defer s.poolSlots.acquire()()
+	defer unlockAll()
+	for _, p := range outputs {
+		unlocks = append(unlocks, s.lockOutputNotify(p, onEnqueued))
+	}
+	releaseSlot := s.poolSlots.acquirePriority(prio, onEnqueued)
+	defer releaseSlot()
 	s.refresh()
 	if complete() {
+		unlockAll()
+		if onDone != nil {
+			onDone()
+		}
 		return outputs
 	}
 	candidates := map[string]string{}
@@ -166,6 +191,7 @@ func (s *Store) realise(drv string, g *buildGraph) []string {
 	for _, p := range outputs {
 		candidates[p[len(prefix):len(prefix)+32]] = p
 	}
+	sentFinished := false
 	if s.events != nil {
 		send(s.events, frame{Build: drv})
 		// The graph drains siblings before returning an error. Close this
@@ -175,7 +201,9 @@ func (s *Store) realise(drv string, g *buildGraph) []string {
 				send(s.events, frame{Failed: true, Finished: drv, Status: fmt.Sprintf("Pasiv: %s failed: %v", drv, failure)})
 				panic(failure)
 			}
-			send(s.events, frame{Built: true, Finished: drv})
+			if !sentFinished {
+				send(s.events, frame{Built: true, Finished: drv})
+			}
 		}()
 	}
 	launch := g.launch
@@ -210,6 +238,14 @@ func (s *Store) realise(drv string, g *buildGraph) []string {
 	}
 	status(s.events, "Pasiv: publishing "+drv)
 	s.publish(records)
+	if s.events != nil {
+		send(s.events, frame{Built: true, Finished: drv})
+		sentFinished = true
+	}
+	unlockAll()
+	if onDone != nil {
+		onDone()
+	}
 	return outputs
 }
 
