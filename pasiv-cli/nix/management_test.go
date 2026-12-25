@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -577,19 +578,61 @@ func TestCriticalPathScheduling(t *testing.T) {
 	if len(order) != 7 {
 		t.Fatalf("expected 7 builds, got %d", len(order))
 	}
-	pos := map[string]int{}
-	for i, d := range order {
-		pos[d] = i
-	}
-	if order[0] != c1 {
-		t.Fatalf("expected deepest critical-path leaf %s first, got %s", c1, order[0])
-	}
-	// Height-3 nodes (c2, m1) must both run before height-2 leaf (s1).
-	if pos[c2] > pos[s1] || pos[m1] > pos[s1] {
-		t.Fatalf("expected height-3 builds before height-2 leaf s1: order=%v", order)
+	// A slot goes to the most critical build that is ready when it frees up.
+	// It does not wait for the commit that would unblock c2.
+	if order[0] != c1 || order[1] != m1 {
+		t.Fatalf("expected critical-path leaves %s and %s first, got %v", c1, m1, order)
 	}
 	if order[len(order)-1] != root {
 		t.Fatalf("expected root last, got %s", order[len(order)-1])
+	}
+}
+
+func TestPublicationHoldsNoSlot(t *testing.T) {
+	s := fixture(t)
+	s.poolSlots = Config{Workers: 1}.workerPool()
+	objects := map[string]*Object{}
+	root := &Plan{Outputs: map[string]Output{"out": {Path: testPath("c", "slot")}}}
+	root.Inputs.Drvs = map[string]Input{}
+	for _, letter := range []string{"a", "b"} {
+		drv := testPath(letter, "slot.drv")
+		objects[drv] = &Object{Tree: &Node{Kind: 'd'}, Plan: &Plan{Outputs: map[string]Output{"out": {Path: testPath(letter, "slot")}}}}
+		root.Inputs.Drvs[filepath.Base(drv)] = Input{Outputs: []string{"out"}}
+	}
+	drv := testPath("c", "slot.drv")
+	objects[drv] = &Object{Tree: &Node{Kind: 'd'}, Plan: root, Refs: []string{testPath("a", "slot.drv"), testPath("b", "slot.drv")}}
+	s.reserve(block)
+	s.publish(objects)
+
+	file := s.State + "/slot-result"
+	check(os.WriteFile(file, []byte("ok"), 0600))
+	launched := make(chan struct{}, 3)
+	done := make(chan any, 1)
+	// Stall every commit. The only slot must still reach the second leaf.
+	resume := sync.OnceFunc(s.publisher.turn.Unlock)
+	s.publisher.turn.Lock()
+	go func() {
+		defer func() { done <- recover() }()
+		s.build(drv, func(Job) Extent {
+			launched <- struct{}{}
+			return result(t, s, file)
+		})
+	}()
+	for range 2 {
+		select {
+		case <-launched:
+		case <-time.After(10 * time.Second):
+			resume()
+			<-done
+			t.Fatal("a build kept its slot while waiting to publish")
+		}
+	}
+	if len(launched) != 0 {
+		t.Fatal("a build started before its inputs were published")
+	}
+	resume()
+	if failure := <-done; failure != nil {
+		t.Fatal(failure)
 	}
 }
 

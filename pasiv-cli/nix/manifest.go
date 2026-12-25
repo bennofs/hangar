@@ -41,13 +41,17 @@ func (c Config) openMetadata() *os.File {
 	return must(os.OpenFile(c.Volume, os.O_RDONLY|unix.O_DIRECT, 0))
 }
 
+// Garbage-collected memory with the address alignment that O_DIRECT needs.
+func alignedBytes(n int64) []byte {
+	buf := make([]byte, n+block-1)
+	start := -uintptr(unsafe.Pointer(unsafe.SliceData(buf))) & (block - 1)
+	return buf[start:][:n:n]
+}
+
 func readMetadata(volume *os.File, e Extent) []byte {
 	// O_DIRECT requires aligned addresses and lengths. Only the logical
 	// bytes belong to the record, even when the last block was reused.
-	n := align(e.Length)
-	buf := make([]byte, n+block-1)
-	start := -uintptr(unsafe.Pointer(unsafe.SliceData(buf))) & (block - 1)
-	data := buf[start:][:n]
+	data := alignedBytes(align(e.Length))
 	_, err := volume.ReadAt(data, e.Offset)
 	check(err)
 	return data[:e.Length:e.Length]

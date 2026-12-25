@@ -10,6 +10,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -192,7 +193,7 @@ func (s *Store) realiseScheduled(drv string, g *buildGraph, prio buildPriority, 
 	for _, p := range outputs {
 		unlocks = append(unlocks, s.lockOutputNotify(p, onEnqueued))
 	}
-	releaseSlot := s.poolSlots.acquirePriority(prio, onEnqueued)
+	releaseSlot := sync.OnceFunc(s.poolSlots.acquirePriority(prio, onEnqueued))
 	defer releaseSlot()
 	s.refresh()
 	if complete() {
@@ -213,7 +214,7 @@ func (s *Store) realiseScheduled(drv string, g *buildGraph, prio buildPriority, 
 	if s.events != nil {
 		send(s.events, frame{Build: drv})
 		// The graph drains siblings before returning an error. Close this
-		// activity before releasing its slot, even if publication fails.
+		// activity even if publication fails.
 		defer func() {
 			if failure := recover(); failure != nil {
 				send(s.events, frame{Failed: true, Finished: drv, Status: fmt.Sprintf("Pasiv: %s failed: %v", drv, failure)})
@@ -261,6 +262,10 @@ func (s *Store) realiseScheduled(drv string, g *buildGraph, prio buildPriority, 
 		s.validateChecks(plan, key, obj)
 	}
 	verifyDur := time.Since(tVerifyStart)
+	// The output is verified in the arena and the VM is gone. Let another
+	// build run while this one waits for its commit. The output locks stay
+	// held until then.
+	releaseSlot()
 	status(s.events, "Pasiv: publishing "+drv)
 	publishWait, publishDur := s.publishTimed(records)
 	if s.timings && timing != nil {

@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"io"
+	"os"
 )
 
 // Each path fills its share of the reservation for the whole closure. Block
@@ -15,7 +16,7 @@ type narArena struct {
 	s               *Store
 	next, end       int64
 	spill, spillEnd int64
-	buf             []byte
+	buf             []byte // block-aligned for direct I/O
 }
 
 func (a *narArena) allocate(size int64) int64 {
@@ -42,6 +43,7 @@ func (a *narArena) allocate(size int64) int64 {
 // into the coordinator's filesystem.
 type narReader struct {
 	*narArena
+	out             *os.File
 	in              *io.LimitedReader
 	nodes, metadata int
 }
@@ -114,17 +116,13 @@ func (r *narReader) node(depth int, name string) *Node {
 		if n.Size > 0 {
 			n.Offset = r.allocate(n.Size)
 			if r.buf == nil {
-				r.buf = make([]byte, 256<<10)
+				r.buf = alignedBytes(256 << 10)
 			}
-			for off := int64(0); off < n.Size; {
-				b := r.buf[:min(int64(len(r.buf)), n.Size-off)]
-				must(io.ReadFull(r.in, b))
-				put(r.s.f, n.Offset+off, b)
-				off += int64(len(b))
-			}
-			if pad := align(n.Size) - n.Size; pad > 0 {
-				clear(r.buf[:pad])
-				put(r.s.f, n.Offset+n.Size, r.buf[:pad])
+			for off := int64(0); off < n.Size; off += int64(len(r.buf)) {
+				k := min(int64(len(r.buf)), n.Size-off)
+				must(io.ReadFull(r.in, r.buf[:k]))
+				clear(r.buf[k:align(k)])
+				put(r.out, n.Offset+off, r.buf[:align(k)])
 			}
 		}
 		r.padding(n.Size)
@@ -135,10 +133,14 @@ func (r *narReader) node(depth int, name string) *Node {
 	return n
 }
 
+// Bypass the page cache: publishing syncs the whole volume, so buffered
+// writes would make every commit wait for unrelated transfers in progress.
 func (a *narArena) read(src io.Reader, info cachePath) *Object {
 	require(info.NarSize > 0 && info.NarSize <= 1<<44, "invalid NAR size")
+	out, _ := openDirect(a.s.Volume, os.O_WRONLY)
+	defer out.Close()
 	h := sha256.New()
-	r := narReader{narArena: a, in: &io.LimitedReader{R: io.TeeReader(src, h), N: info.NarSize}}
+	r := narReader{narArena: a, out: out, in: &io.LimitedReader{R: io.TeeReader(src, h), N: info.NarSize}}
 	r.expect("nix-archive-1")
 	tree := r.node(0, "")
 	require(r.in.N == 0, "trailing NAR bytes")

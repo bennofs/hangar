@@ -419,7 +419,10 @@ for are downloaded first. Ready derivations are scheduled by critical path
 (longest remaining local-build chain to the root, breaking ties by
 transitive dependents and fixed-output derivations). Shared dependencies
 run once per graph, and output locks coalesce work across requests.
-Dependency waits do not hold worker slots. Publication commits are serialized.
+Dependency waits do not hold worker slots, and a build frees its slot once
+its outputs are verified, before publication. The slot goes to the most urgent
+build that is ready then, even if the commit would unblock a more urgent one.
+Publication commits are serialized.
 
 Once cache checks identify builds, the managed coordinator boots up to
 `Workers` fresh standby VMs across all graphs. They prepare their disks
@@ -465,7 +468,8 @@ their build commands run independently.
   the signed NAR hashes and sizes. Nix streams the remaining decompressed
   NARs over available worker slots (up to 16 sockets per batch) to the coordinator, which parses
   canonical trees, hashes the stream and writes aligned file extents into
-  PMEM in one pass.
+  PMEM in one pass. These writes use direct I/O, so publishing other paths
+  does not wait for the page cache of transfers in progress.
   The client receives download, import and verification progress. The
   coordinator publishes verified paths about every half second while the rest
   are downloading, each no earlier than its references. A free socket takes
