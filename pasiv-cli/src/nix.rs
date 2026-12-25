@@ -305,16 +305,24 @@ impl Source {
             (self.kind.to_owned(), self.names, self.archive)
         };
         progress.stage(format!("Preparing {target} in the guest"));
+        let timings = std::env::var_os("PASIV_NIX_TIMINGS").is_some();
+        let tty_bar = io::stderr().is_terminal() && std::env::var("TERM").as_deref() != Ok("dumb");
         let mut args = Vec::new();
         let columns;
-        if io::stderr().is_terminal() && std::env::var("TERM").as_deref() != Ok("dumb") {
-            let width = rustix::termios::tcgetwinsize(io::stderr())
-                .map(|w| w.ws_col)
-                .unwrap_or(0);
-            columns = format!("PASIV_NIX_COLUMNS={}", if width == 0 { 80 } else { width });
-            args.extend(["/bin/env", columns.as_str()]);
-            progress.stage("");
-            eprintln!("pasiv: Preparing {target} in the guest");
+        if tty_bar || timings {
+            args.push("/bin/env");
+            if timings {
+                args.push("PASIV_NIX_TIMINGS=1");
+            }
+            if tty_bar {
+                let width = rustix::termios::tcgetwinsize(io::stderr())
+                    .map(|w| w.ws_col)
+                    .unwrap_or(0);
+                columns = format!("PASIV_NIX_COLUMNS={}", if width == 0 { 80 } else { width });
+                args.push(columns.as_str());
+                progress.stage("");
+                eprintln!("pasiv: Preparing {target} in the guest");
+            }
         }
         args.extend([boot, "prepare", &mode]);
         args.extend(values.iter().map(String::as_str));

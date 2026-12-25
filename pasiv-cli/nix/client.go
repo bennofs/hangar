@@ -16,6 +16,10 @@ type Info struct {
 	References []string
 }
 
+func timingsEnabled() bool {
+	return os.Getenv("PASIV_NIX_TIMINGS") == "1"
+}
+
 func (c Config) rpc(req Request, inputs map[string]Info) Response {
 	in := c.dialCoordinator()
 	defer in.Close()
@@ -26,6 +30,9 @@ func (c Config) rpc(req Request, inputs map[string]Info) Response {
 	out := bufio.NewReader(in)
 	enc := json.NewEncoder(in)
 	req.Incarnation = c.Incarnation
+	if timingsEnabled() {
+		req.Timings = true
+	}
 	check(enc.Encode(req))
 	if req.Op == "sync" {
 		response := receive(out, printStatus)
@@ -264,6 +271,9 @@ func (c Config) Client(argv []string) {
 	case "realise":
 		require(len(args) >= 1 && strings.HasSuffix(args[0], ".drv"), "expected one derivation")
 		pathName(args[0])
+		timings := timingsEnabled()
+		tRealise := time.Now()
+		var syncDur, buildDur, viewDur time.Duration
 		since := c.mounted().Generation
 		var r Response
 		// Leave the input closure on the background queue for ordinary
@@ -281,9 +291,14 @@ func (c Config) Client(argv []string) {
 		}
 		if len(r.Paths) == 0 {
 			printStatus("Pasiv: synchronising " + args[0])
+			tSync := time.Now()
 			c.flush(args[:1])
+			syncDur = time.Since(tSync)
+			tBuild := time.Now()
 			r = c.rpc(Request{Op: "build", Path: args[0], Since: since}, nil)
+			buildDur = time.Since(tBuild)
 		}
+		tView := time.Now()
 		defer lock(c.State + "/client.lock")()
 		require(!c.frozen(), "client shut down")
 		c.replay()
@@ -294,9 +309,21 @@ func (c Config) Client(argv []string) {
 			}
 			c.advanceTo(gen, r.View)
 		}
+		viewDur = time.Since(tView)
 		for _, p := range r.Paths {
 			pathName(p)
 			must(os.Lstat(p))
+		}
+		if timings {
+			printStatus(fmt.Sprintf(
+				"Pasiv timing: outer phase=realise drv=%s total=%s input_sync=%s build_rpc=%s client_view_install=%s generation=%d",
+				args[0],
+				time.Since(tRealise).Round(10*time.Microsecond),
+				syncDur.Round(10*time.Microsecond),
+				buildDur.Round(10*time.Microsecond),
+				viewDur.Round(10*time.Microsecond),
+				c.mounted().Generation,
+			))
 		}
 	}
 }

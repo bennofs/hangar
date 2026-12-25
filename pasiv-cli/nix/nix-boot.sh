@@ -265,11 +265,26 @@ run_nix() (
     cat "$tmp/out"
 )
 
+timing_ns() {
+    if [ "${PASIV_NIX_TIMINGS:-}" = 1 ]; then
+        date +%s%N
+    else
+        echo 0
+    fi
+}
+
+timing_log() {
+    if [ "${PASIV_NIX_TIMINGS:-}" = 1 ]; then
+        printf 'Pasiv timing: outer phase=%s duration=%sms\n' "$1" "$(( ($3 - $2) / 1000000 ))" >&2
+    fi
+}
+
 prepare() {
     kind=$1
     shift
     [ "$#" -gt 0 ] || fail "missing workload"
     [ -x "$root"/.pasiv-init ] || fail "install-init required"
+    t_client_start=$(timing_ns)
     case "$kind" in
         packages|devshell|nixos) export PASIV_NIX_FETCHER_CACHE=1 ;;
     esac
@@ -291,6 +306,7 @@ prepare() {
     if [ -z "${XDG_CACHE_HOME:-}" ]; then
         fetcher_cache || echo "Pasiv: could not mount the fetcher cache, using local Nix fetching" >&2
     fi
+    timing_log client_daemon_and_cache "$t_client_start" "$(timing_ns)"
     case "$kind" in
         local-*)
             for drv do
@@ -300,10 +316,12 @@ prepare() {
             ;;
         devshell|nixos)
             [ "$#" = 1 ] || fail "expected one flake output"
+            t_unpack_start=$(timing_ns)
             src=$(mktemp -d)
             trap 'rm -rf "$src"' EXIT
             $bb tar -xf - -C "$src"
             [ -f "$src/flake.nix" ] && [ -f "$src/flake.lock" ] || fail "locked flake required"
+            timing_log flake_unpack "$t_unpack_start" "$(timing_ns)"
             if [ "$kind" = devshell ]; then
                 attr="devShells.$(uname -m)-linux.$1"
             else
@@ -320,7 +338,9 @@ prepare() {
                 [ "$#" = 1 ] || fail "expected one system derivation"
                 set -- "$1^out"
             fi
+            t_nix_start=$(timing_ns)
             system=$(run_nix build --no-link --print-out-paths "$@")
+            timing_log nix_build_cmd "$t_nix_start" "$(timing_ns)"
             [ -x "$system/init" ] || fail "missing NixOS stage 2"
             # One atomic rename selects the boot target and its GC root.
             # Keep the old target intact through evaluation and realization.

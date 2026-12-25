@@ -6,14 +6,33 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"os"
 	"slices"
 	"sort"
 	"strings"
+	"time"
 )
+
+type jobTiming struct {
+	Prep          time.Duration
+	Restore       time.Duration
+	GuestStart    time.Duration
+	PrebootToExec time.Duration
+	ViewInstall   time.Duration
+	NixBuild      time.Duration
+	Pack          time.Duration
+	Stop          time.Duration
+	CopyOrClone   time.Duration
+	TransferMode  string
+	TransferBytes int64
+	Generation    int
+}
 
 type Job struct {
 	Fetch   *fetchHint `json:",omitempty"`
 	Network bool       `json:"-"`
+	Timings bool       `json:",omitempty"`
+	Timing  *jobTiming `json:"-"`
 	Nonce   []byte     `json:",omitempty"`
 	Drv     string
 	Outputs []string
@@ -210,7 +229,13 @@ func (s *Store) realiseScheduled(drv string, g *buildGraph, prio buildPriority, 
 	if launch == nil {
 		launch = s.launch
 	}
-	extent := launch(Job{Drv: drv, Outputs: outputs, View: s.view(0), Network: plan.fixed()})
+	var timing *jobTiming
+	if s.timings {
+		timing = &jobTiming{}
+	}
+	tJobStart := time.Now()
+	extent := launch(Job{Drv: drv, Outputs: outputs, View: s.view(0), Network: plan.fixed(), Timings: s.timings, Timing: timing})
+	tVerifyStart := time.Now()
 	reader, release := s.readClone(extent)
 	defer release()
 	trees := unpack(reader, extent.Offset, extent.Length, len(outputs))
@@ -236,8 +261,32 @@ func (s *Store) realiseScheduled(drv string, g *buildGraph, prio buildPriority, 
 		checkFixed(reader, obj, out)
 		s.validateChecks(plan, key, obj)
 	}
+	verifyDur := time.Since(tVerifyStart)
 	status(s.events, "Pasiv: publishing "+drv)
-	s.publish(records)
+	publishWait, publishDur := s.publishTimed(records)
+	if s.timings && timing != nil {
+		totalJob := time.Since(tJobStart)
+		status(s.events, fmt.Sprintf(
+			"Pasiv timing: drv=%s total_job=%s prep=%s restore=%s guest_start=%s preboot_to_execute=%s view_install=%s nix_build=%s pack=%s stop=%s copy_or_clone=%s transfer_mode=%s transfer_bytes=%d verify=%s publish=%s publish_wait=%s generation=%d",
+			drv,
+			totalJob.Round(10*time.Microsecond),
+			timing.Prep.Round(10*time.Microsecond),
+			timing.Restore.Round(10*time.Microsecond),
+			timing.GuestStart.Round(10*time.Microsecond),
+			timing.PrebootToExec.Round(10*time.Microsecond),
+			timing.ViewInstall.Round(10*time.Microsecond),
+			timing.NixBuild.Round(10*time.Microsecond),
+			timing.Pack.Round(10*time.Microsecond),
+			timing.Stop.Round(10*time.Microsecond),
+			timing.CopyOrClone.Round(10*time.Microsecond),
+			timing.TransferMode,
+			timing.TransferBytes,
+			verifyDur.Round(10*time.Microsecond),
+			publishDur.Round(10*time.Microsecond),
+			publishWait.Round(10*time.Microsecond),
+			timing.Generation,
+		))
+	}
 	if s.events != nil {
 		send(s.events, frame{Built: true, Finished: drv})
 		sentFinished = true
@@ -259,6 +308,7 @@ type Request struct {
 	Private  []Extent `json:",omitempty"`
 	Round    int      `json:",omitempty"`
 	Pins     []Extent `json:",omitempty"`
+	Timings  bool     `json:",omitempty"`
 	Op, Path string
 	Paths    []string
 	Since    int
@@ -307,6 +357,7 @@ func (s *Store) serve(in io.Reader, out io.Writer) {
 		}
 	}
 	s.events = out
+	s.timings = req.Timings || os.Getenv("PASIV_NIX_TIMINGS") == "1"
 	reply := Response{}
 	switch req.Op {
 	case "fetch":

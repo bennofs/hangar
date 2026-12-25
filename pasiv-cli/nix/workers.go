@@ -8,6 +8,7 @@ import (
 	"slices"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 type buildPriority struct {
@@ -342,6 +343,7 @@ type buildPlan struct {
 }
 
 func (s *Store) planBuild(drv string) *buildPlan {
+	started := time.Now()
 	g := buildGraph{base: *s, planning: true}
 	if len(s.TrustedCaches) > 0 {
 		status(s.events, "Pasiv: checking trusted caches for "+drv+" and its dependencies")
@@ -367,6 +369,14 @@ func (s *Store) planBuild(drv string) *buildPlan {
 		}
 		return true
 	})
+	if s.timings {
+		var paths int
+		for _, p := range cachePaths {
+			paths += len(p)
+		}
+		status(s.events, fmt.Sprintf("Pasiv timing: outer phase=cache_probe duration=%s cached_drvs=%d cached_paths=%d planned_builds=%d",
+			time.Since(started).Round(10*time.Microsecond), len(cacheHits), paths, len(localBuilds)))
+	}
 	if len(localBuilds) > 0 && s.events != nil {
 		send(s.events, frame{ExpectedBuilds: len(localBuilds), Status: fmt.Sprintf("Pasiv: planning %d builds", len(localBuilds))})
 	}
@@ -614,6 +624,10 @@ func (p *buildPlan) execute(launch func(Job) Extent) []string {
 			s.substitutePriority(cache, paths, drvs, prio)
 		}
 	}
+	// Fetching and building overlap. Each phase ends with its last member.
+	started := time.Now()
+	var fetching atomic.Int64
+	fetching.Store(int64(len(p.batches)))
 	inFlight.Add(len(p.batches))
 	for _, b := range p.batches {
 		go func(batch *fetchBatchJob) {
@@ -625,6 +639,9 @@ func (p *buildPlan) execute(launch func(Job) Extent) []string {
 			}()
 			bs := p.base
 			subFn(&bs, batch.cache, batch.paths, batch.drvs, batch.prio)
+			if fetching.Add(-1) == 0 && p.base.timings {
+				status(p.base.events, fmt.Sprintf("Pasiv timing: outer phase=binary_cache_fetch duration=%s", time.Since(started).Round(10*time.Microsecond)))
+			}
 			if failed.Load() {
 				return
 			}
@@ -660,6 +677,9 @@ func (p *buildPlan) execute(launch func(Job) Extent) []string {
 	inFlight.Wait()
 	if failure != nil {
 		panic(failure)
+	}
+	if p.base.timings {
+		status(p.base.events, fmt.Sprintf("Pasiv timing: outer phase=builder_phase duration=%s", time.Since(started).Round(10*time.Microsecond)))
 	}
 	return rootOutputs
 }

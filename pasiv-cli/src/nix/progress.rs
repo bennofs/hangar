@@ -30,7 +30,12 @@ impl Progress {
                         // A new stage can bring a reminder forward, never postpone it.
                         next = next.min(Instant::now() + delay);
                     }
-                    Ok(None) | Err(RecvTimeoutError::Disconnected) => return,
+                    Ok(None) | Err(RecvTimeoutError::Disconnected) => {
+                        if trace {
+                            eprintln!("pasiv: {:.3}s Done", start.elapsed().as_secs_f64());
+                        }
+                        return;
+                    }
                     Err(RecvTimeoutError::Timeout) => {
                         let elapsed = start.elapsed().as_secs();
                         if !stage.is_empty() {

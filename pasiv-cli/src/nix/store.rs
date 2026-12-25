@@ -370,6 +370,7 @@ pub(super) fn client_from_seed(
     progress: &Progress,
 ) -> Result<Value> {
     let seed = ensure_seed(c, store, progress)?;
+    progress.stage("Copying the frozen Nix client seed");
     c.api.mutate("copy", &seed, json!({}))
 }
 

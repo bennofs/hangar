@@ -90,6 +90,7 @@ type Store struct {
 	capacity int64
 	events   io.Writer
 	adapter  string
+	timings  bool
 }
 
 func lock(path string) func() {
@@ -223,7 +224,17 @@ func registration(objects map[string]*Object) []byte {
 	return buf.Bytes()
 }
 func (s *Store) publish(records map[string]*Object) {
-	defer lock(s.State + "/publish.lock")()
+	_, _ = s.publishTimed(records)
+}
+
+func (s *Store) publishTimed(records map[string]*Object) (wait, total time.Duration) {
+	start := time.Now()
+	unlock := lock(s.State + "/publish.lock")
+	wait = time.Since(start)
+	defer func() {
+		unlock()
+		total = time.Since(start)
+	}()
 	s.refresh()
 	fresh := map[string]*Object{}
 	for p, obj := range records {
@@ -268,6 +279,7 @@ func (s *Store) publish(records map[string]*Object) {
 	s.commitCatalog(fresh, false)
 	s.announce()
 	s.requestCompaction()
+	return
 }
 func (s *Catalog) view(since int) View {
 	if since != 0 {
