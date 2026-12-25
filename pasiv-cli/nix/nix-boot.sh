@@ -466,9 +466,9 @@ case "$1" in
         start_client
         if [ -f /etc/pasiv-nix-nixos ]; then prepare_nixos_root; fi
         ;;
-    builder)
+    task)
         echo '{"Role":"builder","State":"/var/lib/pasiv-nix","VolumeBytes":1099511627776,"ResultBytes":274877906944}' > /etc/pasiv-nix.json
-        exec pasiv-nix-builder "$2"
+        exec pasiv-nix-builder supervisor
         ;;
     *) fail "unknown operation" ;;
 esac

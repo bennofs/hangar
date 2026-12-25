@@ -471,10 +471,13 @@ func TestMappedClone(t *testing.T) {
 
 func TestBuilderOutputs(t *testing.T) {
 	dir := t.TempDir()
-	c := Config{State: dir, Result: dir + "/result"}
+	const resultSize = 4 << 20
+	c := Config{State: dir, Result: dir + "/result", ResultBytes: resultSize}
 	// Simulate an already installed view and count calls to the local Nix CLI.
 	save(dir+"/mounted", Mounted{Boot: bootID(), Generation: 1})
-	check(os.WriteFile(c.Result, nil, 0600))
+	f := must(os.Create(c.Result))
+	check(f.Truncate(resultSize))
+	check(f.Close())
 	output := dir + "/out"
 	check(os.WriteFile(output, []byte("value"), 0600))
 	sh := must(exec.LookPath("sh"))
@@ -483,18 +486,29 @@ func TestBuilderOutputs(t *testing.T) {
 	t.Setenv("OUTPUT", output)
 	t.Setenv("PATH", dir)
 	job := Job{Drv: "/nix/store/test.drv", View: View{Generation: 1}}
+	var lastHdr taskHeader
 	build := func(outputs ...string) {
 		job.Outputs = outputs
-		c.Builder([]string{base64.RawStdEncoding.EncodeToString(jsonBytes(job))})
+		input := jsonBytes(job)
+		lastHdr = buildTaskHeader(resultSize, Task{Path: "/nix/store/pasiv-nix-builder", Input: input, View: job.View}, make([]byte, resultNonceSize))
+		rf, direct := openDirect(c.Result, os.O_RDWR)
+		writeTaskSetup(rf, direct, lastHdr, input)
+		check(rf.Close())
+		c.Builder(nil)
 	}
 	rejected(t, func() { build(dir + "/wrong") })
 	rejected(t, func() { build(output, dir+"/missing") })
-	if must(os.Stat(c.Result)).Size() != 0 {
+	rf, _ := openDirect(c.Result, os.O_RDONLY)
+	if string(directReadAt(rf, lastHdr.OutputOffset, block)[:8]) == magic {
+		rf.Close()
 		t.Fatal("packed an unexpected result")
 	}
+	rf.Close()
 	build(output)
+	rf, _ = openDirect(c.Result, os.O_RDONLY)
+	defer rf.Close()
 	calls := string(must(os.ReadFile(dir + "/calls")))
-	if strings.Count(calls, "\n") != 3 || strings.Contains(calls, "--dry-run") || must(os.Stat(c.Result)).Size() == 0 {
+	if strings.Count(calls, "\n") != 3 || strings.Contains(calls, "--dry-run") || string(directReadAt(rf, lastHdr.OutputOffset, block)[:8]) != magic {
 		t.Fatalf("expected one build per assignment, got %q", calls)
 	}
 }

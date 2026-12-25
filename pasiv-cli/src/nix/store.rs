@@ -151,6 +151,48 @@ export PATH="$tools:$PATH"
 exec /bin/bash -c 'declare -ar pasiv_args=("$@"); source /etc/pasiv-nix-env && exec "${pasiv_args[@]}"' pasiv-nix "$@"
 ENTRY
 chmod 755 /mnt/bin/pasiv-nix-entry
+cat > /mnt/bin/pasiv-nix-seed-runner <<'RUNNER'
+#!/run/busybox sh
+set -eu
+bb=/run/busybox
+exec 3</run/pasiv-restore
+data=$($bb cat <&3)
+exec 3<&-
+$bb rm -f /run/pasiv-restore
+[ -n "$data" ] || exit 0
+# Disposable task or probe restore: always power off on exit.
+trap '$bb poweroff -f' EXIT
+set -- $data
+op=$1
+shift
+case "$op" in
+    probe)
+        tag=$1
+        dev=
+        tries=0
+        while :; do
+            for f in /sys/block/pmem*/size; do
+                [ -f "$f" ] && read -r sectors < "$f" && [ "$sectors" = 536870912 ] || continue
+                dir=${f%/size}
+                dev=/dev/${dir##*/}
+            done
+            [ -b "$dev" ] && break
+            tries=$((tries+1))
+            [ "$tries" -lt 250 ] || exit 1
+            $bb sleep 0.02
+        done
+        printf '%s' "$tag" | $bb dd of="$dev" bs=4096 seek=67108863 conv=sync,notrunc 2>/dev/null
+        $bb sync
+        ;;
+    run)
+        /bin/pasiv-nix-boot task "$*"
+        ;;
+    *)
+        exit 1
+        ;;
+esac
+RUNNER
+chmod 755 /mnt/bin/pasiv-nix-seed-runner
 echo '{"args":["/bin/bash"],"env":["HOME=/root","USER=root","PATH=/bin:/usr/bin","NIX_REMOTE=daemon"],"dir":"/","entrypoint":["/bin/pasiv-nix-entry"]}' > /mnt/.pasiv.json
 truncate -s 274877906944 /mnt/var/lib/pasiv-nix/store.img
 mkfs.ext4 -q -F -b 4096 -E nodiscard,assume_storage_prezeroed=1,lazy_itable_init=1,lazy_journal_init=1 /mnt/var/lib/pasiv-nix/store.img >&2
@@ -164,13 +206,24 @@ loop=$(/run/busybox losetup -f)
 /run/busybox losetup -d "$loop"
 /run/busybox chmod 0755 /nix/store
 /run/busybox mkdir -m 0700 /nix/store/.storefs-trash
+/run/busybox rm -f /run/pasiv-restore
+/run/busybox mkfifo -m 600 /run/pasiv-restore
+/bin/pasiv-nix-seed-runner </dev/null >/dev/null 2>&1 &
+pid=$!
+tries=0
+while [ "$tries" -lt 200 ]; do
+    wchan=$(/run/busybox cat "/proc/$pid/wchan" 2>/dev/null || true)
+    case "$wchan" in *partner*|*fifo*|*pipe*) break ;; esac
+    tries=$((tries+1))
+    /run/busybox sleep 0.01
+done
 /run/busybox sync
 "#;
 
 fn seed_digest(platform: &import::GuestPlatform, store: &Value) -> String {
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
-    hash.update(b"seed-checkpoint-v4");
+    hash.update(b"seed-checkpoint-v5");
     hash.update(store["vm"].as_str().unwrap_or_default());
     hash.update(b"\0");
     hash.update(store["incarnation"].as_str().unwrap_or_default());

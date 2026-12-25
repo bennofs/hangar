@@ -57,6 +57,11 @@ type Node struct {
 
 // Only the order of the roots is on the wire. The coordinator assigns names.
 func pack(f *os.File, paths []string) int64 {
+	return packAt(f, 0, paths)
+}
+
+func packAt(f *os.File, base int64, paths []string) int64 {
+	require(base >= 0 && base%block == 0, "unaligned pack base")
 	pos := int64(block)
 	var visit func(string, string) *Node
 	visit = func(path, name string) *Node {
@@ -81,9 +86,9 @@ func pack(f *os.File, paths []string) int64 {
 			n.Size = info.Size()
 			src := must(os.Open(path))
 			defer src.Close()
-			must(io.CopyN(io.NewOffsetWriter(f, pos), src, n.Size))
+			must(io.CopyN(io.NewOffsetWriter(f, base+pos), src, n.Size))
 			pos += n.Size
-			put(f, pos, make([]byte, align(pos)-pos))
+			put(f, base+pos, make([]byte, align(pos)-pos))
 			pos = align(pos)
 		}
 		return n
@@ -95,15 +100,15 @@ func pack(f *os.File, paths []string) int64 {
 	meta := must(cbor.Marshal(roots))
 	size := int64(len(meta))
 	require(size <= maxMetadata, "metadata too large")
-	put(f, pos, meta)
-	put(f, pos+size, make([]byte, align(size)-size))
+	put(f, base+pos, meta)
+	put(f, base+pos+size, make([]byte, align(size)-size))
 	header := make([]byte, block)
 	copy(header, magic)
 	le.PutUint64(header[8:], uint64(pos))
 	le.PutUint64(header[16:], uint64(size))
 	total := pos + align(size)
 	le.PutUint64(header[24:], uint64(total))
-	put(f, 0, header)
+	put(f, base, header)
 	return total
 }
 

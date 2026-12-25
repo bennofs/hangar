@@ -2,8 +2,6 @@ package pasivnix
 
 import (
 	"bytes"
-	"crypto/rand"
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -12,9 +10,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-
-	"github.com/fxamacker/cbor/v2"
-	"golang.org/x/sys/unix"
 )
 
 // Update the delegated policy without exposing either credential in
@@ -111,7 +106,6 @@ type buildEvent struct {
 	Stopped  bool     `cbor:"stopped,omitempty"`
 	Released bool     `cbor:"released,omitempty"`
 	VMs      []string `cbor:"vms,omitempty"`
-	Log      []byte   `cbor:"log,omitempty"`
 	Done     bool     `cbor:"done,omitempty"`
 	Error    string   `cbor:"error,omitempty"`
 }
@@ -161,148 +155,62 @@ func handleTimingEvent(body string, timing *jobTiming, tRestored time.Time, tGue
 
 func (s *Store) launch(job Job) Extent {
 	tLaunch := time.Now()
-	status(s.events, "Pasiv: restoring shared-seed builder for "+job.Drv)
-	preboot := ""
-	if s.Current.ID != "" {
-		preboot = s.Current.descriptor()
-	}
-	pool, vms := s.ensureResults()
-	slot, lease := s.leaseResult(job.View)
-	// Keep the lease on disk across disconnects or in-flight clone_range so
-	// GC and slot reuse remain fenced until the host confirms release.
-	canRelease := false
-	defer func() {
-		if canRelease {
-			_ = os.Remove(lease)
-		}
-	}()
-	vm := vms[slot]
-	nonce := make([]byte, resultNonceSize)
-	must(rand.Read(nonce))
-	job.Nonce = nonce
-
-	conn := s.weirStream()
-	defer conn.Close()
+	timeout := time.Duration(0)
+	label := job.Drv
 	if job.Fetch != nil {
-		timer := time.AfterFunc(6*time.Minute, func() { conn.Close() })
-		defer timer.Stop()
+		timeout = 6 * time.Minute
+		label = job.Fetch.ref()
 	}
-	dec, enc := cbor.NewDecoder(conn), cbor.NewEncoder(conn)
-	assignment := base64.RawStdEncoding.EncodeToString(jsonBytes(job))
-	tRestoreStart := time.Now()
-	if job.Timing != nil {
-		job.Timing.Prep = tRestoreStart.Sub(tLaunch)
+	var extent Extent
+	var tRestoreStart, tRestored, tGuestExec, tGuestDone time.Time
+	task := Task{
+		Path:    s.builderTaskPath(),
+		Input:   jsonBytes(job),
+		View:    job.View,
+		Network: job.Network || job.Fetch != nil,
+		Timeout: timeout,
+		Label:   label,
 	}
-	check(enc.Encode(map[string]any{
-		"pool": pool, "slot": slot, "vm": vm,
-		"preboot": preboot, "job": assignment,
-		"network": job.Network || job.Fetch != nil,
-	}))
-
-	var restored buildEvent
-	if err := dec.Decode(&restored); err != nil {
-		panic(fmt.Errorf("build weir disconnected for %s: %w", job.Drv, err))
-	}
-	if restored.Error != "" {
-		canRelease = restored.Released
-		panic(fmt.Errorf("build weir failed for %s: %s", job.Drv, cleanLog([]byte(restored.Error))))
-	}
-	require(restored.Restored, "expected builder restore acknowledgement")
-	tRestored := time.Now()
-	if job.Timing != nil {
-		job.Timing.Restore = tRestored.Sub(tRestoreStart)
-	}
-	var tGuestExec, tGuestDone time.Time
-	var logTail []byte
-	emitLog := func(line []byte) {
-		cleaned := cleanLog(line)
-		if cleaned == "" {
-			return
+	if timing := job.Timing; timing != nil {
+		task.OnRestore = func() {
+			tRestoreStart = time.Now()
+			timing.Prep = tRestoreStart.Sub(tLaunch)
 		}
-		if body, ok := strings.CutPrefix(cleaned, "PASIV_TIMING_EVENT "); ok {
-			if job.Timing != nil {
-				handleTimingEvent(body, job.Timing, tRestored, &tGuestExec, &tGuestDone)
-			}
-			return
+		task.OnRestored = func() {
+			tRestored = time.Now()
+			timing.Restore = tRestored.Sub(tRestoreStart)
 		}
-		status(s.events, cleaned)
-	}
-	for {
-		var event buildEvent
-		if err := dec.Decode(&event); err != nil {
-			if len(logTail) > 0 {
-				emitLog(logTail)
-				logTail = nil
-			}
-			panic(fmt.Errorf("build weir disconnected for %s: %w", job.Drv, err))
-		}
-		if len(event.Log) > 0 {
-			logTail = append(logTail, event.Log...)
-			for {
-				idx := bytes.IndexByte(logTail, '\n')
-				if idx < 0 {
-					break
-				}
-				emitLog(logTail[:idx])
-				logTail = logTail[idx+1:]
+		task.OnStopped = func(tStopped time.Time) {
+			// The last log lines may only be drained after the VM stopped.
+			if !tGuestDone.IsZero() {
+				timing.Stop = max(0, tStopped.Sub(tGuestDone))
 			}
 		}
-		if event.Error != "" {
-			if len(logTail) > 0 {
-				emitLog(logTail)
-				logTail = nil
+	}
+	task.OnLog = func(line string) bool {
+		body, ok := strings.CutPrefix(line, "PASIV_TIMING_EVENT ")
+		if ok && job.Timing != nil {
+			handleTimingEvent(body, job.Timing, tRestored, &tGuestExec, &tGuestDone)
+		}
+		return ok
+	}
+	s.runTask(task, func(out *TaskOutput) {
+		tTransferStart := time.Now()
+		maxData := out.Limit
+		if job.Fetch != nil {
+			maxData = min(maxData, block+maxSourceNAR)
+		}
+		header := directReadAt(out.File, out.Offset, block)
+		length := packedLength(header, job.Fetch != nil, maxData)
+		extent = out.CopyToStore(length)
+		if job.Timing != nil {
+			job.Timing.CopyOrClone = time.Since(tTransferStart)
+			job.Timing.TransferMode = "copy"
+			if length > copyThreshold {
+				job.Timing.TransferMode = "clone"
 			}
-			canRelease = event.Released
-			panic(fmt.Errorf("build weir failed for %s: %s", job.Drv, cleanLog([]byte(event.Error))))
+			job.Timing.TransferBytes = length
 		}
-		if event.Stopped {
-			if len(logTail) > 0 {
-				emitLog(logTail)
-				logTail = nil
-			}
-			tStopped := time.Now()
-			if job.Timing != nil && !tGuestDone.IsZero() {
-				job.Timing.Stop = tStopped.Sub(tGuestDone)
-			}
-			canRelease = true
-			break
-		}
-	}
-
-	tTransferStart := time.Now()
-	maxData := s.ResultBytes
-	if job.Fetch != nil {
-		maxData = min(maxData, block+maxSourceNAR)
-	}
-	resultFile, header := s.openResult(slot, job.Nonce)
-	defer resultFile.Close()
-	length := packedLength(header, job.Fetch != nil, maxData)
-	offset := s.reserve(length)
-	mode := "copy"
-	if length <= copyThreshold {
-		copyResultDirect(resultFile, s.Volume, offset, length)
-		check(unix.Fadvise(int(s.f.Fd()), offset, length, unix.FADV_DONTNEED))
-		check(enc.Encode(map[string]bool{"done": true}))
-	} else {
-		mode = "clone"
-		canRelease = false
-		check(enc.Encode(map[string]int64{"offset": offset, "length": length}))
-		var done buildEvent
-		if err := dec.Decode(&done); err != nil {
-			panic(fmt.Errorf("build weir disconnected during clone for %s: %w", job.Drv, err))
-		}
-		if done.Error != "" {
-			panic(fmt.Errorf("build weir clone failed for %s: %s", job.Drv, cleanLog([]byte(done.Error))))
-		}
-		require(done.Done, "unexpected clone acknowledgement")
-		check(unix.Fadvise(int(s.f.Fd()), offset, length, unix.FADV_DONTNEED))
-	}
-	if job.Timing != nil {
-		job.Timing.CopyOrClone = time.Since(tTransferStart)
-		job.Timing.TransferMode = mode
-		job.Timing.TransferBytes = length
-	}
-	check(os.Remove(lease))
-	canRelease = false
-	return Extent{offset, length}
+	})
+	return extent
 }

@@ -61,7 +61,7 @@ func prefetch(dir, ref string) prefetched {
 
 // The disposable VM writes a fixed header followed by one NAR. No VM
 // filesystem, SQLite database or Git object is imported by the coordinator.
-func (c Config) fetchWorker(h fetchHint, nonce []byte) {
+func (c Config) fetchWorker(h fetchHint, outputOffset, outputLimit int64) {
 	dir := must(os.MkdirTemp("", "source-"))
 	defer removeFetch(dir)
 	result := prefetch(dir, h.ref())
@@ -81,21 +81,20 @@ func (c Config) fetchWorker(h fetchHint, nonce []byte) {
 			cmd.Wait()
 		}
 	}()
-	size := must(io.Copy(io.NewOffsetWriter(f, block), io.LimitReader(pipe, maxSourceNAR+1)))
-	require(size > 0 && size <= maxSourceNAR, "oversized source")
+	maxNAR := min(int64(maxSourceNAR), outputLimit-block)
+	require(maxNAR > 0, "insufficient result PMEM capacity for fetch")
+	size := must(io.Copy(io.NewOffsetWriter(f, outputOffset+block), io.LimitReader(pipe, maxNAR+1)))
+	require(size > 0 && size <= maxNAR, "oversized source")
 	check(cmd.Wait())
 	total := block + align(size)
+	require(total <= outputLimit, "fetch output exceeds result PMEM limit")
 	header := make([]byte, block)
 	le.PutUint64(header, uint64(size))
 	le.PutUint64(header[8:], result.Locked.LastModified)
 	copy(header[16:], must(base64.StdEncoding.DecodeString(result.Hash[7:])))
 	le.PutUint64(header[48:], uint64(total))
-	if len(nonce) > 0 {
-		require(len(nonce) == resultNonceSize, "invalid result nonce")
-		copy(header[resultNonceOffset:], nonce)
-	}
-	put(f, 0, header)
-	put(f, block+size, make([]byte, align(size)-size))
+	put(f, outputOffset, header)
+	put(f, outputOffset+block+size, make([]byte, align(size)-size))
 	check(f.Sync())
 }
 

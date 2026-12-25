@@ -6,12 +6,12 @@ root=
 case "$0" in /mnt/*) root=/mnt ;; esac
 state=$root/var/lib/pasiv-nix
 if [ ! -f /run/pasiv-boot ]; then
-    if [ "$1" = worker ]; then
+    if [ "$1" = task ]; then
         read -r PASIV_PREBOOT_UPTIME _ < /proc/uptime || PASIV_PREBOOT_UPTIME=
         export PASIV_PREBOOT_UPTIME
         desc=$2
         shift 2
-        set -- builder "$@"
+        set -- task "$@"
     else
         if [ "$1" = enroll ] && [ "$#" -ge 5 ]; then
             $bb mkdir -p "$state"

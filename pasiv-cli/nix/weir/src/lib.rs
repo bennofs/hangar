@@ -33,8 +33,10 @@ struct Start {
     pool: String,
     slot: u32,
     vm: String,
+    #[serde(default)]
     preboot: String,
-    job: String,
+    #[serde(default)]
+    probe: String,
     #[serde(default)]
     network: bool,
 }
@@ -52,6 +54,8 @@ struct Client {
 struct FinishRequest {
     #[serde(default)]
     done: bool,
+    #[serde(default)]
+    source_offset: u64,
     offset: Option<u64>,
     length: Option<u64>,
 }
@@ -615,7 +619,14 @@ impl Pasiv<'_> {
         Ok(())
     }
 
-    async fn clone_range(&self, source: &str, dest: &str, offset: u64, length: u64) -> Result<()> {
+    async fn clone_range(
+        &self,
+        source: &str,
+        dest: &str,
+        source_offset: u64,
+        offset: u64,
+        length: u64,
+    ) -> Result<()> {
         let local = |name| Value::Map(fields([("volume", text(name))]));
         self.call(
             "clone_range",
@@ -623,7 +634,7 @@ impl Pasiv<'_> {
                 ("vm", text(&self.cfg.owner)),
                 ("source", local(source)),
                 ("destination", local(dest)),
-                ("source_offset", Value::Integer(0)),
+                ("source_offset", Value::Integer(source_offset.into())),
                 ("destination_offset", Value::Integer(offset.into())),
                 ("length", Value::Integer(length.into())),
             ]),
@@ -632,47 +643,22 @@ impl Pasiv<'_> {
         Ok(())
     }
 
-    async fn exec_worker(&self, vm: &str, preboot: &str, job: &str) -> Result<()> {
+    async fn wait_stopped(&self, vm: &str) -> Result<()> {
         let conn = self.request(
-            "vsock",
-            fields([("vm", text(vm)), ("port", Value::Integer(1025))]),
+            "get",
+            fields([
+                ("kind", text("vm")),
+                ("id", text(vm)),
+                ("watch", Value::Bool(true)),
+            ]),
         );
-        let args = Value::Array(vec![
-            text("/bin/sh"),
-            text("-ec"),
-            text(include_str!("../../preboot.sh")),
-            text("preboot"),
-            text("worker"),
-            text(preboot),
-            text(job),
-        ]);
-        conn.send(to_vec(&fields([(
-            "Run",
-            Value::Map(fields([("args", args), ("tty", Value::Bool(false))])),
-        )]))
-        .unwrap());
-        conn.send(to_vec(&"Eof").unwrap());
         loop {
-            let Some(bytes) = conn.recv().await? else {
-                return Err(Denial::new(502, "builder exec disconnected"));
-            };
-            let mut frame: Fields = from_slice(&bytes).map_err(|_| malformed())?;
-            if let Some(Value::Text(error)) = frame.remove(&text("error")) {
-                return Err(Denial::new(502, error.chars().take(1000).collect::<String>()));
+            let mut event = reply(&conn).await?;
+            if event.get(&text("deleted")) == Some(&Value::Bool(true)) {
+                return Err(Denial::new(409, "builder disappeared during execution"));
             }
-            if let Some(Value::Integer(code)) = frame.remove(&text("Exit")) {
-                return if code == 0 {
-                    Ok(())
-                } else {
-                    Err(Denial::new(502, format!("builder exited with status {code}")))
-                };
-            }
-            if let Some(Value::Bytes(log)) = frame.remove(&text("Error")) {
-                self.ctx.respond(to_vec(&fields([("log", Value::Bytes(log))])).unwrap());
-            } else if let Some(Value::Bytes(log)) = frame.remove(&text("Data")) {
-                self.ctx.respond(to_vec(&fields([("log", Value::Bytes(log))])).unwrap());
-            } else {
-                return Err(malformed());
+            if child(&mut event, "status")?.get(&text("state")) == Some(&text("stopped")) {
+                return Ok(());
             }
         }
     }
@@ -692,7 +678,7 @@ impl Pasiv<'_> {
             slot,
             vm,
             preboot,
-            job,
+            probe,
             network,
         }: Start,
     ) -> Result<()> {
@@ -708,7 +694,11 @@ impl Pasiv<'_> {
             .and_then(|v| child(v, &volume))
             .and_then(|v| child(v, "share"))
             .is_ok_and(|share| share.get(&text(&vm)) == Some(&text("rw")));
-        let uplink = if network { "outbound" } else { "none" };
+        let uplink = if network && probe.is_empty() {
+            "outbound"
+        } else {
+            "none"
+        };
         if !self
             .is_checkpointed_builder(&vm, &volume, granted, uplink)
             .await?
@@ -722,17 +712,42 @@ impl Pasiv<'_> {
             );
             return Ok(());
         }
-        if preboot.is_empty() {
-            self.ctx.respond(
-                to_vec(&fields([
-                    ("released", Value::Bool(true)),
-                    ("error", text("invalid builder assignment")),
-                ]))
-                .unwrap(),
-            );
+        if !probe.is_empty() {
+            if let Err(e) = validate_probe(&probe) {
+                self.ctx.respond(
+                    to_vec(&fields([
+                        ("released", Value::Bool(true)),
+                        ("error", text(&e.message)),
+                    ]))
+                    .unwrap(),
+                );
+                return Ok(());
+            }
+            if let Err(e) = self
+                .call(
+                    "restore",
+                    fields([
+                        ("vm", text(&vm)),
+                        ("data", text(&format!("probe {probe}"))),
+                    ]),
+                )
+                .await
+            {
+                self.ctx.respond(
+                    to_vec(&fields([
+                        ("released", Value::Bool(true)),
+                        ("error", text(&e.message)),
+                    ]))
+                    .unwrap(),
+                );
+                return Ok(());
+            }
+            self.wait_stopped(&vm).await?;
+            self.ctx
+                .respond(to_vec(&fields([("stopped", Value::Bool(true))])).unwrap());
             return Ok(());
         }
-        if let Err(e) = validate_job(&job) {
+        if let Err(e) = validate_preboot(&preboot) {
             self.ctx.respond(
                 to_vec(&fields([
                     ("released", Value::Bool(true)),
@@ -745,7 +760,11 @@ impl Pasiv<'_> {
         if let Err(e) = self
             .call(
                 "restore",
-                fields([("vm", text(&vm)), ("reseed", Value::Bool(true))]),
+                fields([
+                    ("vm", text(&vm)),
+                    ("reseed", Value::Bool(true)),
+                    ("data", text(&format!("run {preboot}"))),
+                ]),
             )
             .await
         {
@@ -761,7 +780,7 @@ impl Pasiv<'_> {
         self.ctx
             .respond(to_vec(&fields([("restored", Value::Bool(true))])).unwrap());
 
-        if let Err(e) = self.exec_worker(&vm, &preboot, &job).await {
+        if let Err(e) = self.wait_stopped(&vm).await {
             self.stop_vm(&vm).await?;
             if network {
                 self.set_uplink(&vm, "none").await?;
@@ -775,7 +794,6 @@ impl Pasiv<'_> {
             );
             return Ok(());
         }
-        self.stop_vm(&vm).await?;
         if network {
             self.set_uplink(&vm, "none").await?;
         }
@@ -794,8 +812,9 @@ impl Pasiv<'_> {
         let Some(length) = finish.length else {
             return Err(Denial::new(400, "missing clone length"));
         };
-        validate_clone(offset, length, self.cfg.result_bytes)?;
-        self.clone_range(&volume, "store", offset, length).await?;
+        validate_clone(finish.source_offset, offset, length, self.cfg.result_bytes)?;
+        self.clone_range(&volume, "store", finish.source_offset, offset, length)
+            .await?;
         self.ctx
             .respond(to_vec(&fields([("done", Value::Bool(true))])).unwrap());
         Ok(())
@@ -1037,10 +1056,12 @@ fn grant_builder(spec: &mut Fields, vm: &str, volume: &str, size: u64) -> Result
     Ok(())
 }
 
-fn validate_clone(offset: u64, length: u64, max: u64) -> Result<()> {
+fn validate_clone(source_offset: u64, offset: u64, length: u64, max: u64) -> Result<()> {
     if length < 2 * PAGE
         || length > max
         || !length.is_multiple_of(PAGE)
+        || !source_offset.is_multiple_of(PAGE)
+        || source_offset.checked_add(length).is_none_or(|end| end > max)
         || offset < 2 * PAGE
         || !offset.is_multiple_of(PAGE)
         || offset.checked_add(length).is_none()
@@ -1050,14 +1071,24 @@ fn validate_clone(offset: u64, length: u64, max: u64) -> Result<()> {
     Ok(())
 }
 
-fn validate_job(job: &str) -> Result<()> {
-    if job.is_empty()
-        || job.len() > 128 * 1024
-        || !job
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+fn validate_preboot(preboot: &str) -> Result<()> {
+    if preboot.is_empty()
+        || preboot.len() > 512
+        || !preboot.bytes().all(|b| (0x20..=0x7e).contains(&b))
     {
-        return Err(Denial::new(400, "invalid builder assignment"));
+        return Err(Denial::new(400, "invalid preboot descriptor"));
+    }
+    Ok(())
+}
+
+fn validate_probe(probe: &str) -> Result<()> {
+    if probe.is_empty()
+        || probe.len() > 64
+        || !probe
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b':')
+    {
+        return Err(Denial::new(400, "invalid slot probe tag"));
     }
     Ok(())
 }
@@ -1299,25 +1330,31 @@ mod tests {
     #[test]
     fn reject_invalid_clone_ranges() {
         let max = 16 << 20;
-        assert!(validate_clone(8192, 8192, max).is_ok());
-        assert!(validate_clone(8192, max, max).is_ok());
-        for (off, len) in [
-            (4096, 8192),
-            (8192, 4096),
-            (8192, 8193),
-            (8192, max + 4096),
-            (u64::MAX - 4096, 8192),
+        assert!(validate_clone(0, 8192, 8192, max).is_ok());
+        assert!(validate_clone(4096, 8192, max - 4096, max).is_ok());
+        for (src, off, len) in [
+            (1, 8192, 8192),
+            (max, 8192, 8192),
+            (4096, 8192, max),
+            (0, 4096, 8192),
+            (0, 8192, 4096),
+            (0, 8192, 8193),
+            (0, 8192, max + 4096),
+            (0, u64::MAX - 4096, 8192),
         ] {
-            assert!(validate_clone(off, len, max).is_err());
+            assert!(validate_clone(src, off, len, max).is_err());
         }
     }
 
     #[test]
-    fn reject_invalid_jobs() {
-        assert!(validate_job("YWJj+1/=").is_ok());
-        assert!(validate_job("").is_err());
-        assert!(validate_job("bad job").is_err());
-        assert!(validate_job(&"a".repeat(128 * 1024 + 1)).is_err());
+    fn reject_invalid_preboot_and_probe() {
+        assert!(validate_preboot("0 4096 4096 8192 16384 /nix/store/abc 0123").is_ok());
+        assert!(validate_preboot("").is_err());
+        assert!(validate_preboot("bad\nline").is_err());
+        assert!(validate_preboot(&"a".repeat(513)).is_err());
+        assert!(validate_probe("PNSLOT01:ABCDEFGHIJKLMNOPQRSTUVWXYZ:0").is_ok());
+        assert!(validate_probe("").is_err());
+        assert!(validate_probe("bad tag").is_err());
     }
 
     #[test]
@@ -1327,7 +1364,6 @@ mod tests {
             ("slot", Value::Integer(0)),
             ("vm", text("00001")),
             ("preboot", text("desc")),
-            ("job", text("YWJj")),
         ]))
         .unwrap();
         assert!(!from_slice::<Start>(&base).unwrap().network);
@@ -1337,7 +1373,6 @@ mod tests {
             ("slot", Value::Integer(0)),
             ("vm", text("00001")),
             ("preboot", text("desc")),
-            ("job", text("YWJj")),
             ("network", Value::Bool(true)),
         ]))
         .unwrap();

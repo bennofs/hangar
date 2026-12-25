@@ -34,7 +34,6 @@
           # Recreate the relative Cargo dependency without copying the server.
           postUnpack = ''
             mkdir -p pasiv-cli/nix weirwall
-            cp ${./preboot.sh} pasiv-cli/nix/preboot.sh
             cp -R ${../../weirwall/weir} weirwall/weir
             mv "$sourceRoot" pasiv-cli/nix/weir
             sourceRoot=pasiv-cli/nix/weir

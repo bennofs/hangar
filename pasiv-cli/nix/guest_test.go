@@ -1,7 +1,6 @@
 package pasivnix
 
 import (
-	"encoding/base64"
 	"encoding/json"
 	"io"
 	"net"
@@ -46,18 +45,25 @@ func TestGuest(t *testing.T) {
 		check(os.WriteFile("/tmp/subtree/sub/file", []byte("nested"), 0444))
 		check(os.Symlink("relative", "/tmp/link"))
 		s.publish(map[string]*Object{extra: s.local("/etc/passwd"), dir: s.local("/tmp/subtree"), link: s.local("/tmp/link"), covered: s.local("/etc/group")})
-		check(os.WriteFile(c.Result, nil, 0600))
+		f := must(os.Create(c.Result))
+		check(f.Truncate(4 << 20))
+		check(f.Close())
 		worker := Config{State: "/state/worker", Role: "builder", Volume: c.Volume, Result: c.Result}
 		check(os.WriteFile("/tmp/worker.json", jsonBytes(worker), 0600))
 		job := Job{Drv: drv, Outputs: []string{obj.Plan.Outputs["out"].Path}, View: s.view(0)}
-		cmd := exec.Command("pasiv-nix-builder", base64.RawStdEncoding.EncodeToString(jsonBytes(job)))
+		hdr := buildTaskHeader(4<<20, Task{Path: "/nix/store/pasiv-nix-builder", Input: jsonBytes(job), View: job.View}, make([]byte, resultNonceSize))
+		rf, direct := openDirect(c.Result, os.O_RDWR)
+		writeTaskSetup(rf, direct, hdr, jsonBytes(job))
+		check(rf.Close())
+		cmd := exec.Command("pasiv-nix-builder")
 		cmd.Env = append(os.Environ(), "PASIV_NIX_CONFIG=/tmp/worker.json")
 		cmd.SysProcAttr = &syscall.SysProcAttr{Cloneflags: unix.CLONE_NEWNS}
 		cmd.Stderr = os.Stderr
 		check(cmd.Run())
-		f := must(os.Open(c.Result))
+		f = must(os.Open(c.Result))
 		defer f.Close()
-		tree := unpack(f, 0, must(f.Stat()).Size(), 1)[0]
+		length := packedLength(directReadAt(f, hdr.OutputOffset, block), false, hdr.OutputLimit)
+		tree := unpack(f, hdr.OutputOffset, length, 1)[0]
 		require(string(readAt(f, tree.Offset, tree.Size)) == "ok\n", "incorrect build result")
 		testGuestDaemon(t, c)
 		return
@@ -268,16 +274,22 @@ func (tree heldTree) checkRemoved(t *testing.T) {
 func testGuestDaemon(t *testing.T, coordinator Config) {
 	coordinator.Role = "coordinator"
 	coordinator.ResultBytes = 4 << 20
-	testWeir(t, &coordinator, func(slot int, resultPath, encoded string, enc *cbor.Encoder, dec *cbor.Decoder) {
+	testWeir(t, &coordinator, func(slot int, resultPath string, enc *cbor.Encoder, dec *cbor.Decoder) {
 		check(enc.Encode(buildEvent{Restored: true}))
+		hdr, input := readTaskHeaderAndInput(resultPath)
 		var job Job
-		check(json.Unmarshal(must(base64.RawStdEncoding.DecodeString(encoded)), &job))
+		check(json.Unmarshal(input, &job))
 		require(strings.HasSuffix(job.Drv, "-proxied.drv"), "unexpected assignment")
 		check(os.WriteFile("/tmp/fixture", []byte("from-weir"), 0444))
 		f := must(os.OpenFile(resultPath, os.O_RDWR, 0))
-		pack(f, []string{"/tmp/fixture"})
+		packAt(f, hdr.OutputOffset, []string{"/tmp/fixture"})
 		check(f.Sync())
 		check(f.Close())
+		rf, direct := openDirect(resultPath, os.O_RDWR)
+		ring := newTaskRingWriter(rf, direct, hdr)
+		ring.finish(0)
+		ring.close()
+		check(rf.Close())
 		check(enc.Encode(buildEvent{Stopped: true}))
 		finishTestWeir(coordinator, resultPath, enc, dec)
 	})

@@ -8,21 +8,12 @@ import (
 )
 
 const (
-	resultNonceSize   = 16
-	resultNonceOffset = block - resultNonceSize
-	maxResultSlots    = 16
+	resultNonceSize = 16
+	maxResultSlots  = 16
 	// Measured crossover: O_DIRECT PMEM-to-PMEM copy beats Weirwall + Pasiv
 	// clone_range for outputs up to 2 MiB (~0.01-0.88 ms vs ~0.55 ms + weir RPC).
 	copyThreshold = int64(2 << 20)
 )
-
-func stampResultNonce(f *os.File, nonce []byte) {
-	if len(nonce) == 0 {
-		return
-	}
-	require(len(nonce) == resultNonceSize, "invalid result nonce")
-	put(f, resultNonceOffset, nonce)
-}
 
 func alignedBuf(n int) ([]byte, func()) {
 	size := int(align(int64(n)))
@@ -58,7 +49,23 @@ func directReadAt(f *os.File, off, n int64) []byte {
 	return out
 }
 
-func copyResultDirect(src *os.File, dstPath string, dstOffset, length int64) {
+func directWriteAt(f *os.File, direct bool, off int64, data []byte) {
+	n := int64(len(data))
+	require(off%block == 0 && n > 0 && n%block == 0, "unaligned direct write")
+	buf, free := alignedBuf(int(n))
+	defer free()
+	copy(buf[:n], data)
+	for pos := int64(0); pos < n; {
+		k, err := f.WriteAt(buf[pos:n], off+pos)
+		check(err)
+		pos += int64(k)
+	}
+	if !direct {
+		check(f.Sync())
+	}
+}
+
+func copyResultDirectAt(src *os.File, srcOffset int64, dstPath string, dstOffset, length int64) {
 	dst, direct := openDirect(dstPath, os.O_RDWR)
 	defer dst.Close()
 	chunk := int(min(length, 1<<20))
@@ -67,7 +74,7 @@ func copyResultDirect(src *os.File, dstPath string, dstOffset, length int64) {
 	for pos := int64(0); pos < length; {
 		n := int(min(int64(chunk), length-pos))
 		for read := 0; read < n; {
-			k, err := src.ReadAt(buf[read:n], pos+int64(read))
+			k, err := src.ReadAt(buf[read:n], srcOffset+pos+int64(read))
 			check(err)
 			read += k
 		}

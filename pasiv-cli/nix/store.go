@@ -3,7 +3,6 @@ package pasivnix
 import (
 	"bytes"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"github.com/fxamacker/cbor/v2"
 	"golang.org/x/sys/unix"
@@ -302,54 +301,6 @@ func config() Config {
 	return c
 }
 
-func tryReadResultHeader(path string) (*os.File, []byte) {
-	f, err := os.OpenFile(path, os.O_RDONLY|unix.O_DIRECT, 0)
-	if errors.Is(err, unix.EINVAL) {
-		f, err = os.OpenFile(path, os.O_RDONLY, 0)
-	}
-	if err != nil {
-		return nil, nil
-	}
-	buf, free := alignedBuf(block)
-	defer free()
-	for pos := 0; pos < block; {
-		k, err := f.ReadAt(buf[pos:block], int64(pos))
-		if err != nil {
-			f.Close()
-			return nil, nil
-		}
-		pos += k
-	}
-	header := make([]byte, block)
-	copy(header, buf[:block])
-	return f, header
-}
-
-func openResultFrom(candidates []string, nonce []byte) (*os.File, []byte, string) {
-	require(len(nonce) == resultNonceSize, "invalid result nonce")
-	var match *os.File
-	var matchHeader []byte
-	var matchPath string
-	for _, path := range candidates {
-		f, header := tryReadResultHeader(path)
-		if f == nil {
-			continue
-		}
-		if bytes.Equal(header[resultNonceOffset:resultNonceOffset+resultNonceSize], nonce) {
-			if match != nil {
-				f.Close()
-				match.Close()
-				panic("ambiguous builder result PMEM")
-			}
-			match, matchHeader, matchPath = f, header, path
-		} else {
-			f.Close()
-		}
-	}
-	require(match != nil, "missing builder result PMEM")
-	return match, matchHeader, matchPath
-}
-
 func (c Config) resultCandidates() []string {
 	require(c.ResultBytes >= 2<<20 && c.ResultBytes%(2<<20) == 0, "invalid PMEM size")
 	var paths []string
@@ -365,28 +316,6 @@ func (c Config) resultCandidates() []string {
 		paths = append(paths, dev)
 	}
 	return paths
-}
-
-func (c Config) openResult(slot int, nonce []byte) (*os.File, []byte) {
-	if slot < len(c.ResultFiles) && c.ResultFiles[slot] != "" {
-		f, _ := openDirect(c.ResultFiles[slot], os.O_RDONLY)
-		return f, directReadAt(f, 0, block)
-	}
-	if c.poolSlots != nil {
-		if cached := c.poolSlots.cachedDevice(slot); cached != "" {
-			if f, header := tryReadResultHeader(cached); f != nil {
-				if bytes.Equal(header[resultNonceOffset:resultNonceOffset+resultNonceSize], nonce) {
-					return f, header
-				}
-				f.Close()
-			}
-		}
-	}
-	f, header, path := openResultFrom(c.resultCandidates(), nonce)
-	if c.poolSlots != nil {
-		c.poolSlots.cacheDevice(slot, path)
-	}
-	return f, header
 }
 
 func builderResultDevice(base, volumeBytes int64) string {

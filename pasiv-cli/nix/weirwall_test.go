@@ -17,7 +17,7 @@ import (
 
 // Test the real HTTP upgrade, authorization headers, result-slot handling and
 // CBOR transaction. This fixture also exercises the daemon in the guest test.
-func testWeir(t *testing.T, c *Config, run func(slot int, resultPath, job string, enc *cbor.Encoder, dec *cbor.Decoder)) {
+func testWeir(t *testing.T, c *Config, run func(slot int, resultPath string, enc *cbor.Encoder, dec *cbor.Decoder)) {
 	t.Helper()
 	if c.ResultBytes == 0 {
 		c.ResultBytes = 4 << 20
@@ -79,8 +79,7 @@ func testWeir(t *testing.T, c *Config, run func(slot int, resultPath, job string
 			return
 		}
 		slot := int(request["slot"].(uint64))
-		job, _ := request["job"].(string)
-		run(slot, c.ResultFiles[slot], job, enc, dec)
+		run(slot, c.ResultFiles[slot], enc, dec)
 	})
 	server := httptest.NewServer(mux)
 	c.WeirwallURL = server.URL
@@ -95,13 +94,17 @@ func finishTestWeir(c Config, resultPath string, enc *cbor.Encoder, dec *cbor.De
 	if done, ok := finish["done"].(bool); ok && done {
 		return false
 	}
+	var srcOffset int64
+	if raw, ok := finish["source_offset"].(uint64); ok {
+		srcOffset = int64(raw)
+	}
 	offset := int64(finish["offset"].(uint64))
 	length := int64(finish["length"].(uint64))
 	src := must(os.Open(resultPath))
 	defer src.Close()
 	dst := must(os.OpenFile(c.Volume, os.O_RDWR, 0))
 	defer dst.Close()
-	must(io.CopyN(io.NewOffsetWriter(dst, offset), src, length))
+	must(io.CopyN(io.NewOffsetWriter(dst, offset), io.NewSectionReader(src, srcOffset, length), length))
 	check(dst.Sync())
 	check(enc.Encode(buildEvent{Done: true}))
 	return true
@@ -135,7 +138,7 @@ func TestInstallPolicy(t *testing.T) {
 }
 
 func TestWeir(t *testing.T) {
-	for _, mode := range []string{"copy-small", "reflink-large", "failed", "denied", "crashed", "bad-header", "no-ack"} {
+	for _, mode := range []string{"copy-small", "reflink-large", "failed", "nonzero-exit", "no-status", "denied", "crashed", "bad-header", "no-ack"} {
 		t.Run(mode, func(t *testing.T) {
 			s := fixture(t)
 			s.ResultBytes = 8 << 20
@@ -143,19 +146,44 @@ func TestWeir(t *testing.T) {
 			s.events = &events
 			var didClone atomic.Bool
 			finished := make(chan struct{})
-			testWeir(t, &s.Config, func(slot int, resultPath, _ string, enc *cbor.Encoder, dec *cbor.Decoder) {
+			testWeir(t, &s.Config, func(slot int, resultPath string, enc *cbor.Encoder, dec *cbor.Decoder) {
 				defer close(finished)
 				if mode == "denied" {
 					check(enc.Encode(map[string]any{"error": "builder denied", "code": 403}))
 					return
 				}
 				check(enc.Encode(buildEvent{Restored: true}))
-				check(enc.Encode(buildEvent{Log: []byte("build log\x1b\n")}))
+				hdr, _ := readTaskHeaderAndInput(resultPath)
+				f, direct := openDirect(resultPath, os.O_RDWR)
+				ring := newTaskRingWriter(f, direct, hdr)
+				_, _ = ring.Write([]byte("build log\x1b\n"))
 				if mode == "failed" {
+					ring.flushPage()
+					ring.writeStatus(taskStateRunning, 0)
+					ring.close()
+					check(f.Close())
 					check(enc.Encode(buildEvent{Error: "worker failed", Released: true}))
 					return
 				}
 				if mode == "crashed" {
+					ring.flushPage()
+					ring.writeStatus(taskStateRunning, 0)
+					ring.close()
+					check(f.Close())
+					return
+				}
+				if mode == "nonzero-exit" {
+					ring.finish(42)
+					ring.close()
+					check(f.Close())
+					check(enc.Encode(buildEvent{Stopped: true}))
+					return
+				}
+				if mode == "no-status" {
+					ring.flushPage()
+					ring.close()
+					check(f.Close())
+					check(enc.Encode(buildEvent{Stopped: true}))
 					return
 				}
 				dir := t.TempDir()
@@ -164,12 +192,16 @@ func TestWeir(t *testing.T) {
 					payload = make([]byte, copyThreshold+block)
 				}
 				check(os.WriteFile(dir+"/out", payload, 0644))
-				f := must(os.OpenFile(resultPath, os.O_RDWR, 0))
-				pack(f, []string{dir + "/out"})
-				check(f.Sync())
-				if mode == "bad-header" {
-					check(f.Truncate(0))
+				outFile := must(os.OpenFile(resultPath, os.O_RDWR, 0))
+				if mode != "bad-header" {
+					packAt(outFile, hdr.OutputOffset, []string{dir + "/out"})
+				} else {
+					put(outFile, hdr.OutputOffset, make([]byte, block))
 				}
+				check(outFile.Sync())
+				check(outFile.Close())
+				ring.finish(0)
+				ring.close()
 				check(f.Close())
 				check(enc.Encode(buildEvent{Stopped: true}))
 				if mode == "no-ack" {
@@ -210,14 +242,15 @@ func TestWeir(t *testing.T) {
 				rejected(t, func() { launch() })
 			}
 			free := len(must(os.ReadDir(s.State+"/builders"))) == 0
-			wantFree := mode == "copy-small" || mode == "reflink-large" || mode == "failed" || mode == "bad-header"
+			wantFree := mode == "copy-small" || mode == "reflink-large" || mode == "failed" || mode == "nonzero-exit" || mode == "no-status" || mode == "bad-header"
 			if free != wantFree {
 				t.Fatalf("unexpected lease state for %s: free=%v want=%v", mode, free, wantFree)
 			}
 			f := must(os.Open(s.State + "/builder-grants.lock"))
 			defer f.Close()
 			check(unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB))
-			if mode != "denied" && mode != "bad-header" && (!strings.Contains(events.String(), "build log") || strings.Contains(events.String(), "001b")) {
+			if mode != "denied" && mode != "bad-header" && mode != "crashed" && mode != "no-status" &&
+				(!strings.Contains(events.String(), "build log") || strings.Contains(events.String(), "001b")) {
 				t.Fatal(events.String())
 			}
 		})
@@ -344,50 +377,98 @@ func TestPlanFixedAndLaunchNetwork(t *testing.T) {
 	}
 }
 
-func TestOpenResultFromEqualSizedDevices(t *testing.T) {
-	dir := t.TempDir()
-	const size = 4 << 20
-	paths := make([]string, 3)
-	for i := range paths {
-		paths[i] = fmt.Sprintf("%s/pmem%d", dir, i)
-		f := must(os.Create(paths[i]))
-		check(f.Truncate(size))
-		check(f.Close())
+func TestTaskHeaderRingBufferAndGenericTask(t *testing.T) {
+	// Slot tag round-trip.
+	pool := "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+	tag := make([]byte, block)
+	copy(tag, slotTag(pool, 7))
+	if slot, ok := parseSlotTag(tag, pool); !ok || slot != 7 {
+		t.Fatalf("unexpected slot tag parse: %d %v", slot, ok)
+	}
+	if _, ok := parseSlotTag(tag, "WRONGPOOL00000000000000000"); ok {
+		t.Fatal("accepted slot tag from different pool")
 	}
 
-	// Write packed outputs with distinct nonces to two equal-sized devices.
-	outDir := t.TempDir()
-	check(os.WriteFile(outDir+"/a", []byte("alpha"), 0644))
-	check(os.WriteFile(outDir+"/b", []byte("beta"), 0644))
-	nonce0 := []byte("0123456789abcdef")
-	nonce2 := []byte("fedcba9876543210")
+	// Ring buffer streaming + wrap-around.
+	path := t.TempDir() + "/pmem1"
+	f := must(os.Create(path))
+	check(f.Truncate(4 << 20))
+	check(f.Close())
 
-	f0 := must(os.OpenFile(paths[0], os.O_RDWR, 0))
-	pack(f0, []string{outDir + "/a"})
-	stampResultNonce(f0, nonce0)
-	check(f0.Close())
+	nonce := []byte("0123456789abcdef")
+	hdr := buildTaskHeader(4<<20, Task{
+		Path:  "/nix/store/00000000000000000000000000000000-custom-task",
+		Input: []byte("custom-user-payload"),
+	}, nonce)
+	hdr.LogSize = 2 * block // Small ring to force wrap-around.
+	hdr.OutputOffset = hdr.LogOffset + hdr.LogSize
 
-	f2 := must(os.OpenFile(paths[2], os.O_RDWR, 0))
-	pack(f2, []string{outDir + "/b"})
-	stampResultNonce(f2, nonce2)
-	check(f2.Close())
+	rw, direct := openDirect(path, os.O_RDWR)
+	defer rw.Close()
+	writeTaskSetup(rw, direct, hdr, []byte("custom-user-payload"))
 
-	gotFile, gotHeader, gotPath := openResultFrom(paths, nonce2)
-	gotFile.Close()
-	if gotPath != paths[2] || !bytes.Equal(gotHeader[resultNonceOffset:resultNonceOffset+resultNonceSize], nonce2) {
-		t.Fatalf("matched wrong device: %s", gotPath)
-	}
-	if packedLength(gotHeader, false, size) != 3*block {
-		t.Fatalf("unexpected packed length: %d", packedLength(gotHeader, false, size))
+	gotHdr, gotInput := readTaskHeaderAndInput(path)
+	if gotHdr.TaskPath != hdr.TaskPath || string(gotInput) != "custom-user-payload" {
+		t.Fatalf("header/input mismatch: %+v %q", gotHdr, gotInput)
 	}
 
-	// Missing nonce is rejected.
-	rejected(t, func() { openResultFrom(paths, []byte("aaaaaaaaaaaaaaaa")) })
+	w := newTaskRingWriter(rw, direct, hdr)
+	defer w.close()
+	var lines []string
+	r := &taskRingReader{
+		f:         rw,
+		logOffset: hdr.LogOffset,
+		logSize:   hdr.LogSize,
+		nonce:     nonce,
+		emit:      func(b []byte) { lines = append(lines, string(b)) },
+	}
+	_, _ = w.Write([]byte("line1\npart"))
+	w.writeStatus(taskStateRunning, 0)
+	r.drain(false)
+	if len(lines) != 1 || lines[0] != "line1" {
+		t.Fatalf("unexpected live drain: %v", lines)
+	}
+	// Overflow the 8 KiB ring buffer before the next drain.
+	_, _ = w.Write([]byte("ial\n" + strings.Repeat("x", 3*block) + "\ntail-line"))
+	w.finish(0)
+	st, ok := r.drain(true)
+	if !ok || st.State != taskStateDone || st.ExitCode != 0 {
+		t.Fatalf("unexpected final status: %+v %v", st, ok)
+	}
+	if len(lines) < 2 || !strings.Contains(lines[1], "wrapped") || lines[len(lines)-1] != "tail-line" {
+		t.Fatalf("unexpected wrapped lines: %v", lines)
+	}
 
-	// Duplicate nonce across two devices is rejected as ambiguous.
-	f1 := must(os.OpenFile(paths[1], os.O_RDWR, 0))
-	pack(f1, []string{outDir + "/a"})
-	stampResultNonce(f1, nonce2)
-	check(f1.Close())
-	rejected(t, func() { openResultFrom(paths, nonce2) })
+	// Generic runTask with custom input and custom output format.
+	s := fixture(t)
+	s.ResultBytes = 4 << 20
+	check(os.MkdirAll(s.State+"/builders", 0700))
+	testWeir(t, &s.Config, func(slot int, resultPath string, enc *cbor.Encoder, dec *cbor.Decoder) {
+		check(enc.Encode(buildEvent{Restored: true}))
+		h, in := readTaskHeaderAndInput(resultPath)
+		require(h.TaskPath == "/nix/store/00000000000000000000000000000000-echo", "unexpected task path")
+		rf, rDirect := openDirect(resultPath, os.O_RDWR)
+		rw2 := newTaskRingWriter(rf, rDirect, h)
+		_, _ = rw2.Write([]byte("echoing\n"))
+		out := make([]byte, block)
+		copy(out, "OUT:"+string(in))
+		directWriteAt(rf, rDirect, h.OutputOffset, out)
+		rw2.finish(0)
+		rw2.close()
+		check(rf.Close())
+		check(enc.Encode(buildEvent{Stopped: true}))
+		finishTestWeir(s.Config, resultPath, enc, dec)
+	})
+	s.resizeWorkers(1)
+	var gotOut string
+	s.runTask(Task{
+		Path:  "/nix/store/00000000000000000000000000000000-echo",
+		Input: []byte("hello-task"),
+	}, func(out *TaskOutput) {
+		raw := directReadAt(out.File, out.Offset, block)
+		gotOut = string(bytes.TrimRight(raw, "\x00"))
+	})
+	if gotOut != "OUT:hello-task" {
+		t.Fatalf("unexpected generic task output: %q", gotOut)
+	}
 }

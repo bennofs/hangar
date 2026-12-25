@@ -1,7 +1,6 @@
 package pasivnix
 
 import (
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -28,11 +27,17 @@ func readUptime() (float64, bool) {
 }
 
 func (c Config) Builder(argv []string) {
-	require(len(argv) == 1, "expected one build argument")
+	if len(argv) == 1 && argv[0] == "supervisor" {
+		c.TaskSupervisor()
+		return
+	}
+	require(len(argv) == 0, "unexpected builder arguments")
+	dev := c.builderResultDevice()
+	hdr, input := readTaskHeaderAndInput(dev)
 	var job Job
-	check(json.Unmarshal(must(base64.RawStdEncoding.DecodeString(argv[0])), &job))
+	check(json.Unmarshal(input, &job))
 	if job.Fetch != nil {
-		c.fetchWorker(*job.Fetch, job.Nonce)
+		c.fetchWorker(*job.Fetch, hdr.OutputOffset, hdr.OutputLimit)
 		return
 	}
 	var prebootToExec time.Duration
@@ -60,9 +65,9 @@ func (c Config) Builder(argv []string) {
 		require(slices.Contains(built, p), "unexpected output path")
 	}
 	tPack := time.Now()
-	f := must(os.OpenFile(c.builderResultDevice(), os.O_RDWR, 0))
-	pack(f, job.Outputs)
-	stampResultNonce(f, job.Nonce)
+	f := must(os.OpenFile(dev, os.O_RDWR, 0))
+	total := packAt(f, hdr.OutputOffset, job.Outputs)
+	require(total <= hdr.OutputLimit, "packed build output exceeds result PMEM limit")
 	// Flush the shared result device before handing it to the coordinator.
 	check(f.Sync())
 	check(f.Close())

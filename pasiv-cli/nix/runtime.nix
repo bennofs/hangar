@@ -9,4 +9,5 @@ in pkgs.runCommand "pasiv-runtime" {} ''
   echo '${path}' > "$out/path"
   cp ${./nix-boot.sh} "$out/boot"
   chmod +x "$out/boot"
+  ln -s ${builder}/bin/pasiv-nix-builder "$out/builder"
 ''

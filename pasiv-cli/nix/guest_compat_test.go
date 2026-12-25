@@ -25,27 +25,38 @@ func guestWorkers(t *testing.T) *atomic.Int32 {
 	c := Config{State: "/state/coordinator", Role: "coordinator", Volume: "/dev/pmem0", Clients: []string{os.Getenv("PN_WRITER")}, ResultBytes: 8 << 20}
 	check(os.Mkdir(c.State, 0700))
 	var jobs atomic.Int32
-	testWeir(t, &c, func(slot int, resultPath, encoded string, enc *cbor.Encoder, dec *cbor.Decoder) {
+	testWeir(t, &c, func(slot int, resultPath string, enc *cbor.Encoder, dec *cbor.Decoder) {
 		jobs.Add(1)
 		check(enc.Encode(buildEvent{Restored: true}))
+		hdr, _ := readTaskHeaderAndInput(resultPath)
 		d := must(os.MkdirTemp("/state", "worker"))
 		defer os.RemoveAll(d)
 		worker := Config{State: d, Role: "builder", Volume: c.Volume, Result: resultPath}
 		check(os.WriteFile(d+"/config", jsonBytes(worker), 0600))
-		var stderr bytes.Buffer
-		cmd := exec.Command("pasiv-nix-builder", encoded)
+		rf, direct := openDirect(resultPath, os.O_RDWR)
+		ring := newTaskRingWriter(rf, direct, hdr)
+		ring.writeStatus(taskStateRunning, 0)
+		cmd := exec.Command("pasiv-nix-builder")
 		cmd.Env = append(os.Environ(), "PASIV_NIX_CONFIG="+d+"/config", "NIX_REMOTE=local", "NIX_LOG_DIR="+d+"/log")
 		cmd.SysProcAttr = &syscall.SysProcAttr{Cloneflags: unix.CLONE_NEWNS}
-		cmd.Stderr = &stderr
+		cmd.Stdout = ring
+		cmd.Stderr = ring
 		err := cmd.Run()
-		if stderr.Len() > 0 {
-			check(enc.Encode(buildEvent{Log: stderr.Bytes()}))
-		}
+		code := int64(0)
 		if err != nil {
-			check(enc.Encode(buildEvent{Error: err.Error(), Released: true}))
+			if exitErr, ok := err.(*exec.ExitError); ok {
+				code = int64(exitErr.ExitCode())
+			} else {
+				code = -1
+			}
+		}
+		ring.finish(code)
+		ring.close()
+		check(rf.Close())
+		check(enc.Encode(buildEvent{Stopped: true}))
+		if code != 0 {
 			return
 		}
-		check(enc.Encode(buildEvent{Stopped: true}))
 		finishTestWeir(c, resultPath, enc, dec)
 	})
 	startGuestDaemon(t, c)

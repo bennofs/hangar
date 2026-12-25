@@ -33,7 +33,6 @@ type Job struct {
 	Network bool       `json:"-"`
 	Timings bool       `json:",omitempty"`
 	Timing  *jobTiming `json:"-"`
-	Nonce   []byte     `json:",omitempty"`
 	Drv     string
 	Outputs []string
 	View    View
