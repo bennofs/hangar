@@ -243,6 +243,20 @@ func (c Config) refreshBoot() {
 	}
 }
 
+var syncVolume = (*os.File).Sync
+
+func (s *Store) releaseLayer() Layer {
+	if len(s.pendingLayers()) == 0 {
+		return s.Merged
+	}
+	var end int64
+	require(s.catalog.load("tail", &end), "missing allocation journal")
+	// Flush buffered volume writes before dm-linear reads PMEM directly.
+	meta := s.append(image(s.Objects, end))
+	check(syncVolume(s.f))
+	return Layer{Meta: meta, Data: end}
+}
+
 // Use a private store database so a coordinator upgrade can substitute
 // already published paths without exposing its own writable store to clients.
 // Run under unshare -m: even SIGKILL tears down the mount with the process.
@@ -252,13 +266,7 @@ func (s *Store) buildRelease(src string) string {
 	dir := must(os.MkdirTemp(s.State, "upgrade-cache-"))
 	defer os.RemoveAll(dir)
 	s.loadRegistrations(dir, nil, s.Objects)
-	layer := s.Merged
-	if len(s.pendingLayers()) > 0 {
-		var end int64
-		require(s.catalog.load("tail", &end), "missing allocation journal")
-		layer = s.layer(s.Objects, end)
-	}
-	fd := s.lower(layer, s.Volume)
+	fd := s.lower(s.releaseLayer(), s.Volume)
 	defer unix.Close(fd)
 	mount := dir + "/nix/store"
 	check(unix.MoveMount(fd, "", unix.AT_FDCWD, mount, unix.MOVE_MOUNT_F_EMPTY_PATH))
