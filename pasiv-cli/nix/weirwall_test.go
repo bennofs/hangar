@@ -15,7 +15,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// Test the real HTTP upgrade, authorization headers, PMEM slot protocol and
+// Test the real HTTP upgrade, authorization headers, result-slot handling and
 // CBOR transaction. This fixture also exercises the daemon in the guest test.
 func testWeir(t *testing.T, c *Config, run func(slot int, resultPath, job string, enc *cbor.Encoder, dec *cbor.Decoder)) {
 	t.Helper()
@@ -44,6 +44,7 @@ func testWeir(t *testing.T, c *Config, run func(slot int, resultPath, job string
 	})
 	var calls atomic.Int32
 	var nextVM atomic.Int32
+	poolVMs := map[string][]string{}
 	mux.HandleFunc("GET /stream", func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer access_test" || r.Header.Get("Upgrade") != "weirwall/1" {
 			http.Error(w, "invalid stream", 403)
@@ -62,13 +63,9 @@ func testWeir(t *testing.T, c *Config, run func(slot int, resultPath, job string
 		var request map[string]any
 		check(dec.Decode(&request))
 		if rawSlots, ok := request["slots"]; ok && rawSlots != nil {
+			pool := request["pool"].(string)
 			n := int(rawSlots.(uint64))
-			var existing []string
-			if list, ok := request["vms"].([]any); ok {
-				for _, v := range list {
-					existing = append(existing, v.(string))
-				}
-			}
+			existing := poolVMs[pool]
 			vms := make([]string, n)
 			for i := range n {
 				if i < len(existing) && existing[i] != "" {
@@ -77,6 +74,7 @@ func testWeir(t *testing.T, c *Config, run func(slot int, resultPath, job string
 					vms[i] = fmt.Sprintf("%08x", nextVM.Add(1))
 				}
 			}
+			poolVMs[pool] = vms
 			check(enc.Encode(buildEvent{Done: true, VMs: vms}))
 			return
 		}
@@ -137,7 +135,7 @@ func TestInstallPolicy(t *testing.T) {
 }
 
 func TestWeir(t *testing.T) {
-	for _, mode := range []string{"copy-small", "reflink-large", "failed", "denied", "crashed", "bad-header"} {
+	for _, mode := range []string{"copy-small", "reflink-large", "failed", "denied", "crashed", "bad-header", "no-ack"} {
 		t.Run(mode, func(t *testing.T) {
 			s := fixture(t)
 			s.ResultBytes = 8 << 20
@@ -154,7 +152,7 @@ func TestWeir(t *testing.T) {
 				check(enc.Encode(buildEvent{Restored: true}))
 				check(enc.Encode(buildEvent{Log: []byte("build log\x1b\n")}))
 				if mode == "failed" {
-					check(enc.Encode(buildEvent{Error: "worker failed", Stopped: true}))
+					check(enc.Encode(buildEvent{Error: "worker failed", Released: true}))
 					return
 				}
 				if mode == "crashed" {
@@ -162,7 +160,7 @@ func TestWeir(t *testing.T) {
 				}
 				dir := t.TempDir()
 				payload := make([]byte, 128)
-				if mode == "reflink-large" {
+				if mode == "reflink-large" || mode == "no-ack" {
 					payload = make([]byte, copyThreshold+block)
 				}
 				check(os.WriteFile(dir+"/out", payload, 0644))
@@ -174,6 +172,9 @@ func TestWeir(t *testing.T) {
 				}
 				check(f.Close())
 				check(enc.Encode(buildEvent{Stopped: true}))
+				if mode == "no-ack" {
+					return
+				}
 				didClone.Store(finishTestWeir(s.Config, resultPath, enc, dec))
 			})
 			check(os.MkdirAll(s.State+"/builders", 0700))
@@ -209,8 +210,9 @@ func TestWeir(t *testing.T) {
 				rejected(t, func() { launch() })
 			}
 			free := len(must(os.ReadDir(s.State+"/builders"))) == 0
-			if !free {
-				t.Fatalf("unexpected lease state for %s: free=%v", mode, free)
+			wantFree := mode == "copy-small" || mode == "reflink-large" || mode == "failed" || mode == "bad-header"
+			if free != wantFree {
+				t.Fatalf("unexpected lease state for %s: free=%v want=%v", mode, free, wantFree)
 			}
 			f := must(os.Open(s.State + "/builder-grants.lock"))
 			defer f.Close()
@@ -274,10 +276,10 @@ func TestResultPool(t *testing.T) {
 		t.Fatal("failed to grow after restart")
 	}
 
-	// Release upgrade retires existing builder VMs and checkpoints fresh ones.
+	// Re-checking the pool keeps existing shared-seed builder VMs intact.
 	oldVM0 := s.poolSlots.vms[0]
-	_, nextVMs := s.ensureResults("new-release-descriptor")
-	if nextVMs[0] == oldVM0 {
-		t.Fatal("did not replace builder VMs on release change")
+	_, nextVMs := s.ensureResults()
+	if nextVMs[0] != oldVM0 {
+		t.Fatal("unexpectedly replaced builder VMs")
 	}
 }

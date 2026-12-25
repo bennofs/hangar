@@ -309,13 +309,14 @@ fn ensure_seed(c: &Catalog, store: &Value, progress: &Progress) -> Result<Value>
         );
         loop {
             let frame: Value = crate::recv(&mut stream)?;
-            if frame.get("type").is_none() {
-                vm = frame;
-                break;
-            }
-            if frame["type"] == "done" {
-                vm = frame["vm"].clone();
-                break;
+            match frame["type"].as_str() {
+                Some("captured") => continue,
+                Some("done") => {
+                    ensure!(frame["vm"].is_object(), "Missing VM in checkpoint reply");
+                    vm = frame["vm"].clone();
+                    break;
+                }
+                _ => bail!("Unexpected checkpoint frame"),
             }
         }
         vm = c.api.mutate("stop", &vm, json!({}))?;
@@ -467,7 +468,7 @@ pub(super) fn ensure_running(
             wasm.as_deref().context("Missing Nix Weirwall policy")?,
             json!({
                 "namespace":api.namespace, "client_namespace":c.api.namespace,
-                "owner":vm["vm"], "result_bytes":16u64<<30, "initrd_builder":true
+                "owner":vm["vm"], "result_bytes":16u64<<30
             }),
         )
     };

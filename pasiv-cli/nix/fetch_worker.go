@@ -61,7 +61,7 @@ func prefetch(dir, ref string) prefetched {
 
 // The disposable VM writes a fixed header followed by one NAR. No VM
 // filesystem, SQLite database or Git object is imported by the coordinator.
-func (c Config) fetchWorker(h fetchHint) int64 {
+func (c Config) fetchWorker(h fetchHint) {
 	dir := must(os.MkdirTemp("", "source-"))
 	defer removeFetch(dir)
 	result := prefetch(dir, h.ref())
@@ -93,7 +93,6 @@ func (c Config) fetchWorker(h fetchHint) int64 {
 	put(f, 0, header)
 	put(f, block+size, make([]byte, align(size)-size))
 	check(f.Sync())
-	return total
 }
 
 type cachedSource struct {

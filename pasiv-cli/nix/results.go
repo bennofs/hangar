@@ -13,20 +13,8 @@ import (
 )
 
 type builderPoolState struct {
-	Pool    string
-	Preboot string
-	VMs     []string
-}
-
-func (c Config) currentPreboot() string {
-	if c.catalog == nil {
-		return ""
-	}
-	cat := c.catalog.snapshot()
-	if cat.Current.ID == "" {
-		return ""
-	}
-	return cat.Current.descriptor()
+	Pool string
+	VMs  []string
 }
 
 // Only Workers is live. Keep the existing credentials, devices and paths
@@ -53,40 +41,37 @@ func (c Config) watchWorkers() {
 func (c Config) resizeWorkers(n int) {
 	w := c.poolSlots
 	defer shared(c.State + "/gc.lock")()
-	preboot := c.currentPreboot()
 	if cap(w.slots) == n {
 		// Initial provisioning can overlap cache hits and client startup.
 		w.gate.RLock()
 		defer w.gate.RUnlock()
-		c.ensureResults(preboot)
+		c.ensureResults()
 		return
 	}
 	// Drain before changing volume files or builder checkpoints.
 	w.gate.Lock()
 	defer w.gate.Unlock()
-	state := c.configureResults(n, preboot)
+	state := c.configureResults(n)
 	w.slots = make(chan struct{}, n)
 	w.pool = state.Pool
-	w.preboot = state.Preboot
 	w.vms = state.VMs
 }
 
 // Called with the worker gate held. A first job can arrive before the
-// background reconciliation or immediately after a release upgrade.
-func (c Config) ensureResults(preboot string) (string, []string) {
+// background reconciliation completes.
+func (c Config) ensureResults() (string, []string) {
 	w := c.poolSlots
 	w.poolMu.Lock()
 	defer w.poolMu.Unlock()
-	if w.pool == "" || (preboot != "" && w.preboot != preboot) || len(w.vms) != cap(w.slots) {
-		state := c.configureResults(cap(w.slots), preboot)
+	if w.pool == "" || len(w.vms) != cap(w.slots) {
+		state := c.configureResults(cap(w.slots))
 		w.pool = state.Pool
-		w.preboot = state.Preboot
 		w.vms = state.VMs
 	}
 	return w.pool, slices.Clone(w.vms)
 }
 
-func (c Config) configureResults(n int, preboot string) builderPoolState {
+func (c Config) configureResults(n int) builderPoolState {
 	defer lock(c.State + "/builder-grants.lock")()
 	for _, entry := range must(os.ReadDir(c.State + "/builders")) {
 		require(!strings.HasPrefix(entry.Name(), "slot-"), "unresolved result lease: "+entry.Name())
@@ -94,55 +79,41 @@ func (c Config) configureResults(n int, preboot string) builderPoolState {
 	var state builderPoolState
 	statePath := c.State + "/builder-pool"
 	if !load(statePath, &state) {
-		var legacy string
-		if load(c.State+"/result-pool", &legacy) && legacy != "" {
-			state.Pool = legacy
-		} else {
-			state.Pool = rand.Text()
-		}
+		state.Pool = rand.Text()
 		save(statePath, state)
 	}
-	var vms, retire []string
-	if preboot != state.Preboot {
-		retire = state.VMs
-	} else {
-		vms = state.VMs
-	}
-	conn := c.weirStream()
-	defer conn.Close()
-	timer := time.AfterFunc(10*time.Minute, func() { conn.Close() })
-	defer timer.Stop()
 	// A lost acknowledgement can mean the host has already resized.
 	// Reconcile before issuing any new grant in that case.
 	c.poolSlots.pool = ""
-	req := map[string]any{
-		"pool":  state.Pool,
-		"slots": n,
-	}
-	if len(vms) > 0 {
-		req["vms"] = vms
-	}
-	if len(retire) > 0 {
-		req["retire"] = retire
-	}
-	if preboot != "" {
-		req["preboot"] = preboot
-	}
-	check(cbor.NewEncoder(conn).Encode(req))
-	dec := cbor.NewDecoder(conn)
-	for {
-		var reply buildEvent
-		check(dec.Decode(&reply))
-		if reply.Log != nil {
+	deadline := time.Now().Add(10 * time.Minute)
+	for range maxResultSlots*2 + 4 {
+		reply := c.configurePoolStep(state.Pool, n, deadline)
+		if !reply.Done {
 			continue
 		}
-		require(reply.Done && reply.Error == "", "configuring builder pool: "+reply.Error)
 		require(len(reply.VMs) == n, "unexpected builder VM count")
-		state.Preboot = preboot
 		state.VMs = reply.VMs
 		save(statePath, state)
 		return state
 	}
+	panic("configuring builder pool: exceeded maximum reconciliation steps")
+}
+
+func (c Config) configurePoolStep(pool string, n int, deadline time.Time) buildEvent {
+	conn := c.weirStream()
+	defer conn.Close()
+	remaining := time.Until(deadline)
+	require(remaining > 0, "configuring builder pool: timed out")
+	timer := time.AfterFunc(remaining, func() { conn.Close() })
+	defer timer.Stop()
+	check(cbor.NewEncoder(conn).Encode(map[string]any{
+		"pool":  pool,
+		"slots": n,
+	}))
+	var reply buildEvent
+	check(cbor.NewDecoder(conn).Decode(&reply))
+	require(reply.Error == "", "configuring builder pool: "+reply.Error)
+	return reply
 }
 
 // Persist exclusivity before restoring any builder VM.

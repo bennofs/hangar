@@ -160,7 +160,13 @@ fn provision_packages(l: &TcpListener, store: Option<Value>, wrong_owner: bool) 
         );
         assert_eq!(call(l, "start", "seed", &seed)["exec"], true);
         seed["status"]["checkpoints"] = json!([{"id":"cp-1","kind":"full"}]);
-        assert_eq!(call(l, "checkpoint", "seed", &seed)["kind"], "full");
+        let s = accept(l);
+        assert_eq!(
+            recv_json(&s),
+            json!({"version":1,"namespace":"alice::test","op":"checkpoint","vm":"seed","kind":"full"})
+        );
+        reply(&s, json!({"type":"captured","checkpoint":"cp-1"}));
+        reply(&s, json!({"type":"done","checkpoint":"cp-1","vm":seed}));
         call(l, "stop", "seed", &seed);
         seed["spec"]["frozen"] = json!(true);
         assert_eq!(call(l, "update", "seed", &seed)["spec"]["frozen"], true);
@@ -506,7 +512,7 @@ fn automatic_store_delegates_only_to_the_scoped_weir_and_revokes_on_failure() {
                 ("memory_size", json!(4194304)),
                 (
                     "configuration",
-                    json!({"namespace":INFRA,"client_namespace":"alice::test","owner":"store-id","result_bytes":17179869184u64,"initrd_builder":true}),
+                    json!({"namespace":INFRA,"client_namespace":"alice::test","owner":"store-id","result_bytes":17179869184u64}),
                 ),
             ] {
                 assert_eq!(

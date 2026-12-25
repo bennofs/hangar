@@ -42,7 +42,7 @@ func guestWorkers(t *testing.T) *atomic.Int32 {
 			check(enc.Encode(buildEvent{Log: stderr.Bytes()}))
 		}
 		if err != nil {
-			check(enc.Encode(buildEvent{Error: err.Error(), Stopped: true}))
+			check(enc.Encode(buildEvent{Error: err.Error(), Released: true}))
 			return
 		}
 		check(enc.Encode(buildEvent{Stopped: true}))

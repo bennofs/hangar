@@ -10,15 +10,6 @@ if [ ! -f /run/pasiv-boot ]; then
         desc=$2
         shift 2
         set -- builder "$@"
-        # Shared-seed clones already have the initialized root filesystem.
-        # Keep the older cold-worker path for installations without a seed.
-        if [ ! -f /etc/pasiv-nix-seed ]; then
-            mkfs.ext4 -q -m 0 -E nodiscard,assume_storage_prezeroed=1,lazy_journal_init=1 /dev/vda >&2
-            $bb mount -t ext4 /dev/vda /mnt
-            $bb mkdir -p /mnt/etc
-            $bb touch /mnt/etc/pasiv-nix-template
-            root=/mnt
-        fi
     else
         if [ "$1" = enroll ] && [ "$#" -ge 5 ]; then
             $bb mkdir -p "$state"

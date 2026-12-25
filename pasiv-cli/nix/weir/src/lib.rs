@@ -8,8 +8,9 @@ use weirwall_weir::{Bytes, Connection, Context, Denial, Value, from_slice, to_ve
 
 const PAGE: u64 = 4096;
 const SLOT_STEP: u64 = 2 << 20;
-const CONTROL_BYTES: u64 = 2 << 20;
 const MAX_SLOTS: u32 = 16;
+const MAX_PROVISIONS_PER_CALL: usize = 4;
+const MAX_DESTROYS_PER_CALL: usize = 6;
 type Fields = BTreeMap<Value, Value>;
 type Result<T> = std::result::Result<T, Denial>;
 
@@ -18,10 +19,7 @@ type Result<T> = std::result::Result<T, Denial>;
 struct Config {
     namespace: String,
     client_namespace: Option<String>,
-    #[serde(default)]
-    initrd_builder: bool,
     owner: String,
-    template: Option<String>,
     result_bytes: u64,
 }
 
@@ -30,11 +28,6 @@ struct Config {
 struct Pool {
     pool: String,
     slots: u32,
-    preboot: Option<String>,
-    #[serde(default)]
-    vms: Option<Vec<String>>,
-    #[serde(default)]
-    retire: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -257,10 +250,7 @@ impl Pasiv<'_> {
             incarnation,
         }: Client,
     ) -> Result<()> {
-        if !valid_vm_id(&vm)
-            || vm == self.cfg.owner
-            || self.cfg.template.as_deref() == Some(vm.as_str())
-        {
+        if !valid_vm_id(&vm) || vm == self.cfg.owner {
             return Err(Denial::new(400, "invalid client VM"));
         }
         let ns = self
@@ -348,32 +338,40 @@ impl Pasiv<'_> {
         Ok(())
     }
 
-    async fn stop_vm(&self, vm: &str) -> Result<()> {
-        let args = fields([("kind", text("vm")), ("id", text(vm))]);
-        let mut info = self.call("get", args.clone()).await?;
-        if child(&mut info, "status")?.get(&text("state")) == Some(&text("stopped")) {
-            return Ok(());
-        }
+    async fn kill_and_wait(&self, vm: &str) -> Result<Fields> {
         self.call("kill", fields([("vm", text(vm))])).await?;
-        let mut watch = args;
-        watch.insert(text("watch"), Value::Bool(true));
-        let conn = self.request("get", watch);
+        let conn = self.request(
+            "get",
+            fields([
+                ("kind", text("vm")),
+                ("id", text(vm)),
+                ("watch", Value::Bool(true)),
+            ]),
+        );
         loop {
             let mut event = reply(&conn).await?;
             if event.get(&text("deleted")) == Some(&Value::Bool(true)) {
                 return Err(Denial::new(409, "builder disappeared before cleanup"));
             }
             if child(&mut event, "status")?.get(&text("state")) == Some(&text("stopped")) {
-                return Ok(());
+                return Ok(event);
             }
         }
     }
 
+    async fn stop_vm(&self, vm: &str) -> Result<Fields> {
+        let info = self
+            .call("get", fields([("kind", text("vm")), ("id", text(vm))]))
+            .await?;
+        let mut info = info;
+        if child(&mut info, "status")?.get(&text("state")) == Some(&text("stopped")) {
+            return Ok(info);
+        }
+        self.kill_and_wait(vm).await
+    }
+
     async fn destroy(&self, vm: &str) -> Result<()> {
-        if !valid_vm_id(vm)
-            || vm == self.cfg.owner
-            || self.cfg.template.as_deref() == Some(vm)
-        {
+        if !valid_vm_id(vm) || vm == self.cfg.owner {
             return Err(Denial::new(400, "invalid builder VM"));
         }
         let args = fields([("kind", text("vm")), ("id", text(vm))]);
@@ -387,30 +385,14 @@ impl Pasiv<'_> {
             return Err(Denial::new(502, "builder VM lookup failed"));
         }
         if child(&mut info, "status")?.get(&text("state")) != Some(&text("stopped")) {
-            self.stop_vm(vm).await?;
+            self.kill_and_wait(vm).await?;
         }
         self.call("delete", args).await?;
         Ok(())
     }
 
-    async fn is_checkpointed_builder(&self, vm: &str, volume: &str) -> Result<bool> {
-        if !valid_vm_id(vm)
-            || vm == self.cfg.owner
-            || self.cfg.template.as_deref() == Some(vm)
-        {
-            return Ok(false);
-        }
-        let mut owner = self
-            .call(
-                "get",
-                fields([("kind", text("vm")), ("id", text(&self.cfg.owner))]),
-            )
-            .await?;
-        let granted = child(child(&mut owner, "spec")?, "volumes")
-            .and_then(|v| child(v, volume))
-            .and_then(|v| child(v, "share"))
-            .is_ok_and(|share| share.get(&text(vm)) == Some(&text("rw")));
-        if !granted {
+    async fn is_checkpointed_builder(&self, vm: &str, granted: bool) -> Result<bool> {
+        if !granted || !valid_vm_id(vm) || vm == self.cfg.owner {
             return Ok(false);
         }
         let conn = self.request("get", fields([("kind", text("vm")), ("id", text(vm))]));
@@ -419,12 +401,8 @@ impl Pasiv<'_> {
         if info.contains_key(&text("error")) {
             return Ok(false);
         }
-        let status = child(&mut info, "status")?;
-        if status.get(&text("state")) != Some(&text("stopped")) {
-            self.stop_vm(vm).await?;
-            info = self
-                .call("get", fields([("kind", text("vm")), ("id", text(vm))]))
-                .await?;
+        if child(&mut info, "status")?.get(&text("state")) != Some(&text("stopped")) {
+            info = self.kill_and_wait(vm).await?;
         }
         let status = child(&mut info, "status")?;
         let has_full = matches!(
@@ -434,19 +412,18 @@ impl Pasiv<'_> {
         let spec = child(&mut info, "spec")?;
         let configured = spec.get(&text("uplink")) == Some(&text("outbound"))
             && spec.get(&text("memory_mib")) == Some(&Value::Integer(0));
-        Ok(has_full && configured)
+        if !(has_full && configured) {
+            return Ok(false);
+        }
+        let dirty_result_pmem = spec.get(&text("pmems")) != Some(&Value::Integer(1))
+            || matches!(spec.get(&text("pmem_links")), Some(Value::Map(links)) if links.contains_key(&text("1")));
+        if dirty_result_pmem {
+            self.detach_result_pmem(vm).await?;
+        }
+        Ok(true)
     }
 
-    async fn provision_builder(
-        &self,
-        seed: &str,
-        volume: &str,
-        size: u64,
-        preboot: Option<&str>,
-    ) -> Result<String> {
-        if preboot.is_none() || !self.cfg.initrd_builder {
-            return Err(malformed());
-        }
+    async fn provision_builder(&self, seed: &str, volume: &str, size: u64) -> Result<String> {
         let ns = self.cfg.client_namespace.as_deref().ok_or_else(malformed)?;
         let mut created = self
             .call_in(
@@ -485,72 +462,66 @@ impl Pasiv<'_> {
         Ok(vm)
     }
 
-    async fn configure_pool(
-        &self,
-        Pool {
-            pool,
-            slots,
-            preboot,
-            vms,
-            retire,
-        }: Pool,
-    ) -> Result<()> {
-        let vms = vms.unwrap_or_default();
-        let retire = retire.unwrap_or_default();
+    async fn configure_pool(&self, Pool { pool, slots }: Pool) -> Result<()> {
         let prefix = pool_prefix(&pool, slots)?;
-        for vm in retire
-            .iter()
-            .chain(vms.iter().skip(slots as usize))
-        {
-            if !vm.is_empty() {
-                self.destroy(vm).await?;
-            }
-        }
-        // Check seed readiness before mutating owner so pre-seed retries do
-        // not churn owner's generation every 2s.
-        let mut seed = None;
         let mut owner = self
             .call(
                 "get",
                 fields([("kind", text("vm")), ("id", text(&self.cfg.owner))]),
             )
             .await?;
-        let holders = slot_holders(child(&mut owner, "spec")?, &prefix, slots)?;
-        let needs_provision = (0..slots).any(|i| {
-            let existing = holders
-                .get(&i)
-                .map(String::as_str)
-                .or_else(|| vms.get(i as usize).map(String::as_str))
-                .unwrap_or("");
-            existing.is_empty()
-        });
-        if needs_provision {
+        let spec = child(&mut owner, "spec")?;
+        let (holders, retired) = slot_holders(spec, &prefix, slots)?;
+        let mut actions = 0usize;
+        if !retired.is_empty() {
+            for vm in retired {
+                if actions >= MAX_DESTROYS_PER_CALL {
+                    self.ctx
+                        .respond(to_vec(&fields([("done", Value::Bool(false))])).unwrap());
+                    return Ok(());
+                }
+                self.destroy(&vm).await?;
+                actions += 1;
+            }
+            self.ctx
+                .respond(to_vec(&fields([("done", Value::Bool(false))])).unwrap());
+            return Ok(());
+        }
+
+        // Check seed readiness before mutating owner so pre-seed retries do
+        // not churn owner's generation every 2s.
+        let mut seed = None;
+        if (0..slots).any(|i| !holders.contains_key(&i)) {
             seed = Some(self.shared_seed().await?);
         }
-        let needs_detach = has_retired_links(child(&mut owner, "spec")?, &prefix, slots)?;
+        let needs_detach = !retired_link_keys(spec, &prefix, slots).is_empty();
         if needs_detach {
             self.edit(&self.cfg.owner, |spec| {
                 detach_retired_links(spec, &prefix, slots)
             })
             .await?;
         }
-        self.edit(&self.cfg.owner, |spec| {
-            resize_pool(spec, &prefix, slots, self.cfg.result_bytes)
-        })
-        .await?;
+        if needs_resize(spec, &prefix, slots, self.cfg.result_bytes)? {
+            self.edit(&self.cfg.owner, |spec| {
+                resize_pool(spec, &prefix, slots, self.cfg.result_bytes)
+            })
+            .await?;
+        }
 
         let mut active = Vec::with_capacity(slots as usize);
+        let mut provisioned = 0usize;
         for i in 0..slots {
             let volume = format!("{prefix}{i}");
             let size = slot_size(self.cfg.result_bytes, i)?;
-            let existing = holders
-                .get(&i)
-                .map(String::as_str)
-                .or_else(|| vms.get(i as usize).map(String::as_str))
-                .unwrap_or("");
-            if !existing.is_empty() && self.is_checkpointed_builder(existing, &volume).await? {
+            let existing = holders.get(&i).map(String::as_str).unwrap_or("");
+            if !existing.is_empty() && self.is_checkpointed_builder(existing, true).await? {
                 active.push(Value::Text(existing.to_owned()));
             } else {
+                if provisioned >= MAX_PROVISIONS_PER_CALL {
+                    self.ctx
+                        .respond(to_vec(&fields([("done", Value::Bool(false))])).unwrap());
+                    return Ok(());
+                }
                 if !existing.is_empty() {
                     self.destroy(existing).await?;
                 }
@@ -558,9 +529,8 @@ impl Pasiv<'_> {
                     Some(s) => s,
                     None => seed.insert(self.shared_seed().await?),
                 };
-                let vm = self
-                    .provision_builder(seed_id, &volume, size, preboot.as_deref())
-                    .await?;
+                let vm = self.provision_builder(seed_id, &volume, size).await?;
+                provisioned += 1;
                 active.push(Value::Text(vm));
             }
         }
@@ -653,28 +623,61 @@ impl Pasiv<'_> {
     async fn run_builder(&self, Start { pool, slot, vm, preboot, job }: Start) -> Result<()> {
         let prefix = pool_prefix(&pool, slot.checked_add(1).ok_or_else(malformed)?)?;
         let volume = format!("{prefix}{slot}");
-        if !self.is_checkpointed_builder(&vm, &volume).await? {
-            return Err(Denial::new(409, "builder VM is not ready for this slot"));
+        let mut owner = self
+            .call(
+                "get",
+                fields([("kind", text("vm")), ("id", text(&self.cfg.owner))]),
+            )
+            .await?;
+        let granted = child(child(&mut owner, "spec")?, "volumes")
+            .and_then(|v| child(v, &volume))
+            .and_then(|v| child(v, "share"))
+            .is_ok_and(|share| share.get(&text(&vm)) == Some(&text("rw")));
+        if !self.is_checkpointed_builder(&vm, granted).await? {
+            self.ctx.respond(
+                to_vec(&fields([
+                    ("released", Value::Bool(true)),
+                    ("error", text("builder VM is not ready for this slot")),
+                ]))
+                .unwrap(),
+            );
+            return Ok(());
         }
         if preboot.is_empty() {
-            return Err(Denial::new(400, "invalid builder assignment"));
+            self.ctx.respond(
+                to_vec(&fields([
+                    ("released", Value::Bool(true)),
+                    ("error", text("invalid builder assignment")),
+                ]))
+                .unwrap(),
+            );
+            return Ok(());
         }
-        validate_job(&job)?;
-        if let Err(err) = self
+        if let Err(e) = validate_job(&job) {
+            self.ctx.respond(
+                to_vec(&fields([
+                    ("released", Value::Bool(true)),
+                    ("error", text(&e.message)),
+                ]))
+                .unwrap(),
+            );
+            return Ok(());
+        }
+        if let Err(e) = self
             .call(
                 "restore",
                 fields([("vm", text(&vm)), ("reseed", Value::Bool(true))]),
             )
             .await
         {
-            if err.message == "authorization denied" {
-                // Match client fallback when the outer Weirwall gate predates
-                // the optional `reseed` field on `restore`.
-                self.call("restore", fields([("vm", text(&vm))]))
-                    .await?;
-            } else {
-                return Err(err);
-            }
+            self.ctx.respond(
+                to_vec(&fields([
+                    ("released", Value::Bool(true)),
+                    ("error", text(&e.message)),
+                ]))
+                .unwrap(),
+            );
+            return Ok(());
         }
         self.ctx
             .respond(to_vec(&fields([("restored", Value::Bool(true))])).unwrap());
@@ -708,19 +711,29 @@ impl Pasiv<'_> {
             if executed.is_none()
                 && let Poll::Ready(res) = execute.as_mut().poll(cx)
             {
-                executed = Some(res);
+                if let Err(e) = res {
+                    return Poll::Ready(Err(e));
+                }
+                executed = Some(());
             }
             if attached.is_some() && executed.is_some() {
-                Poll::Ready(executed.take().unwrap())
+                Poll::Ready(Ok(()))
             } else {
                 Poll::Pending
             }
         })
         .await;
         if let Err(e) = result {
-            let _ = self.stop_vm(&vm).await;
-            let _ = self.detach_result_pmem(&vm).await;
-            return Err(e);
+            self.stop_vm(&vm).await?;
+            self.detach_result_pmem(&vm).await?;
+            self.ctx.respond(
+                to_vec(&fields([
+                    ("released", Value::Bool(true)),
+                    ("error", text(&e.message)),
+                ]))
+                .unwrap(),
+            );
+            return Ok(());
         }
         self.stop_vm(&vm).await?;
         self.detach_result_pmem(&vm).await?;
@@ -758,53 +771,56 @@ fn pool_prefix(pool: &str, slots: u32) -> Result<String> {
     Ok(format!("result-{pool}-"))
 }
 
-fn slot_holders(spec: &mut Fields, prefix: &str, slots: u32) -> Result<BTreeMap<u32, String>> {
+fn slot_holders(
+    spec: &Fields,
+    prefix: &str,
+    slots: u32,
+) -> Result<(BTreeMap<u32, String>, Vec<String>)> {
     let mut holders = BTreeMap::new();
-    let volumes = child(spec, "volumes")?;
+    let mut retired = Vec::new();
+    let Some(Value::Map(volumes)) = spec.get(&text("volumes")) else {
+        return Err(malformed());
+    };
     for (name, value) in volumes {
         let Value::Text(name) = name else { continue };
-        let Some(suffix) = name.strip_prefix(prefix) else { continue };
-        let Ok(slot) = suffix.parse::<u32>() else { continue };
-        if slot >= slots { continue; }
-        let Value::Map(volume) = value else { return Err(malformed()) };
-        let Some(Value::Map(share)) = volume.get(&text("share")) else { continue };
+        let Some(suffix) = name.strip_prefix(prefix) else {
+            continue;
+        };
+        if suffix == "zero" {
+            continue;
+        }
+        let Ok(slot) = suffix.parse::<u32>() else {
+            continue;
+        };
+        let Value::Map(volume) = value else {
+            return Err(malformed());
+        };
+        let Some(Value::Map(share)) = volume.get(&text("share")) else {
+            continue;
+        };
         for (vm, access) in share {
-            let (Value::Text(vm), Value::Text(access)) = (vm, access) else { return Err(malformed()) };
-            if access == "rw" && holders.insert(slot, vm.clone()).is_some() {
+            let (Value::Text(vm), Value::Text(access)) = (vm, access) else {
+                return Err(malformed());
+            };
+            if access != "rw" {
+                continue;
+            }
+            if slot >= slots {
+                retired.push(vm.clone());
+            } else if holders.insert(slot, vm.clone()).is_some() {
                 return Err(Denial::new(409, "multiple workers hold one result slot"));
             }
         }
     }
-    Ok(holders)
+    Ok((holders, retired))
 }
 
-fn has_retired_links(spec: &mut Fields, prefix: &str, slots: u32) -> Result<bool> {
+fn retired_link_keys(spec: &Fields, prefix: &str, slots: u32) -> Vec<Value> {
     let Some(Value::Map(links)) = spec.get(&text("pmem_links")) else {
-        return Ok(false);
-    };
-    for (slot_key, target) in links {
-        let Value::Text(k) = slot_key else { continue };
-        let Ok(idx) = k.parse::<u32>() else { continue };
-        if idx == 0 {
-            continue;
-        }
-        let Value::Map(m) = target else { continue };
-        if let Some(Value::Text(vol)) = m.get(&text("volume"))
-            && let Some(suffix) = vol.strip_prefix(prefix)
-            && (suffix == "zero" || suffix.parse::<u32>().is_ok_and(|n| n >= slots))
-        {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-fn detach_retired_links(spec: &mut Fields, prefix: &str, slots: u32) -> Result<()> {
-    let Some(Value::Map(links)) = spec.get_mut(&text("pmem_links")) else {
-        return Ok(());
+        return Vec::new();
     };
     let mut drop_keys = Vec::new();
-    for (slot_key, target) in links.iter() {
+    for (slot_key, target) in links {
         let Value::Text(k) = slot_key else { continue };
         let Ok(idx) = k.parse::<u32>() else { continue };
         if idx == 0 {
@@ -818,6 +834,17 @@ fn detach_retired_links(spec: &mut Fields, prefix: &str, slots: u32) -> Result<(
             drop_keys.push(slot_key.clone());
         }
     }
+    drop_keys
+}
+
+fn detach_retired_links(spec: &mut Fields, prefix: &str, slots: u32) -> Result<()> {
+    let drop_keys = retired_link_keys(spec, prefix, slots);
+    if drop_keys.is_empty() {
+        return Ok(());
+    }
+    let Some(Value::Map(links)) = spec.get_mut(&text("pmem_links")) else {
+        return Ok(());
+    };
     for k in drop_keys {
         links.remove(&k);
     }
@@ -833,11 +860,61 @@ fn idle_volume(volume: &mut Fields, size: u64) -> Result<()> {
     Ok(())
 }
 
+fn needs_resize(spec: &Fields, prefix: &str, slots: u32, base_size: u64) -> Result<bool> {
+    let pmems = match spec.get(&text("pmems")) {
+        Some(Value::Integer(n)) if *n >= 0 => *n as u32,
+        _ => 1,
+    };
+    if pmems <= slots {
+        return Ok(true);
+    }
+    let Some(Value::Map(volumes)) = spec.get(&text("volumes")) else {
+        return Err(malformed());
+    };
+    for name in volumes.keys() {
+        let Value::Text(key) = name else {
+            return Err(malformed());
+        };
+        let Some(suffix) = key.strip_prefix(prefix) else {
+            continue;
+        };
+        if suffix == "zero" {
+            return Ok(true);
+        }
+        let idx = suffix.parse::<u32>().map_err(|_| malformed())?;
+        if idx >= slots {
+            return Ok(true);
+        }
+    }
+    let links = match spec.get(&text("pmem_links")) {
+        Some(Value::Map(m)) => Some(m),
+        _ => None,
+    };
+    for i in 0..slots {
+        let size = slot_size(base_size, i)?;
+        let vol_name = format!("{prefix}{i}");
+        let Some(Value::Map(vol)) = volumes.get(&text(&vol_name)) else {
+            return Ok(true);
+        };
+        if vol.get(&text("size_bytes")) != Some(&Value::Integer(size.into())) {
+            return Ok(true);
+        }
+        let expected_link = Value::Map(fields([("volume", text(&vol_name))]));
+        if links.and_then(|m| m.get(&text(&(i + 1).to_string()))) != Some(&expected_link) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn resize_pool(spec: &mut Fields, prefix: &str, slots: u32, base_size: u64) -> Result<()> {
     let pmems = match spec.get(&text("pmems")) {
         Some(Value::Integer(n)) if *n >= 0 => *n as u32,
         _ => 1,
     };
+    if pmems <= slots {
+        spec.insert(text("pmems"), Value::Integer((slots + 1).into()));
+    }
     let volumes = child(spec, "volumes")?;
     let mut retire = Vec::new();
     for (name, volume) in volumes.iter_mut() {
@@ -867,15 +944,13 @@ fn resize_pool(spec: &mut Fields, prefix: &str, slots: u32, base_size: u64) -> R
             .entry(text(&name))
             .or_insert_with(|| Value::Map(fields([("size_bytes", Value::Integer(size.into()))])));
     }
-    if pmems > slots {
-        let links = map(spec
-            .entry(text("pmem_links"))
-            .or_insert_with(|| Value::Map(Fields::new())))?;
-        for i in 0..slots {
-            let key = text(&(i + 1).to_string());
-            let target = Value::Map(fields([("volume", text(&format!("{prefix}{i}")))]));
-            links.insert(key, target);
-        }
+    let links = map(spec
+        .entry(text("pmem_links"))
+        .or_insert_with(|| Value::Map(Fields::new())))?;
+    for i in 0..slots {
+        let key = text(&(i + 1).to_string());
+        let target = Value::Map(fields([("volume", text(&format!("{prefix}{i}")))]));
+        links.insert(key, target);
     }
     Ok(())
 }
@@ -902,9 +977,8 @@ fn grant_builder(spec: &mut Fields, vm: &str, volume: &str, size: u64) -> Result
 }
 
 fn validate_clone(offset: u64, length: u64, max: u64) -> Result<()> {
-    let max_data = max.saturating_sub(CONTROL_BYTES);
     if length < 2 * PAGE
-        || length > max_data
+        || length > max
         || !length.is_multiple_of(PAGE)
         || offset < 2 * PAGE
         || !offset.is_multiple_of(PAGE)
@@ -1076,29 +1150,85 @@ mod tests {
                 share.remove(&text("a"));
             }
         }
-        assert!(has_retired_links(&mut spec, "result-", 1).unwrap());
+        assert!(!retired_link_keys(&spec, "result-", 1).is_empty());
         detach_retired_links(&mut spec, "result-", 1).unwrap();
-        assert!(!has_retired_links(&mut spec, "result-", 1).unwrap());
+        assert!(retired_link_keys(&spec, "result-", 1).is_empty());
         resize_pool(&mut spec, "result-", 1, base).unwrap();
+        assert!(!needs_resize(&spec, "result-", 1, base).unwrap());
         let vols = child(&mut spec, "volumes").unwrap();
         assert_eq!(vols.len(), 2);
         assert!(vols.contains_key(&text("result-0")));
         assert!(!vols.contains_key(&text("result-1")));
+
+        // Upgrading an owner VM with pmems <= slots raises pmems and links slots.
+        let mut small_owner = fields([
+            ("pmems", Value::Integer(1)),
+            (
+                "volumes",
+                Value::Map(fields([("store", Value::Map(store))])),
+            ),
+            (
+                "pmem_links",
+                Value::Map(fields([("0", Value::Map(fields([("volume", text("store"))])))])),
+            ),
+        ]);
+        assert!(needs_resize(&small_owner, "result-", 2, base).unwrap());
+        resize_pool(&mut small_owner, "result-", 2, base).unwrap();
+        assert_eq!(small_owner.get(&text("pmems")), Some(&Value::Integer(3)));
+        assert!(!needs_resize(&small_owner, "result-", 2, base).unwrap());
+    }
+
+    #[test]
+    fn slot_holders_tracks_active_and_retired_and_rejects_duplicate_rw() {
+        let volumes = fields([
+            (
+                "result-0",
+                Value::Map(fields([(
+                    "share",
+                    Value::Map(fields([("vm0", text("rw")), ("reader", text("ro"))])),
+                )])),
+            ),
+            (
+                "result-2",
+                Value::Map(fields([(
+                    "share",
+                    Value::Map(fields([("oldvm", text("rw"))])),
+                )])),
+            ),
+        ]);
+        let mut spec = fields([("volumes", Value::Map(volumes))]);
+        let (active, retired) = slot_holders(&spec, "result-", 2).unwrap();
+        assert_eq!(active.get(&0).map(String::as_str), Some("vm0"));
+        assert_eq!(retired, vec!["oldvm"]);
+
+        child(child(&mut spec, "volumes").unwrap(), "result-0")
+            .and_then(|v| child(v, "share"))
+            .unwrap()
+            .insert(text("vm1"), text("rw"));
+        assert!(slot_holders(&spec, "result-", 2).is_err());
     }
 
     #[test]
     fn reject_invalid_clone_ranges() {
         let max = 16 << 20;
         assert!(validate_clone(8192, 8192, max).is_ok());
-        assert!(validate_clone(8192, max - CONTROL_BYTES, max).is_ok());
+        assert!(validate_clone(8192, max, max).is_ok());
         for (off, len) in [
             (4096, 8192),
             (8192, 4096),
             (8192, 8193),
-            (8192, max - CONTROL_BYTES + 4096),
+            (8192, max + 4096),
             (u64::MAX - 4096, 8192),
         ] {
             assert!(validate_clone(off, len, max).is_err());
         }
+    }
+
+    #[test]
+    fn reject_invalid_jobs() {
+        assert!(validate_job("YWJj+1/=").is_ok());
+        assert!(validate_job("").is_err());
+        assert!(validate_job("bad job").is_err());
+        assert!(validate_job(&"a".repeat(128 * 1024 + 1)).is_err());
     }
 }

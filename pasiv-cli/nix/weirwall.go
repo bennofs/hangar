@@ -107,6 +107,7 @@ func (c Config) weirStream() io.ReadWriteCloser {
 type buildEvent struct {
 	Restored bool     `cbor:"restored,omitempty"`
 	Stopped  bool     `cbor:"stopped,omitempty"`
+	Released bool     `cbor:"released,omitempty"`
 	VMs      []string `cbor:"vms,omitempty"`
 	Log      []byte   `cbor:"log,omitempty"`
 	Done     bool     `cbor:"done,omitempty"`
@@ -119,11 +120,13 @@ func (s *Store) launch(job Job) Extent {
 	if s.Current.ID != "" {
 		preboot = s.Current.descriptor()
 	}
-	pool, vms := s.ensureResults(preboot)
+	pool, vms := s.ensureResults()
 	slot, lease := s.leaseResult(job.View)
-	leaseOpen := true
+	// Keep the lease on disk across disconnects or in-flight clone_range so
+	// GC and slot reuse remain fenced until the host confirms release.
+	canRelease := false
 	defer func() {
-		if leaseOpen {
+		if canRelease {
 			_ = os.Remove(lease)
 		}
 	}()
@@ -149,6 +152,7 @@ func (s *Store) launch(job Job) Extent {
 		panic(fmt.Errorf("build weir disconnected for %s: %w", job.Drv, err))
 	}
 	if restored.Error != "" {
+		canRelease = restored.Released
 		panic(fmt.Errorf("build weir failed for %s: %s", job.Drv, cleanLog([]byte(restored.Error))))
 	}
 	require(restored.Restored, "expected builder restore acknowledgement")
@@ -165,14 +169,16 @@ func (s *Store) launch(job Job) Extent {
 			}
 		}
 		if event.Error != "" {
+			canRelease = event.Released
 			panic(fmt.Errorf("build weir failed for %s: %s", job.Drv, cleanLog([]byte(event.Error))))
 		}
 		if event.Stopped {
+			canRelease = true
 			break
 		}
 	}
 
-	maxData := s.ResultBytes - controlBytes
+	maxData := s.ResultBytes
 	if job.Fetch != nil {
 		maxData = min(maxData, block+maxSourceNAR)
 	}
@@ -181,8 +187,10 @@ func (s *Store) launch(job Job) Extent {
 	offset := s.reserve(length)
 	if length <= copyThreshold {
 		copyResultDirect(resultFile, s.Volume, offset, length)
+		check(unix.Fadvise(int(s.f.Fd()), offset, length, unix.FADV_DONTNEED))
 		check(enc.Encode(map[string]bool{"done": true}))
 	} else {
+		canRelease = false
 		check(enc.Encode(map[string]int64{"offset": offset, "length": length}))
 		var done buildEvent
 		if err := dec.Decode(&done); err != nil {
@@ -195,6 +203,6 @@ func (s *Store) launch(job Job) Extent {
 		check(unix.Fadvise(int(s.f.Fd()), offset, length, unix.FADV_DONTNEED))
 	}
 	check(os.Remove(lease))
-	leaseOpen = false
+	canRelease = false
 	return Extent{offset, length}
 }

@@ -329,7 +329,7 @@ func (c Config) resultDevice(slot int) string {
 
 func builderResultDevice(base, volumeBytes int64) string {
 	max := base + int64(maxResultSlots)*slotStep
-	for range 600 {
+	for range 3000 {
 		match := ""
 		for _, p := range must(filepath.Glob("/sys/block/pmem*/size")) {
 			sectors := must(strconv.ParseInt(strings.TrimSpace(string(must(os.ReadFile(p)))), 10, 64))
@@ -340,9 +340,11 @@ func builderResultDevice(base, volumeBytes int64) string {
 			}
 		}
 		if match != "" {
-			return match
+			if _, err := os.Stat(match); err == nil {
+				return match
+			}
 		}
-		time.Sleep(100 * time.Millisecond)
+		time.Sleep(20 * time.Millisecond)
 	}
 	panic("missing builder result PMEM")
 }

@@ -365,17 +365,12 @@ case "${1:-}" in
         fi
         ;;
     builder)
-        if [ -n "$root" ]; then
-            disk new
-        else
-            [ -f /etc/pasiv-nix-seed ] || fail "expected a fresh Nix seed"
-            "$bb" rm /etc/pasiv-nix-seed
-            "$bb" mkdir -p /var/lib /nix/var/nix /tmp
-            "$bb" chmod 1777 /tmp
-            "$bb" mkdir -p "$state"
-            "$bb" chmod 700 "$state"
-            "$bb" touch /run/pasiv-nix-disk
-        fi
+        [ -f /etc/pasiv-nix-seed ] || fail "expected a fresh Nix seed"
+        "$bb" rm /etc/pasiv-nix-seed
+        "$bb" mkdir -p /var/lib /nix/var/nix /tmp "$state"
+        "$bb" chmod 1777 /tmp
+        "$bb" chmod 700 "$state"
+        "$bb" touch /run/pasiv-nix-disk
         ;;
     resume) disk resume "$2" ;;
     coordinator-ready) coordinator_ready; exit ;;
@@ -447,12 +442,6 @@ case "$1" in
         ;;
     builder)
         echo '{"Role":"builder","State":"/var/lib/pasiv-nix","VolumeBytes":1099511627776,"ResultBytes":17179869184}' > /etc/pasiv-nix.json
-        if [ "${2:---checkpoint}" = "--checkpoint" ]; then
-            # Detach from the provisioning vsock session so restoring the
-            # checkpoint does not signal or kill pasiv-nix-builder.
-            setsid pasiv-nix-builder --checkpoint </dev/null >/dev/null 2>&1 &
-            exit 0
-        fi
         exec pasiv-nix-builder "$2"
         ;;
     *) fail "unknown operation" ;;
