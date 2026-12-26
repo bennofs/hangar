@@ -159,3 +159,56 @@ proc exec*(vm, script: string): string {.discardable.} =
       if v["Exit"] != %0: raise newException(IOError, script & ": " & result)
       return
     result.add bytes(if v.hasKey("Data"): v["Data"] else: v["Error"])
+
+# A session keeps one connection to a VM's supervisor. Replies repeat the ID
+# of their command. State events can arrive between them, so set them aside.
+type Session* = ref object
+  socket*: Socket
+  sent: int
+  events: seq[JsonNode]
+  replies: seq[JsonNode]
+
+proc attach*(vm: string): Session =
+  Session(socket: request("attach", %*{"vm": vm}))
+
+proc submit*(s: Session, op: string, fields = newJObject()): int =
+  inc s.sent
+  let command = %*{"id": s.sent, "op": op}
+  for key, value in fields: command[key] = value
+  s.socket.send(command)
+  s.sent
+
+proc read(s: Session) =
+  let frame = s.socket.receive()
+  if frame.hasKey("event"): s.events.add frame
+  elif frame.hasKey("id"): s.replies.add frame
+  else: discard check(frame)
+
+proc event*(s: Session): JsonNode =
+  while s.events.len == 0: s.read()
+  result = s.events[0]
+  s.events.delete(0)
+
+proc reply*(s: Session, id: int): JsonNode =
+  while true:
+    for i, frame in s.replies:
+      if frame["id"] == %id:
+        s.replies.delete(i)
+        return frame
+    s.read()
+
+proc call*(s: Session, op: string, fields = newJObject()): JsonNode {.discardable.} =
+  s.reply(s.submit(op, fields)).check()["result"]
+
+proc expectError*(s: Session, op: string, fields = newJObject()) =
+  let reply = s.reply(s.submit(op, fields))
+  doAssert reply.hasKey("error"), op & " unexpectedly succeeded: " & $reply
+
+# Skip events until the VM is in this state. Return why its guest ended.
+proc await*(s: Session, state: string): JsonNode {.discardable.} =
+  while true:
+    let event = s.event()
+    if event["state"] == %state:
+      return if event.hasKey("ended"): event["ended"] else: newJNull()
+
+proc close*(s: Session) = s.socket.close()

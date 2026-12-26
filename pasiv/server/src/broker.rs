@@ -6,7 +6,7 @@ use crate::watches::Subscription;
 use crate::{
     BrokerOp, Kind, Machine, Operation, Request, SpecUpdate, State, Vm, VmRequest, bind, catalog,
     coordination, exec_unit, ignore_not_found, internal_id, network, random, root, run,
-    runtime_dir, startup_pool, supervisor, supervisor_path, validate_namespace, volumes,
+    runtime_dir, session, startup_pool, supervisor, supervisor_path, validate_namespace, volumes,
 };
 use anyhow::{Context, Result, bail, ensure};
 use pasiv_guest::SESSION_PORT;
@@ -663,7 +663,7 @@ pub fn reconcile_cpu(conn: &mut Connection, vm: &Vm) -> Result<()> {
     Ok(())
 }
 
-fn kill(conn: &mut Connection, ns: &str, id: &str) -> Result<Value> {
+pub fn kill(conn: &mut Connection, ns: &str, id: &str) -> Result<Value> {
     let vm = catalog::load(conn, ns, id)?;
     if vm.booting() {
         // A boot can be waiting on a template lock or helper before there
@@ -674,10 +674,8 @@ fn kill(conn: &mut Connection, ns: &str, id: &str) -> Result<Value> {
             current.state == vm.state && current.live.boot_id == vm.live.boot_id,
             "VM boot changed"
         );
-        ignore_not_found(fs::write(
-            slice(&current).join(current.unit()).join("cgroup.kill"),
-            "1",
-        ))?;
+        session::mark_killed(id)?;
+        ignore_not_found(fs::write(cgroup(&current).join("cgroup.kill"), "1"))?;
         restart_supervisor(&vm.id)?;
         // A boot completion may already be waiting on this transaction.
         // Fence the old reporter without releasing any of its pins.
@@ -701,6 +699,7 @@ fn kill(conn: &mut Connection, ns: &str, id: &str) -> Result<Value> {
         Err(e) => return Err(e),
     };
     if let Some(dir) = &leaf {
+        session::mark_killed(id)?;
         fs::write(at(dir, "cgroup.kill"), "1")?;
     }
     schedule_recovery(&vm, leaf)?;
@@ -713,10 +712,26 @@ fn slice(v: &Vm) -> PathBuf {
     Path::new("/sys/fs/cgroup/pasiv.slice").join(format!("pasiv-{}.slice", v.id))
 }
 
+pub fn cgroup(v: &Vm) -> PathBuf {
+    slice(v).join(v.unit())
+}
+
+/// How many of the VM's processes the kernel killed for lack of memory. The
+/// slice outlives the unit but not always the VM's supervisor.
+pub fn oom_kills(v: &Vm) -> u64 {
+    fs::read_to_string(slice(v).join("memory.events"))
+        .ok()
+        .and_then(|events| {
+            let count = events.lines().find_map(|l| l.strip_prefix("oom_kill "))?;
+            count.trim().parse().ok()
+        })
+        .unwrap_or(0)
+}
+
 // Pin this boot's leaf before touching it. A restarted VM has the same
 // systemd name but a new cgroup. Never signal a PID or reopen by unit name.
 fn workload(v: &Vm) -> Result<File> {
-    let dir = File::open(slice(v).join(v.unit()))?;
+    let dir = File::open(cgroup(v))?;
     ensure!(
         dir.metadata()?.ino() == v.live.observed.cgroup,
         "VM boot changed"

@@ -2,6 +2,7 @@
 use crate::coordination::{Report, Request, save};
 #[cfg(feature = "fault-injection")]
 use crate::faults;
+use crate::session::{Client, Hub};
 use crate::{
     Access, Backend, BootMode, Capture, Link, Runtime, Saved, Start, State, SupervisorOp, Vm,
     VmRequest, bind, broker, catalog, check_generation, coordination, devices, diagnostic,
@@ -40,13 +41,14 @@ struct Supervisor {
     config: Option<coordination::Watch>,
     dirty: bool,
     idle: Instant,
-    stopping: Option<UnixStream>,
+    stopping: Option<Client>,
     pending: Option<Pending>,
     exports: Vec<Worker<()>>,
 }
 
 struct Events {
     command: bool,
+    session: bool,
     refresh: bool,
     exit_report: bool,
     captured: bool,
@@ -98,6 +100,7 @@ impl Supervisor {
         volumes::recover_pending(&catalog::db()?, &vm)?;
         capacity(&mut vm)?;
         vm.prune_checkpoints();
+        vm.runtime.hub = Some(Hub::new(&vm)?);
         if let Err(e) = vm.recover() {
             if vm.state == State::Restoring {
                 return Err(e);
@@ -108,6 +111,7 @@ impl Supervisor {
             }
         }
         drop(startup_lock);
+        vm.show();
 
         let path = supervisor_path(id);
         Ok(Some(Self {
@@ -154,13 +158,13 @@ impl Supervisor {
         if self.vm.state == State::Stopped
             && let Some(client) = self.stopping.take()
         {
-            let _ = reply(&client, Ok(self.vm.resource()));
+            client.reply(Ok(self.vm.resource()));
         }
         Ok(())
     }
 
     fn idle_allowed(&self) -> bool {
-        self.vm.state == State::Stopped && self.exports.is_empty()
+        self.vm.state == State::Stopped && self.exports.is_empty() && !self.vm.hub().attached()
     }
 
     // Drain commands already queued before unlink, then recheck catalog intent.
@@ -176,6 +180,7 @@ impl Supervisor {
         let current = catalog::global_vm(&catalog::db()?, &self.vm.id)?;
         if current
             .is_none_or(|vm| vm.state == State::Stopped && vm.generation == self.vm.generation)
+            && !self.vm.hub().attached()
         {
             return Ok(true);
         }
@@ -214,9 +219,14 @@ impl Supervisor {
             && self.vm.machine.cpu_weight != 0
             && self.pending.is_none();
         let retry = self.config.is_none() || active && !self.vm.live.errors.is_empty();
-        let timeout = self.timeout(active, retry);
+        let timeout = if self.session_work() {
+            Some(Duration::ZERO)
+        } else {
+            self.timeout(active, retry)
+        };
         let vm = &mut self.vm;
-        let mut fds = vec![readable(&self.listener)];
+        let hub = vm.hub().clone();
+        let mut fds = vec![readable(&self.listener), readable(&hub.wake)];
         let config_fd = self.config.as_ref().map(|watch| {
             fds.push(readable(&watch.socket));
             fds.len() - 1
@@ -266,6 +276,7 @@ impl Supervisor {
 
         Ok(Events {
             command: ready(0),
+            session: ready(1),
             refresh: config_fd.is_some_and(ready) || (timed_out && retry),
             exit_report: exit.is_some_and(ready),
             captured: self.pending.is_some() && snapshot.is_none_or(ready),
@@ -299,12 +310,22 @@ impl Supervisor {
         {
             self.vm.runtime.report = None;
         }
-        let incoming = if events.command {
+        if events.session {
+            self.vm.hub().clear_wake();
+        }
+        if self.pending.is_none() && self.vm.hub().kill_pending() {
+            self.admission
+                .run(&self.listener, &mut self.vm, Vm::finish_kills)?;
+        }
+        let mut incoming = if events.command {
             let (s, _) = self.listener.accept()?;
             receive(&s, &Console::from(&self.vm))?
         } else {
             None
         };
+        if incoming.is_none() && self.session_work() {
+            incoming = self.vm.hub().next_command();
+        }
         if incoming.is_some() {
             self.idle = Instant::now();
             self.config = None;
@@ -336,6 +357,18 @@ impl Supervisor {
         Ok(())
     }
 
+    // Session commands wait for a graceful stop or a checkpoint to finish.
+    // As with separate connections, a paused guest can resume meanwhile.
+    fn session_work(&self) -> bool {
+        let hub = self.vm.hub();
+        self.pending.is_none() && hub.kill_pending()
+            || self.vm.state != State::Poweroff
+                && hub.has_command(|op| {
+                    self.pending.is_none()
+                        || matches!(op, SupervisorOp::Resume {} | SupervisorOp::Metrics {})
+                })
+    }
+
     fn finish(self) -> Result<()> {
         if self.vm.state == State::Stopped {
             let _ = coordination::call::<()>(Request::Idle(self.vm.id));
@@ -350,52 +383,76 @@ impl Supervisor {
 
 enum Response {
     Immediate(Value),
-    // The guest runs. Its exit sends a second reply.
-    Reset,
     Stopping,
     Captured(Pending),
     Export(volumes::Snapshot),
 }
 
 fn handle_connection(
-    s: UnixStream,
+    client: Client,
     r: SupervisorOp,
     vm: &mut Vm,
-    stopping: &mut Option<UnixStream>,
+    stopping: &mut Option<Client>,
     pending: &mut Option<Pending>,
     exports: &mut Vec<Worker<()>>,
 ) -> Result<()> {
+    if matches!(r, SupervisorOp::Serial {}) {
+        client.reply(read_serial(&Console::from(&*vm)).map(|data| SerialData { data }));
+        return Ok(());
+    }
     match vm.handle(r, pending.is_some()) {
-        Ok(Response::Immediate(value)) => {
-            let _ = reply(&s, Ok(value));
-        }
-        Ok(Response::Stopping) => *stopping = Some(s),
-        Ok(Response::Reset) => {
-            let _ = send(&s, &json!({"type":"started"}));
-            vm.runtime.waiter = Some(s.into());
-        }
+        Ok(Response::Immediate(value)) => client.reply(Ok(value)),
+        Ok(Response::Stopping) => *stopping = Some(client),
         Ok(Response::Captured(mut capture)) => {
-            let _ = send(&s, &json!({"type":"captured"}));
-            capture.client = Some(s);
+            client.progress(json!({"type":"captured"}));
+            capture.client = Some(client);
             *pending = Some(capture);
         }
-        Ok(Response::Export(snapshot)) => match start_export(&s, snapshot) {
-            Ok(worker) => exports.push(worker),
-            Err(e) => {
-                let _ = reply(&s, Err(e));
+        Ok(Response::Export(snapshot)) => {
+            let Client::Once(s) = &client else {
+                bail!("sessions do not accept exports")
+            };
+            match start_export(s, snapshot) {
+                Ok(worker) => exports.push(worker),
+                Err(e) => client.reply(Err::<(), _>(e)),
             }
-        },
+        }
         Err(e) => {
             if vm.booting() || matches!(vm.state, State::Restarting | State::Stopping) {
                 vm.recover()?;
             }
-            let _ = reply(&s, Err(e));
+            client.reply(Err::<(), _>(e));
         }
     }
     Ok(())
 }
 
 impl Vm {
+    fn hub(&self) -> &Arc<Hub> {
+        let hub = self.runtime.hub.as_ref();
+        hub.expect("a supervised VM has a session hub")
+    }
+
+    /// Tell attached clients about the current state.
+    pub fn show(&self) {
+        if let Some(hub) = &self.runtime.hub {
+            let ready = self.state == State::Running
+                && self.machine.targets.reset.is_some()
+                && !self.runtime.guest;
+            hub.show(self, ready);
+        }
+    }
+
+    fn finish_kills(&mut self) -> Result<()> {
+        if self.state != State::Stopped {
+            self.shutdown()?;
+        }
+        for client in self.hub().finish_kills() {
+            client.reply(Ok(self.resource()));
+        }
+        Ok(())
+    }
+
     fn handle(&mut self, op: SupervisorOp, busy: bool) -> Result<Response> {
         use SupervisorOp::*;
         ensure!(
@@ -451,16 +508,18 @@ impl Vm {
                     self.open_sandbox()?;
                 }
                 if prepare {
-                    return Ok(Response::Immediate(json!({"type":"prepared"})));
+                    return Ok(Response::Immediate(json!({})));
                 }
                 self.reset(reseed, data, pmem_links)?;
-                return Ok(Response::Reset);
+                return Ok(Response::Immediate(json!({})));
             }
             Export {} => {
                 ensure!(self.state == State::Stopped, "stop first");
                 return volumes::Snapshot::capture(self).map(Response::Export);
             }
-            Serial {} => unreachable!("serial reads are served at admission"),
+            Serial {} | Kill {} | Attach {} => {
+                unreachable!("served before the VM's own commands")
+            }
             Sync {} => {
                 ensure!(
                     self.state == State::Running && !self.mode().firmware(),
@@ -518,6 +577,9 @@ impl Vm {
             Resume {} => self.set_paused(false)?,
             Restart {} | Stop {} => {
                 ensure!(self.state.running(), "not running");
+                if !matches!(op, Restart {}) {
+                    self.hub().ending("requested", None);
+                }
                 match op {
                     Restart {} => self.restart()?,
                     _ if self.runtime.sandbox.is_some() => self.shutdown()?,
@@ -696,6 +758,7 @@ impl Vm {
         ensure!(wanted.is_empty(), "pmem slot is not listed for reset");
         let result = (|| {
             if self.runtime.guest {
+                self.hub().ending("reset", None);
                 self.end_guest(true)?;
                 ensure!(self.state == State::Running, "previous VMM failed");
             }
@@ -710,6 +773,7 @@ impl Vm {
             devices::set_balloon(self)?;
             launch(self)?;
             self.runtime.guest = true;
+            self.show();
             Ok(())
         })();
         if result.is_err() && self.state != State::Stopped {
@@ -723,15 +787,15 @@ impl Vm {
     fn end_guest(&mut self, forced: bool) -> Result<()> {
         let status = runtime::clear_sandbox(self)?;
         self.runtime.guest = false;
-        if let Some(waiter) = self.runtime.waiter.take() {
-            let _ = send(&*waiter, &json!({"type":"exited","status":status}));
-        }
+        self.hub().ended(self, Some(status));
         if status != 0 && !(forced && status == -libc::SIGKILL) {
             eprintln!("VMM ended with status {status}. Removing the sandbox");
             return self.shutdown();
         }
         let sandbox = self.runtime.sandbox.clone().context("missing sandbox")?;
-        volumes::rewind(self, &sandbox.saved)
+        volumes::rewind(self, &sandbox.saved)?;
+        self.show();
+        Ok(())
     }
 
     fn restart(&mut self) -> Result<()> {
@@ -743,6 +807,16 @@ impl Vm {
 
     pub fn shutdown(&mut self) -> Result<()> {
         self.state(State::Stopping)?;
+        let exited = match &self.runtime.watch {
+            Some(w) => w.wait_exit(Duration::ZERO)?,
+            None => false,
+        };
+        if exited {
+            self.hub().ended(self, None);
+        } else {
+            // The VMM was fine, but the supervisor could not go on with it.
+            self.hub().ending("failed", None);
+        }
         self.cleanup()?;
         self.state(State::Stopped)
     }
@@ -817,9 +891,6 @@ impl Vm {
     }
 
     fn cleanup(&mut self) -> Result<()> {
-        if let Some(waiter) = self.runtime.waiter.take() {
-            let _ = reply(&waiter, Err(anyhow::anyhow!("VM stopped")));
-        }
         runtime::stop(self)?;
         volumes::unpin_all(self)?;
         self.live.devices.clear();
@@ -836,12 +907,14 @@ impl Vm {
         self.live.observed.active = None;
         self.runtime = Runtime {
             log: self.runtime.log.clone(),
+            hub: self.runtime.hub.clone(),
             ..Default::default()
         };
         Ok(())
     }
 
     fn rollback_start(&mut self) -> Result<()> {
+        self.hub().ending("failed", None);
         self.cleanup()?;
         if self.state == State::Restoring {
             volumes::rollback_restore(self)?;
@@ -949,7 +1022,9 @@ impl Vm {
             && current.state == State::Stopped
             && self.storage() != current.storage()
         {
+            let hub = self.runtime.hub.take();
             *self = current;
+            self.runtime.hub = hub;
             return capacity(self);
         }
         ensure!(
@@ -1115,6 +1190,7 @@ impl Vm {
                 None => true,
             };
             if exited {
+                self.hub().ending("requested", None);
                 self.cleanup()?;
                 return self.state(State::Stopped);
             }
@@ -1154,7 +1230,8 @@ impl Vm {
         if self.state == State::Paused {
             return Ok(());
         }
-        if self.live.observed.exit.is_some() {
+        if let Some((code, _)) = self.live.observed.exit {
+            self.hub().ending("exited", Some(code));
             return self.stop();
         }
         let reported = w.oom_reported();
@@ -1192,7 +1269,7 @@ impl Vm {
     }
 }
 
-fn receive(control: &UnixStream, v: &Console) -> Result<Option<(UnixStream, SupervisorOp)>> {
+fn receive(control: &UnixStream, v: &Console) -> Result<Option<(Client, SupervisorOp)>> {
     // Readiness probes connect and immediately close the control socket.
     let Ok((client, req)) = crate::handoff::receive(control) else {
         return Ok(None);
@@ -1201,7 +1278,16 @@ fn receive(control: &UnixStream, v: &Console) -> Result<Option<(UnixStream, Supe
         let _ = reply(&client, Err(anyhow::anyhow!("unknown VM")));
     } else if let Some(command) = req.command {
         if !matches!(command, SupervisorOp::Serial {}) {
-            return Ok(Some((client, command)));
+            if !matches!(command, SupervisorOp::Attach {}) {
+                return Ok(Some((Client::Once(client), command)));
+            }
+            let error = client.try_clone()?;
+            if let Some(hub) = &v.hub
+                && let Err(e) = hub.attach(client, req.prefix)
+            {
+                let _ = reply(&error, Err(e));
+            }
+            return Ok(None);
         }
         match read_serial(v) {
             Ok(data) => {
@@ -1253,7 +1339,7 @@ fn guest_session(client: &UnixStream, req: VmRequest) -> Result<()> {
 fn drain_pending_commands(
     listener: &UnixListener,
     vm: &mut Vm,
-    stopping: &mut Option<UnixStream>,
+    stopping: &mut Option<Client>,
     pending: &mut Option<Pending>,
     exports: &mut Vec<Worker<()>>,
 ) -> Result<()> {
@@ -1333,7 +1419,7 @@ fn guest_link(v: &Vm, links: &BTreeMap<String, Link>) -> Result<()> {
 struct Pending {
     saved: Saved,
     worker: Option<Worker<Result<()>>>,
-    client: Option<UnixStream>,
+    client: Option<Client>,
 }
 
 impl Pending {
@@ -1348,7 +1434,7 @@ impl Pending {
             v.prune_checkpoints();
         }
         if let Some(client) = self.client {
-            let _ = reply(&client, result);
+            client.reply(result);
         }
     }
 }
@@ -1386,7 +1472,7 @@ impl Admission {
                     }
                     let (s, _) = listener.accept()?;
                     if let Some((s, _)) = receive(&s, &console)? {
-                        let _ = reply(&s, Err(anyhow::anyhow!("VM is busy")));
+                        s.reply(Err::<(), _>(anyhow::anyhow!("VM is busy")));
                     }
                 }
                 done.read_exact(&mut [0])?;
@@ -1441,6 +1527,7 @@ struct Console {
     namespace: String,
     log: Arc<Mutex<VecDeque<u8>>>,
     saved: Option<PathBuf>,
+    hub: Option<Arc<Hub>>,
 }
 
 impl From<&Vm> for Console {
@@ -1450,6 +1537,7 @@ impl From<&Vm> for Console {
             namespace: v.namespace.clone(),
             incarnation: v.incarnation.clone(),
             log: v.runtime.log.clone(),
+            hub: v.runtime.hub.clone(),
             saved: (!v.state.running()).then(|| v.dir().join("serial.log")),
         }
     }

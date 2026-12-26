@@ -60,6 +60,7 @@ pub enum Request {
     Recover(String),
     Idle(String),
     Publish(Version, Report),
+    Kill(String),
 }
 
 pub struct Watch {
@@ -121,6 +122,11 @@ pub fn watch(id: &str) -> Result<Option<(Watch, Vm)>> {
     Ok(snapshot.map(|(v, links)| (Watch { socket, links }, v)))
 }
 
+/// Interrupt a boot. This also replaces the calling supervisor.
+pub fn kill(id: &str) -> Result<()> {
+    call(Request::Kill(id.into()))
+}
+
 pub fn save(vm: &mut Vm) -> Result<()> {
     report(vm, Report::Status(vm.status()))
 }
@@ -150,6 +156,7 @@ pub fn report(vm: &mut Vm, kind: Report) -> Result<()> {
     if vm.generation == result.generation {
         vm.lease = result.lease;
     }
+    vm.show();
     Ok(())
 }
 
@@ -203,6 +210,12 @@ fn dispatch(socket: UnixStream, request: Request) -> Result<Vec<u8>> {
         Request::Publish(version, kind) => response(publish(db, version, kind)?),
         Request::Idle(id) => {
             wake(&id);
+            response(())
+        }
+        Request::Kill(id) => {
+            let mut conn = db.lock();
+            let vm = catalog::global_vm(&conn, &id)?.context("unknown VM")?;
+            broker::kill(&mut conn, &vm.namespace, &id)?;
             response(())
         }
         Request::Recover(id) => {

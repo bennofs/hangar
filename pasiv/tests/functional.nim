@@ -502,6 +502,60 @@ example "Detach and reconnect to a main terminal":
   attach()
   destroy(tty)
 
+example "Attach to a supervisor for commands and state changes":
+  let id = createVm()
+  let session = attach(id)
+  # The current state comes first, then every change in order.
+  let first = session.event()
+  doAssert first == %*{"event":"state","seq":first["seq"],"state":"stopped"}
+  # The session is bound to its VM. Commands name neither VM nor namespace.
+  session.expectError("start", %*{"vm":id,"initrd":true})
+  session.call("start", %*{"initrd":true})
+  doAssert session.event()["state"] == %"starting"
+  let running = session.event()
+  doAssert running["state"] == %"running"
+  doAssert running["seq"].getInt == first["seq"].getInt + 2
+  session.expectError("export") # Raw streams need their own connection.
+
+  # Commands queue in order instead of failing while the VM is busy.
+  let queued = [session.submit("pause"), session.submit("resume"), session.submit("sync")]
+  for command in queued: discard session.reply(command).check()
+  doAssert session.event()["state"] == %"paused"
+  doAssert session.event()["state"] == %"running"
+
+  # Any number of clients can attach. Other connections change the VM too.
+  let observer = attach(id)
+  doAssert observer.event()["state"] == %"running"
+  api("pause", %*{"vm":id})
+  for s in [session, observer]: doAssert s.event()["state"] == %"paused"
+  session.call("resume")
+  # Closing a session leaves the guest running.
+  session.close()
+  doAssert observer.event()["state"] == %"running"
+  exec(id, "true")
+
+  # Kill through the session or the broker. Both report the same reason.
+  doAssert observer.call("kill")["status"]["state"] == %"stopped"
+  doAssert observer.await("stopped") == %*{"reason":"killed"}
+  observer.call("start", %*{"initrd":true})
+  api("kill", %*{"vm":id})
+  observer.await("running")
+  doAssert observer.await("stopped") == %*{"reason":"killed"}
+  observer.call("start", %*{"initrd":true})
+  observer.call("stop")
+  observer.await("running")
+  doAssert observer.await("stopped") == %*{"reason":"requested"}
+
+  # A kill also interrupts commands and cancels those that still wait.
+  let start = observer.submit("start", %*{"initrd":true})
+  let pause = observer.submit("pause")
+  discard observer.reply(observer.submit("kill")).check()
+  doAssert observer.reply(pause).hasKey("error")
+  discard observer.reply(start)
+  doAssert state(id) == "stopped"
+  observer.close()
+  deleteVm(id)
+
 # Copies and storage
 
 proc change(id: string, fields: JsonNode) =
@@ -1102,42 +1156,40 @@ if existsEnv("PASIV_SNAPSHOTS"):
     change(id, %*{"reset":{"0":[b]}})
     expectError("start", %*{"vm":id})
     expectError("restore", %*{"vm":id})
+
+    let session = attach(id)
+    doAssert session.event()["state"] == %"stopped"
     # Optionally set up the sandbox ahead of the first task.
-    doAssert api("reset", %*{"vm":id,"prepare":true}) == %*{"type":"prepared"}
+    session.call("reset", %*{"prepare":true})
+    doAssert session.await("ready").kind == JNull
     doAssert state(id) == "running"
     let sandbox = execCmdEx("systemctl show -p MainPID,InvocationID pasiv-" & runtimeId(id)).output
     let before = vm(id)
-
-    proc reset(fields = newJObject()): Socket =
-      let options = %*{"vm":id}
-      for key, value in fields: options[key] = value
-      result = request("reset", options)
-      doAssert result.receive().check() == %*{"type":"started"}
-
     for volume in [a, b, b, a]:
-      let task = reset(%*{"pmem_links":{"0":volume}})
+      session.call("reset", %*{"pmem_links":{"0":volume}})
+      doAssert session.event()["state"] == %"running"
       # Each guest finds the checkpoint's RAM and disk and its own volume.
       doAssert exec(id, "cat /tmp/marker; head -c5 /dev/vda; head -c1 /dev/pmem0") ==
         "savedsaved" & volume["volume"].str
       exec(id, "rm /tmp/marker; printf dirty | dd of=/dev/vda conv=fsync")
       try: exec(id, "reboot -f")
       except IOError, OSError: discard
-      doAssert task.receive().check() == %*{"type":"exited","status":0}
-      task.close()
-      doAssert state(id) == "running"
+      let event = session.event()
+      doAssert event["state"] == %"ready"
+      doAssert event["ended"] == %*{"reason":"exited","status":0}
     doAssert vm(id)["generation"] == before["generation"]
     doAssert execCmdEx("systemctl show -p MainPID,InvocationID pasiv-" & runtimeId(id)).output == sandbox
 
     # A bad request leaves the running task alone. A good one ends it.
-    let abandoned = reset()
-    expectError("reset", %*{"vm":id,"pmem_links":{"0":{"vm":owner,"volume":"other"}}})
-    expectError("reset", %*{"vm":id,"pmem_links":{"1":b}})
-    expectError("checkpoint", %*{"vm":id})
-    expectError("pause", %*{"vm":id})
+    session.call("reset")
+    session.expectError("reset", %*{"pmem_links":{"0":{"vm":owner,"volume":"other"}}})
+    session.expectError("reset", %*{"pmem_links":{"1":b}})
+    session.expectError("checkpoint")
+    session.expectError("pause")
     doAssert exec(id, "head -c1 /dev/pmem0") == "a"
-    let next = reset(%*{"data":"payload","reseed":true})
-    doAssert abandoned.receive()["type"] == %"exited"
-    abandoned.close()
+    session.call("reset", %*{"data":"payload","reseed":true})
+    doAssert session.await("ready") == %*{"reason":"reset"}
+    session.await("running")
 
     # The owner cannot take away a volume that a reset could still map.
     let current = vm(owner)
@@ -1153,15 +1205,13 @@ if existsEnv("PASIV_SNAPSHOTS"):
 
     # A VMM that crashes takes its sandbox with it. The next reset rebuilds it.
     doAssert execCmd("pkill -SEGV -P $(systemctl show -p MainPID --value pasiv-" & runtimeId(id) & ")") == 0
-    doAssert next.receive()["type"] == %"exited"
-    next.close()
-    eventually state(id) == "stopped"
-    let last = reset()
+    let crash = session.await("stopped")
+    doAssert crash["reason"] == %"crashed" and crash["status"].getInt != 0
+    session.call("reset")
     doAssert exec(id, "head -c5 /dev/vda") == "saved"
-    api("stop", %*{"vm":id})
-    doAssert last.receive().hasKey("error")
-    last.close()
-    doAssert state(id) == "stopped"
+    session.call("stop")
+    doAssert session.await("stopped") == %*{"reason":"requested"}
+    session.close()
     change(id, %*{"reset":nil})
     api("restore", %*{"vm":id})
     destroy(id)

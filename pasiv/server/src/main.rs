@@ -27,6 +27,7 @@ mod devices;
 mod handoff;
 mod network;
 mod runtime;
+mod session;
 mod storage;
 mod supervisor;
 mod volumes;
@@ -392,9 +393,10 @@ struct Runtime {
     serial_writer: Option<Arc<File>>,
     poweroff: Option<Arc<UnixStream>>,
     sandbox: Option<Arc<runtime::Sandbox>>,
-    // The sandbox's VMM has loaded a guest, and who hears about its exit.
+    // The sandbox's VMM has loaded a guest.
     guest: bool,
-    waiter: Option<Arc<UnixStream>>,
+    // Set in the VM's supervisor.
+    hub: Option<Arc<session::Hub>>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -831,8 +833,9 @@ enum SupervisorOp {
         #[serde(default, with = "serde_bytes", skip_serializing_if = "Option::is_none")]
         data: Option<Vec<u8>>,
     },
+    // Keep the connection for more commands and for state changes.
+    Attach {},
     // Run the checkpoint in a new VMM inside the sandbox of the previous one.
-    // Replies when the guest starts and again when it ends.
     Reset {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         reseed: bool,
@@ -845,6 +848,8 @@ enum SupervisorOp {
         prepare: bool,
     },
     Stop {},
+    // Only sessions send this here. Otherwise the broker kills the VM.
+    Kill {},
     Restart {},
     Pause {},
     Resume {},
@@ -1235,6 +1240,7 @@ mod tests {
             json!({"op":"checkpoint","vm":"v","volumes":[{"volume":"logs"},{"vm":"0000a","volume":"logs"}]}),
             json!({"op":"restore","vm":"v","checkpoint":"abc"}),
             json!({"op":"restore","vm":"v","checkpoint":"abc","reseed":true}),
+            json!({"op":"attach","vm":"v"}),
             json!({"op":"reset","vm":"v","prepare":true}),
             json!({"op":"reset","vm":"v","reseed":true,"pmem_links":{"1":{"vm":"0000a","volume":"b"}}}),
             json!({"op":"discard","vm":"v","checkpoint":"abc","kind":"ram"}),
@@ -1404,7 +1410,6 @@ mod tests {
             json!({"op":"suspend","vm":"v"}),
             json!({"op":"resume","id":"v"}),
             json!({"op":"exec","vm":"v","args":["sh"],"main":true}),
-            json!({"op":"attach","vm":"v"}),
             json!({"op":"exec","vm":"v","args":["sh"]}),
             json!({"op":"attach","vm":"v","tty":false}),
             json!({"op":"create","spec":{},"generation":null}),
