@@ -52,7 +52,12 @@ let
   firmware = if pkgs.stdenv.hostPlatform.isAarch64 then "CLOUDHV_EFI.fd" else "CLOUDHV.fd";
   # The 1 TiB Nix store exceeds Firecracker's 512 GiB guest address range
   # shared by virtio-pmem and virtio-mem. Only actual devices consume mappings.
-  firecracker = pkgs.firecracker.overrideAttrs (old: {
+  # Restoring draws a VM generation ID. AWS-LC seeds itself from CPU jitter
+  # on first use, which costs every new VMM about 50 ms. Keep the kernel RNG.
+  aws-lc = pkgs.aws-lc.overrideAttrs (old: {
+    cmakeFlags = (old.cmakeFlags or []) ++ [ (lib.cmakeBool "DISABLE_CPU_JITTER_ENTROPY" true) ];
+  });
+  firecracker = (pkgs.firecracker.override { inherit aws-lc; }).overrideAttrs (old: {
     patches = (old.patches or []) ++ [ ./firecracker-restore.patch ./firecracker-disk.patch ];
     postPatch = (old.postPatch or "") + ''
       cp ${./snapshot_holes.rs} src/vmm/src/vstate/snapshot_holes.rs

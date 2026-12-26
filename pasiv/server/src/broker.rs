@@ -593,8 +593,13 @@ fn supervisor_socket(machine: &Vm, wait: bool) -> Result<Option<UnixStream>> {
     // can replace its PID before bind. Follow the service through both.
     let unit = format!("pasiv-supervisor-{id}.service");
     loop {
-        if let Some(s) = try_connect(&path)? {
-            return Ok(Some(s));
+        // The supervisor needs a few milliseconds to bind. Ask systemd only
+        // if it takes much longer than that.
+        for _ in 0..if wait { 50 } else { 1 } {
+            if let Some(s) = try_connect(&path)? {
+                return Ok(Some(s));
+            }
+            thread::sleep(Duration::from_millis(1));
         }
         let state =
             run(Command::new("systemctl").args(["show", "--value", "-p", "ActiveState", &unit]))?;
@@ -605,7 +610,6 @@ fn supervisor_socket(machine: &Vm, wait: bool) -> Result<Option<UnixStream>> {
         if !wait {
             return Ok(None);
         }
-        thread::sleep(Duration::from_millis(50));
     }
 }
 
