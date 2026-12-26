@@ -51,8 +51,10 @@ func (c Config) Builder(argv []string) {
 		}
 		fmt.Fprintln(os.Stderr, "PASIV_TIMING_EVENT execute")
 	}
-	// Usually a no-op: the task supervisor already installed this view.
-	c.install(job.View)
+	view := c.installPaths(job.View, job.Paths)
+	if job.Timings {
+		fmt.Fprintln(os.Stderr, "PASIV_TIMING_EVENT view", view)
+	}
 	// Only the assigned output paths may be packed for the coordinator.
 	tBuild := time.Now()
 	built := strings.Fields(run(nil, "nix", "build", "--store", "local",

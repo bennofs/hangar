@@ -39,7 +39,14 @@ func bootID() string {
 
 func (m Mounted) active() bool { return m.Boot == bootID() }
 
-func (c Config) install(v View) viewTiming { return c.apply(v, false, false) }
+func (c Config) install(v View) viewTiming { return c.apply(v, nil, false, false) }
+
+// Install only the selected paths of each layer. The database still
+// registers the entire catalog, so nothing outside the selection may be used.
+func (c Config) installPaths(v View, selected [][]string) viewTiming {
+	require(selected == nil || c.Role == "builder" && len(selected) == len(v.Layers), "invalid path selection")
+	return c.apply(v, selected, false, false)
+}
 
 // Each call returns the time since the previous one.
 func stopwatch() func() time.Duration {
@@ -71,16 +78,16 @@ func (t viewTiming) String() string {
 func (c Config) replay() {
 	var p pendingView
 	if load(c.State+"/pending-view", &p) && p.Boot == bootID() {
-		c.apply(p.View, p.Prune, true)
+		c.apply(p.View, nil, p.Prune, true)
 	}
 }
 
-func (c Config) rotate(v View, prune bool) { c.apply(v, prune, false) }
+func (c Config) rotate(v View, prune bool) { c.apply(v, nil, prune, false) }
 
 // Order matters for recovery. Journal before changing routes, publish all
 // names before registering them with Nix, then checkpoint before clearing
 // the journal. A replay can start after any one of these steps.
-func (c Config) apply(v View, prune, replay bool) (timing viewTiming) {
+func (c Config) apply(v View, selected [][]string, prune, replay bool) (timing viewTiming) {
 	lap := stopwatch()
 	m := c.mounted()
 	active := m.active()
@@ -105,8 +112,30 @@ func (c Config) apply(v View, prune, replay bool) (timing viewTiming) {
 	}
 
 	timing.Prepare = lap()
+	databaseReady := false
+	installDatabase := func() {
+		if active || replay || m.Boot != "" || v.Database == nil || !v.Reset || v.Database.Generation != v.Generation {
+			return
+		}
+		safe(func() {
+			v.Database.install(volume, c.State, must(os.ReadFile("/etc/pasiv-nix-registration")), c.durable())
+			timing.DatabaseBytes = int(v.Database.Data.Length)
+			databaseReady = true
+		})
+	}
 	newRound := v.Round > m.Round
-	pub := readPublication(volume, v, active, newRound)
+	var pub publication
+	if selected != nil {
+		// Registering paths one by one reads every derivation. Without the
+		// complete database, fall back to installing the whole view.
+		installDatabase()
+		timing.Database = lap()
+	}
+	if databaseReady {
+		pub = selectPublication(v, selected)
+	} else {
+		pub = readPublication(volume, v, active, newRound)
+	}
 	timing.Metadata = lap()
 	timing.Layers = len(pub.layers)
 	collect := newRound && c.Role != "builder"
@@ -166,16 +195,13 @@ func (c Config) apply(v View, prune, replay bool) (timing viewTiming) {
 	timing.Paths = len(routes)
 	check(updateRoutes(root, routes))
 	timing.Routes = lap()
-	if !active && !replay && m.Boot == "" && v.Database != nil &&
-		v.Reset && v.Database.Generation == v.Generation && (c.Role == "builder" || c.Role == "client" && os.Getenv("PASIV_NIX_FRESH") == "1") {
-		safe(func() {
-			v.Database.install(volume, c.State, must(os.ReadFile("/etc/pasiv-nix-registration")), c.durable())
-			timing.DatabaseBytes = int(v.Database.Data.Length)
-			pub.db = nil
-		})
+	if selected == nil && (c.Role == "builder" || c.Role == "client" && os.Getenv("PASIV_NIX_FRESH") == "1") {
+		installDatabase()
 	}
-	register("local", pub.db)
-	timing.Database = lap()
+	if !databaseReady {
+		register("local", pub.db)
+	}
+	timing.Database += lap()
 
 	if c.Role == "client" {
 		for _, e := range must(os.ReadDir(c.State + "/queue")) {
@@ -209,6 +235,20 @@ type publication struct {
 type layerPaths struct {
 	layer Layer
 	paths []string
+}
+
+func selectPublication(v View, selected [][]string) publication {
+	pub := publication{known: map[string]bool{}}
+	for i, paths := range selected {
+		if len(paths) == 0 {
+			continue
+		}
+		pub.layers = append(pub.layers, layerPaths{v.Layers[i], paths})
+		for _, path := range paths {
+			pub.known[path] = true
+		}
+	}
+	return pub
 }
 
 func readPublication(volume *os.File, v View, active, newRound bool) publication {

@@ -86,6 +86,11 @@ view: reading layer metadata, mounting images, publishing routes and
 installing the Nix database. `guest_start` excludes that installation.
 Builders replace their state files atomically but never sync them, because
 their disk is discarded with the VM.
+A builder mounts and routes only its derivation, the direct input
+derivations and the closure of the inputs. `select` is the coordinator's time
+to list these paths. The Nix database still registers the whole store, but
+unlisted paths do not exist in the builder. Without a current database
+snapshot, the builder installs the whole view.
 
 For tools boots, the CLI mounts the disk at `/mnt` and runs
 `/mnt/bin/pasiv-nix-boot` to prepare the VM. On a normal boot, the client

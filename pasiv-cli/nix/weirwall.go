@@ -115,7 +115,7 @@ func handleTimingEvent(body string, timing *jobTiming, tRestored time.Time, tGue
 	if body == "execute" {
 		if tGuestExec.IsZero() {
 			*tGuestExec = time.Now()
-			// The supervisor installs the view before it starts the builder.
+			// A supervisor installs a generic task's view before starting it.
 			timing.GuestStart = max(0, tGuestExec.Sub(tRestored)-timing.ViewInstall)
 		}
 		return
@@ -173,6 +173,7 @@ func (s *Store) launch(job Job) Extent {
 		Path:    s.builderTaskPath(),
 		Input:   jsonBytes(job),
 		View:    job.View,
+		OwnView: true,
 		Network: job.Network || job.Fetch != nil,
 		Timings: job.Timing != nil,
 		Timeout: timeout,

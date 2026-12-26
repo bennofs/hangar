@@ -21,6 +21,7 @@ type jobTiming struct {
 	PrebootToExec time.Duration
 	ViewInstall   time.Duration
 	ViewSteps     string
+	Select        time.Duration
 	NixBuild      time.Duration
 	Pack          time.Duration
 	Stop          time.Duration
@@ -38,6 +39,8 @@ type Job struct {
 	Drv     string
 	Outputs []string
 	View    View
+	// Store paths the build may read, by layer of View. Nil allows all.
+	Paths [][]string `json:",omitempty"`
 }
 
 func (s *Store) closure(paths []string) map[string]bool {
@@ -205,7 +208,8 @@ func (s *Store) realiseScheduled(drv string, g *buildGraph, prio buildPriority, 
 		return outputs
 	}
 	candidates := map[string]string{}
-	for p := range s.closure(inputs) {
+	needed := s.closure(inputs)
+	for p := range needed {
 		candidates[p[len(prefix):len(prefix)+32]] = p
 	}
 	for _, p := range outputs {
@@ -235,7 +239,18 @@ func (s *Store) realiseScheduled(drv string, g *buildGraph, prio buildPriority, 
 		timing = &jobTiming{}
 	}
 	tJobStart := time.Now()
-	extent := launch(Job{Drv: drv, Outputs: outputs, View: s.view(0), Network: plan.fixed(), Timings: s.timings, Timing: timing})
+	// Nix also opens the derivation and its direct inputs, but nothing
+	// deeper in the derivation graph.
+	needed[drv] = true
+	for input := range plan.Inputs.Drvs {
+		needed[prefix+input] = true
+	}
+	view := s.view(0)
+	selected := s.selectPaths(view, needed)
+	if timing != nil {
+		timing.Select = time.Since(tJobStart)
+	}
+	extent := launch(Job{Drv: drv, Outputs: outputs, View: view, Paths: selected, Network: plan.fixed(), Timings: s.timings, Timing: timing})
 	tVerifyStart := time.Now()
 	reader, release := s.readClone(extent)
 	defer release()
@@ -272,9 +287,10 @@ func (s *Store) realiseScheduled(drv string, g *buildGraph, prio buildPriority, 
 	if s.timings && timing != nil {
 		totalJob := time.Since(tJobStart)
 		status(s.events, fmt.Sprintf(
-			"Pasiv timing: drv=%s total_job=%s prep=%s restore=%s guest_start=%s preboot_to_execute=%s view_install=%s%s nix_build=%s pack=%s stop=%s copy_or_clone=%s transfer_mode=%s transfer_bytes=%d verify=%s publish=%s publish_wait=%s generation=%d",
+			"Pasiv timing: drv=%s total_job=%s select=%s prep=%s restore=%s guest_start=%s preboot_to_execute=%s view_install=%s%s nix_build=%s pack=%s stop=%s copy_or_clone=%s transfer_mode=%s transfer_bytes=%d verify=%s publish=%s publish_wait=%s generation=%d",
 			drv,
 			totalJob.Round(10*time.Microsecond),
+			timing.Select.Round(10*time.Microsecond),
 			timing.Prep.Round(10*time.Microsecond),
 			timing.Restore.Round(10*time.Microsecond),
 			timing.GuestStart.Round(10*time.Microsecond),

@@ -268,6 +268,29 @@ func (s *Catalog) view(since int) View {
 	return v
 }
 
+// List the given paths by the layer of a full view that publishes them, so
+// a builder can skip every other route and registration. The merged base
+// covers all generations up to BaseGeneration and each later layer exactly
+// one. Return nil, meaning the whole view, if a path has no known layer.
+func (s *Catalog) selectPaths(v View, paths map[string]bool) [][]string {
+	if !v.Reset || v.Database == nil || s.BaseGeneration == 0 {
+		return nil
+	}
+	selected := make([][]string, len(v.Layers))
+	for p := range paths {
+		obj := s.Objects[p]
+		if obj == nil || obj.Published < 1 {
+			return nil
+		}
+		i := max(0, obj.Published-s.BaseGeneration)
+		if i >= len(selected) {
+			return nil
+		}
+		selected[i] = append(selected[i], p)
+	}
+	return selected
+}
+
 // A running client may have started with an empty store.
 func (s *Catalog) updates(since int) View {
 	v := View{Generation: s.Generation, Round: s.Round}
