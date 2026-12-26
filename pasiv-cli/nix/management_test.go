@@ -210,11 +210,28 @@ func TestAutoGCAndReboot(t *testing.T) {
 	admin.Coordinator([]string{"store-size", fmt.Sprint(320 * block)})
 	// A failed state lookup may never stand in for a stopped VM.
 	s.autoCollect()
-	if s.Objects[a] != nil || len(s.Objects) != 3 || len(s.pool().Free) != 0 {
-		t.Fatal("unsafe collection")
+	s.autoCollect()
+	if !slices.Equal(s.proposal().Paths, []string{a}) || len(s.Objects) != 4 {
+		t.Fatal("evicted a path without an answer")
+	}
+	var stopped atomic.Bool
+	testClientWeir(t, s, func(map[string]string) string {
+		if stopped.Load() {
+			return "stopped"
+		}
+		return "active"
+	})
+	s.autoCollect()
+	if len(s.Objects) != 4 {
+		t.Fatal("answered for a running VM")
+	}
+	stopped.Store(true)
+	s.autoCollect()
+	if s.Objects[a] != nil || len(s.Objects) != 3 {
+		t.Fatal("waited for a stopped VM")
 	}
 	s.recordClient(Request{Op: "online", Boot: "second"})
-	rejected(t, func() { s.recordClient(Request{Op: "shutdown", Since: 2, Round: 2, Boot: "first"}) })
+	rejected(t, func() { s.recordClient(Request{Op: "shutdown", Since: s.Generation, Round: s.Round, Boot: "first"}) })
 	var current clientReport
 	if !s.catalog.load(s.reportPath(key), &current) || current.Shutdown || !slices.Contains(current.Roots, c) {
 		t.Fatal("lost reboot fence or roots")

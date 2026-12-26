@@ -125,6 +125,7 @@ func (c Config) Coordinator(args []string) {
 		go c.watchWorkers()
 	}
 	if c.managed() {
+		c.wake = make(chan struct{}, 1)
 		go c.maintenance()
 		if c.FetcherCache {
 			c.hints = make(chan fetchBatch, 64)

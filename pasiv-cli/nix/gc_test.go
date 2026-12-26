@@ -1,6 +1,7 @@
 package pasivnix
 
 import (
+	"maps"
 	"os"
 	"slices"
 	"strings"
@@ -8,6 +9,77 @@ import (
 
 	"golang.org/x/sys/unix"
 )
+
+// Collect as if no client used any of the proposed paths.
+func collectAll(s *Store, roots ...string) {
+	s.collect(roots)
+	if s.Proposal != 0 {
+		for _, c := range s.Clients {
+			s.answer(c, s.Proposal, nil)
+		}
+		s.collect(nil)
+	}
+	require(s.Proposal == 0, "unfinished collection")
+}
+
+func TestProposal(t *testing.T) {
+	s := fixture(t)
+	s.Clients = []string{"a", "b"}
+	check(os.Mkdir(s.State+"/builders", 0700))
+	used, dep, late, base, dead := testPath("a", "used"), testPath("b", "dep"), testPath("c", "late"), testPath("d", "base"), testPath("f", "dead")
+	s.publish(map[string]*Object{used: testObject(s, dep), dep: testObject(s), late: testObject(s), base: testObject(s), dead: testObject(s)})
+	all := publishedPaths(s)
+	s.collect(nil)
+	id := s.Proposal
+	if id == 0 || s.manifest().Proposal != id || s.Round != 0 || len(s.proposal().Paths) != len(all) {
+		t.Fatal("not proposed")
+	}
+	rejected(t, func() { s.answer("x", id, nil) })
+	rejected(t, func() { s.answer("a", id-1, nil) })
+	rejected(t, func() { s.answer("a", id, []string{testPath("g", "other")}) })
+	s.answer("a", id, []string{used})
+	s.collect(nil)
+	if s.Proposal != id || !maps.Equal(publishedPaths(s), all) {
+		t.Fatal("evicted paths before all clients answered")
+	}
+	// A client that boots again has to be asked again.
+	s.answer("b", id, nil)
+	s.withdrawAnswer("a")
+	s.collect(nil)
+	if s.Proposal != id {
+		t.Fatal("used a withdrawn answer")
+	}
+	// Requests and new references keep proposed paths too.
+	s.keepProposed([]string{late, testPath("g", "other")})
+	fresh := testPath("h", "fresh")
+	s.publish(map[string]*Object{fresh: testObject(s, base)})
+	if s.Proposal != id {
+		t.Fatal("publication dropped the proposal")
+	}
+	restarted := openStore(s.Config)
+	defer restarted.f.Close()
+	restarted.answer("a", id, nil)
+	restarted.collect(nil)
+	want := all
+	delete(want, dead)
+	got := publishedPaths(s)
+	if got[fresh] == 0 || restarted.Round == 0 || restarted.Proposal != 0 {
+		t.Fatal("not decided")
+	}
+	delete(got, fresh)
+	if !maps.Equal(got, want) {
+		t.Fatal("wrong or moved survivors", got)
+	}
+	// Answers that evict nothing must not repeat the round every 30 seconds.
+	restarted.collect([]string{fresh, late})
+	restarted.answer("a", restarted.Proposal, []string{used})
+	restarted.answer("b", restarted.Proposal, nil)
+	restarted.collect(nil)
+	var last Proposal
+	if !restarted.catalog.load("proposal", &last) || last.Futile == 0 {
+		t.Fatal("missing delay")
+	}
+}
 
 func TestGC(t *testing.T) {
 	s := fixture(t)
@@ -25,19 +97,20 @@ func TestGC(t *testing.T) {
 	check(os.WriteFile(s.State+"/builders/unknown", nil, 0600))
 	rejected(t, func() { s.collect([]string{c}) })
 	check(os.Remove(s.State + "/builders/unknown"))
-	s.collect([]string{c})
-	if s.Objects[a] != nil || s.Objects[b] == nil || s.manifest().Round != 2 {
+	collectAll(s, c)
+	round := s.Round
+	if s.Objects[a] != nil || s.Objects[b] == nil || s.manifest().Round != round || round != s.Generation {
 		t.Fatal("incorrect cut")
 	}
 	pin := Extent{left.Tree.Offset, block}
-	s.report("a", 2, 2, []Extent{pin})
+	s.report("a", round, round, []Extent{pin})
 	if len(s.pool().Free) > 0 {
 		t.Fatal("missing peer")
 	}
 	rejected(t, func() { s.report("b", 1, 1, nil) })
-	rejected(t, func() { s.report("b", 2, 2, []Extent{{0, block}}) })
-	rejected(t, func() { s.report("x", 2, 2, nil) })
-	s.report("b", 2, 2, nil)
+	rejected(t, func() { s.report("b", round, round, []Extent{{0, block}}) })
+	rejected(t, func() { s.report("x", round, round, nil) })
+	s.report("b", round, round, nil)
 	// Metadata is reclaimed per path. Survivors keep theirs, but the
 	// root directory moved.
 	free := s.pool().Free
@@ -57,20 +130,20 @@ func TestGC(t *testing.T) {
 	if got := s.reserve(block); got != old.Offset {
 		t.Fatalf("expected old metadata, got %d", got)
 	}
-	s.report("a", 2, 2, nil)
-	s.report("a", 2, 2, []Extent{pin}) // already released, ignored
+	s.report("a", round, round, nil)
+	s.report("a", round, round, []Extent{pin}) // already released, ignored
 	if s.reserve(block) != pin.Offset {
 		t.Fatal("no extent reuse")
 	}
-	s.report("a", 2, 2, nil)
+	s.report("a", round, round, nil)
 	if s.reserve(block) == pin.Offset {
 		t.Fatal("double free")
 	}
-	s.collect(nil)
-	s.report("a", 3, 3, nil)
-	s.collect(nil)
-	s.report("a", 4, 4, nil)
-	s.report("b", 4, 4, nil)
+	collectAll(s)
+	s.report("a", s.Round, s.Round, nil)
+	collectAll(s)
+	s.report("a", s.Round, s.Round, nil)
+	s.report("b", s.Round, s.Round, nil)
 	if s.reserve(block) != pin.Offset || s.reserve(block) != right.Tree.Offset {
 		t.Fatal("lost prior retirement")
 	}

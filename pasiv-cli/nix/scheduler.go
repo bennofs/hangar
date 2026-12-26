@@ -465,6 +465,18 @@ func (s *Store) serve(in io.Reader, out io.Writer) {
 		}
 	case "pins":
 		s.report(s.peer, req.Round, req.Since, req.Pins)
+	case "proposal":
+		reply.Paths = s.proposal().Paths
+	case "release":
+		s.answer(s.peer, req.Since, req.Paths)
+	case "reclaim":
+		if req.Since != s.Proposal {
+			break // decided already, as the view shows
+		}
+		if len(req.Paths) == 0 {
+			s.withdrawAnswer(s.peer)
+		}
+		s.keepProposed(req.Paths)
 	case "view":
 	default:
 		panic(fmt.Errorf("unknown operation"))
@@ -473,8 +485,10 @@ func (s *Store) serve(in io.Reader, out io.Writer) {
 		switch req.Op {
 		case "sync":
 			s.touch(req.Paths)
+			s.keepProposed(req.Paths)
 		case "build", "substitute":
 			s.touch(reply.Paths)
+			s.keepProposed(reply.Paths)
 		}
 	}
 	reply.View = s.view()

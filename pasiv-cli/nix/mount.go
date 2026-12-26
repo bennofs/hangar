@@ -22,6 +22,9 @@ type Mounted struct {
 	Generation int
 	Root       Extent
 	Boot       string
+	Proposal   int      // undecided in this generation
+	Answered   int      // last proposal answered
+	Released   []string // may be unregistered until the proposal is decided
 }
 
 type placements map[string]placed
@@ -147,9 +150,19 @@ func (c Config) apply(v View, selected pathNIDs, prune, replay bool) (timing vie
 	previous := maps.Clone(gone)
 	maps.DeleteFunc(gone, func(path string, _ uint64) bool { return fresh[path] != 0 })
 	require(collect || len(gone) == 0, "paths removed without a collection")
+	registered := maps.Clone(fresh)
+	if active && len(m.Released) > 0 && v.Proposal != m.Proposal {
+		// Another client kept some of the paths released here.
+		names, _ := rootChanges(volume, Extent{}, v.Root)
+		for _, p := range m.Released {
+			if nid := names[p]; nid != 0 {
+				registered[p] = nid
+			}
+		}
+	}
 	var db []byte
 	if !databaseReady && (m.Boot != "" || v.Database == nil) {
-		db = readRegistrations(volume, fresh)
+		db = readRegistrations(volume, registered)
 	}
 	timing.Metadata = lap()
 
@@ -211,7 +224,7 @@ func (c Config) apply(v View, selected pathNIDs, prune, replay bool) (timing vie
 	}
 	if !databaseReady {
 		if db == nil {
-			db = readRegistrations(volume, fresh)
+			db = readRegistrations(volume, registered)
 		}
 		register("local", db)
 	}
@@ -224,6 +237,13 @@ func (c Config) apply(v View, selected pathNIDs, prune, replay bool) (timing vie
 			}
 		}
 	}
+	if !active {
+		m.Answered = 0
+	}
+	if !active || v.Proposal != m.Proposal {
+		m.Released = nil
+	}
+	m.Proposal = v.Proposal
 	m.Private = private
 	m.Root = v.Root
 	m.Round = v.Round

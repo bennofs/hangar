@@ -145,14 +145,21 @@ func (s *Store) acceptPins(id string, pins []Extent) {
 
 // Manual and automatic collections take the exclusive lease. All RPCs hold
 // shared leases, including the complete lifetime of a builder and its clone.
+// A collection that evicts paths takes one call to propose them and another
+// after the clients have answered.
 func (s *Store) collect(roots []string) {
 	defer lock(s.State + "/gc.lock")()
 	s.refresh()
-	s.collectLocked(append(roots, s.reportedRoots()...))
+	s.advanceCollection(append(roots, s.reportedRoots()...))
 }
+func (s *Store) requireNoBuilders() {
+	require(len(must(os.ReadDir(s.State+"/builders"))) == 0, "unresolved builder lease")
+}
+
 func (s *Store) collectLocked(roots []string) {
 	require(s.managed() && s.Root.Length > 0, "GC requires a managed store")
-	require(len(must(os.ReadDir(s.State+"/builders"))) == 0, "unresolved builder lease")
+	s.requireNoBuilders()
+	s.Proposal = 0
 	live := s.closure(roots)
 	if s.Evicted == nil {
 		s.Evicted = map[string]Tombstone{}

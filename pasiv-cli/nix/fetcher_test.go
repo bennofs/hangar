@@ -53,7 +53,7 @@ func TestFetcherPublication(t *testing.T) {
 	if second == first || len(s.reportedRoots()) != 1 || s.reportedRoots()[0] != second {
 		t.Fatal("incorrect image rotation")
 	}
-	s.collect(nil)
+	collectAll(s)
 	if s.Objects[first] != nil || s.Objects[second] == nil {
 		t.Fatal("wrong image collected")
 	}

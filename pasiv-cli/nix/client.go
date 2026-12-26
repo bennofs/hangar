@@ -24,7 +24,7 @@ func (c Config) rpc(req Request, inputs map[string]Info) Response {
 	in := c.dialCoordinator()
 	defer in.Close()
 	switch req.Op {
-	case "bootstrap", "online", "roots", "shutdown", "pins":
+	case "bootstrap", "online", "roots", "shutdown", "pins", "proposal", "release", "reclaim":
 		check(in.SetDeadline(time.Now().Add(time.Minute)))
 	}
 	out := bufio.NewReader(in)
@@ -172,6 +172,12 @@ func (c Config) advance() {
 			}
 		}
 	}
+	if m := c.mounted(); !m.active() && len(m.Released) > 0 {
+		// This boot registers everything again. Take back the answer, and
+		// use the view from after that.
+		reply := c.rpc(Request{Op: "reclaim", Since: m.Proposal}, nil)
+		online = &reply.View
+	}
 	c.replay()
 	m := c.mounted()
 	if !m.active() {
@@ -242,7 +248,7 @@ func (c Config) Client(argv []string) {
 		c.advance()
 		m := c.mounted()
 		if len(m.Private) > 0 {
-			c.rotate(View{Generation: m.Generation, Round: m.Round, Root: m.Root}, true)
+			c.rotate(View{Generation: m.Generation, Round: m.Round, Root: m.Root, Proposal: m.Proposal}, true)
 			kept := c.mounted().Private
 			for p := range m.Private {
 				if _, ok := kept[p]; !ok {
@@ -257,6 +263,8 @@ func (c Config) Client(argv []string) {
 		require(len(args) == 1, "expected one store path")
 		pathName(args[0])
 		c.refresh()
+		defer lock(c.State + "/client.lock")()
+		c.reclaim(args)
 	case "realise":
 		require(len(args) >= 1 && strings.HasSuffix(args[0], ".drv"), "expected one derivation")
 		pathName(args[0])
@@ -293,6 +301,7 @@ func (c Config) Client(argv []string) {
 		if gen := c.mounted().Generation; gen < r.View.Generation {
 			c.install(r.View)
 		}
+		c.reclaim(r.Paths)
 		viewDur = time.Since(tView)
 		for _, p := range r.Paths {
 			pathName(p)

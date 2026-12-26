@@ -4,6 +4,7 @@
 #include <nix/store/derivations.hh>
 #include <nix/store/globals.hh>
 #include <nix/store/local-store.hh>
+#include <nix/util/finally.hh>
 #include <nix/util/processes.hh>
 #include <nix/util/logging.hh>
 
@@ -30,6 +31,11 @@ struct Writer {
         : fd(open((state / "client.lock").c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600))
     {
         if (!fd || flock(fd.get(), LOCK_SH) < 0)
+            throw SysError("locking the Pasiv client store");
+    }
+    void lock(int operation)
+    {
+        if (flock(fd.get(), operation) < 0)
             throw SysError("locking the Pasiv client store");
     }
 };
@@ -109,6 +115,15 @@ void retain(ref<const LocalStoreConfig> cfg)
 
 class PasivStore final : public LocalStore {
     const fs::path state, helper;
+    Writer * writer = nullptr;
+
+    // Lets addTempRoot give up the lock for a request.
+    struct Writing {
+        PasivStore & store;
+        Writer lock;
+        explicit Writing(PasivStore & store) : store(store), lock(store.state) { store.writer = &lock; }
+        ~Writing() { store.writer = nullptr; }
+    };
 
     void request(const char * op, const StorePath & path, Strings args = {})
     {
@@ -242,17 +257,30 @@ public:
         : Store(*cfg), LocalFSStore(*cfg), LocalStore(cfg), state(state), helper(helper)
     {}
 
+    // A proposed eviction unregisters paths while their files are still there.
+    // Nix couldn't replace those files, so take the path back. Nix always adds
+    // the root before it checks whether a path exists.
+    void addTempRoot(const StorePath & path) override
+    {
+        LocalStore::addTempRoot(path);
+        if (isValidPath(path) || !pathExists(toRealPath(path)))
+            return;
+        if (writer) writer->lock(LOCK_UN);
+        Finally relock([&] { if (writer) writer->lock(LOCK_SH); });
+        request("refresh", path);
+    }
+
     StorePath addToStoreFromDump(Source & source, std::string_view name,
         FileSerialisationMethod method, ContentAddressMethod hashMethod, HashAlgorithm algo,
         const StorePathSet & refs, RepairFlag repair) override
     {
-        Writer writer(state);
+        Writing writing(*this);
         return LocalStore::addToStoreFromDump(source, name, method, hashMethod, algo, refs, repair);
     }
 
     void addToStore(const ValidPathInfo & info, Source & source, RepairFlag repair, CheckSigsFlag sigs) override
     {
-        Writer writer(state);
+        Writing writing(*this);
         LocalStore::addToStore(info, source, repair, sigs);
     }
 

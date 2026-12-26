@@ -65,6 +65,7 @@ func TestGuest(t *testing.T) {
 		length := packedLength(directReadAt(f, hdr.OutputOffset, block), false, hdr.OutputLimit)
 		tree := unpack(f, hdr.OutputOffset, length, 1)[0]
 		require(string(readAt(f, tree.Offset, tree.Size)) == "ok\n", "incorrect build result")
+		importer.close() // the test kills all adapters
 		testGuestDaemon(t, c)
 		return
 	}
@@ -351,64 +352,133 @@ func testGuestDaemon(t *testing.T, coordinator Config) {
 	require(string(must(os.ReadFile(last))) == string(must(os.ReadFile("/etc/passwd"))), "missing catch-up data")
 	require(os.SameFile(must(fd.Stat()), must(os.Stat(path))), "catch-up replaced existing inode")
 	t.Log("caught up after ten missed publications")
-	run(nil, "env", "PASIV_NIX_CONFIG=/tmp/coordinator.json", "pasiv-nix-coordinator", "gc")
-	for i := 0; i < 200; i++ {
+	testCollection(t, coordinator, client, path, last, fd, page)
+}
+
+// Collect while this client uses some paths, changes its mind about others,
+// and a second client answers late.
+func testCollection(t *testing.T, coordinator, client Config, path, last string, fd *os.File, page Extent) {
+	t.Helper()
+	catalog := func() Catalog {
 		s := openStore(coordinator)
-		pool := s.pool()
-		s.f.Close()
-		if pins, ok := pool.Reports[os.Getenv("PN_WRITER")]; ok {
-			require(len(pins) > 0 && client.mounted().Private[path].NID != 0, "missing runtime pin")
-			require(len(subtract(client.mounted().Private[path].Extents, pins)) == 0, "lost private data or metadata")
-			require(os.SameFile(must(fd.Stat()), must(os.Stat(path))), "GC replaced retained inode")
-			require(string(must(os.ReadFile(path))) == "from-weir", "private layer inaccessible")
-			require(string(readAt(fd, 0, 9)) == "from-weir", "detached file inaccessible")
-			t.Log("runtime path retained across global collection")
-			// Leave just a pipe buffer referencing the DAX page. The
-			// second collection must find it even after route eviction.
-			data := must(unix.Mmap(int(fd.Fd()), 0, block, unix.PROT_READ, unix.MAP_SHARED))
-			r, w, err := os.Pipe()
-			check(err)
-			defer r.Close()
-			defer w.Close()
-			iov := unix.Iovec{Base: &data[0]}
-			iov.SetLen(9)
-			require(must(unix.Vmsplice(int(w.Fd()), []unix.Iovec{iov}, 0)) == 9, "short vmsplice")
-			check(unix.Munmap(data))
-			check(fd.Close())
-			run(nil, "nix", "store", "gc")
-			if _, err := os.Lstat(path); !os.IsNotExist(err) {
-				t.Fatal("dead private path still visible")
-			}
-			waitPins := func(round int, want []Extent) {
-				t.Helper()
-				for j := 0; j < 200; j++ {
-					current := openStore(coordinator)
-					p := current.pool()
-					current.f.Close()
-					if got, ok := p.Reports[os.Getenv("PN_WRITER")]; ok && p.Round == round && slices.Equal(got, want) {
-						return
-					}
-					time.Sleep(50 * time.Millisecond)
-				}
-				t.Fatalf("round %d did not converge to pins %v", round, want)
-			}
-			waitPins(pool.Round, []Extent{page})
-			run(nil, "env", "PASIV_NIX_CONFIG=/tmp/coordinator.json", "pasiv-nix-coordinator", "gc")
-			current := openStore(coordinator)
-			round := current.Round
-			current.f.Close()
-			require(round > pool.Round, "missing second collection")
-			waitPins(round, []Extent{page})
-			buf := make([]byte, 9)
-			must(io.ReadFull(r, buf))
-			require(string(buf) == "from-weir", "vmsplice data changed")
-			waitPins(round, nil)
-			t.Log("released vmsplice pin after two collections")
-			return
-		}
-		time.Sleep(50 * time.Millisecond)
+		defer s.f.Close()
+		return *s.Catalog
 	}
-	t.Fatal("client failed to acknowledge collection")
+	until := func(what string, ok func() bool) {
+		t.Helper()
+		for range 400 {
+			if ok() {
+				return
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		t.Fatal("timeout: " + what)
+	}
+	valid := func(p string) bool {
+		return exec.Command("nix-store", "--check-validity", p).Run() == nil
+	}
+	exists := func(p string) bool {
+		_, err := os.Lstat(p)
+		return err == nil
+	}
+	other := client
+	other.ClientIP = os.Getenv("PN_READER")
+	propose := func() int {
+		run(nil, "env", "PASIV_NIX_CONFIG=/tmp/coordinator.json", "pasiv-nix-coordinator", "gc")
+		id := catalog().Proposal
+		require(id != 0, "missing proposal")
+		until("answer", func() bool { return client.mounted().Answered == id })
+		return id
+	}
+	decide := func(id int, kept ...string) {
+		other.rpc(Request{Op: "release", Since: id, Paths: kept}, nil)
+		until("decision", func() bool { m := client.mounted(); return m.Proposal == 0 && m.Generation > id })
+	}
+
+	// A source that both this client and the coordinator have.
+	check(os.WriteFile("/tmp/source", []byte("shared source"), 0644))
+	source := run(nil, "nix-store", "--add", "/tmp/source")
+	run(nil, "env", "PASIV_NIX_CONFIG=/tmp/client.json", "pasiv-nix-client", "sync")
+	require(exists(source) && catalog().Objects[source] != nil, "source was not published")
+
+	gap := func(i int) string { return strings.TrimSuffix(last, "9") + strconv.Itoa(i) }
+	id := propose()
+	require(valid(path), "released a path with an open file")
+	for _, p := range []string{source, gap(1), gap(2), last} {
+		require(!valid(p) && exists(p), "expected an unregistered but visible path: "+p)
+	}
+	run(nil, "nix-store", "--realise", last)
+	require(run(nil, "nix-store", "--add", "/tmp/source") == source && valid(source), "cannot add a released source")
+	require(valid(last) && !valid(gap(1)), "reclaimed the wrong paths")
+	require(catalog().Proposal == id, "decided without the second client")
+	decide(id, gap(2))
+	require(valid(gap(2)) && exists(gap(2)), "path kept by another client is unregistered")
+	require(!valid(gap(1)) && !exists(gap(1)), "dead path still visible")
+	for _, p := range []string{path, last, source} {
+		require(valid(p) && catalog().Objects[p] != nil, "evicted a path in use: "+p)
+	}
+	require(len(client.mounted().Private) == 0, "client kept a private route")
+	require(os.SameFile(must(fd.Stat()), must(os.Stat(path))), "GC replaced an inode in use")
+	require(string(readAt(fd, 0, 9)) == "from-weir", "open file inaccessible")
+	t.Log("evicted only paths that no client kept")
+
+	// A pipe buffer doesn't keep the path, but its page must stay untouched.
+	data := must(unix.Mmap(int(fd.Fd()), 0, block, unix.PROT_READ, unix.MAP_SHARED))
+	r, w, err := os.Pipe()
+	check(err)
+	defer r.Close()
+	defer w.Close()
+	iov := unix.Iovec{Base: &data[0]}
+	iov.SetLen(9)
+	require(must(unix.Vmsplice(int(w.Fd()), []unix.Iovec{iov}, 0)) == 9, "short vmsplice")
+	check(unix.Munmap(data))
+	check(fd.Close())
+	decide(propose())
+	require(!exists(path), "dead path still visible")
+	waitPins := func(want []Extent) {
+		t.Helper()
+		until("pins", func() bool {
+			s := openStore(coordinator)
+			defer s.f.Close()
+			got, ok := s.pool().Reports[os.Getenv("PN_WRITER")]
+			return ok && slices.Equal(got, want)
+		})
+	}
+	waitPins([]Extent{page})
+	buf := make([]byte, 9)
+	must(io.ReadFull(r, buf))
+	require(string(buf) == "from-weir", "vmsplice data changed")
+	waitPins(nil)
+	t.Log("released vmsplice pin after the collection")
+
+	// A reboot loses recent database writes and registers all paths again.
+	// It must take back the answer before it does.
+	check(os.WriteFile("/tmp/source", []byte("another source"), 0644))
+	source = run(nil, "nix-store", "--add", "/tmp/source")
+	run(nil, "env", "PASIV_NIX_CONFIG=/tmp/client.json", "pasiv-nix-client", "sync")
+	propose()
+	require(!valid(source), "expected an unregistered path")
+	answered := func() bool {
+		s := openStore(coordinator)
+		defer s.f.Close()
+		return slices.Contains(s.proposal().Answered, os.Getenv("PN_WRITER"))
+	}
+	require(answered(), "missing answer")
+	for _, args := range []string{"client daemon", "adapter"} {
+		_ = exec.Command("busybox", "pkill", "-9", "-f", "pasiv-nix-"+args).Run()
+	}
+	until("unmount", func() bool { return unix.Unmount(target, 0) == nil })
+	m := client.mounted()
+	require(len(m.Released) > 0, "forgot the released paths")
+	m.Boot = "previous"
+	save(client.State+"/mounted", m)
+	t.Setenv("NIX_REMOTE", "")
+	t.Setenv("NIX_STATE_DIR", "/state/nix-state")
+	client.refresh()
+	require(!answered(), "rebooted with an old answer")
+	m = client.mounted()
+	require(valid(source) && len(m.Released) == 0 && m.Answered == 0, "released paths are not registered after a reboot")
+	t.Log("took back the answer on reboot")
 }
 
 func installedNID(c Config, m Mounted, path string) uint64 {

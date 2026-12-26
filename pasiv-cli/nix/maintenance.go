@@ -92,13 +92,8 @@ func (s *Store) releaseStopped() {
 		return
 	}
 	for _, p := range s.Peers {
-		var r clientReport
-		if s.catalog.load(s.reportPath(p.Incarnation), &r) && r.Shutdown {
-			safe(func() {
-				if s.clientVM("state", p.VM).State == "stopped" {
-					s.report(p.Incarnation, s.Round, s.Generation, r.Private)
-				}
-			})
+		if r, ok := s.stoppedReport(p); ok {
+			safe(func() { s.report(p.Incarnation, s.Round, s.Generation, r.Private) })
 		}
 	}
 	// Reconsider reports after removals, even when no members remain.
@@ -200,6 +195,14 @@ func (s *Store) autoCollect() {
 	if s.Generation == 0 {
 		return
 	}
+	if s.Proposal != 0 {
+		s.advanceCollection(nil)
+		return
+	}
+	var last Proposal
+	if s.catalog.load("proposal", &last) && time.Since(time.Unix(last.Futile, 0)) < futileDelay {
+		return
+	}
 	pool := s.pool()
 	if s.Round > 0 {
 		for _, id := range s.Clients {
@@ -229,7 +232,7 @@ func (s *Store) autoCollect() {
 			return
 		}
 	}
-	s.collectLocked(keep)
+	s.advanceCollection(keep)
 }
 
 func (c Config) maintenance() {
@@ -249,6 +252,9 @@ func (c Config) maintenance() {
 			}
 			s.autoCollect()
 		})
-		time.Sleep(30 * time.Second)
+		select {
+		case <-c.wake:
+		case <-time.After(30 * time.Second):
+		}
 	}
 }

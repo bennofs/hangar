@@ -33,7 +33,7 @@ func TestReleaseLeases(t *testing.T) {
 	s.Current = c
 	s.Previous = b
 	s.commitCatalog(nil, false)
-	s.collect(nil)
+	collectAll(s)
 	if s.Objects[a.Image] == nil || s.Objects[a.Runtime] == nil {
 		t.Fatal("GC reclaimed in-flight boot")
 	}
@@ -43,7 +43,7 @@ func TestReleaseLeases(t *testing.T) {
 	if restarted.offerBoot(vm, a.descriptor(), a.descriptor()) != c {
 		t.Fatal("did not offer latest boot")
 	}
-	restarted.collect(nil)
+	collectAll(restarted)
 	if restarted.Objects[a.Image] != nil || restarted.Objects[a.Runtime] == nil || restarted.Objects[b.Image] == nil {
 		t.Fatal("wrong roots after local copy")
 	}
@@ -54,7 +54,7 @@ func TestReleaseLeases(t *testing.T) {
 	}
 	restarted.offerBoot(vm, a.descriptor(), c.descriptor())
 	restarted.offerBoot(vm, c.descriptor(), c.descriptor())
-	restarted.collect(nil)
+	collectAll(restarted)
 	if restarted.Objects[a.Runtime] != nil {
 		t.Fatal("stale runtime after reboot")
 	}
@@ -94,7 +94,7 @@ func TestReleaseDirectory(t *testing.T) {
 	}
 	s.Previous = Release{}
 	s.commitCatalog(nil, false)
-	s.collect(nil)
+	collectAll(s)
 	if got := list(); !slices.Equal(got, []string{second.directory()}) || publishedPaths(s)[runtime] == 0 {
 		t.Fatal("wrong releases after collection", got)
 	}

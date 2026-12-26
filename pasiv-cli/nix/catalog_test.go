@@ -37,7 +37,7 @@ func TestPublishAfterEmptyCollection(t *testing.T) {
 	s.Clients = []string{"a"}
 	check(os.Mkdir(s.State+"/builders", 0700))
 	s.publish(map[string]*Object{testPath("a", "old"): s.local("/etc/group")})
-	s.collect(nil)
+	collectAll(s)
 	next := testPath("b", "next")
 	s.publish(map[string]*Object{next: s.local("/etc/passwd")})
 	if names := publishedPaths(s); len(names) != 1 || names[next] == 0 {

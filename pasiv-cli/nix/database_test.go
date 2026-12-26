@@ -91,12 +91,12 @@ func TestDatabasePublication(t *testing.T) {
 	check(s.f.Sync())
 	s.recoverPublication()
 	repaired := verify(a, b)
-	s.collect([]string{a})
+	collectAll(s, a)
 	current := verify(a)
 	if len(subtract([]Extent{repaired.Data}, s.Retired)) != 0 || len(subtract([]Extent{current.Data}, s.Retired)) == 0 {
 		t.Fatal("incorrect database retirement")
 	}
-	s.collect([]string{a})
+	collectAll(s, a)
 	if unchanged := verify(a); unchanged.Data != current.Data || unchanged.Generation == current.Generation {
 		t.Fatal("unchanged catalog did not reuse immutable bytes")
 	}

@@ -98,6 +98,7 @@ case "$testname" in
     export PN_WRITER=fd42::2 PN_READER=fd42::3
     ip -6 addr add fd42::1/128 dev lo || poweroff -f
     ip -6 addr add "$PN_WRITER/128" dev lo || poweroff -f
+    ip -6 addr add "$PN_READER/128" dev lo || poweroff -f
     device=$(losetup -r -f --show /etc/pasiv-nix-bootstrap.erofs) || poweroff -f
     mount -t erofs -o ro "$device" /nix/store || poweroff -f
     losetup -d "$device" || poweroff -f

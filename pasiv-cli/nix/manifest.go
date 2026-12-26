@@ -26,6 +26,7 @@ func manifestSlot(generation int) int64 { return manifestSize + int64(generation
 type Manifest struct {
 	Database   *databaseSeed `cbor:",omitempty"`
 	Current    Release       `cbor:",omitempty"`
+	Proposal   int           `cbor:",omitempty"`
 	Round      int
 	Generation int
 	Root       Extent
@@ -33,7 +34,7 @@ type Manifest struct {
 
 func (s *Store) announce() {
 	slot := make([]byte, manifestSize)
-	data := must(cbor.Marshal(Manifest{s.Database, s.Current, s.Round, s.Generation, s.Root}))
+	data := must(cbor.Marshal(Manifest{s.Database, s.Current, s.Proposal, s.Round, s.Generation, s.Root}))
 	require(len(data) <= manifestSize-36, "manifest overflow")
 	le.PutUint32(slot[32:], uint32(len(data)))
 	copy(slot[36:], data)
@@ -103,5 +104,5 @@ func (c Config) manifest() *Catalog {
 			best = m
 		}
 	}
-	return &Catalog{Database: best.Database, Current: best.Current, Round: best.Round, Generation: best.Generation, Root: best.Root}
+	return &Catalog{Database: best.Database, Current: best.Current, Proposal: best.Proposal, Round: best.Round, Generation: best.Generation, Root: best.Root}
 }

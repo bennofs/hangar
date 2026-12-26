@@ -578,7 +578,7 @@ extents. At `GCHigh` percent (default 85), it keeps client roots and their
 reference closures, then the most recently used remaining closures that
 fit the `GCLow` target (default 70). Publication, sync, realization and
 root reports update recency. Metadata, pending pins, large closures and
-live roots can prevent reaching the target. `pasiv-nix-coordinator gc [keep-path ...]` performs a manual cut,
+live roots can prevent reaching the target. `pasiv-nix-coordinator gc [keep-path ...]` starts a manual collection,
 keeping the given paths in addition to the reported roots.
 
 `pasiv-nix-coordinator store-size` prints the capacity used for both GC
@@ -610,12 +610,35 @@ An unresolved `slot-*` lease also prevents reuse of that slot and blocks
 pool resizing and startup reconciliation. The coordinator retries automatically
 once the lease is cleared.
 
-Each client independently runs Nix's collector over the disappeared paths.
-The adapter invalidates dead database entries while retaining runtime,
-profile, result and temporary roots and dependencies of local inputs.
-A running client leaves all surviving routes on their original devices,
-including private paths. It records the inode number and physical ranges of
-each private path and restores the same routes after a reboot.
+A path stays in the root directory until no client needs it. Root reports can
+be out of date, so a collection asks first:
+
+1. The coordinator announces a proposal with the paths it wants to evict. They
+   stay in the root directory. Clients see the new generation within a second.
+2. Each client runs Nix's collector over the proposed paths. The adapter
+   unregisters dead ones and keeps runtime, profile, result and temporary
+   roots and dependencies of local inputs. The client answers with the paths
+   it still needs.
+3. Once all clients have answered, the coordinator removes the paths that
+   nobody needs and starts a new round. Closures of kept paths, new root
+   reports, and paths published or requested since the proposal stay.
+   For a cleanly stopped dynamic client its last root report counts.
+
+`pasiv-nix-coordinator gc` takes one of these steps. The running coordinator
+finishes the collection after the last answer. If clients are missing, another
+call lists them. A crashed or suspended client delays evictions, just as it
+delays reuse of blocks. If a proposal evicts nothing, automatic collections
+pause for ten minutes.
+
+Between the answer and the decision, the files of an unregistered path are
+still visible. When a Nix session needs such a path, the client asks the
+coordinator to keep it and registers it and its references again. It registers
+paths that another client kept once it installs the decision. A client that
+reboots takes back its answer before it registers the whole directory.
+
+A running client leaves all surviving routes on their original devices.
+If it still uses a disappeared path, it records the inode number and physical
+ranges and restores the same route after a reboot.
 Run `nix store gc` on a client to rescan and
 drop dead private paths between global collections. It cannot evict global
 paths and reports zero physical bytes freed.
@@ -704,9 +727,11 @@ The script uses 64 MiB sparse StoreFS images on 128 MiB scratch disks.
 It boots two disposable VMs with a temporary shared PMEM file.
 The writer exercises publication and the worker in one test VM. It also
 runs the packaged daemon and coordinator with a simulated build weir and
-checks that stock commands see and reuse a published result. It retains
-the same inode across ten missed publications and collection. A pipe then
-holds a single DAX page across another collection until drained. The reader
+checks that stock commands see and reuse a published result. It keeps
+the same inode across ten missed publications and a collection, reclaims
+released paths, and answers late for a second client. A pipe then
+holds a single DAX page across another collection until drained. It also
+reboots a client between its answer and the decision. The reader
 uses discard-writes mapping, checks DAX and verifies incremental publication with a pending
 local derivation and an open descriptor. After a simulated reboot
 it restores a private path by inode number. It checks the mount namespace,

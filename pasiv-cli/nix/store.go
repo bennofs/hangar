@@ -22,6 +22,7 @@ type Config struct {
 	arena                             *cloneArena
 	claims                            *cacheClaims
 	hints                             chan fetchBatch
+	wake                              chan struct{} // run maintenance early
 	FetcherCache                      bool
 	Workers, Fetchers, GCHigh, GCLow  int
 	poolSlots, fetchSlots             *workers
@@ -59,6 +60,7 @@ type Extent struct{ Offset, Length int64 }
 // A view names one immutable version of the root directory.
 type View struct {
 	Database   *databaseSeed `json:",omitempty" cbor:",omitempty"`
+	Proposal   int           `json:",omitempty" cbor:",omitempty"`
 	Round      int
 	Generation int
 	Root       Extent
@@ -68,6 +70,7 @@ type Catalog struct {
 	Current, Previous Release
 	Peers             []member
 	Dynamic           bool
+	Proposal          int `cbor:",omitempty"` // generation of an undecided one
 	Round             int
 	Retired           []Extent
 	Evicted           map[string]Tombstone
@@ -250,7 +253,7 @@ func registration(objects map[string]*Object) []byte {
 	return buf.Bytes()
 }
 func (s *Catalog) view() View {
-	return View{Database: s.Database, Generation: s.Generation, Round: s.Round, Root: s.Root}
+	return View{Database: s.Database, Proposal: s.Proposal, Generation: s.Generation, Round: s.Round, Root: s.Root}
 }
 
 // Give a builder the inode numbers of the paths it may read, so it can skip

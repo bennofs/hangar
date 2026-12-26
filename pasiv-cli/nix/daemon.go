@@ -51,6 +51,7 @@ func (c Config) daemon() {
 	go safe(c.relayFetches)
 	go c.refreshBoot()
 	go periodically(c.acknowledge)
+	go periodically(c.answerProposal)
 	go c.periodicReports()
 	// Let short-lived shells finish without racing a speculative upload
 	// of the entire evaluation. Realisation misses still push their input
