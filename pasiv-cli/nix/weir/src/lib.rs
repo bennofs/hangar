@@ -1,7 +1,9 @@
 //! One operation per stream. Only a trusted coordinator can choose the
 //! destination offset. The builder never receives a Weirwall credential.
+use futures_util::future::{Either, select};
 use serde::Deserialize;
 use std::collections::BTreeMap;
+use std::pin::pin;
 use weirwall_weir::{Bytes, Connection, Context, Denial, Value, from_slice, to_vec};
 
 const PAGE: u64 = 4096;
@@ -37,6 +39,12 @@ struct Start {
     preboot: String,
     #[serde(default)]
     network: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Attach {
+    attach: String,
 }
 
 #[derive(Deserialize)]
@@ -356,6 +364,24 @@ impl Pasiv<'_> {
         response.insert(text("state"), text(&state));
         self.ctx.respond(to_vec(&response).unwrap());
         Ok(())
+    }
+
+    /// Connect the coordinator to the supervisor of a VM in the managed
+    /// namespace. Pasiv binds the stream to that VM, so relay it unread.
+    async fn attach(&self, vm: &str) -> Result<()> {
+        if !valid_vm_id(vm) {
+            return Err(Denial::new(400, "invalid VM"));
+        }
+        let supervisor = self.request("attach", fields([("vm", text(vm))]));
+        loop {
+            match select(pin!(self.ctx.recv()), pin!(supervisor.recv())).await {
+                Either::Left((data, _)) => supervisor.send(data),
+                Either::Right((result, _)) => match result? {
+                    Some(data) => self.ctx.respond(data),
+                    None => return Ok(()),
+                },
+            }
+        }
     }
 
     async fn kill_and_wait(&self, vm: &str) -> Result<Fields> {
@@ -1119,6 +1145,9 @@ pub async fn handle(ctx: &Context, input: Bytes) -> Result<()> {
     }
     if let Ok(pool) = from_slice::<Pool>(&input) {
         return Pasiv { ctx, cfg }.configure_pool(pool).await;
+    }
+    if let Ok(Attach { attach }) = from_slice::<Attach>(&input) {
+        return Pasiv { ctx, cfg }.attach(&attach).await;
     }
     let start: Start =
         from_slice(&input).map_err(|_| Denial::new(400, "expected a builder request"))?;

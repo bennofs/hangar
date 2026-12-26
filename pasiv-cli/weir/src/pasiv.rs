@@ -1,6 +1,8 @@
 //! Public wire types from pasiv/server/src/main.rs.
 //! Use Weirwall’s re-export of serde_cbor::Value.
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use weirwall_weir::Value;
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Request {
@@ -153,6 +155,22 @@ pub(crate) enum SupervisorOp {
         reseed: bool,
         #[serde(default, with = "serde_bytes", skip_serializing_if = "Option::is_none")]
         data: Option<Vec<u8>>,
+    },
+    // Later commands on this stream carry no VM or namespace. Pasiv applies
+    // them to this VM, so only the first item needs authorization.
+    Attach {
+        vm: String,
+    },
+    Reset {
+        vm: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        reseed: bool,
+        #[serde(default, with = "serde_bytes", skip_serializing_if = "Option::is_none")]
+        data: Option<Vec<u8>>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        pmem_links: BTreeMap<String, Value>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        prepare: bool,
     },
     Stop {
         vm: String,
