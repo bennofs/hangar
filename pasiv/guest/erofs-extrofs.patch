@@ -1,0 +1,86 @@
+Subject: [PATCH] erofs: Export read paths for extrofs
+
+Let another filesystem use EROFS inodes behind its own files. Such a file
+shares the mapping of the EROFS inode, so find the inode there.
+
+---
+--- a/fs/erofs/data.c
++++ b/fs/erofs/data.c
+@@ -175,6 +175,7 @@
+ 	trace_erofs_map_blocks_exit(inode, map, 0, err);
+ 	return err;
+ }
++EXPORT_SYMBOL_GPL(erofs_map_blocks);
+ 
+ static void erofs_fill_from_devinfo(struct erofs_map_dev *map,
+ 		struct super_block *sb, struct erofs_device_info *dif)
+@@ -431,7 +432,7 @@
+  */
+ static vm_fault_t erofs_dax_fault(struct vm_fault *vmf)
+ {
+-	struct inode *inode = file_inode(vmf->vma->vm_file);
++	struct inode *inode = vmf->vma->vm_file->f_mapping->host;
+ 	struct super_block *sb = inode->i_sb;
+ 	loff_t pos = (loff_t)vmf->pgoff << PAGE_SHIFT;
+ 	struct erofs_map_blocks map;
+@@ -551,3 +552,4 @@
+ 	.get_unmapped_area = thp_get_unmapped_area,
+ 	.splice_read	= filemap_splice_read,
+ };
++EXPORT_SYMBOL_GPL(erofs_file_fops);
+--- a/fs/erofs/dir.c
++++ b/fs/erofs/dir.c
+@@ -45,9 +45,8 @@
+ 	return -EFSCORRUPTED;
+ }
+ 
+-static int erofs_readdir(struct file *f, struct dir_context *ctx)
++int erofs_iterate(struct inode *dir, struct file *f, struct dir_context *ctx)
+ {
+-	struct inode *dir = file_inode(f);
+ 	struct erofs_buf buf = __EROFS_BUF_INITIALIZER;
+ 	struct super_block *sb = dir->i_sb;
+ 	struct file_ra_state *ra = &f->f_ra;
+@@ -120,6 +119,12 @@
+ 	}
+ 	return err < 0 ? err : 0;
+ }
++EXPORT_SYMBOL_GPL(erofs_iterate);
++
++static int erofs_readdir(struct file *f, struct dir_context *ctx)
++{
++	return erofs_iterate(file_inode(f), f, ctx);
++}
+ 
+ const struct file_operations erofs_dir_fops = {
+ 	.llseek		= generic_file_llseek,
+--- a/fs/erofs/inode.c
++++ b/fs/erofs/inode.c
+@@ -306,6 +306,7 @@
+ 	}
+ 	return inode;
+ }
++EXPORT_SYMBOL_GPL(erofs_iget);
+ 
+ int erofs_getattr(struct mnt_idmap *idmap, const struct path *path,
+ 		  struct kstat *stat, u32 request_mask,
+--- a/fs/erofs/internal.h
++++ b/fs/erofs/internal.h
+@@ -425,6 +425,7 @@
+ int erofs_getattr(struct mnt_idmap *idmap, const struct path *path,
+ 		  struct kstat *stat, u32 request_mask,
+ 		  unsigned int query_flags);
++int erofs_iterate(struct inode *dir, struct file *f, struct dir_context *ctx);
+ int erofs_namei(struct inode *dir, const struct qstr *name,
+ 		erofs_nid_t *nid, unsigned int *d_type);
+ 
+--- a/fs/erofs/namei.c
++++ b/fs/erofs/namei.c
+@@ -189,6 +189,7 @@
+ 	erofs_put_metabuf(&buf);
+ 	return PTR_ERR_OR_ZERO(de);
+ }
++EXPORT_SYMBOL_GPL(erofs_namei);
+ 
+ static struct dentry *erofs_lookup(struct inode *dir, struct dentry *dentry,
+ 				   unsigned int flags)

@@ -46,6 +46,10 @@ not need a Nim compiler. To run against an existing test daemon without
 deployment or optional cases, run `"$(./build .#functional)/bin/functional"`
 as root on that host.
 
+The [extrofs tutorial](../tests/extrofs.nim) runs in its own disposable VM on
+any host with KVM and Cloud Hypervisor. Pass the two outputs of
+`./build .#guest .#extrofs` to `tests/extrofs.sh`.
+
 The full suite also runs the separate [fault tests](../tests/faults.nim).
 Use `faults` for injected errors and crashes or `crashes` for crashes alone.
 The runner gives fault tests a temporary data directory on the test host

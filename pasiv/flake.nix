@@ -34,6 +34,7 @@
         functional = testProgram "functional";
         faults = testProgram "faults";
         systemd = import ./tests/systemd.nix { inherit pkgs; };
+        extrofs = import ./tests/extrofs.nix { inherit pkgs; inherit (pasiv) guest; };
         uefi = import ./tests/uefi.nix { inherit pkgs; inherit (pasiv) guest; inherit (pasiv.guest) kernel; };
         fault-injection = pasiv.override { faultInjection = true; };
       });

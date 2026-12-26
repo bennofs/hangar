@@ -33,8 +33,9 @@ let
     "$STRIP" -g fs/ext4/storefs.ko
     xz --check=crc32 -c fs/ext4/storefs.ko > "$out"
   '';
-  # Keep EROFS separate so changing it only rebuilds the module.
-  erofs = pkgs.runCommandCC "pasiv-erofs.ko.xz" {
+  # Keep EROFS separate so changing it only rebuilds the module. extrofs uses
+  # its inodes behind files of the unmodified ext4 driver.
+  erofs = pkgs.runCommandCC "pasiv-erofs" {
     nativeBuildInputs = kernel.moduleBuildDependencies ++ [ pkgs.xz ];
   } ''
     build=${kernel.dev}/lib/modules/${kernel.modDirVersion}/build
@@ -42,9 +43,18 @@ let
     tar -xf ${kernel.src} --strip-components=1 \
       linux-${kernel.version}/fs/erofs
     patch -p1 --fuzz=0 < ${./erofs-shared-dax.patch}
+    patch -p1 --fuzz=0 < ${./erofs-extrofs.patch}
+    mkdir fs/extrofs $out
+    cp ${./extrofs.c} fs/extrofs/extrofs.c
+    cp ${./extrofs.h} fs/extrofs/extrofs.h
+    echo 'obj-m := extrofs.o' > fs/extrofs/Makefile
     make -C "$build" M="$PWD/fs/erofs" -j"$NIX_BUILD_CORES" modules
-    "$STRIP" -g fs/erofs/erofs.ko
-    xz --check=crc32 -c fs/erofs/erofs.ko > "$out"
+    make -C "$build" M="$PWD/fs/extrofs" \
+      KBUILD_EXTRA_SYMBOLS="$PWD/fs/erofs/Module.symvers" modules
+    for name in erofs extrofs; do
+      "$STRIP" -g fs/$name/$name.ko
+      xz --check=crc32 -c fs/$name/$name.ko > "$out/$name.ko.xz"
+    done
   '';
   lifecycle = pkgs.runCommandCC "pasiv-lifecycle.ko" {
     nativeBuildInputs = kernel.moduleBuildDependencies;
@@ -56,7 +66,7 @@ let
   '';
 in pkgs.runCommand "pasiv-guest" {
   nativeBuildInputs = with pkgs; [ kmod cpio zstd gzip ];
-  passthru = { inherit kernel; };
+  passthru = { inherit kernel erofs; };
 } ''
   mkdir -p $out tree/sbin
   cp ${init}/bin/pasiv-init tree/init
@@ -104,7 +114,8 @@ in pkgs.runCommand "pasiv-guest" {
   # StoreFS separately since the stock module tree has no entry for it.
   cp ${storefs} "$modules/storefs.ko.xz"
   echo storefs >> boot-modules
-  cp --remove-destination ${erofs} "$modules/erofs.ko.xz"
+  # The kernel loads extrofs on the first mount.
+  cp --remove-destination ${erofs}/*.ko.xz "$modules/"
   cp ${kernel.modules}/"$modules"/modules.{builtin,builtin.modinfo,order} "$modules/"
   depmod -b "$PWD" "$release"
   rm "$modules"/modules.{builtin.modinfo,order}
