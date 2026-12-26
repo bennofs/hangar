@@ -15,7 +15,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/fxamacker/cbor/v2"
 	"golang.org/x/sys/unix"
 )
 
@@ -28,15 +27,15 @@ func guestWorkers(t *testing.T) *atomic.Int32 {
 	check(os.Mkdir("/state/client", 0700))
 	run(nil, "sh", "-ec", bootSeed, "sh", "/state/client")
 	var jobs atomic.Int32
-	testWeir(t, &c, func(slot int, resultPath string, enc *cbor.Encoder, dec *cbor.Decoder) {
+	testWeir(t, &c, func(b *testBuild) {
 		jobs.Add(1)
-		check(enc.Encode(buildEvent{Restored: true}))
-		hdr, _ := readTaskHeaderAndInput(resultPath)
+		b.restored()
+		hdr, _ := readTaskHeaderAndInput(b.path)
 		d := must(os.MkdirTemp("/state", "worker"))
 		defer os.RemoveAll(d)
-		worker := Config{State: d, Role: "builder", Volume: c.Volume, Result: resultPath}
+		worker := Config{State: d, Role: "builder", Volume: c.Volume, Result: b.path}
 		check(os.WriteFile(d+"/config", jsonBytes(worker), 0600))
-		rf, direct := openDirect(resultPath, os.O_RDWR)
+		rf, direct := openDirect(b.path, os.O_RDWR)
 		ring := newTaskRingWriter(rf, direct, hdr)
 		ring.writeStatus(taskStateRunning, 0)
 		cmd := exec.Command("sh", "-ec", "umount /nix/store\n"+bootSeed+"exec pasiv-nix-builder", "sh", d)
@@ -56,11 +55,11 @@ func guestWorkers(t *testing.T) *atomic.Int32 {
 		ring.finish(code)
 		ring.close()
 		check(rf.Close())
-		check(enc.Encode(buildEvent{Stopped: true}))
+		b.stopped()
 		if code != 0 {
 			return
 		}
-		finishTestWeir(c, resultPath, enc, dec)
+		b.finish()
 	})
 	startGuestDaemon(t, c)
 	return &jobs

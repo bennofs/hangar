@@ -1,11 +1,11 @@
 package pasivnix
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/json"
 	"fmt"
 	"os"
-	"slices"
 	"strings"
 	"time"
 
@@ -17,12 +17,15 @@ type builderPoolState struct {
 	VMs  []string
 	// Not saved, since a cold boot can assign new PCI addresses.
 	devices []string
+	// The VM with the store. Unknown under a policy that cannot attach.
+	owner string
 }
 
 // Only Workers is live. Keep the existing credentials, devices and paths
 // until restart. A policy upgrade can land after the coordinator starts.
 func (c Config) watchWorkers() {
 	configured := 0
+	var policy []byte
 	for {
 		safe(func() {
 			next := c
@@ -30,10 +33,14 @@ func (c Config) watchWorkers() {
 				next = Config{}
 				check(json.Unmarshal(must(os.ReadFile(c.configPath)), &next))
 			}
-			if n := next.parallelism(); configured != n {
+			token := []byte{}
+			if c.WeirTokenFile != "" {
+				token = must(os.ReadFile(c.WeirTokenFile))
+			}
+			if n := next.parallelism(); configured != n || !bytes.Equal(policy, token) {
 				configured = 0
 				c.resizeWorkers(n)
-				configured = n
+				configured, policy = n, token
 			}
 		})
 		time.Sleep(2 * time.Second)
@@ -43,7 +50,8 @@ func (c Config) watchWorkers() {
 func (c Config) resizeWorkers(n int) {
 	w := c.poolSlots
 	defer shared(c.State + "/gc.lock")()
-	if cap(w.slots) == n {
+	// Under a new policy, builders can need changes to become resettable.
+	if cap(w.slots) == n && !w.outdated() {
 		// Initial provisioning can overlap cache hits and client startup.
 		defer w.hold()()
 		c.ensureResults()
@@ -57,17 +65,14 @@ func (c Config) resizeWorkers(n int) {
 
 // Called with the worker gate held. A first job can arrive before the
 // background reconciliation completes.
-func (c Config) ensureResults() (string, []string, []string) {
+func (c Config) ensureResults() builderPoolState {
 	w := c.poolSlots
 	w.poolMu.Lock()
 	defer w.poolMu.Unlock()
-	if w.pool == "" || len(w.vms) != cap(w.slots) {
-		state := c.configureResults(cap(w.slots))
-		w.pool = state.Pool
-		w.vms = state.VMs
-		w.devices = state.devices
+	if w.pool.Pool == "" || len(w.pool.VMs) != cap(w.slots) {
+		w.pool = c.configureResults(cap(w.slots))
 	}
-	return w.pool, slices.Clone(w.vms), slices.Clone(w.devices)
+	return w.pool
 }
 
 func (c Config) configureResults(n int) builderPoolState {
@@ -83,7 +88,7 @@ func (c Config) configureResults(n int) builderPoolState {
 	}
 	// A lost acknowledgement can mean the host has already resized.
 	// Reconcile before issuing any new grant in that case.
-	c.poolSlots.pool = ""
+	c.poolSlots.pool = builderPoolState{}
 	deadline := time.Now().Add(10 * time.Minute)
 	for range maxResultSlots*2 + 4 {
 		reply := c.configurePoolStep(state.Pool, n, deadline)
@@ -94,6 +99,7 @@ func (c Config) configureResults(n int) builderPoolState {
 		require(len(reply.Devices) == n, "unexpected result PMEM count")
 		state.VMs = reply.VMs
 		state.devices = reply.Devices
+		state.owner = reply.Owner
 		save(statePath, state)
 		return state
 	}

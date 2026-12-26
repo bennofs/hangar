@@ -127,6 +127,41 @@ fn valid_vm_id(vm: &str) -> bool {
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 
+/// How the coordinator can run a builder. Changing it needs a stopped VM.
+#[derive(Clone, Copy)]
+enum Mode {
+    /// Reset a sandbox without network, over a session with the supervisor.
+    Reset,
+    /// Restore the VM for each job, without or with an uplink.
+    Offline,
+    Outbound,
+}
+
+impl Mode {
+    fn uplink(self) -> Value {
+        text(match self {
+            Mode::Outbound => "outbound",
+            _ => "none",
+        })
+    }
+
+    fn is_set(self, spec: &Fields) -> bool {
+        let resettable = !matches!(spec.get(&text("reset")), None | Some(Value::Null));
+        spec.get(&text("uplink")) == Some(&self.uplink())
+            && resettable == matches!(self, Mode::Reset)
+    }
+
+    fn apply(self, spec: &mut Fields) {
+        spec.insert(text("uplink"), self.uplink());
+        if let Mode::Reset = self {
+            // No PMEM slot ever switches to another volume.
+            spec.insert(text("reset"), Value::Map(Fields::new()));
+        } else {
+            spec.remove(&text("reset"));
+        }
+    }
+}
+
 struct Pasiv<'a> {
     ctx: &'a Context,
     cfg: Config,
@@ -437,12 +472,13 @@ impl Pasiv<'_> {
         Ok(())
     }
 
+    /// Stop the builder if needed and put it into the given mode.
     async fn is_checkpointed_builder(
         &self,
         vm: &str,
         volume: &str,
         granted: bool,
-        desired_uplink: &str,
+        desired: Mode,
     ) -> Result<bool> {
         if !granted || !valid_vm_id(vm) || vm == self.cfg.owner {
             return Ok(false);
@@ -484,8 +520,8 @@ impl Pasiv<'_> {
         if !(has_full && configured) {
             return Ok(false);
         }
-        if uplink != Some(&text(desired_uplink)) {
-            self.set_uplink(vm, desired_uplink).await?;
+        if !desired.is_set(spec) {
+            self.set_mode(vm, desired).await?;
         }
         Ok(true)
     }
@@ -517,7 +553,7 @@ impl Pasiv<'_> {
                 // layout and hotplug full host RAM on demand.
                 spec.insert(text("memory_mib"), Value::Integer(0));
                 spec.insert(text("pmems"), Value::Integer(2));
-                spec.insert(text("uplink"), text("none"));
+                Mode::Reset.apply(spec);
                 let old_local = {
                     let links = map(spec
                         .entry(text("pmem_links"))
@@ -609,7 +645,7 @@ impl Pasiv<'_> {
             let existing = holders.get(&i).map(String::as_str).unwrap_or("");
             if !existing.is_empty()
                 && self
-                    .is_checkpointed_builder(existing, &volume, true, "none")
+                    .is_checkpointed_builder(existing, &volume, true, Mode::Reset)
                     .await?
             {
                 active.push(Value::Text(existing.to_owned()));
@@ -637,6 +673,7 @@ impl Pasiv<'_> {
         self.ctx.respond(
             to_vec(&fields([
                 ("done", Value::Bool(true)),
+                ("owner", text(&self.cfg.owner)),
                 ("vms", Value::Array(active)),
                 ("devices", Value::Array(devices)),
             ]))
@@ -706,14 +743,34 @@ impl Pasiv<'_> {
         }
     }
 
-    async fn set_uplink(&self, vm: &str, uplink: &str) -> Result<()> {
+    async fn set_mode(&self, vm: &str, mode: Mode) -> Result<()> {
         self.edit(vm, |spec| {
-            spec.insert(text("uplink"), text(uplink));
+            mode.apply(spec);
             Ok(())
         })
         .await
     }
 
+    /// Report a failed run once the builder is ready for the next one.
+    async fn release_builder(&self, vm: &str, error: &str) -> Result<()> {
+        self.stop_vm(vm).await?;
+        self.set_mode(vm, Mode::Reset).await?;
+        self.respond_released(error);
+        Ok(())
+    }
+
+    fn respond_released(&self, error: &str) {
+        self.ctx.respond(
+            to_vec(&fields([
+                ("released", Value::Bool(true)),
+                ("error", text(error)),
+            ]))
+            .unwrap(),
+        );
+    }
+
+    /// Restore a builder for one job that needs its own network setup. The
+    /// coordinator resets the builders of other jobs through `attach`.
     async fn run_builder(
         &self,
         Start {
@@ -736,32 +793,16 @@ impl Pasiv<'_> {
             .and_then(|v| child(v, &volume))
             .and_then(|v| child(v, "share"))
             .is_ok_and(|share| share.get(&text(&vm)) == Some(&text("rw")));
-        let uplink = if network {
-            "outbound"
-        } else {
-            "none"
-        };
-        if !self
-            .is_checkpointed_builder(&vm, &volume, granted, uplink)
-            .await?
-        {
-            self.ctx.respond(
-                to_vec(&fields([
-                    ("released", Value::Bool(true)),
-                    ("error", text("builder VM is not ready for this slot")),
-                ]))
-                .unwrap(),
-            );
+        if let Err(e) = validate_preboot(&preboot) {
+            self.respond_released(&e.message);
             return Ok(());
         }
-        if let Err(e) = validate_preboot(&preboot) {
-            self.ctx.respond(
-                to_vec(&fields([
-                    ("released", Value::Bool(true)),
-                    ("error", text(&e.message)),
-                ]))
-                .unwrap(),
-            );
+        let mode = if network { Mode::Outbound } else { Mode::Offline };
+        if !self
+            .is_checkpointed_builder(&vm, &volume, granted, mode)
+            .await?
+        {
+            self.respond_released("builder VM is not ready for this slot");
             return Ok(());
         }
         if let Err(e) = self
@@ -775,35 +816,15 @@ impl Pasiv<'_> {
             )
             .await
         {
-            self.ctx.respond(
-                to_vec(&fields([
-                    ("released", Value::Bool(true)),
-                    ("error", text(&e.message)),
-                ]))
-                .unwrap(),
-            );
-            return Ok(());
+            return self.release_builder(&vm, &e.message).await;
         }
         self.ctx
             .respond(to_vec(&fields([("restored", Value::Bool(true))])).unwrap());
 
         if let Err(e) = self.wait_stopped(&vm).await {
-            self.stop_vm(&vm).await?;
-            if network {
-                self.set_uplink(&vm, "none").await?;
-            }
-            self.ctx.respond(
-                to_vec(&fields([
-                    ("released", Value::Bool(true)),
-                    ("error", text(&e.message)),
-                ]))
-                .unwrap(),
-            );
-            return Ok(());
+            return self.release_builder(&vm, &e.message).await;
         }
-        if network {
-            self.set_uplink(&vm, "none").await?;
-        }
+        self.set_mode(&vm, Mode::Reset).await?;
         self.ctx
             .respond(to_vec(&fields([("stopped", Value::Bool(true))])).unwrap());
 
@@ -1401,6 +1422,17 @@ mod tests {
         assert!(validate_preboot("").is_err());
         assert!(validate_preboot("bad\nline").is_err());
         assert!(validate_preboot(&"a".repeat(513)).is_err());
+    }
+
+    #[test]
+    fn builder_modes_replace_each_other() {
+        let mut spec = fields([("uplink", text("none")), ("reset", Value::Null)]);
+        assert!(Mode::Offline.is_set(&spec) && !Mode::Reset.is_set(&spec));
+        for mode in [Mode::Reset, Mode::Outbound, Mode::Offline] {
+            mode.apply(&mut spec);
+            assert!(mode.is_set(&spec));
+            assert_eq!(spec.contains_key(&text("reset")), matches!(mode, Mode::Reset));
+        }
     }
 
     #[test]

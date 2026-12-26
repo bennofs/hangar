@@ -470,7 +470,7 @@ func (s *Store) builderTaskPath() string {
 
 // Execute a generic store-path task in a disposable checkpointed VM.
 // The coordinator writes the task header and user data to pmem1 before restore,
-// drains logs live from pmem1's ring buffer while Weirwall watches VM exit,
+// drains logs live from pmem1's ring buffer until the VM ends,
 // verifies completion status, and hands the output region to consume.
 func (s *Store) runTask(task Task, consume func(*TaskOutput)) {
 	label := task.Label
@@ -482,10 +482,10 @@ func (s *Store) runTask(task Task, consume func(*TaskOutput)) {
 	if s.Current.ID != "" {
 		preboot = s.Current.descriptor()
 	}
-	pool, vms, devices := s.ensureResults()
+	pool := s.ensureResults()
 	slot, lease := s.leaseResult(task.View)
-	// Once the weir may have acted on our request, keep the lease on disk
-	// across disconnects or in-flight clone_range so GC and slot reuse remain
+	// Once the builder may have started, keep the lease on disk across
+	// disconnects or in-flight clone_range so GC and slot reuse remain
 	// fenced until the host confirms release.
 	canRelease := true
 	defer func() {
@@ -493,56 +493,40 @@ func (s *Store) runTask(task Task, consume func(*TaskOutput)) {
 			_ = os.Remove(lease)
 		}
 	}()
-	vm := vms[slot]
 	nonce := make([]byte, resultNonceSize)
 	must(rand.Read(nonce))
 
-	slotFile, direct := s.openSlot(slot, devices[slot])
+	slotFile, direct := s.openSlot(slot, pool.devices[slot])
 	defer slotFile.Close()
 	hdr := buildTaskHeader(s.ResultBytes, task, nonce)
 	writeTaskSetup(slotFile, direct, hdr, task.Input)
 
-	conn := s.weirStream()
-	defer conn.Close()
+	vm := s.builder(pool, slot, task.Network)
+	defer vm.Close()
 	if task.Timeout > 0 {
-		timer := time.AfterFunc(task.Timeout, func() { conn.Close() })
+		timer := time.AfterFunc(task.Timeout, func() { vm.Close() })
 		defer timer.Stop()
 	}
-	dec, enc := cbor.NewDecoder(conn), cbor.NewEncoder(conn)
 	if task.OnRestore != nil {
 		task.OnRestore()
 	}
 	canRelease = false
-	check(enc.Encode(map[string]any{
-		"pool":    pool,
-		"slot":    slot,
-		"vm":      vm,
-		"preboot": preboot,
-		"network": task.Network,
-	}))
-
-	var restored buildEvent
-	if err := dec.Decode(&restored); err != nil {
-		panic(fmt.Errorf("task weir disconnected for %s: %w", label, err))
+	if err := vm.start(preboot); err != nil {
+		canRelease = released(err)
+		panic(fmt.Errorf("starting task VM for %s: %w", label, err))
 	}
-	if restored.Error != "" {
-		canRelease = restored.Released
-		panic(fmt.Errorf("task weir failed for %s: %s", label, cleanLog([]byte(restored.Error))))
-	}
-	require(restored.Restored, "expected task VM restore acknowledgement")
 	if task.OnRestored != nil {
 		task.OnRestored()
 	}
 
 	type stopResult struct {
-		event buildEvent
-		err   error
+		reason string
+		err    error
 	}
 	stoppedCh := make(chan stopResult, 1)
 	go func() {
-		var ev buildEvent
-		err := dec.Decode(&ev)
-		stoppedCh <- stopResult{ev, err}
+		reason, err := vm.wait()
+		stoppedCh <- stopResult{reason, err}
 	}()
 
 	reader := &taskRingReader{
@@ -571,22 +555,23 @@ loop:
 			reader.drain(false)
 		}
 	}
+	canRelease = released(stopped.err)
 	if stopped.err != nil {
-		panic(fmt.Errorf("task weir disconnected for %s: %w", label, stopped.err))
+		if canRelease {
+			reader.drain(true)
+		}
+		panic(fmt.Errorf("running task VM for %s: %w", label, stopped.err))
 	}
-	if stopped.event.Error != "" {
-		reader.drain(true)
-		canRelease = stopped.event.Released
-		panic(fmt.Errorf("task weir failed for %s: %s", label, cleanLog([]byte(stopped.event.Error))))
-	}
-	require(stopped.event.Stopped, "expected task VM stop acknowledgement")
-	canRelease = true
 
 	st, ok := reader.drain(true)
 	if task.OnStopped != nil {
 		task.OnStopped(tStopped)
 	}
-	require(ok && st.State == taskStateDone, fmt.Sprintf("task VM for %s stopped without completing", label))
+	reason := ""
+	if stopped.reason != "" && stopped.reason != "exited" {
+		reason = " (" + stopped.reason + ")"
+	}
+	require(ok && st.State == taskStateDone, fmt.Sprintf("task VM for %s stopped without completing%s", label, reason))
 	require(st.ExitCode == 0, fmt.Sprintf("task %s exited with status %d", label, st.ExitCode))
 
 	cloned := false
@@ -598,24 +583,14 @@ loop:
 		clone: func(dstOffset, length int64) {
 			canRelease = false
 			cloned = true
-			check(enc.Encode(map[string]int64{
-				"source_offset": hdr.OutputOffset,
-				"offset":        dstOffset,
-				"length":        length,
-			}))
-			var done buildEvent
-			if err := dec.Decode(&done); err != nil {
-				panic(fmt.Errorf("task weir disconnected during clone for %s: %w", label, err))
+			if err := vm.clone(hdr.OutputOffset, dstOffset, length); err != nil {
+				panic(fmt.Errorf("cloning task output for %s: %w", label, err))
 			}
-			if done.Error != "" {
-				panic(fmt.Errorf("task weir clone failed for %s: %s", label, cleanLog([]byte(done.Error))))
-			}
-			require(done.Done, "unexpected clone acknowledgement")
 		},
 	}
 	consume(out)
 	if !cloned {
-		check(enc.Encode(map[string]bool{"done": true}))
+		check(vm.finish())
 	}
 	check(os.Remove(lease))
 	canRelease = false

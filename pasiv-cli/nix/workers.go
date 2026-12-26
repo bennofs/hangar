@@ -63,9 +63,7 @@ type workers struct {
 	waiters  waiterHeap
 	slots    chan struct{}
 	poolMu   sync.Mutex
-	pool     string
-	vms      []string
-	devices  []string // PCI addresses in slot order
+	pool     builderPoolState
 }
 
 func (c Config) parallelism() int {
@@ -141,6 +139,12 @@ func (w *workers) hold() func() {
 	}
 }
 
+func (w *workers) outdated() bool {
+	w.poolMu.Lock()
+	defer w.poolMu.Unlock()
+	return w.pool.Pool != "" && w.pool.owner == ""
+}
+
 func (w *workers) resize(n int, configure func() builderPoolState) {
 	w.mu.Lock()
 	cond := w.condLocked()
@@ -165,9 +169,7 @@ func (w *workers) resize(n int, configure func() builderPoolState) {
 	state := configure()
 	w.mu.Lock()
 	w.slots = make(chan struct{}, n)
-	w.pool = state.Pool
-	w.vms = state.VMs
-	w.devices = state.devices
+	w.pool = state
 	w.resizing = false
 	done = true
 	w.wakeLocked()

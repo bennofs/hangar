@@ -15,7 +15,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/fxamacker/cbor/v2"
 	"golang.org/x/sys/unix"
 )
 
@@ -134,24 +133,24 @@ func TestGuest(t *testing.T) {
 func testGuestDaemon(t *testing.T, coordinator Config) {
 	coordinator.Role = "coordinator"
 	coordinator.ResultBytes = 4 << 20
-	testWeir(t, &coordinator, func(slot int, resultPath string, enc *cbor.Encoder, dec *cbor.Decoder) {
-		check(enc.Encode(buildEvent{Restored: true}))
-		hdr, input := readTaskHeaderAndInput(resultPath)
+	testWeir(t, &coordinator, func(b *testBuild) {
+		b.restored()
+		hdr, input := readTaskHeaderAndInput(b.path)
 		var job Job
 		check(json.Unmarshal(input, &job))
 		require(strings.HasSuffix(job.Drv, "-proxied.drv"), "unexpected assignment")
 		check(os.WriteFile("/tmp/fixture", []byte("from-weir"), 0444))
-		f := must(os.OpenFile(resultPath, os.O_RDWR, 0))
+		f := must(os.OpenFile(b.path, os.O_RDWR, 0))
 		packAt(f, hdr.OutputOffset, []string{"/tmp/fixture"})
 		check(f.Sync())
 		check(f.Close())
-		rf, direct := openDirect(resultPath, os.O_RDWR)
+		rf, direct := openDirect(b.path, os.O_RDWR)
 		ring := newTaskRingWriter(rf, direct, hdr)
 		ring.finish(0)
 		ring.close()
 		check(rf.Close())
-		check(enc.Encode(buildEvent{Stopped: true}))
-		finishTestWeir(coordinator, resultPath, enc, dec)
+		b.stopped()
+		b.finish()
 	})
 	client := startGuestDaemon(t, coordinator)
 	expr := `derivation { name="proxied";system=builtins.currentSystem;builder="/bin/false";preferLocalBuild=true;src=builtins.toFile "input" "text"; }`

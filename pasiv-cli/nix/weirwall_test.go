@@ -8,6 +8,8 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -17,9 +19,68 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// Builds without network get a session with a simulated supervisor. The
+// others go through the policy's own restore protocol.
+type testBuild struct {
+	config   Config
+	path     string // The coordinator's result file for this slot.
+	network  bool
+	loseAck  *atomic.Bool // Disconnect instead of confirming the clone.
+	enc      *cbor.Encoder
+	dec      *cbor.Decoder
+	assigned map[string]any
+}
+
+const testOwner = "0000a"
+
+func (b *testBuild) state(state, reason string) {
+	event := map[string]any{"event": "state", "seq": 1, "state": state}
+	if reason != "" {
+		event["ended"] = map[string]any{"reason": reason, "status": 0}
+	}
+	check(b.enc.Encode(event))
+}
+
+func (b *testBuild) restored() {
+	if b.network {
+		check(b.enc.Encode(buildEvent{Restored: true}))
+		return
+	}
+	b.state("running", "")
+	check(b.enc.Encode(map[string]any{"id": b.assigned["id"], "result": map[string]any{}}))
+}
+
+func (b *testBuild) stopped() {
+	if b.network {
+		check(b.enc.Encode(buildEvent{Stopped: true}))
+		return
+	}
+	b.state("ready", "exited")
+}
+
+// Serve a clone on the assignment's stream. A session's clone uses its own.
+func (b *testBuild) finish() {
+	var request map[string]any
+	if !b.network || b.dec.Decode(&request) != nil || request["done"] == true || b.loseAck.Load() {
+		return
+	}
+	testClone(b.config, b.path, request["source_offset"], request["offset"], request["length"])
+	check(b.enc.Encode(buildEvent{Done: true}))
+}
+
+func testClone(c Config, path string, source, offset, length any) {
+	src := must(os.Open(path))
+	defer src.Close()
+	dst := must(os.OpenFile(c.Volume, os.O_RDWR, 0))
+	defer dst.Close()
+	n := int64(length.(uint64))
+	must(io.CopyN(io.NewOffsetWriter(dst, int64(offset.(uint64))), io.NewSectionReader(src, int64(source.(uint64)), n), n))
+	check(dst.Sync())
+}
+
 // Test the real HTTP upgrade, authorization headers, result-slot handling and
 // CBOR transaction. This fixture also exercises the daemon in the guest test.
-func testWeir(t *testing.T, c *Config, run func(slot int, resultPath string, enc *cbor.Encoder, dec *cbor.Decoder)) {
+func testWeir(t *testing.T, c *Config, run func(*testBuild)) {
 	t.Helper()
 	if c.ResultBytes == 0 {
 		c.ResultBytes = 4 << 20
@@ -47,6 +108,7 @@ func testWeir(t *testing.T, c *Config, run func(slot int, resultPath string, enc
 	var calls atomic.Int32
 	var nextVM atomic.Int32
 	poolVMs := map[string][]string{}
+	var loseAck atomic.Bool
 	mux.HandleFunc("GET /stream", func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer access_test" || r.Header.Get("Upgrade") != "weirwall/1" {
 			http.Error(w, "invalid stream", 403)
@@ -77,39 +139,52 @@ func testWeir(t *testing.T, c *Config, run func(slot int, resultPath string, enc
 				}
 			}
 			poolVMs[pool] = vms
-			check(enc.Encode(buildEvent{Done: true, VMs: vms, Devices: make([]string, len(vms))}))
+			check(enc.Encode(buildEvent{Done: true, VMs: vms, Devices: make([]string, len(vms)), Owner: testOwner}))
 			return
 		}
-		slot := int(request["slot"].(uint64))
-		run(slot, c.ResultFiles[slot], enc, dec)
+		b := &testBuild{config: *c, loseAck: &loseAck, enc: enc, dec: dec, assigned: request}
+		if vm, ok := request["attach"].(string); ok {
+			b.assigned = nil
+			if vm == testOwner {
+				b.state("running", "")
+				check(dec.Decode(&b.assigned))
+				require(b.assigned["op"] == "clone_range", "unexpected owner command")
+				if loseAck.Load() {
+					return
+				}
+				volume := func(name string) string { return b.assigned[name].(map[any]any)["volume"].(string) }
+				require(volume("destination") == "store", "unexpected clone destination")
+				slot := must(strconv.Atoi(volume("source")[strings.LastIndex(volume("source"), "-")+1:]))
+				testClone(*c, c.ResultFiles[slot], b.assigned["source_offset"], b.assigned["destination_offset"], b.assigned["length"])
+				check(enc.Encode(map[string]any{"id": b.assigned["id"], "result": map[string]any{}}))
+				return
+			}
+			for _, vms := range poolVMs {
+				if slot := slices.Index(vms, vm); slot >= 0 {
+					b.path = c.ResultFiles[slot]
+				}
+			}
+			require(b.path != "", "attached to an unknown VM")
+			// The previous build's end is still the current state.
+			b.state("ready", "exited")
+			if dec.Decode(&b.assigned) != nil {
+				return
+			}
+			if b.assigned["op"] == "kill" {
+				b.state("stopped", "killed")
+				check(enc.Encode(map[string]any{"id": b.assigned["id"], "result": nil}))
+				return
+			}
+			require(b.assigned["op"] == "reset" && b.assigned["reseed"] == true, "unexpected builder command")
+		} else {
+			b.network = request["network"].(bool)
+			b.path = c.ResultFiles[request["slot"].(uint64)]
+		}
+		run(b)
 	})
 	server := httptest.NewServer(mux)
 	c.WeirwallURL = server.URL
 	t.Cleanup(server.Close)
-}
-
-func finishTestWeir(c Config, resultPath string, enc *cbor.Encoder, dec *cbor.Decoder) (cloned bool) {
-	var finish map[string]any
-	if err := dec.Decode(&finish); err != nil {
-		return false
-	}
-	if done, ok := finish["done"].(bool); ok && done {
-		return false
-	}
-	var srcOffset int64
-	if raw, ok := finish["source_offset"].(uint64); ok {
-		srcOffset = int64(raw)
-	}
-	offset := int64(finish["offset"].(uint64))
-	length := int64(finish["length"].(uint64))
-	src := must(os.Open(resultPath))
-	defer src.Close()
-	dst := must(os.OpenFile(c.Volume, os.O_RDWR, 0))
-	defer dst.Close()
-	must(io.CopyN(io.NewOffsetWriter(dst, offset), io.NewSectionReader(src, srcOffset, length), length))
-	check(dst.Sync())
-	check(enc.Encode(buildEvent{Done: true}))
-	return true
 }
 
 func TestInstallPolicy(t *testing.T) {
@@ -140,23 +215,46 @@ func TestInstallPolicy(t *testing.T) {
 }
 
 func TestWeir(t *testing.T) {
-	for _, mode := range []string{"copy-small", "reflink-large", "failed", "nonzero-exit", "no-status", "denied", "crashed", "bad-header", "no-ack"} {
+	t.Run("offline", func(t *testing.T) { testBuilds(t, false) })
+	t.Run("network", func(t *testing.T) { testBuilds(t, true) })
+}
+
+func testBuilds(t *testing.T, network bool) {
+	for _, mode := range []string{"copy-small", "reflink-large", "failed", "nonzero-exit", "no-status", "denied", "unclear", "crashed", "bad-header", "no-ack"} {
 		t.Run(mode, func(t *testing.T) {
 			s := fixture(t)
 			s.ResultBytes = 8 << 20
 			var events bytes.Buffer
 			s.events = &events
-			var didClone atomic.Bool
 			finished := make(chan struct{})
-			testWeir(t, &s.Config, func(slot int, resultPath string, enc *cbor.Encoder, dec *cbor.Decoder) {
+			testWeir(t, &s.Config, func(b *testBuild) {
 				defer close(finished)
+				b.loseAck.Store(mode == "no-ack")
 				if mode == "denied" {
-					check(enc.Encode(map[string]any{"error": "builder denied", "code": 403}))
+					if network {
+						check(b.enc.Encode(buildEvent{Error: "builder denied", Released: true}))
+					} else {
+						check(b.enc.Encode(map[string]any{"id": b.assigned["id"], "error": "builder denied"}))
+					}
 					return
 				}
-				check(enc.Encode(buildEvent{Restored: true}))
-				hdr, _ := readTaskHeaderAndInput(resultPath)
-				f, direct := openDirect(resultPath, os.O_RDWR)
+				if mode == "unclear" {
+					// Only an explicit kill proves that no guest is left.
+					if network {
+						check(b.enc.Encode(map[string]any{"error": "lost builder", "code": 502}))
+						return
+					}
+					b.state("running", "")
+					check(b.enc.Encode(map[string]any{"id": b.assigned["id"], "error": "guest timed out"}))
+					check(b.dec.Decode(&b.assigned))
+					require(b.assigned["op"] == "kill", "expected a kill")
+					b.state("stopped", "killed")
+					check(b.enc.Encode(map[string]any{"id": b.assigned["id"], "result": nil}))
+					return
+				}
+				b.restored()
+				hdr, _ := readTaskHeaderAndInput(b.path)
+				f, direct := openDirect(b.path, os.O_RDWR)
 				ring := newTaskRingWriter(f, direct, hdr)
 				_, _ = ring.Write([]byte("build log\x1b\n"))
 				if mode == "failed" {
@@ -164,7 +262,11 @@ func TestWeir(t *testing.T) {
 					ring.writeStatus(taskStateRunning, 0)
 					ring.close()
 					check(f.Close())
-					check(enc.Encode(buildEvent{Error: "worker failed", Released: true}))
+					if network {
+						check(b.enc.Encode(buildEvent{Error: "out_of_memory", Released: true}))
+					} else {
+						b.state("stopped", "out_of_memory")
+					}
 					return
 				}
 				if mode == "crashed" {
@@ -178,14 +280,14 @@ func TestWeir(t *testing.T) {
 					ring.finish(42)
 					ring.close()
 					check(f.Close())
-					check(enc.Encode(buildEvent{Stopped: true}))
+					b.stopped()
 					return
 				}
 				if mode == "no-status" {
 					ring.flushPage()
 					ring.close()
 					check(f.Close())
-					check(enc.Encode(buildEvent{Stopped: true}))
+					b.stopped()
 					return
 				}
 				dir := t.TempDir()
@@ -194,7 +296,7 @@ func TestWeir(t *testing.T) {
 					payload = make([]byte, copyThreshold+block)
 				}
 				check(os.WriteFile(dir+"/out", payload, 0644))
-				outFile := must(os.OpenFile(resultPath, os.O_RDWR, 0))
+				outFile := must(os.OpenFile(b.path, os.O_RDWR, 0))
 				if mode != "bad-header" {
 					packAt(outFile, hdr.OutputOffset, []string{dir + "/out"})
 				} else {
@@ -205,22 +307,20 @@ func TestWeir(t *testing.T) {
 				ring.finish(0)
 				ring.close()
 				check(f.Close())
-				check(enc.Encode(buildEvent{Stopped: true}))
-				if mode == "no-ack" {
-					return
-				}
-				didClone.Store(finishTestWeir(s.Config, resultPath, enc, dec))
+				b.stopped()
+				b.finish()
 			})
 			check(os.MkdirAll(s.State+"/builders", 0700))
 			s.resizeWorkers(4)
+			var timing jobTiming
 			launch := func() Extent {
-				return s.launch(Job{Drv: "hello"})
+				return s.launch(Job{Drv: "hello", Network: network, Timing: &timing})
 			}
 			switch mode {
 			case "copy-small":
 				e := launch()
 				<-finished
-				if didClone.Load() {
+				if timing.TransferMode != "copy" {
 					t.Fatal("small output should copy directly, not reflink through weir")
 				}
 				if e.Length != 3*block {
@@ -233,7 +333,7 @@ func TestWeir(t *testing.T) {
 			case "reflink-large":
 				e := launch()
 				<-finished
-				if !didClone.Load() {
+				if timing.TransferMode != "clone" {
 					t.Fatal("large output should reflink through weir")
 				}
 				trees := unpack(s.f, e.Offset, e.Length, 1)
@@ -241,17 +341,27 @@ func TestWeir(t *testing.T) {
 					t.Fatalf("unexpected unpacked size: %d", trees[0].Size)
 				}
 			default:
-				rejected(t, func() { launch() })
+				rejected(t, func() {
+					defer func() {
+						e := recover()
+						if mode == "failed" && !strings.Contains(fmt.Sprint(e), "out_of_memory") {
+							t.Error(e)
+						}
+						panic(e)
+					}()
+					launch()
+				})
 			}
 			free := len(must(os.ReadDir(s.State+"/builders"))) == 0
-			wantFree := mode == "copy-small" || mode == "reflink-large" || mode == "failed" || mode == "nonzero-exit" || mode == "no-status" || mode == "bad-header"
+			wantFree := mode == "copy-small" || mode == "reflink-large" || mode == "failed" || mode == "nonzero-exit" || mode == "no-status" || mode == "bad-header" ||
+				mode == "denied" || (mode == "unclear" || mode == "crashed") && !network
 			if free != wantFree {
 				t.Fatalf("unexpected lease state for %s: free=%v want=%v", mode, free, wantFree)
 			}
 			f := must(os.Open(s.State + "/builder-grants.lock"))
 			defer f.Close()
 			check(unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB))
-			if mode != "denied" && mode != "bad-header" && mode != "crashed" && mode != "no-status" &&
+			if mode != "denied" && mode != "unclear" && mode != "bad-header" && mode != "crashed" && mode != "no-status" &&
 				(!strings.Contains(events.String(), "build log") || strings.Contains(events.String(), "001b")) {
 				t.Fatal(events.String())
 			}
@@ -266,7 +376,7 @@ func TestResultPool(t *testing.T) {
 	s.resizeWorkers(2)
 	w := s.poolSlots
 	pool := w.pool
-	if len(pool) != 26 || cap(w.slots) != 2 || len(w.vms) != 2 {
+	if len(pool.Pool) != 26 || cap(w.slots) != 2 || len(pool.VMs) != 2 {
 		t.Fatal("pool not initialized")
 	}
 	release := w.acquire()
@@ -299,21 +409,27 @@ func TestResultPool(t *testing.T) {
 	unborrow()
 	release()
 	<-done
-	if cap(w.slots) != 1 || w.pool != pool || len(w.vms) != 1 {
+	if cap(w.slots) != 1 || w.pool.Pool != pool.Pool || len(w.pool.VMs) != 1 {
 		t.Fatal("wrong size or pool replaced")
+	}
+	// Builders become resettable once a policy that can attach is installed.
+	w.pool.owner = ""
+	s.resizeWorkers(1)
+	if w.pool.owner != testOwner {
+		t.Fatal("kept using the old policy")
 	}
 	_, lease := s.leaseResult(View{})
 	s.poolSlots = Config{Workers: 1}.workerPool()
 	rejected(t, func() { s.resizeWorkers(1) })
 	check(os.Remove(lease))
 	s.resizeWorkers(3)
-	if s.poolSlots.pool != pool || cap(s.poolSlots.slots) != 3 || len(s.poolSlots.vms) != 3 {
+	if s.poolSlots.pool.Pool != pool.Pool || cap(s.poolSlots.slots) != 3 || len(s.poolSlots.pool.VMs) != 3 {
 		t.Fatal("failed to grow after restart")
 	}
 
 	// Re-checking the pool keeps existing shared-seed builder VMs intact.
-	oldVM0 := s.poolSlots.vms[0]
-	_, nextVMs, _ := s.ensureResults()
+	oldVM0 := s.poolSlots.pool.VMs[0]
+	nextVMs := s.ensureResults().VMs
 	if nextVMs[0] != oldVM0 {
 		t.Fatal("unexpectedly replaced builder VMs")
 	}
@@ -464,11 +580,11 @@ func TestTaskHeaderRingBufferAndGenericTask(t *testing.T) {
 	s := fixture(t)
 	s.ResultBytes = 4 << 20
 	check(os.MkdirAll(s.State+"/builders", 0700))
-	testWeir(t, &s.Config, func(slot int, resultPath string, enc *cbor.Encoder, dec *cbor.Decoder) {
-		check(enc.Encode(buildEvent{Restored: true}))
-		h, in := readTaskHeaderAndInput(resultPath)
+	testWeir(t, &s.Config, func(b *testBuild) {
+		b.restored()
+		h, in := readTaskHeaderAndInput(b.path)
 		require(h.TaskPath == "/nix/store/00000000000000000000000000000000-echo", "unexpected task path")
-		rf, rDirect := openDirect(resultPath, os.O_RDWR)
+		rf, rDirect := openDirect(b.path, os.O_RDWR)
 		rw2 := newTaskRingWriter(rf, rDirect, h)
 		_, _ = rw2.Write([]byte("echoing\n"))
 		out := make([]byte, block)
@@ -477,8 +593,8 @@ func TestTaskHeaderRingBufferAndGenericTask(t *testing.T) {
 		rw2.finish(0)
 		rw2.close()
 		check(rf.Close())
-		check(enc.Encode(buildEvent{Stopped: true}))
-		finishTestWeir(s.Config, resultPath, enc, dec)
+		b.stopped()
+		b.finish()
 	})
 	s.resizeWorkers(1)
 	var gotOut string

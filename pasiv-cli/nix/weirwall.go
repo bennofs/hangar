@@ -107,6 +107,7 @@ type buildEvent struct {
 	Released bool     `cbor:"released,omitempty"`
 	VMs      []string `cbor:"vms,omitempty"`
 	Devices  []string `cbor:"devices,omitempty"`
+	Owner    string   `cbor:"owner,omitempty"`
 	Done     bool     `cbor:"done,omitempty"`
 	Error    string   `cbor:"error,omitempty"`
 }

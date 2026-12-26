@@ -437,22 +437,21 @@ its outputs are verified, before publication. The slot goes to the most urgent
 build that is ready then, even if the commit would unblock a more urgent one.
 Publication commits are serialized.
 
-Once cache checks identify builds, the managed coordinator boots up to
-`Workers` fresh standby VMs across all graphs. They prepare their disks
-and runtime while cache imports and dependencies finish. The next runnable
-derivation receives the first ready VM only after acquiring its output locks
-and execution slot. The coordinator sends the current store view at that
-point. Each VM serves one assignment. The seed is checkpointed with one CPU
-online. A task still running after two seconds gets the others, and builds
-are told the full core count from the start. Clients get every CPU on restore.
-Unused standbys are destroyed when their graph finishes or fails. Cache-only
-requests start no standby VMs.
+The coordinator keeps one builder VM per worker, copied from a shared seed
+that is checkpointed with one CPU online. A task still running after two
+seconds gets the others, and builds are told the full core count from the
+start. Clients get every CPU on restore.
 
-The store VM keeps two sparse result volumes per worker and one private
-sparse zero source. The default configuration allows eight executing jobs
-and up to eight standbys. When refilling the queue, the coordinator leaves
-room for two client and management streams under Weirwall's 16-stream
-limit. With eight occupied execution slots it refills to six standbys.
+A build without network access resets its builder. The coordinator attaches
+to the VM's Pasiv supervisor through the build weir, sends `reset` with the
+current store view and waits for the event that the guest ended. The VMM
+sandbox stays ready for the next build, which finds only the checkpoint's RAM
+and disk. Fetches and fixed-output derivations need an uplink. For them the
+weir restores the VM the usual way and makes it resettable again afterwards,
+so the next offline build on that slot sets up a new sandbox.
+
+The store VM keeps one sparse result volume per worker. Each running build
+holds one of Weirwall's 16 streams.
 
 The coordinator checks its JSON configuration every two seconds for changes
 to `Workers` (1–1024, zero or omitted selects eight). On a managed store
@@ -495,13 +494,11 @@ their build commands run independently.
 * The coordinator leases a result slot through the end of the output clone.
   It finds the slot's PMEM device by the PCI address Pasiv reports, because
   kernel device names follow probe order.
-  The build weir replaces the entire slot with a clone of the private zero
-  source before granting access, including bytes beyond any prior output.
-  It provisions a fresh worker, grants read-only store access and exclusive
-  write access to the slot, then boots the worker.
-  The worker builds locally with substitution disabled and checks the returned
-  paths against its assignment before packing them. The weir destroys the VM and revokes its grants
-  before issuing one aligned Pasiv `clone_range` into reserved space.
+  The builder has read-only store access and exclusive write access to its
+  slot. It builds locally with substitution disabled and checks the returned
+  paths against its assignment before packing them. Once Pasiv reports that
+  the guest ended, the coordinator copies small outputs itself and issues one
+  aligned `clone_range` into reserved space for larger ones.
 * The coordinator never mounts a returned filesystem. It decodes a bounded
   CBOR tree with implicit output names, validates names, extents and padding,
   streams canonical NAR bytes through SHA-256 and the reference scanner,
@@ -590,10 +587,12 @@ substitute for a clean shutdown. Static clients still need to report
 each new round.
 
 GC takes the exclusive coordinator lease. It waits for active requests and
-blocks new ones during publication. A disconnected weir leaves a durable
-lease in `State/builders` that blocks GC until the operator verifies that the
-worker is destroyed and no clone remains in flight before clearing the lease.
-A slot that fails before its worker is requested releases the lease itself.
+blocks new ones during publication. A stream lost during a build or clone
+leaves a durable lease in `State/builders` that blocks GC until the operator
+verifies that the worker stopped and no clone remains in flight before
+clearing the lease. A build whose guest is known to have ended releases it.
+If the session with a resettable builder breaks during a build, the
+coordinator attaches again and kills the guest to find that out.
 An unresolved `slot-*` lease also prevents reuse of that slot and blocks
 pool resizing and startup reconciliation. The coordinator retries automatically
 once the lease is cleared.
