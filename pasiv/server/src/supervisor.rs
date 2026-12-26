@@ -68,6 +68,12 @@ impl Supervisor {
                 }
                 continue;
             }
+            // Clients that arrive meanwhile wait instead of seeing a busy VM.
+            if let Err(e) = self.vm.start_idle_vmm() {
+                eprintln!("starting idle VMM: {e:#}");
+                self.vm.shutdown()?;
+                continue;
+            }
             let events = self.wait_for_events()?;
             self.process_events(events)?;
         }
@@ -204,6 +210,7 @@ impl Supervisor {
 
     fn wait_for_events(&mut self) -> Result<Events> {
         let active = matches!(self.vm.state, State::Running | State::Poweroff)
+            && self.vm.runtime.sandbox.is_none()
             && self.vm.machine.cpu_weight != 0
             && self.pending.is_none();
         let retry = self.config.is_none() || active && !self.vm.live.errors.is_empty();
@@ -215,6 +222,9 @@ impl Supervisor {
             fds.len() - 1
         });
         let mut exit = None;
+        if let Some(sandbox) = &vm.runtime.sandbox {
+            fds.push(readable(&sandbox.pidfd));
+        }
         if self.pending.is_none()
             && let Some(w) = &vm.runtime.watch
         {
@@ -340,6 +350,8 @@ impl Supervisor {
 
 enum Response {
     Immediate(Value),
+    // The guest runs. Its exit sends a second reply.
+    Reset,
     Stopping,
     Captured(Pending),
     Export(volumes::Snapshot),
@@ -358,6 +370,10 @@ fn handle_connection(
             let _ = reply(&s, Ok(value));
         }
         Ok(Response::Stopping) => *stopping = Some(s),
+        Ok(Response::Reset) => {
+            let _ = send(&s, &json!({"type":"started"}));
+            vm.runtime.waiter = Some(s.into());
+        }
         Ok(Response::Captured(mut capture)) => {
             let _ = send(&s, &json!({"type":"captured"}));
             capture.client = Some(s);
@@ -405,7 +421,41 @@ impl Vm {
         } else {
             None
         };
+        ensure!(
+            self.machine.targets.reset.is_none()
+                || !matches!(
+                    op,
+                    Start { .. }
+                        | Restore { .. }
+                        | Restart {}
+                        | Pause {}
+                        | Checkpoint { .. }
+                        | Discard { .. }
+                ),
+            "a resettable VM only supports reset and stop"
+        );
         match op {
+            Reset {
+                reseed,
+                data,
+                pmem_links,
+                prepare,
+            } => {
+                let data = data.unwrap_or_default();
+                ensure!(
+                    data.len() <= pasiv_guest::RESTORE_DATA_LIMIT,
+                    "restore data exceeds {} bytes",
+                    pasiv_guest::RESTORE_DATA_LIMIT
+                );
+                if self.state == State::Stopped {
+                    self.open_sandbox()?;
+                }
+                if prepare {
+                    return Ok(Response::Immediate(json!({"type":"prepared"})));
+                }
+                self.reset(reseed, data, pmem_links)?;
+                return Ok(Response::Reset);
+            }
             Export {} => {
                 ensure!(self.state == State::Stopped, "stop first");
                 return volumes::Snapshot::capture(self).map(Response::Export);
@@ -470,6 +520,7 @@ impl Vm {
                 ensure!(self.state.running(), "not running");
                 match op {
                     Restart {} => self.restart()?,
+                    _ if self.runtime.sandbox.is_some() => self.shutdown()?,
                     _ => {
                         if self.state == State::Paused {
                             self.set_paused(false)?;
@@ -556,6 +607,133 @@ impl Vm {
         Ok(())
     }
 
+    // Restore the newest checkpoint's storage and publish the VM as running.
+    // Guests then come and go without any catalog writes.
+    fn open_sandbox(&mut self) -> Result<()> {
+        ensure!(self.machine.targets.reset.is_some(), "VM is not resettable");
+        let saved = self.saved(None)?.clone();
+        let mode = saved.mode.context("reset requires a full checkpoint")?;
+        ensure!(
+            saved.imports.is_empty(),
+            "reset does not support checkpoints of imported volumes"
+        );
+        let choices = volumes::reset_volumes(&catalog::db()?, self)?;
+        for slot in choices.keys() {
+            let reference = &self.machine.targets.pmem_links[slot];
+            ensure!(
+                !saved.captures(reference),
+                "pmem slot {slot} belongs to the checkpoint"
+            );
+        }
+        coordination::report(self, Report::Restore(saved.id.clone()))?;
+        let mut next = self.clone();
+        volumes::restore(&mut next, &saved)?;
+        next.live.observed.active = Some(mode);
+        next.live.observed.exit = None;
+        capacity(&mut next)?;
+        let _ = fs::remove_file(next.dir().join("serial.log"));
+        next.runtime.log.lock().unwrap().clear();
+        start_serial(&mut next)?;
+        runtime::open_sandbox(&mut next, saved, choices)?;
+        // A reset applies these to each guest. Later changes need a stop.
+        next.runtime.settings = Some((
+            next.machine.targets.memory_mib,
+            next.machine.targets.balloon_mib,
+        ));
+        next.runtime.network = Some((Access::None, BTreeMap::new()));
+        next.live.applied_generation = next.generation;
+        next.state = State::Running;
+        let pci = next
+            .live
+            .devices
+            .iter()
+            .filter_map(|(slot, a)| Some((slot.clone(), a.pci.clone()?)))
+            .collect();
+        let status = next.status();
+        coordination::report(&mut next, Report::BootComplete(status, pci))?;
+        *self = next;
+        volumes::finish_edit(self)
+    }
+
+    fn start_idle_vmm(&mut self) -> Result<()> {
+        if self.state == State::Running
+            && self.machine.cpu_weight != 0
+            && self.runtime.sandbox.is_some()
+            && self.runtime.watch.is_none()
+        {
+            runtime::start_vmm(self)?;
+        }
+        Ok(())
+    }
+
+    fn reset(
+        &mut self,
+        reseed: bool,
+        data: Vec<u8>,
+        mut wanted: BTreeMap<String, volumes::VolumeRef>,
+    ) -> Result<()> {
+        let sandbox = self
+            .runtime
+            .sandbox
+            .clone()
+            .context("VM is not resettable")?;
+        let mut files = Vec::new();
+        for (slot, choices) in &sandbox.volumes {
+            let (_, path) = match wanted.remove(slot) {
+                Some(mut r) => {
+                    r.vm = r.vm.map(|id| crate::internal_id(&id));
+                    choices
+                        .iter()
+                        .find(|(known, _)| known.vm == r.vm && known.volume == r.volume)
+                        .with_context(|| {
+                            format!("volume {} is not listed for pmem slot {slot}", r.volume)
+                        })?
+                }
+                None => &choices[0],
+            };
+            files.push((slot, path));
+        }
+        ensure!(wanted.is_empty(), "pmem slot is not listed for reset");
+        let result = (|| {
+            if self.runtime.guest {
+                self.end_guest(true)?;
+                ensure!(self.state == State::Running, "previous VMM failed");
+            }
+            for (slot, path) in files {
+                volumes::repin(self, slot, path)?;
+            }
+            self.start_idle_vmm()?;
+            self.runtime.log.lock().unwrap().clear();
+            runtime::start_guest(self, reseed, data)?;
+            guest_link(self, &BTreeMap::new())?;
+            devices::apply_memory(self)?;
+            devices::set_balloon(self)?;
+            launch(self)?;
+            self.runtime.guest = true;
+            Ok(())
+        })();
+        if result.is_err() && self.state != State::Stopped {
+            self.shutdown()?;
+        }
+        result
+    }
+
+    // Leave the sandbox as if no guest had run in it. A VMM that did not end
+    // the way guests normally end it may be compromised, so give up on both.
+    fn end_guest(&mut self, forced: bool) -> Result<()> {
+        let status = runtime::clear_sandbox(self)?;
+        self.runtime.guest = false;
+        if let Some(waiter) = self.runtime.waiter.take() {
+            let _ = send(&*waiter, &json!({"type":"exited","status":status}));
+        }
+        if status != 0 && !(forced && status == -libc::SIGKILL) {
+            eprintln!("VMM ended with status {status}. Removing the sandbox");
+            return self.shutdown();
+        }
+        let sandbox = self.runtime.sandbox.clone().context("missing sandbox")?;
+        volumes::rewind(self, &sandbox.saved)
+    }
+
     fn restart(&mut self) -> Result<()> {
         // Never advertise stopped storage while another boot is imminent.
         self.state(State::Restarting)?;
@@ -608,7 +786,11 @@ impl Vm {
     fn recover(&mut self) -> Result<()> {
         match self.state {
             State::Running | State::Paused => {
-                if self.live.transition.is_some() || runtime::pid(self)? == 0 {
+                // Only the supervisor that opened a sandbox knows its state.
+                if self.machine.targets.reset.is_some()
+                    || self.live.transition.is_some()
+                    || runtime::pid(self)? == 0
+                {
                     return self.shutdown();
                 }
                 start_serial(self)?;
@@ -635,6 +817,9 @@ impl Vm {
     }
 
     fn cleanup(&mut self) -> Result<()> {
+        if let Some(waiter) = self.runtime.waiter.take() {
+            let _ = reply(&waiter, Err(anyhow::anyhow!("VM stopped")));
+        }
         runtime::stop(self)?;
         volumes::unpin_all(self)?;
         self.live.devices.clear();
@@ -937,6 +1122,21 @@ impl Vm {
         }
         if !self.state.running() {
             return Ok(());
+        }
+        if let Some(sandbox) = &self.runtime.sandbox {
+            if runtime::exited(&sandbox.pidfd, Duration::ZERO)? {
+                return self.shutdown();
+            }
+            return match &self.runtime.watch {
+                Some(w) if w.wait_exit(Duration::ZERO)? => {
+                    if self.runtime.guest {
+                        self.end_guest(false)
+                    } else {
+                        self.shutdown()
+                    }
+                }
+                _ => Ok(()),
+            };
         }
         let w = self.runtime.watch.as_ref().context("missing pidfd")?;
         if w.wait_exit(Duration::ZERO)? {
@@ -1369,9 +1569,7 @@ pub fn host_capacity() -> Result<(u16, u64)> {
 
 pub(super) fn capacity(v: &mut Vm) -> Result<()> {
     (v.runtime.cpus, v.runtime.memory) = host_capacity()?;
-    if v.machine.boot.backend == Backend::CloudHypervisor
-        && v.machine.targets.memory_mib != 0
-    {
+    if v.machine.boot.backend == Backend::CloudHypervisor && v.machine.targets.memory_mib != 0 {
         v.runtime.memory = if v.mode() == BootMode::Initrd {
             v.machine.targets.memory_mib.max(512)
         } else {

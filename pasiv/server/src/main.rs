@@ -159,8 +159,7 @@ impl Machine {
         for link in self.targets.links.values_mut() {
             link.vm = map(&link.vm);
         }
-        for r in std::iter::once(&mut self.targets.disk).chain(self.targets.pmem_links.values_mut())
-        {
+        for r in self.targets.volume_refs_mut() {
             if let Some(vm) = &mut r.vm {
                 *vm = map(vm);
             }
@@ -218,6 +217,29 @@ struct LiveConfig {
     links: BTreeMap<String, Link>,
     disk: VolumeRef,
     pmem_links: BTreeMap<String, VolumeRef>,
+    // Set for a VM whose sandbox outlives its guests. Lists the volumes that
+    // a reset may map into each PMEM slot instead of the slot's own.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reset: Option<BTreeMap<String, Vec<VolumeRef>>>,
+}
+
+impl LiveConfig {
+    fn volume_refs(&self) -> impl Iterator<Item = &VolumeRef> {
+        std::iter::once(&self.disk)
+            .chain(self.pmem_links.values())
+            .chain(self.reset.iter().flat_map(BTreeMap::values).flatten())
+    }
+
+    fn volume_refs_mut(&mut self) -> impl Iterator<Item = &mut VolumeRef> {
+        std::iter::once(&mut self.disk)
+            .chain(self.pmem_links.values_mut())
+            .chain(
+                self.reset
+                    .iter_mut()
+                    .flat_map(BTreeMap::values_mut)
+                    .flatten(),
+            )
+    }
 }
 
 impl Default for LiveConfig {
@@ -233,6 +255,7 @@ impl Default for LiveConfig {
                 vm: None,
             },
             pmem_links: BTreeMap::new(),
+            reset: None,
         }
     }
 }
@@ -368,6 +391,10 @@ struct Runtime {
     log: Arc<Mutex<VecDeque<u8>>>,
     serial_writer: Option<Arc<File>>,
     poweroff: Option<Arc<UnixStream>>,
+    sandbox: Option<Arc<runtime::Sandbox>>,
+    // The sandbox's VMM has loaded a guest, and who hears about its exit.
+    guest: bool,
+    waiter: Option<Arc<UnixStream>>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -451,6 +478,15 @@ impl Vm {
             machine.boot.interfaces > 0 || machine.targets.uplink == Access::None,
             "no uplink interface"
         );
+        if machine.targets.reset.is_some() {
+            ensure!(
+                machine.boot.backend == Backend::Firecracker
+                    && machine.boot.mode == BootMode::Linux
+                    && machine.targets.uplink == Access::None
+                    && machine.targets.links.is_empty(),
+                "reset requires a Linux guest on Firecracker without network links"
+            );
+        }
         volumes::validate(self)?;
         for (key, peer) in &machine.targets.links {
             let (port, vlan) = key
@@ -494,6 +530,14 @@ impl Vm {
         let stopped = self.state == State::Stopped;
         let machine = &next.machine;
         let cold = stopped && self.checkpoints.is_empty();
+        ensure!(
+            stopped || machine.targets.reset.is_none() || machine.targets == self.machine.targets,
+            "stop before changing a resettable VM"
+        );
+        ensure!(
+            stopped || machine.targets.reset.is_some() == self.machine.targets.reset.is_some(),
+            "stop before changing reset"
+        );
         let has_saved_ram = self
             .checkpoints
             .iter()
@@ -784,12 +828,21 @@ enum SupervisorOp {
         checkpoint: Option<String>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         reseed: bool,
-        #[serde(
-            default,
-            with = "serde_bytes",
-            skip_serializing_if = "Option::is_none"
-        )]
+        #[serde(default, with = "serde_bytes", skip_serializing_if = "Option::is_none")]
         data: Option<Vec<u8>>,
+    },
+    // Run the checkpoint in a new VMM inside the sandbox of the previous one.
+    // Replies when the guest starts and again when it ends.
+    Reset {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        reseed: bool,
+        #[serde(default, with = "serde_bytes", skip_serializing_if = "Option::is_none")]
+        data: Option<Vec<u8>>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        pmem_links: BTreeMap<String, VolumeRef>,
+        // Set up the sandbox and an idle VMM without starting a guest.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        prepare: bool,
     },
     Stop {},
     Restart {},
@@ -1182,6 +1235,8 @@ mod tests {
             json!({"op":"checkpoint","vm":"v","volumes":[{"volume":"logs"},{"vm":"0000a","volume":"logs"}]}),
             json!({"op":"restore","vm":"v","checkpoint":"abc"}),
             json!({"op":"restore","vm":"v","checkpoint":"abc","reseed":true}),
+            json!({"op":"reset","vm":"v","prepare":true}),
+            json!({"op":"reset","vm":"v","reseed":true,"pmem_links":{"1":{"vm":"0000a","volume":"b"}}}),
             json!({"op":"discard","vm":"v","checkpoint":"abc","kind":"ram"}),
             json!({"op":"discard","vm":"v","kind":"ram"}),
             json!({"op":"create","kind":"metadata","spec":{"extension":"app","owner":{"vm":"v"},"data":null}}),

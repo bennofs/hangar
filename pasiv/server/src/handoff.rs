@@ -44,21 +44,25 @@ pub fn receive(mut control: &UnixStream) -> Result<(UnixStream, VmRequest)> {
     let mut payload = vec![0; len];
     control.read_exact(&mut payload)?;
     let request = serde_cbor::from_slice(&payload)?;
+    let stream = UnixStream::from(receive_fd(control)?);
+    stream.set_nonblocking(false)?;
+    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+    Ok((stream, request))
+}
+
+pub fn receive_fd(socket: &UnixStream) -> Result<std::os::fd::OwnedFd> {
     let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
     let mut ancillary = RecvAncillaryBuffer::new(&mut space);
     net::recvmsg(
-        control,
+        socket,
         &mut [IoSliceMut::new(&mut [0])],
         &mut ancillary,
         net::RecvFlags::CMSG_CLOEXEC,
     )?;
     let Some(RecvAncillaryMessage::ScmRights(mut fds)) = ancillary.drain().next() else {
-        anyhow::bail!("missing client socket")
+        anyhow::bail!("missing descriptor")
     };
-    let stream = UnixStream::from(fds.next().context("missing client")?);
-    stream.set_nonblocking(false)?;
-    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
-    Ok((stream, request))
+    fds.next().context("missing descriptor")
 }
 
 pub(super) fn relay(input: BufReader<UnixStream>, guest: BufReader<UnixStream>) -> Result<()> {

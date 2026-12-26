@@ -34,7 +34,7 @@ let
     cp ${builtins.path {
       path = devBin;
       name = "pasiv-dev-bin";
-      filter = path: type: type == "regular" && builtins.elem (baseNameOf path) [ "pasivd" "pasiv-router" ];
+      filter = path: type: type == "regular" && builtins.elem (baseNameOf path) [ "pasivd" "pasiv-router" "pasiv-launch" ];
     }}/* $out/
     for exe in $out/*; do
       chmod +w "$exe"
@@ -87,6 +87,10 @@ let
     '';
   });
   vmms = [ firecracker cloudHypervisor ];
+  # Runs inside the VMM sandbox, so its closure must not include the daemon.
+  launcher = pkgs.runCommand "pasiv-launch" {} ''
+    install -D ${bin}/pasiv-launch $out/bin/pasiv-launch
+  '';
   closure = rootPaths: "${pkgs.closureInfo { inherit rootPaths; }}/store-paths";
 in pkgs.runCommand "pasiv" {
   nativeBuildInputs = [ pkgs.makeWrapper ];
@@ -101,5 +105,6 @@ in pkgs.runCommand "pasiv" {
     --set PASIV_SWTPM_CLOSURE ${closure [ swtpm ]} \
     --set PASIV_FIRMWARE ${ovmf.fd}/FV/${firmware} \
     --set PASIV_GUEST ${guest} \
-    --set PASIV_CLOSURE ${closure vmms}
+    --set PASIV_CLOSURE ${closure (vmms ++ [ launcher ])} \
+    --set PASIV_LAUNCH ${launcher}/bin/pasiv-launch
 ''

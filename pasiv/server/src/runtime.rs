@@ -63,37 +63,11 @@ pub fn boot(vm: &mut Vm, start: &Start) -> Result<()> {
         Start::Cold => template.as_ref().map(|t| t.state.clone()),
         Start::Restore(path, _, _, _) => Some(path.clone()),
     };
-    let (process, bg_net) = launch(vm, state.as_deref(), false)?;
+    prepare_jail(&vm.dir().join("jail"))?;
+    let (process, bg_net) = launch(vm, state.as_deref(), false, false)?;
     let boot_result = (|| -> Result<()> {
         if let Some(state) = state.as_deref() {
-            let mounts = fs::read_to_string(process.join("mountinfo"))?;
-            ensure!(
-                mounts.lines().any(|line| {
-                    let mut fields = line.split_whitespace();
-                    fields.nth(4) == Some("/state")
-                        && fields
-                            .next()
-                            .is_some_and(|flags| flags.split(',').any(|f| f == "ro"))
-                }),
-                "snapshot backing is writable"
-            );
-            let ram = ram_file(vm.machine.boot.backend);
-            let backing = process.join("root/state").join(ram);
-            verify_ram(&backing)?;
-            ensure!(same(&backing, &state.join(ram))?, "unexpected RAM backing");
-            call_backend(
-                vm,
-                (
-                    "PUT",
-                    "/snapshot/load",
-                    json!({"snapshot_path":"/state/vm","mem_backend":{"backend_type":"File","backend_path":"/state/ram"},"huge_pages":"Transparent","resume_vm":true}),
-                ),
-                (
-                    "PUT",
-                    "/api/v1/vm.restore",
-                    json!({"source_url":"file:///state","memory_restore_mode":"CopyOnWrite","resume":true}),
-                ),
-            )?;
+            load_state(vm, &process, state)?;
         } else {
             configure(vm, kvm)?;
         }
@@ -102,41 +76,16 @@ pub fn boot(vm: &mut Vm, start: &Start) -> Result<()> {
             resume_template(vm)?;
         }
         if !vm.mode().firmware() {
-            let stream = wait_guest(vm, 1024)
-                .with_context(|| {
-                    format!(
-                        "guest boot with {} MiB RAM (see journalctl -b -u {})",
-                        vm.runtime.memory,
-                        vm.unit()
-                    )
-                })?
-                .into_inner();
+            let stream = wait_agent(vm)?;
             // Hotplug PMEM before Identity so the guest kernel's nd_pmem probe
             // overlaps with hostname/MAC setup, memory hotplug, and guest_link.
             devices::attach_all(vm, start)?;
-            let (reseed, restore_data) = match start {
-                Start::Restore(_, _, reseed, data) => (
-                    reseed
-                        .then(|| -> Result<_> {
-                            Ok((
-                                random(32)?,
-                                std::time::SystemTime::now()
-                                    .duration_since(std::time::UNIX_EPOCH)?,
-                            ))
-                        })
-                        .transpose()?,
-                    Some(serde_bytes::ByteBuf::from(data.clone().unwrap_or_default())),
-                ),
-                Start::Cold => (None, None),
-            };
-            let identity = Guest::Identity(
-                format!("p-{}", vm.id),
-                (0..vm.machine.boot.interfaces).map(|i| vm.mac(i)).collect(),
-                reseed,
-                restore_data,
-            );
-            send(&stream, &identity)?;
-            guest_reply(vm, stream)?;
+            match start {
+                Start::Restore(_, _, reseed, data) => {
+                    identify(vm, stream, *reseed, Some(data.clone().unwrap_or_default()))?
+                }
+                Start::Cold => identify(vm, stream, false, None)?,
+            }
         }
         Ok(())
     })();
@@ -157,6 +106,210 @@ pub fn boot(vm: &mut Vm, start: &Start) -> Result<()> {
     vm.runtime.network = Some((vm.machine.targets.uplink, Default::default()));
     verify(vm)?;
     Ok(())
+}
+
+fn load_state(vm: &Vm, process: &Path, state: &Path) -> Result<()> {
+    let mounts = fs::read_to_string(process.join("mountinfo"))?;
+    ensure!(
+        mounts.lines().any(|line| {
+            let mut fields = line.split_whitespace();
+            fields.nth(4) == Some("/state")
+                && fields
+                    .next()
+                    .is_some_and(|flags| flags.split(',').any(|f| f == "ro"))
+        }),
+        "snapshot backing is writable"
+    );
+    let ram = ram_file(vm.machine.boot.backend);
+    let backing = process.join("root/state").join(ram);
+    verify_ram(&backing)?;
+    ensure!(same(&backing, &state.join(ram))?, "unexpected RAM backing");
+    call_backend(
+        vm,
+        (
+            "PUT",
+            "/snapshot/load",
+            json!({"snapshot_path":"/state/vm","mem_backend":{"backend_type":"File","backend_path":"/state/ram"},"huge_pages":"Transparent","resume_vm":true}),
+        ),
+        (
+            "PUT",
+            "/api/v1/vm.restore",
+            json!({"source_url":"file:///state","memory_restore_mode":"CopyOnWrite","resume":true}),
+        ),
+    )?;
+    Ok(())
+}
+
+fn wait_agent(vm: &Vm) -> Result<UnixStream> {
+    Ok(wait_guest(vm, 1024)
+        .with_context(|| {
+            format!(
+                "guest boot with {} MiB RAM (see journalctl -b -u {})",
+                vm.runtime.memory,
+                vm.unit()
+            )
+        })?
+        .into_inner())
+}
+
+fn identify(vm: &Vm, stream: UnixStream, reseed: bool, data: Option<Vec<u8>>) -> Result<()> {
+    let reseed = reseed
+        .then(|| -> Result<_> {
+            Ok((
+                random(32)?,
+                std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?,
+            ))
+        })
+        .transpose()?;
+    let identity = Guest::Identity(
+        format!("p-{}", vm.id),
+        (0..vm.machine.boot.interfaces).map(|i| vm.mac(i)).collect(),
+        reseed,
+        data.map(serde_bytes::ByteBuf::from),
+    );
+    send(&stream, &identity)?;
+    guest_reply(vm, stream)?;
+    Ok(())
+}
+
+/// A VMM sandbox that outlives its guests. `pasiv-launch` is its first process
+/// and exits when `control` closes.
+pub struct Sandbox {
+    control: UnixStream,
+    pub pidfd: File,
+    /// The sandbox's root directory as seen through its first process.
+    root: PathBuf,
+    state: PathBuf,
+    pub saved: crate::Saved,
+    /// Volumes that a reset may map into each PMEM slot, the slot's own first.
+    pub volumes: BTreeMap<String, Vec<(volumes::VolumeRef, PathBuf)>>,
+}
+
+/// Set up everything around the VMM of a resettable VM, but no VMM.
+pub fn open_sandbox(
+    vm: &mut Vm,
+    saved: crate::Saved,
+    volumes: BTreeMap<String, Vec<(volumes::VolumeRef, PathBuf)>>,
+) -> Result<()> {
+    if has_leftover_runtime(vm)? {
+        ensure!(pid(vm)? == 0, "already running");
+        stop(vm).context("clearing previous VM runtime before boot")?;
+    }
+    let state = saved.dir(vm).join("state");
+    let start = Start::Restore(state.clone(), saved, false, None);
+    devices::prepare(vm, &start)?;
+    let Start::Restore(_, saved, ..) = start else {
+        unreachable!()
+    };
+    ensure!(
+        vm.live.devices.keys().eq(saved.devices.keys()),
+        "reset requires a checkpoint with every device attached"
+    );
+    let listener = {
+        let jail = vm.dir().join("jail");
+        prepare_jail(&jail)?;
+        let io = File::open(jail.join("io"))?;
+        let listener = UnixListener::bind(format!("/proc/self/fd/{}/launch", io.as_raw_fd()))?;
+        fs::set_permissions(jail.join("io/launch"), fs::Permissions::from_mode(0o666))?;
+        listener
+    };
+    let (process, bg_net) = launch(vm, Some(&state), false, true)?;
+    let result = (|| -> Result<_> {
+        let pidfd = process_fd(vm_pid(&process)?)?;
+        let mut fds = [readable(&listener), readable(&pidfd)];
+        poll(&mut fds, None)?;
+        ensure!(
+            fds[1].revents().is_empty(),
+            "launcher exited. See journalctl -b -u {}",
+            vm.unit()
+        );
+        let (control, _) = listener.accept()?;
+        // No guest has run yet, so only the launcher can have connected.
+        // Later the VMM cannot reach this connection.
+        fs::remove_file(vm.dir().join("jail/io/launch"))?;
+        Ok(Sandbox {
+            control,
+            pidfd,
+            root: process.join("root"),
+            state,
+            saved,
+            volumes,
+        })
+    })();
+    let net = bg_net
+        .context("missing network setup")?
+        .join()
+        .map_err(|_| anyhow::anyhow!("background network setup panicked"))?;
+    vm.runtime.sandbox = Some(result?.into());
+    net
+}
+
+/// Start an idle VMM in the sandbox.
+pub fn start_vmm(vm: &mut Vm) -> Result<()> {
+    let sandbox = vm.runtime.sandbox.clone().context("missing sandbox")?;
+    (&sandbox.control).write_all(b"s")?;
+    let pidfd = File::from(crate::handoff::receive_fd(&sandbox.control)?);
+    // The launcher only knows its child's PID inside the namespace.
+    let info = fs::read_to_string(format!("/proc/self/fdinfo/{}", pidfd.as_raw_fd()))?;
+    let pid = info
+        .lines()
+        .find_map(|line| line.strip_prefix("Pid:"))
+        .context("missing pidfd PID")?
+        .trim()
+        .parse()
+        .context("VMM exited at startup")?;
+    watch_process(vm, pid, pidfd)?;
+    let watch = vm.runtime.watch.as_ref().context("missing VMM watch")?;
+    wait_socket(&vm.dir().join("jail/io/api"), &watch.pidfd, || {
+        format!(
+            "VMM exited before API startup. See journalctl -b -u {}",
+            vm.unit()
+        )
+    })
+}
+
+/// Load the checkpoint into the idle VMM and hand the guest its identity.
+pub fn start_guest(vm: &mut Vm, reseed: bool, data: Vec<u8>) -> Result<()> {
+    let process = verify(vm)?;
+    let sandbox = vm.runtime.sandbox.clone().context("missing sandbox")?;
+    load_state(vm, &process, &sandbox.state)?;
+    identify(vm, wait_agent(vm)?, reseed, Some(data))
+}
+
+/// Kill whatever runs in the sandbox and remove everything it could write.
+/// Returns the VMM's exit code or negated signal.
+pub fn clear_sandbox(vm: &mut Vm) -> Result<i32> {
+    let sandbox = vm.runtime.sandbox.clone().context("missing sandbox")?;
+    (&sandbox.control).write_all(b"k")?;
+    let mut status = [0; 4];
+    (&sandbox.control)
+        .read_exact(&mut status)
+        .context("clearing sandbox")?;
+    vm.runtime.watch = None;
+    // No process is left that could race with this walk.
+    for dir in ["io", "save", "tmp", "var/tmp", "dev/shm", "dev/mqueue"] {
+        let entries = match fs::read_dir(sandbox.root.join(dir)) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            entries => entries?,
+        };
+        for entry in entries {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                fs::remove_dir_all(entry.path())?;
+            } else {
+                fs::remove_file(entry.path())?;
+            }
+        }
+    }
+    Ok(i32::from_be_bytes(status))
+}
+
+fn vm_pid(process: &Path) -> Result<u32> {
+    Ok(process
+        .file_name()
+        .and_then(|name| name.to_str())
+        .context("missing process ID")?
+        .parse()?)
 }
 
 pub fn recover(vm: &mut Vm) -> Result<()> {
@@ -364,9 +517,10 @@ fn launch(
     vm: &mut Vm,
     state: Option<&Path>,
     building: bool,
+    resettable: bool,
 ) -> Result<(PathBuf, Option<std::thread::JoinHandle<Result<()>>>)> {
     let jail = vm.dir().join("jail");
-    let io = prepare_jail(&jail)?;
+    let io = jail.join("io");
     fs::create_dir(jail.join("save"))?;
     let mut cmd = exec_unit(&vm.unit());
     add_properties(&mut cmd, SANDBOX_PROPERTIES);
@@ -473,6 +627,9 @@ fn launch(
         property(&format!("BindReadOnlyPaths={}:/state", p.display()))
     }
     let fc = vm.machine.boot.backend == Backend::Firecracker;
+    if resettable {
+        cmd.arg(launcher()?);
+    }
     cmd.arg(binary(vm)?)
         .arg(if fc { "--api-sock" } else { "--api-socket" })
         .arg("/io/api");
@@ -492,18 +649,20 @@ fn launch(
     let started = (|| -> Result<PathBuf> {
         start_unit(&mut cmd, "starting VMM")?;
         let main_pid = pid(vm)?;
-        watch(vm, main_pid)
-            .with_context(|| format!("watching VMM. See journalctl -b -u {}", vm.unit()))?;
-        let watch = vm.runtime.watch.as_ref().context("missing VMM watch")?;
-        wait_socket(&io.join("api"), &watch.pidfd, || {
-            format!(
-                "VMM exited before API startup. See journalctl -b -u {}",
-                vm.unit()
-            )
-        })?;
+        if !resettable {
+            watch(vm, main_pid)
+                .with_context(|| format!("watching VMM. See journalctl -b -u {}", vm.unit()))?;
+            let watch = vm.runtime.watch.as_ref().context("missing VMM watch")?;
+            wait_socket(&io.join("api"), &watch.pidfd, || {
+                format!(
+                    "VMM exited before API startup. See journalctl -b -u {}",
+                    vm.unit()
+                )
+            })?;
+        }
         fault_point!("vm.vmm.ready");
         broker::launched(vm)?;
-        vm.live.observed.uid = fs::metadata(format!("/proc/{main_pid}"))?.uid();
+        vm.live.observed.uid = process_uid(main_pid)?;
         let process = verify(vm)?;
         std::os::unix::fs::chown(
             jail.join("save"),
@@ -756,7 +915,8 @@ fn rebuild(vm: &Vm, kvm: Option<&str>, dir: &Path, lock: &File, hash: &str) -> R
 }
 
 fn generate(vm: &mut Vm, kvm: Option<&str>, dir: &Path) -> Result<()> {
-    launch(vm, None, true)?;
+    prepare_jail(&vm.dir().join("jail"))?;
+    launch(vm, None, true, false)?;
     configure(vm, kvm)?;
     let watch = vm.runtime.watch.as_ref().context("missing template VMM")?;
     // No active vsock connections in the snapshot. The early listener
@@ -1043,7 +1203,10 @@ impl Watch {
 }
 
 pub(super) fn watch(vm: &mut Vm, pid: u32) -> Result<()> {
-    let pidfd = process_fd(pid)?;
+    watch_process(vm, pid, process_fd(pid)?)
+}
+
+fn watch_process(vm: &mut Vm, pid: u32, pidfd: File) -> Result<()> {
     let listen = |name: &str, port: u16| -> Result<_> {
         if vm.mode().firmware() {
             return Ok(None);
@@ -1084,7 +1247,12 @@ pub fn verify(vm: &Vm) -> Result<PathBuf> {
         &p,
         vm.live.observed.uid,
         &vm.dir().join("jail"),
-        &binary(vm)?,
+        // Without a VMM the main process of a resettable VM is its launcher.
+        &if vm.runtime.watch.is_none() && vm.machine.targets.reset.is_some() {
+            launcher()?
+        } else {
+            binary(vm)?
+        },
     )?;
     ensure!(
         same(&p.join("ns/net"), &Path::new("/run/netns").join(vm.iface()))?,
@@ -1154,6 +1322,22 @@ pub(super) fn unit_pid(unit: &str) -> Result<u32> {
     run(Command::new("systemctl").args(["show", "--value", "-p", "MainPID", unit]))
         .and_then(|pid| Ok(pid.parse()?))
         .with_context(|| format!("reading MainPID for {unit}"))
+}
+
+fn launcher() -> Result<PathBuf> {
+    Ok(env::var_os("PASIV_LAUNCH").context("PASIV_LAUNCH")?.into())
+}
+
+// The launcher is not dumpable, so root owns its /proc files.
+fn process_uid(pid: u32) -> Result<u32> {
+    let status = fs::read_to_string(format!("/proc/{pid}/status"))?;
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("Uid:"))
+        .and_then(|ids| ids.split_whitespace().next())
+        .context("missing process UID")?
+        .parse()
+        .context("invalid process UID")
 }
 
 fn binary(vm: &Vm) -> Result<PathBuf> {
@@ -1286,7 +1470,7 @@ fn connect_api(vm: &Vm) -> Result<UnixStream> {
         match socket(vm, "api") {
             Ok(stream) => return Ok(stream),
             Err(e)
-                if vm.booting()
+                if (vm.booting() || vm.runtime.sandbox.is_some() && !vm.runtime.guest)
                     && e.downcast_ref::<std::io::Error>()
                         .is_some_and(|e| e.kind() == std::io::ErrorKind::ConnectionRefused)
                     && !vm
@@ -1472,8 +1656,8 @@ pub(super) fn release_transient_units(units: &[String]) -> Result<()> {
 fn wait_socket(path: &Path, pidfd: &File, on_exit: impl FnOnce() -> String) -> Result<()> {
     use rustix::fs::inotify::{CreateFlags, WatchFlags, add_watch, init};
     let parent = path.parent().context("missing socket directory")?;
-    let inotify = init(CreateFlags::NONBLOCK | CreateFlags::CLOEXEC)
-        .context("initializing inotify")?;
+    let inotify =
+        init(CreateFlags::NONBLOCK | CreateFlags::CLOEXEC).context("initializing inotify")?;
     add_watch(&inotify, parent, WatchFlags::CREATE | WatchFlags::MOVED_TO)
         .context("watching socket directory")?;
     let mut buf = [0u8; 4096];

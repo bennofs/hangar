@@ -1074,6 +1074,99 @@ if existsEnv("PASIV_SNAPSHOTS"):
     expectError("restore", %*{"vm": id, "data": "disk-only"})
     destroy(id)
 
+  example "Reset a sandbox to its checkpoint for one short task after another":
+    # A reset replaces the VMM and rewinds the VM but keeps its namespaces,
+    # cgroup and network. It never writes to the catalog.
+    let owner = createVm(%*{"volumes":{"root":{},"a":{"size_bytes":8388608},"b":{"size_bytes":8388608},"other":{"size_bytes":8388608}}})
+    let id = createVm(%*{"interfaces":0,"pmems":1})
+    let shared = vm(owner)["spec"]["volumes"]
+    for name in ["a", "b", "other"]:
+      shared[name]["share"] = newJObject()
+      shared[name]["share"][id] = %"ro"
+      let f = open(storage / runtimeId(owner) / ("volume-" & name), fmReadWriteExisting)
+      f.write(name)
+      f.close()
+    change(owner, %*{"volumes":shared})
+    let a = %*{"vm":owner,"volume":"a"}
+    let b = %*{"vm":owner,"volume":"b"}
+    change(id, %*{"pmem_links":{"0":a}})
+    api("start", %*{"vm":id,"initrd":true})
+    exec(id, "printf saved | tee /tmp/marker | dd of=/dev/vda conv=fsync")
+    expectError("reset", %*{"vm":id})
+    api("checkpoint", %*{"vm":id})
+    killAndWait(id)
+
+    # List every volume that a reset may map in place of the slot's own.
+    expectError("update", %*{"kind":"vm","id":id,"generation":vm(id)["generation"],
+      "spec":{"reset":{"0":[{"volume":"root"}]}}})
+    change(id, %*{"reset":{"0":[b]}})
+    expectError("start", %*{"vm":id})
+    expectError("restore", %*{"vm":id})
+    # Optionally set up the sandbox ahead of the first task.
+    doAssert api("reset", %*{"vm":id,"prepare":true}) == %*{"type":"prepared"}
+    doAssert state(id) == "running"
+    let sandbox = execCmdEx("systemctl show -p MainPID,InvocationID pasiv-" & runtimeId(id)).output
+    let before = vm(id)
+
+    proc reset(fields = newJObject()): Socket =
+      let options = %*{"vm":id}
+      for key, value in fields: options[key] = value
+      result = request("reset", options)
+      doAssert result.receive().check() == %*{"type":"started"}
+
+    for volume in [a, b, b, a]:
+      let task = reset(%*{"pmem_links":{"0":volume}})
+      # Each guest finds the checkpoint's RAM and disk and its own volume.
+      doAssert exec(id, "cat /tmp/marker; head -c5 /dev/vda; head -c1 /dev/pmem0") ==
+        "savedsaved" & volume["volume"].str
+      exec(id, "rm /tmp/marker; printf dirty | dd of=/dev/vda conv=fsync")
+      try: exec(id, "reboot -f")
+      except IOError, OSError: discard
+      doAssert task.receive().check() == %*{"type":"exited","status":0}
+      task.close()
+      doAssert state(id) == "running"
+    doAssert vm(id)["generation"] == before["generation"]
+    doAssert execCmdEx("systemctl show -p MainPID,InvocationID pasiv-" & runtimeId(id)).output == sandbox
+
+    # A bad request leaves the running task alone. A good one ends it.
+    let abandoned = reset()
+    expectError("reset", %*{"vm":id,"pmem_links":{"0":{"vm":owner,"volume":"other"}}})
+    expectError("reset", %*{"vm":id,"pmem_links":{"1":b}})
+    expectError("checkpoint", %*{"vm":id})
+    expectError("pause", %*{"vm":id})
+    doAssert exec(id, "head -c1 /dev/pmem0") == "a"
+    let next = reset(%*{"data":"payload","reseed":true})
+    doAssert abandoned.receive()["type"] == %"exited"
+    abandoned.close()
+
+    # The owner cannot take away a volume that a reset could still map.
+    let current = vm(owner)
+    let smaller = current["spec"].copy()
+    smaller["volumes"]["b"]["size_bytes"] = %4194304
+    let gone = current["spec"].copy()
+    gone["volumes"].delete("b")
+    let revoked = current["spec"].copy()
+    revoked["volumes"]["b"].delete("share")
+    for spec in [smaller, gone, revoked]:
+      expectError("update", %*{"kind":"vm","id":owner,"generation":current["generation"],"spec":spec})
+    expectError("delete", %*{"kind":"vm","id":owner})
+
+    # A VMM that crashes takes its sandbox with it. The next reset rebuilds it.
+    doAssert execCmd("pkill -SEGV -P $(systemctl show -p MainPID --value pasiv-" & runtimeId(id) & ")") == 0
+    doAssert next.receive()["type"] == %"exited"
+    next.close()
+    eventually state(id) == "stopped"
+    let last = reset()
+    doAssert exec(id, "head -c5 /dev/vda") == "saved"
+    api("stop", %*{"vm":id})
+    doAssert last.receive().hasKey("error")
+    last.close()
+    doAssert state(id) == "stopped"
+    change(id, %*{"reset":nil})
+    api("restore", %*{"vm":id})
+    destroy(id)
+    deleteVm(owner)
+
   example "Branch from either of two committed checkpoints by ID":
     let src = createVm()
     expectError("restore", %*{"vm": src})

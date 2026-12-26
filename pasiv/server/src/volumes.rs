@@ -103,9 +103,7 @@ pub fn identify(vm: &mut Vm, old: Option<&Vm>) -> Result<()> {
             None => random(12)?,
         };
     }
-    for r in std::iter::once(&mut vm.machine.targets.disk)
-        .chain(vm.machine.targets.pmem_links.values_mut())
-    {
+    for r in vm.machine.targets.volume_refs_mut() {
         if r.vm.as_ref() == Some(&vm.id) {
             r.vm = None;
         }
@@ -131,6 +129,18 @@ pub fn validate(vm: &Vm) -> Result<()> {
         ensure!(
             index < vm.machine.pmems && index.to_string() == *slot,
             "unavailable pmem slot"
+        );
+    }
+    for (slot, refs) in vm.machine.targets.reset.iter().flatten() {
+        ensure!(
+            vm.machine.targets.pmem_links.contains_key(slot),
+            "reset needs an assigned pmem slot"
+        );
+        // The owner's catalog entry protects the volume while it can be mapped.
+        ensure!(
+            refs.iter()
+                .all(|r| r.vm.as_ref().is_some_and(|id| id != &vm.id)),
+            "reset volumes must belong to another VM"
         );
     }
     for r in volume_refs(vm) {
@@ -204,6 +214,66 @@ pub fn validate_imports(conn: &Connection, vm: &Vm, old: Option<&Vm>) -> Result<
         }
         let (volume, _, _) = lookup(conn, vm, r)?;
         mapping(vm, &slot, r, size(&volume)?)?;
+    }
+    reset_volumes(conn, vm)?;
+    Ok(())
+}
+
+/// Files that a reset may map into each PMEM slot, the slot's own first. Every
+/// one stays referenced by the spec, so its owner cannot delete, replace,
+/// shrink or revoke it. A reset can therefore switch between them on its own.
+pub fn reset_volumes(
+    conn: &Connection,
+    vm: &Vm,
+) -> Result<BTreeMap<String, Vec<(VolumeRef, PathBuf)>>> {
+    let mut slots = BTreeMap::new();
+    for (slot, refs) in vm.machine.targets.reset.iter().flatten() {
+        let own = &vm.machine.targets.pmem_links[slot];
+        let (volume, access, path) = lookup(conn, vm, own)?;
+        let len = size(&volume)?;
+        let mut files = vec![(own.clone(), path)];
+        for r in refs {
+            let (volume, ro, path) = lookup(conn, vm, r)?;
+            ensure!(
+                ro == access && size(&volume)? == len && r.size_bytes.is_none_or(|n| n == len),
+                "reset volume {} differs in size or access from pmem slot {slot}",
+                r.volume
+            );
+            files.push((r.clone(), path));
+        }
+        slots.insert(slot.clone(), files);
+    }
+    Ok(slots)
+}
+
+/// Map another file into a slot. The jail binds the directory of pins, so the
+/// next VMM sees the new file under the same path.
+pub fn repin(vm: &Vm, slot: &str, source: &Path) -> Result<()> {
+    let slot = format!("slot{slot}");
+    let device = vm.live.devices.get(&slot).context("missing device")?;
+    ensure!(
+        source.metadata()?.len() == device.size,
+        "volume size changed"
+    );
+    let pin = device.pin(vm, &slot);
+    ignore_not_found(fs::remove_file(&pin))?;
+    Ok(fs::hard_link(source, pin)?)
+}
+
+/// Discard all changes since the checkpoint. The jail binds the disk's inode,
+/// so replace its contents. Nothing may have the files open.
+pub fn rewind(vm: &Vm, checkpoint: &Saved) -> Result<()> {
+    let src = checkpoint.dir(vm);
+    for name in files(&src)?.into_keys() {
+        let name = filename(&name);
+        let input = File::open(src.join(&name))?;
+        let output = File::options()
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(vm.dir().join(&name))?;
+        // Cloning over a longer file would keep its tail.
+        output.set_len(0)?;
+        ioctl_ficlone(&output, &input).context("rewinding volume")?;
     }
     Ok(())
 }
@@ -808,6 +878,22 @@ fn validate_consumers(
             .filter(|(_, a)| a.id == old.id)
             .map(|(_, a)| a.size)
             .max();
+        // A running sandbox can map any of its reset volumes at any time.
+        let mapped = match mapped {
+            None if peer.state != State::Stopped
+                && peer
+                    .machine
+                    .targets
+                    .reset
+                    .iter()
+                    .flat_map(BTreeMap::values)
+                    .flatten()
+                    .any(|r| r.vm.as_ref() == Some(&owner.id) && r.volume == name) =>
+            {
+                Some(size(old)?)
+            }
+            mapped => mapped,
+        };
         if mapped.is_none() && !imports(peer, owner).any(|n| n == name) {
             continue;
         }
@@ -890,7 +976,7 @@ fn imports<'a>(peer: &'a Vm, owner: &'a Vm) -> impl Iterator<Item = &'a str> {
 }
 
 fn volume_refs(vm: &Vm) -> impl Iterator<Item = &VolumeRef> {
-    std::iter::once(&vm.machine.targets.disk).chain(vm.machine.targets.pmem_links.values())
+    vm.machine.targets.volume_refs()
 }
 
 pub(super) struct Snapshot {

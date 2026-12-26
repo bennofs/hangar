@@ -224,7 +224,7 @@ pub fn copy_spec(src: &Vm) -> Machine {
         spec.share.clear();
         spec.id.clear();
     }
-    for r in std::iter::once(&mut m.targets.disk).chain(m.targets.pmem_links.values_mut()) {
+    for r in m.targets.volume_refs_mut() {
         if r.vm.as_ref() == Some(&src.id) {
             r.vm = None;
         }
