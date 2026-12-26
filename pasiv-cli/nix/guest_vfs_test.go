@@ -37,7 +37,7 @@ func TestGuestVFS(t *testing.T) {
 		ts := guestStat(prefix + trash)
 		require(ts.Uid == 0 && ts.Mode&0777 == 0700, "unsafe trash")
 	}
-	root := c.openRoot(false, false)
+	root := c.openRoot(false)
 	verify()
 	require(!routed(root, boot), "bootstrap counted as a shared publication")
 	require(updateRoutes(root, []route{storeRoute(cleanShadow, boot)}) == unix.ENOENT, "cleaned a bootstrap-only name")
@@ -47,7 +47,7 @@ func TestGuestVFS(t *testing.T) {
 	tmp := must(os.Open(t.TempDir()))
 	defer tmp.Close()
 	require(updateRoutes(root, []route{storeRoute(int(tmp.Fd()), boot)}) == unix.EINVAL, "accepted non-EROFS source")
-	reopened := c.openRoot(false, false)
+	reopened := c.openRoot(false)
 	require(mountID(root) == mountID(reopened), "restart replaced live mount")
 	check(unix.Close(reopened))
 	verify()
@@ -59,7 +59,7 @@ func TestGuestVFS(t *testing.T) {
 	check(os.Chmod(target, 0755))
 	check(unix.Close(root))
 	check(unix.Unmount(target, 0))
-	rejected(t, func() { c.openRoot(true, false) })
+	rejected(t, func() { c.openRoot(true) })
 	withGuestPaths(t, func(t *testing.T, direct, upper int, name, _ string, churn route) {
 		verify()
 		var value [3]byte

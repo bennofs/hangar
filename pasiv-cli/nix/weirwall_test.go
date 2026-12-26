@@ -497,7 +497,7 @@ func TestTaskHeaderRingBufferAndGenericTask(t *testing.T) {
 // The supervisor reports its view installation before the builder starts.
 // Guest start excludes that time, so the reported phases still add up.
 func TestViewTiming(t *testing.T) {
-	want := viewTiming{Prepare: time.Millisecond, Mount: 2 * time.Millisecond, Database: 7 * time.Millisecond, Layers: 3, Paths: 40}
+	want := viewTiming{Prepare: time.Millisecond, Mount: 2 * time.Millisecond, Database: 7 * time.Millisecond, Paths: 40}
 	var timing jobTiming
 	var exec, done time.Time
 	restored := time.Now().Add(-time.Second)

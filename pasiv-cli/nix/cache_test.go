@@ -71,7 +71,7 @@ func TestCachePolicy(t *testing.T) {
 func TestCoordinatorFailure(t *testing.T) {
 	s := fixture(t)
 	var out bytes.Buffer
-	rejected(t, func() { s.serve(strings.NewReader("{\"Op\":\"build\",\"Path\":\"invalid\"}\n"), &out) })
+	rejected(t, func() { s.serve(strings.NewReader("{\"Op\":\"build\",\"Path\":\"invalid\",\"Format\":2}\n"), &out) })
 	var f frame
 	check(json.Unmarshal(out.Bytes(), &f))
 	if !strings.Contains(f.Error, "invalid store path") {

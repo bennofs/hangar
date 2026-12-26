@@ -22,14 +22,14 @@
   nix.settings.experimental-features = [ "nix-command" "flakes" ];
   nix.settings.max-jobs = 1;
   environment.systemPackages = with pkgs; [
-    coordinator nix iproute2 lvm2 erofs-utils util-linux
+    coordinator nix iproute2 erofs-utils util-linux
   ];
   environment.etc."pasiv-nix.json".source = "/var/lib/pasiv-nix/coordinator.json";
   environment.etc."pasiv-nix-registration".text = "";
   systemd.services.pasiv-store = {
     wantedBy = [ "multi-user.target" ];
     after = [ "network.target" ];
-    path = with pkgs; [ nix iproute2 erofs-utils lvm2 util-linux coreutils gnutar gzip ];
+    path = with pkgs; [ nix iproute2 erofs-utils util-linux coreutils gnutar gzip ];
     serviceConfig = {
       ExecStart = "${coordinator}/bin/pasiv-nix-coordinator serve";
       Restart = "on-failure";

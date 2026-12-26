@@ -33,7 +33,7 @@ func TestIPv6RPC(t *testing.T) {
 		conn := c.dialCoordinator()
 		defer conn.Close()
 		path := prefix + strings.Repeat("a", 32) + "-file"
-		check(json.NewEncoder(conn).Encode(Request{Op: "sync", Paths: []string{path}}))
+		check(json.NewEncoder(conn).Encode(Request{Format: volumeFormat, Op: "sync", Paths: []string{path}}))
 		if len(receive(bufio.NewReader(conn), printStatus).Missing) != 1 {
 			t.Fatal("missing upload negotiation")
 		}

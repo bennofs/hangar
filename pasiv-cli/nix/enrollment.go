@@ -23,6 +23,7 @@ type member struct{ VM, Incarnation, IP string }
 type enrollRequest struct {
 	VM, Incarnation string
 	Boot            string `json:",omitempty"`
+	Format          int
 }
 type welcome struct {
 	Owner, Address, Error string
@@ -106,7 +107,7 @@ func (s *Store) enrollMemberWithBoot(vm, incarnation, source, boot string) welco
 		if s.managed() {
 			s.recordClient(Request{Op: "online", Boot: boot})
 		}
-		v := s.view(0)
+		v := s.view()
 		w.View = &v
 		if s.FetcherCache {
 			if p := s.fetcher().Image; s.Objects[p] != nil {
@@ -199,6 +200,7 @@ func (c Config) enrollments(l net.Listener) {
 			check(conn.SetDeadline(time.Now().Add(2 * time.Minute)))
 			var p enrollRequest
 			message(bufio.NewReader(io.LimitReader(conn, 4096)), &p)
+			require(p.Format == volumeFormat, formatError)
 			s := openStore(c)
 			defer s.f.Close()
 			source := conn.RemoteAddr().(*net.TCPAddr).AddrPort().Addr().String()
@@ -239,8 +241,7 @@ func enroll(args []string) {
 				c := Config{State: clientState, Role: "client"}
 				defer lock(clientState + "/client.lock")()
 				require(c.mounted().Boot == "", "expected a fresh client")
-				busy, _ := c.activeImages()
-				unix.Close(c.openRoot(false, busy))
+				unix.Close(c.openRoot(false))
 			})
 		}()
 		defer func() { <-done }()
@@ -250,7 +251,7 @@ func enroll(args []string) {
 	defer conn.Close()
 	check(conn.SetDeadline(time.Now().Add(2 * time.Minute)))
 	boot := bootID()
-	check(json.NewEncoder(conn).Encode(enrollRequest{VM: args[1], Incarnation: args[2], Boot: boot}))
+	check(json.NewEncoder(conn).Encode(enrollRequest{VM: args[1], Incarnation: args[2], Boot: boot, Format: volumeFormat}))
 	var w welcome
 	message(bufio.NewReader(io.LimitReader(conn, 4<<20)), &w)
 	require(w.Error == "", w.Error)

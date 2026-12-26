@@ -15,7 +15,8 @@ import (
 )
 
 // The standalone image contains only the static mapper. Runtime files are
-// normal catalog objects. Their immutable EROFS index is shared across boots.
+// normal catalog objects. Meta is a directory of the runtime closure in the
+// volume. End is only set for releases with their own EROFS image.
 type Release struct {
 	ID, Image, Runtime string
 	Boot, Meta         Extent
@@ -44,6 +45,10 @@ func (s *Store) activate(path string) {
 	defer lock(s.State + "/release.lock")()
 	defer shared(s.State + "/gc.lock")()
 	pathName(path)
+	// The installer stopped any older coordinator before changing the layout.
+	if s.Generation > 0 && s.Root.Length == 0 {
+		s.recoverPublication()
+	}
 	if s.alreadyActive(path) {
 		return
 	}
@@ -75,28 +80,14 @@ func (s *Store) activate(path string) {
 	if s.Previous.ID == path {
 		s.Current, s.Previous = s.Previous, s.Current
 	} else {
-		objects := map[string]*Object{}
-		for p := range s.closure([]string{runtime}) {
-			objects[p] = s.Objects[p]
-		}
 		n := s.Objects[boot].Tree
 		require(n.Kind == 'f' && n.Size > 0 && n.Size <= 16<<20 && n.Size%block == 0, "invalid bootstrap image")
-		var end int64
-		require(s.catalog.load("tail", &end), "missing allocation journal")
-		meta := s.append(image(objects, end))
+		meta := s.releaseDirectory(s.closure([]string{runtime}))
 		s.Previous = s.Current
-		s.Current = Release{ID: path, Image: boot, Runtime: runtime, Boot: Extent{n.Offset, n.Size}, Meta: meta, End: end, Digest: sha256.Sum256(readAt(s.f, n.Offset, n.Size))}
-	}
-	// A release-only publication has no delta. Force readers spanning it to
-	// reload the merged view instead of indexing the preceding delta.
-	if len(s.pendingLayers()) > 0 {
-		var end int64
-		require(s.catalog.load("tail", &end), "missing allocation journal")
-		s.mergeBase(end)
+		s.Current = Release{ID: path, Image: boot, Runtime: runtime, Boot: Extent{n.Offset, n.Size}, Meta: meta, Digest: sha256.Sum256(readAt(s.f, n.Offset, n.Size))}
+		s.updateRoot(nil, nil, &s.Current)
 	}
 	s.nextGeneration(nil)
-	s.BaseGeneration = s.Generation
-	s.Deltas = nil
 	check(s.f.Sync())
 	s.commitCatalog(nil, false)
 	s.announce()
@@ -243,18 +234,20 @@ func (c Config) refreshBoot() {
 	}
 }
 
-var syncVolume = (*os.File).Sync
-
-func (s *Store) releaseLayer() Layer {
-	if len(s.pendingLayers()) == 0 {
-		return s.Merged
+// Mounting returns the existing superblock with its old root while another
+// mount is alive. The coordinator only maps clones briefly, so try again.
+func (s *Store) mountRoot() int {
+	for range 600 {
+		fd := mountEROFS(s.Volume, true)
+		var st unix.Stat_t
+		check(unix.Fstat(fd, &st))
+		if st.Ino == uint64(s.Root.Offset/inodeSlot) {
+			return fd
+		}
+		check(unix.Close(fd))
+		time.Sleep(100 * time.Millisecond)
 	}
-	var end int64
-	require(s.catalog.load("tail", &end), "missing allocation journal")
-	// Flush buffered volume writes before dm-linear reads PMEM directly.
-	meta := s.append(image(s.Objects, end))
-	check(syncVolume(s.f))
-	return Layer{Meta: meta, Data: end}
+	panic("an older root directory is still mounted")
 }
 
 // Use a private store database so a coordinator upgrade can substitute
@@ -266,7 +259,7 @@ func (s *Store) buildRelease(src string) string {
 	dir := must(os.MkdirTemp(s.State, "upgrade-cache-"))
 	defer os.RemoveAll(dir)
 	s.loadRegistrations(dir, nil, s.Objects)
-	fd := s.lower(s.releaseLayer(), s.Volume)
+	fd := s.mountRoot()
 	defer unix.Close(fd)
 	mount := dir + "/nix/store"
 	check(unix.MoveMount(fd, "", unix.AT_FDCWD, mount, unix.MOVE_MOUNT_F_EMPTY_PATH))

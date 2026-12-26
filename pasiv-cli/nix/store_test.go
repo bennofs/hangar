@@ -17,6 +17,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 func rejected(t *testing.T, fn func()) {
@@ -28,7 +30,7 @@ func rejected(t *testing.T, fn func()) {
 	}()
 	fn()
 }
-func fixture(t *testing.T) *Store {
+func fixture(t testing.TB) *Store {
 	t.Helper()
 	dir := t.TempDir()
 	volume := dir + "/pmem"
@@ -48,6 +50,75 @@ func result(t *testing.T, s *Store, files ...string) Extent {
 	must(io.CopyN(io.NewOffsetWriter(s.f, pos), io.NewSectionReader(f, 0, size), size))
 	return Extent{pos, size}
 }
+
+// Every published path with its inode number, as read by a new client.
+func publishedPaths(s *Store) pathNIDs {
+	volume := s.openMetadata()
+	defer volume.Close()
+	names, _ := rootChanges(volume, Extent{}, s.manifest().Root)
+	return names
+}
+
+// Unpack a copy of the volume with erofs-utils. Published objects are their
+// own parents and the root has no dot entry, which only the kernel accepts.
+// Give the copy a conventional root directory first.
+func extractStore(t *testing.T, s *Store) string {
+	t.Helper()
+	if _, err := exec.LookPath("fsck.erofs"); err != nil {
+		t.Skip("fsck.erofs unavailable")
+	}
+	var end int64
+	require(s.catalog.load("tail", &end), "missing tail")
+	f := must(os.Create(s.State + "/copy.img"))
+	defer f.Close()
+	put(f, 0, readAt(s.f, 0, end))
+	root := uint64(end / inodeSlot)
+	entries := []entry{{".", root, 2}, {"..", root, 2}}
+	links := uint32(2)
+	for _, b := range readRoot(f, s.manifest().Root).blocks {
+		for _, e := range parseDirBlock(b.data) {
+			if e.name[0] == '.' {
+				continue
+			}
+			entries = append(entries, e)
+			if e.kind != 2 {
+				continue
+			}
+			links++
+			pos := int64(e.nid) * inodeSlot
+			inode := readAt(f, pos, inodeSize)
+			at := pos + inodeSize
+			if le.Uint16(inode) == layoutPlain {
+				at = int64(le.Uint32(inode[16:])) * block
+			}
+			dir := readAt(f, at, min(block, int64(le.Uint64(inode[8:]))))
+			for i, child := range parseDirBlock(dir) {
+				if child.name == ".." {
+					put(f, at+int64(12*i), le.AppendUint64(nil, root))
+				}
+			}
+		}
+	}
+	blob := directory(entries)
+	inode := make([]byte, inodeSize)
+	putInode(inode, layoutPlain, unix.S_IFDIR|0555, int64(len(blob)), uint32(end/block+1), 1, links)
+	put(f, end, inode)
+	put(f, end+block, blob)
+	check(f.Truncate(s.capacity))
+	put(f, superOffset, superblock(s.capacity, root))
+	dst := s.State + "/extracted"
+	t.Cleanup(func() {
+		filepath.WalkDir(dst, func(path string, d os.DirEntry, err error) error {
+			if err == nil && d.IsDir() {
+				return os.Chmod(path, 0755)
+			}
+			return err
+		})
+	})
+	run(nil, "fsck.erofs", "--extract="+dst, f.Name())
+	return dst
+}
+
 func TestNativeImage(t *testing.T) {
 	s := fixture(t)
 	dir := t.TempDir()
@@ -77,28 +148,7 @@ func TestNativeImage(t *testing.T) {
 	s.publish(map[string]*Object{prefix + name: obj})
 	empty := t.TempDir()
 	s.publish(map[string]*Object{prefix + strings.Repeat("1", 32) + "-new": s.local(empty)})
-	if len(s.view(1).Layers) != 1 || !s.view(0).Reset || len(s.view(2).Layers) != 0 {
-		t.Fatal("wrong incremental view")
-	}
-	if _, err := exec.LookPath("fsck.erofs"); err != nil {
-		t.Skip("fsck.erofs unavailable")
-	}
-	l := s.Merged
-	img := s.State + "/test.img"
-	f := must(os.Create(img))
-	put(f, 0, readAt(s.f, l.Meta.Offset, l.Meta.Length))
-	put(f, l.Meta.Length, readAt(s.f, 0, l.Data))
-	check(f.Close())
-	dst := s.State + "/extract"
-	run(nil, "fsck.erofs", "--extract="+dst, img)
-	defer func() {
-		check(filepath.WalkDir(dst, func(path string, d os.DirEntry, err error) error {
-			if err == nil && d.IsDir() {
-				return os.Chmod(path, 0755)
-			}
-			return err
-		}))
-	}()
+	dst := extractStore(t, s)
 	if !bytes.Equal(must(os.ReadFile(dst+"/"+name+"/link")), data) {
 		t.Fatal("wrong file bytes")
 	}
@@ -151,7 +201,7 @@ func TestNixGraph(t *testing.T) {
 	}
 	var input bytes.Buffer
 	enc := json.NewEncoder(&input)
-	check(enc.Encode(Request{Op: "sync", Paths: all}))
+	check(enc.Encode(Request{Format: volumeFormat, Op: "sync", Paths: all}))
 	for _, p := range all {
 		if strings.HasSuffix(p, ".drv") {
 			check(enc.Encode(Upload{Drv: show(root, p)[filepath.Base(p)]}))
@@ -187,7 +237,7 @@ func TestNixGraph(t *testing.T) {
 			defer other.f.Close()
 			other.build(drv, func(j Job) Extent {
 				count.Add(1)
-				if !j.View.Reset || len(j.Outputs) != 1 {
+				if j.View.Root.Length == 0 || len(j.Outputs) != 1 {
 					panic("bad assignment")
 				}
 				// Check the scheduler's dependency registrations against Nix
@@ -197,9 +247,8 @@ func TestNixGraph(t *testing.T) {
 				for _, path := range all {
 					check(os.Link(root+path, worker+path))
 				}
-				for _, layer := range j.View.Layers {
-					register(worker, readAt(other.f, layer.DB.Offset, layer.DB.Length))
-				}
+				names, _ := rootChanges(other.f, Extent{}, j.View.Root)
+				register(worker, readRegistrations(other.f, names))
 				var pending []struct{ DrvPath string }
 				check(json.Unmarshal([]byte(run(nil, "nix", "build", "--store", worker, "--dry-run", "--json",
 					"--quiet", "--no-link", "--option", "builders", "", "--option", "substitute", "false", j.Drv+"^*")), &pending))
@@ -247,7 +296,7 @@ func TestRejectFalseClaims(t *testing.T) {
 	plan := &Plan{Env: map[string]string{"allowedReferences": ""}}
 	obj.Refs = []string{p}
 	rejected(t, func() { s.validateChecks(plan, "out", obj) })
-	if s.latest(0).Generation != 0 {
+	if s.manifest().Generation != 0 {
 		t.Fatal("published rejected result")
 	}
 }
@@ -258,24 +307,21 @@ func TestTornManifest(t *testing.T) {
 		name := prefix + strings.Repeat(letter, 32) + "-path"
 		s.publish(map[string]*Object{name: s.local(t.TempDir())})
 	}
-	if s.latest(1).Generation != 2 {
+	if s.manifest().Generation != 2 {
 		t.Fatal("missing publication")
 	}
-	put(s.f, 0, bytes.Repeat([]byte{0xff}, 64))
+	put(s.f, manifestSlot(2), bytes.Repeat([]byte{0xff}, 64))
 	check(s.f.Sync())
-	if s.latest(0).Generation != 1 {
+	if s.manifest().Generation != 1 || len(publishedPaths(s)) != 1 {
 		t.Fatal("failed to fall back to previous slot")
 	}
 }
 
-func TestPublicationOrder(t *testing.T) {
-	a, b, c := prefix+strings.Repeat("a", 32)+"-a", prefix+strings.Repeat("b", 32)+"-b", prefix+strings.Repeat("c", 32)+"-c"
-	db := registration(map[string]*Object{a: {Refs: []string{b, c}}, b: {Refs: []string{b, c}}, c: {}})
-	if got := strings.Join(publicationOrder(db), ","); got != strings.Join([]string{c, b, a}, ",") {
-		t.Fatal(got)
-	}
+func TestRegistrationGraph(t *testing.T) {
+	a, b, c := testPath("a", "a"), testPath("b", "b"), testPath("c", "c")
+	validateRegistrations(registration(map[string]*Object{a: {Refs: []string{b, c}}, b: {Refs: []string{b, c}}, c: {}}))
 	rejected(t, func() {
-		publicationOrder(registration(map[string]*Object{a: {Refs: []string{b}}, b: {Refs: []string{a}}}))
+		validateRegistrations(registration(map[string]*Object{a: {Refs: []string{b}}, b: {Refs: []string{a}}}))
 	})
 }
 
@@ -377,7 +423,8 @@ func TestDeepChannelCatalog(t *testing.T) {
 	}
 	s.publish(map[string]*Object{path: {Tree: tree}})
 	s.refresh()
-	if s.Objects[path] == nil || len(index(s.f, s.Merged).blocks()) != 1 {
+	at, _ := readObject(s.f, publishedPaths(s)[path])
+	if s.Objects[path] == nil || len(subtract(Trees{path: tree}.blocks(), at.Extents)) != 0 {
 		t.Fatal("lost channel tree")
 	}
 }
@@ -399,7 +446,7 @@ func TestChannelManifest(t *testing.T) {
 	u := Upload{Text: true, Refs: []string{ref}, Length: pack(f, []string{src})}
 	var input bytes.Buffer
 	enc := json.NewEncoder(&input)
-	req := Request{Op: "sync", Paths: []string{ref, path}}
+	req := Request{Format: volumeFormat, Op: "sync", Paths: []string{ref, path}}
 	check(enc.Encode(req))
 	check(enc.Encode(u))
 	must(io.CopyN(&input, f, u.Length))
@@ -440,11 +487,9 @@ func TestMappedClone(t *testing.T) {
 	data := bytes.Repeat([]byte("unaligned result"), 5001)
 	check(os.WriteFile(file, data, 0600))
 	e := result(t, s, dir)
-	s.arena = &cloneArena{}
-	s.arena.once.Do(func() { s.arena.file = s.f })
 	var obj *Object
 	func() {
-		reader, release := s.readClone(e)
+		reader, release := mapClone(s.f, e)
 		defer release()
 		m, ok := reader.(mappedClone)
 		if !ok {

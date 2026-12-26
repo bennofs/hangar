@@ -10,10 +10,12 @@ tmp=$(mktemp -d)
 trap 'chmod -R u+w "$tmp"; rm -rf "$tmp"' EXIT
 mkdir "$tmp/tree"
 CGO_ENABLED=0 go test -c -o "$tmp/tree/test"
+${CC:-cc} -Os -static -s -o "$tmp/preboot" native/preboot.c
 (
   cd "$tmp/tree"
   zstdcat "$guest/initrd" | cpio --quiet -id
-  mkdir -p dev sys proc tmp root var etc state nix/store
+  mkdir -p dev sys proc tmp root run var etc state nix/store
+  mv "$tmp/preboot" .
   # Store the closure once. Guests which need Nix before StoreFS starts
   # mount this same image read-only during early boot.
   mkdir "$tmp/boot" "$tmp/fixtures"
@@ -43,11 +45,11 @@ CGO_ENABLED=0 go test -c -o "$tmp/tree/test"
   ln -s "$name/file" "$fixtures/$name-relative"
   mkfs.erofs --quiet --all-root etc/fixtures.erofs "$fixtures"
   # Include the filesystem tools and dynamic dependencies from Debian.
-  rm -f bin/{dmsetup,mkfs.ext4,losetup}
-  cp -L /usr/sbin/{dmsetup,mkfs.ext4,losetup} bin/
+  rm -f bin/{mkfs.ext4,losetup}
+  cp -L /usr/sbin/{mkfs.ext4,losetup} bin/
   cp /etc/mke2fs.conf etc/
   cp /usr/bin/find bin/gnu-find
-  { ldd /usr/sbin/dmsetup; ldd /usr/sbin/mkfs.ext4; ldd /usr/sbin/losetup; ldd /usr/bin/find; } | grep -o '/[^ ]*' | sort -u | xargs cp -L --parents -t .
+  { ldd /usr/sbin/mkfs.ext4; ldd /usr/sbin/losetup; ldd /usr/bin/find; } | grep -o '/[^ ]*' | sort -u | xargs cp -L --parents -t .
   for tool in ip nsenter unshare; do
     rm -f "bin/$tool"
     cp -L "$(command -v "$tool")" "bin/$tool"
@@ -74,7 +76,7 @@ mount -t devtmpfs dev /dev
 mkdir -p /dev/pts /dev/shm
 mount -t devpts devpts /dev/pts
 mount -t tmpfs tmpfs /tmp
-for m in virtio_pci virtio_pmem nd_pmem dm-mod erofs overlay ext4 storefs; do modprobe "$m" || poweroff -f; done
+for m in virtio_pci virtio_pmem nd_pmem erofs overlay ext4 storefs; do modprobe "$m" || poweroff -f; done
 if test -f /loop.ko; then insmod /loop.ko; else modprobe loop; fi
 losetup /dev/loop0 /state.img || poweroff -f
 losetup -f || poweroff -f
@@ -135,6 +137,7 @@ sleep 1
 status=0
 boot writer off || status=1
 wait "$reader" || status=1
+[[ ${PN_GUEST_ONLY:-} != shared ]] || exit "$status"
 for testname in compat vfs; do
   truncate -s 0 "$tmp/store"
   truncate -s 256M "$tmp/store"

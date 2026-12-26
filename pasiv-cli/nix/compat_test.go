@@ -225,20 +225,7 @@ func TestGeneratedTrees(t *testing.T) {
 			cache := (&narArena{s: s}).read(bytes.NewReader(want), cachePath{NarSize: int64(len(want)), NarHash: "sha256-" + base64.StdEncoding.EncodeToString(digest[:])})
 			cached := strings.Repeat("1", 32) + "-cache"
 			s.publish(map[string]*Object{prefix + name: obj, prefix + cached: cache})
-			l := s.Merged
-			img := s.State + "/image"
-			f := must(os.Create(img))
-			put(f, 0, readAt(s.f, l.Meta.Offset, l.Meta.Length))
-			put(f, l.Meta.Length, readAt(s.f, 0, l.Data))
-			check(f.Close())
-			dst := s.State + "/extracted"
-			defer filepath.WalkDir(dst, func(p string, d os.DirEntry, e error) error {
-				if e == nil && d.IsDir() {
-					return os.Chmod(p, 0755)
-				}
-				return e
-			})
-			cli(t, false, "fsck.erofs", "--extract="+dst, img)
+			dst := extractStore(t, s)
 			for _, entry := range []string{name, cached} {
 				got, _ := cli(t, false, "nix-store", "--dump", dst+"/"+entry)
 				if !bytes.Equal(want, got) {

@@ -18,9 +18,9 @@ func BenchmarkClone(b *testing.B) {
 	defer s.f.Close()
 	arena := &cloneArena{}
 	s.arena = arena
+	s.publish(map[string]*Object{testPath("a", "first"): s.local("/etc/passwd")})
 	start := time.Now()
-	arena.once.Do(func() { arena.file = s.openArena() })
-	defer arena.file.Close()
+	check(s.openArena().Close())
 	b.Log("detached mount", time.Since(start))
 	refs := map[string]string{strings.Repeat("a", 32): "ref"}
 	for _, tc := range []struct {

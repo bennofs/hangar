@@ -6,7 +6,6 @@ import (
 	"slices"
 	"sort"
 
-	"github.com/fxamacker/cbor/v2"
 	"golang.org/x/sys/unix"
 )
 
@@ -73,25 +72,6 @@ func (t Trees) blocks() []Extent {
 		visit(n)
 	}
 	return ranges(xs)
-}
-func (l Layer) metadata() []Extent {
-	var xs []Extent
-	for _, e := range []Extent{l.Meta, l.DB, l.Index} {
-		if e.Length > 0 {
-			xs = append(xs, Extent{e.Offset, align(e.Length)})
-		}
-	}
-	return xs
-}
-
-func (s *Store) layer(objects map[string]*Object, end int64) Layer {
-	// Clients use the index to reconstruct retained paths at collection.
-	trees := Trees{}
-	for p, o := range objects {
-		trees[p] = o.Tree
-	}
-	e := s.appendAll(image(objects, end), registration(objects), must(cbor.Marshal(trees)))
-	return Layer{Meta: e[0], DB: e[1], Index: e[2], Data: end}
 }
 
 // After the first report of a round, the allocator and retirement
@@ -171,55 +151,60 @@ func (s *Store) collect(roots []string) {
 	s.collectLocked(append(roots, s.reportedRoots()...))
 }
 func (s *Store) collectLocked(roots []string) {
-	require(s.managed() && s.Merged.Index.Length > 0, "GC requires a managed store")
+	require(s.managed() && s.Root.Length > 0, "GC requires a managed store")
 	require(len(must(os.ReadDir(s.State+"/builders"))) == 0, "unresolved builder lease")
 	live := s.closure(roots)
 	if s.Evicted == nil {
 		s.Evicted = map[string]Tombstone{}
 	}
-	kept := Trees{}
-	dead := 0
+	var used []Extent
+	dead := map[string]bool{}
 	for path, o := range s.Objects {
 		if live[path] {
-			kept[path] = o.Tree
+			used = append(used, o.Meta)
+			used = append(used, Trees{path: o.Tree}.blocks()...)
 			continue
 		}
 		s.Evicted[path] = Tombstone{o.Hash, o.Source}
 		delete(s.Objects, path)
-		dead++
+		dead[path[len(prefix):]] = true
 	}
-	var end int64
-	require(s.catalog.load("tail", &end), "missing allocation journal")
-	merged := s.layer(s.Objects, end)
-	if dead > 0 {
+	evicted := len(dead)
+	// Releases remain mountable until no boot can reference them.
+	listed := map[string]bool{}
+	for _, r := range s.releases() {
+		if r.Meta.Length > 0 {
+			used = append(used, r.Meta)
+			listed[r.directory()] = true
+		}
+	}
+	for _, name := range s.root().releases() {
+		if !listed[name] {
+			dead[name] = true
+		}
+	}
+	s.updateRoot(nil, dead, nil)
+	if evicted > 0 {
 		s.Database = nil
 	}
 	s.nextGeneration(nil)
 	// All writers are fenced, including uncertain remote clones. Subtract
-	// live files, new metadata and already-free space from the allocated
-	// prefix. This also retires partial imports, unused slab tails and old
-	// indexes. Even previously pinned extents wait for fresh reports.
+	// live paths, the root and already-free space from the allocated prefix.
+	// This also retires partial imports, unused slab tails and old root
+	// blocks. Even previously pinned extents wait for fresh reports.
+	var end int64
 	require(s.catalog.load("tail", &end), "missing allocation journal")
-	used := append(kept.blocks(), merged.metadata()...)
-	for _, r := range s.releases() {
-		if r.Meta.Length > 0 {
-			used = append(used, r.Meta)
-		}
-	}
+	used = append(used, s.root().extents()...)
 	used = append(used, s.legacyFetcherPins()...)
-	used = append(used, s.arenaMetadata())
 	used = append(used, s.Database.extent())
 	used = append(used, s.pool().Free...)
 	s.Retired = subtract([]Extent{{2 * block, end - 2*block}}, ranges(used))
-	s.Deltas = nil
-	s.Merged = merged
-	s.BaseGeneration = s.Generation
 	s.Round = s.Generation
 	check(s.f.Sync())
 	s.commitCatalog(nil, true)
 	s.announce()
 	s.releaseStopped()
-	fmt.Printf("generation %d: retired %d paths, kept %d; awaiting client pins\n", s.Generation, dead, len(live))
+	fmt.Printf("generation %d: retired %d paths, kept %d; awaiting client pins\n", s.Generation, evicted, len(live))
 }
 
 func shared(path string) func() {

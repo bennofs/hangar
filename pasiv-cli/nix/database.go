@@ -38,24 +38,39 @@ func (s *Store) recoverPublication() {
 		return
 	}
 	old := s.Database
-	s.prepareDatabase(s.Generation, nil)
-	if old != s.Database {
+	upgraded := s.upgradeVolume()
+	if !upgraded {
+		s.prepareDatabase(s.Generation, nil)
+	}
+	if upgraded || old != s.Database {
 		check(s.f.Sync())
-		s.commitCatalog(nil, false)
+		s.commitCatalog(nil, upgraded)
 	}
 	s.announce()
 }
 
-// The publication lock (or exclusive GC lease) covers the layer, its
-// registrations and this snapshot through the durable catalog commit.
+// Catalogs from before the volume-wide filesystem kept separate images per
+// generation. Their data stays in place. Add metadata for every path and
+// leave the images to the next collection.
+func (s *Store) upgradeVolume() bool {
+	if s.Root.Length > 0 {
+		return false
+	}
+	s.updateRoot(s.Objects, nil, nil)
+	s.nextGeneration(nil)
+	return true
+}
+
+// The publication lock (or exclusive GC lease) covers the root directory
+// and this snapshot through the durable catalog commit.
 func (s *Store) nextGeneration(fresh map[string]*Object) {
 	previous := s.Generation
 	s.Generation++
 	s.prepareDatabase(previous, fresh)
 }
 
-// Never carry a stale database forward on failure. The layer always
-// contains the full registrations needed for a conventional import.
+// Never carry a stale database forward on failure. The path
+// metadata always contains the registrations needed for a conventional import.
 func (s *Store) prepareDatabase(previous int, fresh map[string]*Object) {
 	old := s.Database
 	s.Database = nil

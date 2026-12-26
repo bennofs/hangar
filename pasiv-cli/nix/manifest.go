@@ -10,32 +10,46 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// Alternate the only two mutable pages. A torn or concurrently overwritten
-// record fails its checksum. The referenced layers never change.
+// Version of the volume layout and the views sent to clients.
+const (
+	volumeFormat = 2
+	formatError  = "incompatible Pasiv Nix client, restart the VM to finish upgrading"
+)
+
+// Alternate two mutable slots, one on each side of the first block boundary.
+// A torn or concurrently overwritten record fails its checksum. The root
+// directory it references never changes.
+const manifestSize = 2048
+
+func manifestSlot(generation int) int64 { return manifestSize + int64(generation%2)*manifestSize }
+
 type Manifest struct {
-	Database       *databaseSeed `cbor:",omitempty"`
-	Current        Release       `cbor:",omitempty"`
-	Round          int
-	Generation     int
-	BaseGeneration int
-	Merged         Layer
-	Deltas         []Layer
+	Database   *databaseSeed `cbor:",omitempty"`
+	Current    Release       `cbor:",omitempty"`
+	Round      int
+	Generation int
+	Root       Extent
 }
 
 func (s *Store) announce() {
-	slot := make([]byte, block)
-	data := must(cbor.Marshal(Manifest{s.Database, s.Current, s.Round, s.Generation, s.BaseGeneration, s.Merged, s.Deltas}))
-	require(len(data) <= block-36, "manifest overflow")
+	slot := make([]byte, manifestSize)
+	data := must(cbor.Marshal(Manifest{s.Database, s.Current, s.Round, s.Generation, s.Root}))
+	require(len(data) <= manifestSize-36, "manifest overflow")
 	le.PutUint32(slot[32:], uint32(len(data)))
 	copy(slot[36:], data)
 	sum := sha256.Sum256(slot[32:])
 	copy(slot, sum[:])
-	put(s.f, int64(s.Generation%2)*block, slot)
+	put(s.f, manifestSlot(s.Generation), slot)
+	if s.Root.Length > 0 {
+		// Only the aligned root inode number ever changes here, so a mount
+		// sees either the previous directory or this one.
+		put(s.f, superOffset, superblock(s.capacity, uint64(s.Root.Offset/inodeSlot)))
+	}
 	check(s.f.Sync())
 }
 
 // Other VMs can overwrite recycled blocks without invalidating our page
-// cache. A stale index can omit live file blocks from a retained tree.
+// cache. Stale metadata can omit live file blocks of a retained path.
 // FADV_DONTNEED is advisory, so bypass the cache for all publication reads.
 func (c Config) openMetadata() *os.File {
 	return must(os.OpenFile(c.Volume, os.O_RDONLY|unix.O_DIRECT, 0))
@@ -76,10 +90,11 @@ func (c Config) manifest() *Catalog {
 	defer volume.Close()
 	buf := readMetadata(volume, Extent{0, 2 * block})
 	var best Manifest
-	for _, b := range [][]byte{buf[:block], buf[block:]} {
+	for i := range 2 {
+		b := buf[manifestSlot(i):][:manifestSize]
 		sum := sha256.Sum256(b[32:])
 		n := le.Uint32(b[32:])
-		if !bytes.Equal(sum[:], b[:32]) || n > block-36 {
+		if !bytes.Equal(sum[:], b[:32]) || n > manifestSize-36 {
 			continue
 		}
 		var m Manifest
@@ -88,9 +103,5 @@ func (c Config) manifest() *Catalog {
 			best = m
 		}
 	}
-	return &Catalog{Database: best.Database, Current: best.Current, Round: best.Round, Generation: best.Generation, BaseGeneration: best.BaseGeneration, Merged: best.Merged, Deltas: best.Deltas}
-}
-
-func (c Config) latest(since int) View {
-	return c.manifest().updates(since)
+	return &Catalog{Database: best.Database, Current: best.Current, Round: best.Round, Generation: best.Generation, Root: best.Root}
 }

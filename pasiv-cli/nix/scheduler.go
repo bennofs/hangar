@@ -39,8 +39,8 @@ type Job struct {
 	Drv     string
 	Outputs []string
 	View    View
-	// Store paths the build may read, by layer of View. Nil allows all.
-	Paths [][]string `json:",omitempty"`
+	// Store paths the build may read. Nil allows all.
+	Paths pathNIDs `json:",omitempty"`
 }
 
 func (s *Store) closure(paths []string) map[string]bool {
@@ -245,7 +245,7 @@ func (s *Store) realiseScheduled(drv string, g *buildGraph, prio buildPriority, 
 	for input := range plan.Inputs.Drvs {
 		needed[prefix+input] = true
 	}
-	view := s.view(0)
+	view := s.view()
 	selected := s.selectPaths(view, needed)
 	if timing != nil {
 		timing.Select = time.Since(tJobStart)
@@ -334,6 +334,7 @@ type Request struct {
 	Op, Path string
 	Paths    []string
 	Since    int
+	Format   int
 }
 type Upload struct {
 	Refs   []string
@@ -378,6 +379,8 @@ func (s *Store) serve(in io.Reader, out io.Writer) {
 			require(req.Incarnation == s.peer && slices.Contains(s.Clients, s.peer), "client incarnation changed")
 		}
 	}
+	// Old clients may still fetch the release that replaces them.
+	require(req.Format == volumeFormat || req.Op == "bootstrap", formatError)
 	s.events = out
 	s.timings = req.Timings || os.Getenv("PASIV_NIX_TIMINGS") == "1"
 	reply := Response{}
@@ -462,23 +465,6 @@ func (s *Store) serve(in io.Reader, out io.Writer) {
 		}
 	case "pins":
 		s.report(s.peer, req.Round, req.Since, req.Pins)
-	case "catchup":
-		require(req.Since >= 0 && req.Since <= s.Generation, "invalid generation")
-		reply.View = s.view(0)
-		missing := map[string]*Object{}
-		for p, o := range s.Objects {
-			if o.Published > req.Since || o.Published == 0 {
-				missing[p] = o
-			}
-		}
-		if len(missing) > 0 {
-			var end int64
-			require(s.catalog.load("tail", &end), "missing allocation journal")
-			reply.View.Increment = s.layer(missing, end)
-			check(s.f.Sync())
-		}
-		send(out, frame{Result: &reply})
-		return
 	case "view":
 	default:
 		panic(fmt.Errorf("unknown operation"))
@@ -491,9 +477,8 @@ func (s *Store) serve(in io.Reader, out io.Writer) {
 			s.touch(reply.Paths)
 		}
 	}
-	reply.View = s.updates(req.Since)
+	reply.View = s.view()
 	if req.Op == "online" {
-		reply.View = s.view(0)
 		if s.FetcherCache {
 			if p := s.fetcher().Image; s.Objects[p] != nil {
 				reply.FetcherPath = p

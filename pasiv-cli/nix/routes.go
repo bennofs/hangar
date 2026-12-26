@@ -8,12 +8,15 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// StoreFS root ioctl ABI. Nonnegative FDs publish a child of a detached
-// EROFS mount. Bootstrap entries remain as fallbacks until unmount.
+// StoreFS root ioctl ABI. Nonnegative FDs publish an object of a detached
+// EROFS mount, either the child with the same name or an inode number.
+// Inode numbers require one flat, block-aligned extent per regular file.
+// StoreFS then tracks their blocks after removal. Bootstrap entries remain as fallbacks until unmount.
 // Negative FDs operate only on normal publications.
 const (
 	routeUpdate   = 0x4010b704
 	bootstrapFlag = 1
+	nidFlag       = 2
 	dropRoute     = -1
 	assertEROFS   = -2
 	cleanShadow   = -3
@@ -21,10 +24,10 @@ const (
 )
 
 type route struct {
-	FD         int32
-	Flags      uint32
-	Name       [256]byte
-	DataOffset uint64 // bytes of EROFS metadata before the raw PMEM volume
+	FD    int32
+	Flags uint32
+	Name  [256]byte
+	NID   uint64
 }
 
 type routeBatch struct {
@@ -40,10 +43,11 @@ func storeRoute(fd int, path string) route {
 	return r
 }
 
-func managedRoute(fd int, path string, dataOffset int64) route {
-	require(dataOffset > 0 && dataOffset%block == 0, "invalid EROFS data offset")
+func inodeRoute(fd int, path string, nid uint64) route {
+	require(nid > 0, "invalid store inode")
 	r := storeRoute(fd, path)
-	r.DataOffset = uint64(dataOffset)
+	r.Flags = nidFlag
+	r.NID = nid
 	return r
 }
 
@@ -90,22 +94,4 @@ func retireRoutes(root int, dead []string) []route {
 		routes = append(routes, drop)
 	}
 	return routes
-}
-
-// Restore retained paths at boot. If the previous attempt reached the
-// ioctl, assert those routes instead of remounting overlapping PMEM blocks.
-func privateRoutes(root int, private Trees, replay bool) (Trees, []route) {
-	if !replay {
-		return private, nil
-	}
-	missing := Trees{}
-	var existing []route
-	for path, node := range private {
-		if routed(root, path) {
-			existing = append(existing, storeRoute(assertEROFS, path))
-		} else {
-			missing[path] = node
-		}
-	}
-	return missing, existing
 }

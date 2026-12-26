@@ -2,6 +2,8 @@
 # Subsequent invocations run under the installed system and share its Nix DB.
 set -eu
 state=/var/lib/pasiv-nix
+# Matches volumeFormat in manifest.go.
+format=2
 if [ "$1" = init ]; then
     mkdir -p /mnt/nix /mnt/tmp /mnt/var/lib /mnt/etc /mnt/bin /mnt/sbin
     chmod 1777 /mnt/tmp
@@ -59,6 +61,7 @@ if [ "$1" = init ]; then
  "EnrollmentAddress":"[$4]:9601","WeirwallURL":"$2","WeirTokenFile":"$state/token"}
 JSON
     PASIV_NIX_CONFIG="$state/coordinator.json" "$release/coordinator/bin/pasiv-nix-coordinator" activate "$release"
+    echo "$format" > "$state/volume-format"
     echo "$3" > "$state/release"
     sync
     exit
@@ -91,9 +94,11 @@ if /run/busybox grep -q '"ResultBytes":17179869184' "$state/coordinator.json"; t
     chmod 600 "$state/coordinator.json.next"
     mv -Tf "$state/coordinator.json.next" "$state/coordinator.json"
 fi
-# Drain the legacy writer before importing its catalog and allocation journal.
-# Once SQLite owns the arena, an older coordinator cannot safely roll it back.
-if [ ! -e "$state/catalog.sqlite" ] || [ -L "$state/migrating" ]; then
+# Drain the legacy writer before importing its catalog and allocation journal
+# or changing the volume layout. An older coordinator cannot safely roll
+# either of them back.
+if [ ! -e "$state/catalog.sqlite" ] || [ -L "$state/migrating" ] ||
+    [ "$(cat "$state/volume-format" 2>/dev/null)" != "$format" ]; then
     systemctl stop pasiv-store
     ln -sfn "$release" /nix/var/nix/gcroots/pasiv-migrating
     ln -sfn /nix/var/nix/gcroots/pasiv-migrating "$state/migrating"
@@ -101,13 +106,15 @@ if [ ! -e "$state/catalog.sqlite" ] || [ -L "$state/migrating" ]; then
 fi
 if ! activate "$release"; then
     if [ -L "$state/migrating" ]; then
-        echo 'SQLite migration interrupted. Retry the upgrade with this CLI.' >&2
+        echo 'Store migration interrupted. Retry the upgrade with this CLI.' >&2
         exit 1
     fi
     echo 'Activation failed, restoring previous store release' >&2
     activate "$old"
     exit 1
 fi
+echo "$format" > "$state/volume-format"
+sync
 rm -f "$state/migrating" /nix/var/nix/gcroots/pasiv-migrating
 echo "$3" > "$state/release.next"
 mv -Tf "$state/release.next" "$state/release"

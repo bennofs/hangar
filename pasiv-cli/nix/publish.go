@@ -8,7 +8,7 @@ import (
 )
 
 // Publications that arrive while a commit is in progress share the next one:
-// one generation, delta, database snapshot and durable catalog transaction.
+// one generation, root directory, database snapshot and durable catalog transaction.
 // There is no publishing goroutine. Whoever gets the turn commits the queue.
 type publisher struct {
 	turn   sync.Mutex
@@ -16,6 +16,7 @@ type publisher struct {
 	queued []*publishRequest
 	// Guarded by the publication lock or the exclusive GC lease.
 	database workingCopy
+	root     *rootDir
 }
 
 type publishRequest struct {
@@ -110,23 +111,10 @@ func (s *Store) commitBatch(batch []*publishRequest) {
 	if len(fresh) == 0 {
 		return
 	}
-	var end int64
-	require(s.catalog.load("tail", &end), "missing allocation journal")
 	refreshed := lap()
-	// A full ring is the backstop for an offline or lagging compactor.
-	if s.Generation == 0 || len(s.pendingLayers()) == maxDeltas {
-		s.mergeBase(end)
-	}
-	delta := s.Merged
-	if s.Generation != 0 {
-		delta = s.layer(fresh, end)
-	}
-	layered := lap()
+	s.updateRoot(fresh, nil, nil)
+	written := lap()
 	s.nextGeneration(fresh)
-	s.Deltas = append(s.Deltas, delta)
-	if len(s.Deltas) > maxDeltas {
-		s.Deltas = s.Deltas[1:]
-	}
 	snapshot := lap()
 	check(s.f.Sync())
 	synced := lap()
@@ -134,10 +122,9 @@ func (s *Store) commitBatch(batch []*publishRequest) {
 	committed := lap()
 	s.announce()
 	announced := lap()
-	s.requestCompaction()
 	if s.timings {
-		line := fmt.Sprintf("Pasiv timing: publish generation=%d batch=%d records=%d lock=%s refresh=%s layer=%s database=%s sync=%s catalog=%s announce=%s",
-			s.Generation, len(batch), len(fresh), locked, refreshed, layered, snapshot, synced, committed, announced)
+		line := fmt.Sprintf("Pasiv timing: publish generation=%d batch=%d records=%d lock=%s refresh=%s root=%s database=%s sync=%s catalog=%s announce=%s",
+			s.Generation, len(batch), len(fresh), locked, refreshed, written, snapshot, synced, committed, announced)
 		// Status is for the client, the journal for the operator.
 		fmt.Fprintln(os.Stderr, line)
 		status(s.events, line)

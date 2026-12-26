@@ -86,7 +86,7 @@ func (s *Store) reportedRoots() []string {
 }
 
 // Run only under the exclusive GC lease. The next boot must check in
-// under the shared lease before it can mount any newly published layers.
+// under the shared lease before it can read any newly published paths.
 func (s *Store) releaseStopped() {
 	if s.Round == 0 || !s.dynamic() {
 		return
@@ -104,6 +104,9 @@ func (s *Store) releaseStopped() {
 	// Reconsider reports after removals, even when no members remain.
 	s.acceptPins("", nil)
 }
+
+// Published paths never share blocks.
+func (o *Object) stored() int64 { return o.Meta.Length + bytesIn(Trees{"": o.Tree}.blocks()) }
 
 func bytesIn(xs []Extent) int64 {
 	var total int64
@@ -142,7 +145,7 @@ func (s *Store) lru(roots []string, budget int64) []string {
 		return a < b
 	})
 	live := s.closure(roots)
-	size := func(p string) int64 { return bytesIn(Trees{p: s.Objects[p].Tree}.blocks()) }
+	size := func(p string) int64 { return s.Objects[p].stored() }
 	for p := range live {
 		budget -= size(p)
 	}
@@ -213,19 +216,16 @@ func (s *Store) autoCollect() {
 	if used*100 < capacity*high {
 		return
 	}
-	meta := s.arenaMetadata().Length + bytesIn(s.Merged.metadata()) + bytesIn(s.legacyFetcherPins()) + s.Database.extent().Length
-	for _, l := range s.pendingLayers() {
-		meta += bytesIn(l.metadata())
-	}
+	meta := bytesIn(s.root().extents()) + bytesIn(s.legacyFetcherPins()) + s.Database.extent().Length
 	budget := capacity*low/100 - 2*block - meta - bytesIn(pool.Retired)
 	keep := s.lru(s.reportedRoots(), budget)
 	if len(keep) == len(s.Objects) {
-		trees := Trees{}
-		for p, o := range s.Objects {
-			trees[p] = o.Tree
+		var live int64
+		for _, o := range s.Objects {
+			live += o.stored()
 		}
 		// Avoid endless rounds when the irreducible live set exceeds high.
-		if used <= 2*block+meta+bytesIn(pool.Retired)+bytesIn(trees.blocks()) {
+		if used <= 2*block+meta+bytesIn(pool.Retired)+live {
 			return
 		}
 	}

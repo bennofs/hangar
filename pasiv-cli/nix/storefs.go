@@ -3,7 +3,6 @@ package pasivnix
 import (
 	"fmt"
 	"os"
-	"time"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
@@ -33,7 +32,7 @@ func isStoreFS(fd int) bool {
 	return errno == 0
 }
 
-func (c Config) openRoot(active, busy bool) int {
+func (c Config) openRoot(active bool) int {
 	fd := must(unix.Open(target, unix.O_DIRECTORY|unix.O_CLOEXEC, 0))
 	// A crash can leave the boot mount attached before registration.
 	var root storeMount
@@ -42,16 +41,17 @@ func (c Config) openRoot(active, busy bool) int {
 	}
 	// Shared nix/seed clones already have StoreFS mounted at /nix/store, and
 	// preboot routed the runtime EROFS directly into it.
-	if !active && !busy {
+	if !active {
 		if _, err := os.Stat(premountedStore); err == nil && isStoreFS(fd) {
 			ensureTrash(fd)
 			c.save(c.State+"/store-root", storeMount{Boot: bootID(), ID: mountID(fd)})
 			return fd
 		}
 	}
+	stale := !active && c.Role != "builder" && isStoreFS(fd)
 	unix.Close(fd)
 	require(!active, "store root mount changed")
-	require(!busy, "previous store images still in use")
+	require(!stale, "previous store still mounted")
 	return c.storeRoot()
 }
 
@@ -170,24 +170,15 @@ func localEROFS(path string) *os.File {
 	return os.NewFile(uintptr(fd), path)
 }
 
-// Expose layer metadata followed by the shared data arena. The mount keeps
-// the device alive after deferred removal, even if an open file outlives GC.
-func (c Config) lower(l Layer, source string) int {
-	var meta Extent
-	if source == c.Volume {
-		meta = l.Meta
-	}
-	name := fmt.Sprintf(imageName, os.Getpid(), time.Now().UnixNano(), meta.Offset, meta.Length)
-	if c.Role == "builder" {
-		// Disposable workers have separate state, including in the VM tests.
-		name = "worker-" + name
-	}
-	sectors := uint64(l.Meta.Length / 512)
-	dev := dmCreateLinear(name, source, uint64(l.Meta.Offset/512), sectors, c.Volume, uint64(l.Data/512))
-	defer dmRemoveDeferred(name)
-	path, cleanup := dmDevicePath(dev)
-	defer cleanup()
-	return mountEROFS(path, source == c.Volume)
+// Every mount of the volume shares one superblock, so StoreFS gives all its
+// routes a single identity. The kernel keeps the superblock's root inode from
+// the first mount. Routes use inode numbers and never look up names here.
+func (c Config) mountVolume() int {
+	// Another VM may have moved the root since this one cached the superblock.
+	volume := must(os.Open(c.Volume))
+	defer volume.Close()
+	check(unix.IoctlSetInt(int(volume.Fd()), unix.BLKFLSBUF, 0))
+	return mountEROFS(c.Volume, true)
 }
 
 func mountEROFS(device string, dax bool) int {

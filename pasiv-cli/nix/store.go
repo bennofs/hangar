@@ -17,7 +17,6 @@ import (
 
 type Config struct {
 	registrar                         *registrar
-	compact                           chan struct{}
 	catalog                           *catalogDB
 	publisher                         *publisher
 	arena                             *cloneArena
@@ -48,6 +47,7 @@ type Object struct {
 	Published int    `cbor:",omitempty"`
 	Source    string `cbor:",omitempty"`
 	Tree      *Node
+	Meta      Extent // EROFS inodes, registration and extents
 	Hash      string
 	Size      int64
 	Refs      []string
@@ -55,17 +55,13 @@ type Object struct {
 	Plan      *Plan `cbor:"-"`
 }
 type Extent struct{ Offset, Length int64 }
-type Layer struct {
-	Meta, DB, Index Extent
-	Data            int64
-}
+
+// A view names one immutable version of the root directory.
 type View struct {
 	Database   *databaseSeed `json:",omitempty" cbor:",omitempty"`
-	Increment  Layer
 	Round      int
 	Generation int
-	Reset      bool
-	Layers     []Layer
+	Root       Extent
 }
 type Catalog struct {
 	Database          *databaseSeed `cbor:",omitempty"`
@@ -78,9 +74,7 @@ type Catalog struct {
 	Members           []string
 	Objects           map[string]*Object
 	Generation        int
-	BaseGeneration    int
-	Merged            Layer
-	Deltas            []Layer
+	Root              Extent
 }
 type Store struct {
 	Config
@@ -152,8 +146,8 @@ func syncDir(path string) {
 }
 
 // Every directory in a validated tree adds a map and a child array.
-// Allow the same 128 levels as unpack, plus catalog and mount wrappers.
-// These settings are only for coordinator-generated state and indexes.
+// Allow the same 128 levels as unpack, plus catalog wrappers.
+// These settings are only for our own state.
 var stateDecoder = must(cbor.DecOptions{
 	MaxNestedLevels: 272, MaxArrayElements: 1_000_000, MaxMapPairs: 1_000_000,
 }.DecMode())
@@ -255,55 +249,28 @@ func registration(objects map[string]*Object) []byte {
 	}
 	return buf.Bytes()
 }
-func (s *Catalog) view(since int) View {
-	if since != 0 {
-		return s.updates(since)
-	}
-	v := View{Generation: s.Generation, Round: s.Round}
-	if s.Generation > 0 {
-		v.Reset = true
-		v.Database = s.Database
-		v.Layers = append([]Layer{s.Merged}, s.pendingLayers()...)
-	}
-	return v
+func (s *Catalog) view() View {
+	return View{Database: s.Database, Generation: s.Generation, Round: s.Round, Root: s.Root}
 }
 
-// List the given paths by the layer of a full view that publishes them, so
-// a builder can skip every other route and registration. The merged base
-// covers all generations up to BaseGeneration and each later layer exactly
-// one. Return nil, meaning the whole view, if a path has no known layer.
-func (s *Catalog) selectPaths(v View, paths map[string]bool) [][]string {
-	if !v.Reset || v.Database == nil || s.BaseGeneration == 0 {
+// Give a builder the inode numbers of the paths it may read, so it can skip
+// the directory and all other registrations. Return nil, meaning the whole
+// view, if it could not register them or a path is unknown.
+func (s *Catalog) selectPaths(v View, paths map[string]bool) pathNIDs {
+	if v.Database == nil {
 		return nil
 	}
-	selected := make([][]string, len(v.Layers))
+	selected := pathNIDs{}
 	for p := range paths {
 		obj := s.Objects[p]
-		if obj == nil || obj.Published < 1 {
+		if obj == nil || obj.Meta.Length == 0 {
 			return nil
 		}
-		i := max(0, obj.Published-s.BaseGeneration)
-		if i >= len(selected) {
-			return nil
-		}
-		selected[i] = append(selected[i], p)
+		selected[p] = metaNID(obj.Meta)
 	}
 	return selected
 }
 
-// A running client may have started with an empty store.
-func (s *Catalog) updates(since int) View {
-	v := View{Generation: s.Generation, Round: s.Round}
-	if since == s.Generation {
-		return v
-	}
-	if since < 0 || since > s.Generation || s.Generation-since > len(s.Deltas) {
-		return s.view(0)
-	} else {
-		v.Layers = s.Deltas[len(s.Deltas)-(s.Generation-since):]
-	}
-	return v
-}
 func (s *Store) local(path string) *Object {
 	tmp := must(os.CreateTemp("", "pack-"))
 	defer os.Remove(tmp.Name())

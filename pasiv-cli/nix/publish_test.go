@@ -3,7 +3,6 @@ package pasivnix
 import (
 	"os"
 	"runtime"
-	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -54,6 +53,7 @@ func TestGroupPublication(t *testing.T) {
 	s := fixture(t)
 	a, b, c := testPath("a", "a"), testPath("b", "b"), testPath("c", "c")
 	s.publish(map[string]*Object{a: testObject(s)})
+	first := s.Root
 	for _, failure := range publishTogether(t, s,
 		map[string]*Object{b: testObject(s, a)},
 		map[string]*Object{c: testObject(s, a)},
@@ -65,8 +65,8 @@ func TestGroupPublication(t *testing.T) {
 	if s.Generation != 2 || len(s.Objects) != 3 || s.Objects[b].Published != 2 || s.Objects[c].Published != 2 {
 		t.Fatal("requests did not share a generation", s.Generation)
 	}
-	if v := s.manifest().view(1); v.Generation != 2 || len(v.Layers) != 1 ||
-		len(publicationOrder(readMetadata(s.openMetadata(), v.Layers[0].DB))) != 2 {
+	added, removed := rootChanges(s.f, first, s.manifest().Root)
+	if len(added) != 2 || added[b] == 0 || added[c] == 0 || len(removed) != 0 {
 		t.Fatal("incomplete shared delta")
 	}
 }
@@ -104,62 +104,19 @@ func TestFailedCommitFailsBatch(t *testing.T) {
 	s.f = must(os.OpenFile(s.Volume, os.O_RDWR, 0))
 }
 
-// Each selected path must come from a layer whose image contains it, before
-// and after compaction moves the base forward.
 func TestPathSelection(t *testing.T) {
 	s := fixture(t)
-	var paths []string
-	for _, l := range []string{"a", "b", "c", "d"} {
-		p := testPath(l, l)
-		s.publish(map[string]*Object{p: testObject(s)})
-		paths = append(paths, p)
+	a, b := testPath("a", "a"), testPath("b", "b")
+	s.publish(map[string]*Object{a: testObject(s), b: testObject(s)})
+	v := s.view()
+	if s.selectPaths(v, map[string]bool{b: true}) != nil {
+		t.Fatal("selected paths without a complete database")
 	}
-	all := map[string]bool{}
-	for _, p := range paths {
-		all[p] = true
-	}
-	verify := func(base, layers int) {
-		t.Helper()
-		v := s.view(0)
-		if s.BaseGeneration != base || len(v.Layers) != layers {
-			t.Fatal("unexpected layout", s.BaseGeneration, len(v.Layers))
-		}
-		if s.selectPaths(v, all) != nil {
-			t.Fatal("selected paths without a complete database")
-		}
-		v.Database = &databaseSeed{}
-		volume := s.openMetadata()
-		defer volume.Close()
-		found := 0
-		for i, group := range s.selectPaths(v, all) {
-			names := publicationOrder(readMetadata(volume, v.Layers[i].DB))
-			for _, p := range group {
-				if !slices.Contains(names, p) {
-					t.Fatalf("layer %d lacks %s", i, p)
-				}
-				found++
-			}
-		}
-		if found != len(all) {
-			t.Fatal("lost a path", found)
-		}
-		if got := selectPublication(v, s.selectPaths(v, map[string]bool{paths[3]: true})); len(got.layers) != 1 ||
-			got.layers[0].layer != v.Layers[layers-1] || !slices.Equal(got.layers[0].paths, paths[3:]) {
-			t.Fatal("selected an unneeded layer or path", got)
-		}
-		if s.selectPaths(v, map[string]bool{testPath("e", "absent"): true}) != nil {
-			t.Fatal("selected an unknown path")
-		}
-	}
-	verify(1, 4)
-	var end int64
-	require(s.catalog.load("tail", &end), "missing tail")
-	s.installBase(3, s.layer(s.Objects, end))
-	verify(3, 2)
-	s.Objects[paths[0]].Published = 0
-	v := s.view(0)
 	v.Database = &databaseSeed{}
-	if s.selectPaths(v, all) != nil {
-		t.Fatal("selected a path without a generation")
+	if got := s.selectPaths(v, map[string]bool{b: true}); len(got) != 1 || got[b] != publishedPaths(s)[b] {
+		t.Fatal("wrong selection", got)
+	}
+	if s.selectPaths(v, map[string]bool{testPath("e", "absent"): true}) != nil {
+		t.Fatal("selected an unknown path")
 	}
 }

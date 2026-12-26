@@ -135,13 +135,15 @@ func TestDynamicMembers(t *testing.T) {
 		t.Fatal("incorrect reader")
 	}
 	rejected(t, func() { s.clientIncarnation("fd42::3") })
-	s.serve(strings.NewReader(`{"Op":"view","Incarnation":"first"}`+"\n"), io.Discard)
-	rejected(t, func() { s.serve(strings.NewReader(`{"Op":"view","Incarnation":"previous"}`+"\n"), io.Discard) })
+	s.serve(strings.NewReader(`{"Format":2,"Op":"view","Incarnation":"first"}`+"\n"), io.Discard)
+	rejected(t, func() {
+		s.serve(strings.NewReader(`{"Format":2,"Op":"view","Incarnation":"previous"}`+"\n"), io.Discard)
+	})
 	// The address is reassigned while an accepted socket is still idle.
 	s.Peers[0].Incarnation = "replacement"
 	s.Members[0] = "replacement"
 	s.commitCatalog(nil, false)
-	rejected(t, func() { s.serve(strings.NewReader(`{"Op":"view","Incarnation":"first"}`+"\n"), io.Discard) })
+	rejected(t, func() { s.serve(strings.NewReader(`{"Format":2,"Op":"view","Incarnation":"first"}`+"\n"), io.Discard) })
 }
 
 func TestStoreSize(t *testing.T) {
@@ -194,7 +196,7 @@ func TestAutoGCAndReboot(t *testing.T) {
 	s.recordClient(Request{Op: "online", Boot: "first"})
 	s.recordClient(Request{Op: "shutdown", Since: 1, Boot: "first", Roots: []string{c}})
 	s.touch([]string{b})
-	if keep := s.lru(s.reportedRoots(), 192*block); len(keep) != 3 || slices.Contains(keep, a) {
+	if keep := s.lru(s.reportedRoots(), 3*65*block); len(keep) != 3 || slices.Contains(keep, a) {
 		t.Fatal(keep)
 	}
 	s.GCHigh = 80
@@ -219,11 +221,11 @@ func TestAutoGCAndReboot(t *testing.T) {
 	}
 	v := shutdownView{Boot: "first", Generation: 1, Names: []string{a, b}}
 	save(s.State+"/shutdown", v)
-	m := Mounted{Generation: 1, Boot: "first", Layers: []Layer{{}}, Private: Trees{d: objects[d].Tree}}
+	m := Mounted{Generation: 1, Boot: "first", Private: placements{d: {NID: 9}}}
 	// A nil file makes any attempt to read recycled PMEM metadata fail.
-	got := s.bootCandidates(m, nil, true)
-	if len(got) != 3 || got[a] != nil || got[d] != objects[d].Tree {
-		t.Fatal("unsafe reboot candidates")
+	names := s.previousPaths(m, nil)
+	if _, ok := names[a]; !ok || len(names) != 2 {
+		t.Fatal("unsafe reboot candidates", names)
 	}
 }
 

@@ -1,7 +1,7 @@
 package pasivnix
 
 import (
-	"os"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -81,26 +81,22 @@ func (c Config) reportRoots(final bool) {
 	}
 	m := c.mounted()
 	require(m.active() && !load(c.State+"/pending-view", &pendingView{}), "incomplete publication")
-	root := c.openRoot(true, false)
+	root := c.openRoot(true)
 	defer unix.Close(root)
 	// client.lock excludes route retirement while Nix removes the trash.
 	roots := liveRoots(run(nil, "nix-store", "--store", "local", "--gc", "--print-live"))
 	ensureTrash(root)
-	_, meta := c.activeImages()
-	pins := c.storePins(root, m.publishedPins(meta))
+	pins := c.storePins(root, m.publishedPins())
 	req := Request{Op: "roots", Boot: m.Boot, Since: m.Generation, Round: m.Round, Roots: roots, Pins: pins}
 	if final {
 		v := shutdownView{Boot: m.Boot, Generation: m.Generation}
 		volume := c.openMetadata()
 		defer volume.Close()
-		for _, l := range m.Layers {
-			for p := range index(volume, l) {
-				v.Names = append(v.Names, p)
-			}
-		}
+		names, _ := rootChanges(volume, Extent{}, m.Root)
+		v.Names = slices.Collect(maps.Keys(names))
 		save(c.State+"/shutdown", v)
 		req.Op = "shutdown"
-		req.Private = m.Private.blocks()
+		req.Private = m.Private.extents()
 	}
 	c.rpc(req, nil)
 }
@@ -110,19 +106,4 @@ func (c Config) periodicReports() {
 		safe(func() { c.reportRoots(false) })
 		time.Sleep(30 * time.Second)
 	}
-}
-
-func (c Config) bootCandidates(m Mounted, volume *os.File, collect bool) Trees {
-	var v shutdownView
-	if !m.active() && collect && load(c.State+"/shutdown", &v) && v.Boot == m.Boot && v.Generation == m.Generation {
-		candidates := Trees{}
-		for _, p := range v.Names {
-			candidates[p] = nil
-		}
-		for p, n := range m.Private {
-			candidates[p] = n
-		}
-		return candidates
-	}
-	return m.retentionCandidates(volume, collect)
 }

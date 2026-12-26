@@ -19,7 +19,7 @@ func TestFetcherPublication(t *testing.T) {
 	s.FetcherCache = true
 	online := func() string {
 		var out bytes.Buffer
-		s.serve(strings.NewReader(`{"Op":"online","Boot":"test","FetcherPath":"untrusted"}`+"\n"), &out)
+		s.serve(strings.NewReader(`{"Format":2,"Op":"online","Boot":"test","FetcherPath":"untrusted"}`+"\n"), &out)
 		return receive(bufio.NewReader(&out), nil).Result.FetcherPath
 	}
 	if online() != "" {

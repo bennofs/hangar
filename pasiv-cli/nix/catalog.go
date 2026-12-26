@@ -90,8 +90,6 @@ func (c *catalogDB) init(state string) {
 	}
 	var old Catalog
 	if load(state+"/catalog", &old) {
-		// Legacy merged images already contain every delta.
-		old.BaseGeneration = old.Generation
 		writeCatalog(tx, &old, old.Objects, true)
 	} else {
 		writeCatalog(tx, &Catalog{}, nil, false)

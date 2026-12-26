@@ -106,10 +106,6 @@ func (c Config) Coordinator(args []string) {
 	defer c.registrar.close()
 	s.registrar = c.registrar
 	s.recoverPublication()
-	c.compact = make(chan struct{}, 1)
-	s.compact = c.compact
-	go c.compactLayers()
-	s.requestCompaction()
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGTERM)
 	defer signal.Stop(stop)

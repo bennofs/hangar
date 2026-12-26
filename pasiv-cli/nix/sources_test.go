@@ -41,7 +41,7 @@ func TestHintPolicy(t *testing.T) {
 	s := fixture(t)
 	s.hints = make(chan fetchBatch, 1)
 	s.peer = "enrolled"
-	req := append(jsonBytes(Request{Op: "fetch", Hints: []fetchHint{h}}), '\n')
+	req := append(jsonBytes(Request{Format: volumeFormat, Op: "fetch", Hints: []fetchHint{h}}), '\n')
 	for range 2 {
 		s.serve(bytes.NewReader(req), &bytes.Buffer{})
 	}

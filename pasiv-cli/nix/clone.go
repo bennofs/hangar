@@ -4,50 +4,27 @@ import (
 	"bytes"
 	"io"
 	"os"
-	"sync"
+	"sync/atomic"
 
 	"golang.org/x/sys/unix"
 )
 
-// Shared by coordinator sessions. Defer the detached mount until the first
-// cloned result. Clients and builders never receive a route to this file.
-type cloneArena struct {
-	once sync.Once
-	file *os.File
-}
+// Shared by coordinator sessions. Set once mapping the arena has failed.
+type cloneArena struct{ broken atomic.Bool }
 
-func (s *Store) arenaMetadata() (e Extent) {
-	load(s.State+"/clone-arena", &e)
-	return
-}
-
-// The reader holds a shared GC lease. Only the small, immutable EROFS
-// metadata needs a permanent reservation. Its single file aliases PMEM.
+// The root directory names one file that aliases the whole volume. Don't keep
+// it open, since the kernel only picks up a new root on the first mount.
 func (s *Store) openArena() *os.File {
-	defer lock(s.State + "/clone-arena.lock")()
-	data := image(map[string]*Object{
-		prefix + "arena": {Tree: &Node{Kind: 'f', Size: s.capacity}},
-	}, s.capacity)
-	e := s.arenaMetadata()
-	if e.Length == 0 {
-		e = s.append(data)
-		check(s.f.Sync())
-		save(s.State+"/clone-arena", e)
-	} else {
-		volume := s.openMetadata()
-		defer volume.Close()
-		require(e.Length == int64(len(data)) && bytes.Equal(readMetadata(volume, e), data), "invalid clone arena metadata")
-	}
-	mount := s.lower(Layer{Meta: e, Data: s.capacity}, s.Volume)
+	mount := mountEROFS(s.Volume, true)
 	defer unix.Close(mount)
-	fd := must(unix.Openat(mount, "arena", unix.O_RDONLY|unix.O_CLOEXEC, 0))
+	fd := must(unix.Openat(mount, arenaName, unix.O_RDONLY|unix.O_CLOEXEC, 0))
 	var st unix.Statx_t
 	err := unix.Statx(fd, "", unix.AT_EMPTY_PATH, unix.STATX_BASIC_STATS, &st)
 	if err != nil || st.Attributes&unix.STATX_ATTR_DAX == 0 || int64(st.Size) != s.capacity {
 		unix.Close(fd)
 		panic("clone arena requires DAX")
 	}
-	return os.NewFile(uintptr(fd), "arena")
+	return os.NewFile(uintptr(fd), arenaName)
 }
 
 type mappedClone struct {
@@ -64,16 +41,28 @@ func (m mappedClone) slice(off, n int64) []byte {
 	return m.data[start : start+n : start+n]
 }
 
+func mapClone(file *os.File, e Extent) (io.ReaderAt, func()) {
+	data := must(unix.Mmap(int(file.Fd()), e.Offset, int(e.Length), unix.PROT_READ, unix.MAP_SHARED))
+	return mappedClone{e.Offset, data}, func() { check(unix.Munmap(data)) }
+}
+
 // Map only the completed, revoked result. Drop its page references before
 // releasing the GC lease, including on malformed input or validation failure.
 func (s *Store) readClone(e Extent) (io.ReaderAt, func()) {
 	require(e.Offset >= 2*block && e.Length >= 2*block && e.Offset%block == 0 && e.Length%block == 0 && e.Offset <= s.capacity-e.Length, "invalid clone extent")
 	if a := s.arena; a != nil {
-		a.once.Do(func() { safe(func() { a.file = s.openArena() }) })
-		if a.file != nil {
-			data, err := unix.Mmap(int(a.file.Fd()), e.Offset, int(e.Length), unix.PROT_READ, unix.MAP_SHARED)
-			if err == nil {
-				return mappedClone{e.Offset, data}, func() { check(unix.Munmap(data)) }
+		// The first publication creates the filesystem.
+		if s.Root.Length > 0 && !a.broken.Load() {
+			var reader io.ReaderAt
+			var release func()
+			safe(func() {
+				defer func() { a.broken.Store(reader == nil) }()
+				file := s.openArena()
+				defer file.Close()
+				reader, release = mapClone(file, e)
+			})
+			if reader != nil {
+				return reader, release
 			}
 		}
 	}

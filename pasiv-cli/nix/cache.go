@@ -226,7 +226,7 @@ func without(paths, selected []string) []string {
 	return slices.DeleteFunc(slices.Clone(paths), func(p string) bool { return left[p] })
 }
 
-// Every generation carries a database snapshot and an index layer. Pace the
+// Every generation carries a database snapshot and a root directory. Pace the
 // commits of one import so a stream of small paths shares them. An import
 // shorter than this still publishes once.
 const importInterval = 500 * time.Millisecond

@@ -28,7 +28,7 @@ the complete package closure on clients and cache-enabled coordinators so
 the service can find its adapter and matching Nix libraries. Use the
 original Nix 2.35 CLI with derivation JSON v4 and 4 KiB guest pages.
 The standard Pasiv guest provides the required kernel support, including
-virtio-pmem, nd_pmem, loop, device mapper, EROFS with DAX and StoreFS.
+virtio-pmem, nd_pmem, loop, EROFS with DAX and StoreFS.
 
 The client and worker run as root in the VM's shared mount namespace.
 Give this service exclusive control over store writes and disable unrelated
@@ -38,8 +38,14 @@ automatic migration. The client or worker creates a private sparse 256 GiB
 `State/store.img` on first use and formats it as ext4. Existing images are
 never reformatted. Monitor free space on the state volume as local writes
 allocate blocks. Never mount this image a second time. Upgrade the
-coordinator, guest and clients together. Use a fresh arena when migrating
-from releases without per-image tree indexes.
+coordinator, guest and clients together.
+
+Older releases kept a separate EROFS image per generation. The installer
+stops their coordinator and adds the current metadata to the arena without
+moving file data. This cannot be rolled back. The coordinator refuses older
+clients, except that running ones still copy the new boot image to their disk
+within a minute. Restart them after that. Recreate clients that were stopped
+during the upgrade or still held private paths.
 
 ## Managed enrollment and tools boot
 
@@ -56,11 +62,11 @@ new closure, switches the running system and checks both listeners.
 A changed coordinator drains active work and restarts. A failed switch
 attempts to restore the previous release. The CLI writes the namespace
 version and source digest after readiness. Retry an interrupted upgrade
-with the same CLI. Start with a fresh namespace for this layout.
+with the same CLI.
 
 The CLI creates each client directly in the target namespace. Before
 attaching PMEM, the store binds the VM incarnation and records a GC root
-for its first boot. The standalone EROFS helper maps the shared runtime
+for its first boot. The standalone EROFS helper mounts the shared runtime
 and unmounts its own image before enrollment. In the background the client
 copies and verifies the image on its disk, atomically selects it, then
 acknowledges the change. The coordinator keeps running and selected
@@ -82,7 +88,7 @@ in each cache's signed closure. Another client can finish some of this work
 while the request is running. The command's stdout stays separate for scripts and system paths.
 Set `PASIV_NIX_TIMINGS=1` to print elapsed time at each setup step.
 Each build then also reports where its builder spent installing the store
-view: reading layer metadata, mounting images, publishing routes and
+view: reading the root directory, mounting the volume, publishing routes and
 installing the Nix database. `guest_start` excludes that installation.
 Builders replace their state files atomically but never sync them, because
 their disk is discarded with the VM.
@@ -179,7 +185,7 @@ The copy is not synced and is rehashed only if it changed since last use.
 Each generation advertises a full immutable SQLite snapshot when available.
 Fresh clients and builders verify the generation, bootstrap and checksum
 and install the schema and database before Nix opens the store. A valid
-snapshot covers every layer in the view. Missing or incompatible snapshots
+snapshot covers every path in the view. Missing or incompatible snapshots
 fall back to registration. Returning clients keep their private databases.
 
 ### Dynamic enrollment
@@ -252,7 +258,7 @@ authorization failures leave membership intact.
 
 For installations without the tools initrd, install the builder at
 `/usr/local/bin/pasiv-nix-builder` in the builder template. Put `nix`,
-`nix-instantiate`, `nix-store`, `dmsetup` and `mkfs.ext4` in the guest
+`nix-instantiate`, `nix-store` and `mkfs.ext4` in the guest
 PATH. Use an ext4 root with an ordinary directory at `/nix/store`.
 
 Prepare the bootstrap image separately for each client
@@ -506,15 +512,24 @@ their build commands run independently.
   stale guest cache pages after a host clone. Failed allocations stay
   unpublished. An input-addressed build can still produce bad bytes for
   its assigned outputs. This system does not prove reproducibility.
-* Each generation has a base EROFS layer and up to eight incremental
-  layers referencing the same arena. Two alternating checksummed manifest
-  pages advertise committed generations. A fresh client mounts the complete
-  view. An active client mounts only increments. After four outstanding
-  increments the coordinator starts merging a new base in the background.
-  Newer publications survive the merge. A full ring forces a synchronous
-  merge before another increment can displace an uncovered layer. Clients
-  that miss the history window or span a collection request a catch-up
-  image of live paths published since their last generation.
+* The whole volume is one EROFS filesystem. Block numbers are raw arena
+  blocks, and an inode number is its byte position divided by 32. Each store
+  path owns an immutable, page-aligned extent with its inodes, directories,
+  Nix registration and list of data ranges. The EROFS root directory maps
+  names to inode numbers. A publication writes the metadata of the new paths,
+  the 4 KiB directory blocks whose names changed and a new root inode with
+  its block map. After syncing them, the coordinator updates one of two
+  alternating checksummed manifest slots and the root inode number in the
+  superblock. The first two blocks are the only ones changed in place.
+* `mount -t erofs -o ro,dax=always` on the volume shows the published paths.
+  The kernel reads the root once, so remount to see later publications.
+  Unmount before the next collection, since these mounts pin nothing.
+  `.arena` is one file covering the volume. The coordinator maps
+  clone results through it. `.release-*` directories hold the runtime
+  closures that the boot helper binds or routes at `/nix/store`.
+* A view is the address of a root directory. A client compares the block map
+  of its installed root with the new one and reads only blocks that differ,
+  however many generations it missed. Fresh boots read all of it.
 * Each client opens `State/store.img` through an autoclearing loop device,
   creates a detached `storefs` mount with `nosuid,nodev`, restores the guest
   store's owner, group and mode, and installs bootstrap names before attaching
@@ -524,21 +539,23 @@ their build commands run independently.
   use immutable EROFS inodes in the same filesystem. Lookups
   between objects stay on one mount, including with `RESOLVE_NO_XDEV`.
   Sandboxes can still bind selected inputs individually.
-  The client passes detached EROFS descriptors to the root ioctl. One atomic
-  update publishes the complete set of files, directories and literal symlinks.
+  The client passes a detached mount of the volume and inode numbers to the
+  root ioctl. One atomic update publishes the complete set of files,
+  directories and literal symlinks.
   Evaluators that cloned the mount namespace share the same publications.
   The daemon then loads registrations in one database transaction.
 * Each 272-byte entry in the StoreFS root `STORE_UPDATE` batch carries
-  a descriptor, flags, name and a 64-bit data offset. For managed images
-  this offset is the byte length of the EROFS metadata prepended to the
-  PMEM volume, including when a loop device supplies private metadata.
-  Local images, bootstrap images and disposable builders use zero.
-  At boot the client refuses to mount a new baseline while earlier store
-  devices are still busy.
+  a descriptor, flags, name and a 64-bit inode number. With flag 2 the entry
+  publishes that inode of the descriptor's DAX filesystem. Otherwise it
+  publishes the child with the same name, as for bootstrap entries and local
+  images. All mounts of the volume share one superblock. StoreFS drops its
+  cached metadata before reading new inodes, because another VM may have
+  recycled their blocks. At boot the client refuses to replace a StoreFS
+  that it did not mount.
 * On a same-boot restart the client replays the journaled view first.
   It verifies existing EROFS routes with the kernel and reuses their
   original inodes. An interrupted update can therefore finish registration
-  without mounting its image again. For each retiring EROFS name, GC asks
+  without replacing any inode. For each retiring EROFS name, GC asks
   StoreFS to move any local shadow into the private `.storefs-trash` directory,
   removes that tree recursively, then drops the route. StoreFS automatically
   reveals the original bootstrap object if the name had one. Retries remove
@@ -561,8 +578,7 @@ extents. At `GCHigh` percent (default 85), it keeps client roots and their
 reference closures, then the most recently used remaining closures that
 fit the `GCLow` target (default 70). Publication, sync, realization and
 root reports update recency. Metadata, pending pins, large closures and
-live roots can prevent reaching the target. Leave room for a merged
-catalog. `pasiv-nix-coordinator gc [keep-path ...]` performs a manual cut,
+live roots can prevent reaching the target. `pasiv-nix-coordinator gc [keep-path ...]` performs a manual cut,
 keeping the given paths in addition to the reported roots.
 
 `pasiv-nix-coordinator store-size` prints the capacity used for both GC
@@ -580,7 +596,7 @@ final roots and private file ranges. Proceed directly to poweroff. A
 dynamic client with an acknowledged shutdown can release other obsolete
 ranges only when Pasiv confirms it is stopped without a checkpoint.
 A fresh boot invalidates that shutdown before accessing PMEM. Recovery
-uses the local name list and private trees instead of recycled indexes.
+uses the local name list instead of a recycled root directory.
 Suspended VMs, crashes, missing reports and failed state lookups cannot
 substitute for a clean shutdown. Static clients still need to report
 each new round.
@@ -598,34 +614,27 @@ Each client independently runs Nix's collector over the disappeared paths.
 The adapter invalidates dead database entries while retaining runtime,
 profile, result and temporary roots and dependencies of local inputs.
 A running client leaves all surviving routes on their original devices,
-including private paths. On reboot it reconstructs the private paths from
-local EROFS metadata using an autoclearing loop device and dm-linear with
-the original PMEM file blocks. These reconstructed paths use buffered reads.
+including private paths. It records the inode number and physical ranges of
+each private path and restores the same routes after a reboot.
 Run `nix store gc` on a client to rescan and
 drop dead private paths between global collections. It cannot evict global
 paths and reports zero physical bytes freed.
 
 Each GC starts a new round identified by its generation. Normal publications
 do not restart the round. After switching, clients send the installed
-generation and coalesced physical ranges. Clients read manifests, registration
-data and tree indexes with direct I/O because another VM can reuse a block
-without invalidating the local page cache. The coordinator excludes current
-catalog data from the retired set. The client also protects the original
-file blocks of private paths and paths that rejoined the catalog while
-keeping an older inode. It saves those offsets for later reconstruction.
-
-Each managed device-mapper name records the PMEM range of its EROFS
-metadata. The client protects that range until deferred removal finishes,
-even across a daemon restart. Private loop devices record an empty range.
-Registration data and tree indexes can be recycled independently once
-clients have switched catalogs.
+generation and coalesced physical ranges. Clients read manifests, root
+directories and path metadata with direct I/O because another VM can reuse a
+block without invalidating the local page cache. The previous root and the
+metadata of removed paths stay allocated until every client has switched. The
+client also protects the metadata and file blocks of private paths and of paths
+that rejoined the catalog while keeping an older inode.
 
 The client verifies the recorded mount ID and asks the privileged
 `STORE_PINS` ioctl on the StoreFS root for a complete snapshot of pinned
-raw-volume byte extents. It doubles the buffer and retries on `ENOSPC`. StoreFS derives reachable file blocks from EROFS for retired routes
+raw-volume byte extents. It doubles the buffer and retries on `ENOSPC`. StoreFS derives reachable metadata and file blocks from EROFS for retired routes
 with surviving references. An unread file or an open directory with
 unvisited descendants still protects its data while unrelated retired
-paths in the same layer can release theirs. The snapshot also covers DAX
+paths can release theirs. The snapshot also covers DAX
 pages held by `vmsplice` after the last file and mapping close.
 The scan holds `client.lock` and skips interrupted updates until replay
 finishes. Coordinator requests run outside the scan lock.
@@ -634,8 +643,8 @@ ranges before enforcing that a client can only release pins within a round.
 It persists accepted reports alongside the allocator. A restarted client
 can repeat a snapshot without reacquiring recycled ranges.
 When all members have acknowledged the round,
-the coordinator recycles unpinned retired space, including obsolete metadata
-and unused reservations. Reuse does not shrink the host backing file.
+the coordinator recycles unpinned retired space, including old root
+directories and unused reservations. Reuse does not shrink the host backing file.
 A missing or suspended member delays reclamation indefinitely.
 
 Do not restore old checkpoints, fork clients or roll back state independently
@@ -662,7 +671,7 @@ content-addressed derivations are unsupported.
 
 The arena must be below 16 TiB. All attached guests can inspect raw
 bytes, including uncommitted ranges. Use one confidentiality domain. Quota enforcement and automated recovery are unavailable.
-Compaction still traverses the full store. Each published Nix database
+Each published Nix database
 snapshot requires a full copy. There are no production performance
 or aggregate resident-memory measurements yet.
 
@@ -687,7 +696,7 @@ go test -c -o /tmp/pasiv-nix.test
 unshare -Urnm sh -c '. ./test-wireguard.sh; trap "kill $PN_CLIENT_PID" EXIT; /tmp/pasiv-nix.test -test.run WireGuard'
 ```
 
-On an x86-64 Debian KVM host with Go, Nix, dmsetup, e2fsprogs, erofs-utils, Python 3,
+On an x86-64 Debian KVM host with Go, Nix, a static C toolchain, e2fsprogs, erofs-utils, Python 3,
 GNU find, iproute2, wireguard-tools, util-linux, cpio, zstd and Cloud Hypervisor, run `./guest-test.sh /path/to/pasiv-guest /nix/store/...-nix-2.35.6`.
 An optional third argument specifies the Cloud Hypervisor executable.
 For older test initrds, set `PN_LOOP` to a matching `loop.ko.xz`.
@@ -699,7 +708,8 @@ checks that stock commands see and reuse a published result. It retains
 the same inode across ten missed publications and collection. A pipe then
 holds a single DAX page across another collection until drained. The reader
 uses discard-writes mapping, checks DAX and verifies incremental publication with a pending
-local derivation and an open descriptor. It checks the mount namespace,
+local derivation and an open descriptor. After a simulated reboot
+it restores a private path by inode number. It checks the mount namespace,
 negative lookup invalidation, failed batch atomicity, interrupted publication,
 bootstrap restoration and recursive deletion with open files, mappings and
 nested directory descriptors. This test bypasses the Pasiv service.
@@ -710,14 +720,16 @@ cached and scoped lookup, `RESOLVE_NO_XDEV`, cwd and `/proc` paths,
 recursive sandbox binds and updates in a cloned mount namespace. It also checks that an unread
 file and a directory with unvisited descendants keep their data and EROFS
 metadata pinned while a retired sibling releases its blocks. Closing each
-descriptor releases its data and the final close releases the metadata. To run just these
-checks, set `PN_GUEST_ONLY=vfs`.
+descriptor releases both. It mounts release directories with the boot helper
+and replaces an inode behind the page cache, like another VM recycling its
+blocks. To run just these checks, set `PN_GUEST_ONLY=vfs`. Set it to `shared`
+for the two VMs above.
 
 ### Cached pathname benchmark
 
 Run `PN_GUEST_ONLY=bench ./guest-test.sh /path/to/pasiv-guest /nix/store/...-nix-2.35.6`
 with the same optional VMM argument. This boots a two-vCPU guest with a blank
-arena. The test publishes a single DAX image and retains its detached root
+arena. The test publishes to the volume and retains its detached root
 descriptor for direct EROFS measurements. Both sides use relative paths
 from directory descriptors. The short hit is a file under a routed name.
 The symlink case follows a relative link to that file. The writable case

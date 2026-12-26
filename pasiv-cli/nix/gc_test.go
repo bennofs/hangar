@@ -18,17 +18,15 @@ func TestGC(t *testing.T) {
 	makeObject := func() *Object {
 		return &Object{Tree: &Node{Kind: 'f', Offset: s.reserve(block), Size: 12}}
 	}
-	arena := s.append(make([]byte, 2*block))
-	save(s.State+"/clone-arena", arena)
 	left, right, live := makeObject(), makeObject(), makeObject()
 	live.Refs = []string{b}
 	s.publish(map[string]*Object{a: left, b: right, c: live})
-	old := s.Merged
+	old, root := left.Meta, s.Root
 	check(os.WriteFile(s.State+"/builders/unknown", nil, 0600))
 	rejected(t, func() { s.collect([]string{c}) })
 	check(os.Remove(s.State + "/builders/unknown"))
 	s.collect([]string{c})
-	if s.Objects[a] != nil || s.Objects[b] == nil || !s.view(1).Reset || s.latest(1).Round != 2 {
+	if s.Objects[a] != nil || s.Objects[b] == nil || s.manifest().Round != 2 {
 		t.Fatal("incorrect cut")
 	}
 	pin := Extent{left.Tree.Offset, block}
@@ -40,13 +38,23 @@ func TestGC(t *testing.T) {
 	rejected(t, func() { s.report("b", 2, 2, []Extent{{0, block}}) })
 	rejected(t, func() { s.report("x", 2, 2, nil) })
 	s.report("b", 2, 2, nil)
-	if !slices.Equal(subtract([]Extent{arena}, s.pool().Free), []Extent{arena}) {
-		t.Fatal("arena metadata returned to allocator")
+	// Metadata is reclaimed per path. Survivors keep theirs, but the
+	// root directory moved.
+	free := s.pool().Free
+	for _, e := range []Extent{old, {root.Offset, block}} {
+		if len(subtract([]Extent{e}, free)) != 0 {
+			t.Fatal("unused metadata not returned to allocator")
+		}
+	}
+	for _, e := range append(s.root().extents(), right.Meta, live.Meta) {
+		if !slices.Equal(subtract([]Extent{e}, free), []Extent{e}) {
+			t.Fatal("live metadata returned to allocator")
+		}
 	}
 	if !slices.Equal(s.pool().Retired, []Extent{pin}) {
 		t.Fatal("unexpected retirement ledger")
 	}
-	if got := s.reserve(block); got != old.Meta.Offset {
+	if got := s.reserve(block); got != old.Offset {
 		t.Fatalf("expected old metadata, got %d", got)
 	}
 	s.report("a", 2, 2, nil)

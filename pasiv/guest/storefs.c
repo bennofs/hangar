@@ -5,8 +5,9 @@
  * the inode operations for the selected filesystem.
  *
  * The root inode lock protects the visible routes and their fallbacks.
- * A route pins its source mount and dentry. Image inodes hold their own
- * route references so open files and dirfds survive publication changes.
+ * A route pins its source mount and names an EROFS inode number. Image
+ * inodes hold their own route references so open files and dirfds survive
+ * publication changes.
  */
 #include <linux/capability.h>
 #include <linux/dax.h>
@@ -31,10 +32,16 @@ extern const struct file_operations ext4_dir_operations;
 extern const struct xattr_handler * const ext4_xattr_handlers[];
 
 /* Root ioctl ABI shared with pasiv-nix. A nonnegative fd names the
- * source directory. Negative values operate on an existing publication.
+ * source directory, or with STORE_NID any directory on the source mount.
+ * Negative values operate on an existing publication.
+ *
+ * STORE_NID publishes an inode of a DAX volume that others append to and
+ * recycle. The source directory may be outdated, so nothing is looked up
+ * there. Removing such a route reports its blocks until their last use.
  */
 #define STORE_UPDATE _IOW(0xb7, 4, struct store_batch)
 #define STORE_BOOTSTRAP 1U
+#define STORE_NID 2U
 #define STORE_REMOVE (-1)
 #define STORE_ASSERT_EROFS (-2)
 #define STORE_CLEAN (-3)
@@ -49,7 +56,7 @@ struct store_entry {
 	__s32 fd;
 	__u32 flags;
 	char name[NAME_MAX + 1];
-	__aligned_u64 data_offset; /* EROFS metadata bytes, zero for unmanaged images */
+	__aligned_u64 nid; /* only with STORE_NID */
 };
 
 static_assert(STORE_UPDATE == 0x4010b704);
@@ -67,35 +74,31 @@ struct image {
 	struct super_block *sb;
 	unsigned int users;
 	u64 base;
-	u64 data_offset;
 };
 
 struct route {
 	struct rb_node node;
-	struct path path;
+	struct vfsmount *mnt;
 	struct image *image;
+	u64 nid;
 	/* Only the visible route is in the tree. A covering publication
 	 * owns the tree reference to its hidden bootstrap fallback.
 	 */
 	struct route *fallback;
 	struct route_pin *pins;
 	refcount_t refs;
+	unsigned char type; /* DT_* */
+	bool managed; /* published with STORE_NID */
 	bool bootstrap;
 	bool retired;
 	char name[];
 };
 
-static int attach_image(struct storefs *s, struct route *r, u64 data_offset)
+static int attach_image(struct storefs *s, struct route *r)
 {
-	struct super_block *sb = r->path.dentry->d_sb;
+	struct super_block *sb = r->mnt->mnt_sb;
 	struct rb_node **slot = &s->images.rb_node, *parent = NULL;
 	struct image *image;
-
-	if (data_offset && (PAGE_SIZE != 4096 || sb->s_blocksize != PAGE_SIZE ||
-			    !IS_ALIGNED(data_offset, PAGE_SIZE) ||
-			    EROFS_SB(sb)->devs->extra_devices ||
-			    (data_offset >> PAGE_SHIFT) > EROFS_SB(sb)->total_blocks))
-		return -EINVAL;
 
 	guard(mutex)(&s->images_lock);
 	while (*slot) {
@@ -112,13 +115,10 @@ static int attach_image(struct storefs *s, struct route *r, u64 data_offset)
 		return -ENOMEM;
 	image->base = ++s->next_image << IMAGE_BITS;
 	image->sb = sb;
-	image->data_offset = data_offset;
 	image->store = s;
 	rb_link_node(&image->node, parent, slot);
 	rb_insert_color(&image->node, &s->images);
 found:
-	if (image->data_offset != data_offset)
-		return -EINVAL;
 	image->users++;
 	r->image = image;
 	return 0;
@@ -133,136 +133,6 @@ static void put_image(struct image *image)
 		return;
 	rb_erase(&image->node, &s->images);
 	kfree(image);
-}
-
-/* Managed images have one flat, block-aligned extent per nonempty file.
- * The dm target keeps all metadata alive, including external directory
- * blocks and symlink targets. Only regular data needs arena coverage.
- */
-static int stage_file(struct image *image, struct inode *inode,
-		      struct route_pin **pins)
-{
-	struct erofs_inode *vi = EROFS_I(inode);
-	u64 blocks = EROFS_SB(image->sb)->total_blocks;
-	u64 base = image->data_offset >> PAGE_SHIFT;
-	struct route_pin *pin;
-	u64 pages;
-
-	if (!S_ISREG(inode->i_mode) || !inode->i_size)
-		return 0;
-	if (vi->datalayout != EROFS_INODE_FLAT_PLAIN)
-		return -EOPNOTSUPP;
-	pages = DIV_ROUND_UP((u64)inode->i_size, PAGE_SIZE);
-	if (vi->startblk < base || vi->startblk >= blocks ||
-	    pages > blocks - vi->startblk)
-		return -EINVAL;
-	pin = kmalloc(sizeof(*pin), GFP_KERNEL);
-	if (!pin)
-		return -ENOMEM;
-	pin->start = vi->startblk - base;
-	pin->end = pin->start + pages;
-	pin->released = false;
-	pin->next = *pins;
-	*pins = pin;
-	return 0;
-}
-
-struct walk_dir {
-	struct walk_dir *parent;
-	struct file *file;
-};
-
-struct walk_entry {
-	struct dir_context ctx;
-	int len;
-	char name[NAME_MAX + 1];
-};
-
-/* Stop before consuming the next child. Do the lookup after iterate_dir
- * releases the source directory lock and EROFS drops its metadata buffer.
- */
-static bool walk_emit(struct dir_context *ctx, const char *name, int len,
-		      loff_t pos, u64 ino, unsigned int type)
-{
-	struct walk_entry *entry = container_of(ctx, struct walk_entry, ctx);
-
-	if (is_dot_dotdot(name, len))
-		return true;
-	if (entry->len)
-		return false;
-	memcpy(entry->name, name, len);
-	entry->name[len] = '\0';
-	entry->len = len;
-	return true;
-}
-
-struct route_walk {
-	struct walk_dir *top;
-	unsigned int depth;
-};
-
-static int stage_child(struct route_walk *walk, struct route *r,
-		       struct dentry *child, struct route_pin **pins)
-{
-	struct path path = { .mnt = r->path.mnt, .dentry = child };
-	struct walk_dir *dir;
-
-	if (!d_is_dir(child))
-		return stage_file(r->image, d_inode(child), pins);
-	if (walk->depth >= PATH_MAX)
-		return -ELOOP;
-	dir = kmalloc(sizeof(*dir), GFP_KERNEL);
-	if (!dir)
-		return -ENOMEM;
-	dir->file = dentry_open(&path, O_RDONLY | O_DIRECTORY, current_cred());
-	if (IS_ERR(dir->file)) {
-		int err = PTR_ERR(dir->file);
-
-		kfree(dir);
-		return err;
-	}
-	dir->parent = walk->top;
-	walk->top = dir;
-	walk->depth++;
-	return 0;
-}
-
-/* Walk the immutable source, including descendants never looked up through
- * StoreFS. Keep one open file per ancestor and no recursive kernel frames.
- */
-static int stage_route(struct route *r, struct route_pin **pins)
-{
-	struct walk_entry entry = { .ctx.actor = walk_emit };
-	struct route_walk walk = {};
-	int err = stage_child(&walk, r, r->path.dentry, pins);
-
-	while (walk.top) {
-		struct walk_dir *dir = walk.top;
-
-		entry.len = 0;
-		if (!err)
-			err = iterate_dir(dir->file, &entry.ctx);
-		if (err || !entry.len) {
-			/* Unwind the entire stack on error. */
-			walk.top = dir->parent;
-			walk.depth--;
-			__fput_sync(dir->file);
-			kfree(dir);
-		} else {
-			struct qstr name = QSTR_INIT(entry.name, entry.len);
-			struct dentry *child;
-
-			child = lookup_one_positive_unlocked(&nop_mnt_idmap, &name,
-							     dir->file->f_path.dentry);
-			if (IS_ERR(child)) {
-				err = PTR_ERR(child);
-				continue;
-			}
-			err = stage_child(&walk, r, child, pins);
-			dput(child);
-		}
-	}
-	return err;
 }
 
 void storefs_free_pins(struct route_pin *pin)
@@ -289,7 +159,7 @@ static void put_route(struct route *r)
 	}
 	if (r->image)
 		put_image(r->image);
-	path_put(&r->path);
+	mntput(r->mnt);
 	kfree(r);
 }
 
@@ -332,12 +202,46 @@ struct change {
 	int op;
 };
 
-static int resolve_source(struct storefs *s, struct route *r, int fd, u64 data_offset)
+/* Other VMs recycle blocks without telling this page cache. Nothing in
+ * use here is ever recycled, so dropping all clean pages is harmless and
+ * the inodes of new routes are read from the device.
+ */
+static int resolve_nid(struct route *r, u64 nid, struct super_block **fresh)
 {
-	struct file *src __free(fput) = fget_raw(fd);
-	struct qstr name = QSTR_INIT(r->name, strlen(r->name));
+	struct super_block *sb = r->mnt->mnt_sb;
+	struct erofs_sb_info *sbi = EROFS_SB(sb);
+	struct erofs_buf buf = __EROFS_BUF_INITIALIZER;
+	struct erofs_inode_compact *di;
+	u64 pos;
+
+	if (PAGE_SIZE != 4096 || sb->s_blocksize != PAGE_SIZE ||
+	    !sbi->dif0.dax_dev || sbi->devs->extra_devices)
+		return -EINVAL;
+	if (nid >> IMAGE_BITS)
+		return -EOVERFLOW;
+	pos = erofs_pos(sb, sbi->meta_blkaddr) + (nid << sbi->islotbits);
+	if (erofs_blknr(sb, pos) >= sbi->total_blocks)
+		return -EINVAL;
+	if (*fresh != sb) {
+		invalidate_inode_pages2(sb->s_bdev->bd_mapping);
+		*fresh = sb;
+	}
+	di = erofs_read_metabuf(&buf, sb, pos, false);
+	if (IS_ERR(di))
+		return PTR_ERR(di);
+	r->nid = nid;
+	r->type = fs_umode_to_dtype(le16_to_cpu(di->i_mode));
+	r->managed = true;
+	erofs_put_metabuf(&buf);
+	return r->type == DT_DIR || r->type == DT_REG || r->type == DT_LNK ? 0 : -EINVAL;
+}
+
+static int resolve_source(struct storefs *s, struct route *r,
+			  const struct store_entry *entry, struct super_block **fresh)
+{
+	struct file *src __free(fput) = fget_raw(entry->fd);
 	struct super_block *sb;
-	struct dentry *child;
+	int err;
 
 	if (!src)
 		return -EBADF;
@@ -347,27 +251,39 @@ static int resolve_source(struct storefs *s, struct route *r, int fd, u64 data_o
 	if (sb->s_magic != EROFS_SUPER_MAGIC_V1 || strcmp(sb->s_type->name, "erofs") ||
 	    sb->s_stack_depth || is_idmapped_mnt(src->f_path.mnt))
 		return -EINVAL;
+	r->mnt = mntget(src->f_path.mnt);
 
-	/* Look up the literal child, without following links or submounts. */
-	child = lookup_one_positive_unlocked(&nop_mnt_idmap, &name, src->f_path.dentry);
-	if (IS_ERR(child))
-		return PTR_ERR(child);
-	r->path.dentry = child;
-	r->path.mnt = mntget(src->f_path.mnt);
-	if (EROFS_I(d_inode(child))->nid >> IMAGE_BITS)
-		return -EOVERFLOW;
-	return attach_image(s, r, data_offset);
+	if (entry->flags & STORE_NID) {
+		err = resolve_nid(r, entry->nid, fresh);
+		if (err)
+			return err;
+	} else {
+		/* Look up the literal child, without following links or submounts. */
+		struct qstr name = QSTR_INIT(r->name, strlen(r->name));
+		struct dentry *child = lookup_one_positive_unlocked(&nop_mnt_idmap, &name,
+								    src->f_path.dentry);
+
+		if (IS_ERR(child))
+			return PTR_ERR(child);
+		r->nid = EROFS_I(d_inode(child))->nid;
+		r->type = fs_umode_to_dtype(d_inode(child)->i_mode);
+		dput(child);
+		if (r->nid >> IMAGE_BITS)
+			return -EOVERFLOW;
+	}
+	return attach_image(s, r);
 }
 
 static int prepare_change(struct storefs *s, struct change *change,
-			  struct rb_root *seen, const struct store_entry *entry)
+			  struct rb_root *seen, const struct store_entry *entry,
+			  struct super_block **fresh)
 {
 	size_t len = strnlen(entry->name, sizeof(entry->name));
 	struct route *r;
 
-	if (entry->fd < STORE_CLEAN || entry->flags & ~STORE_BOOTSTRAP ||
+	if (entry->fd < STORE_CLEAN || entry->flags & ~(STORE_BOOTSTRAP | STORE_NID) ||
 	    (entry->fd < 0 && entry->flags) ||
-	    (entry->data_offset && (entry->fd < 0 || entry->flags)))
+	    !(entry->flags & STORE_NID) != !entry->nid)
 		return -EINVAL;
 	if (!len || len > NAME_MAX || is_dot_dotdot(entry->name, len) ||
 	    strchr(entry->name, '/') || !strcmp(entry->name, TRASH))
@@ -386,7 +302,7 @@ static int prepare_change(struct storefs *s, struct change *change,
 	change->op = entry->fd;
 	if (entry->fd < 0)
 		return 0;
-	return resolve_source(s, r, entry->fd, entry->data_offset);
+	return resolve_source(s, r, entry, fresh);
 }
 
 /*
@@ -470,6 +386,8 @@ static void apply_change(struct dentry *root, struct rb_root *routes, struct cha
 	}
 }
 
+static int stage_route(struct super_block *sb, struct route *r, struct route_pin **pins);
+
 static int publish(struct dentry *root, struct change *changes, u32 count)
 {
 	struct storefs *s = storefs_info(root->d_sb);
@@ -493,8 +411,8 @@ static int publish(struct dentry *root, struct change *changes, u32 count)
 			goto out;
 		}
 		if (changes[i].op == STORE_REMOVE && published(old) &&
-		    old->image->data_offset) {
-			err = stage_route(old, &changes[i].pins);
+		    old->managed) {
+			err = stage_route(root->d_sb, old, &changes[i].pins);
 			if (err)
 				goto out;
 		}
@@ -625,6 +543,7 @@ static long store_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	struct store_entry __user *entries;
 	struct change *changes;
 	struct rb_root seen = RB_ROOT;
+	struct super_block *fresh = NULL;
 	u32 i;
 	int err = 0;
 
@@ -653,7 +572,7 @@ static long store_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 			err = -EINVAL;
 			break;
 		}
-		err = prepare_change(s, &changes[i], &seen, &entry);
+		err = prepare_change(s, &changes[i], &seen, &entry, &fresh);
 		if (err)
 			break;
 	}
@@ -817,6 +736,150 @@ static struct inode *image_iget(struct super_block *sb, struct route *r,
 	return inode;
 }
 
+/* Extend the previous pin if possible. Inodes of one object are adjacent. */
+static int stage_pages(struct image *image, u64 start, u64 pages,
+		       struct route_pin **pins, struct route_pin **last)
+{
+	u64 blocks = EROFS_SB(image->sb)->total_blocks;
+	struct route_pin *pin = *last;
+
+	if (start >= blocks || pages > blocks - start)
+		return -EINVAL;
+	if (pin && start <= pin->end && start + pages >= pin->start) {
+		pin->start = min_t(u64, pin->start, start);
+		pin->end = max_t(u64, pin->end, start + pages);
+		return 0;
+	}
+	pin = kmalloc(sizeof(*pin), GFP_KERNEL);
+	if (!pin)
+		return -ENOMEM;
+	pin->start = start;
+	pin->end = start + pages;
+	pin->released = false;
+	pin->next = *pins;
+	*pins = *last = pin;
+	return 0;
+}
+
+struct walk_node {
+	struct walk_node *next;
+	u64 nid;
+	unsigned int depth;
+	unsigned char type;
+};
+
+static int walk_push(struct walk_node **stack, u64 nid, unsigned char type,
+		     unsigned int depth)
+{
+	struct walk_node *n;
+
+	if (depth > PATH_MAX)
+		return -ELOOP;
+	n = kmalloc(sizeof(*n), GFP_KERNEL);
+	if (!n)
+		return -ENOMEM;
+	*n = (struct walk_node) { *stack, nid, depth, type };
+	*stack = n;
+	return 0;
+}
+
+static int walk_dir(struct walk_node **stack, struct inode *dir, unsigned int depth)
+{
+	struct erofs_buf buf = __EROFS_BUF_INITIALIZER;
+	loff_t pos;
+	int err = 0;
+
+	buf.mapping = dir->i_mapping;
+	for (pos = 0; !err && pos < dir->i_size; pos += PAGE_SIZE) {
+		unsigned int size = min_t(loff_t, dir->i_size - pos, PAGE_SIZE);
+		struct erofs_dirent *de = erofs_bread(&buf, pos, true);
+		const char *base = (const char *)de;
+		unsigned int i, count, names;
+
+		if (IS_ERR(de)) {
+			err = PTR_ERR(de);
+			break;
+		}
+		names = size < sizeof(*de) ? 0 : le16_to_cpu(de->nameoff);
+		if (names < sizeof(*de) || names % sizeof(*de) || names >= size) {
+			err = -EFSCORRUPTED;
+			break;
+		}
+		count = names / sizeof(*de);
+		for (i = 0; !err && i < count; i++) {
+			unsigned int start = le16_to_cpu(de[i].nameoff), len;
+
+			if (start < names || start >= size) {
+				err = -EFSCORRUPTED;
+				break;
+			}
+			len = i + 1 < count ? le16_to_cpu(de[i + 1].nameoff) - start :
+					      strnlen(base + start, size - start);
+			if (!len || len > size - start) {
+				err = -EFSCORRUPTED;
+				break;
+			}
+			if (!is_dot_dotdot(base + start, len))
+				err = walk_push(stack, le64_to_cpu(de[i].nid),
+						fs_ftype_to_dtype(de[i].file_type), depth + 1);
+		}
+		cond_resched();
+	}
+	erofs_put_metabuf(&buf);
+	return err;
+}
+
+/* Managed inodes and their data have flat, block-aligned extents. Open
+ * directories still read metadata after removal, so it needs coverage too.
+ */
+static int stage_inode(struct image *image, struct inode *inode,
+		       struct route_pin **pins, struct route_pin **meta)
+{
+	struct erofs_inode *vi = EROFS_I(inode);
+	struct route_pin *last = NULL;
+	u64 size = inode->i_size, start = erofs_iloc(inode);
+	u64 end = start + vi->inode_isize + vi->xattr_isize;
+	int err;
+
+	if (vi->datalayout == EROFS_INODE_FLAT_INLINE && !S_ISREG(inode->i_mode)) {
+		end += size % PAGE_SIZE;
+		size -= size % PAGE_SIZE;
+	} else if (vi->datalayout != EROFS_INODE_FLAT_PLAIN) {
+		return -EOPNOTSUPP;
+	}
+	start >>= PAGE_SHIFT;
+	err = stage_pages(image, start, DIV_ROUND_UP(end, PAGE_SIZE) - start, pins, meta);
+	if (err || !size)
+		return err;
+	return stage_pages(image, vi->startblk, DIV_ROUND_UP(size, PAGE_SIZE), pins, &last);
+}
+
+/* Walk the immutable object, including descendants never looked up before. */
+static int stage_route(struct super_block *sb, struct route *r, struct route_pin **pins)
+{
+	struct route_pin *meta = NULL;
+	struct walk_node *stack = NULL, *n;
+	int err = walk_push(&stack, r->nid, r->type, 0);
+
+	while ((n = stack)) {
+		stack = n->next;
+		if (!err) {
+			struct inode *inode = image_iget(sb, r, n->nid, n->type);
+
+			if (IS_ERR(inode)) {
+				err = PTR_ERR(inode);
+			} else {
+				err = stage_inode(r->image, inode, pins, &meta);
+				if (!err && S_ISDIR(inode->i_mode))
+					err = walk_dir(&stack, inode, n->depth);
+				iput(inode);
+			}
+		}
+		kfree(n);
+	}
+	return err;
+}
+
 static struct dentry *image_lookup(struct inode *dir, struct dentry *d,
 				   unsigned int flags)
 {
@@ -852,7 +915,7 @@ static struct dentry *root_lookup(struct inode *dir, struct dentry *d,
 {
 	struct storefs *s = storefs_info(dir->i_sb);
 	struct route *r = find_route(&s->routes, d->d_name.name, d->d_name.len);
-	struct inode *source, *inode;
+	struct inode *inode;
 
 	if (!r) {
 		struct dentry *alias = ext4_dir_inode_operations.lookup(dir, d, flags);
@@ -862,9 +925,7 @@ static struct dentry *root_lookup(struct inode *dir, struct dentry *d,
 			WRITE_ONCE(alias->d_fsdata, NULL);
 		return alias;
 	}
-	source = d_inode(r->path.dentry);
-	inode = image_iget(dir->i_sb, r, EROFS_I(source)->nid,
-			   fs_umode_to_dtype(source->i_mode));
+	inode = image_iget(dir->i_sb, r, r->nid, r->type);
 	return d_splice_alias(inode, d);
 }
 
@@ -960,13 +1021,11 @@ static int root_iterate(struct file *file, struct dir_context *ctx)
 	if (ctx->pos < EXT4_START) {
 		for (node = rb_first(&it.root->routes); node; node = rb_next(node)) {
 			struct route *r = rb_entry(node, struct route, node);
-			struct inode *inode = d_inode(r->path.dentry);
 
 			if (index++ < ctx->pos)
 				continue;
 			if (!dir_emit(ctx, r->name, strlen(r->name),
-				      r->image->base | EROFS_I(inode)->nid,
-				      fs_umode_to_dtype(inode->i_mode)))
+				      r->image->base | r->nid, r->type))
 				return 0;
 			ctx->pos++;
 		}

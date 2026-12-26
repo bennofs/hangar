@@ -59,8 +59,8 @@ func TestDatabasePublication(t *testing.T) {
 	a, b := prefix+strings.Repeat("a", 32)+"-a", prefix+strings.Repeat("b", 32)+"-b"
 	verify := func(paths ...string) *databaseSeed {
 		t.Helper()
-		v := s.manifest().view(0)
-		if v.Database == nil || v.Database.Generation != s.Generation || *v.Database != *s.view(0).Database {
+		v := s.manifest().view()
+		if v.Database == nil || v.Database.Generation != s.Generation || *v.Database != *s.view().Database {
 			t.Fatal("missing or mismatched database", s.Generation)
 		}
 		dir := t.TempDir()
@@ -102,7 +102,7 @@ func TestDatabasePublication(t *testing.T) {
 	}
 	s.Database = nil
 	s.commitCatalog(nil, false)
-	put(s.f, int64(s.Generation%2)*block, make([]byte, block))
+	put(s.f, manifestSlot(s.Generation), make([]byte, manifestSize))
 	check(s.f.Sync())
 	s.recoverPublication()
 	verify(a)

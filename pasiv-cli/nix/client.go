@@ -30,6 +30,7 @@ func (c Config) rpc(req Request, inputs map[string]Info) Response {
 	out := bufio.NewReader(in)
 	enc := json.NewEncoder(in)
 	req.Incarnation = c.Incarnation
+	req.Format = volumeFormat
 	if timingsEnabled() {
 		req.Timings = true
 	}
@@ -178,7 +179,7 @@ func (c Config) advance() {
 		if online != nil {
 			v = *online
 		} else {
-			v = c.manifest().view(0)
+			v = c.manifest().view()
 		}
 		require(v.Generation >= m.Generation, "missing boot manifest")
 		c.install(v)
@@ -187,21 +188,9 @@ func (c Config) advance() {
 		}
 		return
 	}
-	v := c.latest(m.Generation)
-	if v.Generation > m.Generation {
-		c.advanceTo(m.Generation, v)
+	if v := c.manifest().view(); v.Generation > m.Generation {
+		c.install(v)
 	}
-}
-
-// A merged view is a catalog only after boot. Ask for the missing subset
-// when the PMEM ring no longer covers the client's generation.
-func (c Config) advanceTo(since int, v View) {
-	if v.Reset {
-		minimum := v.Generation
-		v = c.rpc(Request{Op: "catchup", Since: since}, nil).View
-		require(v.Generation >= minimum && v.Reset, "stale catchup")
-	}
-	c.install(v)
 }
 
 // A stalled upload must not block publication to this VM.
@@ -253,10 +242,10 @@ func (c Config) Client(argv []string) {
 		c.advance()
 		m := c.mounted()
 		if len(m.Private) > 0 {
-			c.rotate(View{Generation: m.Generation, Round: m.Round}, true)
+			c.rotate(View{Generation: m.Generation, Round: m.Round, Root: m.Root}, true)
 			kept := c.mounted().Private
 			for p := range m.Private {
-				if kept[p] == nil {
+				if _, ok := kept[p]; !ok {
 					fmt.Println(p)
 				}
 			}
@@ -274,7 +263,6 @@ func (c Config) Client(argv []string) {
 		timings := timingsEnabled()
 		tRealise := time.Now()
 		var syncDur, buildDur, viewDur time.Duration
-		since := c.mounted().Generation
 		var r Response
 		// Leave the input closure on the background queue for ordinary
 		// signed substitutions. Fixed outputs still need checkFixed.
@@ -286,7 +274,7 @@ func (c Config) Client(argv []string) {
 				eligible = eligible && o.Hash == "" && o.Path != ""
 			}
 			if eligible {
-				r = c.rpc(Request{Op: "substitute", Paths: args[1:], Since: since}, nil)
+				r = c.rpc(Request{Op: "substitute", Paths: args[1:]}, nil)
 			}
 		}
 		if len(r.Paths) == 0 {
@@ -295,7 +283,7 @@ func (c Config) Client(argv []string) {
 			c.flush(args[:1])
 			syncDur = time.Since(tSync)
 			tBuild := time.Now()
-			r = c.rpc(Request{Op: "build", Path: args[0], Since: since}, nil)
+			r = c.rpc(Request{Op: "build", Path: args[0]}, nil)
 			buildDur = time.Since(tBuild)
 		}
 		tView := time.Now()
@@ -303,11 +291,7 @@ func (c Config) Client(argv []string) {
 		require(!c.frozen(), "client shut down")
 		c.replay()
 		if gen := c.mounted().Generation; gen < r.View.Generation {
-			if !r.View.Reset {
-				require(gen >= since && len(r.View.Layers) == r.View.Generation-since, "invalid delta sequence")
-				r.View.Layers = r.View.Layers[gen-since:]
-			}
-			c.advanceTo(gen, r.View)
+			c.install(r.View)
 		}
 		viewDur = time.Since(tView)
 		for _, p := range r.Paths {

@@ -36,9 +36,9 @@ const (
 // Task describes a generic executable store path run inside a disposable
 // checkpointed VM with arbitrary user data on pmem1.
 type Task struct {
-	Path    string
-	Input   []byte
-	View    View
+	Path  string
+	Input []byte
+	View  View
 	// The task installs View itself, so the supervisor must not.
 	OwnView bool
 	Network bool
@@ -117,7 +117,7 @@ func buildTaskHeader(resultBytes int64, task Task, nonce []byte) taskHeader {
 	require(len(task.Path) > 0 && len(task.Path) <= taskMaxPathLen, "invalid task path")
 	require(int64(len(task.Input)) <= maxTaskInput, "task input too large")
 	var viewBytes []byte
-	if !task.OwnView && (task.View.Generation > 0 || len(task.View.Layers) > 0 || task.View.Database != nil) {
+	if !task.OwnView && (task.View.Generation > 0 || task.View.Database != nil) {
 		viewBytes = must(cbor.Marshal(task.View))
 		require(len(viewBytes) <= taskMaxViewLen, "task view exceeds header limit")
 	}

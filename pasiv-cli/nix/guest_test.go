@@ -50,7 +50,7 @@ func TestGuest(t *testing.T) {
 		check(f.Close())
 		worker := Config{State: "/state/worker", Role: "builder", Volume: c.Volume, Result: c.Result}
 		check(os.WriteFile("/tmp/worker.json", jsonBytes(worker), 0600))
-		job := Job{Drv: drv, Outputs: []string{obj.Plan.Outputs["out"].Path}, View: s.view(0)}
+		job := Job{Drv: drv, Outputs: []string{obj.Plan.Outputs["out"].Path}, View: s.view()}
 		hdr := buildTaskHeader(4<<20, Task{Path: "/nix/store/pasiv-nix-builder", Input: jsonBytes(job), View: job.View}, make([]byte, resultNonceSize))
 		rf, direct := openDirect(c.Result, os.O_RDWR)
 		writeTaskSetup(rf, direct, hdr, jsonBytes(job))
@@ -71,11 +71,8 @@ func TestGuest(t *testing.T) {
 	wait := func(i int) View {
 		deadline := time.Now().Add(15 * time.Second)
 		for time.Now().Before(deadline) {
-			v := c.latest(i - 1)
-			if v.Generation >= i {
-				require(!v.Reset, "guest missed delta window")
-				v.Generation = i
-				v.Layers = v.Layers[:1]
+			if v := c.manifest().view(); v.Generation >= i {
+				require(v.Generation == i, "guest missed a generation")
 				c.install(v)
 				return v
 			}
@@ -88,32 +85,63 @@ func TestGuest(t *testing.T) {
 	// before publication so only StoreFS can provide the bootstrap paths.
 	check(unix.Unmount(target, 0))
 	c.install(View{})
-	boot := must(os.Open(covered))
-	defer boot.Close()
-	require(string(must(os.ReadFile(covered))) == "bootstrap", "missing bootstrap")
-	if _, err := os.Lstat(link); !os.IsNotExist(err) {
-		t.Fatal("expected negative dentry")
-	}
-	check(os.WriteFile(extra, []byte("shadowed"), 0444))
-	check(os.MkdirAll(dir+"/sub", 0755))
-	check(os.WriteFile(dir+"/sub/file", []byte("nested"), 0444))
-	backing := holdTree(t, dir)
-	local := run(nil, "nix-instantiate", "--store", "local", "-E", strings.Replace(expr, "guest", "local", 1))
-	wait(1)
-	fd := must(os.Open(drv))
-	defer fd.Close()
-	var st unix.Statx_t
-	check(unix.Statx(unix.AT_FDCWD, drv, 0, unix.STATX_BASIC_STATS, &st))
-	require(st.Attributes&unix.STATX_ATTR_DAX != 0, "DAX was disabled")
-	t.Log("DAX enabled on read-only guest")
-	before := c.mounted()
-	v := wait(2)
-	testGuestRoutes(t, c, before, v, backing, extra, dir, link, covered)
-	require(os.SameFile(must(boot.Stat()), must(os.Stat(covered))), "bootstrap inode changed during retirement")
-	require(os.SameFile(must(fd.Stat()), must(os.Stat(drv))), "publication changed inode")
+	t.Run("live", func(t *testing.T) {
+		boot := must(os.Open(covered))
+		defer boot.Close()
+		require(string(must(os.ReadFile(covered))) == "bootstrap", "missing bootstrap")
+		if _, err := os.Lstat(link); !os.IsNotExist(err) {
+			t.Fatal("expected negative dentry")
+		}
+		check(os.WriteFile(extra, []byte("shadowed"), 0444))
+		check(os.MkdirAll(dir+"/sub", 0755))
+		check(os.WriteFile(dir+"/sub/file", []byte("nested"), 0444))
+		backing := holdTree(t, dir)
+		local := run(nil, "nix-instantiate", "--store", "local", "-E", strings.Replace(expr, "guest", "local", 1))
+		wait(1)
+		fd := must(os.Open(drv))
+		defer fd.Close()
+		var st unix.Statx_t
+		check(unix.Statx(unix.AT_FDCWD, drv, 0, unix.STATX_BASIC_STATS, &st))
+		require(st.Attributes&unix.STATX_ATTR_DAX != 0, "DAX was disabled")
+		t.Log("DAX enabled on read-only guest")
+		before := c.mounted()
+		v := wait(2)
+		testGuestRoutes(t, c, before, v, backing, extra, dir, link, covered)
+		require(os.SameFile(must(boot.Stat()), must(os.Stat(covered))), "bootstrap inode changed during retirement")
+		require(os.SameFile(must(fd.Stat()), must(os.Stat(drv))), "publication changed inode")
 
-	require(string(readAt(fd, 0, 7)) == "Derive(", "old fd lost")
-	require(len(must(os.ReadFile(local))) > 0, "lost pending local entry")
+		require(string(readAt(fd, 0, 7)) == "Derive(", "old fd lost")
+		require(len(must(os.ReadFile(local))) > 0, "lost pending local entry")
+	})
+	t.Run("reboot", func(t *testing.T) { testGuestReboot(t, c, drv, extra) })
+}
+
+// StoreFS loses its routes on reboot. Published paths come back from the
+// root directory and private ones from their saved inode numbers.
+func testGuestReboot(t *testing.T, c Config, drv, extra string) {
+	t.Helper()
+	m := c.mounted()
+	volume := c.openMetadata()
+	defer volume.Close()
+	at, _ := readObject(volume, installedNID(c, m, drv))
+	private := extra + "-private"
+	m.Private = placements{private: at}
+	m.Boot = "previous"
+	save(c.State+"/mounted", m)
+	check(unix.Unmount(target, 0))
+	v := View{Round: m.Round, Generation: m.Generation + 1, Root: m.Root}
+	c.install(v)
+	require(string(must(os.ReadFile(private))) == string(must(os.ReadFile(drv))), "lost private path")
+	require(string(must(os.ReadFile(extra))) == string(must(os.ReadFile("/etc/passwd"))), "lost published path")
+	m = c.mounted()
+	require(m.active() && m.Private[private].NID == at.NID && len(m.publishedPins()) > 0, "lost private pins")
+	// Nix has no use for it, unlike the published paths.
+	client := must(exec.LookPath("pasiv-nix-client"))
+	check(os.Symlink(filepath.Join(filepath.Dir(client), "../libexec"), "/libexec"))
+	c.rotate(v, true)
+	_, err := os.Lstat(private)
+	require(os.IsNotExist(err) && len(c.mounted().Private) == 0, "unused private path survived")
+	must(os.Lstat(drv))
 }
 
 func testGuestRoutes(t *testing.T, c Config, before Mounted, v View, backing heldTree, extra, dir, link, covered string) {
@@ -303,8 +331,9 @@ func testGuestDaemon(t *testing.T, coordinator Config) {
 	before := client.mounted()
 	fd := must(os.Open(path))
 	defer fd.Close()
-	// Hold off the poller until the coordinator has overwritten the whole
-	// delta window. A live client must only map the newly added files.
+	var page Extent
+	// Hold off the poller until the coordinator has overwritten both
+	// manifest slots. A live client must only map the newly added files.
 	func() {
 		defer lock(client.State + "/client.lock")()
 		s := openStore(coordinator)
@@ -313,7 +342,8 @@ func testGuestDaemon(t *testing.T, coordinator Config) {
 			p := prefix + strings.Repeat("0", 32) + "-gap-" + strconv.Itoa(i)
 			s.publish(map[string]*Object{p: s.local("/etc/passwd")})
 		}
-		require(client.latest(before.Generation).Reset, "expected delta overflow")
+		require(installedNID(client, before, path) == metaNID(s.Objects[path].Meta), "wrong installed root")
+		page = Extent{s.Objects[path].Tree.Offset, block}
 	}()
 	last := prefix + strings.Repeat("0", 32) + "-gap-9"
 	run(nil, "env", "PASIV_NIX_CONFIG=/tmp/client.json", "pasiv-nix-client", "refresh", last)
@@ -327,21 +357,14 @@ func testGuestDaemon(t *testing.T, coordinator Config) {
 		pool := s.pool()
 		s.f.Close()
 		if pins, ok := pool.Reports[os.Getenv("PN_WRITER")]; ok {
-			require(len(pins) > 0 && client.mounted().Private[path] != nil, "missing runtime pin")
-			protected := false
-			for _, l := range before.Layers {
-				if len(subtract([]Extent{l.Meta}, pins)) == 0 {
-					protected = true
-				}
-			}
-			require(protected, "lost active EROFS metadata")
+			require(len(pins) > 0 && client.mounted().Private[path].NID != 0, "missing runtime pin")
+			require(len(subtract(client.mounted().Private[path].Extents, pins)) == 0, "lost private data or metadata")
 			require(os.SameFile(must(fd.Stat()), must(os.Stat(path))), "GC replaced retained inode")
 			require(string(must(os.ReadFile(path))) == "from-weir", "private layer inaccessible")
 			require(string(readAt(fd, 0, 9)) == "from-weir", "detached file inaccessible")
 			t.Log("runtime path retained across global collection")
 			// Leave just a pipe buffer referencing the DAX page. The
 			// second collection must find it even after route eviction.
-			page := Extent{client.mounted().Private[path].Offset, block}
 			data := must(unix.Mmap(int(fd.Fd()), 0, block, unix.PROT_READ, unix.MAP_SHARED))
 			r, w, err := os.Pipe()
 			check(err)
@@ -386,6 +409,13 @@ func testGuestDaemon(t *testing.T, coordinator Config) {
 		time.Sleep(50 * time.Millisecond)
 	}
 	t.Fatal("client failed to acknowledge collection")
+}
+
+func installedNID(c Config, m Mounted, path string) uint64 {
+	volume := c.openMetadata()
+	defer volume.Close()
+	names, _ := rootChanges(volume, Extent{}, m.Root)
+	return names[path]
 }
 
 func startGuestDaemon(t *testing.T, coordinator Config) Config {
