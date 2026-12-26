@@ -231,8 +231,8 @@ func enroll(args []string) {
 	check(os.MkdirAll(clientState, 0700))
 	defer lock(clientState + "/enroll.lock")()
 	// A fresh disk has only the local or prebooted runtime bootstrap. Mount
-	// StoreFS while the coordinator authorizes the peer. No shared PMEM data
-	// is read before online. The daemon verifies the mount ID and retries on failure.
+	// the store while the coordinator authorizes the peer. Before online, this
+	// only reads the leased runtime. The daemon retries on failure.
 	if os.Getenv("PASIV_NIX_FRESH") == "1" {
 		done := make(chan struct{})
 		go func() {

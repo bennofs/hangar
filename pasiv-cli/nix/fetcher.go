@@ -64,9 +64,6 @@ func (s *Store) legacyFetcherPins() []Extent {
 
 func mountFetcher(path string) {
 	require(pathName(path) == fetcherName, "unexpected fetcher path")
-	root := must(unix.Open(target, unix.O_DIRECTORY|unix.O_CLOEXEC, 0))
-	defer unix.Close(root)
-	require(routed(root, path), "fetcher image is not published")
 	const lower = "/run/pasiv-fetcher/lower"
 	check(os.MkdirAll(lower, 0755))
 	fd := loopEROFS(path)

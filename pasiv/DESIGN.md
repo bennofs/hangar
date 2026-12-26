@@ -155,7 +155,7 @@ cannot guarantee that a workload survives sustained memory pressure.
 restore and tries the other supported filesystems if necessary. The tools
 initrd leaves the disk unmounted. Tools can mount a freshly formatted disk
 without specifying its type and build disk contents with the static Nix CLI.
-The standard guest preloads EROFS, device mapper, loop and StoreFS.
+The standard guest preloads EROFS, device mapper, loop and extrofs.
 
 The guest build packages a compressed subset of the kernel modules with their
 dependencies and aliases. To add a driver, include its name in the module list

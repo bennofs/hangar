@@ -16,40 +16,23 @@ ${CC:-cc} -Os -static -s -o "$tmp/preboot" native/preboot.c
   zstdcat "$guest/initrd" | cpio --quiet -id
   mkdir -p dev sys proc tmp root run var etc state nix/store
   mv "$tmp/preboot" .
-  # Store the closure once. Guests which need Nix before StoreFS starts
-  # mount this same image read-only during early boot.
+  # Store the closure once. The guests also run Nix from this image before
+  # they have a store.
   mkdir "$tmp/boot" "$tmp/fixtures"
   nix-store -qR "$nix" "$package" | xargs cp -a --parents -t "$tmp/boot"
   boot="$tmp/boot/nix/store"
   extra=00000000000000000000000000000000-extra
   printf bootstrap >"$boot/$extra-boot"
-  dir="$boot/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-boot"
-  mkdir -m 0711 "$dir"
-  printf data >"$dir/file"
-  ln "$dir/file" "$dir/alias"
   mkfs.erofs --quiet --all-root etc/pasiv-nix-bootstrap.erofs "$boot"
 
-  # A separate image allows explicit publication, removal and replay.
-  fixtures="$tmp/fixtures"
-  mkdir -p "$fixtures/$extra-dir/sub"
-  printf replacement >"$fixtures/$extra-dir/sub/file"
-  dir="$fixtures/cccccccccccccccccccccccccccccccc-route"
-  mkdir "$dir"
-  printf data >"$dir/file"
-  ln "$dir/file" "$dir/alias"
-  python3 -c 'import os, sys; os.setxattr(sys.argv[1], "user.source", b"value")' "$dir/file"
-  file="$fixtures/dddddddddddddddddddddddddddddddd-link"
-  printf data >"$file"
-  ln "$file" "$file-alias"
-  name=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-paths
-  ln -s "$name/file" "$fixtures/$name-relative"
-  mkfs.erofs --quiet --all-root etc/fixtures.erofs "$fixtures"
+  # The guest publishes this image as a store path and mounts it.
+  printf data >"$tmp/fixtures/file"
+  mkfs.erofs --quiet --all-root etc/fixtures.erofs "$tmp/fixtures"
   # Include the filesystem tools and dynamic dependencies from Debian.
   rm -f bin/{mkfs.ext4,losetup}
   cp -L /usr/sbin/{mkfs.ext4,losetup} bin/
   cp /etc/mke2fs.conf etc/
-  cp /usr/bin/find bin/gnu-find
-  { ldd /usr/sbin/mkfs.ext4; ldd /usr/sbin/losetup; ldd /usr/bin/find; } | grep -o '/[^ ]*' | sort -u | xargs cp -L --parents -t .
+  { ldd /usr/sbin/mkfs.ext4; ldd /usr/sbin/losetup; } | grep -o '/[^ ]*' | sort -u | xargs cp -L --parents -t .
   for tool in ip nsenter unshare; do
     rm -f "bin/$tool"
     cp -L "$(command -v "$tool")" "bin/$tool"
@@ -64,8 +47,6 @@ build-users-group =
 substituters =
 NIX
   if [[ -n ${PN_LOOP:-} ]]; then xz -dc "$PN_LOOP" >loop.ko; fi
-  truncate -s 128M state.img
-  /usr/sbin/mkfs.ext4 -q -F state.img
   rm init
   cat >init <<'INIT'
 #!/bin/sh
@@ -76,15 +57,14 @@ mount -t devtmpfs dev /dev
 mkdir -p /dev/pts /dev/shm
 mount -t devpts devpts /dev/pts
 mount -t tmpfs tmpfs /tmp
-for m in virtio_pci virtio_pmem nd_pmem erofs overlay ext4 storefs; do modprobe "$m" || poweroff -f; done
+for m in virtio_pci virtio_pmem nd_pmem erofs overlay ext4 extrofs virtio_blk; do modprobe "$m" || poweroff -f; done
 if test -f /loop.ko; then insmod /loop.ko; else modprobe loop; fi
-losetup /dev/loop0 /state.img || poweroff -f
 losetup -f || poweroff -f
-mount -t ext4 /dev/loop0 /state || poweroff -f
-ip link set lo up
 sleep 0.3
+mount -t ext4 /dev/vda /state || poweroff -f
+ip link set lo up
 case "$(cat /proc/cmdline)" in
-  *pn.vfs*) testname=TestGuestVFS ;;
+  *pn.vfs*) testname=TestGuestStore ;;
   *pn.clone*)
     PN_DISPOSABLE_GUEST=1 /test -test.run '^$' -test.bench '^BenchmarkClone$' -test.count 3 -test.v
     poweroff -f
@@ -115,11 +95,13 @@ INIT
 # Release the boot closure and unpacked initrd before both VMs allocate RAM.
 chmod -R u+w "$tmp/boot" "$tmp/tree"
 rm -rf "$tmp/boot" "$tmp/tree" "$tmp/fixtures"
-truncate -s 256M "$tmp/store"
+truncate -s 1G "$tmp/store"
 boot() {
+  truncate -s 4G "$tmp/state-$1"
+  /usr/sbin/mkfs.ext4 -q -F "$tmp/state-$1"
   timeout "${PN_TIMEOUT:-240}s" "$vmm" --kernel "$guest/kernel" --initramfs "$tmp/initrd" \
     --cmdline "console=ttyS0 quiet panic=1 pn.$1" --cpus boot=2 --memory size=1G \
-    --pmem "file=$tmp/store,size=256M,discard_writes=$2" --serial tty --console off \
+    --pmem "file=$tmp/store,size=1G,discard_writes=$2" --disk "path=$tmp/state-$1,image_type=raw" --serial tty --console off \
     </dev/null >"$tmp/$1.log" 2>&1 || { cat "$tmp/$1.log"; return 1; }
   cat "$tmp/$1.log"
   if [[ $1 == clone ]]; then
@@ -134,14 +116,15 @@ if [[ ${PN_GUEST_ONLY:-} == clone || ${PN_GUEST_ONLY:-} == compat || ${PN_GUEST_
 fi
 boot reader on &
 reader=$!
-sleep 1
+# The reader has to see each generation, so let it create its store first.
+until grep -q 'reader is ready' "$tmp/reader.log" 2>/dev/null || ! kill -0 "$reader" 2>/dev/null; do sleep 0.2; done
 status=0
 boot writer off || status=1
 wait "$reader" || status=1
 [[ ${PN_GUEST_ONLY:-} != shared ]] || exit "$status"
 for testname in compat vfs; do
   truncate -s 0 "$tmp/store"
-  truncate -s 256M "$tmp/store"
+  truncate -s 1G "$tmp/store"
   boot "$testname" off || status=1
 done
 exit "$status"

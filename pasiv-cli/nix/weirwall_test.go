@@ -497,7 +497,7 @@ func TestTaskHeaderRingBufferAndGenericTask(t *testing.T) {
 // The supervisor reports its view installation before the builder starts.
 // Guest start excludes that time, so the reported phases still add up.
 func TestViewTiming(t *testing.T) {
-	want := viewTiming{Prepare: time.Millisecond, Mount: 2 * time.Millisecond, Database: 7 * time.Millisecond, Paths: 40}
+	want := viewTiming{Prepare: time.Millisecond, Mount: 2 * time.Millisecond, Database: 7 * time.Millisecond, DatabaseBytes: 40}
 	var timing jobTiming
 	var exec, done time.Time
 	restored := time.Now().Add(-time.Second)
@@ -510,7 +510,7 @@ func TestViewTiming(t *testing.T) {
 	if got := timing.GuestStart + timing.ViewInstall; got != exec.Sub(restored) {
 		t.Fatalf("phases add up to %s, want %s", got, exec.Sub(restored))
 	}
-	if !strings.HasPrefix(timing.ViewSteps, " view_prepare=1ms ") || !strings.Contains(timing.ViewSteps, "view_paths=40") {
+	if !strings.HasPrefix(timing.ViewSteps, " view_prepare=1ms ") || !strings.Contains(timing.ViewSteps, "view_database_bytes=40") {
 		t.Fatalf("missing steps: %q", timing.ViewSteps)
 	}
 }

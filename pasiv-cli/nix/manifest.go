@@ -12,7 +12,7 @@ import (
 
 // Version of the volume layout and the views sent to clients.
 const (
-	volumeFormat = 2
+	volumeFormat = 3
 	formatError  = "incompatible Pasiv Nix client, restart the VM to finish upgrading"
 )
 
@@ -50,7 +50,7 @@ func (s *Store) announce() {
 }
 
 // Other VMs can overwrite recycled blocks without invalidating our page
-// cache. Stale metadata can omit live file blocks of a retained path.
+// cache.
 // FADV_DONTNEED is advisory, so bypass the cache for all publication reads.
 func (c Config) openMetadata() *os.File {
 	return must(os.OpenFile(c.Volume, os.O_RDONLY|unix.O_DIRECT, 0))

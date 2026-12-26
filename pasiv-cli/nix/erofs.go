@@ -122,9 +122,9 @@ func superblock(capacity int64, root uint64) []byte {
 }
 
 // Each path owns one page-aligned metadata extent. Its fixed header leads
-// from the root inode back to the registration and data extents:
+// from the root inode back to the registration:
 //
-//	header | inodes | external directories and symlinks | registration | extents
+//	header | inodes | external directories and symlinks | registration
 const (
 	metaMagic  = 0x31305441544d4e50 // "PNMTAT01"
 	metaHeader = inodeSize
@@ -250,15 +250,10 @@ func objectImage(path string, o *Object) objectMeta {
 		}
 	}
 	db := registration(map[string]*Object{path: o})
-	data := Trees{path: o.Tree}.blocks()
 	head := len(m.buf)
 	m.buf = append(m.buf, db...)
-	for _, e := range data {
-		m.buf = le.AppendUint64(m.buf, uint64(e.Offset))
-		m.buf = le.AppendUint64(m.buf, uint64(e.Length))
-	}
 	m.pad()
-	for i, v := range []uint64{metaMagic, uint64(len(m.buf)), uint64(head), uint64(len(db)), uint64(len(data))} {
+	for i, v := range []uint64{metaMagic, uint64(len(m.buf)), uint64(head), uint64(len(db))} {
 		le.PutUint64(m.buf[8*i:], v)
 	}
 	return m
@@ -277,13 +272,8 @@ func (m objectMeta) place(pos int64) []byte {
 
 func metaNID(meta Extent) uint64 { return uint64(meta.Offset+metaHeader) / inodeSlot }
 
-// What a client needs to keep or restore a path without the catalog.
-type placed struct {
-	NID     uint64
-	Extents []Extent // data and metadata
-}
-
-func readObject(volume *os.File, nid uint64) (placed, []byte) {
+// Read the Nix registration of a published path.
+func readRecord(volume *os.File, nid uint64) []byte {
 	pos := int64(nid)*inodeSlot - metaHeader
 	require(nid < 1<<40 && pos >= 2*block && pos%block == 0, "invalid store inode")
 	b := readMetadata(volume, Extent{pos, block})
@@ -292,16 +282,8 @@ func readObject(volume *os.File, nid uint64) (placed, []byte) {
 	if size > block {
 		b = append(b, readMetadata(volume, Extent{pos + block, size - block})...)
 	}
-	head, db, count := le.Uint64(b[16:]), le.Uint64(b[24:]), le.Uint64(b[32:])
+	head, db := le.Uint64(b[16:]), le.Uint64(b[24:])
 	n := uint64(size)
-	require(head <= n && db <= n-head && count <= (n-head-db)/16, "invalid store metadata")
-	p := placed{NID: nid, Extents: []Extent{{pos, size}}}
-	list := b[head+db:]
-	for i := range count {
-		e := Extent{int64(le.Uint64(list[16*i:])), int64(le.Uint64(list[16*i+8:]))}
-		require(e.Offset >= 2*block && e.Offset%block == 0 && e.Length > 0 && e.Length%block == 0 && e.Offset <= 1<<44-e.Length, "invalid store extent")
-		p.Extents = append(p.Extents, e)
-	}
-	p.Extents = ranges(p.Extents)
-	return p, b[head : head+db]
+	require(head <= n && db <= n-head, "invalid store metadata")
+	return b[head : head+db]
 }

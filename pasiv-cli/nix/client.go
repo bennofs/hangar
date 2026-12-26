@@ -24,7 +24,7 @@ func (c Config) rpc(req Request, inputs map[string]Info) Response {
 	in := c.dialCoordinator()
 	defer in.Close()
 	switch req.Op {
-	case "bootstrap", "online", "roots", "shutdown", "pins", "proposal", "release", "reclaim":
+	case "bootstrap", "online", "roots", "shutdown", "pins", "retired", "proposal", "release", "reclaim":
 		check(in.SetDeadline(time.Now().Add(time.Minute)))
 	}
 	out := bufio.NewReader(in)
@@ -140,9 +140,14 @@ func (c Config) flush(roots []string) {
 		}
 		defer lock(c.State + "/upload.lock")()
 		for _, e := range must(os.ReadDir(c.State + "/queue")) {
-			if !strings.HasPrefix(e.Name(), ".") {
-				roots = append(roots, prefix+e.Name())
+			if strings.HasPrefix(e.Name(), ".") {
+				continue
 			}
+			if _, err := os.Lstat(prefix + e.Name()); os.IsNotExist(err) {
+				dequeue(c.State, e.Name()) // collected before its upload
+				continue
+			}
+			roots = append(roots, prefix+e.Name())
 		}
 	}
 	if len(roots) == 0 {
@@ -178,7 +183,6 @@ func (c Config) advance() {
 		reply := c.rpc(Request{Op: "reclaim", Since: m.Proposal}, nil)
 		online = &reply.View
 	}
-	c.replay()
 	m := c.mounted()
 	if !m.active() {
 		var v View
@@ -244,18 +248,7 @@ func (c Config) Client(argv []string) {
 	}
 	switch op {
 	case "prune":
-		defer lock(c.State + "/client.lock")()
-		c.advance()
-		m := c.mounted()
-		if len(m.Private) > 0 {
-			c.rotate(View{Generation: m.Generation, Round: m.Round, Root: m.Root, Proposal: m.Proposal}, true)
-			kept := c.mounted().Private
-			for p := range m.Private {
-				if _, ok := kept[p]; !ok {
-					fmt.Println(p)
-				}
-			}
-		}
+		c.prune()
 	case "sync":
 		c.flush(nil)
 		c.refresh()
@@ -297,7 +290,6 @@ func (c Config) Client(argv []string) {
 		tView := time.Now()
 		defer lock(c.State + "/client.lock")()
 		require(!c.frozen(), "client shut down")
-		c.replay()
 		if gen := c.mounted().Generation; gen < r.View.Generation {
 			c.install(r.View)
 		}

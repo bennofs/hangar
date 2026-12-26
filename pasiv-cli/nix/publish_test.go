@@ -103,20 +103,3 @@ func TestFailedCommitFailsBatch(t *testing.T) {
 	}
 	s.f = must(os.OpenFile(s.Volume, os.O_RDWR, 0))
 }
-
-func TestPathSelection(t *testing.T) {
-	s := fixture(t)
-	a, b := testPath("a", "a"), testPath("b", "b")
-	s.publish(map[string]*Object{a: testObject(s), b: testObject(s)})
-	v := s.view()
-	if s.selectPaths(v, map[string]bool{b: true}) != nil {
-		t.Fatal("selected paths without a complete database")
-	}
-	v.Database = &databaseSeed{}
-	if got := s.selectPaths(v, map[string]bool{b: true}); len(got) != 1 || got[b] != publishedPaths(s)[b] {
-		t.Fatal("wrong selection", got)
-	}
-	if s.selectPaths(v, map[string]bool{testPath("e", "absent"): true}) != nil {
-		t.Fatal("selected an unknown path")
-	}
-}

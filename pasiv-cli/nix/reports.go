@@ -5,8 +5,6 @@ import (
 	"slices"
 	"strings"
 	"time"
-
-	"golang.org/x/sys/unix"
 )
 
 // A fresh boot must invalidate the previous clean shutdown before reading
@@ -15,7 +13,6 @@ type clientReport struct {
 	Boot     string
 	Roots    []string
 	Shutdown bool
-	Private  []Extent
 }
 
 func (s *Store) reportPath(key string) string {
@@ -31,7 +28,6 @@ func (s *Store) recordClient(req Request) {
 	if req.Op == "online" {
 		prev.Boot = req.Boot
 		prev.Shutdown = false
-		prev.Private = nil
 		s.catalog.save(path, prev)
 		return
 	}
@@ -40,16 +36,12 @@ func (s *Store) recordClient(req Request) {
 	for _, p := range req.Roots {
 		pathName(p)
 	}
-	if req.Round > 0 {
-		s.report(s.peer, req.Round, req.Since, req.Pins)
-	}
-	s.validatePins(req.Private)
-	s.catalog.save(path, clientReport{req.Boot, req.Roots, req.Op == "shutdown", req.Private})
+	s.catalog.save(path, clientReport{req.Boot, req.Roots, req.Op == "shutdown"})
 	s.touch(req.Roots)
 }
 
 // The local checkpoint carries names for invalidation, never offsets into
-// a recyclable catalog. Only private files need their old physical data.
+// a recyclable catalog.
 type shutdownView struct {
 	Boot       string
 	Generation int
@@ -61,17 +53,23 @@ func (c Config) frozen() bool {
 	return load(c.State+"/shutdown", &v) && v.Boot == bootID()
 }
 
-// Even --print-live deletes and prints non-store entries. Never send
-// filesystem housekeeping names as roots. Other entries still go through
-// the coordinator's strict store path validation.
+// Even --print-live deletes and prints non-store entries. Never send the
+// one that mkfs creates as a root. Other entries still go through the
+// coordinator's strict store path validation.
 func liveRoots(output string) []string {
 	return slices.DeleteFunc(strings.Fields(output), func(p string) bool {
-		return p == prefix+trash || p == prefix+"lost+found"
+		return p == prefix+"lost+found"
 	})
 }
 
 func (c Config) reportRoots(final bool) {
-	defer lock(c.State + "/ack.lock")()
+	if final && !c.frozen() {
+		// The coordinator can't ask this client again.
+		safe(func() {
+			c.refresh()
+			c.acknowledge()
+		})
+	}
 	defer lock(c.State + "/client.lock")()
 	if !final && c.frozen() {
 		return
@@ -80,14 +78,9 @@ func (c Config) reportRoots(final bool) {
 		c.advance()
 	}
 	m := c.mounted()
-	require(m.active() && !load(c.State+"/pending-view", &pendingView{}), "incomplete publication")
-	root := c.openRoot(true)
-	defer unix.Close(root)
-	// client.lock excludes route retirement while Nix removes the trash.
+	require(m.active(), "incomplete publication")
 	roots := liveRoots(run(nil, "nix-store", "--store", "local", "--gc", "--print-live"))
-	ensureTrash(root)
-	pins := c.storePins(root, m.publishedPins())
-	req := Request{Op: "roots", Boot: m.Boot, Since: m.Generation, Round: m.Round, Roots: roots, Pins: pins}
+	req := Request{Op: "roots", Boot: m.Boot, Since: m.Generation, Round: m.Round, Roots: roots}
 	if final {
 		v := shutdownView{Boot: m.Boot, Generation: m.Generation}
 		volume := c.openMetadata()
@@ -96,7 +89,6 @@ func (c Config) reportRoots(final bool) {
 		v.Names = slices.Collect(maps.Keys(names))
 		save(c.State+"/shutdown", v)
 		req.Op = "shutdown"
-		req.Private = m.Private.extents()
 	}
 	c.rpc(req, nil)
 }

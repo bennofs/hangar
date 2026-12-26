@@ -173,7 +173,7 @@ func (s *Store) advanceCollection(roots []string) {
 func (c Config) answerProposal() {
 	defer lock(c.State + "/client.lock")()
 	m := c.mounted()
-	if c.frozen() || !m.active() || m.Proposal == 0 || m.Answered == m.Proposal || load(c.State+"/pending-view", &pendingView{}) {
+	if c.frozen() || !m.active() || m.Proposal == 0 || m.Answered == m.Proposal {
 		return
 	}
 	reply := c.rpc(Request{Op: "proposal"}, nil)
@@ -220,7 +220,7 @@ func (c Config) reclaim(paths []string) {
 		}
 		delete(released, p)
 		wanted[p] = names[p]
-		_, record := readObject(volume, names[p])
+		record := readRecord(volume, names[p])
 		queue = append(queue, recordReferences(record)...)
 	}
 	reply := c.rpc(Request{Op: "reclaim", Since: m.Proposal, Paths: slices.Sorted(maps.Keys(wanted))}, nil)

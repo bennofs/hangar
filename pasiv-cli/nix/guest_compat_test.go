@@ -24,6 +24,9 @@ import (
 func guestWorkers(t *testing.T) *atomic.Int32 {
 	c := Config{State: "/state/coordinator", Role: "coordinator", Volume: "/dev/pmem0", Clients: []string{os.Getenv("PN_WRITER")}, ResultBytes: 8 << 20}
 	check(os.Mkdir(c.State, 0700))
+	publishRuntime(c)
+	check(os.Mkdir("/state/client", 0700))
+	run(nil, "sh", "-ec", bootSeed, "sh", "/state/client")
 	var jobs atomic.Int32
 	testWeir(t, &c, func(slot int, resultPath string, enc *cbor.Encoder, dec *cbor.Decoder) {
 		jobs.Add(1)
@@ -36,7 +39,7 @@ func guestWorkers(t *testing.T) *atomic.Int32 {
 		rf, direct := openDirect(resultPath, os.O_RDWR)
 		ring := newTaskRingWriter(rf, direct, hdr)
 		ring.writeStatus(taskStateRunning, 0)
-		cmd := exec.Command("pasiv-nix-builder")
+		cmd := exec.Command("sh", "-ec", "umount /nix/store\n"+bootSeed+"exec pasiv-nix-builder", "sh", d)
 		cmd.Env = append(os.Environ(), "PASIV_NIX_CONFIG="+d+"/config", "NIX_REMOTE=local", "NIX_LOG_DIR="+d+"/log")
 		cmd.SysProcAttr = &syscall.SysProcAttr{Cloneflags: unix.CLONE_NEWNS}
 		cmd.Stdout = ring

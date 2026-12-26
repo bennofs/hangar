@@ -135,15 +135,15 @@ func TestDynamicMembers(t *testing.T) {
 		t.Fatal("incorrect reader")
 	}
 	rejected(t, func() { s.clientIncarnation("fd42::3") })
-	s.serve(strings.NewReader(`{"Format":2,"Op":"view","Incarnation":"first"}`+"\n"), io.Discard)
+	s.serve(strings.NewReader(`{"Format":3,"Op":"view","Incarnation":"first"}`+"\n"), io.Discard)
 	rejected(t, func() {
-		s.serve(strings.NewReader(`{"Format":2,"Op":"view","Incarnation":"previous"}`+"\n"), io.Discard)
+		s.serve(strings.NewReader(`{"Format":3,"Op":"view","Incarnation":"previous"}`+"\n"), io.Discard)
 	})
 	// The address is reassigned while an accepted socket is still idle.
 	s.Peers[0].Incarnation = "replacement"
 	s.Members[0] = "replacement"
 	s.commitCatalog(nil, false)
-	rejected(t, func() { s.serve(strings.NewReader(`{"Format":2,"Op":"view","Incarnation":"first"}`+"\n"), io.Discard) })
+	rejected(t, func() { s.serve(strings.NewReader(`{"Format":3,"Op":"view","Incarnation":"first"}`+"\n"), io.Discard) })
 }
 
 func TestStoreSize(t *testing.T) {
@@ -238,7 +238,7 @@ func TestAutoGCAndReboot(t *testing.T) {
 	}
 	v := shutdownView{Boot: "first", Generation: 1, Names: []string{a, b}}
 	save(s.State+"/shutdown", v)
-	m := Mounted{Generation: 1, Boot: "first", Private: placements{d: {NID: 9}}}
+	m := Mounted{Generation: 1, Boot: "first"}
 	// A nil file makes any attempt to read recycled PMEM metadata fail.
 	names := s.previousPaths(m, nil)
 	if _, ok := names[a]; !ok || len(names) != 2 {
@@ -257,8 +257,7 @@ func TestDelegatedWeirShutdown(t *testing.T) {
 	s.Dynamic = true
 	s.Members = s.Clients
 	s.commitCatalog(nil, false)
-	held := []Extent{{3 * block, block}}
-	s.catalog.save(s.reportPath("key"), clientReport{Boot: "one", Shutdown: true, Private: held})
+	s.catalog.save(s.reportPath("key"), clientReport{Boot: "one", Shutdown: true})
 	var stopped atomic.Bool
 	testClientWeir(t, s, func(req map[string]string) string {
 		if req["action"] != "state" {
@@ -275,8 +274,8 @@ func TestDelegatedWeirShutdown(t *testing.T) {
 	}
 	stopped.Store(true)
 	s.releaseStopped()
-	if !slices.Equal(s.pool().Retired, held) {
-		t.Fatal("failed to protect private data")
+	if len(s.pool().Retired) != 0 {
+		t.Fatal("waited for a stopped VM")
 	}
 	s.Weir = "named"
 	rejected(t, func() { s.weirStream() })

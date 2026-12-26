@@ -2,6 +2,7 @@ package pasivnix
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -45,6 +46,10 @@ func TestGuest(t *testing.T) {
 		check(os.WriteFile("/tmp/subtree/sub/file", []byte("nested"), 0444))
 		check(os.Symlink("relative", "/tmp/link"))
 		s.publish(map[string]*Object{extra: s.local("/etc/passwd"), dir: s.local("/tmp/subtree"), link: s.local("/tmp/link"), covered: s.local("/etc/group")})
+		// Boot like a VM with its own disk. The client covers this mount.
+		publishRuntime(c)
+		s.refresh()
+		run(nil, "/preboot", s.Volume, fmt.Sprint(s.Current.Meta.Offset), fmt.Sprint(s.Current.Meta.Length), "0")
 		f := must(os.Create(c.Result))
 		check(f.Truncate(4 << 20))
 		check(f.Close())
@@ -82,220 +87,46 @@ func TestGuest(t *testing.T) {
 		t.Fatalf("did not observe generation %d", i)
 		return View{}
 	}
-	// The initramfs used the prebuilt image for nix-instantiate. Detach it
-	// before publication so only StoreFS can provide the bootstrap paths.
+	// The initramfs used the prebuilt image for nix-instantiate. Detach it, so
+	// that the store starts with a copy of these tools.
 	check(unix.Unmount(target, 0))
 	c.install(View{})
-	t.Run("live", func(t *testing.T) {
-		boot := must(os.Open(covered))
-		defer boot.Close()
-		require(string(must(os.ReadFile(covered))) == "bootstrap", "missing bootstrap")
-		if _, err := os.Lstat(link); !os.IsNotExist(err) {
-			t.Fatal("expected negative dentry")
-		}
-		check(os.WriteFile(extra, []byte("shadowed"), 0444))
-		check(os.MkdirAll(dir+"/sub", 0755))
-		check(os.WriteFile(dir+"/sub/file", []byte("nested"), 0444))
-		backing := holdTree(t, dir)
-		local := run(nil, "nix-instantiate", "--store", "local", "-E", strings.Replace(expr, "guest", "local", 1))
-		wait(1)
-		fd := must(os.Open(drv))
-		defer fd.Close()
-		var st unix.Statx_t
-		check(unix.Statx(unix.AT_FDCWD, drv, 0, unix.STATX_BASIC_STATS, &st))
-		require(st.Attributes&unix.STATX_ATTR_DAX != 0, "DAX was disabled")
-		t.Log("DAX enabled on read-only guest")
-		before := c.mounted()
-		v := wait(2)
-		testGuestRoutes(t, c, before, v, backing, extra, dir, link, covered)
-		require(os.SameFile(must(boot.Stat()), must(os.Stat(covered))), "bootstrap inode changed during retirement")
-		require(os.SameFile(must(fd.Stat()), must(os.Stat(drv))), "publication changed inode")
+	t.Log("reader is ready")
+	require(string(must(os.ReadFile(covered))) == "bootstrap", "missing bootstrap")
+	require(!visible(link), "expected negative dentry")
+	check(os.WriteFile(extra, []byte("local"), 0444))
+	check(os.MkdirAll(dir+"/sub", 0755))
+	local := run(nil, "nix-instantiate", "--store", "local", "-E", strings.Replace(expr, "guest", "local", 1))
+	wait(1)
+	fd := must(os.Open(drv))
+	defer fd.Close()
+	var st unix.Statx_t
+	check(unix.Statx(unix.AT_FDCWD, drv, 0, unix.STATX_BASIC_STATS, &st))
+	require(st.Attributes&unix.STATX_ATTR_DAX != 0, "DAX was disabled")
+	t.Log("DAX enabled on read-only guest")
 
-		require(string(readAt(fd, 0, 7)) == "Derive(", "old fd lost")
-		require(len(must(os.ReadFile(local))) > 0, "lost pending local entry")
-	})
-	t.Run("reboot", func(t *testing.T) { testGuestReboot(t, c, drv, extra) })
-}
-
-// StoreFS loses its routes on reboot. Published paths come back from the
-// root directory and private ones from their saved inode numbers.
-func testGuestReboot(t *testing.T, c Config, drv, extra string) {
-	t.Helper()
-	m := c.mounted()
-	volume := c.openMetadata()
-	defer volume.Close()
-	at, _ := readObject(volume, installedNID(c, m, drv))
-	private := extra + "-private"
-	m.Private = placements{private: at}
-	m.Boot = "previous"
-	save(c.State+"/mounted", m)
-	check(unix.Unmount(target, 0))
-	v := View{Round: m.Round, Generation: m.Generation + 1, Root: m.Root}
-	c.install(v)
-	require(string(must(os.ReadFile(private))) == string(must(os.ReadFile(drv))), "lost private path")
-	require(string(must(os.ReadFile(extra))) == string(must(os.ReadFile("/etc/passwd"))), "lost published path")
-	m = c.mounted()
-	require(m.active() && m.Private[private].NID == at.NID && len(m.publishedPins()) > 0, "lost private pins")
-	// Nix has no use for it, unlike the published paths.
-	client := must(exec.LookPath("pasiv-nix-client"))
-	check(os.Symlink(filepath.Join(filepath.Dir(client), "../libexec"), "/libexec"))
-	c.rotate(v, true)
-	_, err := os.Lstat(private)
-	require(os.IsNotExist(err) && len(c.mounted().Private) == 0, "unused private path survived")
-	must(os.Lstat(drv))
-}
-
-func testGuestRoutes(t *testing.T, c Config, before Mounted, v View, backing heldTree, extra, dir, link, covered string) {
-	t.Helper()
-	count := 0
-	for _, line := range strings.Split(string(must(os.ReadFile("/proc/self/mountinfo"))), "\n") {
-		fields := strings.Fields(line)
-		if len(fields) < 5 {
-			continue
-		}
-		require(!strings.HasPrefix(fields[4], prefix) && !strings.Contains(line, " - erofs "), "attached lower mount")
-		if fields[4] == target {
-			count++
-			require(strings.Contains(line, " - storefs "), "unexpected store mount")
-		}
-	}
-	require(count == 1, "expected one store mount")
-	if _, err := os.Lstat(c.State + "/store"); !os.IsNotExist(err) {
-		t.Fatalf("unexpected second store path: %v", err)
-	}
-	require(guestStat(target).Dev != guestStat(c.State).Dev, "store shares state device")
-	var fs unix.Statfs_t
-	check(unix.Statfs(target, &fs))
-	require(fs.Flags&(unix.ST_NOSUID|unix.ST_NODEV) == unix.ST_NOSUID|unix.ST_NODEV, "unsafe store mount flags")
-	require(string(must(os.ReadFile(extra))) == string(must(os.ReadFile("/etc/passwd"))), "stale backing")
+	before := c.mounted()
+	v := wait(2)
+	checkStoreMount(t)
 	require(must(os.Readlink(link)) == "relative", "changed top-level symlink")
-	require(string(must(os.ReadFile(covered))) == string(must(os.ReadFile("/etc/group"))), "bootstrap not covered")
-	routedTree := holdTree(t, dir)
-	require(!os.SameFile(must(backing.top.Stat()), must(routedTree.top.Stat())), "local tree not promoted")
-	for _, d := range []*os.File{backing.top, backing.sub} {
-		require(must(os.Readlink("/proc/self/fd/"+strconv.Itoa(int(d.Fd())))) == d.Name(), "promotion unlinked an open directory")
+	// Local copies stay in use until they are deleted.
+	for _, p := range []string{extra, dir, covered} {
+		require(isLocal(p), "publication replaced a local copy")
+		check(os.RemoveAll(p))
+		require(!isLocal(p), "missing published path")
 	}
-	check(unix.Close(must(unix.Openat(int(backing.sub.Fd()), "file", unix.O_RDONLY, 0))))
-	// Simulate process loss after ioctl, before mounted was written.
-	save(c.State+"/pending-view", pendingView{bootID(), v, false})
+	require(string(must(os.ReadFile(extra))) == string(must(os.ReadFile("/etc/passwd"))), "wrong file contents")
+	require(string(must(os.ReadFile(covered))) == string(must(os.ReadFile("/etc/group"))), "wrong file contents")
+	require(string(must(os.ReadFile(dir+"/sub/file"))) == "nested", "wrong directory contents")
+
+	// Simulate a crash after the view became visible, before it was saved.
+	inode := guestInode(dir + "/sub")
 	save(c.State+"/mounted", before)
-	c.replay()
-	require(os.SameFile(must(routedTree.top.Stat()), must(os.Stat(dir))), "replay changed routed inode")
-	root := must(unix.Open(target, unix.O_DIRECTORY|unix.O_CLOEXEC, 0))
-	defer unix.Close(root)
-	err := updateRoutes(root, []route{storeRoute(dropRoute, dir), storeRoute(assertEROFS, extra+"-absent")})
-	require(err == unix.ENOENT && routed(root, dir), "partial route commit")
-	require(routed(root, covered), "shared publication mistaken for bootstrap")
-	// Interrupt cleanup between the rename and the recursive unlink.
-	check(updateRoutes(root, []route{storeRoute(cleanShadow, dir)}))
-	moved := prefix + trash + "/" + filepath.Base(dir)
-	require(os.SameFile(must(os.Stat(moved)), must(backing.top.Stat())), "wrong shadow moved")
-	require(os.SameFile(must(os.Stat(dir)), must(routedTree.top.Stat())), "cleanup exposed shadow")
-	dead := []string{extra, dir, link, covered}
-	routes := retireRoutes(root, dead)
-	require(len(must(os.ReadDir(prefix+trash))) == 0, "leftover trash")
-	check(updateRoutes(root, routes))
-	check(os.WriteFile(extra, []byte("new local"), 0600))
-	check(updateRoutes(root, retireRoutes(root, dead)))
-	require(string(must(os.ReadFile(extra))) == "new local", "retirement replay removed new local file")
-	check(os.Remove(extra))
-	for _, p := range []string{dir, extra, link} {
-		if _, err := os.Lstat(p); !os.IsNotExist(err) {
-			t.Fatal("route survived removal", p)
-		}
-	}
-	require(!routed(root, covered) && string(must(os.ReadFile(covered))) == "bootstrap", "bootstrap not restored")
-	backing.checkRemoved(t)
-	routedTree.checkSnapshot(t)
-	// Publish a different immutable subtree under exactly the same name.
-	src := localEROFS("/etc/fixtures.erofs")
-	defer src.Close()
-	check(updateRoutes(root, []route{storeRoute(int(src.Fd()), dir)}))
-	require(string(must(os.ReadFile(dir+"/sub/file"))) == "replacement", "missing replacement")
-	backing.checkRemoved(t)
-	routedTree.checkSnapshot(t)
-	check(updateRoutes(root, []route{storeRoute(dropRoute, dir)}))
-	t.Log("verified detached routes, replay, removal and bootstrap restoration")
-}
-
-type heldTree struct {
-	top, sub, file *os.File
-	data           []byte
-}
-
-func holdTree(t *testing.T, dir string) heldTree {
-	t.Helper()
-	open := func(p string) *os.File {
-		f := must(os.Open(p))
-		t.Cleanup(func() { check(f.Close()) })
-		return f
-	}
-	tree := heldTree{top: open(dir), sub: open(dir + "/sub"), file: open(dir + "/sub/file")}
-	tree.data = must(unix.Mmap(int(tree.file.Fd()), 0, 6, unix.PROT_READ, unix.MAP_SHARED))
-	t.Cleanup(func() { check(unix.Munmap(tree.data)) })
-	require(string(tree.data) == "nested", "initial mmap failed")
-	return tree
-}
-
-// A retired image remains a snapshot through open descriptors. Resolve
-// both a cached child and a multi-component path after the name is reused.
-func (tree heldTree) checkSnapshot(t *testing.T) {
-	t.Helper()
-	for d, path := range map[*os.File]string{tree.top: "sub/file", tree.sub: "file"} {
-		fd := must(unix.Openat(int(d.Fd()), path, unix.O_RDONLY, 0))
-		f := os.NewFile(uintptr(fd), path)
-		defer f.Close()
-		require(os.SameFile(must(f.Stat()), must(tree.file.Stat())), "dirfd switched snapshots")
-		require(string(readAt(f, 0, 6)) == "nested", "lost snapshot data")
-		checkDir := strings.Split(path, "/")[0]
-		must(d.Seek(0, 0))
-		require(slices.Equal(must(d.Readdirnames(-1)), []string{checkDir}), "lost snapshot listing")
-	}
-	require(string(readAt(tree.file, 0, 6)) == "nested" && string(tree.data) == "nested", "lost snapshot file or mapping")
-}
-
-// The shadowed ext4 copy was recursively unlinked after moving to the private trash directory.
-func (tree heldTree) checkRemoved(t *testing.T) {
-	t.Helper()
-	for _, f := range []*os.File{tree.top, tree.sub, tree.file} {
-		var st unix.Stat_t
-		check(unix.Fstat(int(f.Fd()), &st))
-		if st.Nlink != 0 {
-			t.Errorf("%s still has %d links", f.Name(), st.Nlink)
-		}
-		path := must(os.Readlink("/proc/self/fd/" + strconv.Itoa(int(f.Fd()))))
-		moved := prefix + trash + "/" + strings.TrimPrefix(f.Name(), prefix)
-		if path != f.Name()+" (deleted)" && path != moved+" (deleted)" {
-			t.Errorf("unexpected deleted path %q", path)
-		}
-	}
-	cwd := must(os.Open("."))
-	defer cwd.Close()
-	defer cwd.Chdir()
-	for d, child := range map[*os.File]string{tree.top: "sub", tree.sub: "file"} {
-		fd := int(d.Fd())
-		childFD, err := unix.Openat(fd, child, unix.O_RDONLY, 0)
-		if childFD >= 0 {
-			unix.Close(childFD)
-		}
-		if err != unix.ENOENT {
-			t.Errorf("%s lookup after removal: %v", d.Name(), err)
-		}
-		for _, name := range []string{".", ".."} {
-			check(unix.Close(must(unix.Openat(fd, name, unix.O_DIRECTORY|unix.O_RDONLY, 0))))
-		}
-		must(d.Seek(0, 0))
-		// iterate_dir rejects a dead ext4 directory before calling readdir.
-		if entries, err := d.Readdirnames(-1); !os.IsNotExist(err) || len(entries) != 0 {
-			t.Errorf("%s readdir after removal: %v, %v, want no entries and ENOENT", d.Name(), entries, err)
-		}
-		check(unix.Fchdir(fd))
-		if wd, err := unix.Getwd(); err != unix.ENOENT {
-			t.Errorf("getcwd in %s returned %q, %v", d.Name(), wd, err)
-		}
-		check(cwd.Chdir())
-	}
-	require(string(readAt(tree.file, 0, 6)) == "nested" && string(tree.data) == "nested", "lost removed file or mapping")
+	c.install(v)
+	require(guestInode(dir+"/sub") == inode, "repeated installation changed an inode")
+	require(os.SameFile(must(fd.Stat()), must(os.Stat(drv))), "publication changed inode")
+	require(string(readAt(fd, 0, 7)) == "Derive(", "old fd lost")
+	require(len(must(os.ReadFile(local))) > 0, "lost pending local entry")
 }
 
 // Exercise the packaged daemon, coordinator, result ingestion and mount
@@ -374,13 +205,6 @@ func testCollection(t *testing.T, coordinator, client Config, path, last string,
 		}
 		t.Fatal("timeout: " + what)
 	}
-	valid := func(p string) bool {
-		return exec.Command("nix-store", "--check-validity", p).Run() == nil
-	}
-	exists := func(p string) bool {
-		_, err := os.Lstat(p)
-		return err == nil
-	}
 	other := client
 	other.ClientIP = os.Getenv("PN_READER")
 	propose := func() int {
@@ -399,25 +223,25 @@ func testCollection(t *testing.T, coordinator, client Config, path, last string,
 	check(os.WriteFile("/tmp/source", []byte("shared source"), 0644))
 	source := run(nil, "nix-store", "--add", "/tmp/source")
 	run(nil, "env", "PASIV_NIX_CONFIG=/tmp/client.json", "pasiv-nix-client", "sync")
-	require(exists(source) && catalog().Objects[source] != nil, "source was not published")
+	require(isLocal(source) && catalog().Objects[source] != nil, "source was not published")
 
 	gap := func(i int) string { return strings.TrimSuffix(last, "9") + strconv.Itoa(i) }
 	id := propose()
-	require(valid(path), "released a path with an open file")
+	require(registered(path), "released a path with an open file")
 	for _, p := range []string{source, gap(1), gap(2), last} {
-		require(!valid(p) && exists(p), "expected an unregistered but visible path: "+p)
+		require(!registered(p) && visible(p), "expected an unregistered but visible path: "+p)
 	}
+	require(!isLocal(source), "released path kept its local copy")
 	run(nil, "nix-store", "--realise", last)
-	require(run(nil, "nix-store", "--add", "/tmp/source") == source && valid(source), "cannot add a released source")
-	require(valid(last) && !valid(gap(1)), "reclaimed the wrong paths")
+	require(run(nil, "nix-store", "--add", "/tmp/source") == source && registered(source), "cannot add a released source")
+	require(registered(last) && !registered(gap(1)), "reclaimed the wrong paths")
 	require(catalog().Proposal == id, "decided without the second client")
 	decide(id, gap(2))
-	require(valid(gap(2)) && exists(gap(2)), "path kept by another client is unregistered")
-	require(!valid(gap(1)) && !exists(gap(1)), "dead path still visible")
+	require(registered(gap(2)) && visible(gap(2)), "path kept by another client is unregistered")
+	require(!registered(gap(1)) && !visible(gap(1)), "dead path still visible")
 	for _, p := range []string{path, last, source} {
-		require(valid(p) && catalog().Objects[p] != nil, "evicted a path in use: "+p)
+		require(registered(p) && catalog().Objects[p] != nil, "evicted a path in use: "+p)
 	}
-	require(len(client.mounted().Private) == 0, "client kept a private route")
 	require(os.SameFile(must(fd.Stat()), must(os.Stat(path))), "GC replaced an inode in use")
 	require(string(readAt(fd, 0, 9)) == "from-weir", "open file inaccessible")
 	t.Log("evicted only paths that no client kept")
@@ -434,7 +258,7 @@ func testCollection(t *testing.T, coordinator, client Config, path, last string,
 	check(unix.Munmap(data))
 	check(fd.Close())
 	decide(propose())
-	require(!exists(path), "dead path still visible")
+	require(!visible(path), "dead path still visible")
 	waitPins := func(want []Extent) {
 		t.Helper()
 		until("pins", func() bool {
@@ -457,7 +281,7 @@ func testCollection(t *testing.T, coordinator, client Config, path, last string,
 	source = run(nil, "nix-store", "--add", "/tmp/source")
 	run(nil, "env", "PASIV_NIX_CONFIG=/tmp/client.json", "pasiv-nix-client", "sync")
 	propose()
-	require(!valid(source), "expected an unregistered path")
+	require(!registered(source), "expected an unregistered path")
 	answered := func() bool {
 		s := openStore(coordinator)
 		defer s.f.Close()
@@ -477,7 +301,7 @@ func testCollection(t *testing.T, coordinator, client Config, path, last string,
 	client.refresh()
 	require(!answered(), "rebooted with an old answer")
 	m = client.mounted()
-	require(valid(source) && len(m.Released) == 0 && m.Answered == 0, "released paths are not registered after a reboot")
+	require(registered(source) && len(m.Released) == 0 && m.Answered == 0, "released paths are not registered after a reboot")
 	t.Log("took back the answer on reboot")
 }
 

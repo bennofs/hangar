@@ -115,7 +115,7 @@ func TestVolumeUpgrade(t *testing.T) {
 	if other.Generation != 2 || len(names) != 2 || other.Objects[a].Tree.Offset != data {
 		t.Fatal("incomplete upgrade", names)
 	}
-	if at, _ := readObject(other.f, names[b]); len(at.Extents) == 0 {
+	if len(readRecord(other.f, names[b])) == 0 {
 		t.Fatal("missing metadata")
 	}
 	other.recoverPublication()

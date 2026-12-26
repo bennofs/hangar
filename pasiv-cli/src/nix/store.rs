@@ -190,10 +190,9 @@ sync
 const SEED_MOUNT: &str = r#"
 loop=$(/run/busybox losetup -f)
 /run/busybox losetup "$loop" /var/lib/pasiv-nix/store.img
-/run/busybox mount -t storefs -o nosuid,nodev "$loop" /nix/store
+/run/busybox mount -t extrofs -o nosuid,nodev "$loop" /nix/store
 /run/busybox losetup -d "$loop"
 /run/busybox chmod 0755 /nix/store
-/run/busybox mkdir -m 0700 /nix/store/.storefs-trash
 /run/busybox rm -f /run/pasiv-restore
 /run/busybox mkfifo -m 600 /run/pasiv-restore
 /bin/pasiv-nix-seed-runner </dev/null >/dev/null 2>&1 &
@@ -362,11 +361,12 @@ fn ensure_seed(c: &Catalog, store: &Value, progress: &Progress) -> Result<Value>
         spec["pmem_links"]["0"] = json!({"vm":store["vm"],"volume":"store"});
         spec["pmem_links"]["1"] = json!({"volume":"result"});
         vm = c.api.mutate("update", &vm, json!({"spec":spec}))?;
-        // Boot once at 256 MiB with uplink=none, pre-mount StoreFS on store.img
-        // with empty routes (zero PMEM references), and capture a full checkpoint
-        // of only `root` after /.pasiv-init and pasiv-agent are up, before any
-        // network routes or Nix enrollment, so clones skip ext4/StoreFS mount
-        // and init startup while keeping slot 1 uncheckpointed and rebindable.
+        // Boot once at 256 MiB with uplink=none, mount store.img at /nix/store
+        // without attaching the shared volume (zero PMEM references), and
+        // capture a full checkpoint of only `root` after /.pasiv-init and
+        // pasiv-agent are up, before any network routes or Nix enrollment.
+        // Clones skip the store mount and init startup, and slot 1 stays
+        // uncheckpointed and rebindable.
         vm = c.api.start(&vm, false, true)?;
         Builder {
             api: c.api,

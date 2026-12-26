@@ -92,8 +92,8 @@ func (s *Store) releaseStopped() {
 		return
 	}
 	for _, p := range s.Peers {
-		if r, ok := s.stoppedReport(p); ok {
-			safe(func() { s.report(p.Incarnation, s.Round, s.Generation, r.Private) })
+		if _, ok := s.stoppedReport(p); ok {
+			safe(func() { s.report(p.Incarnation, s.Round, s.Generation, nil) })
 		}
 	}
 	// Reconsider reports after removals, even when no members remain.

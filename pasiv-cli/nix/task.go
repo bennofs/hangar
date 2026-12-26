@@ -637,7 +637,7 @@ func waitNetworkBound() {
 	panic("timed out waiting for guest network readiness")
 }
 
-// Guest task supervisor: reads TaskHeader from pmem1, installs StoreFS View if
+// Guest task supervisor: reads TaskHeader from pmem1, installs the store view if
 // provided, runs the task store path with stdout/stderr directed to pmem1's
 // log ring buffer, records TaskStatus, and powers off the VM.
 func (c Config) TaskSupervisor() {

@@ -14,6 +14,7 @@
 #include <sstream>
 #include <limits>
 #include <sys/file.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "cache.hh"
@@ -85,20 +86,27 @@ void registerBatches(const std::string & root)
     }
 }
 
-// Only invalidate dead registrations. The client removes dead routes and shadowed
-// names, and the coordinator owns all physical reclamation.
+// Collects paths that the coordinator evicts. A path can exist as a local
+// copy, as an immutable object of the shared volume or both. Delete only the
+// copy. The coordinator owns the rest.
 class RotationStore final : public LocalStore {
 public:
     explicit RotationStore(ref<const LocalStoreConfig> cfg)
         : Store(*cfg), LocalFSStore(*cfg), LocalStore(cfg) {}
-    void deleteStorePath(const fs::path &, uint64_t &, bool) override {}
+    void deleteStorePath(const fs::path & path, uint64_t & bytesFreed, bool isKnownPath) override
+    {
+        // Only the shared objects have inode numbers above 32 bits.
+        struct stat st;
+        if (lstat(path.c_str(), &st) == 0 && st.st_ino > std::numeric_limits<uint32_t>::max()) return;
+        LocalStore::deleteStorePath(path, bytesFreed, isKnownPath);
+    }
 };
 
-void retain(ref<const LocalStoreConfig> cfg)
+void retain(ref<const LocalStoreConfig> cfg, bool deleteReferrers)
 {
     auto store = make_ref<RotationStore>(cfg);
     store->init();
-    GCOptions::SpecificPaths candidates;
+    GCOptions::SpecificPaths candidates{.deleteReferrers = deleteReferrers};
     std::string line;
     while (std::getline(std::cin, line)) {
         auto path = store->parseStorePath(line);
@@ -369,7 +377,7 @@ public:
         if (options.action != GCAction::gcDeleteDead || options.ignoreLiveness
             || !std::holds_alternative<GCOptions::WholeStore>(options.pathsToDelete)
             || options.maxFreed != std::numeric_limits<uint64_t>::max())
-            throw Error("Pasiv only supports collecting dead private paths");
+            throw Error("Pasiv only supports collecting dead local paths");
         // A client cannot evict other clients' paths or report physical
         // bytes freed while the coordinator is still waiting for peers.
         auto output = runProgram(helper.string(), false, {"prune"});
@@ -398,7 +406,8 @@ int main(int argc, char ** argv)
         auto cfg = nix::make_ref<nix::LocalStoreConfig>(nix::StoreConfig::Params{});
         // Publications can arrive asynchronously from another process.
         cfg->pathInfoCacheSize = 0;
-        if (std::string_view(argv[1]) == "--retain") { retain(cfg); return 0; }
+        if (std::string_view(argv[1]) == "--retain") { retain(cfg, false); return 0; }
+        if (std::string_view(argv[1]) == "--retire") { retain(cfg, true); return 0; }
         auto store = nix::make_ref<PasivStore>(cfg, argv[1], argv[2]);
         store->init();
         nix::daemon::processConnection(store, nix::FdSource(STDIN_FILENO), nix::FdSink(STDOUT_FILENO),

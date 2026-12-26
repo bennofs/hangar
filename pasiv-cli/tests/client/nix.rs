@@ -166,7 +166,7 @@ fn provision_packages(l: &TcpListener, store: Option<Value>, wrong_owner: bool) 
             helper(&m, "seed")["args"][3]
                 .as_str()
                 .unwrap()
-                .contains("mount -t storefs")
+                .contains("mount -t extrofs")
         );
         receive_exec(&m, "", 0);
         seed["status"]["checkpoints"] = json!([{"id":"cp-1","kind":"full"}]);

@@ -315,7 +315,7 @@ func (s *Store) updateRoot(fresh map[string]*Object, remove map[string]bool, rel
 	s.Root, s.publisher.root = root.meta, root
 }
 
-// Preboot binds this directory over /nix/store before StoreFS exists.
+// Preboot shows this directory at /nix/store until the client installs a view.
 const releasePrefix = ".release-"
 
 func (r Release) directory() string { return releasePrefix + fmt.Sprint(r.Meta.Offset) }

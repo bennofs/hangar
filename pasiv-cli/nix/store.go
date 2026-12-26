@@ -256,24 +256,6 @@ func (s *Catalog) view() View {
 	return View{Database: s.Database, Proposal: s.Proposal, Generation: s.Generation, Round: s.Round, Root: s.Root}
 }
 
-// Give a builder the inode numbers of the paths it may read, so it can skip
-// the directory and all other registrations. Return nil, meaning the whole
-// view, if it could not register them or a path is unknown.
-func (s *Catalog) selectPaths(v View, paths map[string]bool) pathNIDs {
-	if v.Database == nil {
-		return nil
-	}
-	selected := pathNIDs{}
-	for p := range paths {
-		obj := s.Objects[p]
-		if obj == nil || obj.Meta.Length == 0 {
-			return nil
-		}
-		selected[p] = metaNID(obj.Meta)
-	}
-	return selected
-}
-
 func (s *Store) local(path string) *Object {
 	tmp := must(os.CreateTemp("", "pack-"))
 	defer os.Remove(tmp.Name())

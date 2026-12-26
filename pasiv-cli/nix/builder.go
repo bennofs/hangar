@@ -51,7 +51,7 @@ func (c Config) Builder(argv []string) {
 		}
 		fmt.Fprintln(os.Stderr, "PASIV_TIMING_EVENT execute")
 	}
-	view := c.installPaths(job.View, job.Paths)
+	view := c.install(job.View)
 	if job.Timings {
 		fmt.Fprintln(os.Stderr, "PASIV_TIMING_EVENT view", view)
 	}

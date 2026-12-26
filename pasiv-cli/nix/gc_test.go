@@ -6,8 +6,6 @@ import (
 	"slices"
 	"strings"
 	"testing"
-
-	"golang.org/x/sys/unix"
 )
 
 // Collect as if no client used any of the proposed paths.
@@ -234,26 +232,4 @@ func TestPinSnapshotRecovery(t *testing.T) {
 	if !slices.Equal(s.pool().Reports["a"], []Extent{{6 * block, block}}) {
 		t.Fatal("live or recycled blocks entered report")
 	}
-}
-
-func TestScanPins(t *testing.T) {
-	var first int
-	got := scanPins([]Extent{{3 * block, block}}, func(buf []Extent) (uint32, unix.Errno) {
-		if first == 0 {
-			first = len(buf)
-			buf[0] = Extent{8 * block, block}
-			return 0, unix.ENOSPC
-		}
-		if len(buf) != 2*first {
-			t.Fatal("expected doubled capacity")
-		}
-		buf[0], buf[1] = Extent{4 * block, block}, Extent{2 * block, block}
-		return 2, 0
-	})
-	if !slices.Equal(got, []Extent{{2 * block, 3 * block}}) {
-		t.Fatalf("combined pins %v", got)
-	}
-	rejected(t, func() { scanPins(nil, func([]Extent) (uint32, unix.Errno) { return 0, unix.EIO }) })
-	rejected(t, func() { scanPins(nil, func(b []Extent) (uint32, unix.Errno) { return uint32(len(b) + 1), 0 }) })
-	rejected(t, func() { scanPins(nil, func(b []Extent) (uint32, unix.Errno) { return 1, 0 }) })
 }

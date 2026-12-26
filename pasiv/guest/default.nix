@@ -17,22 +17,6 @@ let
       patch = ./pmem-lazy-vmemmap-arm64.patch;
     };
   });
-  storefsSrc = pkgs.linkFarm "storefs-src" (map (name: {
-    inherit name;
-    path = ./. + "/${name}";
-  }) [ "storefs.c" "storefs.h" "pasiv-dax.c" "storefs.patch" "erofs-shared-dax.patch" ]);
-  storefs = pkgs.runCommandCC "pasiv-storefs.ko.xz" {
-    nativeBuildInputs = kernel.moduleBuildDependencies ++ [ pkgs.xz ];
-  } ''
-    build=${kernel.dev}/lib/modules/${kernel.modDirVersion}/build
-    grep -Eq '^CONFIG_EXT4_FS=(m|y)$' "$build/.config"
-    tar -xf ${kernel.src} --strip-components=1 \
-      linux-${kernel.version}/fs/{ext4,erofs}
-    bash ${./storefs-prepare.sh} ${storefsSrc}
-    make -C "$build" M="$PWD/fs/ext4" -j"$NIX_BUILD_CORES" modules
-    "$STRIP" -g fs/ext4/storefs.ko
-    xz --check=crc32 -c fs/ext4/storefs.ko > "$out"
-  '';
   # Keep EROFS separate so changing it only rebuilds the module. extrofs uses
   # its inodes behind files of the unmodified ext4 driver.
   erofs = pkgs.runCommandCC "pasiv-erofs" {
@@ -110,12 +94,10 @@ in pkgs.runCommand "pasiv-guest" {
   modprobe -d ${kernel.modules} -S "$release" --show-depends --all \
     $(cat boot-modules ../available-modules) virtio_blk |
     awk '$1=="insmod" && !seen[$2]++ {print $2}' | xargs cp -t "$modules/"
-  # ext4 and StoreFS share the JBD2 and mbcache dependencies. Stage
-  # StoreFS separately since the stock module tree has no entry for it.
-  cp ${storefs} "$modules/storefs.ko.xz"
-  echo storefs >> boot-modules
-  # The kernel loads extrofs on the first mount.
+  # The stock module tree has no entry for extrofs. VMs need it before they
+  # can load modules on demand.
   cp --remove-destination ${erofs}/*.ko.xz "$modules/"
+  echo extrofs >> boot-modules
   cp ${kernel.modules}/"$modules"/modules.{builtin,builtin.modinfo,order} "$modules/"
   depmod -b "$PWD" "$release"
   rm "$modules"/modules.{builtin.modinfo,order}

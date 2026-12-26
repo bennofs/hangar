@@ -423,8 +423,7 @@ func TestDeepChannelCatalog(t *testing.T) {
 	}
 	s.publish(map[string]*Object{path: {Tree: tree}})
 	s.refresh()
-	at, _ := readObject(s.f, publishedPaths(s)[path])
-	if s.Objects[path] == nil || len(subtract(Trees{path: tree}.blocks(), at.Extents)) != 0 {
+	if s.Objects[path] == nil || len(readRecord(s.f, publishedPaths(s)[path])) == 0 {
 		t.Fatal("lost channel tree")
 	}
 }
