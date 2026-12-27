@@ -218,7 +218,11 @@ func (s *Store) plan(path string) *Plan {
 	var plan Plan
 	check(json.Unmarshal(show(s.State+"/nix", path)[filepath.Base(path)], &plan))
 	for name, out := range plan.Outputs {
-		out.Path = prefix + out.Path
+		if out.Path == "" && out.Hash != "" {
+			out.Path = fixedPath(strings.TrimSuffix(pathName(path), ".drv"), out)
+		} else {
+			out.Path = prefix + out.Path
+		}
 		pathName(out.Path)
 		plan.Outputs[name] = out
 	}

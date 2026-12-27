@@ -28,7 +28,7 @@ var storePattern = regexp.MustCompile("^/nix/store/[" + alphabet + "]{32}-([A-Za
 
 func pathName(p string) string {
 	m := storePattern.FindStringSubmatch(p)
-	require(m != nil, "invalid store path")
+	require(m != nil, fmt.Sprintf("invalid store path %q", p))
 	return m[1]
 }
 
@@ -157,6 +157,23 @@ func (d *drvImporter) add(p string, raw json.RawMessage) *Object {
 	}
 	return obj
 }
+
+// Nix's derivation JSON omits the path of a fixed output, which follows from
+// its name and hash.
+func fixedPath(name string, o Output) string {
+	algo, encoded, _ := strings.Cut(o.Hash, "-")
+	digest := must(base64.StdEncoding.Strict().DecodeString(encoded))
+	if algo == "sha256" && o.Method == "nar" {
+		return sourcePath("source", name, digest, nil)
+	}
+	method := ""
+	if o.Method == "nar" {
+		method = "r:"
+	}
+	inner := sha256.Sum256([]byte(fmt.Sprintf("fixed:out:%s%s:%x:", method, algo, digest)))
+	return sourcePath("output:out", name, inner[:], nil)
+}
+
 func (s *Store) addSource(p string, u Upload, r io.Reader) *Object {
 	refs, length := u.Refs, u.Length
 	require(!(u.Text && u.Flat) && (u.Text || u.Infer || len(refs) == 0), "invalid source method or references")

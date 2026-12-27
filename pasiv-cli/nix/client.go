@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -62,7 +63,7 @@ func (c Config) rpc(req Request, inputs map[string]Info) Response {
 				}
 				u.Drv = drvs[filepath.Base(p)]
 				require(u.Drv != nil, "missing derivation")
-				check(enc.Encode(u))
+				checkUpload(in, out, enc.Encode(u))
 				continue
 			}
 			// --load-db omits CA strings. For retained inputs recover the
@@ -78,14 +79,34 @@ func (c Config) rpc(req Request, inputs map[string]Info) Response {
 				defer scratch.Close()
 			}
 			u.Length = pack(scratch, []string{p})
-			check(enc.Encode(u))
-			must(io.CopyN(in, io.NewSectionReader(scratch, 0, u.Length), u.Length))
+			checkUpload(in, out, enc.Encode(u))
+			_, err := io.CopyN(in, io.NewSectionReader(scratch, 0, u.Length), u.Length)
+			checkUpload(in, out, err)
 			check(scratch.Truncate(0))
 		}
 	}
 	reply := receive(out, printStatus).Result
 	require(reply != nil, "invalid coordinator response")
 	return *reply
+}
+
+// The coordinator reports a rejected input and closes the connection while
+// the client still writes. Prefer its report over the resulting reset.
+func checkUpload(conn net.Conn, out *bufio.Reader, err error) {
+	if err == nil {
+		return
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	for {
+		var f frame
+		line, failed := out.ReadBytes('\n')
+		if failed != nil || json.Unmarshal(line, &f) != nil {
+			panic(err)
+		}
+		if f.Error != "" {
+			panic(fmt.Errorf("%s", f.Error))
+		}
+	}
 }
 
 func (c Config) push(roots []string) {

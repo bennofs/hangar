@@ -3,6 +3,8 @@ package pasivnix
 import (
 	"bufio"
 	"encoding/json"
+	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"strings"
@@ -16,6 +18,32 @@ func TestIPv6Identity(t *testing.T) {
 	for _, bad := range []Config{{}, {Clients: []string{"fd42::2", "fd42::2"}}, {Clients: []string{"fd42::2"}, AppendOnlyClients: []string{"fd42::3"}}} {
 		rejected(t, func() { bad.authorizedAddresses() })
 	}
+}
+
+// The rejection arrives while the client still uploads, so its next write
+// fails with a reset.
+func TestUploadReportsRejection(t *testing.T) {
+	l := must(net.Listen("tcp", "127.0.0.1:0"))
+	defer l.Close()
+	go func() {
+		conn := must(l.Accept())
+		must(conn.Read(make([]byte, 1)))
+		send(conn, frame{Status: "working"})
+		send(conn, frame{Error: "rejected input"})
+		conn.Close()
+	}()
+	conn := must(net.Dial("tcp", l.Addr().String()))
+	defer conn.Close()
+	var err error
+	for err == nil {
+		_, err = conn.Write(make([]byte, 64<<10))
+	}
+	defer func() {
+		if e := recover(); e == nil || !strings.Contains(fmt.Sprint(e), "rejected input") {
+			t.Fatalf("got %v after %v", e, err)
+		}
+	}()
+	checkUpload(conn, bufio.NewReader(conn), err)
 }
 
 // Run in a private network namespace with fd42::1 and fd42::2 on lo.

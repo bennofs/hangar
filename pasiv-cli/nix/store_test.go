@@ -279,6 +279,62 @@ func TestNixGraph(t *testing.T) {
 	}
 }
 
+// A restarted coordinator reads the plans of stored derivations back from Nix,
+// whose JSON has no paths for fixed outputs.
+func TestSyncAfterRestartWithFixedInputs(t *testing.T) {
+	if os.Getenv("PN_ADAPTER") == "" {
+		t.Skip("requires native adapter")
+	}
+	if _, err := exec.LookPath("nix-instantiate"); err != nil {
+		t.Skip("Nix unavailable")
+	}
+	s := fixture(t)
+	s.adapter = os.Getenv("PN_ADAPTER")
+	t.Setenv("NIX_CONFIG", "experimental-features = nix-command\nsubstituters =\n")
+	t.Setenv("NIX_STATE_DIR", s.State+"/state")
+	t.Setenv("HOME", s.State)
+	root := s.State + "/client"
+	expr := `let
+  make = name: extra: derivation ({ inherit name; system = "x86_64-linux"; builder = "/bin/false"; } // extra);
+  fixed = algo: mode: make "fixed-${algo}-${mode}" {
+    outputHashAlgo = algo; outputHashMode = mode; outputHash = builtins.hashString algo "abc";
+  };
+in make "parent" { inputs = [ (fixed "sha256" "flat") (fixed "sha256" "recursive") (fixed "sha512" "flat") (fixed "sha512" "recursive") ]; }`
+	parent := run(nil, "nix-instantiate", "--store", root, "-E", expr)
+	var fixed []string
+	for _, p := range strings.Fields(run(nil, "nix-store", "--store", root, "-qR", parent)) {
+		if p != parent {
+			fixed = append(fixed, p)
+		}
+	}
+	if len(fixed) != 4 {
+		t.Fatal(fixed)
+	}
+	sync := func(paths ...string) {
+		var input bytes.Buffer
+		enc := json.NewEncoder(&input)
+		check(enc.Encode(Request{Format: volumeFormat, Op: "sync", Paths: paths}))
+		for _, p := range paths {
+			check(enc.Encode(Upload{Drv: show(root, p)[filepath.Base(p)]}))
+		}
+		s.serve(&input, io.Discard)
+	}
+	sync(fixed...)
+	check(s.catalog.db.Close())
+	s.catalog = openCatalog(s.State)
+	s.refresh()
+	sync(parent)
+	for _, p := range fixed {
+		want := run(nil, "nix-store", "--store", root, "-q", "--outputs", p)
+		if got := s.plan(p).Outputs["out"].Path; got != want {
+			t.Errorf("%s: got %s, want %s", p, got, want)
+		}
+	}
+	if s.Objects[parent] == nil {
+		t.Fatal("missing parent")
+	}
+}
+
 func TestRejectFalseClaims(t *testing.T) {
 	s := fixture(t)
 	file := s.State + "/input"
