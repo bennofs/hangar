@@ -229,6 +229,13 @@ func testBuilds(t *testing.T, network bool) {
 			finished := make(chan struct{})
 			testWeir(t, &s.Config, func(b *testBuild) {
 				defer close(finished)
+				defer func() {
+					// Weirwall would keep a session that is only closed.
+					var item string
+					if !network && mode != "crashed" && (b.dec.Decode(&item) != nil || item != "detach") {
+						t.Error("session was not ended")
+					}
+				}()
 				b.loseAck.Store(mode == "no-ack")
 				if mode == "denied" {
 					if network {
@@ -351,6 +358,7 @@ func testBuilds(t *testing.T, network bool) {
 					}()
 					launch()
 				})
+				<-finished
 			}
 			free := len(must(os.ReadDir(s.State+"/builders"))) == 0
 			wantFree := mode == "copy-small" || mode == "reflink-large" || mode == "failed" || mode == "nonzero-exit" || mode == "no-status" || mode == "bad-header" ||

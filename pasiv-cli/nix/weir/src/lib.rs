@@ -119,6 +119,10 @@ fn applied(vm: &mut Fields, generation: i128) -> Result<bool> {
         .is_none_or(|n| *n == Value::Integer(generation)))
 }
 
+fn is_detach(item: &[u8]) -> bool {
+    from_slice::<Value>(item).is_ok_and(|item| item == text("detach"))
+}
+
 fn valid_vm_id(vm: &str) -> bool {
     !vm.is_empty()
         && vm.len() <= 24
@@ -402,7 +406,9 @@ impl Pasiv<'_> {
     }
 
     /// Connect the coordinator to the supervisor of a VM in the managed
-    /// namespace. Pasiv binds the stream to that VM, so relay it unread.
+    /// namespace. Pasiv binds the stream to that VM, so relay it unchanged
+    /// until the coordinator sends `"detach"`. Weirwall doesn't report that a
+    /// client has disconnected.
     async fn attach(&self, vm: &str) -> Result<()> {
         if !valid_vm_id(vm) {
             return Err(Denial::new(400, "invalid VM"));
@@ -410,6 +416,7 @@ impl Pasiv<'_> {
         let supervisor = self.request("attach", fields([("vm", text(vm))]));
         loop {
             match select(pin!(self.ctx.recv()), pin!(supervisor.recv())).await {
+                Either::Left((data, _)) if is_detach(&data) => return Ok(()),
                 Either::Left((data, _)) => supervisor.send(data),
                 Either::Right((result, _)) => match result? {
                     Some(data) => self.ctx.respond(data),
@@ -1200,6 +1207,13 @@ mod tests {
             .insert(text("errors"), Value::Map(fields([("pmem", text("busy"))])));
         assert_eq!(applied(&mut vm, 3).unwrap_err().message, "pmem: busy");
         assert!(applied(&mut fields([("deleted", Value::Bool(true))]), 3).is_err());
+    }
+
+    #[test]
+    fn only_the_detach_item_ends_a_session() {
+        assert!(is_detach(&to_vec(&text("detach")).unwrap()));
+        let command = fields([("id", Value::Integer(1)), ("op", text("detach"))]);
+        assert!(!is_detach(&to_vec(&command).unwrap()));
     }
 
     #[test]

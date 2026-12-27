@@ -442,13 +442,14 @@ that is checkpointed with one CPU online. A task still running after two
 seconds gets the others, and builds are told the full core count from the
 start. Clients get every CPU on restore.
 
-A build without network access resets its builder. The coordinator attaches
-to the VM's Pasiv supervisor through the build weir, sends `reset` with the
-current store view and waits for the event that the guest ended. The VMM
-sandbox stays ready for the next build, which finds only the checkpoint's RAM
-and disk. Fetches and fixed-output derivations need an uplink. For them the
-weir restores the VM the usual way and makes it resettable again afterwards,
-so the next offline build on that slot sets up a new sandbox.
+A build without network access resets its builder. The coordinator attaches to
+the VM's Pasiv supervisor through the build weir, sends `reset` with the current
+store view and waits for the event that the guest ended. It then sends `detach`,
+which frees the Weirwall stream. The VMM sandbox stays ready for the next build,
+which finds only the checkpoint's RAM and disk. Fetches and fixed-output
+derivations need an uplink. For them the weir restores the VM the usual way and
+makes it resettable again afterwards, so the next offline build on that slot
+sets up a new sandbox.
 
 The store VM keeps one sparse result volume per worker. Each running build
 holds one of Weirwall's 16 streams.

@@ -129,13 +129,18 @@ type resetVM struct {
 	open   func(vm string) *session
 }
 
-func (b *resetVM) start(preboot string) error {
+func (b *resetVM) start(preboot string) (err error) {
+	defer func() {
+		if err != nil && released(err) {
+			b.detach()
+		}
+	}()
 	// Until the reset is sent the VM is idle or was left behind by a run whose
 	// lease is resolved.
 	if err := b.attach(); err != nil {
 		return err
 	}
-	err := b.call("reset", map[string]any{"reseed": true, "data": "run " + preboot})
+	err = b.call("reset", map[string]any{"reseed": true, "data": "run " + preboot})
 	if err == nil || b.idle() || !released(err) {
 		return err
 	}
@@ -157,6 +162,7 @@ func (b *resetVM) wait() (string, error) {
 		}
 		return "", errors.Unwrap(err)
 	}
+	b.detach()
 	return b.ended, nil
 }
 
@@ -186,14 +192,14 @@ func (b *resetVM) kill() (err error) {
 	if err := s.attach(); err != nil {
 		return err
 	}
-	return s.call("kill", nil)
+	err = s.call("kill", nil)
+	s.detach()
+	return err
 }
 
 func (b *resetVM) clone(source, offset, length int64) error {
-	// Free this build's stream first. Weirwall limits how many are open.
-	b.Close()
 	owner := b.open(b.owner)
-	defer owner.Close()
+	defer owner.detach()
 	if err := owner.attach(); err != nil {
 		return err
 	}
@@ -234,6 +240,15 @@ func newSession(conn io.ReadWriteCloser, vm string) *session {
 }
 
 func (s *session) Close() error { return s.conn.Close() }
+
+// End the session. Weirwall limits how many streams are open and can't tell a
+// closed one from a half-closed one, so it would keep the stream until the VM's
+// next event. Policies from before `detach` pass the item on, and the
+// supervisor then disconnects.
+func (s *session) detach() {
+	_ = s.enc.Encode("detach")
+	s.Close()
+}
 
 // Nothing runs in the VM, though its sandbox may be ready for a reset.
 func (s *session) idle() bool { return s.state == "ready" || s.state == "stopped" }
